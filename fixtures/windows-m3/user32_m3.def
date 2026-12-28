@@ -4,9 +4,14 @@ EXPORTS
     CreateWindowExW
     DestroyWindow
     PeekMessageA
+    PeekMessageW
     DispatchMessageW
     SendMessageW
     PostQuitMessage
     GetWindowLongPtrW
     SetWindowLongPtrW
     DefWindowProcW
+    RegisterRawInputDevices
+    GetRawInputData
+    ClipCursor
+    ShowCursor

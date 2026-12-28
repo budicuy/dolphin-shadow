@@ -1074,6 +1074,32 @@ pub extern "win64" fn win64_heap_free(heap: u64, _flags: u32, mem: *mut u8) -> i
     ok
 }
 
+fn heap_size_inner(state: &RuntimeState, heap: u64, mem: *const u8) -> Option<usize> {
+    if Handle(heap) != Handle::PROCESS_HEAP_HANDLE || mem.is_null() {
+        return None;
+    }
+    let addr = mem.addr();
+    state
+        .heap_blocks
+        .iter()
+        .find(|block| block.ptr.as_ptr().addr() == addr)
+        .map(|block| block.size)
+}
+
+/// win64_heap_size - Mengembalikan ukuran alokasi blok heap proses (`(SIZE_T)-1` jika tidak valid).
+pub(crate) extern "win64" fn win64_heap_size(heap: u64, _flags: u32, mem: *const u8) -> u64 {
+    let size = with_runtime(|state| heap_size_inner(state, heap, mem)).flatten();
+    let result = match size {
+        Some(n) => u64::try_from(n).unwrap_or(u64::MAX),
+        None => {
+            set_current_last_error(Win32Error::ERROR_INVALID_PARAMETER.0);
+            u64::MAX
+        }
+    };
+    trace_named_call("kernel32.dll", "HeapSize", result);
+    result
+}
+
 fn virtual_alloc_inner(
     state: &mut RuntimeState,
     address: *mut u8,
@@ -1231,12 +1257,42 @@ fn virtual_protect_inner(
     };
     let addr_u64 = u64::try_from(address.addr()).unwrap_or(0);
     let mut preview = state.virtual_memory.clone();
-    let Ok((aligned_base, aligned_size, old_prot)) =
-        preview.protect(addr_u64, size, prot_enum)
-    else {
-        set_current_last_error(Win32Error::ERROR_INVALID_PARAMETER.0);
-        return 0;
-    };
+    let (aligned_base, aligned_size, old_prot_flags, update_tracker) =
+        match preview.protect(addr_u64, size, prot_enum) {
+            Ok((base, len, old_prot)) => (base, len, old_prot.to_win32_flags(), true),
+            Err(_) if size > 0 => {
+                // Izinkan VirtualProtect pada halaman image PE termuat (tidak dialokasikan lewat VirtualAlloc).
+                let Some(end_u64) = addr_u64.checked_add(size) else {
+                    set_current_last_error(Win32Error::ERROR_INVALID_PARAMETER.0);
+                    return 0;
+                };
+                let aligned_start = addr_u64 & !0xFFF;
+                let Some(aligned_end) = end_u64.checked_add(0xFFF).map(|v| v & !0xFFF) else {
+                    set_current_last_error(Win32Error::ERROR_INVALID_PARAMETER.0);
+                    return 0;
+                };
+                let aligned_len = aligned_end.saturating_sub(aligned_start);
+                let in_loaded_module = state
+                    .module_loader
+                    .get_module_handle_by_address(VirtualAddress::new(aligned_start))
+                    .is_some()
+                    && state
+                        .module_loader
+                        .get_module_handle_by_address(VirtualAddress::new(
+                            aligned_end.saturating_sub(1),
+                        ))
+                        .is_some();
+                if !in_loaded_module || aligned_len == 0 {
+                    set_current_last_error(Win32Error::ERROR_INVALID_PARAMETER.0);
+                    return 0;
+                }
+                (aligned_start, aligned_len, PAGE_EXECUTE_READWRITE, false)
+            }
+            Err(_) => {
+                set_current_last_error(Win32Error::ERROR_INVALID_PARAMETER.0);
+                return 0;
+            }
+        };
     let (Ok(base_usize), Ok(len_usize)) =
         (usize::try_from(aligned_base), usize::try_from(aligned_size))
     else {
@@ -1252,10 +1308,12 @@ fn virtual_protect_inner(
         set_current_last_error(Win32Error::ERROR_INVALID_PARAMETER.0);
         return 0;
     }
-    state.virtual_memory = preview;
+    if update_tracker {
+        state.virtual_memory = preview;
+    }
     if !old_protect_out.is_null() {
         // SAFETY: Pemanggil Win64 menjamin `old_protect_out` writable bila non-null.
-        unsafe { old_protect_out.write(old_prot.to_win32_flags()) };
+        unsafe { old_protect_out.write(old_prot_flags) };
     }
     1
 }
@@ -4134,6 +4192,77 @@ mod tests {
         assert_eq!(state.virtual_memory.query(base_u64).state, MEM_RESERVE);
         assert_eq!(virtual_free_inner(&mut state, base, 0x1000, MEM_RELEASE), 0);
         assert_eq!(virtual_free_inner(&mut state, base, 0, MEM_RELEASE), 1);
+    }
+
+    #[test]
+    fn win64_api_virtual_protect_allows_loaded_pe_module_page() {
+        let mut state = make_test_state();
+        let Some(page) = NonZeroUsize::new(4096) else {
+            panic!("invalid page size");
+        };
+        let Ok(mapped) = sys_mmap(
+            None,
+            page,
+            PROT_READ | PROT_WRITE,
+            MAP_PRIVATE | MAP_ANONYMOUS,
+            None,
+            0,
+        ) else {
+            panic!("mmap failed");
+        };
+        let base_u64 = u64::try_from(mapped.as_ptr().addr()).unwrap_or(0);
+        // Daftarkan rentang halaman sebagai modul PE termuat sementara (tidak di `virtual_memory`).
+        state.module_loader.register_test_module_range(
+            ModuleHandle(base_u64),
+            VirtualAddress::new(base_u64),
+            4096,
+        );
+        let mut old_prot = 0u32;
+        assert_eq!(
+            virtual_protect_inner(
+                &mut state,
+                mapped.as_ptr(),
+                4096,
+                PAGE_READONLY,
+                core::ptr::from_mut(&mut old_prot),
+            ),
+            1
+        );
+        assert_ne!(old_prot, 0);
+        assert_eq!(
+            virtual_protect_inner(
+                &mut state,
+                mapped.as_ptr(),
+                4096,
+                PAGE_READWRITE,
+                core::ptr::from_mut(&mut old_prot),
+            ),
+            1
+        );
+        let _ = sys_munmap(mapped, page);
+    }
+
+    #[test]
+    fn win64_api_heap_size_returns_real_allocation_size_or_max_on_invalid() {
+        let mut state = make_test_state();
+        let Ok(layout) = Layout::from_size_align(128, 16) else {
+            panic!("invalid layout");
+        };
+        // SAFETY: `layout` memiliki size 128 dan align 16 yang valid.
+        let raw = unsafe { state.allocator.alloc(layout) };
+        let Some(nn) = NonNull::new(raw) else {
+            panic!("alloc failed");
+        };
+        state.heap_blocks.push(HeapBlock { ptr: nn, size: 128 });
+        assert_eq!(
+            heap_size_inner(&state, Handle::PROCESS_HEAP_HANDLE.0, raw),
+            Some(128)
+        );
+        assert_eq!(heap_size_inner(&state, 0, raw), None);
+        assert_eq!(
+            heap_size_inner(&state, Handle::PROCESS_HEAP_HANDLE.0, core::ptr::null()),
+            None
+        );
     }
 
     #[test]

@@ -513,6 +513,7 @@ pub struct ModuleLoader {
     next_trap_index: u32,
     filesystem: HostFilesystem,
     dll_directory: Option<SmallVec<[u8; 256]>>,
+    exe_directory: Option<SmallVec<[u8; 256]>>,
     common_trap_handler: VirtualAddress,
     next_tls_slot: u32,
 }
@@ -538,6 +539,7 @@ impl ModuleLoader {
             next_trap_index: 0,
             filesystem,
             dll_directory: None,
+            exe_directory: None,
             common_trap_handler,
             next_tls_slot: 0,
         }
@@ -546,6 +548,15 @@ impl ModuleLoader {
     /// set_dll_directory - Mengatur direktori pencarian DLL tambahan (`SetDllDirectoryW`).
     pub fn set_dll_directory(&mut self, windows_dir: Option<&str>) {
         self.dll_directory = windows_dir.map(|s| {
+            let mut buf = SmallVec::<[u8; 256]>::new();
+            buf.extend_from_slice(s.as_bytes());
+            buf
+        });
+    }
+
+    /// set_exe_directory - Mengatur direktori induk executable utama untuk pencarian DLL saudara.
+    pub fn set_exe_directory(&mut self, windows_dir: Option<&str>) {
+        self.exe_directory = windows_dir.map(|s| {
             let mut buf = SmallVec::<[u8; 256]>::new();
             buf.extend_from_slice(s.as_bytes());
             buf
@@ -717,6 +728,25 @@ impl ModuleLoader {
     /// Fungsi `no_std` tanpa alokasi heap.
     pub fn get_module_handle_by_address(&self, address: VirtualAddress) -> Option<ModuleHandle> {
         self.modules.find_by_address(address).map(|e| e.handle)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn register_test_module_range(
+        &mut self,
+        handle: ModuleHandle,
+        _base: VirtualAddress,
+        image_size: u32,
+    ) {
+        self.modules.insert(windows_runtime::ModuleEntry {
+            handle,
+            canonical_name: windows_runtime::normalize_ascii_lower("test_mod.dll"),
+            full_path_utf16: SmallVec::new(),
+            image_size,
+            ref_count: 1,
+            tls_slot_index: None,
+            origin: ModuleOrigin::MappedImage,
+            state: ModuleInitState::Attached,
+        });
     }
 
     /// get_module_file_name_w - Mengambil path UTF-16LE modul berdasarkan `handle`.
@@ -913,6 +943,21 @@ impl ModuleLoader {
             return Ok(path);
         }
         if let Some(dir_bytes) = &self.dll_directory
+            && let Ok(dir_str) = core::str::from_utf8(dir_bytes)
+        {
+            let mut joined = SmallVec::<[u8; 256]>::new();
+            joined.extend_from_slice(dir_str.as_bytes());
+            if !joined.ends_with(b"\\") && !joined.ends_with(b"/") {
+                joined.push(b'\\');
+            }
+            joined.extend_from_slice(basename.as_bytes());
+            if let Ok(joined_str) = core::str::from_utf8(&joined)
+                && let Ok(path) = self.filesystem.resolve_existing_path(joined_str)
+            {
+                return Ok(path);
+            }
+        }
+        if let Some(dir_bytes) = &self.exe_directory
             && let Ok(dir_str) = core::str::from_utf8(dir_bytes)
         {
             let mut joined = SmallVec::<[u8; 256]>::new();
@@ -1664,5 +1709,68 @@ mod tests {
             loader.get_proc_address(builtin_handle, SymbolLookup::Ordinal(42)),
             Some(VirtualAddress::new(0x0000_7FFF_0000_0042))
         );
+    }
+
+    #[test]
+    fn module_loader_searches_exe_directory_for_sibling_dll() {
+        let mut pfx_dir = SmallVec::<[u8; 256]>::new();
+        pfx_dir.extend_from_slice(b"/tmp/win64_exe_dir_pfx_");
+        let mut pid = crate::syscall::sys_getpid();
+        let mut digits = [0u8; 16];
+        let mut dlen = 0usize;
+        if pid == 0 {
+            digits[0] = b'0';
+            dlen = 1;
+        } else {
+            while pid > 0 && dlen < digits.len() {
+                digits[dlen] = b'0' + u8::try_from(pid % 10).unwrap_or(0);
+                pid /= 10;
+                dlen += 1;
+            }
+        }
+        for i in (0..dlen).rev() {
+            pfx_dir.push(digits[i]);
+        }
+        let mut game_dir = SmallVec::<[u8; 256]>::new();
+        game_dir.extend_from_slice(b"/tmp/win64_exe_dir_game_");
+        for i in (0..dlen).rev() {
+            game_dir.push(digits[i]);
+        }
+        let mut pfx_nul = pfx_dir.clone();
+        pfx_nul.push(0);
+        let mut game_nul = game_dir.clone();
+        game_nul.push(0);
+        let _ = crate::syscall::sys_mkdirat(
+            crate::syscall::FileDescriptor::AT_FDCWD,
+            &pfx_nul,
+            0o755,
+        );
+        let _ = crate::syscall::sys_mkdirat(
+            crate::syscall::FileDescriptor::AT_FDCWD,
+            &game_nul,
+            0o755,
+        );
+        let mut dll_nul = game_dir.clone();
+        dll_nul.extend_from_slice(b"/sibling_probe.dll\0");
+        if let Ok(fd) = sys_openat(
+            crate::syscall::FileDescriptor::AT_FDCWD,
+            &dll_nul,
+            O_CLOEXEC | crate::syscall::O_WRONLY | crate::syscall::O_CREAT | crate::syscall::O_TRUNC,
+            0o644,
+        ) {
+            let _ = crate::syscall::sys_write(fd, b"DUMMY");
+            let _ = sys_close(fd);
+        }
+
+        let mut map = windows_runtime::path::DriveMap::thin_prefix(&pfx_dir);
+        let _ = map.add_drive(windows_runtime::path::DriveLetter::D, &game_dir);
+        let fs = HostFilesystem::new_with_drives(
+            map,
+            windows_runtime::compat_config::PrefixMode::ThinPrefix,
+        );
+        let mut loader = ModuleLoader::new(fs, VirtualAddress::new(0x0000_7000_0000_0000));
+        loader.set_exe_directory(Some(r"D:\"));
+        let found = loader.resolve_dll_path_with_fallbacks("sibling_probe.dll", "sibling_probe.dll");
+        assert!(found.is_ok(), "expected sibling_probe.dll found in D:\\");
     }
 }

@@ -278,6 +278,11 @@ pub fn load_and_run_executable_with_options(
         });
     let main_display_str = core::str::from_utf8(&main_display_name).unwrap_or("app.exe");
     let mut loader = ModuleLoader::new(filesystem, common_trap);
+    if let Some(pos) = main_display_str.rfind(['\\', '/'])
+        && let Some(dir) = main_display_str.get(..=pos)
+    {
+        loader.set_exe_directory(Some(dir));
+    }
     loader
         .builtins_mut()
         .register("kernel32.dll", BUILTIN_KERNEL32_HANDLE, resolve_kernel32_symbol);

@@ -20,3 +20,9 @@ EXPORTS
     CreateFileMappingW
     MapViewOfFile
     UnmapViewOfFile
+    GetProcessHeap
+    SetThreadAffinityMask
+    SetHandleCount
+    HeapSetInformation
+    GetVersion
+    HeapDestroy

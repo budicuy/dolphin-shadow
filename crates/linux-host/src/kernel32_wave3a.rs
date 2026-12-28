@@ -2695,6 +2695,7 @@ pub fn resolve_kernel32_wave3a_symbol(name: &str) -> Option<VirtualAddress> {
         "HeapSetInformation" => (k32_heap_set_information as *const ()).addr(),
         "GetVersion" => (k32_get_version as *const ()).addr(),
         "HeapDestroy" => (k32_heap_destroy as *const ()).addr(),
+        "HeapSize" => (crate::win64_api::win64_heap_size as *const ()).addr(),
         _ => return crate::kernel32_wave3a_stubs::resolve_kernel32_wave3a_stub(name),
     };
     Some(VirtualAddress::new(u64::try_from(addr).ok()?))

@@ -663,3 +663,75 @@ fn wave_three_b_wintrust_disabled_rejects_catalog_stub() {
     assert_eq!(out.status.code(), Some(30), "stdout:\n{stdout}");
     assert!(stdout.contains("WINTRUST_DISABLED"), "stdout:\n{stdout}");
 }
+
+#[test]
+fn wave_three_c_xinput_and_pointer_lock_fixture_passes_e2e() {
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let wayland_bin = repo_root.join("target/release/win64-wayland-runner");
+    let test_exe = repo_root.join("fixtures/windows-m3/build/wave3c_xinput_pointer_test.exe");
+    if !wayland_bin.is_file() || !test_exe.is_file() {
+        return;
+    }
+    let out = match Command::new(&wayland_bin).arg("run").arg(&test_exe).output() {
+        Ok(o) => o,
+        Err(err) => panic!("failed to run wave3c fixture: {err}"),
+    };
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stdout.contains("PASS: wave3c-complete"),
+        "stdout:\n{stdout}"
+    );
+}
+
+#[test]
+fn wave_three_c_vulkan_builtin_overrides_local_disk_dll() {
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let wayland_bin = repo_root.join("target/release/win64-wayland-runner");
+    let test_exe = repo_root.join("fixtures/windows-m3/build/wave3c_xinput_pointer_test.exe");
+    if !wayland_bin.is_file() || !test_exe.is_file() {
+        return;
+    }
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "win64_w3c_vk_override_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let sys32 = tmp_dir.join("drive_c/windows/system32");
+    if let Err(err) = std::fs::create_dir_all(&sys32) {
+        panic!("mkdir system32: {err}");
+    }
+    // Letakkan berkas non-PE dummy bernama `vulkan-1.dll` baik di samping exe maupun system32.
+    let copied_exe = tmp_dir.join("wave3c_xinput_pointer_test.exe");
+    if let Err(err) = std::fs::copy(&test_exe, &copied_exe) {
+        panic!("copy wave3c exe: {err}");
+    }
+    let _ = std::fs::write(tmp_dir.join("vulkan-1.dll"), b"NOT_A_VALID_PE_FILE");
+    let _ = std::fs::write(sys32.join("vulkan-1.dll"), b"NOT_A_VALID_PE_FILE");
+
+    let out = match Command::new(&wayland_bin)
+        .args(["run", &format!("--prefix={}", tmp_dir.display())])
+        .arg(&copied_exe)
+        .output()
+    {
+        Ok(o) => o,
+        Err(err) => panic!("failed to run wave3c override test: {err}"),
+    };
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stdout.contains("PASS: wave3c-complete"),
+        "stdout:\n{stdout}"
+    );
+}

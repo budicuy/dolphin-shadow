@@ -55,7 +55,6 @@ define_traced_stub!(stub_get_thread_context, "kernel32.dll", "GetThreadContext",
 define_traced_stub!(stub_get_time_format_w, "kernel32.dll", "GetTimeFormatW", StubReturnKind::Win32Error(120));
 define_traced_stub!(stub_global_memory_status, "kernel32.dll", "GlobalMemoryStatus", StubReturnKind::Win32Error(120));
 define_traced_stub!(stub_heap_query_information, "kernel32.dll", "HeapQueryInformation", StubReturnKind::Win32Error(120));
-define_traced_stub!(stub_heap_size, "kernel32.dll", "HeapSize", StubReturnKind::Win32Error(120));
 define_traced_stub!(stub_k32_enum_process_modules, "kernel32.dll", "K32EnumProcessModules", StubReturnKind::Win32Error(120));
 define_traced_stub!(stub_k32_enum_process_modules_ex, "kernel32.dll", "K32EnumProcessModulesEx", StubReturnKind::Win32Error(120));
 define_traced_stub!(stub_k32_get_mapped_file_name_w, "kernel32.dll", "K32GetMappedFileNameW", StubReturnKind::Win32Error(120));
@@ -160,7 +159,6 @@ pub fn resolve_kernel32_wave3a_stub(name: &str) -> Option<VirtualAddress> {
         "GetTimeFormatW" => (stub_get_time_format_w as *const ()).addr(),
         "GlobalMemoryStatus" => (stub_global_memory_status as *const ()).addr(),
         "HeapQueryInformation" => (stub_heap_query_information as *const ()).addr(),
-        "HeapSize" => (stub_heap_size as *const ()).addr(),
         "K32EnumProcessModules" => (stub_k32_enum_process_modules as *const ()).addr(),
         "K32EnumProcessModulesEx" => (stub_k32_enum_process_modules_ex as *const ()).addr(),
         "K32GetMappedFileNameW" => (stub_k32_get_mapped_file_name_w as *const ()).addr(),

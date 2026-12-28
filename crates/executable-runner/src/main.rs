@@ -180,7 +180,7 @@ extern "C" fn runner_main(argc: usize, argv: *const *const u8) -> ! {
                 inspect_executable_with_registry(
                     &bytes,
                     FileDescriptor::STANDARD_OUTPUT,
-                    &SymbolRegistry::wave_three_b(),
+                    &SymbolRegistry::wave_three_c(),
                 )
             })
             .map(|()| 0),
