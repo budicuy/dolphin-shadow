@@ -2,14 +2,42 @@
 //! Resolver filesystem prefix Linux case-insensitive (`C:\...` -> `<prefix>/...`).
 
 use smallvec::SmallVec;
+use windows_runtime::compat_config::PrefixMode;
 use windows_runtime::nt_types::{FileAccessMode, FileCreationDisposition};
-use windows_runtime::path::translate_windows_path;
+use windows_runtime::path::{
+    DriveLetter, DriveMap, host_path_to_windows_path, resolve_windows_path_with_drives,
+};
 
 use crate::HostError;
 use crate::syscall::{
     Errno, FileDescriptor, O_APPEND, O_CLOEXEC, O_CREAT, O_DIRECTORY, O_EXCL, O_RDONLY, O_RDWR,
-    O_TRUNC, O_WRONLY, sys_close, sys_getdents64, sys_mkdirat, sys_openat,
+    O_TRUNC, O_WRONLY, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG, sys_close, sys_getdents64, sys_lstat,
+    sys_mkdirat, sys_openat, sys_symlinkat,
 };
+
+const MAX_FONT_SCAN_DEPTH: usize = 6;
+
+/// DirectoryEntryKind - Jenis entri direktori untuk `FindFirstFile*`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DirectoryEntryKind {
+    /// Berkas reguler.
+    File,
+    /// Direktori.
+    Directory,
+}
+
+/// DirectoryEntryInfo - Metadata ringkas satu entri direktori hasil `list_directory_entries`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DirectoryEntryInfo {
+    /// Nama berkas/folder tanpa path induk.
+    pub name: SmallVec<[u8; 64]>,
+    /// Jenis entri (`File` atau `Directory`).
+    pub kind: DirectoryEntryKind,
+    /// Ukuran berkas dalam byte (`0` untuk direktori).
+    pub size: u64,
+    /// Detik modifikasi terakhir (`st_mtime_sec`).
+    pub mtime_sec: i64,
+}
 
 const DIRENT_HEADER_MIN_SIZE: usize = 19;
 
@@ -96,23 +124,107 @@ fn match_child_case_insensitive(dir_path: &[u8], target_name: &[u8]) -> Option<S
     matched
 }
 
-/// HostFilesystem - Penerjemah path Windows ke filesystem Linux di bawah satu root prefix.
+fn is_supported_font_extension(name: &[u8]) -> bool {
+    if name.len() < 4 {
+        return false;
+    }
+    let ext = &name[name.len() - 4..];
+    ext.eq_ignore_ascii_case(b".ttf")
+        || ext.eq_ignore_ascii_case(b".otf")
+        || ext.eq_ignore_ascii_case(b".ttc")
+}
+
+fn sync_fonts_dir_bounded(src_dir: &[u8], dest_fonts_dir: &[u8], depth: usize) -> usize {
+    if depth > MAX_FONT_SCAN_DEPTH {
+        return 0;
+    }
+    let mut dir_nul = SmallVec::<[u8; 256]>::new();
+    dir_nul.extend_from_slice(src_dir);
+    dir_nul.push(0);
+    let Ok(dir_fd) = sys_openat(
+        FileDescriptor::AT_FDCWD,
+        &dir_nul,
+        O_RDONLY | O_DIRECTORY | O_CLOEXEC,
+        0,
+    ) else {
+        return 0;
+    };
+
+    let mut synced = 0usize;
+    let mut buffer = [0u8; 4096];
+    while let Ok(read_bytes) = sys_getdents64(dir_fd, &mut buffer) {
+        if read_bytes == 0 {
+            break;
+        }
+        let mut cursor = 0usize;
+        while cursor + DIRENT_HEADER_MIN_SIZE <= read_bytes {
+            let reclen = usize::from(u16::from_le_bytes([
+                buffer[cursor + 16],
+                buffer[cursor + 17],
+            ]));
+            if reclen < DIRENT_HEADER_MIN_SIZE || cursor + reclen > read_bytes {
+                break;
+            }
+            let name_start = cursor + DIRENT_HEADER_MIN_SIZE;
+            let name_area = &buffer[name_start..cursor + reclen];
+            let name_len = name_area
+                .iter()
+                .position(|byte| *byte == 0)
+                .unwrap_or(name_area.len());
+            let entry_name = &name_area[..name_len];
+            if entry_name != b"." && entry_name != b".." && !entry_name.is_empty() {
+                let mut child = SmallVec::<[u8; 256]>::new();
+                child.extend_from_slice(src_dir);
+                push_segment(&mut child, entry_name);
+                let child_nul = push_nul(&child);
+                if let Ok(st) = sys_lstat(&child_nul) {
+                    let ftype = st.st_mode & S_IFMT;
+                    // Jangan pernah mengikuti symlink direktori untuk menghindari loop tak hingga.
+                    if ftype == S_IFLNK {
+                        // Lewati symlink agar tidak melingkar.
+                    } else if ftype == S_IFDIR {
+                        synced = synced.saturating_add(sync_fonts_dir_bounded(
+                            &child,
+                            dest_fonts_dir,
+                            depth.saturating_add(1),
+                        ));
+                    } else if ftype == S_IFREG && is_supported_font_extension(entry_name) {
+                        let mut link_path = SmallVec::<[u8; 256]>::new();
+                        link_path.extend_from_slice(dest_fonts_dir);
+                        push_segment(&mut link_path, entry_name);
+                        let link_nul = push_nul(&link_path);
+                        if sys_symlinkat(&child_nul, FileDescriptor::AT_FDCWD, &link_nul).is_ok() {
+                            synced = synced.saturating_add(1);
+                        }
+                    }
+                }
+            }
+            cursor += reclen;
+        }
+    }
+    let _ = sys_close(dir_fd);
+    synced
+}
+
+/// HostFilesystem - Penerjemah path Windows ke filesystem Linux dengan mode dual-prefix.
 #[derive(Clone, Debug)]
 pub struct HostFilesystem {
     prefix_root: SmallVec<[u8; 256]>,
+    drive_map: DriveMap,
+    prefix_mode: PrefixMode,
 }
 
 impl HostFilesystem {
-    /// new - Membuat `HostFilesystem` dengan direktori root `prefix_root` (tanpa `\0` wajib).
+    /// new - Membuat `HostFilesystem` mode legacy M1/M2 (`C:\` langsung ke `prefix_root`, nol efek samping).
     ///
     /// # Parameters
     /// - `prefix_root`: Byte path direktori prefix Linux.
     ///
     /// # Returns
-    /// Instance `HostFilesystem` baru.
+    /// Instance `HostFilesystem` baru dalam mode `PrefixMode::FlatLegacy`.
     ///
     /// # Context
-    /// Menyimpan prefix inline hingga 256 byte.
+    /// Menyimpan prefix inline hingga 256 byte; tidak membuat folder `drive_c/` atau symlink `Fonts/`.
     pub fn new(prefix_root: &[u8]) -> Self {
         let trimmed = prefix_root.strip_suffix(&[0]).unwrap_or(prefix_root);
         let mut root = SmallVec::<[u8; 256]>::new();
@@ -121,42 +233,142 @@ impl HostFilesystem {
         } else {
             root.extend_from_slice(trimmed);
         }
-        Self { prefix_root: root }
+        let drive_map = DriveMap::flat_legacy(&root);
+        Self {
+            prefix_root: root,
+            drive_map,
+            prefix_mode: PrefixMode::FlatLegacy,
+        }
+    }
+
+    /// new_with_drives - Membuat `HostFilesystem` dengan `DriveMap` non-`Z:` dan `PrefixMode` eksplisit.
+    ///
+    /// # Parameters
+    /// - `drive_map`: Peta drive DOS aktif (tanpa `Z:`).
+    /// - `prefix_mode`: `FlatLegacy` atau `ThinPrefix`.
+    ///
+    /// # Returns
+    /// Instance `HostFilesystem` baru.
+    pub fn new_with_drives(drive_map: DriveMap, prefix_mode: PrefixMode) -> Self {
+        let mut root = SmallVec::<[u8; 256]>::new();
+        if let Some(c_map) = drive_map.find_drive(DriveLetter::C) {
+            let c_root = c_map.host_root();
+            if prefix_mode == PrefixMode::ThinPrefix {
+                if let Some(parent) = c_root.strip_suffix(b"/drive_c") {
+                    root.extend_from_slice(if parent.is_empty() { b"/" } else { parent });
+                } else {
+                    root.extend_from_slice(c_root);
+                }
+            } else {
+                root.extend_from_slice(c_root);
+            }
+        } else {
+            root.push(b'.');
+        }
+        Self {
+            prefix_root: root,
+            drive_map,
+            prefix_mode,
+        }
     }
 
     /// prefix_root - Mengembalikan byte path root prefix tanpa byte null akhir.
-    ///
-    /// # Returns
-    /// Slice `&[u8]` direktori root prefix.
-    ///
-    /// # Context
-    /// Fungsi `no_std` murni tanpa alokasi heap.
     pub fn prefix_root(&self) -> &[u8] {
         &self.prefix_root
     }
 
+    /// drive_map - Mengembalikan referensi `DriveMap` aktif.
+    pub fn drive_map(&self) -> &DriveMap {
+        &self.drive_map
+    }
+
+    /// prefix_mode - Mengembalikan mode tata letak prefix aktif.
+    pub fn prefix_mode(&self) -> PrefixMode {
+        self.prefix_mode
+    }
+
+    /// host_path_to_windows_path - Mengonversi path host Linux ke path Windows berdasarkan `DriveMap`.
+    pub fn host_path_to_windows_path(&self, host_path: &[u8]) -> Option<SmallVec<[u8; 256]>> {
+        host_path_to_windows_path(host_path, &self.drive_map)
+    }
+
+    /// initialize_thin_prefix - Membuat struktur folder `drive_c/` dan `dxvk_cache/` hanya pada `ThinPrefix`.
+    ///
+    /// Pada `PrefixMode::FlatLegacy`, fungsi ini langsung mengembalikan `Ok(())` tanpa menyentuh disk.
+    pub fn initialize_thin_prefix(&self) -> Result<(), HostError> {
+        if self.prefix_mode != PrefixMode::ThinPrefix {
+            return Ok(());
+        }
+        let rel_dirs = [
+            b"drive_c".as_slice(),
+            b"drive_c/windows".as_slice(),
+            b"drive_c/windows/system32".as_slice(),
+            b"drive_c/windows/Fonts".as_slice(),
+            b"drive_c/users".as_slice(),
+            b"drive_c/users/player".as_slice(),
+            b"drive_c/users/player/AppData".as_slice(),
+            b"drive_c/users/player/AppData/Local".as_slice(),
+            b"drive_c/users/player/AppData/LocalLow".as_slice(),
+            b"drive_c/users/player/AppData/Roaming".as_slice(),
+            b"dxvk_cache".as_slice(),
+        ];
+        for rel in rel_dirs {
+            let mut full = self.prefix_root.clone();
+            push_segment(&mut full, rel);
+            let nul = push_nul(&full);
+            match sys_mkdirat(FileDescriptor::AT_FDCWD, &nul, 0o755) {
+                Ok(()) | Err(Errno::EEXIST) => {}
+                Err(err) => return Err(HostError::SyscallFailed(err)),
+            }
+        }
+        Ok(())
+    }
+
+    /// sync_system_fonts - Menyinkronkan symlink font `.ttf`/`.otf`/`.ttc` dari folder font sistem Linux.
+    pub fn sync_system_fonts(&self) -> usize {
+        if self.prefix_mode != PrefixMode::ThinPrefix {
+            return 0;
+        }
+        let sources = [
+            b"/usr/share/fonts".as_slice(),
+            b"/usr/local/share/fonts".as_slice(),
+        ];
+        self.sync_system_fonts_from_sources(&sources)
+    }
+
+    /// sync_system_fonts_from_sources - Menyinkronkan symlink berkas font reguler secara terbatas dan aman.
+    ///
+    /// Tidak pernah mengikuti symlink direktori (`sys_lstat`) dan mengabaikan direktori tak terbaca
+    /// maupun target symlink yang sudah ada (`EEXIST`).
+    pub fn sync_system_fonts_from_sources(&self, sources: &[&[u8]]) -> usize {
+        if self.prefix_mode != PrefixMode::ThinPrefix {
+            return 0;
+        }
+        let mut fonts_dest = self.prefix_root.clone();
+        push_segment(&mut fonts_dest, b"drive_c/windows/Fonts");
+        let mut count = 0usize;
+        for src in sources {
+            let mut src_buf = SmallVec::<[u8; 256]>::new();
+            src_buf.extend_from_slice(src.strip_suffix(&[0]).unwrap_or(src));
+            count = count.saturating_add(sync_fonts_dir_bounded(&src_buf, &fonts_dest, 0));
+        }
+        count
+    }
+
     /// resolve_existing_path - Menyelesaikan path Windows ke path Linux null-terminated yang sudah ada.
-    ///
-    /// # Parameters
-    /// - `windows_path`: Path Windows (`C:\...` atau relatif).
-    ///
-    /// # Returns
-    /// `SmallVec<[u8; 256]>` path Linux null-terminated.
-    ///
-    /// # Errors
-    /// Mengembalikan `HostError::SyscallFailed(Errno::ENOENT)` bila path tidak ditemukan
-    /// atau ditolak oleh `translate_windows_path`.
-    ///
-    /// # Context
-    /// Pencarian dilakukan case-insensitive per segmen melalui `getdents64`.
     pub fn resolve_existing_path(
         &self,
         windows_path: &str,
     ) -> Result<SmallVec<[u8; 256]>, HostError> {
-        let parsed = translate_windows_path(windows_path)
+        let parsed = resolve_windows_path_with_drives(windows_path, &self.drive_map)
             .map_err(|_| HostError::SyscallFailed(Errno::ENOENT))?;
-        let mut current = self.prefix_root.clone();
-        for segment in &parsed.segments {
+        let drive_mapping = self
+            .drive_map
+            .find_drive(parsed.drive)
+            .ok_or(HostError::SyscallFailed(Errno::ENOENT))?;
+        let mut current = SmallVec::<[u8; 256]>::new();
+        current.extend_from_slice(drive_mapping.host_root());
+        for segment in &parsed.segments.segments {
             let Some(actual) = match_child_case_insensitive(&current, segment) else {
                 return Err(HostError::SyscallFailed(Errno::ENOENT));
             };
@@ -166,32 +378,21 @@ impl HostFilesystem {
     }
 
     /// resolve_path_for_create - Menyelesaikan path Windows untuk pembuatan file/direktori baru.
-    ///
-    /// Segmen induk dicocokkan case-insensitive; segmen terakhir mempertahankan nama aktual
-    /// bila sudah ada, atau nama asli permintaan bila belum ada.
-    ///
-    /// # Parameters
-    /// - `windows_path`: Path Windows target.
-    ///
-    /// # Returns
-    /// `SmallVec<[u8; 256]>` path Linux null-terminated.
-    ///
-    /// # Errors
-    /// Mengembalikan `HostError::SyscallFailed(Errno::ENOENT)` bila direktori induk tidak ada
-    /// atau path tidak valid.
-    ///
-    /// # Context
-    /// Menjamin tidak ada path traversal keluar dari `prefix_root`.
     pub fn resolve_path_for_create(
         &self,
         windows_path: &str,
     ) -> Result<SmallVec<[u8; 256]>, HostError> {
-        let parsed = translate_windows_path(windows_path)
+        let parsed = resolve_windows_path_with_drives(windows_path, &self.drive_map)
             .map_err(|_| HostError::SyscallFailed(Errno::ENOENT))?;
-        let last_index = parsed.segments.len().saturating_sub(1);
-        let mut current = self.prefix_root.clone();
+        let drive_mapping = self
+            .drive_map
+            .find_drive(parsed.drive)
+            .ok_or(HostError::SyscallFailed(Errno::ENOENT))?;
+        let last_index = parsed.segments.segments.len().saturating_sub(1);
+        let mut current = SmallVec::<[u8; 256]>::new();
+        current.extend_from_slice(drive_mapping.host_root());
 
-        for (index, segment) in parsed.segments.iter().enumerate() {
+        for (index, segment) in parsed.segments.segments.iter().enumerate() {
             if let Some(actual) = match_child_case_insensitive(&current, segment) {
                 push_segment(&mut current, &actual);
             } else if index == last_index {
@@ -201,6 +402,84 @@ impl HostFilesystem {
             }
         }
         Ok(push_nul(&current))
+    }
+
+    /// list_directory_entries - Membaca daftar berkas & subfolder untuk `FindFirstFile*`.
+    pub fn list_directory_entries(
+        &self,
+        windows_dir: &str,
+    ) -> Result<SmallVec<[DirectoryEntryInfo; 32]>, HostError> {
+        let dir_nul = self.resolve_existing_path(windows_dir)?;
+        let dir_bytes = dir_nul.strip_suffix(&[0]).unwrap_or(&dir_nul);
+        let dir_fd = sys_openat(
+            FileDescriptor::AT_FDCWD,
+            &dir_nul,
+            O_RDONLY | O_DIRECTORY | O_CLOEXEC,
+            0,
+        )
+        .map_err(HostError::SyscallFailed)?;
+
+        let mut entries = SmallVec::<[DirectoryEntryInfo; 32]>::new();
+        let mut buffer = [0u8; 4096];
+        while let Ok(read_bytes) = sys_getdents64(dir_fd, &mut buffer) {
+            if read_bytes == 0 {
+                break;
+            }
+            let mut cursor = 0usize;
+            while cursor + DIRENT_HEADER_MIN_SIZE <= read_bytes {
+                let reclen = usize::from(u16::from_le_bytes([
+                    buffer[cursor + 16],
+                    buffer[cursor + 17],
+                ]));
+                if reclen < DIRENT_HEADER_MIN_SIZE || cursor + reclen > read_bytes {
+                    break;
+                }
+                let name_start = cursor + DIRENT_HEADER_MIN_SIZE;
+                let name_area = &buffer[name_start..cursor + reclen];
+                let name_len = name_area
+                    .iter()
+                    .position(|byte| *byte == 0)
+                    .unwrap_or(name_area.len());
+                let entry_name = &name_area[..name_len];
+                if entry_name != b"." && entry_name != b".." && !entry_name.is_empty() {
+                    let mut child_path = SmallVec::<[u8; 256]>::new();
+                    child_path.extend_from_slice(dir_bytes);
+                    push_segment(&mut child_path, entry_name);
+                    let child_nul = push_nul(&child_path);
+                    let (kind, size, mtime_sec) = match sys_lstat(&child_nul) {
+                        Ok(st) => {
+                            let is_dir = (st.st_mode & S_IFMT) == S_IFDIR;
+                            let sz = if is_dir {
+                                0
+                            } else {
+                                u64::try_from(st.st_size.max(0)).unwrap_or(0)
+                            };
+                            (
+                                if is_dir {
+                                    DirectoryEntryKind::Directory
+                                } else {
+                                    DirectoryEntryKind::File
+                                },
+                                sz,
+                                st.st_mtime_sec,
+                            )
+                        }
+                        Err(_) => (DirectoryEntryKind::File, 0, 0),
+                    };
+                    let mut name = SmallVec::<[u8; 64]>::new();
+                    name.extend_from_slice(entry_name);
+                    entries.push(DirectoryEntryInfo {
+                        name,
+                        kind,
+                        size,
+                        mtime_sec,
+                    });
+                }
+                cursor += reclen;
+            }
+        }
+        let _ = sys_close(dir_fd);
+        Ok(entries)
     }
 
     /// open_file - Membuka atau membuat berkas sesuai mode akses dan disposisi Win32.
@@ -379,6 +658,115 @@ mod tests {
         );
         assert_eq!(
             fs.resolve_existing_path(r"D:\file.txt"),
+            Err(HostError::SyscallFailed(Errno::ENOENT))
+        );
+    }
+
+    #[test]
+    fn host_filesystem_flat_legacy_has_zero_side_effects_on_dir() {
+        let pid = crate::syscall::sys_getpid();
+        let mut root = SmallVec::<[u8; 64]>::new();
+        root.extend_from_slice(b"/tmp/win64_flat_legacy_");
+        let mut num_buf = [0u8; 16];
+        let mut n = pid;
+        let mut digits = 0usize;
+        while n > 0 {
+            num_buf[digits] = b'0' + u8::try_from(n % 10).unwrap_or(0);
+            n /= 10;
+            digits += 1;
+        }
+        for i in (0..digits).rev() {
+            root.push(num_buf[i]);
+        }
+        let mut root_nul = root.clone();
+        root_nul.push(0);
+        let _ = sys_mkdirat(FileDescriptor::AT_FDCWD, &root_nul, 0o755);
+
+        let fs = HostFilesystem::new(&root);
+        assert_eq!(fs.initialize_thin_prefix(), Ok(()));
+        let mut drive_c_nul = root.clone();
+        drive_c_nul.extend_from_slice(b"/drive_c\0");
+        assert_eq!(
+            sys_openat(
+                FileDescriptor::AT_FDCWD,
+                &drive_c_nul,
+                O_RDONLY | O_DIRECTORY | O_CLOEXEC,
+                0
+            ),
+            Err(Errno::ENOENT)
+        );
+    }
+
+    #[test]
+    fn host_filesystem_thin_prefix_creates_layout_maps_non_z_and_syncs_fonts_safely() {
+        let pid = crate::syscall::sys_getpid();
+        let mut base = SmallVec::<[u8; 96]>::new();
+        base.extend_from_slice(b"/tmp/win64_thin_pfx_");
+        let mut num_buf = [0u8; 16];
+        let mut n = pid;
+        let mut digits = 0usize;
+        while n > 0 {
+            num_buf[digits] = b'0' + u8::try_from(n % 10).unwrap_or(0);
+            n /= 10;
+            digits += 1;
+        }
+        for i in (0..digits).rev() {
+            base.push(num_buf[i]);
+        }
+        let mut pfx = base.clone();
+        pfx.extend_from_slice(b"_pfx");
+        let mut game = base.clone();
+        game.extend_from_slice(b"_game");
+        let mut font_src = base.clone();
+        font_src.extend_from_slice(b"_fonts");
+
+        for dir in [&pfx, &game, &font_src] {
+            let mut nul = dir.clone();
+            nul.push(0);
+            let _ = sys_mkdirat(FileDescriptor::AT_FDCWD, &nul, 0o755);
+        }
+        // Buat 1 font valid, 1 symlink direktori melingkar, dan 1 berkas game di D:
+        let mut font_file_nul = font_src.clone();
+        font_file_nul.extend_from_slice(b"/demo.ttf\0");
+        if let Ok(fd) = sys_openat(
+            FileDescriptor::AT_FDCWD,
+            &font_file_nul,
+            O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC,
+            0o644,
+        ) {
+            let _ = sys_write(fd, b"TTF");
+            let _ = sys_close(fd);
+        }
+        let mut loop_link_nul = font_src.clone();
+        loop_link_nul.extend_from_slice(b"/loop\0");
+        let _ = crate::syscall::sys_symlinkat(b".\0", FileDescriptor::AT_FDCWD, &loop_link_nul);
+
+        let mut game_file_nul = game.clone();
+        game_file_nul.extend_from_slice(b"/game.dat\0");
+        if let Ok(fd) = sys_openat(
+            FileDescriptor::AT_FDCWD,
+            &game_file_nul,
+            O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC,
+            0o644,
+        ) {
+            let _ = sys_write(fd, b"OK");
+            let _ = sys_close(fd);
+        }
+
+        let mut map = windows_runtime::path::DriveMap::thin_prefix(&pfx);
+        let Ok(drive_d) = windows_runtime::path::DriveLetter::new(b'D') else {
+            panic!("expected valid drive D");
+        };
+        assert_eq!(map.add_drive(drive_d, &game), Ok(()));
+        let fs = HostFilesystem::new_with_drives(map, windows_runtime::compat_config::PrefixMode::ThinPrefix);
+        assert_eq!(fs.initialize_thin_prefix(), Ok(()));
+        let missing_dir = b"/nonexistent_fonts_dir_win64";
+        let synced = fs.sync_system_fonts_from_sources(&[font_src.as_slice(), missing_dir]);
+        assert!(synced >= 1);
+        assert!(fs.resolve_existing_path(r"C:\windows\Fonts\demo.ttf").is_ok());
+        assert!(fs.resolve_existing_path(r"D:\game.dat").is_ok());
+        assert_eq!(
+            fs.resolve_existing_path(r"Z:\etc\passwd"),
             Err(HostError::SyscallFailed(Errno::ENOENT))
         );
     }

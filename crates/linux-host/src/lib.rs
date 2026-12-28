@@ -16,6 +16,7 @@ pub mod sync_primitives;
 pub mod syscall;
 pub mod thread_context;
 pub mod thread_manager;
+pub mod traced_stub;
 pub mod trap_thunk;
 pub mod win64_api;
 
@@ -23,7 +24,7 @@ use portable_executable::PortableExecutableError;
 
 pub use allocator::MmapAllocator;
 pub use crash_handler::{CrashAltStackGuard, install_current_thread_sigaltstack};
-pub use filesystem::HostFilesystem;
+pub use filesystem::{DirectoryEntryInfo, DirectoryEntryKind, HostFilesystem};
 pub use image_loader::{
     BuiltinRegistration, RunnerOptions, SymbolTraceMode, inspect_executable,
     inspect_executable_with_registry, load_and_run_executable, load_and_run_executable_filtered,

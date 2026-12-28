@@ -545,6 +545,17 @@ fn trace_filter_matches_library(library: &str) -> bool {
     csv_buf[..csv_len].split(|&b| b == b',').any(|entry| entry == stem)
 }
 
+/// trace_matches_module - Mengecek apakah filter pelacakan aktif mencakup modul `library`.
+///
+/// # Parameters
+/// - `library`: Nama DLL kanonis (mis. `"wldap32.dll"`).
+///
+/// # Returns
+/// `true` jika pelacakan `[CALL]`/`[STUB]` aktif untuk modul ini.
+pub fn trace_matches_module(library: &str) -> bool {
+    TRACE_ENABLED.load(Ordering::Relaxed) && trace_filter_matches_library(library)
+}
+
 /// trace_named_call - Mencetak baris `[CALL]` ke `stderr` bila `TraceFilter` mengizinkan (lock-free).
 ///
 /// # Parameters

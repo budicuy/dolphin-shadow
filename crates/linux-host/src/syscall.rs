@@ -158,6 +158,11 @@ const SYS_NANOSLEEP: usize = 35;
 const SYS_GETPID: usize = 39;
 const SYS_CLONE: usize = 56;
 const SYS_EXIT: usize = 60;
+const SYS_LSTAT: usize = 6;
+const SYS_DUP2: usize = 33;
+const SYS_FORK: usize = 57;
+const SYS_EXECVE: usize = 59;
+const SYS_WAIT4: usize = 61;
 const SYS_FSYNC: usize = 74;
 const SYS_FTRUNCATE: usize = 77;
 const SYS_SIGALTSTACK: usize = 131;
@@ -170,6 +175,69 @@ const SYS_EXIT_GROUP: usize = 231;
 const SYS_OPENAT: usize = 257;
 const SYS_MKDIRAT: usize = 258;
 const SYS_UNLINKAT: usize = 263;
+const SYS_RENAMEAT: usize = 264;
+const SYS_SYMLINKAT: usize = 266;
+const SYS_READLINKAT: usize = 267;
+const SYS_PIPE2: usize = 293;
+const SYS_GETRANDOM: usize = 318;
+
+/// Flag `unlinkat`: hapus direktori kosong (`AT_REMOVEDIR`).
+pub const AT_REMOVEDIR: i32 = 0x200;
+/// Mask tipe berkas pada `st_mode` (`S_IFMT`).
+pub const S_IFMT: u32 = 0o170000;
+/// Tipe berkas direktori (`S_IFDIR`).
+pub const S_IFDIR: u32 = 0o040000;
+/// Tipe berkas berkas reguler (`S_IFREG`).
+pub const S_IFREG: u32 = 0o100000;
+/// Tipe berkas symlink (`S_IFLNK`).
+pub const S_IFLNK: u32 = 0o120000;
+
+/// StatLayout - Representasi publik `struct stat` Linux x86-64 (144 byte fixed-width).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StatLayout {
+    /// ID perangkat penyimpanan.
+    pub st_dev: u64,
+    /// Nomor inode.
+    pub st_ino: u64,
+    /// Jumlah hard link.
+    pub st_nlink: u64,
+    /// Mode izin dan jenis berkas (`S_IF*`).
+    pub st_mode: u32,
+    /// UID pemilik.
+    pub st_uid: u32,
+    /// GID pemilik.
+    pub st_gid: u32,
+    /// Padding penyelarasan 64-bit.
+    pub padding0: u32,
+    /// ID perangkat khusus.
+    pub st_rdev: u64,
+    /// Ukuran berkas dalam byte.
+    pub st_size: i64,
+    /// Ukuran blok I/O optimal.
+    pub st_blksize: i64,
+    /// Jumlah blok 512-byte teralokasi.
+    pub st_blocks: i64,
+    /// Detik akses terakhir (`atime`).
+    pub st_atime_sec: i64,
+    /// Nanodetik akses terakhir.
+    pub st_atime_nsec: i64,
+    /// Detik modifikasi terakhir (`mtime`).
+    pub st_mtime_sec: i64,
+    /// Nanodetik modifikasi terakhir.
+    pub st_mtime_nsec: i64,
+    /// Detik perubahan status terakhir (`ctime`).
+    pub st_ctime_sec: i64,
+    /// Nanodetik perubahan status terakhir.
+    pub st_ctime_nsec: i64,
+    /// Field cadangan ABI x86-64 Linux.
+    pub reserved: [i64; 3],
+}
+
+const _: () = assert!(core::mem::size_of::<StatLayout>() == 144);
+const _: () = assert!(core::mem::offset_of!(StatLayout, st_mode) == 24);
+const _: () = assert!(core::mem::offset_of!(StatLayout, st_size) == 48);
+const _: () = assert!(core::mem::offset_of!(StatLayout, st_mtime_sec) == 88);
 const CLOCK_REALTIME: i32 = 0;
 const CLOCK_MONOTONIC: i32 = 1;
 const FUTEX_WAIT: i32 = 0;
@@ -1293,6 +1361,189 @@ pub fn sys_exit_group(code: i32) -> ! {
         core::hint::spin_loop();
     }
 }
+
+/// sys_lstat - Membaca metadata berkas atau symlink tanpa mengikuti symlink target.
+///
+/// # Parameters
+/// - `path_nul`: Path Linux null-terminated.
+///
+/// # Returns
+/// `StatLayout` berisi mode, ukuran, dan timestamp.
+///
+/// # Errors
+/// Mengembalikan `Errno` jika path tidak valid atau tidak ditemukan.
+pub fn sys_lstat(path_nul: &[u8]) -> Result<StatLayout, Errno> {
+    if path_nul.last() != Some(&0) {
+        return Err(Errno::EINVAL);
+    }
+    let mut stat = StatLayout::default();
+    // SAFETY: `path_nul` berakhiran null dan `stat` writable 144 byte.
+    let ret = unsafe {
+        syscall2(
+            SYS_LSTAT,
+            path_nul.as_ptr().addr(),
+            core::ptr::from_mut(&mut stat).addr(),
+        )
+    };
+    decode_result(ret).map(|_| stat)
+}
+
+/// sys_symlinkat - Membuat symlink baru `link_path_nul` yang menunjuk `target_nul`.
+pub fn sys_symlinkat(
+    target_nul: &[u8],
+    new_dir_fd: FileDescriptor,
+    link_path_nul: &[u8],
+) -> Result<(), Errno> {
+    if target_nul.last() != Some(&0) || link_path_nul.last() != Some(&0) {
+        return Err(Errno::EINVAL);
+    }
+    // SAFETY: Kedua slice path berakhiran byte null yang valid.
+    let ret = unsafe {
+        syscall3(
+            SYS_SYMLINKAT,
+            target_nul.as_ptr().addr(),
+            usize::from_ne_bytes(i64::from(new_dir_fd.as_raw()).to_ne_bytes()),
+            link_path_nul.as_ptr().addr(),
+        )
+    };
+    decode_result(ret).map(|_| ())
+}
+
+/// sys_readlinkat - Membaca isi target dari sebuah symlink.
+pub fn sys_readlinkat(
+    dir_fd: FileDescriptor,
+    path_nul: &[u8],
+    buf: &mut [u8],
+) -> Result<usize, Errno> {
+    if path_nul.last() != Some(&0) {
+        return Err(Errno::EINVAL);
+    }
+    // SAFETY: `path_nul` null-terminated dan `buf` writable sepanjang `buf.len()`.
+    let ret = unsafe {
+        syscall4(
+            SYS_READLINKAT,
+            usize::from_ne_bytes(i64::from(dir_fd.as_raw()).to_ne_bytes()),
+            path_nul.as_ptr().addr(),
+            buf.as_mut_ptr().addr(),
+            buf.len(),
+        )
+    };
+    decode_result(ret)
+}
+
+/// sys_renameat - Mengganti nama atau memindahkan berkas secara atomik.
+pub fn sys_renameat(
+    old_dir_fd: FileDescriptor,
+    old_path_nul: &[u8],
+    new_dir_fd: FileDescriptor,
+    new_path_nul: &[u8],
+) -> Result<(), Errno> {
+    if old_path_nul.last() != Some(&0) || new_path_nul.last() != Some(&0) {
+        return Err(Errno::EINVAL);
+    }
+    // SAFETY: Kedua slice path null-terminated.
+    let ret = unsafe {
+        syscall4(
+            SYS_RENAMEAT,
+            usize::from_ne_bytes(i64::from(old_dir_fd.as_raw()).to_ne_bytes()),
+            old_path_nul.as_ptr().addr(),
+            usize::from_ne_bytes(i64::from(new_dir_fd.as_raw()).to_ne_bytes()),
+            new_path_nul.as_ptr().addr(),
+        )
+    };
+    decode_result(ret).map(|_| ())
+}
+
+/// sys_getrandom - Mengisi `buf` dengan byte acak kriptografis dari kernel Linux.
+pub fn sys_getrandom(buf: &mut [u8], flags: u32) -> Result<usize, Errno> {
+    // SAFETY: `buf` writable sepanjang `buf.len()`.
+    let ret = unsafe { syscall3(SYS_GETRANDOM, buf.as_mut_ptr().addr(), buf.len(), usize::try_from(flags).unwrap_or(0)) };
+    decode_result(ret)
+}
+
+/// sys_pipe2 - Membuat pasangan pipe `(read_fd, write_fd)` Linux.
+pub fn sys_pipe2(flags: i32) -> Result<(FileDescriptor, FileDescriptor), Errno> {
+    let mut fds = [0i32; 2];
+    // SAFETY: `fds` writable 8 byte sesuai ABI `pipe2`.
+    let ret = unsafe {
+        syscall2(
+            SYS_PIPE2,
+            fds.as_mut_ptr().addr(),
+            usize::from_ne_bytes(i64::from(flags).to_ne_bytes()),
+        )
+    };
+    decode_result(ret)?;
+    Ok((FileDescriptor::from_raw(fds[0]), FileDescriptor::from_raw(fds[1])))
+}
+
+/// sys_dup2 - Menduplikasi `old_fd` ke nomor descriptor tetap `new_fd`.
+pub fn sys_dup2(old_fd: FileDescriptor, new_fd: FileDescriptor) -> Result<FileDescriptor, Errno> {
+    // SAFETY: Syscall `dup2` hanya memanipulasi tabel fd proses aktif.
+    let ret = unsafe {
+        syscall2(
+            SYS_DUP2,
+            usize::from_ne_bytes(i64::from(old_fd.as_raw()).to_ne_bytes()),
+            usize::from_ne_bytes(i64::from(new_fd.as_raw()).to_ne_bytes()),
+        )
+    };
+    let raw = decode_result(ret)?;
+    i32::try_from(raw)
+        .map(FileDescriptor::from_raw)
+        .map_err(|_| Errno::EOVERFLOW)
+}
+
+/// sys_fork - Membuat proses anak Linux (`0` di anak, PID anak di induk).
+///
+/// # Safety
+/// Tidak aman dipanggil jika thread lain memegang lock atau memakai glibc TLS;
+/// wajib langsung memanggil `sys_execve` atau `sys_exit_group` di proses anak.
+pub unsafe fn sys_fork() -> Result<i32, Errno> {
+    // SAFETY: Pemanggil menjamin invarian async-signal-safe sebelum `execve`.
+    let ret = unsafe { syscall1(SYS_FORK, 0) };
+    let raw = decode_result(ret)?;
+    i32::try_from(raw).map_err(|_| Errno::EOVERFLOW)
+}
+
+/// sys_execve - Mengganti image proses aktif dengan executable `path_nul`.
+///
+/// # Safety
+/// `argv` dan `envp` wajib diakhiri pointer null dan menunjuk string C valid.
+pub unsafe fn sys_execve(
+    path_nul: &[u8],
+    argv: *const *const u8,
+    envp: *const *const u8,
+) -> Result<(), Errno> {
+    if path_nul.last() != Some(&0) {
+        return Err(Errno::EINVAL);
+    }
+    // SAFETY: Pemanggil menjamin `argv` dan `envp` null-terminated valid.
+    let ret = unsafe {
+        syscall3(
+            SYS_EXECVE,
+            path_nul.as_ptr().addr(),
+            argv.addr(),
+            envp.addr(),
+        )
+    };
+    decode_result(ret).map(|_| ())
+}
+
+/// sys_wait4 - Menunggu status berakhirnya proses anak `pid`.
+pub fn sys_wait4(pid: i32, status_out: &mut i32, options: i32) -> Result<i32, Errno> {
+    // SAFETY: `status_out` writable 4 byte dan `rusage` null.
+    let ret = unsafe {
+        syscall4(
+            SYS_WAIT4,
+            usize::from_ne_bytes(i64::from(pid).to_ne_bytes()),
+            core::ptr::from_mut(status_out).addr(),
+            usize::from_ne_bytes(i64::from(options).to_ne_bytes()),
+            0,
+        )
+    };
+    let raw = decode_result(ret)?;
+    i32::try_from(raw).map_err(|_| Errno::EOVERFLOW)
+}
+
 
 #[cfg(test)]
 mod tests {

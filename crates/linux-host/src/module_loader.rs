@@ -17,7 +17,7 @@ use smallvec::SmallVec;
 use windows_runtime::MAX_STATIC_TLS_SLOTS;
 use windows_runtime::module_table::{
     BuiltinModuleRegistry, ModuleEntry, ModuleInitState, ModuleOrigin, ModuleTable,
-    normalize_ascii_lower,
+    extract_module_basename, normalize_ascii_lower,
 };
 use windows_runtime::nt_types::ModuleHandle;
 use windows_runtime::symbol_registry::SymbolRegistry;
@@ -512,6 +512,7 @@ pub struct ModuleLoader {
     trap_tables: SmallVec<[TrapTable; 16]>,
     next_trap_index: u32,
     filesystem: HostFilesystem,
+    dll_directory: Option<SmallVec<[u8; 256]>>,
     common_trap_handler: VirtualAddress,
     next_tls_slot: u32,
 }
@@ -536,9 +537,24 @@ impl ModuleLoader {
             trap_tables: SmallVec::new(),
             next_trap_index: 0,
             filesystem,
+            dll_directory: None,
             common_trap_handler,
             next_tls_slot: 0,
         }
+    }
+
+    /// set_dll_directory - Mengatur direktori pencarian DLL tambahan (`SetDllDirectoryW`).
+    pub fn set_dll_directory(&mut self, windows_dir: Option<&str>) {
+        self.dll_directory = windows_dir.map(|s| {
+            let mut buf = SmallVec::<[u8; 256]>::new();
+            buf.extend_from_slice(s.as_bytes());
+            buf
+        });
+    }
+
+    /// filesystem_mut - Mengembalikan referensi mutable ke `HostFilesystem`.
+    pub fn filesystem_mut(&mut self) -> &mut HostFilesystem {
+        &mut self.filesystem
     }
 
     /// find_missing_descriptor - Mencari deskriptor simbol hilang lintas seluruh `TrapTable` modul.
@@ -669,17 +685,18 @@ impl ModuleLoader {
     /// # Context
     /// Fungsi `no_std` tanpa alokasi heap.
     pub fn get_module_handle_by_name(&self, name: &str) -> Option<ModuleHandle> {
-        if let Some(builtin) = self.builtins.find(name) {
+        let basename = extract_module_basename(name);
+        if let Some(builtin) = self.builtins.find(basename) {
             return Some(builtin.handle);
         }
-        let with_ext = ensure_dll_extension(name);
+        let with_ext = ensure_dll_extension(basename);
         if let Ok(ext_str) = core::str::from_utf8(&with_ext)
             && let Some(builtin) = self.builtins.find(ext_str)
         {
             return Some(builtin.handle);
         }
         self.modules
-            .find_by_name(name)
+            .find_by_name(basename)
             .or_else(|| {
                 core::str::from_utf8(&with_ext)
                     .ok()
@@ -891,16 +908,54 @@ impl ModuleLoader {
         Ok(handle)
     }
 
+    fn resolve_dll_path_with_fallbacks(&self, name: &str, basename: &str) -> Result<SmallVec<[u8; 256]>, HostError> {
+        if let Ok(path) = self.filesystem.resolve_existing_path(name) {
+            return Ok(path);
+        }
+        if let Some(dir_bytes) = &self.dll_directory
+            && let Ok(dir_str) = core::str::from_utf8(dir_bytes)
+        {
+            let mut joined = SmallVec::<[u8; 256]>::new();
+            joined.extend_from_slice(dir_str.as_bytes());
+            if !joined.ends_with(b"\\") && !joined.ends_with(b"/") {
+                joined.push(b'\\');
+            }
+            joined.extend_from_slice(basename.as_bytes());
+            if let Ok(joined_str) = core::str::from_utf8(&joined)
+                && let Ok(path) = self.filesystem.resolve_existing_path(joined_str)
+            {
+                return Ok(path);
+            }
+        }
+        if basename != name
+            && let Ok(path) = self.filesystem.resolve_existing_path(basename)
+        {
+            return Ok(path);
+        }
+        let mut sys32 = SmallVec::<[u8; 128]>::new();
+        sys32.extend_from_slice(br"C:\windows\system32\");
+        sys32.extend_from_slice(basename.as_bytes());
+        if let Ok(sys32_str) = core::str::from_utf8(&sys32)
+            && let Ok(path) = self.filesystem.resolve_existing_path(sys32_str)
+        {
+            return Ok(path);
+        }
+        Err(HostError::SyscallFailed(crate::syscall::Errno::ENOENT))
+    }
+
     fn load_library_inner(
         &mut self,
         name: &str,
         thread_context: &mut ThreadContext,
         pending: &mut SmallVec<[PendingModuleCallback; 8]>,
     ) -> Result<ModuleHandle, HostError> {
-        let normalized_bytes = ensure_dll_extension(name);
+        let basename_raw = extract_module_basename(name);
+        let normalized_bytes = ensure_dll_extension(basename_raw);
         let normalized_name = core::str::from_utf8(&normalized_bytes)
             .map_err(|_| HostError::IoError("invalid DLL name encoding"))?;
 
+        // Prioritas mutlak: modul builtin selalu mengungguli berkas `.dll` di disk,
+        // termasuk ketika pemanggil melewati path penuh (`D:\...\vulkan-1.dll`).
         if let Some(builtin) = self.builtins.find(normalized_name) {
             return Ok(builtin.handle);
         }
@@ -909,7 +964,7 @@ impl ModuleLoader {
             return Ok(existing.handle);
         }
 
-        let path_nul = self.filesystem.resolve_existing_path(normalized_name)?;
+        let path_nul = self.resolve_dll_path_with_fallbacks(name, normalized_name)?;
         let bytes = read_file_bytes(&path_nul)?;
         let (handle, entry_rva, callbacks) =
             self.map_and_init_pe(&bytes, normalized_name, true, thread_context, pending)?;
@@ -1049,16 +1104,23 @@ impl ModuleLoader {
             None => (None, SmallVec::new(), Vec::new(), 0),
         };
 
-        let mut win_path = SmallVec::<[u8; 64]>::new();
-        win_path.extend_from_slice(b"C:\\");
-        win_path.extend_from_slice(display_name.as_bytes());
+        let mut win_path = SmallVec::<[u8; 256]>::new();
+        let bytes_display = display_name.as_bytes();
+        if bytes_display.len() >= 2 && bytes_display[1] == b':' {
+            win_path.extend_from_slice(bytes_display);
+        } else {
+            win_path.push(self.filesystem.drive_map().default_drive().as_upper_ascii());
+            win_path.extend_from_slice(b":\\");
+            win_path.extend_from_slice(bytes_display);
+        }
         let win_path_str = core::str::from_utf8(&win_path).unwrap_or(display_name);
+        let canonical_key = extract_module_basename(display_name);
 
         // Daftarkan modul & image ekspor SEBELUM rekursi dependensi agar siklus impor A <-> B
         // tetap dapat meresolusi ekspor A melalui `get_proc_address_inner`.
         self.modules.insert(ModuleEntry {
             handle,
-            canonical_name: normalize_ascii_lower(display_name),
+            canonical_name: normalize_ascii_lower(canonical_key),
             full_path_utf16: utf8_to_utf16le(win_path_str),
             image_size: executable.size_of_image(),
             ref_count: 1,
@@ -1530,6 +1592,77 @@ mod tests {
         assert_eq!(
             loader.lookup_runtime_function_ptr(VirtualAddress::new(handle.0 + 0x110)),
             None
+        );
+    }
+
+    fn probe_ordinal_builtin_resolver(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> {
+        match lookup {
+            SymbolLookup::Ordinal(42) => Some(VirtualAddress::new(0x0000_7FFF_0000_0042)),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn module_loader_builtin_overrides_disk_dll_even_with_full_path_and_resolves_ordinal() {
+        let pid = crate::syscall::sys_getpid();
+        let mut game_dir = SmallVec::<[u8; 96]>::new();
+        game_dir.extend_from_slice(b"/tmp/win64_override_");
+        let mut num_buf = [0u8; 16];
+        let mut n = pid;
+        let mut digits = 0usize;
+        while n > 0 {
+            num_buf[digits] = b'0' + u8::try_from(n % 10).unwrap_or(0);
+            n /= 10;
+            digits += 1;
+        }
+        for i in (0..digits).rev() {
+            game_dir.push(num_buf[i]);
+        }
+        let mut dir_nul = game_dir.clone();
+        dir_nul.push(0);
+        let _ = crate::syscall::sys_mkdirat(
+            crate::syscall::FileDescriptor::AT_FDCWD,
+            &dir_nul,
+            0o755,
+        );
+        let mut decoy_nul = game_dir.clone();
+        decoy_nul.extend_from_slice(b"/probe_override.dll\0");
+        if let Ok(fd) = sys_openat(
+            crate::syscall::FileDescriptor::AT_FDCWD,
+            &decoy_nul,
+            O_CLOEXEC | crate::syscall::O_WRONLY | crate::syscall::O_CREAT | crate::syscall::O_TRUNC,
+            0o644,
+        ) {
+            let _ = crate::syscall::sys_write(fd, b"NOT_A_VALID_PE_DECOY");
+            let _ = sys_close(fd);
+        }
+
+        let mut map = windows_runtime::path::DriveMap::flat_legacy(&game_dir);
+        let Ok(drive_d) = windows_runtime::path::DriveLetter::new(b'D') else {
+            panic!("expected drive D");
+        };
+        let _ = map.add_drive(drive_d, &game_dir);
+        let fs = HostFilesystem::new_with_drives(
+            map,
+            windows_runtime::compat_config::PrefixMode::FlatLegacy,
+        );
+        let mut loader = ModuleLoader::new(fs, VirtualAddress::new(0x0000_7000_0000_0000));
+        let builtin_handle = ModuleHandle(0xFFFF_0000_0000_00FE);
+        loader.builtins_mut().register(
+            "probe_override.dll",
+            builtin_handle,
+            probe_ordinal_builtin_resolver,
+        );
+
+        let mut thread_ctx = match ThreadContext::allocate(1, 0x7FFF_0000, 0x7FFE_0000) {
+            Ok(ctx) => ctx,
+            Err(err) => panic!("expected thread ctx: {err:?}"),
+        };
+        let loaded = loader.load_library(r"D:\probe_override.dll", &mut thread_ctx);
+        assert_eq!(loaded, Ok(builtin_handle));
+        assert_eq!(
+            loader.get_proc_address(builtin_handle, SymbolLookup::Ordinal(42)),
+            Some(VirtualAddress::new(0x0000_7FFF_0000_0042))
         );
     }
 }
