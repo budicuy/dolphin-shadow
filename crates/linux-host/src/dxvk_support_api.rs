@@ -14,6 +14,34 @@ pub const BUILTIN_ADVAPI32_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_
 pub const BUILTIN_SETUPAPI_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0004);
 /// Handle sintetis modul builtin `version.dll`.
 pub const BUILTIN_VERSION_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0005);
+/// Handle sintetis modul builtin `ntdll.dll` (lookup dinamis DXVK).
+pub const BUILTIN_NTDLL_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0009);
+
+static PROCESS_SHUTDOWN_IN_PROGRESS: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+/// set_process_shutdown_in_progress - Menandai fase pelepasan modul saat proses keluar.
+pub fn set_process_shutdown_in_progress(active: bool) {
+    PROCESS_SHUTDOWN_IN_PROGRESS.store(active, Ordering::Release);
+}
+
+extern "win64" fn ntdll_rtl_dll_shutdown_in_progress() -> u8 {
+    let active = u8::from(PROCESS_SHUTDOWN_IN_PROGRESS.load(Ordering::Acquire));
+    trace_named_call("ntdll.dll", "RtlDllShutdownInProgress", u64::from(active));
+    active
+}
+
+/// resolve_ntdll_symbol - Resolver modul builtin minimal `ntdll.dll` untuk query dinamis DXVK.
+pub fn resolve_ntdll_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> {
+    let SymbolLookup::Name(name) = lookup else {
+        return None;
+    };
+    if name == "RtlDllShutdownInProgress" {
+        let addr = (ntdll_rtl_dll_shutdown_in_progress as *const ()).addr();
+        return Some(VirtualAddress::new(u64::try_from(addr).ok()?));
+    }
+    None
+}
 
 const ERROR_SUCCESS: u32 = 0;
 const ERROR_FILE_NOT_FOUND: u32 = 2;
@@ -354,5 +382,22 @@ mod tests {
             ),
             0
         );
+    }
+
+    #[test]
+    fn dxvk_support_api_ntdll_rtl_dll_shutdown_in_progress_reflects_flag() {
+        set_process_shutdown_in_progress(false);
+        let addr = resolve_ntdll_symbol(SymbolLookup::Name("RtlDllShutdownInProgress"));
+        assert!(addr.is_some());
+        assert!(resolve_ntdll_symbol(SymbolLookup::Name("DoesNotExist")).is_none());
+        let ptr = core::ptr::with_exposed_provenance::<()>(
+            usize::try_from(addr.map_or(0, |a| a.as_u64())).unwrap_or(0),
+        );
+        // SAFETY: `resolve_ntdll_symbol` mengembalikan `extern "win64" fn() -> u8`.
+        let f: extern "win64" fn() -> u8 = unsafe { core::mem::transmute(ptr) };
+        assert_eq!(f(), 0);
+        set_process_shutdown_in_progress(true);
+        assert_eq!(f(), 1);
+        set_process_shutdown_in_progress(false);
     }
 }

@@ -13,8 +13,9 @@ use windows_runtime::trace_filter::TraceFilter;
 use crate::HostError;
 use crate::crash_handler::install_crash_handlers;
 use crate::dxvk_support_api::{
-    BUILTIN_ADVAPI32_HANDLE, BUILTIN_SETUPAPI_HANDLE, BUILTIN_VERSION_HANDLE,
-    resolve_advapi32_symbol, resolve_setupapi_symbol, resolve_version_symbol,
+    BUILTIN_ADVAPI32_HANDLE, BUILTIN_NTDLL_HANDLE, BUILTIN_SETUPAPI_HANDLE, BUILTIN_VERSION_HANDLE,
+    resolve_advapi32_symbol, resolve_ntdll_symbol, resolve_setupapi_symbol, resolve_version_symbol,
+    set_process_shutdown_in_progress,
 };
 use crate::filesystem::HostFilesystem;
 use crate::module_loader::ModuleLoader;
@@ -268,6 +269,10 @@ pub fn load_and_run_executable_with_options(
         BUILTIN_VERSION_HANDLE,
         resolve_version_symbol,
     );
+    loader
+        .builtins_mut()
+        .register("ntdll.dll", BUILTIN_NTDLL_HANDLE, resolve_ntdll_symbol);
+    set_process_shutdown_in_progress(false);
     for extra in options.extra_builtins {
         loader
             .builtins_mut()
@@ -318,6 +323,7 @@ pub fn load_and_run_executable_with_options(
     let entry_fn: extern "win64" fn() -> u32 = unsafe { core::mem::transmute(entry_ptr) };
     let exit_code = entry_fn();
 
+    set_process_shutdown_in_progress(true);
     let detach_callbacks = runtime_lock.lock().module_loader.take_detach_callbacks();
     crate::module_loader::execute_pending_callbacks(&detach_callbacks);
     crate::win64_api::run_current_thread_fls_destructors(&mut main_thread_context);

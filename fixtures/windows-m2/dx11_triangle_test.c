@@ -291,12 +291,19 @@ int mainCRTStartup(void) {
         }
     }
 
+    print_str("OK: 30 frames presented\n");
     com_release(ps);
+    print_str("OK: release ps\n");
     com_release(vs);
+    print_str("OK: release vs\n");
     com_release(rtv);
-    com_release(ctx);
-    com_release(device);
+    print_str("OK: release rtv\n");
     com_release(swapchain);
+    print_str("OK: release swapchain\n");
+    com_release(ctx);
+    print_str("OK: release ctx\n");
+    com_release(device);
+    print_str("OK: release device\n");
     DestroyWindow(hwnd);
     print_str("PASS: DX11 triangle rendered 30 frames\n");
     ExitProcess(0);

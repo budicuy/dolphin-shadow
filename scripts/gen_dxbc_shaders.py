@@ -56,16 +56,16 @@ def dxbc_checksum(payload: bytes) -> bytes:
         _md5_compress(state, payload[off : off + 64])
     rem = length - full
     tail = payload[full:]
-    w0 = (length << 3) & 0xFFFFFFFF
-    w15 = ((length >> 2) | 1) & 0xFFFFFFFF
+    w_bits = (length << 3) & 0xFFFFFFFF
+    w_hi = ((length << 1) | 1) & 0xFFFFFFFF
     if rem >= 56:
         block1 = tail + b"\x80" + b"\x00" * (63 - rem)
         _md5_compress(state, block1)
-        block2 = struct.pack("<I", w0) + b"\x00" * 56 + struct.pack("<I", w15)
+        block2 = struct.pack("<I", w_bits) + b"\x00" * 56 + struct.pack("<I", w_hi)
         _md5_compress(state, block2)
     else:
         padded = tail + b"\x80" + b"\x00" * (55 - rem)
-        block = struct.pack("<I", w0) + padded + struct.pack("<I", w15)
+        block = struct.pack("<I", w_bits) + padded + struct.pack("<I", w_hi)
         _md5_compress(state, block)
     return struct.pack("<4I", *state)
 
@@ -160,33 +160,33 @@ def build_vs_triangle_dxbc() -> bytes:
         ],
     )
     # Opcode SM4.0:
-    # dcl_input_sgv=0x64, dcl_output_siv=0x67, dcl_output=0x65, dcl_temps=0x68
-    # ieq=0x25, movc=0x37, ret=0x3E
+    # dcl_input_sgv=0x61, dcl_output_siv=0x67, dcl_output=0x65, dcl_temps=0x68
+    # ieq=0x25, mov=0x36, movc=0x37, ret=0x3E
     swiz_xxxx = 0x00  # (0<<0)|(0<<2)|(0<<4)|(0<<6)
     swiz_xyzw = 0xE4  # (0<<0)|(1<<2)|(2<<4)|(3<<6)
     tokens: list[int] = []
     # dcl_input_sgv v0.x, vertex_id(6)
-    tokens += [op_token(0x64, 4), operand_token(2, 0, 0x1, 1, 1), 0, 6]
+    tokens += [op_token(0x61, 4), operand_token(2, 0, 0x1, 1, 1), 0, 6]
     # dcl_output_siv o0.xyzw, position(1)
     tokens += [op_token(0x67, 4), operand_token(2, 0, 0xF, 2, 1), 0, 1]
     # dcl_output o1.xyzw
     tokens += [op_token(0x65, 3), operand_token(2, 0, 0xF, 2, 1), 1]
-    # dcl_temps 1
-    tokens += [op_token(0x68, 2), 1]
+    # dcl_temps 3 (r0=cmp, r1=pos, r2=color; tidak membaca balik register output o*)
+    tokens += [op_token(0x68, 2), 3]
 
     # ieq r0.x, v0.xxxx, l(0)
     t_ieq0 = [operand_token(2, 0, 0x1, 0, 1), 0, operand_token(2, 2, 0, 1, 1), 0] + imm_scalar_u32(0)
     tokens += [op_token(0x25, 1 + len(t_ieq0))] + t_ieq0
-    # movc o0.xyzw, r0.xxxx, l(-0.6,-0.5,0,1), l(0.6,-0.5,0,1)
+    # movc r1.xyzw, r0.xxxx, l(-0.6,-0.5,0,1), l(0.6,-0.5,0,1)
     t_p0 = (
-        [operand_token(2, 0, 0xF, 2, 1), 0, operand_token(2, 1, swiz_xxxx, 0, 1), 0]
+        [operand_token(2, 0, 0xF, 0, 1), 1, operand_token(2, 1, swiz_xxxx, 0, 1), 0]
         + imm_vec4(-0.6, -0.5, 0.0, 1.0)
         + imm_vec4(0.6, -0.5, 0.0, 1.0)
     )
     tokens += [op_token(0x37, 1 + len(t_p0))] + t_p0
-    # movc o1.xyzw, r0.xxxx, l(1,0.2,0.2,1), l(0.2,1,0.2,1)
+    # movc r2.xyzw, r0.xxxx, l(1,0.2,0.2,1), l(0.2,1,0.2,1)
     t_c0 = (
-        [operand_token(2, 0, 0xF, 2, 1), 1, operand_token(2, 1, swiz_xxxx, 0, 1), 0]
+        [operand_token(2, 0, 0xF, 0, 1), 2, operand_token(2, 1, swiz_xxxx, 0, 1), 0]
         + imm_vec4(1.0, 0.2, 0.2, 1.0)
         + imm_vec4(0.2, 1.0, 0.2, 1.0)
     )
@@ -195,18 +195,18 @@ def build_vs_triangle_dxbc() -> bytes:
     # ieq r0.x, v0.xxxx, l(2)
     t_ieq2 = [operand_token(2, 0, 0x1, 0, 1), 0, operand_token(2, 2, 0, 1, 1), 0] + imm_scalar_u32(2)
     tokens += [op_token(0x25, 1 + len(t_ieq2))] + t_ieq2
-    # movc o0.xyzw, r0.xxxx, l(0.0,0.6,0,1), o0.xyzw
+    # movc o0.xyzw, r0.xxxx, l(0.0,0.6,0,1), r1.xyzw
     t_p2 = (
         [operand_token(2, 0, 0xF, 2, 1), 0, operand_token(2, 1, swiz_xxxx, 0, 1), 0]
         + imm_vec4(0.0, 0.6, 0.0, 1.0)
-        + [operand_token(2, 1, swiz_xyzw, 2, 1), 0]
+        + [operand_token(2, 1, swiz_xyzw, 0, 1), 1]
     )
     tokens += [op_token(0x37, 1 + len(t_p2))] + t_p2
-    # movc o1.xyzw, r0.xxxx, l(0.2,0.4,1,1), o1.xyzw
+    # movc o1.xyzw, r0.xxxx, l(0.2,0.4,1,1), r2.xyzw
     t_c2 = (
         [operand_token(2, 0, 0xF, 2, 1), 1, operand_token(2, 1, swiz_xxxx, 0, 1), 0]
         + imm_vec4(0.2, 0.4, 1.0, 1.0)
-        + [operand_token(2, 1, swiz_xyzw, 2, 1), 1]
+        + [operand_token(2, 1, swiz_xyzw, 0, 1), 2]
     )
     tokens += [op_token(0x37, 1 + len(t_c2))] + t_c2
     # ret
