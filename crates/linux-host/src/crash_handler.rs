@@ -7,7 +7,7 @@ use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering}
 use crate::HostError;
 use crate::syscall::{
     FileDescriptor, MAP_ANONYMOUS, MAP_PRIVATE, PROT_READ, PROT_WRITE, SA_ONSTACK, SA_RESTORER,
-    SA_SIGINFO, SigAction, SigAltStack, sys_exit_group, sys_mmap, sys_rt_sigaction,
+    SA_SIGINFO, SigAction, SigAltStack, sys_exit_group, sys_mmap, sys_munmap, sys_rt_sigaction,
     sys_sigaltstack, sys_write,
 };
 
@@ -318,6 +318,75 @@ pub fn install_crash_handlers() -> Result<(), HostError> {
     Ok(())
 }
 
+/// CrashAltStackGuard - Guard RAII untuk `sigaltstack` 64 KiB milik satu thread sekunder.
+pub struct CrashAltStackGuard {
+    stack_ptr: core::ptr::NonNull<u8>,
+    stack_len: NonZeroUsize,
+    previous_stack: SigAltStack,
+    active: bool,
+}
+
+impl CrashAltStackGuard {
+    /// disarm - Melepas kepemilikan guard tanpa memanggil `sigaltstack` maupun `munmap`.
+    ///
+    /// # Context
+    /// Dipanggil pada jalur exit `clone()` bila proses segera mengakhiri thread.
+    pub fn disarm(mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for CrashAltStackGuard {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        // SAFETY: Mengembalikan `sigaltstack` sebelumnya sebelum me-`munmap` stack milik guard.
+        let _ = unsafe { sys_sigaltstack(&self.previous_stack, core::ptr::null_mut()) };
+        let _ = sys_munmap(self.stack_ptr, self.stack_len);
+    }
+}
+
+/// install_current_thread_sigaltstack - Memasang `sigaltstack` 64 KiB untuk thread aktif.
+///
+/// # Returns
+/// `CrashAltStackGuard` yang memulihkan `sigaltstack` lama dan melepas halaman saat `drop`.
+///
+/// # Errors
+/// Mengembalikan `HostError::SyscallFailed` jika `mmap` atau `sigaltstack` gagal.
+pub fn install_current_thread_sigaltstack() -> Result<CrashAltStackGuard, HostError> {
+    let Some(stack_len) = NonZeroUsize::new(CRASH_STACK_SIZE) else {
+        return Err(HostError::IoError("invalid crash stack size"));
+    };
+    let stack_ptr = sys_mmap(
+        None,
+        stack_len,
+        PROT_READ | PROT_WRITE,
+        MAP_PRIVATE | MAP_ANONYMOUS,
+        None,
+        0,
+    )
+    .map_err(HostError::SyscallFailed)?;
+    let alt = SigAltStack {
+        ss_sp: u64::try_from(stack_ptr.as_ptr().addr()).unwrap_or(0),
+        ss_flags: 0,
+        padding0: 0,
+        ss_size: u64::try_from(CRASH_STACK_SIZE).unwrap_or(0),
+    };
+    let mut previous_stack = SigAltStack::default();
+    // SAFETY: `stack_ptr` baru dipetakan sepanjang `CRASH_STACK_SIZE` dan disimpan dalam guard RAII.
+    if let Err(err) = unsafe { sys_sigaltstack(&alt, &mut previous_stack) } {
+        let _ = sys_munmap(stack_ptr, stack_len);
+        return Err(HostError::SyscallFailed(err));
+    }
+    Ok(CrashAltStackGuard {
+        stack_ptr,
+        stack_len,
+        previous_stack,
+        active: true,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -341,5 +410,12 @@ mod tests {
     #[test]
     fn crash_handler_install_and_sigaltstack_succeeds() {
         assert_eq!(install_crash_handlers(), Ok(()));
+    }
+
+    #[test]
+    fn crash_handler_per_thread_altstack_install_and_drop_succeeds() {
+        let guard = install_current_thread_sigaltstack();
+        assert!(guard.is_ok());
+        drop(guard);
     }
 }

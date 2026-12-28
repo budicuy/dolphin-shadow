@@ -42,14 +42,12 @@ use crate::sync_primitives::{
 use crate::syscall::{
     Errno, FileDescriptor, MAP_ANONYMOUS, MAP_PRIVATE, PROT_EXEC, PROT_NONE, PROT_READ, PROT_WRITE,
     SEEK_CUR, SEEK_END, SEEK_SET, sys_clock_gettime_monotonic_ns, sys_clock_gettime_realtime_ns,
-    sys_close, sys_dup, sys_exit_group, sys_exit_thread, sys_fstat_size, sys_fsync, sys_getpid,
+    sys_close, sys_dup, sys_exit_group, sys_fstat_size, sys_fsync, sys_getpid,
     sys_gettid, sys_lseek, sys_mmap, sys_mprotect, sys_munmap, sys_nanosleep, sys_read,
     sys_sched_yield, sys_unlinkat, sys_write,
 };
 use crate::thread_context::{FlsCallbackFn, ThreadContext};
-use crate::thread_manager::{
-    GuestThreadStart, ThreadControlBlock, ThreadManager, spawn_guest_thread,
-};
+use crate::thread_manager::{GuestThreadStart, ThreadControlBlock, ThreadManager};
 use crate::trap_thunk::TrapTable;
 
 const FILE_TYPE_UNKNOWN: u32 = 0x0000;
@@ -189,6 +187,7 @@ pub struct RuntimeState {
     main_module: ModuleHandle,
     peb_image_base: u64,
     trace_mode: SymbolTraceMode,
+    thread_spawner: Option<&'static dyn crate::thread_manager::ThreadSpawner>,
     heap_blocks: SmallVec<[HeapBlock; 32]>,
     pub(crate) virtual_memory: VirtualMemoryTracker,
     pub(crate) thread_manager: ThreadManager,
@@ -229,6 +228,7 @@ impl RuntimeState {
             main_module: ModuleHandle(0),
             peb_image_base,
             trace_mode,
+            thread_spawner: None,
             heap_blocks: SmallVec::new(),
             virtual_memory: VirtualMemoryTracker::new(),
             thread_manager: ThreadManager::new(),
@@ -260,6 +260,20 @@ impl RuntimeState {
     /// Dipanggil tepat setelah executable utama dipetakan oleh `ModuleLoader`.
     pub fn set_main_module(&mut self, handle: ModuleHandle) {
         self.main_module = handle;
+    }
+
+    /// set_thread_spawner - Mengonfigurasi backend pembuatan thread OS aktif.
+    ///
+    /// # Parameters
+    /// - `spawner`: Referensi statis ke implementasi `ThreadSpawner` (mis. `PosixThreadSpawner`).
+    ///
+    /// # Context
+    /// Jika `None`, `CreateThread` memakai `RAW_CLONE_SPAWNER`.
+    pub fn set_thread_spawner(
+        &mut self,
+        spawner: Option<&'static dyn crate::thread_manager::ThreadSpawner>,
+    ) {
+        self.thread_spawner = spawner;
     }
 
     /// trap_table - Mengembalikan referensi immutable ke `TrapTable`.
@@ -447,6 +461,14 @@ fn with_current_thread<R>(f: impl FnOnce(&mut ThreadContext) -> R) -> Option<R> 
     Some(f(ctx))
 }
 
+/// set_last_error_code - Menetapkan nilai `LastError` thread aktif (wrapper publik lintas crate).
+///
+/// # Parameters
+/// - `code`: Kode error Win32.
+pub fn set_last_error_code(code: u32) {
+    set_current_last_error(code);
+}
+
 pub(crate) fn set_current_last_error(code: u32) {
     let _ = with_current_thread(|ctx| ctx.set_last_error(code));
 }
@@ -526,7 +548,13 @@ fn trace_filter_matches_library(library: &str) -> bool {
 ///
 /// # Context
 /// Aman dipanggil dari thread mana pun tanpa memegang `FutexLock<RuntimeState>`.
-pub(crate) fn trace_named_call(library: &str, name: &str, result_hex: u64) {
+/// trace_named_call - Mencetak jejak `[CALL]` sesuai kebijakan `TRACE_FILTER` aktif.
+///
+/// # Parameters
+/// - `library`: Nama DLL kanonis (mis. `"user32.dll"`).
+/// - `name`: Nama fungsi Win64.
+/// - `result_hex`: Nilai kembali 64-bit yang ditampilkan dalam heksadesimal.
+pub fn trace_named_call(library: &str, name: &str, result_hex: u64) {
     if !TRACE_ENABLED.load(Ordering::Relaxed) {
         return;
     }
@@ -2382,7 +2410,15 @@ fn snapshot_thread_callbacks(reason: DllCallReason) -> SmallVec<[PendingModuleCa
     with_runtime(|state| state.module_loader.take_thread_callbacks(reason)).unwrap_or_default()
 }
 
-extern "C" fn guest_thread_exit_hook(exit_code: u32) -> ! {
+/// finalize_thread_exit_without_os_exit - Membersihkan state thread sekunder tanpa keluar OS.
+///
+/// # Parameters
+/// - `exit_code`: Exit code 32-bit thread Win64.
+///
+/// # Returns
+/// `true` jika thread adalah thread sekunder dan state telah dilepas;
+/// `false` jika dipanggil dari main thread (yang tidak memiliki `ThreadControlBlock`).
+pub fn finalize_thread_exit_without_os_exit(exit_code: u32) -> bool {
     let detach_cbs = snapshot_thread_callbacks(DllCallReason::ThreadDetach);
     crate::module_loader::execute_pending_callbacks(&detach_cbs);
     let _ = with_current_thread(run_current_thread_fls_destructors);
@@ -2405,7 +2441,7 @@ extern "C" fn guest_thread_exit_hook(exit_code: u32) -> ! {
         // SAFETY: Melepas referensi milik thread tanpa me-`munmap` stack yang masih dipakai.
         unsafe { ThreadControlBlock::release_raw(cb, false) };
         if let Some(ctx_ptr) = ctx_ptr_opt {
-            // SAFETY: Child `ThreadContext` dialokasikan via `MmapAllocator` di `spawn_guest_thread`.
+            // SAFETY: Child `ThreadContext` dialokasikan via `MmapAllocator`.
             unsafe {
                 (*ctx_ptr).clear_host_context_ptr();
                 (*ctx_ptr).reset_gs();
@@ -2416,9 +2452,18 @@ extern "C" fn guest_thread_exit_hook(exit_code: u32) -> ! {
                 }
             }
         }
-        sys_exit_thread(0);
+        return true;
     }
+    false
+}
 
+extern "C" fn guest_thread_exit_hook(exit_code: u32) -> ! {
+    let spawner = with_runtime(|state| state.thread_spawner)
+        .flatten()
+        .unwrap_or(&crate::thread_manager::RAW_CLONE_SPAWNER);
+    if finalize_thread_exit_without_os_exit(exit_code) {
+        spawner.exit_current_thread(exit_code);
+    }
     // Jika main thread memanggil `ExitThread`, akhiri proses dengan rapi.
     win64_exit_process(exit_code);
 }
@@ -2447,27 +2492,30 @@ extern "win64" fn win64_create_thread(
             .ntsync
             .create_event(EventResetMode::Manual, InitialEventState::Nonsignaled)
             .ok()?;
-        Some((peb_base, tls_templates, obj_id, done_event))
+        let spawner = state
+            .thread_spawner
+            .unwrap_or(&crate::thread_manager::RAW_CLONE_SPAWNER);
+        Some((peb_base, tls_templates, obj_id, done_event, spawner))
     })
     .flatten();
-    let Some((peb_base, tls_templates, obj_id, done_event)) = setup else {
+    let Some((peb_base, tls_templates, obj_id, done_event, spawner)) = setup else {
         set_current_last_error(Win32Error::ERROR_NOT_ENOUGH_MEMORY.0);
         trace_named_call("kernel32.dll", "CreateThread", 0);
         return 0;
     };
 
     let req_stack = usize::try_from(stack_size).unwrap_or(0);
-    let spawned = spawn_guest_thread(
-        obj_id,
+    let spawned = spawner.spawn(crate::thread_manager::ThreadLaunchRequest {
+        id: obj_id,
         done_event,
-        peb_base,
+        peb_image_base: peb_base,
         tls_templates,
-        req_stack,
+        stack_size_bytes: req_stack,
         start_routine,
         parameter,
-        snapshot_thread_callbacks,
-        guest_thread_exit_hook,
-    );
+        callbacks_provider: snapshot_thread_callbacks,
+        exit_hook: guest_thread_exit_hook,
+    });
     let (cb, tid) = match spawned {
         Ok(pair) => pair,
         Err(_) => {

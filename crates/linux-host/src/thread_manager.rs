@@ -7,7 +7,7 @@ use alloc::vec::Vec;
 use core::alloc::{GlobalAlloc, Layout};
 use core::num::NonZeroUsize;
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
 use smallvec::SmallVec;
 use windows_runtime::nt_types::{ThreadId, ThreadObjectId};
 use windows_runtime::ntsync::NtSyncObjectId;
@@ -38,6 +38,94 @@ pub type ThreadCallbackProvider = fn(DllCallReason) -> SmallVec<[PendingModuleCa
 /// Hook keluar thread aktif yang membersihkan `TEB`/`FLS`/`done_event` lalu memanggil `sys_exit_thread`.
 pub type ThreadExitHook = extern "C" fn(u32) -> !;
 
+/// Signature callback join OS untuk thread eksternal (`pthread_join`).
+pub type ThreadJoinFn = unsafe extern "C" fn(*mut u8);
+
+/// SpawnedThreadHandle - Pasangan handle OS dan fungsi join opsional.
+#[derive(Clone, Copy, Debug)]
+pub struct SpawnedThreadHandle {
+    /// Handle thread milik backend OS (mis. `pthread_t` ter-cast).
+    pub os_handle: *mut u8,
+    /// Fungsi join opsional yang dipanggil tepat sekali sebelum resource dilepas.
+    pub join_fn: Option<ThreadJoinFn>,
+}
+
+/// ThreadLaunchRequest - Seluruh parameter pembuatan thread guest lintas backend OS.
+pub struct ThreadLaunchRequest {
+    /// Identifikator slot internal `ThreadManager`.
+    pub id: ThreadObjectId,
+    /// Event manual-reset `/dev/ntsync` penanda selesai thread.
+    pub done_event: NtSyncObjectId,
+    /// Alamat basis executable utama.
+    pub peb_image_base: u64,
+    /// Snapshot seluruh template Static TLS modul aktif.
+    pub tls_templates: Vec<StaticTlsTemplate>,
+    /// Ukuran stack yang diminta (`0` memakai default `1 MiB`).
+    pub stack_size_bytes: usize,
+    /// Entry point `LPTHREAD_START_ROUTINE`.
+    pub start_routine: GuestThreadStart,
+    /// Argumen pointer mentah ke `start_routine`.
+    pub parameter: *mut u8,
+    /// Penyedia snapshot callback `THREAD_ATTACH`/`THREAD_DETACH`.
+    pub callbacks_provider: ThreadCallbackProvider,
+    /// Hook pembersihan dan keluar thread.
+    pub exit_hook: ThreadExitHook,
+}
+
+/// ThreadSpawner - Trait pluggable pembuat thread OS (`clone()` vs `pthread_create`).
+pub trait ThreadSpawner: Send + Sync {
+    /// spawn - Membuat thread OS baru dan memasang `ThreadContext` + TLS.
+    ///
+    /// # Parameters
+    /// - `request`: Spesifikasi thread guest.
+    ///
+    /// # Returns
+    /// Pasangan `(NonNull<ThreadControlBlock>, ThreadId)` dengan `ref_count == 2`.
+    ///
+    /// # Errors
+    /// Mengembalikan `HostError` bila pembuatan stack, TLS, atau thread OS gagal.
+    fn spawn(
+        &self,
+        request: ThreadLaunchRequest,
+    ) -> Result<(NonNull<ThreadControlBlock>, ThreadId), HostError>;
+
+    /// exit_current_thread - Mengakhiri thread OS aktif setelah state guest dibersihkan.
+    ///
+    /// # Parameters
+    /// - `code`: Exit code 32-bit thread Win64.
+    fn exit_current_thread(&self, code: u32) -> !;
+}
+
+/// RawCloneSpawner - Implementasi default berbasis raw Linux `clone()` tanpa `libc`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RawCloneSpawner;
+
+/// Instance statis `RawCloneSpawner` untuk runner statis `#![no_std]`.
+pub static RAW_CLONE_SPAWNER: RawCloneSpawner = RawCloneSpawner;
+
+impl ThreadSpawner for RawCloneSpawner {
+    fn spawn(
+        &self,
+        request: ThreadLaunchRequest,
+    ) -> Result<(NonNull<ThreadControlBlock>, ThreadId), HostError> {
+        spawn_guest_thread(
+            request.id,
+            request.done_event,
+            request.peb_image_base,
+            request.tls_templates,
+            request.stack_size_bytes,
+            request.start_routine,
+            request.parameter,
+            request.callbacks_provider,
+            request.exit_hook,
+        )
+    }
+
+    fn exit_current_thread(&self, _code: u32) -> ! {
+        crate::syscall::sys_exit_thread(0);
+    }
+}
+
 /// ThreadControlBlock - Metadata bersama ref-counted untuk satu thread guest.
 pub struct ThreadControlBlock {
     id: ThreadObjectId,
@@ -45,8 +133,10 @@ pub struct ThreadControlBlock {
     exit_code: AtomicU32,
     done_event: NtSyncObjectId,
     child_tid_futex: AtomicU32,
-    stack_base: NonNull<u8>,
-    stack_total_len: NonZeroUsize,
+    stack_base: Option<NonNull<u8>>,
+    stack_total_len: Option<NonZeroUsize>,
+    join_handle: AtomicPtr<u8>,
+    join_fn_addr: AtomicUsize,
     ref_count: AtomicU32,
     has_exited: AtomicBool,
 }
@@ -142,7 +232,73 @@ impl ThreadControlBlock {
         self.has_exited.load(Ordering::Acquire)
     }
 
-    /// wait_for_exit - Menunggu kernel men-nol-kan `CLONE_CHILD_CLEARTID` (thread benar-benar keluar).
+    /// new_for_external - Membuat `ThreadControlBlock` untuk backend OS pemilik stack (mis. `pthread`).
+    ///
+    /// # Parameters
+    /// - `id`: `ThreadObjectId` baru dari `ThreadManager::allocate_id`.
+    /// - `done_event`: Event `/dev/ntsync` manual-reset penanda selesai.
+    ///
+    /// # Returns
+    /// Pointer unik `NonNull<ThreadControlBlock>` dengan `ref_count == 2`.
+    ///
+    /// # Errors
+    /// Mengembalikan `HostError::IoError` bila alokasi gagal.
+    pub fn new_for_external(
+        id: ThreadObjectId,
+        done_event: NtSyncObjectId,
+    ) -> Result<NonNull<Self>, HostError> {
+        let allocator = MmapAllocator::new();
+        let cb_layout = Layout::new::<Self>()
+            .align_to(16)
+            .map_err(|_| HostError::IoError("invalid ThreadControlBlock layout"))?;
+        // SAFETY: `cb_layout` valid dan non-nol.
+        let cb_raw = unsafe { allocator.alloc(cb_layout) };
+        let Some(control_block) = NonNull::new(cb_raw.cast::<Self>()) else {
+            return Err(HostError::IoError("failed to allocate ThreadControlBlock"));
+        };
+        // SAFETY: `control_block` baru dialokasikan dan unik.
+        unsafe {
+            control_block.as_ptr().write(Self {
+                id,
+                tid: AtomicU32::new(0),
+                exit_code: AtomicU32::new(STILL_ACTIVE),
+                done_event,
+                child_tid_futex: AtomicU32::new(0),
+                stack_base: None,
+                stack_total_len: None,
+                join_handle: AtomicPtr::new(core::ptr::null_mut()),
+                join_fn_addr: AtomicUsize::new(0),
+                ref_count: AtomicU32::new(2),
+                has_exited: AtomicBool::new(false),
+            });
+        }
+        Ok(control_block)
+    }
+
+    /// set_join_handle - Mendaftarkan `os_handle` dan `join_fn` yang dipanggil tepat sekali.
+    ///
+    /// # Parameters
+    /// - `os_handle`: Handle opaque OS (mis. `pthread_t`).
+    /// - `join_fn`: Callback `unsafe extern "C" fn(*mut u8)`.
+    pub fn set_join_handle(&self, os_handle: *mut u8, join_fn: ThreadJoinFn) {
+        self.join_handle.store(os_handle, Ordering::Release);
+        self.join_fn_addr.store(join_fn as usize, Ordering::Release);
+    }
+
+    fn run_join_if_needed(&self) -> bool {
+        let fn_addr = self.join_fn_addr.swap(0, Ordering::AcqRel);
+        if fn_addr == 0 {
+            return false;
+        }
+        let handle = self.join_handle.swap(core::ptr::null_mut(), Ordering::AcqRel);
+        // SAFETY: `fn_addr` hanya diisi melalui `set_join_handle` dengan tipe `ThreadJoinFn`.
+        let join_fn: ThreadJoinFn = unsafe { core::mem::transmute(fn_addr) };
+        // SAFETY: Kontrak `set_join_handle` menjamin `handle` valid untuk satu panggilan `join_fn`.
+        unsafe { join_fn(handle) };
+        true
+    }
+
+    /// wait_for_exit - Menunggu thread benar-benar keluar (`join_fn` atau `CLONE_CHILD_CLEARTID`).
     ///
     /// # Parameters
     /// - `cb`: Pointer valid ke `ThreadControlBlock`.
@@ -150,8 +306,11 @@ impl ThreadControlBlock {
     /// # Safety
     /// Pemanggil wajib memegang referensi hidup ke `cb` dan tidak memanggil dari thread milik `cb` sendiri.
     pub unsafe fn wait_for_exit(cb: NonNull<Self>) {
-        // SAFETY: Kontrak fungsi menjamin `cb` tetap hidup selama loop tunggu cleartid.
+        // SAFETY: Kontrak fungsi menjamin `cb` tetap hidup selama proses tunggu.
         let block = unsafe { cb.as_ref() };
+        if block.run_join_if_needed() {
+            return;
+        }
         loop {
             let val = block.child_tid_futex.load(Ordering::Acquire);
             if val == 0 {
@@ -161,12 +320,12 @@ impl ThreadControlBlock {
         }
     }
 
-    /// release_raw - Menurunkan `ref_count` dan menunggu cleartid sebelum melepas stack/memory.
+    /// release_raw - Menurunkan `ref_count` dan menunggu thread keluar sebelum melepas resource.
     ///
     /// # Parameters
     /// - `cb`: Pointer unik dari `ThreadControlBlock` yang valid.
-    /// - `wait_for_exit`: `true` bila dipanggil dari thread lain (aman menunggu cleartid & `munmap`),
-    ///   `false` bila dipanggil oleh thread itu sendiri tepat sebelum `sys_exit_thread`.
+    /// - `wait_for_exit`: `true` bila dipanggil dari thread lain (aman menunggu join/cleartid & `munmap`),
+    ///   `false` bila dipanggil oleh thread itu sendiri tepat sebelum keluar OS.
     ///
     /// # Safety
     /// Pemanggil menjamin `cb` dialokasikan via `MmapAllocator` dan setiap panggilan cocok dengan satu `retain`.
@@ -179,14 +338,20 @@ impl ThreadControlBlock {
         if wait_for_exit {
             // SAFETY: `cb` sekarang dimiliki eksklusif (`ref_count == 0`).
             let block = unsafe { cb.as_ref() };
-            loop {
-                let val = block.child_tid_futex.load(Ordering::Acquire);
-                if val == 0 {
-                    break;
+            if !block.run_join_if_needed() {
+                loop {
+                    let val = block.child_tid_futex.load(Ordering::Acquire);
+                    if val == 0 {
+                        break;
+                    }
+                    let _ = sys_futex_wait_cleartid(&block.child_tid_futex, val, None);
                 }
-                let _ = sys_futex_wait_cleartid(&block.child_tid_futex, val, None);
             }
-            let _ = sys_munmap(block.stack_base, block.stack_total_len);
+            if let (Some(stack_base), Some(stack_total_len)) =
+                (block.stack_base, block.stack_total_len)
+            {
+                let _ = sys_munmap(stack_base, stack_total_len);
+            }
             if let Ok(fd) = i32::try_from(block.done_event.0) {
                 let _ = sys_close(crate::syscall::FileDescriptor::from_raw(fd));
             }
@@ -328,6 +493,136 @@ struct ChildBootstrap {
     exit_hook: ThreadExitHook,
 }
 
+/// prepare_child_bootstrap - Menyiapkan `ThreadContext`, Static TLS, dan bootstrap thread eksternal.
+///
+/// # Parameters
+/// - `request`: Spesifikasi thread guest.
+/// - `control_block`: `ThreadControlBlock` yang sudah dialokasikan untuk thread ini.
+/// - `stack_top`: Batas atas stack thread untuk `TEB.StackBase`.
+/// - `stack_limit`: Batas bawah stack thread untuk `TEB.StackLimit`.
+///
+/// # Returns
+/// Pointer opaque `ChildBootstrap` yang dikonsumsi oleh `run_child_bootstrap_and_return`.
+///
+/// # Errors
+/// Mengembalikan `HostError` jika alokasi `ThreadContext`, TLS, atau bootstrap gagal.
+pub fn prepare_child_bootstrap(
+    request: &ThreadLaunchRequest,
+    control_block: NonNull<ThreadControlBlock>,
+    stack_top: u64,
+    stack_limit: u64,
+) -> Result<NonNull<u8>, HostError> {
+    let mut thread_context =
+        ThreadContext::allocate(request.peb_image_base, stack_top, stack_limit)?;
+    for tpl in &request.tls_templates {
+        thread_context.allocate_static_tls_block(tpl.slot, &tpl.data, tpl.zero_fill)?;
+    }
+
+    let allocator = MmapAllocator::new();
+    let ctx_layout = Layout::new::<ThreadContext>()
+        .align_to(16)
+        .map_err(|_| HostError::IoError("invalid ThreadContext layout"))?;
+    // SAFETY: `ctx_layout` valid dan non-nol.
+    let ctx_raw = unsafe { allocator.alloc(ctx_layout) };
+    let Some(thread_context_ptr) = NonNull::new(ctx_raw.cast::<ThreadContext>()) else {
+        return Err(HostError::IoError("failed to allocate child ThreadContext"));
+    };
+    // SAFETY: `thread_context_ptr` baru dialokasikan dan unik.
+    unsafe { thread_context_ptr.as_ptr().write(thread_context) };
+
+    let boot_layout = Layout::new::<ChildBootstrap>()
+        .align_to(16)
+        .map_err(|_| HostError::IoError("invalid ChildBootstrap layout"))?;
+    // SAFETY: `boot_layout` valid dan non-nol.
+    let boot_raw = unsafe { allocator.alloc(boot_layout) };
+    let Some(bootstrap_ptr) = NonNull::new(boot_raw.cast::<ChildBootstrap>()) else {
+        // SAFETY: Bersihkan `thread_context_ptr` bila bootstrap gagal dialokasikan.
+        unsafe {
+            core::ptr::drop_in_place(thread_context_ptr.as_ptr());
+            allocator.dealloc(thread_context_ptr.cast::<u8>().as_ptr(), ctx_layout);
+        }
+        return Err(HostError::IoError("failed to allocate ChildBootstrap"));
+    };
+    // SAFETY: `bootstrap_ptr` baru dialokasikan dan unik.
+    unsafe {
+        bootstrap_ptr.as_ptr().write(ChildBootstrap {
+            thread_context_ptr,
+            control_block,
+            start_routine: request.start_routine,
+            parameter: request.parameter,
+            callbacks_provider: request.callbacks_provider,
+            exit_hook: request.exit_hook,
+        });
+    }
+    Ok(bootstrap_ptr.cast::<u8>())
+}
+
+/// destroy_unused_child_bootstrap - Melepas bootstrap jika pembuatan thread OS gagal.
+///
+/// # Safety
+/// `bootstrap_ptr` wajib berasal dari `prepare_child_bootstrap` dan belum pernah dijalankan.
+pub unsafe fn destroy_unused_child_bootstrap(bootstrap_ptr: NonNull<u8>) {
+    let allocator = MmapAllocator::new();
+    let typed = bootstrap_ptr.cast::<ChildBootstrap>();
+    // SAFETY: Pemanggil menjamin kepemilikan tunggal atas bootstrap yang batal dipakai.
+    let boot = unsafe { core::ptr::read(typed.as_ptr()) };
+    if let Ok(boot_layout) = Layout::new::<ChildBootstrap>().align_to(16) {
+        // SAFETY: `typed` dialokasikan dengan `boot_layout`.
+        unsafe { allocator.dealloc(bootstrap_ptr.as_ptr(), boot_layout) };
+    }
+    if let Ok(ctx_layout) = Layout::new::<ThreadContext>().align_to(16) {
+        // SAFETY: `thread_context_ptr` dialokasikan dengan `ctx_layout`.
+        unsafe {
+            core::ptr::drop_in_place(boot.thread_context_ptr.as_ptr());
+            allocator.dealloc(boot.thread_context_ptr.cast::<u8>().as_ptr(), ctx_layout);
+        }
+    }
+}
+
+/// run_child_bootstrap_and_return - Memasang `GS` + `sigaltstack`, menjalankan `THREAD_ATTACH` + `start_routine`.
+///
+/// # Parameters
+/// - `arg`: Pointer opaque dari `prepare_child_bootstrap`.
+///
+/// # Returns
+/// Exit code 32-bit yang dikembalikan `start_routine` (tanpa memanggil `sys_exit_thread`).
+///
+/// # Safety
+/// `arg` wajib berasal dari `prepare_child_bootstrap` dan dipanggil tepat satu kali di thread baru.
+pub unsafe fn run_child_bootstrap_and_return(arg: *mut u8) -> u32 {
+    let allocator = MmapAllocator::new();
+    let Some(bootstrap_ptr) = NonNull::new(arg.cast::<ChildBootstrap>()) else {
+        return 1;
+    };
+    // SAFETY: `bootstrap_ptr` dialokasikan khusus oleh `prepare_child_bootstrap` dan diambil alih tunggal.
+    let mut bootstrap = unsafe {
+        let value = core::ptr::read(bootstrap_ptr.as_ptr());
+        if let Ok(layout) = Layout::new::<ChildBootstrap>().align_to(16) {
+            allocator.dealloc(bootstrap_ptr.cast::<u8>().as_ptr(), layout);
+        }
+        value
+    };
+
+    let _alt_stack = crate::crash_handler::install_current_thread_sigaltstack().ok();
+    // SAFETY: `thread_context_ptr` dimiliki tunggal oleh thread baru ini.
+    unsafe {
+        let ctx = bootstrap.thread_context_ptr.as_mut();
+        ctx.set_host_context_ptr(bootstrap.thread_context_ptr.as_ptr());
+        ctx.set_control_block_ptr(bootstrap.control_block.cast::<u8>().as_ptr());
+        if ctx.install_gs().is_err() {
+            return 1;
+        }
+        ctx.refresh_thread_id();
+        let tid = sys_gettid();
+        bootstrap.control_block.as_ref().set_thread_id(ThreadId(tid));
+    }
+
+    let attach_callbacks = (bootstrap.callbacks_provider)(DllCallReason::ThreadAttach);
+    execute_pending_callbacks(&attach_callbacks);
+
+    (bootstrap.start_routine)(bootstrap.parameter)
+}
+
 extern "C" fn child_thread_trampoline(arg: *mut u8) -> ! {
     let allocator = MmapAllocator::new();
     let Some(bootstrap_ptr) = NonNull::new(arg.cast::<ChildBootstrap>()) else {
@@ -342,12 +637,16 @@ extern "C" fn child_thread_trampoline(arg: *mut u8) -> ! {
         value
     };
 
+    let alt_stack = crate::crash_handler::install_current_thread_sigaltstack().ok();
     // SAFETY: `thread_context_ptr` dimiliki tunggal oleh thread baru ini hingga `exit_hook` melepasnya.
     unsafe {
         let ctx = bootstrap.thread_context_ptr.as_mut();
         ctx.set_host_context_ptr(bootstrap.thread_context_ptr.as_ptr());
         ctx.set_control_block_ptr(bootstrap.control_block.cast::<u8>().as_ptr());
         if ctx.install_gs().is_err() {
+            if let Some(guard) = alt_stack {
+                guard.disarm();
+            }
             (bootstrap.exit_hook)(1);
         }
         ctx.refresh_thread_id();
@@ -359,6 +658,7 @@ extern "C" fn child_thread_trampoline(arg: *mut u8) -> ! {
     execute_pending_callbacks(&attach_callbacks);
 
     let exit_code = (bootstrap.start_routine)(bootstrap.parameter);
+    drop(alt_stack);
     (bootstrap.exit_hook)(exit_code);
 }
 
@@ -479,8 +779,10 @@ pub fn spawn_guest_thread(
             exit_code: AtomicU32::new(STILL_ACTIVE),
             done_event,
             child_tid_futex: AtomicU32::new(1),
-            stack_base,
-            stack_total_len: total_len,
+            stack_base: Some(stack_base),
+            stack_total_len: Some(total_len),
+            join_handle: AtomicPtr::new(core::ptr::null_mut()),
+            join_fn_addr: AtomicUsize::new(0),
             // 1 untuk registri `ThreadManager` + 1 untuk thread child itu sendiri.
             ref_count: AtomicU32::new(2),
             has_exited: AtomicBool::new(false),
@@ -761,5 +1063,86 @@ mod tests {
             1,
             "reap_all returned before sleeping worker finished!"
         );
+    }
+
+    static CUSTOM_JOIN_CALLED: AtomicBool = AtomicBool::new(false);
+
+    unsafe extern "C" fn mock_join_fn(handle: *mut u8) {
+        assert_eq!(handle.addr(), 0x1234);
+        CUSTOM_JOIN_CALLED.store(true, Ordering::Release);
+    }
+
+    #[test]
+    fn thread_control_block_uses_custom_join_fn_before_releasing_resources() {
+        CUSTOM_JOIN_CALLED.store(false, Ordering::Release);
+        let mut device = match LinuxNtSyncDevice::open() {
+            Ok(dev) => dev,
+            Err(err) => panic!("expected /dev/ntsync: {err:?}"),
+        };
+        let Ok(ev) = device.create_event(EventResetMode::Manual, InitialEventState::Nonsignaled)
+        else {
+            panic!("expected event");
+        };
+        let mut manager = ThreadManager::new();
+        let id = manager.allocate_id();
+        let cb = match ThreadControlBlock::new_for_external(id, ev) {
+            Ok(ptr) => ptr,
+            Err(err) => panic!("new_for_external failed: {err:?}"),
+        };
+        // SAFETY: `cb` hidup di bawah referensi `manager` dan kita melepas ref ekstra thread.
+        unsafe {
+            cb.as_ref()
+                .set_join_handle(core::ptr::without_provenance_mut(0x1234), mock_join_fn);
+            cb.as_ref().mark_exited(42);
+            ThreadControlBlock::release_raw(cb, false);
+        }
+        manager.register(cb);
+        manager.reap_all();
+        assert!(CUSTOM_JOIN_CALLED.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn raw_clone_spawner_runs_with_per_thread_sigaltstack() {
+        let mut device = match LinuxNtSyncDevice::open() {
+            Ok(dev) => dev,
+            Err(err) => panic!("expected /dev/ntsync: {err:?}"),
+        };
+        let Ok(ev) = device.create_event(EventResetMode::Manual, InitialEventState::Nonsignaled)
+        else {
+            panic!("expected event");
+        };
+        let req = ThreadLaunchRequest {
+            id: ThreadObjectId(99),
+            done_event: ev,
+            peb_image_base: 0x1_4000_0000,
+            tls_templates: alloc::vec![StaticTlsTemplate {
+                slot: 0,
+                data: 40u32.to_le_bytes().to_vec(),
+                zero_fill: 4,
+            }],
+            stack_size_bytes: 0,
+            start_routine: tls_worker,
+            parameter: core::ptr::without_provenance_mut(1),
+            callbacks_provider: no_callbacks,
+            exit_hook: test_exit_hook,
+        };
+        let (cb, _tid) = match RawCloneSpawner.spawn(req) {
+            Ok(pair) => pair,
+            Err(err) => panic!("RawCloneSpawner failed: {err:?}"),
+        };
+        assert_eq!(
+            LinuxNtSyncDevice::wait_multiple_raw(
+                device.device_fd(),
+                &[ev],
+                WaitMode::Any,
+                5000
+            ),
+            Ok(NtSyncWaitMultipleOutcome::Signaled(0))
+        );
+        // SAFETY: Thread telah selesai dan kita memegang referensi registri.
+        unsafe {
+            assert_eq!(cb.as_ref().exit_code(), 10);
+            ThreadControlBlock::release_raw(cb, true);
+        }
     }
 }

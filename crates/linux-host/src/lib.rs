@@ -22,9 +22,12 @@ pub mod win64_api;
 use portable_executable::PortableExecutableError;
 
 pub use allocator::MmapAllocator;
+pub use crash_handler::{CrashAltStackGuard, install_current_thread_sigaltstack};
 pub use filesystem::HostFilesystem;
 pub use image_loader::{
-    SymbolTraceMode, inspect_executable, load_and_run_executable, load_and_run_executable_filtered,
+    BuiltinRegistration, RunnerOptions, SymbolTraceMode, inspect_executable,
+    inspect_executable_with_registry, load_and_run_executable, load_and_run_executable_filtered,
+    load_and_run_executable_with_options,
 };
 pub use module_loader::{DllCallReason, ModuleLoader};
 pub use ntsync_device::LinuxNtSyncDevice;
@@ -38,7 +41,12 @@ pub use sync_primitives::{
     SrwLockLayout,
 };
 pub use syscall::{Errno, FileDescriptor};
-pub use thread_manager::{GuestThreadStart, STILL_ACTIVE, ThreadControlBlock, ThreadManager};
+pub use thread_manager::{
+    GuestThreadStart, RAW_CLONE_SPAWNER, RawCloneSpawner, STILL_ACTIVE, SpawnedThreadHandle,
+    ThreadControlBlock, ThreadJoinFn, ThreadLaunchRequest, ThreadManager, ThreadSpawner,
+    destroy_unused_child_bootstrap, prepare_child_bootstrap, run_child_bootstrap_and_return,
+};
+pub use win64_api::{finalize_thread_exit_without_os_exit, set_last_error_code, trace_named_call};
 pub use windows_runtime::trace_filter::TraceFilter;
 
 /// HostError - Kesalahan pada lapisan host Linux x86-64.

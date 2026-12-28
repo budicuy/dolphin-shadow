@@ -5,6 +5,8 @@ use core::arch::asm;
 use portable_executable::PortableExecutable;
 use smallvec::SmallVec;
 use windows_runtime::diagnostics::format_inspect_report;
+use windows_runtime::module_table::BuiltinSymbolResolver;
+use windows_runtime::nt_types::ModuleHandle;
 use windows_runtime::symbol_registry::SymbolRegistry;
 use windows_runtime::trace_filter::TraceFilter;
 
@@ -55,7 +57,38 @@ impl core::fmt::Write for ReportBuffer {
     }
 }
 
-/// inspect_executable - Mem-parse PE32+, mengaudit seluruh impor, dan menulis laporan ke `out_fd`.
+/// BuiltinRegistration - Satu modul virtual host tambahan (mis. `user32.dll`, `gdi32.dll`, `vulkan-1.dll`).
+#[derive(Clone, Copy)]
+pub struct BuiltinRegistration {
+    /// Nama kanonis DLL lowercase (`"user32.dll"`).
+    pub name: &'static str,
+    /// Handle sintetis unik modul builtin.
+    pub handle: ModuleHandle,
+    /// Fungsi resolver simbol builtin.
+    pub resolver: BuiltinSymbolResolver,
+}
+
+/// RunnerOptions - Konfigurasi eksekusi PE32+ yang dapat dikustomisasi runner eksternal.
+pub struct RunnerOptions<'a> {
+    /// Kebijakan pelacakan `[CALL]` per modul.
+    pub trace_filter: TraceFilter,
+    /// Spawner thread OS kustom (`None` memakai raw `clone()` default).
+    pub thread_spawner: Option<&'static dyn crate::thread_manager::ThreadSpawner>,
+    /// Daftar modul builtin tambahan di luar `kernel32`/`msvcrt`/`advapi32`/`setupapi`/`version`.
+    pub extra_builtins: &'a [BuiltinRegistration],
+}
+
+impl Default for RunnerOptions<'_> {
+    fn default() -> Self {
+        Self {
+            trace_filter: TraceFilter::Disabled,
+            thread_spawner: None,
+            extra_builtins: &[],
+        }
+    }
+}
+
+/// inspect_executable - Mem-parse PE32+, mengaudit seluruh impor dengan registri Wave 2A, dan menulis ke `out_fd`.
 ///
 /// # Parameters
 /// - `pe_bytes`: Isi mentah berkas PE32+.
@@ -71,13 +104,33 @@ impl core::fmt::Write for ReportBuffer {
 /// # Context
 /// Operasi statis murni: tidak memetakan memori eksekusi dan tidak membuka `/dev/ntsync`.
 pub fn inspect_executable(pe_bytes: &[u8], out_fd: FileDescriptor) -> Result<(), HostError> {
+    inspect_executable_with_registry(pe_bytes, out_fd, &SymbolRegistry::wave_two_a())
+}
+
+/// inspect_executable_with_registry - Mem-parse PE32+ dan mengaudit impor terhadap `registry`.
+///
+/// # Parameters
+/// - `pe_bytes`: Isi mentah berkas PE32+.
+/// - `out_fd`: File descriptor tujuan laporan.
+/// - `registry`: Registri simbol target (mis. `SymbolRegistry::wave_two_b()`).
+///
+/// # Returns
+/// `Ok(())` bila inspeksi dan penulisan laporan berhasil.
+///
+/// # Errors
+/// Mengembalikan `HostError` jika image tidak valid atau penulisan laporan gagal.
+pub fn inspect_executable_with_registry(
+    pe_bytes: &[u8],
+    out_fd: FileDescriptor,
+    registry: &SymbolRegistry,
+) -> Result<(), HostError> {
     let executable = PortableExecutable::parse(pe_bytes)?;
     executable.validate_image_layout()?;
     let exports = executable.parse_exports()?;
     let tls_dir = executable.parse_tls_directory()?;
     let pdata_entries = executable.parse_exception_directory()?;
     let imports = executable.parse_imports()?;
-    let report = SymbolRegistry::wave_two_a().audit_imports(&imports);
+    let report = registry.audit_imports(&imports);
 
     let mut buffer = ReportBuffer::new();
     format_inspect_report(&mut buffer, &executable, &report)
@@ -160,6 +213,34 @@ pub fn load_and_run_executable_filtered(
     prefix_dir: &[u8],
     trace_filter: TraceFilter,
 ) -> Result<i32, HostError> {
+    load_and_run_executable_with_options(
+        pe_bytes,
+        prefix_dir,
+        RunnerOptions {
+            trace_filter,
+            thread_spawner: None,
+            extra_builtins: &[],
+        },
+    )
+}
+
+/// load_and_run_executable_with_options - Menjalankan PE32+ dengan `ThreadSpawner` & builtin kustom.
+///
+/// # Parameters
+/// - `pe_bytes`: Isi mentah berkas PE32+.
+/// - `prefix_dir`: Direktori root Linux untuk translasi path `C:\...` & pencarian `.dll`.
+/// - `options`: Opsi filter trace, spawner thread OS, dan modul builtin tambahan.
+///
+/// # Returns
+/// Exit code `i32` yang dikembalikan entry point.
+///
+/// # Errors
+/// Mengembalikan `HostError` jika `/dev/ntsync`, crash handler, pemetaan, atau TLS gagal.
+pub fn load_and_run_executable_with_options(
+    pe_bytes: &[u8],
+    prefix_dir: &[u8],
+    options: RunnerOptions<'_>,
+) -> Result<i32, HostError> {
     let _ = install_crash_handlers();
     let ntsync = LinuxNtSyncDevice::open()?;
     let common_trap = common_trap_stub_address();
@@ -187,13 +268,18 @@ pub fn load_and_run_executable_filtered(
         BUILTIN_VERSION_HANDLE,
         resolve_version_symbol,
     );
+    for extra in options.extra_builtins {
+        loader
+            .builtins_mut()
+            .register(extra.name, extra.handle, extra.resolver);
+    }
 
-    let trace_mode = if matches!(trace_filter, TraceFilter::Disabled) {
+    let trace_mode = if matches!(options.trace_filter, TraceFilter::Disabled) {
         SymbolTraceMode::Disabled
     } else {
         SymbolTraceMode::Enabled
     };
-    crate::win64_api::install_trace_filter(&trace_filter);
+    crate::win64_api::install_trace_filter(&options.trace_filter);
 
     let current_rsp: u64;
     // SAFETY: Membaca register `rsp` aktif tanpa efek samping untuk menginisialisasi `TEB.StackBase`.
@@ -206,13 +292,9 @@ pub fn load_and_run_executable_filtered(
     main_thread_context.set_host_context_ptr(main_ctx_ptr);
     main_thread_context.install_gs()?;
 
-    let runtime_lock = FutexLock::new(RuntimeState::new(
-        ntsync,
-        trap_table,
-        loader,
-        trace_mode,
-        0,
-    ));
+    let mut state = RuntimeState::new(ntsync, trap_table, loader, trace_mode, 0);
+    state.set_thread_spawner(options.thread_spawner);
+    let runtime_lock = FutexLock::new(state);
     let _runtime_guard = ActiveRuntimeGuard::install(&runtime_lock);
 
     let (main_handle, entry_va, pending_callbacks) = {
