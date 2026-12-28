@@ -3,12 +3,14 @@
 
 mod ffi;
 mod gdi32_api;
+mod net_crypto_hooks;
 mod posix_spawner;
 mod user32_api;
 mod vulkan_bridge;
 mod vulkan_thunks;
 mod wayland_client;
 mod wayland_protocol;
+mod winhttp_api;
 
 use std::path::Path;
 use std::process::ExitCode;
@@ -239,13 +241,18 @@ fn run_cli() -> Result<i32, String> {
                     handle: vulkan_bridge::BUILTIN_VULKAN1_HANDLE,
                     resolver: vulkan_bridge::resolve_vulkan1_symbol,
                 },
+                BuiltinRegistration {
+                    name: "winhttp.dll",
+                    handle: winhttp_api::BUILTIN_WINHTTP_HANDLE,
+                    resolver: winhttp_api::resolve_winhttp_symbol,
+                },
             ];
             let options = RunnerOptions {
                 trace_filter,
                 thread_spawner: Some(&posix_spawner::POSIX_THREAD_SPAWNER),
                 process_spawner: Some(&posix_spawner::POSIX_PROCESS_SPAWNER),
-                dns_resolver: None,
-                crypto_verifier: None,
+                dns_resolver: Some(&net_crypto_hooks::GLIBC_DNS_RESOLVER),
+                crypto_verifier: Some(&net_crypto_hooks::OPENSSL_CRYPTO_VERIFIER),
                 extra_builtins: &extras,
                 compat_options,
                 drive_map: drive_map_opt,
