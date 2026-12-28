@@ -44,6 +44,25 @@ struct StaticTlsBlock {
     size: usize,
 }
 
+const PEB_PROCESS_PARAMETERS_OFFSET: usize = 0x100;
+const PEB_PROCESS_PARAMETERS_BLOCK_SIZE: u32 = 0x400;
+
+/// RtlUserProcessParameters - Header minimal `RTL_USER_PROCESS_PARAMETERS` Windows x64 fixed-width.
+#[repr(C)]
+pub struct RtlUserProcessParameters {
+    /// Ukuran maksimum blok parameter dalam byte (`+0x00`).
+    pub maximum_length: u32,
+    /// Ukuran terpakai blok parameter dalam byte (`+0x04`).
+    pub length: u32,
+    /// Bitflag parameter proses (`+0x08`).
+    pub flags: u32,
+    /// Bitflag debug parameter proses (`+0x0C`).
+    pub debug_flags: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<RtlUserProcessParameters>() == 16);
+const _: () = assert!(core::mem::offset_of!(RtlUserProcessParameters, flags) == 0x08);
+
 /// ProcessEnvironmentBlock - Layout minimal PEB Windows x64 fixed-width.
 #[repr(C)]
 pub struct ProcessEnvironmentBlock {
@@ -59,12 +78,20 @@ pub struct ProcessEnvironmentBlock {
     pub padding0: u32,
     /// Handle mutant proses (tidak dipakai di M0).
     pub mutant: u64,
-    /// Alamat basis image executable utama yang dipetakan.
+    /// Alamat basis image executable utama yang dipetakan (`+0x10`).
     pub image_base_address: u64,
+    /// Pointer ke data loader PEB (`+0x18`, opsional/null).
+    pub loader_data: u64,
+    /// Pointer ke `RTL_USER_PROCESS_PARAMETERS` (`+0x20`).
+    pub process_parameters: u64,
 }
 
-const _: () = assert!(core::mem::size_of::<ProcessEnvironmentBlock>() == 24);
+const _: () = assert!(core::mem::size_of::<ProcessEnvironmentBlock>() == 40);
 const _: () = assert!(core::mem::offset_of!(ProcessEnvironmentBlock, image_base_address) == 0x10);
+const _: () = assert!(core::mem::offset_of!(ProcessEnvironmentBlock, process_parameters) == 0x20);
+const _: () = assert!(
+    PEB_PROCESS_PARAMETERS_OFFSET + (PEB_PROCESS_PARAMETERS_BLOCK_SIZE as usize) <= PEB_PAGE_SIZE
+);
 
 /// ThreadEnvironmentBlock - Layout minimal TEB Windows x64 dengan offset ABI terverifikasi.
 #[repr(C)]
@@ -222,10 +249,27 @@ impl ThreadContext {
         let tls_array_addr = u64::try_from(static_tls_array_mapping.as_ptr().addr())
             .map_err(|_| HostError::IoError("static TLS array address exceeds 64-bit"))?;
 
-        // SAFETY: `peb_mapping` berukuran 4096 byte dan unik, cukup untuk `ProcessEnvironmentBlock`.
+        let params_offset_u64 = u64::try_from(PEB_PROCESS_PARAMETERS_OFFSET)
+            .map_err(|_| HostError::IoError("PEB process parameters offset overflow"))?;
+        let params_addr = peb_addr
+            .checked_add(params_offset_u64)
+            .ok_or(HostError::IoError("PEB process parameters address overflow"))?;
+
+        // SAFETY: `peb_mapping` berukuran 4096 byte dan unik, cukup untuk `ProcessEnvironmentBlock`
+        // di offset `0x00` dan `RtlUserProcessParameters` di offset `0x100` (telah dijaga const assert).
         unsafe {
+            let params_ptr = peb_mapping
+                .as_ptr()
+                .add(PEB_PROCESS_PARAMETERS_OFFSET)
+                .cast::<RtlUserProcessParameters>();
+            (*params_ptr).maximum_length = PEB_PROCESS_PARAMETERS_BLOCK_SIZE;
+            (*params_ptr).length = PEB_PROCESS_PARAMETERS_BLOCK_SIZE;
+            (*params_ptr).flags = 0;
+            (*params_ptr).debug_flags = 0;
+
             let peb_ptr = peb_mapping.cast::<ProcessEnvironmentBlock>().as_ptr();
             (*peb_ptr).image_base_address = image_base_address;
+            (*peb_ptr).process_parameters = params_addr;
         }
 
         // SAFETY: `teb_mapping` berukuran 8192 byte dan unik, cukup untuk `ThreadEnvironmentBlock` (0x1680 byte).
@@ -1200,5 +1244,23 @@ mod tests {
         ctx.reset_gs();
         assert_eq!(ctx.peb_image_base(), 0x1_4000_0000);
         assert_ne!(ctx.static_tls_array_ptr(), 0);
+    }
+
+    #[test]
+    fn peb_exposes_non_null_process_parameters_at_offset_0x20() {
+        let ctx = match ThreadContext::allocate(0x1_4000_0000, 0x7FFF_1000, 0x7FFF_0000) {
+            Ok(context) => context,
+            Err(err) => panic!("expected TEB/PEB allocation: {err:?}"),
+        };
+        // SAFETY: `peb_mapping` berukuran 4096 byte dan valid selama `ctx` hidup.
+        unsafe {
+            let peb_ptr = ctx.peb_mapping.as_ptr();
+            let params_addr = peb_ptr.add(0x20).cast::<u64>().read_unaligned();
+            assert_ne!(params_addr, 0, "PEB->ProcessParameters (+0x20) must be non-null");
+            let params_ptr =
+                core::ptr::with_exposed_provenance::<u8>(usize::try_from(params_addr).unwrap_or(0));
+            let flags = params_ptr.add(0x08).cast::<u32>().read_unaligned();
+            assert_eq!(flags, 0);
+        }
     }
 }

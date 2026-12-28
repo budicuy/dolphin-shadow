@@ -23,6 +23,7 @@ const E_NOINTERFACE: u32 = 0x8000_4002;
 const E_POINTER: u32 = 0x8000_4003;
 const E_INVALIDARG: u32 = 0x8007_0057;
 const CLASS_E_CLASSNOTAVAILABLE: u32 = 0x8004_0111;
+const CO_E_NOTINITIALIZED: u32 = 0x8004_01F0;
 const AUDCLNT_E_BUFFER_TOO_LARGE: u32 = 0x8889_0006;
 const AUDCLNT_E_OUTOFORDER: u32 = 0x8889_0008;
 
@@ -145,7 +146,8 @@ fn co_free(ptr: *mut u8) {
         }
         return;
     }
-    let _ = win64_heap_free(Handle::PROCESS_HEAP_HANDLE.0, 0, ptr);
+    // SAFETY: `ptr` berasal dari `CoTaskMemAlloc` (`win64_heap_alloc`).
+    let _ = unsafe { win64_heap_free(Handle::PROCESS_HEAP_HANDLE.0, 0, ptr) };
 }
 
 // --- Vtable COM WASAPI ---
@@ -709,9 +711,9 @@ extern "win64" fn ole_co_set_proxy_blanket(_a: u64, _b: u32, _c: u32, _d: u64, _
 extern "win64" fn ole_co_get_context_token(token_out: *mut u64) -> u32 {
     if !token_out.is_null() {
         // SAFETY: `token_out` writable 8 byte.
-        unsafe { token_out.write(1) };
+        unsafe { token_out.write(0) };
     }
-    S_OK
+    CO_E_NOTINITIALIZED
 }
 extern "win64" fn ole_co_create_guid(guid_out: *mut GuidLayout) -> u32 {
     if guid_out.is_null() {
@@ -1103,5 +1105,13 @@ mod tests {
         let mut dst = [0u8; 24];
         assert_eq!(oa_variant_change_type(dst.as_mut_ptr(), src.as_ptr(), 0, 8), E_NOTIMPL);
         assert_eq!(oa_variant_change_type(src.as_mut_ptr(), src.as_ptr(), 0, 3), S_OK);
+    }
+
+    #[test]
+    fn ole_co_get_context_token_returns_error_instead_of_fake_pointer() {
+        let mut token = 0xDEAD_BEEFu64;
+        let hr = ole_co_get_context_token(&mut token);
+        assert_eq!(hr, 0x8004_01F0, "CoGetContextToken must not fabricate S_OK with fake pointer");
+        assert_eq!(token, 0);
     }
 }

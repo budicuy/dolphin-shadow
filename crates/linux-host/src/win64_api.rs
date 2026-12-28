@@ -113,11 +113,6 @@ impl core::fmt::Write for StackWriter {
     }
 }
 
-struct HeapBlock {
-    ptr: NonNull<u8>,
-    size: usize,
-}
-
 #[derive(Clone, Copy)]
 struct ProcessFlsEntry {
     allocated: bool,
@@ -189,7 +184,7 @@ pub struct RuntimeState {
     trace_mode: SymbolTraceMode,
     thread_spawner: Option<&'static dyn crate::thread_manager::ThreadSpawner>,
     pub(crate) process_manager: crate::process_manager::ProcessManager,
-    heap_blocks: SmallVec<[HeapBlock; 32]>,
+    process_heap: crate::process_heap::ProcessHeapPool,
     pub(crate) virtual_memory: VirtualMemoryTracker,
     pub(crate) thread_manager: ThreadManager,
     vectored_handlers: VectoredHandlerTable,
@@ -233,7 +228,7 @@ impl RuntimeState {
             process_manager: crate::process_manager::ProcessManager::new(
                 windows_runtime::compat_config::CompatOptions::default(),
             ),
-            heap_blocks: SmallVec::new(),
+            process_heap: crate::process_heap::ProcessHeapPool::new(),
             virtual_memory: VirtualMemoryTracker::new(),
             thread_manager: ThreadManager::new(),
             vectored_handlers: VectoredHandlerTable::new(),
@@ -391,12 +386,6 @@ impl Drop for RuntimeState {
             if let Ok(layout) = Layout::from_size_align(alloc_entry.size, alloc_entry.align) {
                 // SAFETY: Setiap entri `crt_allocs` dialokasikan lewat `allocator`.
                 unsafe { allocator.dealloc(alloc_entry.ptr.as_ptr(), layout) };
-            }
-        }
-        for block in self.heap_blocks.drain(..) {
-            if let Ok(layout) = Layout::from_size_align(block.size, 16) {
-                // SAFETY: Setiap entri `heap_blocks` dialokasikan dengan alignment 16 lewat `allocator`.
-                unsafe { allocator.dealloc(block.ptr.as_ptr(), layout) };
             }
         }
         for (base_u64, total_u64) in self.virtual_memory.allocations_bases() {
@@ -1005,23 +994,10 @@ pub extern "win64" fn win64_heap_alloc(heap: u64, flags: u32, bytes: u64) -> *mu
         let Ok(size) = usize::try_from(bytes) else {
             return Err(Win32Error::ERROR_NOT_ENOUGH_MEMORY.0);
         };
-        let alloc_size = size.max(1);
-        let Ok(layout) = Layout::from_size_align(alloc_size, 16) else {
+        let zero_init = (flags & HEAP_ZERO_MEMORY) != 0;
+        let Some(ptr) = state.process_heap.alloc(size, zero_init) else {
             return Err(Win32Error::ERROR_NOT_ENOUGH_MEMORY.0);
         };
-        // SAFETY: `layout` valid dan non-nol.
-        let raw = unsafe { state.allocator.alloc(layout) };
-        let Some(ptr) = NonNull::new(raw) else {
-            return Err(Win32Error::ERROR_NOT_ENOUGH_MEMORY.0);
-        };
-        if (flags & HEAP_ZERO_MEMORY) != 0 {
-            // SAFETY: `ptr` writable sepanjang `alloc_size` byte.
-            unsafe { core::ptr::write_bytes(ptr.as_ptr(), 0, alloc_size) };
-        }
-        state.heap_blocks.push(HeapBlock {
-            ptr,
-            size: alloc_size,
-        });
         Ok(ptr.as_ptr())
     });
     let ptr = match res {
@@ -1053,32 +1029,10 @@ extern "win64" fn win64_heap_realloc(
         let Ok(new_size) = usize::try_from(bytes) else {
             return Err(Win32Error::ERROR_NOT_ENOUGH_MEMORY.0);
         };
-        let Some(pos) = state
-            .heap_blocks
-            .iter()
-            .position(|block| block.ptr.as_ptr() == mem)
-        else {
+        let zero_new = (flags & HEAP_ZERO_MEMORY) != 0;
+        // SAFETY: Kontrak `HeapReAlloc` Win32 mewajibkan `mem` berasal dari `HeapAlloc`/`HeapReAlloc`.
+        let Some(new_ptr) = (unsafe { state.process_heap.realloc(mem, new_size, zero_new) }) else {
             return Err(Win32Error::ERROR_INVALID_PARAMETER.0);
-        };
-        let old_size = state.heap_blocks[pos].size;
-        let alloc_size = new_size.max(1);
-        let Ok(old_layout) = Layout::from_size_align(old_size, 16) else {
-            return Err(Win32Error::ERROR_INVALID_PARAMETER.0);
-        };
-        // SAFETY: `mem` berasal dari `state.allocator` dengan `old_layout`.
-        let raw = unsafe { state.allocator.realloc(mem, old_layout, alloc_size) };
-        let Some(new_ptr) = NonNull::new(raw) else {
-            return Err(Win32Error::ERROR_NOT_ENOUGH_MEMORY.0);
-        };
-        if (flags & HEAP_ZERO_MEMORY) != 0 && alloc_size > old_size {
-            // SAFETY: Sisa ruang writable sepanjang `alloc_size - old_size`.
-            unsafe {
-                core::ptr::write_bytes(new_ptr.byte_add(old_size).as_ptr(), 0, alloc_size - old_size);
-            }
-        }
-        state.heap_blocks[pos] = HeapBlock {
-            ptr: new_ptr,
-            size: alloc_size,
         };
         Ok(new_ptr.as_ptr())
     });
@@ -1098,7 +1052,11 @@ extern "win64" fn win64_heap_realloc(
     ptr
 }
 
-pub extern "win64" fn win64_heap_free(heap: u64, _flags: u32, mem: *mut u8) -> i32 {
+/// win64_heap_free - Membebaskan blok memori dari heap proses default.
+///
+/// # Safety
+/// Pemanggil wajib meneruskan `mem` null atau pointer dari `win64_heap_alloc`/`win64_heap_realloc`.
+pub unsafe extern "win64" fn win64_heap_free(heap: u64, _flags: u32, mem: *mut u8) -> i32 {
     let res = with_runtime(|state| {
         if Handle(heap) != Handle::PROCESS_HEAP_HANDLE {
             return Err(Win32Error::ERROR_INVALID_HANDLE.0);
@@ -1106,17 +1064,9 @@ pub extern "win64" fn win64_heap_free(heap: u64, _flags: u32, mem: *mut u8) -> i
         if mem.is_null() {
             return Ok(());
         }
-        let Some(pos) = state
-            .heap_blocks
-            .iter()
-            .position(|block| block.ptr.as_ptr() == mem)
-        else {
+        // SAFETY: Kontrak `HeapFree` Win32 mewajibkan `mem` null atau berasal dari `HeapAlloc`/`HeapReAlloc`.
+        if !(unsafe { state.process_heap.free(mem) }) {
             return Err(Win32Error::ERROR_INVALID_PARAMETER.0);
-        };
-        let block = state.heap_blocks.swap_remove(pos);
-        if let Ok(layout) = Layout::from_size_align(block.size, 16) {
-            // SAFETY: `block.ptr` dimiliki oleh `heap_blocks` dan dilepas tepat sekali.
-            unsafe { state.allocator.dealloc(block.ptr.as_ptr(), layout) };
         }
         Ok(())
     });
@@ -1136,12 +1086,8 @@ fn heap_size_inner(state: &RuntimeState, heap: u64, mem: *const u8) -> Option<us
     if Handle(heap) != Handle::PROCESS_HEAP_HANDLE || mem.is_null() {
         return None;
     }
-    let addr = mem.addr();
-    state
-        .heap_blocks
-        .iter()
-        .find(|block| block.ptr.as_ptr().addr() == addr)
-        .map(|block| block.size)
+    // SAFETY: Kontrak `HeapSize` Win32 mewajibkan `mem` berasal dari `HeapAlloc`/`HeapReAlloc`.
+    unsafe { state.process_heap.size(mem) }
 }
 
 /// win64_heap_size - Mengembalikan ukuran alokasi blok heap proses (`(SIZE_T)-1` jika tidak valid).
@@ -3977,7 +3923,8 @@ extern "win64" fn win64_local_free(ptr: *mut u8) -> *mut u8 {
         trace_named_call("kernel32.dll", "LocalFree", 0);
         return core::ptr::null_mut();
     }
-    let ok = win64_heap_free(Handle::PROCESS_HEAP_HANDLE.0, 0, ptr);
+    // SAFETY: Kontrak `LocalFree` Win32 mewajibkan `ptr` berasal dari `LocalAlloc`/`HeapAlloc`.
+    let ok = unsafe { win64_heap_free(Handle::PROCESS_HEAP_HANDLE.0, 0, ptr) };
     let ret = if ok != 0 {
         core::ptr::null_mut()
     } else {
@@ -4318,15 +4265,10 @@ mod tests {
     #[test]
     fn win64_api_heap_size_returns_real_allocation_size_or_max_on_invalid() {
         let mut state = make_test_state();
-        let Ok(layout) = Layout::from_size_align(128, 16) else {
-            panic!("invalid layout");
-        };
-        // SAFETY: `layout` memiliki size 128 dan align 16 yang valid.
-        let raw = unsafe { state.allocator.alloc(layout) };
-        let Some(nn) = NonNull::new(raw) else {
+        let Some(nn) = state.process_heap.alloc(128, false) else {
             panic!("alloc failed");
         };
-        state.heap_blocks.push(HeapBlock { ptr: nn, size: 128 });
+        let raw = nn.as_ptr();
         assert_eq!(
             heap_size_inner(&state, Handle::PROCESS_HEAP_HANDLE.0, raw),
             Some(128)

@@ -651,7 +651,8 @@ extern "win64" fn k32_get_environment_strings_w() -> *mut u16 {
 
 extern "win64" fn k32_free_environment_strings_w(ptr: *mut u16) -> i32 {
     if !ptr.is_null() {
-        let _ = win64_heap_free(Handle::PROCESS_HEAP_HANDLE.0, 0, ptr.cast::<u8>());
+        // SAFETY: `ptr` berasal dari `GetEnvironmentStringsW` (`win64_heap_alloc`).
+        let _ = unsafe { win64_heap_free(Handle::PROCESS_HEAP_HANDLE.0, 0, ptr.cast::<u8>()) };
     }
     1
 }
@@ -1944,7 +1945,8 @@ extern "win64" fn k32_global_alloc(_flags: u32, bytes: u64) -> *mut u8 {
 }
 
 extern "win64" fn k32_global_free(mem: *mut u8) -> *mut u8 {
-    let _ = win64_heap_free(Handle::PROCESS_HEAP_HANDLE.0, 0, mem);
+    // SAFETY: Kontrak `GlobalFree` Win32 mewajibkan `mem` null atau berasal dari `GlobalAlloc`/`HeapAlloc`.
+    let _ = unsafe { win64_heap_free(Handle::PROCESS_HEAP_HANDLE.0, 0, mem) };
     core::ptr::null_mut()
 }
 

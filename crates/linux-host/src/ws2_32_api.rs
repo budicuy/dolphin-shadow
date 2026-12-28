@@ -932,11 +932,14 @@ extern "win64" fn ws2_getaddrinfo(
 
 extern "win64" fn ws2_freeaddrinfo(ai: *mut u8) {
     if !ai.is_null() {
-        let _ = crate::win64_api::win64_heap_free(
-            windows_runtime::nt_types::Handle::PROCESS_HEAP_HANDLE.0,
-            0,
-            ai,
-        );
+        // SAFETY: `ai` berasal dari `getaddrinfo` (`win64_heap_alloc`).
+        let _ = unsafe {
+            crate::win64_api::win64_heap_free(
+                windows_runtime::nt_types::Handle::PROCESS_HEAP_HANDLE.0,
+                0,
+                ai,
+            )
+        };
     }
 }
 
