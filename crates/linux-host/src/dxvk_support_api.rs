@@ -429,10 +429,13 @@ pub fn resolve_advapi32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddres
     let SymbolLookup::Name(name) = lookup else {
         return None;
     };
-    if let Some(id) = SymbolRegistry::wave_two_a().resolve("advapi32.dll", name) {
-        return handler_address(id);
+    // Prioritaskan implementasi registry in-memory Wave 3A agar `RegOpenKeyExA`/
+    // `RegQueryValueEx*`/`RegCloseKey` melihat kunci yang dibuat via `RegCreateKeyExW`.
+    if let Some(addr) = crate::os_builtins_wave3a::resolve_advapi32_wave3a_symbol(name) {
+        return Some(addr);
     }
-    crate::os_builtins_wave3a::resolve_advapi32_wave3a_symbol(name)
+    let id = SymbolRegistry::wave_two_a().resolve("advapi32.dll", name)?;
+    handler_address(id)
 }
 
 /// resolve_setupapi_symbol - Callback `BuiltinModuleRegistry` untuk `setupapi.dll`.

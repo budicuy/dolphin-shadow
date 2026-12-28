@@ -39,7 +39,7 @@ pub const BUILTIN_WLANAPI_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0
 
 const ERROR_SUCCESS: u32 = 0;
 const ERROR_FILE_NOT_FOUND: u32 = 2;
-const ERROR_NO_MORE_ITEMS: u32 = 259;
+const ERROR_MORE_DATA: u32 = 234;
 
 /// GUID `FOLDERID_LocalAppDataLow` (`{A520A1A4-1780-4FF6-BD18-167343C5AF16}`).
 pub const FOLDERID_LOCAL_APP_DATA_LOW: [u8; 16] = [
@@ -351,9 +351,17 @@ extern "win64" fn advapi32_reg_get_value_w(
         let cap = unsafe { cb_data.read() };
         // SAFETY: `cb_data` non-null writable 4 byte.
         unsafe { cb_data.write(needed) };
-        if !data_out.is_null() && cap >= needed && !val.data.is_empty() {
-            // SAFETY: `val.data.len() <= cap`.
-            unsafe { core::ptr::copy_nonoverlapping(val.data.as_ptr(), data_out, val.data.len()) };
+        if !data_out.is_null() {
+            if cap >= needed {
+                if !val.data.is_empty() {
+                    // SAFETY: `val.data.len() <= cap`.
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(val.data.as_ptr(), data_out, val.data.len());
+                    }
+                }
+            } else {
+                return ERROR_MORE_DATA;
+            }
         }
     }
     ERROR_SUCCESS
@@ -374,8 +382,101 @@ extern "win64" fn advapi32_reg_delete_value_a(hkey: u64, val_name: *const u8) ->
     }
 }
 
+extern "win64" fn advapi32_reg_open_key_ex_a(
+    hkey: u64,
+    sub_key: *const u8,
+    _opts: u32,
+    _sam: u32,
+    out_hkey: *mut u64,
+) -> u32 {
+    let Some(sub) = read_ansi_bytes(sub_key) else {
+        return ERROR_FILE_NOT_FOUND;
+    };
+    match reg_open_key_inner(hkey, &sub) {
+        Some(h) => {
+            if !out_hkey.is_null() {
+                // SAFETY: writable 8 byte.
+                unsafe { out_hkey.write(h) };
+            }
+            ERROR_SUCCESS
+        }
+        None => {
+            if !out_hkey.is_null() {
+                // SAFETY: writable 8 byte.
+                unsafe { out_hkey.write(0) };
+            }
+            ERROR_FILE_NOT_FOUND
+        }
+    }
+}
+
+extern "win64" fn advapi32_reg_query_value_ex_w(
+    hkey: u64,
+    val_name: *const u16,
+    _res: u64,
+    type_out: *mut u32,
+    data_out: *mut u8,
+    cb_data: *mut u32,
+) -> u32 {
+    advapi32_reg_get_value_w(
+        hkey,
+        core::ptr::null(),
+        val_name,
+        0,
+        type_out,
+        data_out,
+        cb_data,
+    )
+}
+
+extern "win64" fn advapi32_reg_query_value_ex_a(
+    hkey: u64,
+    val_name: *const u8,
+    _res: u64,
+    type_out: *mut u32,
+    data_out: *mut u8,
+    cb_data: *mut u32,
+) -> u32 {
+    let name = read_ansi_bytes(val_name).unwrap_or_default();
+    let store = REG_STORE.lock();
+    let Some(node) = store.iter().find(|n| n.handle == hkey) else {
+        return ERROR_FILE_NOT_FOUND;
+    };
+    let Some(val) = node.values.iter().find(|v| v.name.eq_ignore_ascii_case(&name)) else {
+        return ERROR_FILE_NOT_FOUND;
+    };
+    if !type_out.is_null() {
+        // SAFETY: writable 4 byte.
+        unsafe { type_out.write(val.value_type) };
+    }
+    let needed = u32::try_from(val.data.len()).unwrap_or(0);
+    if !cb_data.is_null() {
+        // SAFETY: readable/writable 4 byte.
+        let cap = unsafe { cb_data.read() };
+        // SAFETY: writable 4 byte.
+        unsafe { cb_data.write(needed) };
+        if !data_out.is_null() {
+            if cap >= needed {
+                if !val.data.is_empty() {
+                    // SAFETY: `val.data.len() <= cap`.
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(val.data.as_ptr(), data_out, val.data.len());
+                    }
+                }
+            } else {
+                return ERROR_MORE_DATA;
+            }
+        }
+    }
+    ERROR_SUCCESS
+}
+
+extern "win64" fn advapi32_reg_close_key_store(_hkey: u64) -> u32 {
+    ERROR_SUCCESS
+}
+
 extern "win64" fn advapi32_reg_enum_no_more() -> u32 {
-    ERROR_NO_MORE_ITEMS
+    259
 }
 
 extern "win64" fn advapi32_reg_query_info_key_zero(
@@ -477,6 +578,10 @@ pub fn resolve_advapi32_wave3a_symbol(name: &str) -> Option<VirtualAddress> {
         "RegCreateKeyExW" => (advapi32_reg_create_key_ex_w as *const ()).addr(),
         "RegCreateKeyW" => (advapi32_reg_create_key_w as *const ()).addr(),
         "RegOpenKeyExW" => (advapi32_reg_open_key_ex_w as *const ()).addr(),
+        "RegOpenKeyExA" => (advapi32_reg_open_key_ex_a as *const ()).addr(),
+        "RegQueryValueExW" => (advapi32_reg_query_value_ex_w as *const ()).addr(),
+        "RegQueryValueExA" => (advapi32_reg_query_value_ex_a as *const ()).addr(),
+        "RegCloseKey" => (advapi32_reg_close_key_store as *const ()).addr(),
         "RegSetValueExW" => (advapi32_reg_set_value_ex_w as *const ()).addr(),
         "RegSetValueExA" => (advapi32_reg_set_value_ex_a as *const ()).addr(),
         "RegGetValueW" => (advapi32_reg_get_value_w as *const ()).addr(),
@@ -885,25 +990,56 @@ extern "win64" fn shlwapi_str_str_ia(haystack: *const u8, needle: *const u8) -> 
 }
 
 extern "win64" fn shlwapi_str_str_iw(haystack: *const u16, needle: *const u16) -> *const u16 {
-    let Some(h) = read_wide_bytes(haystack) else {
+    if haystack.is_null() || needle.is_null() {
         return core::ptr::null();
-    };
-    let Some(n) = read_wide_bytes(needle) else {
-        return core::ptr::null();
-    };
-    if n.is_empty() {
+    }
+    let mut h_len = 0usize;
+    while h_len < 4096 {
+        // SAFETY: String UTF-16LE null-terminated.
+        if unsafe { haystack.add(h_len).read_unaligned() } == 0 {
+            break;
+        }
+        h_len += 1;
+    }
+    let mut n_len = 0usize;
+    while n_len < 4096 {
+        // SAFETY: String UTF-16LE null-terminated.
+        if unsafe { needle.add(n_len).read_unaligned() } == 0 {
+            break;
+        }
+        n_len += 1;
+    }
+    if n_len == 0 {
         return haystack;
     }
-    for i in 0..=h.len().saturating_sub(n.len()) {
-        if h[i..i + n.len()].eq_ignore_ascii_case(&n) {
-            // SAFETY: `i` sejajar karakter ASCII pada buffer UTF-16LE.
+    if n_len > h_len {
+        return core::ptr::null();
+    }
+    for i in 0..=(h_len - n_len) {
+        let mut matched = true;
+        for j in 0..n_len {
+            // SAFETY: `i + j < h_len` dan `j < n_len`.
+            let hc = windows_runtime::crt_helpers::ascii_to_lower_u16(unsafe {
+                haystack.add(i + j).read_unaligned()
+            });
+            // SAFETY: `j < n_len`.
+            let nc = windows_runtime::crt_helpers::ascii_to_lower_u16(unsafe {
+                needle.add(j).read_unaligned()
+            });
+            if hc != nc {
+                matched = false;
+                break;
+            }
+        }
+        if matched {
+            // SAFETY: `i <= h_len - n_len` adalah indeks code unit UTF-16LE yang valid.
             return unsafe { haystack.add(i) };
         }
     }
     core::ptr::null()
 }
 
-define_traced_stub!(shlw_stub_canon, "shlwapi.dll", "PathCanonicalizeW", StubReturnKind::One);
+define_traced_stub!(shlw_stub_canon, "shlwapi.dll", "PathCanonicalizeW", StubReturnKind::Win32Error(120));
 define_traced_stub!(shlw_stub_exists_a, "shlwapi.dll", "PathFileExistsA", StubReturnKind::Zero);
 define_traced_stub!(shlw_stub_isdir_w, "shlwapi.dll", "PathIsDirectoryW", StubReturnKind::Zero);
 define_traced_stub!(shlw_stub_same_root, "shlwapi.dll", "PathIsSameRootA", StubReturnKind::Zero);
@@ -1273,5 +1409,71 @@ mod tests {
             utf16le_to_utf8(&combined[..14]).as_slice(),
             b"C:\\dir\\app.exe".as_slice()
         );
+    }
+
+    #[test]
+    fn os_builtins_wave3a_fix_pass_registry_interop_more_data_and_utf16_strstr() {
+        // Critical #5: RegCreateKeyExW/RegSetValueExW must be visible to RegOpenKeyExA/RegQueryValueExW/A.
+        let mut hkey = 0u64;
+        let mut sub_w = utf8_to_utf16le(r"Software\InteropFix");
+        sub_w.push(0);
+        assert_eq!(
+            advapi32_reg_create_key_w(0x8000_0001, sub_w.as_ptr(), &mut hkey),
+            ERROR_SUCCESS
+        );
+        let val_w = utf8_to_utf16le("Num\0");
+        let payload = 0x1234_5678u32.to_le_bytes();
+        assert_eq!(
+            advapi32_reg_set_value_ex_w(hkey, val_w.as_ptr(), 0, 4, payload.as_ptr(), 4),
+            ERROR_SUCCESS
+        );
+        // Important #6: RegGetValueW with small buffer returns ERROR_MORE_DATA (234).
+        let mut tiny = [0u8; 2];
+        let mut cb_tiny = 2u32;
+        assert_eq!(
+            advapi32_reg_get_value_w(
+                hkey,
+                core::ptr::null(),
+                val_w.as_ptr(),
+                0,
+                core::ptr::null_mut(),
+                tiny.as_mut_ptr(),
+                &mut cb_tiny,
+            ),
+            234
+        );
+        assert_eq!(cb_tiny, 4);
+
+        let open_a_addr = match crate::dxvk_support_api::resolve_advapi32_symbol(
+            SymbolLookup::Name("RegOpenKeyExA"),
+        ) {
+            Some(va) => va.as_u64(),
+            None => panic!("expected RegOpenKeyExA"),
+        };
+        let open_a_ptr =
+            core::ptr::with_exposed_provenance::<()>(usize::try_from(open_a_addr).unwrap_or(0));
+        // SAFETY: Signature matches `RegOpenKeyExA`.
+        let reg_open_a: extern "win64" fn(u64, *const u8, u32, u32, *mut u64) -> u32 =
+            unsafe { core::mem::transmute(open_a_ptr) };
+        let mut hkey_a = 0u64;
+        assert_eq!(
+            reg_open_a(
+                0x8000_0001,
+                c"Software\\InteropFix".as_ptr().cast::<u8>(),
+                0,
+                0,
+                &mut hkey_a,
+            ),
+            ERROR_SUCCESS
+        );
+        assert_ne!(hkey_a, 0);
+
+        // Critical #6: shlwapi_str_str_iw must return UTF-16 unit index 3, not UTF-8 byte index 6.
+        let haystack: [u16; 5] = [0x00E9, 0x00E9, 0x00E9, b'x' as u16, 0];
+        let needle: [u16; 2] = [b'x' as u16, 0];
+        let found = shlwapi_str_str_iw(haystack.as_ptr(), needle.as_ptr());
+        // SAFETY: Both pointers refer to `haystack`.
+        let offset = unsafe { found.offset_from(haystack.as_ptr()) };
+        assert_eq!(offset, 3);
     }
 }

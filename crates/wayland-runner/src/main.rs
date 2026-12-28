@@ -190,7 +190,9 @@ fn run_cli() -> Result<i32, String> {
                         .map(|p| p.to_string_lossy().to_string())
                         .unwrap_or_else(|| exe_parent.clone());
                     let drive_c_prefix = format!("{pfx_str}/drive_c");
-                    if !parent_abs.starts_with(&drive_c_prefix) {
+                    let inside_drive_c = parent_abs == drive_c_prefix
+                        || parent_abs.starts_with(&format!("{drive_c_prefix}/"));
+                    if !inside_drive_c {
                         let _ = map.add_drive(DriveLetter::D, parent_abs.as_bytes());
                     }
                 }

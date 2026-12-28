@@ -305,6 +305,14 @@ pub struct SpawnedProcessInfo {
 
 /// ProcessSpawner - Hook peluncuran proses anak yang dapat disuntikkan runner.
 pub trait ProcessSpawner: Send + Sync {
+    /// owns_wait_reap - Mengembalikan `true` bila spawner memiliki monitor thread `waitpid` sendiri.
+    ///
+    /// Bila `true`, `ProcessManager::get_exit_code` tidak akan memanggil `sys_wait4` paralel
+    /// agar tidak terjadi race `ECHILD` yang menimpa exit code.
+    fn owns_wait_reap(&self) -> bool {
+        false
+    }
+
     /// spawn_child - Meluncurkan proses anak dan men-signal `shared.done_event_fd` saat selesai.
     ///
     /// # Parameters
@@ -346,6 +354,8 @@ struct ChildProcessRecord {
     pid: u32,
     event_id: NtSyncObjectId,
     shared: Arc<ChildExitShared>,
+    ref_count: u32,
+    spawner_owns_reap: bool,
 }
 
 /// ProcessManager - Pengelola handle proses anak, spawner pluggable, dan emulasi parent opt-in.
@@ -377,11 +387,21 @@ impl ProcessManager {
         self.spawner = spawner;
     }
 
-    /// spawn_child - Membuat event manual-reset `/dev/ntsync` lalu meluncurkan proses anak.
+    /// spawn_child - Membuat event manual-reset `/dev/ntsync` lalu meluncurkan proses anak dengan `ref_count = 1`.
     pub fn spawn_child(
         &mut self,
         ntsync: &mut LinuxNtSyncDevice,
         request: &ProcessSpawnRequest<'_>,
+    ) -> Result<(ProcessObjectId, u32), HostError> {
+        self.spawn_child_with_refs(ntsync, request, 1)
+    }
+
+    /// spawn_child_with_refs - Meluncurkan proses anak dengan jumlah handle awal eksplisit (mis. `2` untuk `hProcess` + `hThread`).
+    pub fn spawn_child_with_refs(
+        &mut self,
+        ntsync: &mut LinuxNtSyncDevice,
+        request: &ProcessSpawnRequest<'_>,
+        initial_refs: u32,
     ) -> Result<(ProcessObjectId, u32), HostError> {
         let spawner = self
             .spawner
@@ -397,7 +417,7 @@ impl ProcessManager {
         let spawned = match spawner.spawn_child(request, Arc::clone(&shared)) {
             Ok(info) => info,
             Err(err) => {
-                let _ = ntsync.close_object(event_id);
+                // `ChildExitShared::drop` menutup `done_event_fd` tepat satu kali (tanpa double-close).
                 return Err(err);
             }
         };
@@ -408,6 +428,8 @@ impl ProcessManager {
             pid: spawned.child_pid,
             event_id,
             shared,
+            ref_count: initial_refs.max(1),
+            spawner_owns_reap: spawner.owns_wait_reap(),
         });
         Ok((id, spawned.child_pid))
     }
@@ -427,8 +449,10 @@ impl ProcessManager {
         if current >= 0 {
             return u32::try_from(current).ok();
         }
-        // Poll non-blocking sebagai fallback bila spawner tidak memakai monitor thread.
-        if let Ok(pid_i32) = i32::try_from(rec.pid) {
+        // Hanya poll `sys_wait4` bila spawner tidak memiliki monitor thread sendiri.
+        if !rec.spawner_owns_reap
+            && let Ok(pid_i32) = i32::try_from(rec.pid)
+        {
             let mut status = 0i32;
             if let Ok(done_pid) = sys_wait4(pid_i32, &mut status, WNOHANG)
                 && done_pid == pid_i32
@@ -438,17 +462,27 @@ impl ProcessManager {
                 } else {
                     128 + (status & 0x7F)
                 };
-                rec.shared.exit_code.store(decoded, Ordering::Release);
+                let _ = rec.shared.exit_code.compare_exchange(
+                    -1,
+                    decoded,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
                 let _ = LinuxNtSyncDevice::set_event_raw_fd(rec.shared.done_event_fd);
-                return u32::try_from(decoded).ok();
+                let published = rec.shared.exit_code.load(Ordering::Acquire);
+                return u32::try_from(published.max(0)).ok();
             }
         }
         Some(STILL_ACTIVE_EXIT_CODE)
     }
 
-    /// release_handle - Melepas handle proses anak secara idempoten (aman terhadap early close).
+    /// release_handle - Mengurangi refcount dan melepas record proses anak saat mencapai `0`.
     pub fn release_handle(&mut self, id: ProcessObjectId, _ntsync: &mut LinuxNtSyncDevice) {
         if let Some(pos) = self.children.iter().position(|rec| rec.id == id) {
+            if self.children[pos].ref_count > 1 {
+                self.children[pos].ref_count -= 1;
+                return;
+            }
             let _rec = self.children.remove(pos);
             // `ChildExitShared::drop` menutup `done_event_fd` tepat saat `Arc` terakhir dilepas.
         }
@@ -664,6 +698,47 @@ mod tests {
         );
         assert_eq!(mgr.get_exit_code(proc_id), Some(42));
         mgr.release_handle(proc_id, &mut ntsync);
+        mgr.release_handle(proc_id, &mut ntsync);
+        assert_eq!(mgr.get_exit_code(proc_id), None);
+    }
+
+    struct FailingSpawner;
+    impl ProcessSpawner for FailingSpawner {
+        fn spawn_child(
+            &self,
+            _request: &ProcessSpawnRequest<'_>,
+            _shared: Arc<ChildExitShared>,
+        ) -> Result<SpawnedProcessInfo, HostError> {
+            Err(HostError::IoError("intentional spawn failure"))
+        }
+    }
+
+    #[test]
+    fn process_manager_fix_pass_refcount_and_single_close_on_spawn_error() {
+        let Ok(mut ntsync) = LinuxNtSyncDevice::open() else {
+            panic!("expected /dev/ntsync");
+        };
+        let mut mgr = ProcessManager::new(CompatOptions::default());
+        static FAIL_SPAWNER: FailingSpawner = FailingSpawner;
+        mgr.set_spawner(Some(&FAIL_SPAWNER));
+        let req = ProcessSpawnRequest {
+            executable_host_path: b"/tmp/nope.exe",
+            command_line_utf8: "D:\\nope.exe",
+            current_dir_host_path: None,
+        };
+        // Critical #2: Must not double-close done_event_fd when spawner returns Err.
+        assert!(mgr.spawn_child(&mut ntsync, &req).is_err());
+
+        // Critical #1: Refcount 2 lets hThread close independently without invalidating hProcess.
+        static FAKE_SPAWNER: FakeSpawner = FakeSpawner;
+        mgr.set_spawner(Some(&FAKE_SPAWNER));
+        let (proc_id, _) = match mgr.spawn_child_with_refs(&mut ntsync, &req, 2) {
+            Ok(pair) => pair,
+            Err(err) => panic!("expected spawn: {err:?}"),
+        };
+        mgr.release_handle(proc_id, &mut ntsync);
+        assert_eq!(mgr.get_exit_code(proc_id), Some(42));
+        assert!(mgr.ntsync_event_for(proc_id).is_some());
         mgr.release_handle(proc_id, &mut ntsync);
         assert_eq!(mgr.get_exit_code(proc_id), None);
     }

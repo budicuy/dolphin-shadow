@@ -49,8 +49,8 @@ define_traced_stub!(stub_get_logical_processor_information, "kernel32.dll", "Get
 define_traced_stub!(stub_get_logical_processor_information_ex, "kernel32.dll", "GetLogicalProcessorInformationEx", StubReturnKind::Win32Error(120));
 define_traced_stub!(stub_get_overlapped_result, "kernel32.dll", "GetOverlappedResult", StubReturnKind::Win32Error(120));
 define_traced_stub!(stub_get_system_firmware_table, "kernel32.dll", "GetSystemFirmwareTable", StubReturnKind::Win32Error(120));
-define_traced_stub!(stub_get_system_power_status, "kernel32.dll", "GetSystemPowerStatus", StubReturnKind::One);
-define_traced_stub!(stub_get_system_times, "kernel32.dll", "GetSystemTimes", StubReturnKind::One);
+define_traced_stub!(stub_get_system_power_status, "kernel32.dll", "GetSystemPowerStatus", StubReturnKind::Win32Error(120));
+define_traced_stub!(stub_get_system_times, "kernel32.dll", "GetSystemTimes", StubReturnKind::Win32Error(120));
 define_traced_stub!(stub_get_thread_context, "kernel32.dll", "GetThreadContext", StubReturnKind::Win32Error(120));
 define_traced_stub!(stub_get_time_format_w, "kernel32.dll", "GetTimeFormatW", StubReturnKind::Win32Error(120));
 define_traced_stub!(stub_global_memory_status, "kernel32.dll", "GlobalMemoryStatus", StubReturnKind::Win32Error(120));
@@ -105,7 +105,7 @@ define_traced_stub!(stub_terminate_thread, "kernel32.dll", "TerminateThread", St
 define_traced_stub!(stub_thread32_next, "kernel32.dll", "Thread32Next", StubReturnKind::Win32Error(120));
 define_traced_stub!(stub_virtual_protect_ex, "kernel32.dll", "VirtualProtectEx", StubReturnKind::Win32Error(120));
 define_traced_stub!(stub_virtual_query_ex, "kernel32.dll", "VirtualQueryEx", StubReturnKind::Win32Error(120));
-define_traced_stub!(stub_wow64_disable_wow64_fs_redirection, "kernel32.dll", "Wow64DisableWow64FsRedirection", StubReturnKind::One);
+define_traced_stub!(stub_wow64_disable_wow64_fs_redirection, "kernel32.dll", "Wow64DisableWow64FsRedirection", StubReturnKind::Win32Error(120));
 define_traced_stub!(stub_wow64_enable_wow64_fs_redirection, "kernel32.dll", "Wow64EnableWow64FsRedirection", StubReturnKind::One);
 
 /// resolve_kernel32_wave3a_stub - Mengembalikan alamat stub terinstrumentasi untuk simbol dingin `kernel32.dll`.

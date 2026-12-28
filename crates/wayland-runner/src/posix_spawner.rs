@@ -66,6 +66,10 @@ fn split_cmd_tokens(cmd: &str) -> Vec<String> {
 }
 
 impl ProcessSpawner for PosixProcessSpawner {
+    fn owns_wait_reap(&self) -> bool {
+        true
+    }
+
     fn spawn_child(
         &self,
         request: &ProcessSpawnRequest<'_>,
@@ -106,7 +110,12 @@ impl ProcessSpawner for PosixProcessSpawner {
                 Ok(status) => status.code().unwrap_or(1),
                 Err(_) => 1,
             };
-            shared.exit_code.store(code, Ordering::Release);
+            let _ = shared.exit_code.compare_exchange(
+                -1,
+                code,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
             let _ = linux_host::ntsync_device::LinuxNtSyncDevice::set_event_raw_fd(
                 shared.done_event_fd,
             );

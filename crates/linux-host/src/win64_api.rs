@@ -326,7 +326,14 @@ impl RuntimeState {
                 self.process_manager.release_handle(proc_id, &mut self.ntsync);
                 (1, None)
             }
-            HandleEntry::FindSearch(_) | HandleEntry::FileMapping(_) => (1, None),
+            HandleEntry::FindSearch(fid) => {
+                crate::kernel32_wave3a::release_find_or_snap_session(fid.0);
+                (1, None)
+            }
+            HandleEntry::FileMapping(mid) => {
+                crate::kernel32_wave3a::release_file_mapping(mid.0);
+                (1, None)
+            }
         }
     }
 }
@@ -352,9 +359,13 @@ impl Drop for RuntimeState {
                 HandleEntry::ChildProcess(proc_id) => {
                     self.process_manager.release_handle(proc_id, &mut self.ntsync);
                 }
-                HandleEntry::ConsoleStream(_)
-                | HandleEntry::FindSearch(_)
-                | HandleEntry::FileMapping(_) => {}
+                HandleEntry::FindSearch(fid) => {
+                    crate::kernel32_wave3a::release_find_or_snap_session(fid.0);
+                }
+                HandleEntry::FileMapping(mid) => {
+                    crate::kernel32_wave3a::release_file_mapping(mid.0);
+                }
+                HandleEntry::ConsoleStream(_) => {}
             }
         }
         // Tunggu seluruh worker keluar sebelum melepas referensi handle, stack, dan mapped PE code!

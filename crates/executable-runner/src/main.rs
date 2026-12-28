@@ -207,7 +207,20 @@ extern "C" fn runner_main(argc: usize, argv: *const *const u8) -> ! {
                         let _ = map.add_drive(*letter, host_p);
                     }
                     if !has_d {
-                        let _ = map.add_drive(DriveLetter::D, exe_parent);
+                        let in_drive_c = !pfx.is_empty() && {
+                            let mut c_root = SmallVec::<[u8; 256]>::new();
+                            c_root.extend_from_slice(pfx);
+                            if !c_root.ends_with(b"/") {
+                                c_root.push(b'/');
+                            }
+                            c_root.extend_from_slice(b"drive_c");
+                            exe_parent == c_root.as_slice()
+                                || (exe_parent.starts_with(c_root.as_slice())
+                                    && exe_parent.get(c_root.len()) == Some(&b'/'))
+                        };
+                        if !in_drive_c {
+                            let _ = map.add_drive(DriveLetter::D, exe_parent);
+                        }
                     }
                     let fs_init =
                         HostFilesystem::new_with_drives(map.clone(), PrefixMode::ThinPrefix);

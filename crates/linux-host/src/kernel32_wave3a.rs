@@ -19,7 +19,7 @@ use crate::syscall::{
     AT_REMOVEDIR, FileDescriptor, MAP_ANONYMOUS, MAP_PRIVATE, O_CLOEXEC, PROT_READ, PROT_WRITE,
     S_IFDIR, S_IFMT, SEEK_CUR, SEEK_END, SEEK_SET, sys_clock_gettime_monotonic_ns,
     sys_clock_gettime_realtime_ns, sys_close, sys_exit_group, sys_fstat_size, sys_ftruncate,
-    sys_lseek, sys_lstat, sys_mmap, sys_munmap, sys_nanosleep, sys_pipe2, sys_unlinkat,
+    sys_lseek, sys_lstat, sys_mmap, sys_munmap, sys_pipe2, sys_unlinkat,
 };
 use crate::sync_primitives::{CriticalSectionLayout, SrwLockLayout};
 use crate::win64_api::{
@@ -29,6 +29,8 @@ use crate::win64_api::{
     with_active_runtime,
 };
 
+const MAP_SHARED: i32 = 0x01;
+const SNAP_HANDLE_TAG: u32 = 0x8000_0000;
 const ERROR_FILE_NOT_FOUND: u32 = 2;
 const ERROR_NO_MORE_FILES: u32 = 18;
 const ERROR_INVALID_HANDLE: u32 = 6;
@@ -67,12 +69,46 @@ struct FileMappingRecord {
     size: usize,
 }
 
+struct MappedViewRecord {
+    addr: usize,
+    len: usize,
+}
+
 static FIND_SESSIONS: crate::sync_primitives::FutexLock<alloc::vec::Vec<FindSession>> =
     crate::sync_primitives::FutexLock::new(alloc::vec::Vec::new());
 static SNAP_SESSIONS: crate::sync_primitives::FutexLock<alloc::vec::Vec<ProcessSnapSession>> =
     crate::sync_primitives::FutexLock::new(alloc::vec::Vec::new());
 static FILE_MAPPINGS: crate::sync_primitives::FutexLock<alloc::vec::Vec<FileMappingRecord>> =
     crate::sync_primitives::FutexLock::new(alloc::vec::Vec::new());
+static MAPPED_VIEWS: crate::sync_primitives::FutexLock<alloc::vec::Vec<MappedViewRecord>> =
+    crate::sync_primitives::FutexLock::new(alloc::vec::Vec::new());
+static SLIST_LOCK: crate::sync_primitives::FutexLock<()> =
+    crate::sync_primitives::FutexLock::new(());
+
+/// release_find_or_snap_session - Membersihkan sesi `FindFirstFile*` atau `Toolhelp32` saat `CloseHandle`.
+pub(crate) fn release_find_or_snap_session(id: u32) {
+    if (id & SNAP_HANDLE_TAG) != 0 {
+        SNAP_SESSIONS.lock().retain(|s| s.id != id);
+    } else {
+        FIND_SESSIONS.lock().retain(|s| s.id != id);
+    }
+}
+
+/// release_file_mapping - Menutup fd duplikat dan menghapus metadata `CreateFileMapping*`.
+pub(crate) fn release_file_mapping(id: u32) {
+    let removed = {
+        let mut guard = FILE_MAPPINGS.lock();
+        guard
+            .iter()
+            .position(|rec| rec.id == id)
+            .map(|pos| guard.remove(pos))
+    };
+    if let Some(rec) = removed
+        && let Some(fd) = rec.fd
+    {
+        let _ = sys_close(fd);
+    }
+}
 static ENV_STORE: crate::sync_primitives::FutexLock<
     alloc::vec::Vec<(alloc::vec::Vec<u8>, alloc::vec::Vec<u8>)>,
 > = crate::sync_primitives::FutexLock::new(alloc::vec::Vec::new());
@@ -384,21 +420,14 @@ extern "win64" fn k32_interlocked_push_entry_slist(
     if head.is_null() || entry.is_null() {
         return core::ptr::null_mut();
     }
-    // SAFETY: Operasi atomic pada slot `head` (64-bit) menggunakan pointer ter-exposed.
+    let _guard = SLIST_LOCK.lock();
+    // SAFETY: Dilindungi `SLIST_LOCK` untuk mencegah ABA; `expose_provenance` menjaga strict provenance.
     unsafe {
-        let slot = AtomicU64::from_ptr(core::ptr::addr_of_mut!((*head).head));
-        let entry_addr = u64::try_from(entry.addr()).unwrap_or(0);
-        loop {
-            let prev = slot.load(Ordering::Acquire);
-            (*entry).next = prev;
-            if slot
-                .compare_exchange_weak(prev, entry_addr, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
-                let prev_usize = usize::try_from(prev).unwrap_or(0);
-                return core::ptr::with_exposed_provenance_mut(prev_usize);
-            }
-        }
+        let prev = (*head).head;
+        (*entry).next = prev;
+        (*head).head = u64::try_from(entry.expose_provenance()).unwrap_or(0);
+        (*head).depth_seq = (*head).depth_seq.wrapping_add(1);
+        core::ptr::with_exposed_provenance_mut(usize::try_from(prev).unwrap_or(0))
     }
 }
 
@@ -409,24 +438,18 @@ extern "win64" fn k32_interlocked_pop_entry_slist(
     if head.is_null() {
         return core::ptr::null_mut();
     }
-    // SAFETY: Slot `head` non-null dan setiap node di list valid.
+    let _guard = SLIST_LOCK.lock();
+    // SAFETY: Dilindungi `SLIST_LOCK`; setiap node dorongan mengekspose provenance-nya.
     unsafe {
-        let slot = AtomicU64::from_ptr(core::ptr::addr_of_mut!((*head).head));
-        loop {
-            let prev = slot.load(Ordering::Acquire);
-            if prev == 0 {
-                return core::ptr::null_mut();
-            }
-            let prev_ptr: *mut SListEntryLayout =
-                core::ptr::with_exposed_provenance_mut(usize::try_from(prev).unwrap_or(0));
-            let next = (*prev_ptr).next;
-            if slot
-                .compare_exchange_weak(prev, next, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
-                return prev_ptr;
-            }
+        let prev = (*head).head;
+        if prev == 0 {
+            return core::ptr::null_mut();
         }
+        let prev_ptr: *mut SListEntryLayout =
+            core::ptr::with_exposed_provenance_mut(usize::try_from(prev).unwrap_or(0));
+        (*head).head = (*prev_ptr).next;
+        (*head).depth_seq = (*head).depth_seq.wrapping_add(1);
+        prev_ptr
     }
 }
 
@@ -437,22 +460,24 @@ extern "win64" fn k32_interlocked_flush_slist(
     if head.is_null() {
         return core::ptr::null_mut();
     }
-    // SAFETY: `head` non-null dan writable 16 byte.
+    let _guard = SLIST_LOCK.lock();
+    // SAFETY: Dilindungi `SLIST_LOCK`; mengosongkan head dan mengembalikan node teratas sebelumnya.
     unsafe {
-        let slot = AtomicU64::from_ptr(core::ptr::addr_of_mut!((*head).head));
-        let prev = slot.swap(0, Ordering::AcqRel);
+        let prev = (*head).head;
+        (*head).head = 0;
+        (*head).depth_seq = (*head).depth_seq.wrapping_add(1);
         core::ptr::with_exposed_provenance_mut(usize::try_from(prev).unwrap_or(0))
     }
 }
 
-/// k32_encode_pointer - Mengodekan pointer dengan kunci proses.
+/// k32_encode_pointer - Mengodekan pointer dengan kunci proses tanpa melanggar strict provenance.
 pub extern "win64" fn k32_encode_pointer(ptr: *mut u8) -> *mut u8 {
-    core::ptr::with_exposed_provenance_mut(ptr.addr() ^ POINTER_ENCODE_KEY)
+    ptr.map_addr(|addr| addr ^ POINTER_ENCODE_KEY)
 }
 
 /// k32_decode_pointer - Mengembalikan pointer asli hasil `EncodePointer`.
 pub extern "win64" fn k32_decode_pointer(ptr: *mut u8) -> *mut u8 {
-    core::ptr::with_exposed_provenance_mut(ptr.addr() ^ POINTER_ENCODE_KEY)
+    ptr.map_addr(|addr| addr ^ POINTER_ENCODE_KEY)
 }
 
 /// k32_init_once_begin_initialize - Memulai inisialisasi satu kali (`INIT_ONCE`).
@@ -664,6 +689,10 @@ extern "win64" fn k32_get_env_a(name: *const u8, buf: *mut u8, size: u32) -> u32
     if let Some((_, val)) = store.iter().find(|(existing, _)| existing.eq_ignore_ascii_case(&k))
         && let Ok(val_str) = core::str::from_utf8(val)
     {
+        let needed = u32::try_from(val_str.len().saturating_add(1)).unwrap_or(0);
+        if buf.is_null() || size < needed {
+            return needed;
+        }
         return write_ansi_cstr(buf, size, val_str);
     }
     set_current_last_error(ERROR_ENVVAR_NOT_FOUND);
@@ -1082,7 +1111,11 @@ extern "win64" fn k32_find_next_file_a(handle: u64, data: *mut Win32FindDataALay
 
 extern "win64" fn k32_find_close(handle: u64) -> i32 {
     let removed = with_active_runtime(|state| {
-        if let Some(windows_runtime::handle_table::HandleEntry::FindSearch(fid)) =
+        if matches!(
+            state.handles.get(Handle(handle)),
+            Some(windows_runtime::handle_table::HandleEntry::FindSearch(fid))
+                if (fid.0 & SNAP_HANDLE_TAG) == 0
+        ) && let Some(windows_runtime::handle_table::HandleEntry::FindSearch(fid)) =
             state.handles.remove(Handle(handle))
         {
             Some(fid.0)
@@ -1095,11 +1128,7 @@ extern "win64" fn k32_find_close(handle: u64) -> i32 {
         FIND_SESSIONS.lock().retain(|s| s.id != id);
         return 1;
     }
-    let snap_removed = SNAP_SESSIONS.lock().iter().position(|s| u64::from(s.id) == handle);
-    if let Some(pos) = snap_removed {
-        SNAP_SESSIONS.lock().remove(pos);
-        return 1;
-    }
+    set_current_last_error(ERROR_INVALID_HANDLE);
     0
 }
 
@@ -1218,14 +1247,14 @@ extern "win64" fn k32_set_file_pointer(
     let Some(fd) = fd_opt else {
         return u32::MAX;
     };
-    let hi = if dist_high.is_null() {
-        0i64
+    let offset = if dist_high.is_null() {
+        i64::from(dist_low)
     } else {
         // SAFETY: `dist_high` readable 4 byte.
-        i64::from(unsafe { dist_high.read() })
+        let hi = i64::from(unsafe { dist_high.read() });
+        let lo = i64::from(u32::from_ne_bytes(dist_low.to_ne_bytes()));
+        (hi << 32) | lo
     };
-    let lo = i64::from(u32::from_ne_bytes(dist_low.to_ne_bytes()));
-    let offset = (hi << 32) | lo;
     let whence = match move_method {
         1 => SEEK_CUR,
         2 => SEEK_END,
@@ -1296,11 +1325,20 @@ extern "win64" fn k32_create_file_mapping_w(
     let fd_opt = if file_handle == INVALID_HANDLE_VALUE || file_handle == 0 {
         None
     } else {
-        with_active_runtime(|state| match state.handles.get(Handle(file_handle)) {
-            Some(windows_runtime::handle_table::HandleEntry::File(fd)) => Some(FileDescriptor::from_raw(fd.0)),
+        let orig_fd = with_active_runtime(|state| match state.handles.get(Handle(file_handle)) {
+            Some(windows_runtime::handle_table::HandleEntry::File(fd)) => {
+                Some(FileDescriptor::from_raw(fd.0))
+            }
             _ => None,
         })
-        .flatten()
+        .flatten();
+        match orig_fd {
+            Some(fd) => match crate::syscall::sys_dup(fd) {
+                Ok(dup_fd) => Some(dup_fd),
+                Err(_) => return 0,
+            },
+            None => return 0,
+        }
     };
     let effective_size = if size > 0 {
         usize::try_from(size).unwrap_or(0)
@@ -1315,7 +1353,7 @@ extern "win64" fn k32_create_file_mapping_w(
         fd: fd_opt,
         size: effective_size,
     });
-    with_active_runtime(|state| {
+    let inserted = with_active_runtime(|state| {
         state
             .handles
             .insert(windows_runtime::handle_table::HandleEntry::FileMapping(
@@ -1323,8 +1361,14 @@ extern "win64" fn k32_create_file_mapping_w(
             ))
             .map(|h| h.0)
     })
-    .flatten()
-    .unwrap_or(0)
+    .flatten();
+    match inserted {
+        Some(h) => h,
+        None => {
+            release_file_mapping(id);
+            0
+        }
+    }
 }
 
 extern "win64" fn k32_create_file_mapping_a(
@@ -1378,13 +1422,17 @@ extern "win64" fn k32_map_view_of_file(
         return core::ptr::null_mut();
     };
     let flags = if fd_opt.is_some() {
-        MAP_PRIVATE
+        MAP_SHARED
     } else {
         MAP_PRIVATE | MAP_ANONYMOUS
     };
     let Ok(ptr) = sys_mmap(None, nz, PROT_READ | PROT_WRITE, flags, fd_opt, off) else {
         return core::ptr::null_mut();
     };
+    MAPPED_VIEWS.lock().push(MappedViewRecord {
+        addr: ptr.as_ptr().addr(),
+        len: page_len,
+    });
     ptr.as_ptr()
 }
 
@@ -1392,8 +1440,17 @@ extern "win64" fn k32_unmap_view_of_file(addr: *const u8) -> i32 {
     if addr.is_null() {
         return 0;
     }
+    let key = addr.addr();
+    let len = {
+        let mut guard = MAPPED_VIEWS.lock();
+        guard
+            .iter()
+            .position(|v| v.addr == key)
+            .map(|pos| guard.remove(pos).len)
+            .unwrap_or(4096)
+    };
     if let Some(nn) = core::ptr::NonNull::new(addr.cast_mut())
-        && let Some(nz) = core::num::NonZeroUsize::new(4096)
+        && let Some(nz) = core::num::NonZeroUsize::new(len)
     {
         let _ = sys_munmap(nn, nz);
     }
@@ -1413,16 +1470,21 @@ extern "win64" fn k32_create_pipe(
         return 0;
     };
     let handles = with_active_runtime(|state| {
-        let rh = state
+        let r = state
             .handles
-            .insert(windows_runtime::handle_table::HandleEntry::File(FileDescriptorRaw(r_fd.as_raw())));
-        let wh = state
+            .insert(windows_runtime::handle_table::HandleEntry::File(
+                FileDescriptorRaw(r_fd.as_raw()),
+            ))?;
+        let Some(w) = state
             .handles
-            .insert(windows_runtime::handle_table::HandleEntry::File(FileDescriptorRaw(w_fd.as_raw())));
-        match (rh, wh) {
-            (Some(r), Some(w)) => Some((r.0, w.0)),
-            _ => None,
-        }
+            .insert(windows_runtime::handle_table::HandleEntry::File(
+                FileDescriptorRaw(w_fd.as_raw()),
+            ))
+        else {
+            let _ = state.handles.remove(r);
+            return None;
+        };
+        Some((r.0, w.0))
     })
     .flatten();
     match handles {
@@ -1470,15 +1532,20 @@ extern "win64" fn k32_create_process_w(
     let cmd_bytes = read_wide_string(cmd_line.cast_const()).unwrap_or_else(|| target_bytes.clone());
     let target_str = core::str::from_utf8(&target_bytes).unwrap_or("");
     let cmd_str = core::str::from_utf8(&cmd_bytes).unwrap_or(target_str);
-    let trimmed_target = target_str.trim().trim_matches('"');
+    let trimmed_target = target_str.trim();
     let first_token = if !app_name.is_null() {
-        trimmed_target
+        trimmed_target.trim_matches('"')
+    } else if let Some(rest) = trimmed_target.strip_prefix('"') {
+        rest.split('"').next().unwrap_or(rest)
     } else {
-        trimmed_target.split_whitespace().next().unwrap_or(trimmed_target)
+        trimmed_target
+            .split_whitespace()
+            .next()
+            .unwrap_or(trimmed_target)
     };
     let cur_dir_buf = read_wide_string(current_dir);
 
-    let spawn_res: Option<Result<(u64, u32), crate::HostError>> = with_active_runtime(|state| {
+    let spawn_res: Option<Result<(u64, u64, u32), crate::HostError>> = with_active_runtime(|state| {
         let host_exe = state
             .module_loader
             .filesystem()
@@ -1496,20 +1563,33 @@ extern "win64" fn k32_create_process_w(
             command_line_utf8: cmd_str,
             current_dir_host_path: cur_dir_slice,
         };
-        let (proc_id, pid) = state.process_manager.spawn_child(&mut state.ntsync, &req)?;
-        let handle = state
+        let (proc_id, pid) = state.process_manager.spawn_child_with_refs(&mut state.ntsync, &req, 2)?;
+        let Some(h_proc) = state
             .handles
             .insert(windows_runtime::handle_table::HandleEntry::ChildProcess(proc_id))
-            .ok_or(crate::HostError::IoError("handle table full"))?;
-        Ok((handle.0, pid))
+        else {
+            state.process_manager.release_handle(proc_id, &mut state.ntsync);
+            state.process_manager.release_handle(proc_id, &mut state.ntsync);
+            return Err(crate::HostError::IoError("handle table full"));
+        };
+        let Some(h_thread) = state
+            .handles
+            .insert(windows_runtime::handle_table::HandleEntry::ChildProcess(proc_id))
+        else {
+            let _ = state.handles.remove(h_proc);
+            state.process_manager.release_handle(proc_id, &mut state.ntsync);
+            state.process_manager.release_handle(proc_id, &mut state.ntsync);
+            return Err(crate::HostError::IoError("handle table full"));
+        };
+        Ok((h_proc.0, h_thread.0, pid))
     });
     match spawn_res {
-        Some(Ok((proc_handle, pid))) => {
+        Some(Ok((proc_handle, thread_handle, pid))) => {
             // SAFETY: `proc_info` non-null writable 24 byte.
             unsafe {
                 proc_info.write(ProcessInformationLayout {
                     process_handle: proc_handle,
-                    thread_handle: proc_handle,
+                    thread_handle,
                     process_id: pid,
                     thread_id: pid,
                 });
@@ -1560,21 +1640,49 @@ extern "win64" fn k32_create_toolhelp32_snapshot(_flags: u32, _pid: u32) -> u64 
         state.process_manager.build_process_snapshot(pid, "app.exe")
     })
     .unwrap_or_default();
-    let id = 0x7000_0000u32.saturating_add(NEXT_FIND_ID.fetch_add(1, Ordering::Relaxed));
+    let id = SNAP_HANDLE_TAG | (NEXT_FIND_ID.fetch_add(1, Ordering::Relaxed) & 0x7FFF_FFFF).max(1);
     SNAP_SESSIONS.lock().push(ProcessSnapSession {
         id,
         items,
         cursor: 0,
     });
-    u64::from(id)
+    with_active_runtime(|state| {
+        state
+            .handles
+            .insert(windows_runtime::handle_table::HandleEntry::FindSearch(
+                windows_runtime::nt_types::FindSearchId(id),
+            ))
+            .map(|h| h.0)
+    })
+    .flatten()
+    .unwrap_or_else(|| {
+        SNAP_SESSIONS.lock().retain(|s| s.id != id);
+        INVALID_HANDLE_VALUE
+    })
+}
+
+fn snap_session_id(handle: u64) -> Option<u32> {
+    with_active_runtime(|state| match state.handles.get(Handle(handle)) {
+        Some(windows_runtime::handle_table::HandleEntry::FindSearch(fid))
+            if (fid.0 & SNAP_HANDLE_TAG) != 0 =>
+        {
+            Some(fid.0)
+        }
+        _ => None,
+    })
+    .flatten()
 }
 
 extern "win64" fn k32_process32_first_w(handle: u64, entry: *mut ProcessEntry32WLayout) -> i32 {
     if entry.is_null() {
         return 0;
     }
+    let Some(snap_id) = snap_session_id(handle) else {
+        set_current_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    };
     let mut guard = SNAP_SESSIONS.lock();
-    let Some(session) = guard.iter_mut().find(|s| u64::from(s.id) == handle) else {
+    let Some(session) = guard.iter_mut().find(|s| s.id == snap_id) else {
         return 0;
     };
     session.cursor = 0;
@@ -1599,8 +1707,12 @@ extern "win64" fn k32_process32_next_w(handle: u64, entry: *mut ProcessEntry32WL
     if entry.is_null() {
         return 0;
     }
+    let Some(snap_id) = snap_session_id(handle) else {
+        set_current_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    };
     let mut guard = SNAP_SESSIONS.lock();
-    let Some(session) = guard.iter_mut().find(|s| u64::from(s.id) == handle) else {
+    let Some(session) = guard.iter_mut().find(|s| s.id == snap_id) else {
         return 0;
     };
     let Some(item) = session.items.get(session.cursor) else {
@@ -1647,10 +1759,16 @@ extern "win64" fn k32_create_event_ex_w(
     };
     with_active_runtime(|state| {
         let obj = state.ntsync.create_event(reset, init).ok()?;
-        state
+        match state
             .handles
             .insert(windows_runtime::handle_table::HandleEntry::NtSyncEvent(obj))
-            .map(|h| h.0)
+        {
+            Some(h) => Some(h.0),
+            None => {
+                let _ = state.ntsync.close_object(obj);
+                None
+            }
+        }
     })
     .flatten()
     .unwrap_or(0)
@@ -1668,10 +1786,16 @@ extern "win64" fn k32_create_semaphore_ex_w(
     let max_v = u32::try_from(maximum.max(1)).unwrap_or(1);
     with_active_runtime(|state| {
         let obj = state.ntsync.create_semaphore(init, max_v).ok()?;
-        state
+        match state
             .handles
             .insert(windows_runtime::handle_table::HandleEntry::NtSyncSemaphore(obj))
-            .map(|h| h.0)
+        {
+            Some(h) => Some(h.0),
+            None => {
+                let _ = state.ntsync.close_object(obj);
+                None
+            }
+        }
     })
     .flatten()
     .unwrap_or(0)
@@ -1685,10 +1809,16 @@ extern "win64" fn k32_create_mutex_a(_sec: u64, initial_owner: i32, _name: *cons
     };
     with_active_runtime(|state| {
         let obj = state.ntsync.create_mutex(owner).ok()?;
-        state
+        match state
             .handles
             .insert(windows_runtime::handle_table::HandleEntry::NtSyncMutex(obj))
-            .map(|h| h.0)
+        {
+            Some(h) => Some(h.0),
+            None => {
+                let _ = state.ntsync.close_object(obj);
+                None
+            }
+        }
     })
     .flatten()
     .unwrap_or(0)
@@ -1706,33 +1836,35 @@ extern "win64" fn k32_wait_multiple_ex(
     timeout_ms: u32,
     _alertable: i32,
 ) -> u32 {
-    if count == 0 || handles.is_null() {
+    if count == 0 || count > 64 || handles.is_null() {
+        set_current_last_error(ERROR_INVALID_PARAMETER);
         return u32::MAX;
     }
-    let ids: SmallVec<[windows_runtime::ntsync::NtSyncObjectId; 16]> = with_active_runtime(|state| {
-        let mut out = SmallVec::new();
-        for idx in 0..usize::try_from(count).unwrap_or(0).min(64) {
-            // SAFETY: Pemanggil menjamin array `handles` berisi `count` entri.
-            let h = unsafe { handles.add(idx).read() };
-            let id = match state.handles.get(Handle(h)) {
-                Some(windows_runtime::handle_table::HandleEntry::NtSyncEvent(i))
-                | Some(windows_runtime::handle_table::HandleEntry::NtSyncMutex(i))
-                | Some(windows_runtime::handle_table::HandleEntry::NtSyncSemaphore(i)) => Some(i),
-                Some(windows_runtime::handle_table::HandleEntry::ChildProcess(pid)) => {
-                    state.process_manager.ntsync_event_for(pid)
-                }
-                _ => None,
-            };
-            if let Some(obj) = id {
-                out.push(obj);
+    let count_usize = usize::try_from(count).unwrap_or(0);
+    let ids_opt: Option<SmallVec<[windows_runtime::ntsync::NtSyncObjectId; 16]>> =
+        with_active_runtime(|state| {
+            let mut out = SmallVec::new();
+            for idx in 0..count_usize {
+                // SAFETY: Pemanggil menjamin array `handles` berisi `count` entri.
+                let h = unsafe { handles.add(idx).read() };
+                let id = match state.handles.get(Handle(h)) {
+                    Some(windows_runtime::handle_table::HandleEntry::NtSyncEvent(i))
+                    | Some(windows_runtime::handle_table::HandleEntry::NtSyncMutex(i))
+                    | Some(windows_runtime::handle_table::HandleEntry::NtSyncSemaphore(i)) => Some(i),
+                    Some(windows_runtime::handle_table::HandleEntry::ChildProcess(pid)) => {
+                        state.process_manager.ntsync_event_for(pid)
+                    }
+                    _ => None,
+                }?;
+                out.push(id);
             }
-        }
-        out
-    })
-    .unwrap_or_default();
-    if ids.is_empty() {
+            Some(out)
+        })
+        .flatten();
+    let Some(ids) = ids_opt else {
+        set_current_last_error(ERROR_INVALID_HANDLE);
         return u32::MAX;
-    }
+    };
     let dev_fd = with_active_runtime(|state| state.ntsync.device_fd());
     let Some(fd) = dev_fd else {
         return u32::MAX;
@@ -2369,9 +2501,8 @@ extern "win64" fn k32_get_long_path_name_w(src: *const u16, dst: *mut u16, cap: 
     k32_get_full_path_name_w(src, cap, dst, core::ptr::null_mut())
 }
 
-extern "win64" fn k32_sleep_tiny_zero() -> u32 {
-    let _ = sys_nanosleep(0);
-    0
+extern "win64" fn k32_flush_view_of_file(_addr: *const u8, _bytes: u64) -> i32 {
+    1
 }
 
 /// resolve_kernel32_wave3a_symbol - Meresolusi 247 simbol tambahan `kernel32.dll` Wave 3A.
@@ -2518,7 +2649,7 @@ pub fn resolve_kernel32_wave3a_symbol(name: &str) -> Option<VirtualAddress> {
         "IsValidLocale" => (k32_is_valid_locale as *const ()).addr(),
         "GetFullPathNameW" => (k32_get_full_path_name_w as *const ()).addr(),
         "GetLongPathNameW" => (k32_get_long_path_name_w as *const ()).addr(),
-        "FlushViewOfFile" => (k32_sleep_tiny_zero as *const ()).addr(),
+        "FlushViewOfFile" => (k32_flush_view_of_file as *const ()).addr(),
         _ => return crate::kernel32_wave3a_stubs::resolve_kernel32_wave3a_stub(name),
     };
     Some(VirtualAddress::new(u64::try_from(addr).ok()?))

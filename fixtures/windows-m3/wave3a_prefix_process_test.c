@@ -246,6 +246,11 @@ void mainCRTStartup(void) {
         print_str("FAIL: CreateProcessW\n");
         ExitProcess(10);
     }
+    // Idiom Win32 standar: tutup hThread sebelum menunggu hProcess (uji refcount).
+    if (pi.hThread == pi.hProcess || !CloseHandle(pi.hThread)) {
+        print_str("FAIL: CloseHandle(hThread)\n");
+        ExitProcess(12);
+    }
     DWORD wr = WaitForSingleObject(pi.hProcess, 5000);
     DWORD child_code = 0;
     GetExitCodeProcess(pi.hProcess, &child_code);
