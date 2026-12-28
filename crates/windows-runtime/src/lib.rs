@@ -11,6 +11,7 @@ pub mod ntsync;
 pub mod path;
 pub mod symbol_registry;
 pub mod unicode;
+pub mod unwind;
 pub mod virtual_memory;
 
 pub use diagnostics::{format_inspect_report, format_missing_symbol, format_symbol_call};
@@ -31,9 +32,13 @@ pub use ntsync::{
 pub use path::{PathError, RelativePathSegments, translate_windows_path};
 pub use symbol_registry::{
     AuditedSymbol, ImportAuditReport, SymbolEntry, SymbolId, SymbolRegistry, SymbolStatus,
-    WAVE_ONE_A_SYMBOLS, WAVE_ONE_B_SYMBOLS,
+    WAVE_ONE_A_SYMBOLS, WAVE_ONE_B_SYMBOLS, WAVE_ONE_C_SYMBOLS,
 };
 pub use unicode::{utf8_to_utf16le, utf16le_to_utf8};
+pub use unwind::{
+    MAX_UNWIND_CHAIN_DEPTH, UNW_FLAG_CHAININFO, UnwindCode, UnwindError, UnwindInfoHeader,
+    UnwindOp, X64ContextSubset, parse_unwind_header, unwind_frame,
+};
 pub use virtual_memory::{
     MEM_PRIVATE, MemoryBasicInformation, RegionEntry, VIRTUAL_PAGE_SIZE, VirtualMemoryError,
     VirtualMemoryTracker,

@@ -1,0 +1,693 @@
+// Copyright (c) budicuy by dolphin developer 2026
+//! Parser `UNWIND_INFO` x64 dan evaluator stack unwind murni `no_std` (ramah Miri).
+
+use portable_executable::{RelativeVirtualAddress, RuntimeFunction, VirtualAddress};
+
+/// Flag `UNWIND_INFO`: terdapat `RUNTIME_FUNCTION` berantai di akhir array `UNWIND_CODE`.
+pub const UNW_FLAG_CHAININFO: u8 = 0x04;
+
+/// Batas maksimum kedalaman rantai `UNW_FLAG_CHAININFO` untuk mencegah siklus tak hingga.
+pub const MAX_UNWIND_CHAIN_DEPTH: usize = 16;
+
+/// UnwindInfoHeader - Header tetap `UNWIND_INFO` PE32+ x64 (4 byte).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UnwindInfoHeader {
+    /// Bit 0..=2 versi (1 atau 2); bit 3..=7 flag (`UNW_FLAG_*`).
+    pub version_and_flags: u8,
+    /// Ukuran prolog dalam byte.
+    pub size_of_prolog: u8,
+    /// Jumlah entri 16-bit `UNWIND_CODE` yang mengikuti header.
+    pub count_of_codes: u8,
+    /// Bit 0..=3 register frame (`0` bila tidak ada); bit 4..=7 offset dikali 16.
+    pub frame_register_and_offset: u8,
+}
+
+const _: () = assert!(core::mem::size_of::<UnwindInfoHeader>() == 4);
+
+impl UnwindInfoHeader {
+    /// version - Mengembalikan versi struktur `UNWIND_INFO` (bit 0..=2).
+    ///
+    /// # Returns
+    /// Nomor versi 3-bit (`0..=7`).
+    ///
+    /// # Context
+    /// Fungsi `const` murni tanpa alokasi heap.
+    pub const fn version(self) -> u8 {
+        self.version_and_flags & 0x07
+    }
+
+    /// flags - Mengembalikan flag `UNWIND_INFO` (bit 3..=7).
+    ///
+    /// # Returns
+    /// Bitmask flag 5-bit (mis. `UNW_FLAG_CHAININFO`).
+    ///
+    /// # Context
+    /// Fungsi `const` murni tanpa alokasi heap.
+    pub const fn flags(self) -> u8 {
+        self.version_and_flags >> 3
+    }
+
+    /// frame_register - Mengembalikan indeks register frame (`0` bila tidak digunakan).
+    ///
+    /// # Returns
+    /// Indeks register x64 4-bit (`0..=15`).
+    ///
+    /// # Context
+    /// Fungsi `const` murni tanpa alokasi heap.
+    pub const fn frame_register(self) -> u8 {
+        self.frame_register_and_offset & 0x0F
+    }
+
+    /// frame_offset - Mengembalikan offset register frame dalam byte (nilai 4-bit × 16).
+    ///
+    /// # Returns
+    /// Offset byte (`0..=240`, kelipatan 16).
+    ///
+    /// # Context
+    /// Fungsi `const` murni tanpa alokasi heap.
+    pub const fn frame_offset(self) -> u64 {
+        ((self.frame_register_and_offset >> 4) as u64) * 16
+    }
+}
+
+/// UnwindCode - Satu slot 2-byte `UNWIND_CODE` pada PE32+ x64.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UnwindCode {
+    /// Offset byte dari awal prolog saat operasi ini selesai.
+    pub code_offset: u8,
+    /// Bit 0..=3 kode operasi (`UWOP_*`); bit 4..=7 info tambahan opcode.
+    pub unwind_op_and_info: u8,
+}
+
+const _: () = assert!(core::mem::size_of::<UnwindCode>() == 2);
+
+impl UnwindCode {
+    /// op - Mengembalikan enum `UnwindOp` dari nibble bawah.
+    ///
+    /// # Returns
+    /// Varian `UnwindOp` hasil dekode bit 0..=3.
+    ///
+    /// # Context
+    /// Fungsi `const` murni tanpa alokasi heap.
+    pub const fn op(self) -> UnwindOp {
+        match self.unwind_op_and_info & 0x0F {
+            0 => UnwindOp::PushNonVol,
+            1 => UnwindOp::AllocLarge,
+            2 => UnwindOp::AllocSmall,
+            3 => UnwindOp::SetFrameReg,
+            4 => UnwindOp::SaveNonVol,
+            5 => UnwindOp::SaveNonVolFar,
+            8 => UnwindOp::SaveXmm128,
+            9 => UnwindOp::SaveXmm128Far,
+            10 => UnwindOp::PushMachFrame,
+            other => UnwindOp::Unknown(other),
+        }
+    }
+
+    /// op_info - Mengembalikan nibble atas `op_info` (`0..=15`).
+    ///
+    /// # Returns
+    /// Nilai info 4-bit.
+    ///
+    /// # Context
+    /// Fungsi `const` murni tanpa alokasi heap.
+    pub const fn op_info(self) -> u8 {
+        self.unwind_op_and_info >> 4
+    }
+}
+
+/// UnwindOp - Kode operasi prolog x64 (`UWOP_*`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnwindOp {
+    /// `UWOP_PUSH_NONVOL` (0): push register non-volatil ke stack.
+    PushNonVol,
+    /// `UWOP_ALLOC_LARGE` (1): alokasi ruang stack besar.
+    AllocLarge,
+    /// `UWOP_ALLOC_SMALL` (2): alokasi ruang stack kecil (`op_info * 8 + 8`).
+    AllocSmall,
+    /// `UWOP_SET_FPREG` (3): set register frame (`rbp` dsb.).
+    SetFrameReg,
+    /// `UWOP_SAVE_NONVOL` (4): simpan register non-volatil ke offset ter-skala.
+    SaveNonVol,
+    /// `UWOP_SAVE_NONVOL_FAR` (5): simpan register non-volatil ke offset 32-bit.
+    SaveNonVolFar,
+    /// `UWOP_SAVE_XMM128` (8): simpan register XMM128 (dilewati oleh subset GPR).
+    SaveXmm128,
+    /// `UWOP_SAVE_XMM128_FAR` (9): simpan register XMM128 offset jauh (dilewati).
+    SaveXmm128Far,
+    /// `UWOP_PUSH_MACHFRAME` (10): frame interrupt/exception mesin x64.
+    PushMachFrame,
+    /// Opcode yang tidak dikenali pada subset Wave 1C.
+    Unknown(u8),
+}
+
+/// X64ContextSubset - Snapshot register integer x64 ramping untuk unwind & VEH Wave 1C (144 byte).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct X64ContextSubset {
+    /// Register `rax` (indeks 0).
+    pub rax: u64,
+    /// Register `rcx` (indeks 1).
+    pub rcx: u64,
+    /// Register `rdx` (indeks 2).
+    pub rdx: u64,
+    /// Register `rbx` (indeks 3).
+    pub rbx: u64,
+    /// Register `rsp` (indeks 4).
+    pub rsp: u64,
+    /// Register `rbp` (indeks 5).
+    pub rbp: u64,
+    /// Register `rsi` (indeks 6).
+    pub rsi: u64,
+    /// Register `rdi` (indeks 7).
+    pub rdi: u64,
+    /// Register `r8` (indeks 8).
+    pub r8: u64,
+    /// Register `r9` (indeks 9).
+    pub r9: u64,
+    /// Register `r10` (indeks 10).
+    pub r10: u64,
+    /// Register `r11` (indeks 11).
+    pub r11: u64,
+    /// Register `r12` (indeks 12).
+    pub r12: u64,
+    /// Register `r13` (indeks 13).
+    pub r13: u64,
+    /// Register `r14` (indeks 14).
+    pub r14: u64,
+    /// Register `r15` (indeks 15).
+    pub r15: u64,
+    /// Instruction pointer `rip`.
+    pub rip: u64,
+    /// Register flag `eflags`.
+    pub eflags: u64,
+}
+
+const _: () = assert!(core::mem::size_of::<X64ContextSubset>() == 144);
+const _: () = assert!(core::mem::offset_of!(X64ContextSubset, rsp) == 32);
+const _: () = assert!(core::mem::offset_of!(X64ContextSubset, rbp) == 40);
+const _: () = assert!(core::mem::offset_of!(X64ContextSubset, rip) == 128);
+
+/// UnwindError - Kesalahan saat mem-parse atau mengeksekusi `UNWIND_INFO`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnwindError {
+    /// Buffer `UNWIND_INFO`, array `UNWIND_CODE`, atau blok chaininfo terpotong.
+    TruncatedInfo,
+    /// Nomor versi `UNWIND_INFO` bukan `1` atau `2`.
+    UnsupportedVersion(u8),
+    /// Opcode `UNWIND_CODE` tidak didukung atau info tidak valid.
+    UnsupportedOpcode(u8),
+    /// Pembacaan memori stack lewat `stack_reader` gagal.
+    StackReadFailed,
+    /// Kedalaman rantai `UNW_FLAG_CHAININFO` melampaui `MAX_UNWIND_CHAIN_DEPTH`.
+    ChainLimitExceeded,
+}
+
+fn read_u16_slot(codes_bytes: &[u8], slot_index: usize) -> Result<u16, UnwindError> {
+    let offset = slot_index
+        .checked_mul(2)
+        .ok_or(UnwindError::TruncatedInfo)?;
+    let end = offset.checked_add(2).ok_or(UnwindError::TruncatedInfo)?;
+    let raw = codes_bytes
+        .get(offset..end)
+        .ok_or(UnwindError::TruncatedInfo)?;
+    let arr: [u8; 2] = raw.try_into().map_err(|_| UnwindError::TruncatedInfo)?;
+    Ok(u16::from_le_bytes(arr))
+}
+
+fn read_u32_le_at(bytes: &[u8], offset: usize) -> Result<u32, UnwindError> {
+    let end = offset.checked_add(4).ok_or(UnwindError::TruncatedInfo)?;
+    let raw = bytes.get(offset..end).ok_or(UnwindError::TruncatedInfo)?;
+    let arr: [u8; 4] = raw.try_into().map_err(|_| UnwindError::TruncatedInfo)?;
+    Ok(u32::from_le_bytes(arr))
+}
+
+fn read_register(context: &X64ContextSubset, reg_index: u8) -> Result<u64, UnwindError> {
+    match reg_index {
+        0 => Ok(context.rax),
+        1 => Ok(context.rcx),
+        2 => Ok(context.rdx),
+        3 => Ok(context.rbx),
+        4 => Ok(context.rsp),
+        5 => Ok(context.rbp),
+        6 => Ok(context.rsi),
+        7 => Ok(context.rdi),
+        8 => Ok(context.r8),
+        9 => Ok(context.r9),
+        10 => Ok(context.r10),
+        11 => Ok(context.r11),
+        12 => Ok(context.r12),
+        13 => Ok(context.r13),
+        14 => Ok(context.r14),
+        15 => Ok(context.r15),
+        other => Err(UnwindError::UnsupportedOpcode(other)),
+    }
+}
+
+fn write_register(
+    context: &mut X64ContextSubset,
+    reg_index: u8,
+    value: u64,
+) -> Result<(), UnwindError> {
+    match reg_index {
+        0 => context.rax = value,
+        1 => context.rcx = value,
+        2 => context.rdx = value,
+        3 => context.rbx = value,
+        4 => context.rsp = value,
+        5 => context.rbp = value,
+        6 => context.rsi = value,
+        7 => context.rdi = value,
+        8 => context.r8 = value,
+        9 => context.r9 = value,
+        10 => context.r10 = value,
+        11 => context.r11 = value,
+        12 => context.r12 = value,
+        13 => context.r13 = value,
+        14 => context.r14 = value,
+        15 => context.r15 = value,
+        other => return Err(UnwindError::UnsupportedOpcode(other)),
+    }
+    Ok(())
+}
+
+/// parse_unwind_header - Membaca 4-byte header `UNWIND_INFO` dan memvalidasi versinya.
+///
+/// # Parameters
+/// - `bytes`: Slice mulai dari awal struktur `UNWIND_INFO`.
+///
+/// # Returns
+/// `UnwindInfoHeader` tervalidasi.
+///
+/// # Errors
+/// Mengembalikan `TruncatedInfo` jika panjang < 4 byte, atau `UnsupportedVersion`
+/// bila versi bukan `1` atau `2`.
+///
+/// # Context
+/// Fungsi `no_std` murni tanpa alokasi heap.
+pub fn parse_unwind_header(bytes: &[u8]) -> Result<UnwindInfoHeader, UnwindError> {
+    if bytes.len() < 4 {
+        return Err(UnwindError::TruncatedInfo);
+    }
+    let header = UnwindInfoHeader {
+        version_and_flags: bytes[0],
+        size_of_prolog: bytes[1],
+        count_of_codes: bytes[2],
+        frame_register_and_offset: bytes[3],
+    };
+    let version = header.version();
+    if version != 1 && version != 2 {
+        return Err(UnwindError::UnsupportedVersion(version));
+    }
+    Ok(header)
+}
+
+/// unwind_frame - Menerapkan satu blok `UNWIND_INFO` terhadap `X64ContextSubset`.
+///
+/// # Parameters
+/// - `unwind_bytes`: Slice yang dimulai di awal `UNWIND_INFO` (minimal sampai akhir `chaininfo`).
+/// - `stack_reader`: Closure pembaca `u64` dari alamat stack guest; `None` bila gagal.
+/// - `context`: Snapshot register yang akan dimodifikasi mundur satu frame.
+///
+/// # Returns
+/// Pasangan `(establisher_frame, chained_function)`. Jika `UNW_FLAG_CHAININFO` aktif,
+/// return address **belum** di-pop dan `chained_function` berisi `Some(RuntimeFunction)`
+/// agar pemanggil melanjutkan evaluasi pada rantai berikutnya (maksimal `MAX_UNWIND_CHAIN_DEPTH`).
+///
+/// # Errors
+/// Mengembalikan `UnwindError` jika data terpotong, versi/opcode tidak didukung,
+/// kalkulasi alamat overflow, atau `stack_reader` gagal.
+///
+/// # Context
+/// Fungsi `no_std` murni dan aman dijalankan penuh di bawah Miri.
+pub fn unwind_frame(
+    unwind_bytes: &[u8],
+    stack_reader: impl Fn(u64) -> Option<u64>,
+    context: &mut X64ContextSubset,
+) -> Result<(VirtualAddress, Option<RuntimeFunction>), UnwindError> {
+    let header = parse_unwind_header(unwind_bytes)?;
+    let code_count = usize::from(header.count_of_codes);
+    let codes_byte_len = code_count
+        .checked_mul(2)
+        .ok_or(UnwindError::TruncatedInfo)?;
+    let codes_end = 4usize
+        .checked_add(codes_byte_len)
+        .ok_or(UnwindError::TruncatedInfo)?;
+    let codes_bytes = unwind_bytes
+        .get(4..codes_end)
+        .ok_or(UnwindError::TruncatedInfo)?;
+
+    let frame_base = if header.frame_register() != 0 {
+        let reg_val = read_register(context, header.frame_register())?;
+        reg_val
+            .checked_sub(header.frame_offset())
+            .ok_or(UnwindError::StackReadFailed)?
+    } else {
+        context.rsp
+    };
+
+    let mut index = 0usize;
+    let mut mach_frame_seen = false;
+    while index < code_count {
+        let slot_off = index.checked_mul(2).ok_or(UnwindError::TruncatedInfo)?;
+        let raw_code = codes_bytes
+            .get(slot_off..slot_off.checked_add(2).ok_or(UnwindError::TruncatedInfo)?)
+            .ok_or(UnwindError::TruncatedInfo)?;
+        let code = UnwindCode {
+            code_offset: raw_code[0],
+            unwind_op_and_info: raw_code[1],
+        };
+        let info = code.op_info();
+        match code.op() {
+            UnwindOp::PushNonVol => {
+                let value = stack_reader(context.rsp).ok_or(UnwindError::StackReadFailed)?;
+                write_register(context, info, value)?;
+                context.rsp = context
+                    .rsp
+                    .checked_add(8)
+                    .ok_or(UnwindError::StackReadFailed)?;
+                index = index.checked_add(1).ok_or(UnwindError::TruncatedInfo)?;
+            }
+            UnwindOp::AllocLarge => {
+                if info == 0 {
+                    let scaled = u64::from(read_u16_slot(codes_bytes, index.checked_add(1).ok_or(UnwindError::TruncatedInfo)?)?);
+                    let delta = scaled.checked_mul(8).ok_or(UnwindError::StackReadFailed)?;
+                    context.rsp = context
+                        .rsp
+                        .checked_add(delta)
+                        .ok_or(UnwindError::StackReadFailed)?;
+                    index = index.checked_add(2).ok_or(UnwindError::TruncatedInfo)?;
+                } else if info == 1 {
+                    let low = u64::from(read_u16_slot(codes_bytes, index.checked_add(1).ok_or(UnwindError::TruncatedInfo)?)?);
+                    let high = u64::from(read_u16_slot(codes_bytes, index.checked_add(2).ok_or(UnwindError::TruncatedInfo)?)?);
+                    let delta = low | (high << 16);
+                    context.rsp = context
+                        .rsp
+                        .checked_add(delta)
+                        .ok_or(UnwindError::StackReadFailed)?;
+                    index = index.checked_add(3).ok_or(UnwindError::TruncatedInfo)?;
+                } else {
+                    return Err(UnwindError::UnsupportedOpcode(1));
+                }
+            }
+            UnwindOp::AllocSmall => {
+                let delta = u64::from(info)
+                    .checked_mul(8)
+                    .and_then(|v| v.checked_add(8))
+                    .ok_or(UnwindError::StackReadFailed)?;
+                context.rsp = context
+                    .rsp
+                    .checked_add(delta)
+                    .ok_or(UnwindError::StackReadFailed)?;
+                index = index.checked_add(1).ok_or(UnwindError::TruncatedInfo)?;
+            }
+            UnwindOp::SetFrameReg => {
+                let frame_reg = header.frame_register();
+                if frame_reg != 0 {
+                    let reg_val = read_register(context, frame_reg)?;
+                    context.rsp = reg_val
+                        .checked_sub(header.frame_offset())
+                        .ok_or(UnwindError::StackReadFailed)?;
+                }
+                index = index.checked_add(1).ok_or(UnwindError::TruncatedInfo)?;
+            }
+            UnwindOp::SaveNonVol => {
+                let scaled = u64::from(read_u16_slot(codes_bytes, index.checked_add(1).ok_or(UnwindError::TruncatedInfo)?)?);
+                let addr = scaled
+                    .checked_mul(8)
+                    .and_then(|off| frame_base.checked_add(off))
+                    .ok_or(UnwindError::StackReadFailed)?;
+                let value = stack_reader(addr).ok_or(UnwindError::StackReadFailed)?;
+                write_register(context, info, value)?;
+                index = index.checked_add(2).ok_or(UnwindError::TruncatedInfo)?;
+            }
+            UnwindOp::SaveNonVolFar => {
+                let low = u64::from(read_u16_slot(codes_bytes, index.checked_add(1).ok_or(UnwindError::TruncatedInfo)?)?);
+                let high = u64::from(read_u16_slot(codes_bytes, index.checked_add(2).ok_or(UnwindError::TruncatedInfo)?)?);
+                let addr = frame_base
+                    .checked_add(low | (high << 16))
+                    .ok_or(UnwindError::StackReadFailed)?;
+                let value = stack_reader(addr).ok_or(UnwindError::StackReadFailed)?;
+                write_register(context, info, value)?;
+                index = index.checked_add(3).ok_or(UnwindError::TruncatedInfo)?;
+            }
+            UnwindOp::SaveXmm128 => {
+                let _ = read_u16_slot(codes_bytes, index.checked_add(1).ok_or(UnwindError::TruncatedInfo)?)?;
+                index = index.checked_add(2).ok_or(UnwindError::TruncatedInfo)?;
+            }
+            UnwindOp::SaveXmm128Far => {
+                let _ = read_u16_slot(codes_bytes, index.checked_add(1).ok_or(UnwindError::TruncatedInfo)?)?;
+                let _ = read_u16_slot(codes_bytes, index.checked_add(2).ok_or(UnwindError::TruncatedInfo)?)?;
+                index = index.checked_add(3).ok_or(UnwindError::TruncatedInfo)?;
+            }
+            UnwindOp::PushMachFrame => {
+                let base = if info == 1 {
+                    context
+                        .rsp
+                        .checked_add(8)
+                        .ok_or(UnwindError::StackReadFailed)?
+                } else {
+                    context.rsp
+                };
+                let saved_rip = stack_reader(base).ok_or(UnwindError::StackReadFailed)?;
+                let saved_rsp = stack_reader(base.checked_add(24).ok_or(UnwindError::StackReadFailed)?)
+                    .ok_or(UnwindError::StackReadFailed)?;
+                context.rip = saved_rip;
+                context.rsp = saved_rsp;
+                mach_frame_seen = true;
+                index = index.checked_add(1).ok_or(UnwindError::TruncatedInfo)?;
+            }
+            UnwindOp::Unknown(other) => {
+                return Err(UnwindError::UnsupportedOpcode(other));
+            }
+        }
+    }
+
+    if (header.flags() & UNW_FLAG_CHAININFO) != 0 {
+        let aligned_codes = code_count
+            .checked_add(1)
+            .ok_or(UnwindError::TruncatedInfo)?
+            & !1usize;
+        let chain_offset = 4usize
+            .checked_add(
+                aligned_codes
+                    .checked_mul(2)
+                    .ok_or(UnwindError::TruncatedInfo)?,
+            )
+            .ok_or(UnwindError::TruncatedInfo)?;
+        let begin = RelativeVirtualAddress::new(read_u32_le_at(unwind_bytes, chain_offset)?);
+        let end = RelativeVirtualAddress::new(read_u32_le_at(
+            unwind_bytes,
+            chain_offset.checked_add(4).ok_or(UnwindError::TruncatedInfo)?,
+        )?);
+        let unwind = RelativeVirtualAddress::new(read_u32_le_at(
+            unwind_bytes,
+            chain_offset.checked_add(8).ok_or(UnwindError::TruncatedInfo)?,
+        )?);
+        return Ok((
+            VirtualAddress::new(frame_base),
+            Some(RuntimeFunction {
+                begin_address: begin,
+                end_address: end,
+                unwind_data: unwind,
+            }),
+        ));
+    }
+
+    if !mach_frame_seen {
+        let return_address = stack_reader(context.rsp).ok_or(UnwindError::StackReadFailed)?;
+        context.rsp = context
+            .rsp
+            .checked_add(8)
+            .ok_or(UnwindError::StackReadFailed)?;
+        context.rip = return_address;
+    }
+
+    Ok((VirtualAddress::new(frame_base), None))
+}
+
+#[cfg(test)]
+mod tests {
+    use portable_executable::RelativeVirtualAddress;
+
+    use super::*;
+
+    fn read_from_stack(base: u64, slots: &[u64], addr: u64) -> Option<u64> {
+        let delta = addr.checked_sub(base)?;
+        if !delta.is_multiple_of(8) {
+            return None;
+        }
+        let idx = usize::try_from(delta / 8).ok()?;
+        slots.get(idx).copied()
+    }
+
+    #[test]
+    fn unwind_frame_handles_push_nonvol_alloc_small_and_pops_return_address() {
+        // Prolog: push rbp; push rbx; sub rsp, 0x20
+        // Reverse order codes:
+        //   ALLOC_SMALL info=3 => (3*8)+8 = 0x20
+        //   PUSH_NONVOL rbx (3)
+        //   PUSH_NONVOL rbp (5)
+        let unwind_bytes: [u8; 10] = [
+            0x01, 0x09, 0x03, 0x00, // header: v1, flags=0, prolog=9, codes=3, frame=0
+            0x09, 0x32, // ALLOC_SMALL (op=2, info=3 => 0x20)
+            0x05, 0x30, // PUSH_NONVOL rbx (op=0, info=3)
+            0x04, 0x50, // PUSH_NONVOL rbp (op=0, info=5)
+        ];
+
+        let base = 0x1000u64;
+        // Stack slots (8 bytes each): [0..3]=locals(0x20), [4]=saved rbx, [5]=saved rbp, [6]=ret_addr
+        let stack: [u64; 7] = [0, 0, 0, 0, 0xBBBB_1111, 0xCCCC_2222, 0x1_4000_2050];
+        let mut ctx = X64ContextSubset {
+            rsp: base,
+            rip: 0x1_4000_1020,
+            ..X64ContextSubset::default()
+        };
+
+        let result = unwind_frame(
+            &unwind_bytes,
+            |addr| read_from_stack(base, &stack, addr),
+            &mut ctx,
+        );
+        let (establisher, chained) = match result {
+            Ok(pair) => pair,
+            Err(err) => panic!("expected unwind_frame success, got {err:?}"),
+        };
+
+        assert_eq!(chained, None);
+        assert_eq!(establisher, VirtualAddress::new(base));
+        assert_eq!(ctx.rbx, 0xBBBB_1111);
+        assert_eq!(ctx.rbp, 0xCCCC_2222);
+        assert_eq!(ctx.rsp, base + 0x38);
+        assert_eq!(ctx.rip, 0x1_4000_2050);
+    }
+
+    #[test]
+    fn unwind_frame_handles_alloc_large_info_zero_and_one_plus_save_nonvol_and_xmm() {
+        // Case A: ALLOC_LARGE info=0 (slot * 8 = 0x20 * 8 = 0x100), SAVE_NONVOL rsi (6) at slot 1 (0x08),
+        // SAVE_XMM128 (skip 2 slots).
+        let bytes_a: [u8; 18] = [
+            0x01, 0x14, 0x06, 0x00, // v1, codes=6
+            0x14, 0x08, 0x02, 0x00, // SAVE_XMM128 (2 slots)
+            0x10, 0x64, 0x01, 0x00, // SAVE_NONVOL rsi (op=4, info=6), offset=1*8=0x08 (2 slots)
+            0x08, 0x01, 0x20, 0x00, // ALLOC_LARGE info=0, 0x20*8 = 0x100 (2 slots)
+            0x00, 0x00, // trailing padding
+        ];
+        let base_a = 0x2000u64;
+        let mut stack_a = [0u64; 34];
+        stack_a[1] = 0x5566_7788; // saved rsi at base_a + 8
+        stack_a[32] = 0x1_4000_9999; // ret_addr at base_a + 0x100
+        let mut ctx_a = X64ContextSubset {
+            rsp: base_a,
+            ..X64ContextSubset::default()
+        };
+        let (_, chained_a) = match unwind_frame(
+            &bytes_a,
+            |addr| read_from_stack(base_a, &stack_a, addr),
+            &mut ctx_a,
+        ) {
+            Ok(pair) => pair,
+            Err(err) => panic!("expected case A unwind success: {err:?}"),
+        };
+        assert_eq!(chained_a, None);
+        assert_eq!(ctx_a.rsi, 0x5566_7788);
+        assert_eq!(ctx_a.rsp, base_a + 0x108);
+        assert_eq!(ctx_a.rip, 0x1_4000_9999);
+
+        // Case B: ALLOC_LARGE info=1 (32-bit unscaled size = 0x120) + SET_FPREG (rbp, frame_offset=1 => 16).
+        let bytes_b: [u8; 12] = [
+            0x01, 0x0C, 0x04, 0x15, // v1, codes=4, frame_reg=5 (rbp), frame_offset=1 (16)
+            0x0C, 0x03, // SET_FPREG (1 slot)
+            0x08, 0x11, 0x20, 0x01, 0x00, 0x00, // ALLOC_LARGE info=1, size=0x0000_0120 (3 slots)
+        ];
+        let base_b = 0x3000u64;
+        let mut stack_b = [0u64; 37];
+        stack_b[36] = 0x1_4000_AAAA; // ret_addr at base_b + 0x120
+        let mut ctx_b = X64ContextSubset {
+            rsp: 0x2800, // simulasikan dynamic alloca
+            rbp: base_b + 16,
+            ..X64ContextSubset::default()
+        };
+        let (_, chained_b) = match unwind_frame(
+            &bytes_b,
+            |addr| read_from_stack(base_b, &stack_b, addr),
+            &mut ctx_b,
+        ) {
+            Ok(pair) => pair,
+            Err(err) => panic!("expected case B unwind success: {err:?}"),
+        };
+        assert_eq!(chained_b, None);
+        assert_eq!(ctx_b.rsp, base_b + 0x128);
+        assert_eq!(ctx_b.rip, 0x1_4000_AAAA);
+    }
+
+    #[test]
+    fn unwind_frame_returns_chained_runtime_function_when_chaininfo_set() {
+        // flags = UNW_FLAG_CHAININFO (0x04) => version_and_flags = 1 | (0x04 << 3) = 0x21
+        // count_of_codes = 1 => padded to 2 slots (4 bytes) before 12-byte RuntimeFunction.
+        let mut bytes = [0u8; 20];
+        bytes[0] = 0x21;
+        bytes[1] = 0x04;
+        bytes[2] = 0x01;
+        bytes[3] = 0x00;
+        bytes[4] = 0x04; // ALLOC_SMALL info=1 => 0x10
+        bytes[5] = 0x12;
+        bytes[6] = 0x00; // padding slot
+        bytes[7] = 0x00;
+        bytes[8..12].copy_from_slice(&0x1000u32.to_le_bytes());
+        bytes[12..16].copy_from_slice(&0x1080u32.to_le_bytes());
+        bytes[16..20].copy_from_slice(&0x2040u32.to_le_bytes());
+
+        let mut ctx = X64ContextSubset {
+            rsp: 0x4000,
+            rip: 0x1_4000_1050,
+            ..X64ContextSubset::default()
+        };
+        let (establisher, chained) = match unwind_frame(&bytes, |_| None, &mut ctx) {
+            Ok(pair) => pair,
+            Err(err) => panic!("expected chained unwind success: {err:?}"),
+        };
+        assert_eq!(establisher, VirtualAddress::new(0x4000));
+        assert_eq!(ctx.rsp, 0x4010);
+        // Return address belum di-pop sampai chain selesai.
+        assert_eq!(ctx.rip, 0x1_4000_1050);
+        assert_eq!(
+            chained,
+            Some(RuntimeFunction {
+                begin_address: RelativeVirtualAddress::new(0x1000),
+                end_address: RelativeVirtualAddress::new(0x1080),
+                unwind_data: RelativeVirtualAddress::new(0x2040),
+            })
+        );
+    }
+
+    #[test]
+    fn unwind_frame_rejects_truncated_info_bad_version_and_failed_stack_read() {
+        let mut ctx = X64ContextSubset {
+            rsp: 0x5000,
+            ..X64ContextSubset::default()
+        };
+        assert_eq!(parse_unwind_header(&[0x01, 0x00]), Err(UnwindError::TruncatedInfo));
+        assert_eq!(
+            parse_unwind_header(&[0x03, 0x00, 0x00, 0x00]),
+            Err(UnwindError::UnsupportedVersion(3))
+        );
+        // Header menyatakan 2 kode tetapi slice hanya 4 byte.
+        assert_eq!(
+            unwind_frame(&[0x01, 0x00, 0x02, 0x00], |_| None, &mut ctx),
+            Err(UnwindError::TruncatedInfo)
+        );
+        // Header valid dengan 0 kode, tetapi stack_reader gagal membaca return address.
+        assert_eq!(
+            unwind_frame(&[0x01, 0x00, 0x00, 0x00], |_| None, &mut ctx),
+            Err(UnwindError::StackReadFailed)
+        );
+        // Opcode tidak dikenal (0x07).
+        assert_eq!(
+            unwind_frame(&[0x01, 0x02, 0x01, 0x00, 0x02, 0x07], |_| None, &mut ctx),
+            Err(UnwindError::UnsupportedOpcode(7))
+        );
+    }
+}
