@@ -20,4 +20,12 @@ pub enum PortableExecutableError {
     IntegerOverflow,
     /// Nilai `SectionAlignment` tidak valid (bukan pangkat 2 atau kurang dari ukuran halaman).
     InvalidAlignment,
+    /// Blok base relocation terpotong atau memiliki ukuran tidak valid.
+    InvalidRelocationBlock,
+    /// Jenis entri base relocation tidak didukung pada PE32+ x86-64.
+    UnsupportedRelocationType(u16),
+    /// Struktur direktori impor atau string C-nya rusak / tidak berakhiran nol.
+    InvalidImportDirectory,
+    /// Nama DLL atau simbol impor bukan UTF-8 yang valid.
+    InvalidUtf8String,
 }
