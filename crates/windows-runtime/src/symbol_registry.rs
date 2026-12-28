@@ -428,6 +428,103 @@ pub enum SymbolId {
     GetFileVersionInfoSizeA,
     /// Menanyakan nilai dari blok info versi.
     VerQueryValueA,
+
+    // --- Wave 2B: Modul Grafis DXVK (`USER32.dll` 25 + `GDI32.dll` 21) ---
+    // USER32.dll (25)
+    /// Memperluas client rect sesuai style jendela.
+    AdjustWindowRectEx,
+    /// Mengubah pengaturan display.
+    ChangeDisplaySettingsExW,
+    /// Membuat jendela Win32 / Wayland.
+    CreateWindowExW,
+    /// Prosedur pesan jendela default.
+    DefWindowProcW,
+    /// Menghancurkan jendela Win32 / Wayland.
+    DestroyWindow,
+    /// Membaca info perangkat konfigurasi display.
+    DisplayConfigGetDeviceInfo,
+    /// Enumerasi monitor display.
+    EnumDisplayMonitors,
+    /// Membaca mode display.
+    EnumDisplaySettingsW,
+    /// Membaca client rect jendela.
+    GetClientRect,
+    /// Menghitung ukuran buffer konfigurasi display.
+    GetDisplayConfigBufferSizes,
+    /// Mengembalikan jendela foreground aktif.
+    GetForegroundWindow,
+    /// Mengembalikan menu jendela.
+    GetMenu,
+    /// Membaca metadata monitor.
+    GetMonitorInfoW,
+    /// Membaca properti pointer jendela (ANSI).
+    GetWindowLongPtrA,
+    /// Membaca properti 32-bit jendela (UTF-16LE).
+    GetWindowLongW,
+    /// Membaca window rect jendela.
+    GetWindowRect,
+    /// Memeriksa validitas handle `HWND`.
+    IsWindow,
+    /// Mencari monitor dari titik layar.
+    MonitorFromPoint,
+    /// Memindahkan dan mengubah ukuran jendela.
+    MoveWindow,
+    /// Menggeser persegi panjang `RECT`.
+    OffsetRect,
+    /// Membaca konfigurasi display aktif.
+    QueryDisplayConfig,
+    /// Mendaftarkan kelas jendela (`WNDCLASSEXW`).
+    RegisterClassExW,
+    /// Menetapkan nilai keempat sisi `RECT`.
+    SetRect,
+    /// Mengubah properti 32-bit jendela (UTF-16LE).
+    SetWindowLongW,
+    /// Mengubah posisi dan ukuran jendela.
+    SetWindowPos,
+
+    // GDI32.dll (21)
+    /// Membuat memory device context kompatibel.
+    CreateCompatibleDC,
+    /// Menutup adapter `D3DKMT`.
+    D3DKMTCloseAdapter,
+    /// Membuat DC dari memori (`D3DKMT`).
+    D3DKMTCreateDCFromMemory,
+    /// Membuat device `D3DKMT`.
+    D3DKMTCreateDevice,
+    /// Membuat keyed mutex 2 `D3DKMT`.
+    D3DKMTCreateKeyedMutex2,
+    /// Menghancurkan alokasi `D3DKMT`.
+    D3DKMTDestroyAllocation,
+    /// Menghancurkan DC memori `D3DKMT`.
+    D3DKMTDestroyDCFromMemory,
+    /// Menghancurkan device `D3DKMT`.
+    D3DKMTDestroyDevice,
+    /// Menghancurkan keyed mutex `D3DKMT`.
+    D3DKMTDestroyKeyedMutex,
+    /// Menghancurkan objek sinkronisasi `D3DKMT`.
+    D3DKMTDestroySynchronizationObject,
+    /// Operasi escape driver `D3DKMT`.
+    D3DKMTEscape,
+    /// Membuka adapter berdasarkan LUID `D3DKMT`.
+    D3DKMTOpenAdapterFromLuid,
+    /// Membuka keyed mutex `D3DKMT`.
+    D3DKMTOpenKeyedMutex,
+    /// Membuka resource 2 `D3DKMT`.
+    D3DKMTOpenResource2,
+    /// Membuka resource dari NT handle `D3DKMT`.
+    D3DKMTOpenResourceFromNtHandle,
+    /// Membuka objek sinkronisasi dari NT handle `D3DKMT`.
+    D3DKMTOpenSyncObjectFromNtHandle,
+    /// Membuka objek sinkronisasi `D3DKMT`.
+    D3DKMTOpenSynchronizationObject,
+    /// Menanyakan info resource `D3DKMT`.
+    D3DKMTQueryResourceInfo,
+    /// Menanyakan info resource dari NT handle `D3DKMT`.
+    D3DKMTQueryResourceInfoFromNtHandle,
+    /// Berbagi objek `D3DKMT`.
+    D3DKMTShareObjects,
+    /// Menghapus device context GDI.
+    DeleteDC,
 }
 
 /// SymbolEntry - Satu entri tabel simbol yang sudah tersedia pada runtime host.
@@ -991,6 +1088,79 @@ pub const WAVE_TWO_A_SYMBOLS: [SymbolEntry; 195] = [
     SymbolEntry { id: SymbolId::VerQueryValueA, library: "version.dll", name: "VerQueryValueA" },
 ];
 
+const WAVE_TWO_B_GRAPHICS_SYMBOLS: [SymbolEntry; 46] = [
+    // USER32.dll (25)
+    SymbolEntry { id: SymbolId::AdjustWindowRectEx, library: "user32.dll", name: "AdjustWindowRectEx" },
+    SymbolEntry { id: SymbolId::ChangeDisplaySettingsExW, library: "user32.dll", name: "ChangeDisplaySettingsExW" },
+    SymbolEntry { id: SymbolId::CreateWindowExW, library: "user32.dll", name: "CreateWindowExW" },
+    SymbolEntry { id: SymbolId::DefWindowProcW, library: "user32.dll", name: "DefWindowProcW" },
+    SymbolEntry { id: SymbolId::DestroyWindow, library: "user32.dll", name: "DestroyWindow" },
+    SymbolEntry { id: SymbolId::DisplayConfigGetDeviceInfo, library: "user32.dll", name: "DisplayConfigGetDeviceInfo" },
+    SymbolEntry { id: SymbolId::EnumDisplayMonitors, library: "user32.dll", name: "EnumDisplayMonitors" },
+    SymbolEntry { id: SymbolId::EnumDisplaySettingsW, library: "user32.dll", name: "EnumDisplaySettingsW" },
+    SymbolEntry { id: SymbolId::GetClientRect, library: "user32.dll", name: "GetClientRect" },
+    SymbolEntry { id: SymbolId::GetDisplayConfigBufferSizes, library: "user32.dll", name: "GetDisplayConfigBufferSizes" },
+    SymbolEntry { id: SymbolId::GetForegroundWindow, library: "user32.dll", name: "GetForegroundWindow" },
+    SymbolEntry { id: SymbolId::GetMenu, library: "user32.dll", name: "GetMenu" },
+    SymbolEntry { id: SymbolId::GetMonitorInfoW, library: "user32.dll", name: "GetMonitorInfoW" },
+    SymbolEntry { id: SymbolId::GetWindowLongPtrA, library: "user32.dll", name: "GetWindowLongPtrA" },
+    SymbolEntry { id: SymbolId::GetWindowLongW, library: "user32.dll", name: "GetWindowLongW" },
+    SymbolEntry { id: SymbolId::GetWindowRect, library: "user32.dll", name: "GetWindowRect" },
+    SymbolEntry { id: SymbolId::IsWindow, library: "user32.dll", name: "IsWindow" },
+    SymbolEntry { id: SymbolId::MonitorFromPoint, library: "user32.dll", name: "MonitorFromPoint" },
+    SymbolEntry { id: SymbolId::MoveWindow, library: "user32.dll", name: "MoveWindow" },
+    SymbolEntry { id: SymbolId::OffsetRect, library: "user32.dll", name: "OffsetRect" },
+    SymbolEntry { id: SymbolId::QueryDisplayConfig, library: "user32.dll", name: "QueryDisplayConfig" },
+    SymbolEntry { id: SymbolId::RegisterClassExW, library: "user32.dll", name: "RegisterClassExW" },
+    SymbolEntry { id: SymbolId::SetRect, library: "user32.dll", name: "SetRect" },
+    SymbolEntry { id: SymbolId::SetWindowLongW, library: "user32.dll", name: "SetWindowLongW" },
+    SymbolEntry { id: SymbolId::SetWindowPos, library: "user32.dll", name: "SetWindowPos" },
+    // GDI32.dll (21)
+    SymbolEntry { id: SymbolId::CreateCompatibleDC, library: "gdi32.dll", name: "CreateCompatibleDC" },
+    SymbolEntry { id: SymbolId::D3DKMTCloseAdapter, library: "gdi32.dll", name: "D3DKMTCloseAdapter" },
+    SymbolEntry { id: SymbolId::D3DKMTCreateDCFromMemory, library: "gdi32.dll", name: "D3DKMTCreateDCFromMemory" },
+    SymbolEntry { id: SymbolId::D3DKMTCreateDevice, library: "gdi32.dll", name: "D3DKMTCreateDevice" },
+    SymbolEntry { id: SymbolId::D3DKMTCreateKeyedMutex2, library: "gdi32.dll", name: "D3DKMTCreateKeyedMutex2" },
+    SymbolEntry { id: SymbolId::D3DKMTDestroyAllocation, library: "gdi32.dll", name: "D3DKMTDestroyAllocation" },
+    SymbolEntry { id: SymbolId::D3DKMTDestroyDCFromMemory, library: "gdi32.dll", name: "D3DKMTDestroyDCFromMemory" },
+    SymbolEntry { id: SymbolId::D3DKMTDestroyDevice, library: "gdi32.dll", name: "D3DKMTDestroyDevice" },
+    SymbolEntry { id: SymbolId::D3DKMTDestroyKeyedMutex, library: "gdi32.dll", name: "D3DKMTDestroyKeyedMutex" },
+    SymbolEntry { id: SymbolId::D3DKMTDestroySynchronizationObject, library: "gdi32.dll", name: "D3DKMTDestroySynchronizationObject" },
+    SymbolEntry { id: SymbolId::D3DKMTEscape, library: "gdi32.dll", name: "D3DKMTEscape" },
+    SymbolEntry { id: SymbolId::D3DKMTOpenAdapterFromLuid, library: "gdi32.dll", name: "D3DKMTOpenAdapterFromLuid" },
+    SymbolEntry { id: SymbolId::D3DKMTOpenKeyedMutex, library: "gdi32.dll", name: "D3DKMTOpenKeyedMutex" },
+    SymbolEntry { id: SymbolId::D3DKMTOpenResource2, library: "gdi32.dll", name: "D3DKMTOpenResource2" },
+    SymbolEntry { id: SymbolId::D3DKMTOpenResourceFromNtHandle, library: "gdi32.dll", name: "D3DKMTOpenResourceFromNtHandle" },
+    SymbolEntry { id: SymbolId::D3DKMTOpenSyncObjectFromNtHandle, library: "gdi32.dll", name: "D3DKMTOpenSyncObjectFromNtHandle" },
+    SymbolEntry { id: SymbolId::D3DKMTOpenSynchronizationObject, library: "gdi32.dll", name: "D3DKMTOpenSynchronizationObject" },
+    SymbolEntry { id: SymbolId::D3DKMTQueryResourceInfo, library: "gdi32.dll", name: "D3DKMTQueryResourceInfo" },
+    SymbolEntry { id: SymbolId::D3DKMTQueryResourceInfoFromNtHandle, library: "gdi32.dll", name: "D3DKMTQueryResourceInfoFromNtHandle" },
+    SymbolEntry { id: SymbolId::D3DKMTShareObjects, library: "gdi32.dll", name: "D3DKMTShareObjects" },
+    SymbolEntry { id: SymbolId::DeleteDC, library: "gdi32.dll", name: "DeleteDC" },
+];
+
+const fn build_wave_two_b_symbols() -> [SymbolEntry; 241] {
+    let mut out = [SymbolEntry {
+        id: SymbolId::GetStdHandle,
+        library: "kernel32.dll",
+        name: "GetStdHandle",
+    }; 241];
+    let mut idx = 0usize;
+    while idx < WAVE_TWO_A_SYMBOLS.len() {
+        out[idx] = WAVE_TWO_A_SYMBOLS[idx];
+        idx += 1;
+    }
+    let mut extra = 0usize;
+    while extra < WAVE_TWO_B_GRAPHICS_SYMBOLS.len() {
+        out[WAVE_TWO_A_SYMBOLS.len() + extra] = WAVE_TWO_B_GRAPHICS_SYMBOLS[extra];
+        extra += 1;
+    }
+    out
+}
+
+/// WAVE_TWO_B_SYMBOLS - Daftar statis seluruh 241 simbol Milestone 0 + Wave 1 + Wave 2A + Wave 2B.
+pub const WAVE_TWO_B_SYMBOLS: [SymbolEntry; 241] = build_wave_two_b_symbols();
+
 /// SymbolRegistry - Tabel resolusi simbol host dan auditor impor PE32+.
 #[derive(Clone, Copy, Debug)]
 pub struct SymbolRegistry {
@@ -1060,6 +1230,19 @@ impl SymbolRegistry {
     pub const fn wave_two_a() -> Self {
         Self {
             entries: &WAVE_TWO_A_SYMBOLS,
+        }
+    }
+
+    /// wave_two_b - Membuat registri berisi seluruh 241 simbol M0 + Wave 1 + Wave 2A + Wave 2B.
+    ///
+    /// # Returns
+    /// `SymbolRegistry` yang merujuk pada `WAVE_TWO_B_SYMBOLS`.
+    ///
+    /// # Context
+    /// Fungsi `const` murni tanpa alokasi heap.
+    pub const fn wave_two_b() -> Self {
+        Self {
+            entries: &WAVE_TWO_B_SYMBOLS,
         }
     }
 
@@ -1231,6 +1414,24 @@ mod tests {
             registry.resolve("version.dll", "GetFileVersionInfoA"),
             Some(SymbolId::GetFileVersionInfoA)
         );
+    }
+
+    #[test]
+    fn symbol_registry_resolves_all_two_hundred_forty_one_wave_two_b_symbols() {
+        let registry = SymbolRegistry::wave_two_b();
+        assert_eq!(registry.entries().len(), 241);
+        for entry in registry.entries() {
+            assert_eq!(registry.resolve(entry.library, entry.name), Some(entry.id));
+        }
+        assert_eq!(
+            registry.resolve("user32.dll", "CreateWindowExW"),
+            Some(SymbolId::CreateWindowExW)
+        );
+        assert_eq!(
+            registry.resolve("gdi32.dll", "D3DKMTOpenAdapterFromLuid"),
+            Some(SymbolId::D3DKMTOpenAdapterFromLuid)
+        );
+        assert_eq!(registry.resolve("kernel32.dll", "CreateWindowExW"), None);
     }
 
     #[test]

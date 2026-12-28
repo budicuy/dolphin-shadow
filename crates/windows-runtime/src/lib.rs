@@ -15,6 +15,7 @@ pub mod trace_filter;
 pub mod unicode;
 pub mod unwind;
 pub mod virtual_memory;
+pub mod window_types;
 
 pub use crt_helpers::{
     WCTYPE_ALPHA, WCTYPE_BLANK, WCTYPE_CONTROL, WCTYPE_DIGIT, WCTYPE_HEX, WCTYPE_LOWER,
@@ -40,6 +41,7 @@ pub use path::{PathError, RelativePathSegments, translate_windows_path};
 pub use symbol_registry::{
     AuditedSymbol, ImportAuditReport, SymbolEntry, SymbolId, SymbolRegistry, SymbolStatus,
     WAVE_ONE_A_SYMBOLS, WAVE_ONE_B_SYMBOLS, WAVE_ONE_C_SYMBOLS, WAVE_TWO_A_SYMBOLS,
+    WAVE_TWO_B_SYMBOLS,
 };
 pub use trace_filter::TraceFilter;
 pub use unicode::{utf8_to_utf16le, utf16le_to_utf8};
@@ -51,4 +53,9 @@ pub use unwind::{
 pub use virtual_memory::{
     MEM_PRIVATE, MemoryBasicInformation, RegionEntry, VIRTUAL_PAGE_SIZE, VirtualMemoryError,
     VirtualMemoryTracker,
+};
+pub use window_types::{
+    GWL_EXSTYLE, GWL_STYLE, GWLP_HINSTANCE, GWLP_ID, GWLP_USERDATA, GWLP_WNDPROC, RectLayout,
+    WS_BORDER, WS_CAPTION, WS_DLGFRAME, WS_POPUP, WS_THICKFRAME, WindowClassRecord, WindowHandle,
+    WindowRecord, WindowRegistry,
 };
