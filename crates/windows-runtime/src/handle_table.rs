@@ -3,7 +3,7 @@
 
 use smallvec::SmallVec;
 
-use crate::nt_types::Handle;
+use crate::nt_types::{FileDescriptorRaw, Handle};
 use crate::ntsync::NtSyncObjectId;
 
 /// ConsoleStreamKind - Jenis aliran standar konsol.
@@ -24,6 +24,8 @@ pub enum HandleEntry {
     ConsoleStream(ConsoleStreamKind),
     /// Event sinkronisasi berbasis `/dev/ntsync`.
     NtSyncEvent(NtSyncObjectId),
+    /// Berkas reguler yang dibuka lewat `CreateFileA/W`.
+    File(FileDescriptorRaw),
 }
 
 #[derive(Clone, Copy, Debug)]

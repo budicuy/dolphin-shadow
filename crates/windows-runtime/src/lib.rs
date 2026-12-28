@@ -5,20 +5,29 @@
 
 pub mod diagnostics;
 pub mod handle_table;
+pub mod module_table;
 pub mod nt_types;
 pub mod ntsync;
+pub mod path;
 pub mod symbol_registry;
 pub mod unicode;
 
 pub use diagnostics::{format_inspect_report, format_missing_symbol, format_symbol_call};
 pub use handle_table::{ConsoleStreamKind, HandleEntry, HandleTable};
+pub use module_table::{
+    BuiltinModuleEntry, BuiltinModuleRegistry, BuiltinSymbolResolver, ModuleEntry,
+    ModuleInitState, ModuleOrigin, ModuleTable, normalize_ascii_lower,
+};
 pub use nt_types::{
-    Handle, INFINITE, NtStatus, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT, Win32Error,
+    FileAccessMode, FileCreationDisposition, FileDescriptorRaw, Handle, INFINITE,
+    MAX_STATIC_TLS_SLOTS, ModuleHandle, NtStatus, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    Win32Error,
 };
 pub use ntsync::{
     EventResetMode, EventSignalState, InitialEventState, NtSyncBackend, NtSyncError,
     NtSyncObjectId, NtSyncWaitOutcome,
 };
+pub use path::{PathError, RelativePathSegments, translate_windows_path};
 pub use symbol_registry::{
     AuditedSymbol, ImportAuditReport, SymbolEntry, SymbolId, SymbolRegistry, SymbolStatus,
 };

@@ -69,3 +69,45 @@ pub const WAIT_TIMEOUT: u32 = 0x0000_0102;
 pub const WAIT_FAILED: u32 = 0xFFFF_FFFF;
 /// Nilai batas waktu tak terhingga (`INFINITE`).
 pub const INFINITE: u32 = 0xFFFF_FFFF;
+/// Kapasitas maksimum slot PE Static TLS per thread pada `gs:[0x58]`.
+pub const MAX_STATIC_TLS_SLOTS: usize = 64;
+
+/// ModuleHandle - Representasi `HMODULE` / `HINSTANCE` Win64 64-bit.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ModuleHandle(pub u64);
+
+const _: () = assert!(core::mem::size_of::<ModuleHandle>() == 8);
+
+/// FileDescriptorRaw - Pembungkus `#[repr(transparent)]` file descriptor OS pada `HandleTable`.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct FileDescriptorRaw(pub i32);
+
+const _: () = assert!(core::mem::size_of::<FileDescriptorRaw>() == 4);
+
+/// FileAccessMode - Mode akses file yang diminta saat membuka file Windows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileAccessMode {
+    /// Hanya membaca.
+    ReadOnly,
+    /// Hanya menulis.
+    WriteOnly,
+    /// Membaca dan menulis.
+    ReadWrite,
+}
+
+/// FileCreationDisposition - Kebijakan pembuatan/pembukaan file (`dwCreationDisposition`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileCreationDisposition {
+    /// Membuat file baru; gagal jika sudah ada (`CREATE_NEW = 1`).
+    CreateNew,
+    /// Membuat atau menimpa file yang sudah ada (`CREATE_ALWAYS = 2`).
+    CreateAlways,
+    /// Membuka file yang harus sudah ada (`OPEN_EXISTING = 3`).
+    OpenExisting,
+    /// Membuka bila ada, membuat bila belum ada (`OPEN_ALWAYS = 4`).
+    OpenAlways,
+    /// Membuka file yang sudah ada lalu memangkas ke 0 byte (`TRUNCATE_EXISTING = 5`).
+    TruncateExisting,
+}
