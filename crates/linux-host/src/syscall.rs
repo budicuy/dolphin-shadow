@@ -165,6 +165,7 @@ const SYS_EXIT_GROUP: usize = 231;
 const SYS_OPENAT: usize = 257;
 const SYS_MKDIRAT: usize = 258;
 const CLOCK_MONOTONIC: i32 = 1;
+const FUTEX_WAIT: i32 = 0;
 const FUTEX_WAIT_PRIVATE: i32 = 128;
 const FUTEX_WAKE_PRIVATE: i32 = 129;
 
@@ -910,6 +911,53 @@ pub fn sys_futex_wait(
             SYS_FUTEX,
             addr.addr(),
             usize::from_ne_bytes(i64::from(FUTEX_WAIT_PRIVATE).to_ne_bytes()),
+            usize::try_from(expected).unwrap_or(0),
+            ts_addr,
+        )
+    };
+    decode_result(raw).map(|_| ())
+}
+
+/// sys_futex_wait_cleartid - Menunggu word `CLONE_CHILD_CLEARTID` dengan flag non-private `FUTEX_WAIT`.
+///
+/// # Parameters
+/// - `addr`: Pointer word `child_tid` yang di-nol-kan kernel saat thread keluar.
+/// - `expected`: Nilai yang dibandingkan secara atomik sebelum tidur.
+/// - `timeout_ns`: Batas waktu relatif dalam nanodetik (`None` = tak terhingga).
+///
+/// # Returns
+/// `Ok(())` bila dibangunkan oleh kernel saat `SYS_EXIT`.
+///
+/// # Errors
+/// Mengembalikan `Errno::EAGAIN` bila nilai sudah berubah, `Errno::ETIMEDOUT`, atau `Errno`.
+///
+/// # Context
+/// Kernel Linux `mm_release()` membangunkan `clear_child_tid` tanpa `FUTEX_PRIVATE_FLAG`,
+/// sehingga waiter wajib memakai `FUTEX_WAIT` (0), bukan `FUTEX_WAIT_PRIVATE` (128).
+pub fn sys_futex_wait_cleartid(
+    addr: *const AtomicU32,
+    expected: u32,
+    timeout_ns: Option<u64>,
+) -> Result<(), Errno> {
+    let ts_storage;
+    let ts_addr = match timeout_ns {
+        Some(ns) => {
+            let secs = i64::try_from(ns / 1_000_000_000).map_err(|_| Errno::EINVAL)?;
+            let nsecs = i64::try_from(ns % 1_000_000_000).map_err(|_| Errno::EINVAL)?;
+            ts_storage = LinuxTimespec {
+                tv_sec: secs,
+                tv_nsec: nsecs,
+            };
+            core::ptr::from_ref(&ts_storage).addr()
+        }
+        None => 0,
+    };
+    // SAFETY: `addr` valid & ter-align 4 byte; `ts_storage` hidup selama syscall berlangsung.
+    let raw = unsafe {
+        syscall4(
+            SYS_FUTEX,
+            addr.addr(),
+            usize::from_ne_bytes(i64::from(FUTEX_WAIT).to_ne_bytes()),
             usize::try_from(expected).unwrap_or(0),
             ts_addr,
         )
