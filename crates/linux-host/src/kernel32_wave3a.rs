@@ -1,0 +1,2606 @@
+// Copyright (c) budicuy by dolphin developer 2026
+//! Implementasi Wave 3A untuk `kernel32.dll` (hot-path fungsional + delegasi stub dingin).
+
+extern crate alloc;
+
+use core::sync::atomic::{AtomicU64, Ordering};
+use portable_executable::VirtualAddress;
+use smallvec::SmallVec;
+use windows_runtime::nt_types::{FileDescriptorRaw, Handle};
+use windows_runtime::ntsync::{EventResetMode, InitialEventState, NtSyncBackend};
+use windows_runtime::unicode::{utf8_to_utf16le, utf16le_to_utf8};
+
+use crate::filesystem::DirectoryEntryKind;
+use crate::process_manager::{
+    ModuleEntry32WLayout, ProcessEntry32WLayout, ProcessInformationLayout, ProcessSpawnRequest,
+    StartupInfoWLayout, ThreadEntry32Layout,
+};
+use crate::syscall::{
+    AT_REMOVEDIR, FileDescriptor, MAP_ANONYMOUS, MAP_PRIVATE, O_CLOEXEC, PROT_READ, PROT_WRITE,
+    S_IFDIR, S_IFMT, SEEK_CUR, SEEK_END, SEEK_SET, sys_clock_gettime_monotonic_ns,
+    sys_clock_gettime_realtime_ns, sys_close, sys_exit_group, sys_fstat_size, sys_ftruncate,
+    sys_lseek, sys_lstat, sys_mmap, sys_munmap, sys_nanosleep, sys_pipe2, sys_unlinkat,
+};
+use crate::sync_primitives::{CriticalSectionLayout, SrwLockLayout};
+use crate::win64_api::{
+    set_current_last_error, trace_named_call, win64_get_module_file_name_a,
+    win64_get_module_file_name_w, win64_heap_alloc, win64_heap_free,
+    win64_initialize_critical_section, win64_load_library_a, win64_load_library_w, win64_sleep,
+    with_active_runtime,
+};
+
+const ERROR_FILE_NOT_FOUND: u32 = 2;
+const ERROR_NO_MORE_FILES: u32 = 18;
+const ERROR_INVALID_HANDLE: u32 = 6;
+const ERROR_INVALID_PARAMETER: u32 = 87;
+const ERROR_ENVVAR_NOT_FOUND: u32 = 203;
+const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
+const INVALID_FILE_ATTRIBUTES: u32 = u32::MAX;
+const INVALID_HANDLE_VALUE: u64 = u64::MAX;
+const POINTER_ENCODE_KEY: usize = 0x5A3C_9E1B_74D2_6F81;
+const EPOCH_DIFF_100NS: i128 = 116_444_736_000_000_000;
+
+static ERROR_MODE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+static CONSOLE_MODE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(7);
+static UNHANDLED_FILTER: AtomicU64 = AtomicU64::new(0);
+static NEXT_FIND_ID: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(1);
+static NEXT_MAP_ID: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(1);
+
+// Penyimpanan ringan untuk sesi FindFirstFile/NextFile & snapshot Toolhelp32 (tanpa lock berat).
+struct FindSession {
+    id: u32,
+    entries: SmallVec<[crate::filesystem::DirectoryEntryInfo; 32]>,
+    pattern_lower: SmallVec<[u8; 64]>,
+    cursor: usize,
+}
+
+struct ProcessSnapSession {
+    id: u32,
+    items: SmallVec<[crate::process_manager::ProcessSnapshotItem; 4]>,
+    cursor: usize,
+}
+
+struct FileMappingRecord {
+    id: u32,
+    fd: Option<FileDescriptor>,
+    size: usize,
+}
+
+static FIND_SESSIONS: crate::sync_primitives::FutexLock<alloc::vec::Vec<FindSession>> =
+    crate::sync_primitives::FutexLock::new(alloc::vec::Vec::new());
+static SNAP_SESSIONS: crate::sync_primitives::FutexLock<alloc::vec::Vec<ProcessSnapSession>> =
+    crate::sync_primitives::FutexLock::new(alloc::vec::Vec::new());
+static FILE_MAPPINGS: crate::sync_primitives::FutexLock<alloc::vec::Vec<FileMappingRecord>> =
+    crate::sync_primitives::FutexLock::new(alloc::vec::Vec::new());
+static ENV_STORE: crate::sync_primitives::FutexLock<
+    alloc::vec::Vec<(alloc::vec::Vec<u8>, alloc::vec::Vec<u8>)>,
+> = crate::sync_primitives::FutexLock::new(alloc::vec::Vec::new());
+static CURRENT_DIR: crate::sync_primitives::FutexLock<alloc::vec::Vec<u8>> =
+    crate::sync_primitives::FutexLock::new(alloc::vec::Vec::new());
+
+/// SListEntryLayout - Node singly linked list Win64 (`SLIST_ENTRY`, 16 byte).
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SListEntryLayout {
+    /// Alamat node berikutnya.
+    pub next: u64,
+    /// Padding penyelarasan 16 byte.
+    pub padding: u64,
+}
+
+const _: () = assert!(core::mem::size_of::<SListEntryLayout>() == 16);
+
+/// SListHeaderLayout - Header singly linked list Win64 (`SLIST_HEADER`, 16 byte).
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SListHeaderLayout {
+    /// Alamat node kepala (ter-masking 64-bit).
+    pub head: u64,
+    /// Counter kedalaman dan sequence.
+    pub depth_seq: u64,
+}
+
+const _: () = assert!(core::mem::size_of::<SListHeaderLayout>() == 16);
+
+/// Win32FindDataWLayout - Layout ABI `WIN32_FIND_DATAW` (592 byte fixed-width).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct Win32FindDataWLayout {
+    /// Atribut berkas (`FILE_ATTRIBUTE_*`).
+    pub dw_file_attributes: u32,
+    /// Waktu pembuatan.
+    pub ft_creation_time: [u32; 2],
+    /// Waktu akses terakhir.
+    pub ft_last_access_time: [u32; 2],
+    /// Waktu modifikasi terakhir.
+    pub ft_last_write_time: [u32; 2],
+    /// Ukuran berkas 32-bit atas.
+    pub n_file_size_high: u32,
+    /// Ukuran berkas 32-bit bawah.
+    pub n_file_size_low: u32,
+    /// Cadangan (`0`).
+    pub dw_reserved0: u32,
+    /// Cadangan (`0`).
+    pub dw_reserved1: u32,
+    /// Nama berkas UTF-16LE (`MAX_PATH = 260`).
+    pub c_file_name: [u16; 260],
+    /// Nama alternatif 8.3 (kosong).
+    pub c_alternate_file_name: [u16; 14],
+}
+
+impl Default for Win32FindDataWLayout {
+    fn default() -> Self {
+        Self {
+            dw_file_attributes: 0,
+            ft_creation_time: [0; 2],
+            ft_last_access_time: [0; 2],
+            ft_last_write_time: [0; 2],
+            n_file_size_high: 0,
+            n_file_size_low: 0,
+            dw_reserved0: 0,
+            dw_reserved1: 0,
+            c_file_name: [0; 260],
+            c_alternate_file_name: [0; 14],
+        }
+    }
+}
+
+const _: () = assert!(core::mem::size_of::<Win32FindDataWLayout>() == 592);
+const _: () = assert!(core::mem::offset_of!(Win32FindDataWLayout, c_file_name) == 44);
+
+/// Win32FindDataALayout - Layout ABI `WIN32_FIND_DATAA` (320 byte fixed-width).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct Win32FindDataALayout {
+    /// Atribut berkas (`FILE_ATTRIBUTE_*`).
+    pub dw_file_attributes: u32,
+    /// Waktu pembuatan.
+    pub ft_creation_time: [u32; 2],
+    /// Waktu akses terakhir.
+    pub ft_last_access_time: [u32; 2],
+    /// Waktu modifikasi terakhir.
+    pub ft_last_write_time: [u32; 2],
+    /// Ukuran berkas 32-bit atas.
+    pub n_file_size_high: u32,
+    /// Ukuran berkas 32-bit bawah.
+    pub n_file_size_low: u32,
+    /// Cadangan (`0`).
+    pub dw_reserved0: u32,
+    /// Cadangan (`0`).
+    pub dw_reserved1: u32,
+    /// Nama berkas ANSI (`MAX_PATH = 260`).
+    pub c_file_name: [u8; 260],
+    /// Nama alternatif 8.3 (kosong).
+    pub c_alternate_file_name: [u8; 14],
+}
+
+impl Default for Win32FindDataALayout {
+    fn default() -> Self {
+        Self {
+            dw_file_attributes: 0,
+            ft_creation_time: [0; 2],
+            ft_last_access_time: [0; 2],
+            ft_last_write_time: [0; 2],
+            n_file_size_high: 0,
+            n_file_size_low: 0,
+            dw_reserved0: 0,
+            dw_reserved1: 0,
+            c_file_name: [0; 260],
+            c_alternate_file_name: [0; 14],
+        }
+    }
+}
+
+const _: () = assert!(core::mem::size_of::<Win32FindDataALayout>() == 320);
+
+/// OsVersionInfoWLayout - Struct ABI `OSVERSIONINFOW` (276 byte fixed-width).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct OsVersionInfoWLayout {
+    /// Ukuran struct (`276`).
+    pub dw_os_version_info_size: u32,
+    /// Versi mayor (`10`).
+    pub dw_major_version: u32,
+    /// Versi minor (`0`).
+    pub dw_minor_version: u32,
+    /// Build number (`19045`).
+    pub dw_build_number: u32,
+    /// Platform ID (`VER_PLATFORM_WIN32_NT = 2`).
+    pub dw_platform_id: u32,
+    /// Deskripsi service pack (`[u16; 128]`).
+    pub sz_csd_version: [u16; 128],
+}
+
+const _: () = assert!(core::mem::size_of::<OsVersionInfoWLayout>() == 276);
+
+/// MemoryStatusExLayout - Struct ABI `MEMORYSTATUSEX` (64 byte fixed-width).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MemoryStatusExLayout {
+    /// Ukuran struct (`64`).
+    pub dw_length: u32,
+    /// Beban memori persen (`0..100`).
+    pub dw_memory_load: u32,
+    /// Total RAM fisik.
+    pub ull_total_phys: u64,
+    /// Sisa RAM fisik.
+    pub ull_avail_phys: u64,
+    /// Total pagefile.
+    pub ull_total_page_file: u64,
+    /// Sisa pagefile.
+    pub ull_avail_page_file: u64,
+    /// Total virtual memory.
+    pub ull_total_virtual: u64,
+    /// Sisa virtual memory.
+    pub ull_avail_virtual: u64,
+    /// Direservasi (`0`).
+    pub ull_avail_extended_virtual: u64,
+}
+
+const _: () = assert!(core::mem::size_of::<MemoryStatusExLayout>() == 64);
+
+fn read_wide_string(ptr: *const u16) -> Option<SmallVec<[u8; 256]>> {
+    if ptr.is_null() {
+        return None;
+    }
+    let mut units = SmallVec::<[u16; 128]>::new();
+    for idx in 0..4096usize {
+        // SAFETY: Pemanggil Win64 menjamin string UTF-16LE null-terminated.
+        let unit = unsafe { ptr.add(idx).read_unaligned() };
+        if unit == 0 {
+            break;
+        }
+        units.push(unit);
+    }
+    let utf8 = utf16le_to_utf8(&units);
+    let mut out = SmallVec::<[u8; 256]>::new();
+    out.extend_from_slice(&utf8);
+    Some(out)
+}
+
+fn read_ansi_string(ptr: *const u8) -> Option<SmallVec<[u8; 256]>> {
+    if ptr.is_null() {
+        return None;
+    }
+    let mut out = SmallVec::<[u8; 256]>::new();
+    for idx in 0..4096usize {
+        // SAFETY: Pemanggil Win64 menjamin string C null-terminated.
+        let byte = unsafe { ptr.add(idx).read() };
+        if byte == 0 {
+            break;
+        }
+        out.push(byte);
+    }
+    Some(out)
+}
+
+fn write_wide_cstr(dst: *mut u16, cap: u32, text: &str) -> u32 {
+    if dst.is_null() || cap == 0 {
+        return 0;
+    }
+    let wide = utf8_to_utf16le(text);
+    let max_copy = usize::try_from(cap.saturating_sub(1)).unwrap_or(0);
+    let count = wide.len().min(max_copy);
+    for (idx, unit) in wide.iter().take(count).enumerate() {
+        // SAFETY: `idx < count < cap` berada di dalam buffer `dst`.
+        unsafe { dst.add(idx).write_unaligned(*unit) };
+    }
+    // SAFETY: `count < cap`, ruang null terminator terjamin.
+    unsafe { dst.add(count).write_unaligned(0) };
+    u32::try_from(count).unwrap_or(0)
+}
+
+fn write_ansi_cstr(dst: *mut u8, cap: u32, text: &str) -> u32 {
+    if dst.is_null() || cap == 0 {
+        return 0;
+    }
+    let bytes = text.as_bytes();
+    let max_copy = usize::try_from(cap.saturating_sub(1)).unwrap_or(0);
+    let count = bytes.len().min(max_copy);
+    // SAFETY: `count < cap`, buffer valid.
+    unsafe {
+        core::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, count);
+        dst.add(count).write(0);
+    }
+    u32::try_from(count).unwrap_or(0)
+}
+
+fn unix_sec_to_filetime(unix_sec: i64) -> [u32; 2] {
+    let ft = i128::from(unix_sec)
+        .saturating_mul(10_000_000)
+        .saturating_add(EPOCH_DIFF_100NS)
+        .max(0);
+    let raw = u64::try_from(ft).unwrap_or(0);
+    [
+        u32::try_from(raw & 0xFFFF_FFFF).unwrap_or(0),
+        u32::try_from(raw >> 32).unwrap_or(0),
+    ]
+}
+
+fn wildcard_match_ci(pattern: &[u8], text: &[u8]) -> bool {
+    if pattern == b"*" || pattern == b"*.*" {
+        return true;
+    }
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_p, mut star_t) = (None, 0usize);
+    while ti < text.len() {
+        if pi < pattern.len()
+            && (pattern[pi] == b'?' || pattern[pi].eq_ignore_ascii_case(&text[ti]))
+        {
+            pi += 1;
+            ti += 1;
+        } else if pi < pattern.len() && pattern[pi] == b'*' {
+            star_p = Some(pi);
+            pi += 1;
+            star_t = ti;
+        } else if let Some(sp) = star_p {
+            pi = sp + 1;
+            star_t += 1;
+            ti = star_t;
+        } else {
+            return false;
+        }
+    }
+    while pi < pattern.len() && pattern[pi] == b'*' {
+        pi += 1;
+    }
+    pi == pattern.len()
+}
+
+fn split_dir_and_pattern(win_path: &str) -> (&str, &str) {
+    match win_path.rfind(['\\', '/']) {
+        Some(pos) => {
+            let dir = if pos == 2 && win_path.as_bytes().get(1) == Some(&b':') {
+                win_path.get(..3).unwrap_or(win_path)
+            } else {
+                win_path.get(..pos).unwrap_or(".")
+            };
+            let pat = win_path.get(pos + 1..).unwrap_or("*");
+            (dir, if pat.is_empty() { "*" } else { pat })
+        }
+        None => (".", if win_path.is_empty() { "*" } else { win_path }),
+    }
+}
+
+/// k32_initialize_slist_head - Menginisialisasi `SLIST_HEADER`.
+extern "win64" fn k32_initialize_slist_head(head: *mut SListHeaderLayout) {
+    if !head.is_null() {
+        // SAFETY: `head` non-null dan writable 16 byte.
+        unsafe {
+            head.write(SListHeaderLayout {
+                head: 0,
+                depth_seq: 0,
+            });
+        }
+    }
+}
+
+/// k32_interlocked_push_entry_slist - Mendorong node baru ke kepala `SLIST`.
+extern "win64" fn k32_interlocked_push_entry_slist(
+    head: *mut SListHeaderLayout,
+    entry: *mut SListEntryLayout,
+) -> *mut SListEntryLayout {
+    if head.is_null() || entry.is_null() {
+        return core::ptr::null_mut();
+    }
+    // SAFETY: Operasi atomic pada slot `head` (64-bit) menggunakan pointer ter-exposed.
+    unsafe {
+        let slot = AtomicU64::from_ptr(core::ptr::addr_of_mut!((*head).head));
+        let entry_addr = u64::try_from(entry.addr()).unwrap_or(0);
+        loop {
+            let prev = slot.load(Ordering::Acquire);
+            (*entry).next = prev;
+            if slot
+                .compare_exchange_weak(prev, entry_addr, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                let prev_usize = usize::try_from(prev).unwrap_or(0);
+                return core::ptr::with_exposed_provenance_mut(prev_usize);
+            }
+        }
+    }
+}
+
+/// k32_interlocked_pop_entry_slist - Mengeluarkan node teratas dari `SLIST`.
+extern "win64" fn k32_interlocked_pop_entry_slist(
+    head: *mut SListHeaderLayout,
+) -> *mut SListEntryLayout {
+    if head.is_null() {
+        return core::ptr::null_mut();
+    }
+    // SAFETY: Slot `head` non-null dan setiap node di list valid.
+    unsafe {
+        let slot = AtomicU64::from_ptr(core::ptr::addr_of_mut!((*head).head));
+        loop {
+            let prev = slot.load(Ordering::Acquire);
+            if prev == 0 {
+                return core::ptr::null_mut();
+            }
+            let prev_ptr: *mut SListEntryLayout =
+                core::ptr::with_exposed_provenance_mut(usize::try_from(prev).unwrap_or(0));
+            let next = (*prev_ptr).next;
+            if slot
+                .compare_exchange_weak(prev, next, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return prev_ptr;
+            }
+        }
+    }
+}
+
+/// k32_interlocked_flush_slist - Mengosongkan seluruh `SLIST` secara atomik.
+extern "win64" fn k32_interlocked_flush_slist(
+    head: *mut SListHeaderLayout,
+) -> *mut SListEntryLayout {
+    if head.is_null() {
+        return core::ptr::null_mut();
+    }
+    // SAFETY: `head` non-null dan writable 16 byte.
+    unsafe {
+        let slot = AtomicU64::from_ptr(core::ptr::addr_of_mut!((*head).head));
+        let prev = slot.swap(0, Ordering::AcqRel);
+        core::ptr::with_exposed_provenance_mut(usize::try_from(prev).unwrap_or(0))
+    }
+}
+
+/// k32_encode_pointer - Mengodekan pointer dengan kunci proses.
+pub extern "win64" fn k32_encode_pointer(ptr: *mut u8) -> *mut u8 {
+    core::ptr::with_exposed_provenance_mut(ptr.addr() ^ POINTER_ENCODE_KEY)
+}
+
+/// k32_decode_pointer - Mengembalikan pointer asli hasil `EncodePointer`.
+pub extern "win64" fn k32_decode_pointer(ptr: *mut u8) -> *mut u8 {
+    core::ptr::with_exposed_provenance_mut(ptr.addr() ^ POINTER_ENCODE_KEY)
+}
+
+/// k32_init_once_begin_initialize - Memulai inisialisasi satu kali (`INIT_ONCE`).
+extern "win64" fn k32_init_once_begin_initialize(
+    init_once: *mut u64,
+    _flags: u32,
+    pending_out: *mut i32,
+    _context_out: *mut *mut u8,
+) -> i32 {
+    if init_once.is_null() || pending_out.is_null() {
+        set_current_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    // SAFETY: `init_once` dan `pending_out` non-null writable.
+    let state = unsafe { AtomicU64::from_ptr(init_once) };
+    loop {
+        let cur = state.load(Ordering::Acquire);
+        if (cur & 3) == 2 {
+            // SAFETY: `pending_out` valid.
+            unsafe { pending_out.write(0) };
+            return 1;
+        }
+        if (cur & 3) == 0 {
+            if state
+                .compare_exchange_weak(cur, 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                // SAFETY: `pending_out` valid.
+                unsafe { pending_out.write(1) };
+                return 1;
+            }
+        } else {
+            let _ = crate::syscall::sys_sched_yield();
+        }
+    }
+}
+
+/// k32_init_once_complete - Menandai selesainya inisialisasi `INIT_ONCE`.
+extern "win64" fn k32_init_once_complete(
+    init_once: *mut u64,
+    flags: u32,
+    _context: *mut u8,
+) -> i32 {
+    if init_once.is_null() {
+        return 0;
+    }
+    // SAFETY: `init_once` non-null writable.
+    let state = unsafe { AtomicU64::from_ptr(init_once) };
+    if (flags & 1) != 0 {
+        state.store(0, Ordering::Release);
+    } else {
+        state.store(2, Ordering::Release);
+    }
+    1
+}
+
+extern "win64" fn k32_init_cs_spin_count(cs: *mut CriticalSectionLayout, _spin: u32) -> i32 {
+    win64_initialize_critical_section(cs);
+    1
+}
+
+extern "win64" fn k32_init_cs_ex(
+    cs: *mut CriticalSectionLayout,
+    _spin: u32,
+    _flags: u32,
+) -> i32 {
+    win64_initialize_critical_section(cs);
+    1
+}
+
+extern "win64" fn k32_try_acquire_srw_exclusive(lock: *mut SrwLockLayout) -> u8 {
+    if lock.is_null() {
+        return 0;
+    }
+    // SAFETY: `lock` non-null dan valid 8 byte; memakai bit eksklusif `SRW_EXCLUSIVE_BIT = 0x8000_0000`.
+    let state = unsafe { &(*lock).state };
+    let cur = state.load(Ordering::Acquire);
+    if (cur & 0xBFFF_FFFF) != 0 {
+        return 0;
+    }
+    u8::from(
+        state
+            .compare_exchange(cur, cur | 0x8000_0000, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok(),
+    )
+}
+
+extern "win64" fn k32_is_debugger_present() -> i32 {
+    0
+}
+
+extern "win64" fn k32_is_processor_feature_present(feature: u32) -> i32 {
+    // MMX(3), SSE(6), SSE2(10), PAE(9), RDTSC(8), CMPXCHG16B(14), XSAVE(17), RDRAND(28)
+    let supported = matches!(feature, 3 | 6 | 8 | 9 | 10 | 12 | 13 | 14 | 17 | 23 | 28 | 39 | 40);
+    i32::from(supported)
+}
+
+extern "win64" fn k32_set_unhandled_exception_filter(handler: u64) -> u64 {
+    UNHANDLED_FILTER.swap(handler, Ordering::AcqRel)
+}
+
+extern "win64" fn k32_unhandled_exception_filter(_ptrs: u64) -> i32 {
+    0 // EXCEPTION_CONTINUE_SEARCH
+}
+
+extern "win64" fn k32_rtl_pc_to_file_header(pc: u64, base_out: *mut u64) -> u64 {
+    let base = with_active_runtime(|state| {
+        state
+            .module_loader
+            .get_module_handle_by_address(VirtualAddress::new(pc))
+            .map(|h| h.0)
+            .unwrap_or(0)
+    })
+    .unwrap_or(0);
+    if !base_out.is_null() {
+        // SAFETY: `base_out` non-null writable 8 byte.
+        unsafe { base_out.write(base) };
+    }
+    base
+}
+
+extern "win64" fn k32_load_library_ex_a(name: *const u8, _file: u64, _flags: u32) -> u64 {
+    win64_load_library_a(name)
+}
+
+extern "win64" fn k32_load_library_ex_w(name: *const u16, _file: u64, _flags: u32) -> u64 {
+    win64_load_library_w(name)
+}
+
+extern "win64" fn k32_terminate_process(_process: u64, exit_code: u32) -> i32 {
+    sys_exit_group(i32::from_ne_bytes(exit_code.to_ne_bytes()));
+}
+
+extern "win64" fn k32_get_command_line_w() -> *const u16 {
+    static CMD_LINE: [u16; 9] = [b'a' as u16, b'p' as u16, b'p' as u16, b'.' as u16, b'e' as u16, b'x' as u16, b'e' as u16, 0, 0];
+    CMD_LINE.as_ptr()
+}
+
+extern "win64" fn k32_get_command_line_a() -> *const u8 {
+    static CMD_LINE: &[u8] = b"app.exe\0";
+    CMD_LINE.as_ptr()
+}
+
+extern "win64" fn k32_get_startup_info_w(info: *mut StartupInfoWLayout) {
+    if !info.is_null() {
+        // SAFETY: `info` non-null writable 104 byte.
+        unsafe {
+            info.write(StartupInfoWLayout {
+                cb: 104,
+                ..StartupInfoWLayout::default()
+            });
+        }
+    }
+}
+
+extern "win64" fn k32_get_startup_info_a(info: *mut StartupInfoWLayout) {
+    k32_get_startup_info_w(info);
+}
+
+extern "win64" fn k32_get_environment_strings_w() -> *mut u16 {
+    let raw = win64_heap_alloc(0, 8, 4).cast::<u16>();
+    if !raw.is_null() {
+        // SAFETY: Dialokasikan 4 byte nol (`\0\0`).
+        unsafe {
+            raw.write_unaligned(0);
+            raw.add(1).write_unaligned(0);
+        }
+    }
+    raw
+}
+
+extern "win64" fn k32_free_environment_strings_w(ptr: *mut u16) -> i32 {
+    if !ptr.is_null() {
+        let _ = win64_heap_free(0, 0, ptr.cast::<u8>());
+    }
+    1
+}
+
+extern "win64" fn k32_set_env_a(name: *const u8, value: *const u8) -> i32 {
+    let Some(k) = read_ansi_string(name) else {
+        return 0;
+    };
+    let mut store = ENV_STORE.lock();
+    store.retain(|(existing, _)| !existing.eq_ignore_ascii_case(&k));
+    if let Some(v) = read_ansi_string(value) {
+        store.push((k.to_vec(), v.to_vec()));
+    }
+    1
+}
+
+extern "win64" fn k32_set_env_w(name: *const u16, value: *const u16) -> i32 {
+    let Some(k) = read_wide_string(name) else {
+        return 0;
+    };
+    let mut store = ENV_STORE.lock();
+    store.retain(|(existing, _)| !existing.eq_ignore_ascii_case(&k));
+    if let Some(v) = read_wide_string(value) {
+        store.push((k.to_vec(), v.to_vec()));
+    }
+    1
+}
+
+extern "win64" fn k32_get_env_a(name: *const u8, buf: *mut u8, size: u32) -> u32 {
+    let Some(k) = read_ansi_string(name) else {
+        set_current_last_error(ERROR_ENVVAR_NOT_FOUND);
+        return 0;
+    };
+    let store = ENV_STORE.lock();
+    if let Some((_, val)) = store.iter().find(|(existing, _)| existing.eq_ignore_ascii_case(&k))
+        && let Ok(val_str) = core::str::from_utf8(val)
+    {
+        return write_ansi_cstr(buf, size, val_str);
+    }
+    set_current_last_error(ERROR_ENVVAR_NOT_FOUND);
+    0
+}
+
+extern "win64" fn k32_expand_env_a(src: *const u8, dst: *mut u8, size: u32) -> u32 {
+    let Some(s) = read_ansi_string(src) else {
+        return 0;
+    };
+    let text = core::str::from_utf8(&s).unwrap_or("");
+    let needed = u32::try_from(text.len().saturating_add(1)).unwrap_or(0);
+    if !dst.is_null() && size >= needed {
+        let _ = write_ansi_cstr(dst, size, text);
+    }
+    needed
+}
+
+extern "win64" fn k32_expand_env_w(src: *const u16, dst: *mut u16, size: u32) -> u32 {
+    let Some(s) = read_wide_string(src) else {
+        return 0;
+    };
+    let text = core::str::from_utf8(&s).unwrap_or("");
+    let wide = utf8_to_utf16le(text);
+    let needed = u32::try_from(wide.len().saturating_add(1)).unwrap_or(0);
+    if !dst.is_null() && size >= needed {
+        let _ = write_wide_cstr(dst, size, text);
+    }
+    needed
+}
+
+extern "win64" fn k32_get_windows_dir_w(buf: *mut u16, size: u32) -> u32 {
+    write_wide_cstr(buf, size, r"C:\windows")
+}
+
+extern "win64" fn k32_get_windows_dir_a(buf: *mut u8, size: u32) -> u32 {
+    write_ansi_cstr(buf, size, r"C:\windows")
+}
+
+extern "win64" fn k32_get_system_dir_w(buf: *mut u16, size: u32) -> u32 {
+    write_wide_cstr(buf, size, r"C:\windows\system32")
+}
+
+extern "win64" fn k32_get_computer_name_w(buf: *mut u16, size_ptr: *mut u32) -> i32 {
+    if size_ptr.is_null() {
+        return 0;
+    }
+    // SAFETY: `size_ptr` non-null readable/writable 4 byte.
+    let cap = unsafe { size_ptr.read() };
+    let written = write_wide_cstr(buf, cap, "LINUXHOST");
+    // SAFETY: `size_ptr` telah divalidasi non-null dan writable 4 byte.
+    unsafe { size_ptr.write(written) };
+    1
+}
+
+extern "win64" fn k32_get_computer_name_a(buf: *mut u8, size_ptr: *mut u32) -> i32 {
+    if size_ptr.is_null() {
+        return 0;
+    }
+    // SAFETY: `size_ptr` non-null readable/writable 4 byte.
+    let cap = unsafe { size_ptr.read() };
+    let written = write_ansi_cstr(buf, cap, "LINUXHOST");
+    // SAFETY: `size_ptr` telah divalidasi non-null dan writable 4 byte.
+    unsafe { size_ptr.write(written) };
+    1
+}
+
+extern "win64" fn k32_get_current_dir_w(len: u32, buf: *mut u16) -> u32 {
+    let guard = CURRENT_DIR.lock();
+    let s = if guard.is_empty() {
+        r"C:\"
+    } else {
+        core::str::from_utf8(&guard).unwrap_or(r"C:\")
+    };
+    write_wide_cstr(buf, len, s)
+}
+
+extern "win64" fn k32_get_current_dir_a(len: u32, buf: *mut u8) -> u32 {
+    let guard = CURRENT_DIR.lock();
+    let s = if guard.is_empty() {
+        r"C:\"
+    } else {
+        core::str::from_utf8(&guard).unwrap_or(r"C:\")
+    };
+    write_ansi_cstr(buf, len, s)
+}
+
+extern "win64" fn k32_set_current_dir_w(path: *const u16) -> i32 {
+    let Some(bytes) = read_wide_string(path) else {
+        return 0;
+    };
+    let mut guard = CURRENT_DIR.lock();
+    guard.clear();
+    guard.extend_from_slice(&bytes);
+    1
+}
+
+extern "win64" fn k32_set_dll_dir_w(path: *const u16) -> i32 {
+    let dir_opt = if path.is_null() {
+        None
+    } else {
+        read_wide_string(path)
+    };
+    with_active_runtime(|state| {
+        let s = dir_opt
+            .as_ref()
+            .and_then(|b| core::str::from_utf8(b).ok());
+        state.module_loader.set_dll_directory(s);
+    });
+    1
+}
+
+extern "win64" fn k32_get_logical_drives() -> u32 {
+    with_active_runtime(|state| state.module_loader.filesystem().drive_map().logical_drives_bitmask())
+        .unwrap_or(1u32 << 2)
+}
+
+extern "win64" fn k32_get_logical_drive_strings_w(len: u32, buf: *mut u16) -> u32 {
+    let mask = k32_get_logical_drives();
+    let mut units = SmallVec::<[u16; 64]>::new();
+    for bit in 0..25u32 {
+        if (mask & (1u32 << bit)) != 0 {
+            let letter = u16::from(b'A') + u16::try_from(bit).unwrap_or(0);
+            units.extend_from_slice(&[letter, u16::from(b':'), u16::from(b'\\'), 0]);
+        }
+    }
+    units.push(0);
+    let total = u32::try_from(units.len()).unwrap_or(0);
+    if !buf.is_null() && len >= total {
+        for (i, &u) in units.iter().enumerate() {
+            // SAFETY: `i < total <= len`.
+            unsafe { buf.add(i).write_unaligned(u) };
+        }
+    }
+    total.saturating_sub(1)
+}
+
+extern "win64" fn k32_get_logical_drive_strings_a(len: u32, buf: *mut u8) -> u32 {
+    let mask = k32_get_logical_drives();
+    let mut bytes = SmallVec::<[u8; 64]>::new();
+    for bit in 0..25u32 {
+        if (mask & (1u32 << bit)) != 0 {
+            let letter = b'A' + u8::try_from(bit).unwrap_or(0);
+            bytes.extend_from_slice(&[letter, b':', b'\\', 0]);
+        }
+    }
+    bytes.push(0);
+    let total = u32::try_from(bytes.len()).unwrap_or(0);
+    if !buf.is_null() && len >= total {
+        // SAFETY: `total <= len`.
+        unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), buf, bytes.len()) };
+    }
+    total.saturating_sub(1)
+}
+
+extern "win64" fn k32_get_drive_type_w(_root: *const u16) -> u32 {
+    3 // DRIVE_FIXED
+}
+
+extern "win64" fn k32_get_volume_info_w(
+    _root: *const u16,
+    vol_name: *mut u16,
+    vol_size: u32,
+    serial: *mut u32,
+    max_comp: *mut u32,
+    fs_flags: *mut u32,
+    fs_name: *mut u16,
+    fs_size: u32,
+) -> i32 {
+    if !vol_name.is_null() {
+        let _ = write_wide_cstr(vol_name, vol_size, "LocalDisk");
+    }
+    if !serial.is_null() {
+        // SAFETY: writable 4 byte.
+        unsafe { serial.write(0x1234_5678) };
+    }
+    if !max_comp.is_null() {
+        // SAFETY: writable 4 byte.
+        unsafe { max_comp.write(255) };
+    }
+    if !fs_flags.is_null() {
+        // SAFETY: writable 4 byte.
+        unsafe { fs_flags.write(0x0000_0006) };
+    }
+    if !fs_name.is_null() {
+        let _ = write_wide_cstr(fs_name, fs_size, "NTFS");
+    }
+    1
+}
+
+extern "win64" fn k32_get_volume_path_name_w(
+    src: *const u16,
+    dst: *mut u16,
+    len: u32,
+) -> i32 {
+    let Some(bytes) = read_wide_string(src) else {
+        return 0;
+    };
+    let s = core::str::from_utf8(&bytes).unwrap_or(r"C:\");
+    let root = if s.len() >= 2 && s.as_bytes()[1] == b':' {
+        s.get(..3).unwrap_or(r"C:\")
+    } else {
+        r"C:\"
+    };
+    let _ = write_wide_cstr(dst, len, root);
+    1
+}
+
+extern "win64" fn k32_get_disk_free_space_ex_w(
+    _dir: *const u16,
+    avail: *mut u64,
+    total: *mut u64,
+    free: *mut u64,
+) -> i32 {
+    let big = 100u64 * 1024 * 1024 * 1024;
+    if !avail.is_null() {
+        // SAFETY: writable 8 byte.
+        unsafe { avail.write(big) };
+    }
+    if !total.is_null() {
+        // SAFETY: writable 8 byte.
+        unsafe { total.write(big) };
+    }
+    if !free.is_null() {
+        // SAFETY: writable 8 byte.
+        unsafe { free.write(big) };
+    }
+    1
+}
+
+fn fill_find_data_w(dst: *mut Win32FindDataWLayout, entry: &crate::filesystem::DirectoryEntryInfo) {
+    let ft = unix_sec_to_filetime(entry.mtime_sec);
+    let mut data = Win32FindDataWLayout {
+        dw_file_attributes: match entry.kind {
+            DirectoryEntryKind::Directory => FILE_ATTRIBUTE_DIRECTORY,
+            DirectoryEntryKind::File => FILE_ATTRIBUTE_NORMAL,
+        },
+        ft_creation_time: ft,
+        ft_last_access_time: ft,
+        ft_last_write_time: ft,
+        n_file_size_low: u32::try_from(entry.size & 0xFFFF_FFFF).unwrap_or(0),
+        n_file_size_high: u32::try_from(entry.size >> 32).unwrap_or(0),
+        ..Win32FindDataWLayout::default()
+    };
+    let name_str = core::str::from_utf8(&entry.name).unwrap_or("");
+    let wide = utf8_to_utf16le(name_str);
+    let copy_len = wide.len().min(259);
+    data.c_file_name[..copy_len].copy_from_slice(&wide[..copy_len]);
+    // SAFETY: Pemanggil Win64 menjamin `dst` writable 592 byte.
+    unsafe { dst.write(data) };
+}
+
+fn fill_find_data_a(dst: *mut Win32FindDataALayout, entry: &crate::filesystem::DirectoryEntryInfo) {
+    let ft = unix_sec_to_filetime(entry.mtime_sec);
+    let mut data = Win32FindDataALayout {
+        dw_file_attributes: match entry.kind {
+            DirectoryEntryKind::Directory => FILE_ATTRIBUTE_DIRECTORY,
+            DirectoryEntryKind::File => FILE_ATTRIBUTE_NORMAL,
+        },
+        ft_creation_time: ft,
+        ft_last_access_time: ft,
+        ft_last_write_time: ft,
+        n_file_size_low: u32::try_from(entry.size & 0xFFFF_FFFF).unwrap_or(0),
+        n_file_size_high: u32::try_from(entry.size >> 32).unwrap_or(0),
+        ..Win32FindDataALayout::default()
+    };
+    let copy_len = entry.name.len().min(259);
+    data.c_file_name[..copy_len].copy_from_slice(&entry.name[..copy_len]);
+    // SAFETY: Pemanggil Win64 menjamin `dst` writable 320 byte.
+    unsafe { dst.write(data) };
+}
+
+fn begin_find_session(win_path: &str) -> Option<(u64, crate::filesystem::DirectoryEntryInfo)> {
+    let (dir, pat) = split_dir_and_pattern(win_path);
+    let entries = with_active_runtime(|state| state.module_loader.filesystem().list_directory_entries(dir))?.ok()?;
+    let pat_bytes = pat.as_bytes();
+    let first_idx = entries
+        .iter()
+        .position(|e| wildcard_match_ci(pat_bytes, &e.name))?;
+    let first_entry = entries[first_idx].clone();
+    let id = NEXT_FIND_ID.fetch_add(1, Ordering::Relaxed).max(1);
+    let mut pattern_lower = SmallVec::<[u8; 64]>::new();
+    pattern_lower.extend_from_slice(pat_bytes);
+    FIND_SESSIONS.lock().push(FindSession {
+        id,
+        entries,
+        pattern_lower,
+        cursor: first_idx + 1,
+    });
+    let handle = with_active_runtime(|state| {
+        state
+            .handles
+            .insert(windows_runtime::handle_table::HandleEntry::FindSearch(
+                windows_runtime::nt_types::FindSearchId(id),
+            ))
+            .map(|h| h.0)
+    })
+    .flatten()?;
+    Some((handle, first_entry))
+}
+
+fn next_find_entry(handle: u64) -> Option<crate::filesystem::DirectoryEntryInfo> {
+    let id = with_active_runtime(|state| match state.handles.get(Handle(handle)) {
+        Some(windows_runtime::handle_table::HandleEntry::FindSearch(fid)) => Some(fid.0),
+        _ => None,
+    })
+    .flatten()?;
+    let mut guard = FIND_SESSIONS.lock();
+    let session = guard.iter_mut().find(|s| s.id == id)?;
+    while session.cursor < session.entries.len() {
+        let entry = &session.entries[session.cursor];
+        session.cursor += 1;
+        if wildcard_match_ci(&session.pattern_lower, &entry.name) {
+            return Some(entry.clone());
+        }
+    }
+    None
+}
+
+extern "win64" fn k32_find_first_file_w(path: *const u16, data: *mut Win32FindDataWLayout) -> u64 {
+    if data.is_null() {
+        return INVALID_HANDLE_VALUE;
+    }
+    let Some(bytes) = read_wide_string(path) else {
+        set_current_last_error(ERROR_FILE_NOT_FOUND);
+        return INVALID_HANDLE_VALUE;
+    };
+    let s = core::str::from_utf8(&bytes).unwrap_or("");
+    match begin_find_session(s) {
+        Some((h, first)) => {
+            fill_find_data_w(data, &first);
+            trace_named_call("kernel32.dll", "FindFirstFileW", h);
+            h
+        }
+        None => {
+            set_current_last_error(ERROR_FILE_NOT_FOUND);
+            INVALID_HANDLE_VALUE
+        }
+    }
+}
+
+extern "win64" fn k32_find_first_file_ex_w(
+    path: *const u16,
+    _info_level: u32,
+    data: *mut Win32FindDataWLayout,
+    _search_op: u32,
+    _filter: u64,
+    _flags: u32,
+) -> u64 {
+    k32_find_first_file_w(path, data)
+}
+
+extern "win64" fn k32_find_first_file_a(path: *const u8, data: *mut Win32FindDataALayout) -> u64 {
+    if data.is_null() {
+        return INVALID_HANDLE_VALUE;
+    }
+    let Some(bytes) = read_ansi_string(path) else {
+        set_current_last_error(ERROR_FILE_NOT_FOUND);
+        return INVALID_HANDLE_VALUE;
+    };
+    let s = core::str::from_utf8(&bytes).unwrap_or("");
+    match begin_find_session(s) {
+        Some((h, first)) => {
+            fill_find_data_a(data, &first);
+            h
+        }
+        None => {
+            set_current_last_error(ERROR_FILE_NOT_FOUND);
+            INVALID_HANDLE_VALUE
+        }
+    }
+}
+
+extern "win64" fn k32_find_first_file_ex_a(
+    path: *const u8,
+    _info_level: u32,
+    data: *mut Win32FindDataALayout,
+    _search_op: u32,
+    _filter: u64,
+    _flags: u32,
+) -> u64 {
+    k32_find_first_file_a(path, data)
+}
+
+extern "win64" fn k32_find_next_file_w(handle: u64, data: *mut Win32FindDataWLayout) -> i32 {
+    if data.is_null() {
+        return 0;
+    }
+    match next_find_entry(handle) {
+        Some(entry) => {
+            fill_find_data_w(data, &entry);
+            1
+        }
+        None => {
+            set_current_last_error(ERROR_NO_MORE_FILES);
+            0
+        }
+    }
+}
+
+extern "win64" fn k32_find_next_file_a(handle: u64, data: *mut Win32FindDataALayout) -> i32 {
+    if data.is_null() {
+        return 0;
+    }
+    match next_find_entry(handle) {
+        Some(entry) => {
+            fill_find_data_a(data, &entry);
+            1
+        }
+        None => {
+            set_current_last_error(ERROR_NO_MORE_FILES);
+            0
+        }
+    }
+}
+
+extern "win64" fn k32_find_close(handle: u64) -> i32 {
+    let removed = with_active_runtime(|state| {
+        if let Some(windows_runtime::handle_table::HandleEntry::FindSearch(fid)) =
+            state.handles.remove(Handle(handle))
+        {
+            Some(fid.0)
+        } else {
+            None
+        }
+    })
+    .flatten();
+    if let Some(id) = removed {
+        FIND_SESSIONS.lock().retain(|s| s.id != id);
+        return 1;
+    }
+    let snap_removed = SNAP_SESSIONS.lock().iter().position(|s| u64::from(s.id) == handle);
+    if let Some(pos) = snap_removed {
+        SNAP_SESSIONS.lock().remove(pos);
+        return 1;
+    }
+    0
+}
+
+extern "win64" fn k32_get_file_attributes_w(path: *const u16) -> u32 {
+    let Some(bytes) = read_wide_string(path) else {
+        set_current_last_error(ERROR_FILE_NOT_FOUND);
+        return INVALID_FILE_ATTRIBUTES;
+    };
+    let s = core::str::from_utf8(&bytes).unwrap_or("");
+    let path_nul = with_active_runtime(|state| state.module_loader.filesystem().resolve_existing_path(s))
+        .and_then(Result::ok);
+    let Some(nul) = path_nul else {
+        set_current_last_error(ERROR_FILE_NOT_FOUND);
+        return INVALID_FILE_ATTRIBUTES;
+    };
+    match sys_lstat(&nul) {
+        Ok(st) if (st.st_mode & S_IFMT) == S_IFDIR => FILE_ATTRIBUTE_DIRECTORY,
+        Ok(_) => FILE_ATTRIBUTE_NORMAL,
+        Err(_) => {
+            set_current_last_error(ERROR_FILE_NOT_FOUND);
+            INVALID_FILE_ATTRIBUTES
+        }
+    }
+}
+
+extern "win64" fn k32_get_file_attributes_a(path: *const u8) -> u32 {
+    let Some(bytes) = read_ansi_string(path) else {
+        set_current_last_error(ERROR_FILE_NOT_FOUND);
+        return INVALID_FILE_ATTRIBUTES;
+    };
+    let s = core::str::from_utf8(&bytes).unwrap_or("");
+    let path_nul = with_active_runtime(|state| state.module_loader.filesystem().resolve_existing_path(s))
+        .and_then(Result::ok);
+    let Some(nul) = path_nul else {
+        set_current_last_error(ERROR_FILE_NOT_FOUND);
+        return INVALID_FILE_ATTRIBUTES;
+    };
+    match sys_lstat(&nul) {
+        Ok(st) if (st.st_mode & S_IFMT) == S_IFDIR => FILE_ATTRIBUTE_DIRECTORY,
+        Ok(_) => FILE_ATTRIBUTE_NORMAL,
+        Err(_) => INVALID_FILE_ATTRIBUTES,
+    }
+}
+
+extern "win64" fn k32_get_file_attributes_ex_w(path: *const u16, _level: u32, out: *mut u8) -> i32 {
+    let attrs = k32_get_file_attributes_w(path);
+    if attrs == INVALID_FILE_ATTRIBUTES || out.is_null() {
+        return 0;
+    }
+    // SAFETY: `WIN32_FILE_ATTRIBUTE_DATA` berukuran 36 byte.
+    unsafe {
+        core::ptr::write_bytes(out, 0, 36);
+        out.cast::<u32>().write_unaligned(attrs);
+    }
+    if let Some(bytes) = read_wide_string(path)
+        && let Ok(s) = core::str::from_utf8(&bytes)
+        && let Some(Ok(nul)) = with_active_runtime(|state| state.module_loader.filesystem().resolve_existing_path(s))
+        && let Ok(st) = sys_lstat(&nul)
+    {
+        let size = u64::try_from(st.st_size.max(0)).unwrap_or(0);
+        // SAFETY: Offset `28` = `nFileSizeHigh`, offset `32` = `nFileSizeLow`.
+        unsafe {
+            out.add(28).cast::<u32>().write_unaligned(u32::try_from(size >> 32).unwrap_or(0));
+            out.add(32).cast::<u32>().write_unaligned(u32::try_from(size & 0xFFFF_FFFF).unwrap_or(0));
+        }
+    }
+    1
+}
+
+extern "win64" fn k32_get_file_attributes_ex_a(path: *const u8, _level: u32, out: *mut u8) -> i32 {
+    let attrs = k32_get_file_attributes_a(path);
+    if attrs == INVALID_FILE_ATTRIBUTES || out.is_null() {
+        return 0;
+    }
+    // SAFETY: `WIN32_FILE_ATTRIBUTE_DATA` berukuran 36 byte.
+    unsafe {
+        core::ptr::write_bytes(out, 0, 36);
+        out.cast::<u32>().write_unaligned(attrs);
+    }
+    1
+}
+
+extern "win64" fn k32_get_file_size(handle: u64, high_out: *mut u32) -> u32 {
+    let fd_opt = with_active_runtime(|state| match state.handles.get(Handle(handle)) {
+        Some(windows_runtime::handle_table::HandleEntry::File(fd)) => Some(FileDescriptor::from_raw(fd.0)),
+        _ => None,
+    })
+    .flatten();
+    let Some(fd) = fd_opt else {
+        set_current_last_error(ERROR_INVALID_HANDLE);
+        return u32::MAX;
+    };
+    match sys_fstat_size(fd) {
+        Ok(size) => {
+            if !high_out.is_null() {
+                // SAFETY: `high_out` writable 4 byte.
+                unsafe { high_out.write(u32::try_from(size >> 32).unwrap_or(0)) };
+            }
+            u32::try_from(size & 0xFFFF_FFFF).unwrap_or(0)
+        }
+        Err(_) => u32::MAX,
+    }
+}
+
+extern "win64" fn k32_set_file_pointer(
+    handle: u64,
+    dist_low: i32,
+    dist_high: *mut i32,
+    move_method: u32,
+) -> u32 {
+    let fd_opt = with_active_runtime(|state| match state.handles.get(Handle(handle)) {
+        Some(windows_runtime::handle_table::HandleEntry::File(fd)) => Some(FileDescriptor::from_raw(fd.0)),
+        _ => None,
+    })
+    .flatten();
+    let Some(fd) = fd_opt else {
+        return u32::MAX;
+    };
+    let hi = if dist_high.is_null() {
+        0i64
+    } else {
+        // SAFETY: `dist_high` readable 4 byte.
+        i64::from(unsafe { dist_high.read() })
+    };
+    let lo = i64::from(u32::from_ne_bytes(dist_low.to_ne_bytes()));
+    let offset = (hi << 32) | lo;
+    let whence = match move_method {
+        1 => SEEK_CUR,
+        2 => SEEK_END,
+        _ => SEEK_SET,
+    };
+    match sys_lseek(fd, offset, whence) {
+        Ok(pos) => {
+            if !dist_high.is_null() {
+                let pos_hi = i32::from_ne_bytes(u32::try_from(pos >> 32).unwrap_or(0).to_ne_bytes());
+                // SAFETY: `dist_high` writable 4 byte.
+                unsafe { dist_high.write(pos_hi) };
+            }
+            u32::try_from(pos & 0xFFFF_FFFF).unwrap_or(0)
+        }
+        Err(_) => u32::MAX,
+    }
+}
+
+extern "win64" fn k32_set_end_of_file(handle: u64) -> i32 {
+    let fd_opt = with_active_runtime(|state| match state.handles.get(Handle(handle)) {
+        Some(windows_runtime::handle_table::HandleEntry::File(fd)) => Some(FileDescriptor::from_raw(fd.0)),
+        _ => None,
+    })
+    .flatten();
+    let Some(fd) = fd_opt else {
+        return 0;
+    };
+    let Ok(cur) = sys_lseek(fd, 0, SEEK_CUR) else {
+        return 0;
+    };
+    let Ok(len) = i64::try_from(cur) else {
+        return 0;
+    };
+    i32::from(sys_ftruncate(fd, len).is_ok())
+}
+
+extern "win64" fn k32_remove_directory_w(path: *const u16) -> i32 {
+    let Some(bytes) = read_wide_string(path) else {
+        return 0;
+    };
+    let s = core::str::from_utf8(&bytes).unwrap_or("");
+    let Some(Ok(nul)) = with_active_runtime(|state| state.module_loader.filesystem().resolve_existing_path(s)) else {
+        return 0;
+    };
+    i32::from(sys_unlinkat(FileDescriptor::AT_FDCWD, &nul, AT_REMOVEDIR).is_ok())
+}
+
+extern "win64" fn k32_create_directory_a(path: *const u8, _sec: u64) -> i32 {
+    let Some(bytes) = read_ansi_string(path) else {
+        return 0;
+    };
+    let s = core::str::from_utf8(&bytes).unwrap_or("");
+    i32::from(
+        with_active_runtime(|state| state.module_loader.filesystem().create_directory(s))
+            .is_some_and(|r| r.is_ok()),
+    )
+}
+
+extern "win64" fn k32_create_file_mapping_w(
+    file_handle: u64,
+    _sec: u64,
+    _protect: u32,
+    max_size_high: u32,
+    max_size_low: u32,
+    _name: *const u16,
+) -> u64 {
+    let size = (u64::from(max_size_high) << 32) | u64::from(max_size_low);
+    let fd_opt = if file_handle == INVALID_HANDLE_VALUE || file_handle == 0 {
+        None
+    } else {
+        with_active_runtime(|state| match state.handles.get(Handle(file_handle)) {
+            Some(windows_runtime::handle_table::HandleEntry::File(fd)) => Some(FileDescriptor::from_raw(fd.0)),
+            _ => None,
+        })
+        .flatten()
+    };
+    let effective_size = if size > 0 {
+        usize::try_from(size).unwrap_or(0)
+    } else if let Some(fd) = fd_opt {
+        usize::try_from(sys_fstat_size(fd).unwrap_or(4096)).unwrap_or(4096)
+    } else {
+        return 0;
+    };
+    let id = NEXT_MAP_ID.fetch_add(1, Ordering::Relaxed).max(1);
+    FILE_MAPPINGS.lock().push(FileMappingRecord {
+        id,
+        fd: fd_opt,
+        size: effective_size,
+    });
+    with_active_runtime(|state| {
+        state
+            .handles
+            .insert(windows_runtime::handle_table::HandleEntry::FileMapping(
+                windows_runtime::nt_types::FileMappingId(id),
+            ))
+            .map(|h| h.0)
+    })
+    .flatten()
+    .unwrap_or(0)
+}
+
+extern "win64" fn k32_create_file_mapping_a(
+    file_handle: u64,
+    sec: u64,
+    protect: u32,
+    max_size_high: u32,
+    max_size_low: u32,
+    _name: *const u8,
+) -> u64 {
+    k32_create_file_mapping_w(
+        file_handle,
+        sec,
+        protect,
+        max_size_high,
+        max_size_low,
+        core::ptr::null(),
+    )
+}
+
+extern "win64" fn k32_map_view_of_file(
+    mapping_handle: u64,
+    _access: u32,
+    offset_high: u32,
+    offset_low: u32,
+    bytes_to_map: u64,
+) -> *mut u8 {
+    let map_id = with_active_runtime(|state| match state.handles.get(Handle(mapping_handle)) {
+        Some(windows_runtime::handle_table::HandleEntry::FileMapping(mid)) => Some(mid.0),
+        _ => None,
+    })
+    .flatten();
+    let Some(id) = map_id else {
+        return core::ptr::null_mut();
+    };
+    let (fd_opt, total_size) = {
+        let guard = FILE_MAPPINGS.lock();
+        let Some(rec) = guard.iter().find(|r| r.id == id) else {
+            return core::ptr::null_mut();
+        };
+        (rec.fd, rec.size)
+    };
+    let off = i64::from_ne_bytes(((u64::from(offset_high) << 32) | u64::from(offset_low)).to_ne_bytes());
+    let req_len = if bytes_to_map == 0 {
+        total_size
+    } else {
+        usize::try_from(bytes_to_map).unwrap_or(total_size)
+    };
+    let page_len = ((req_len.max(1) + 4095) & !4095).max(4096);
+    let Some(nz) = core::num::NonZeroUsize::new(page_len) else {
+        return core::ptr::null_mut();
+    };
+    let flags = if fd_opt.is_some() {
+        MAP_PRIVATE
+    } else {
+        MAP_PRIVATE | MAP_ANONYMOUS
+    };
+    let Ok(ptr) = sys_mmap(None, nz, PROT_READ | PROT_WRITE, flags, fd_opt, off) else {
+        return core::ptr::null_mut();
+    };
+    ptr.as_ptr()
+}
+
+extern "win64" fn k32_unmap_view_of_file(addr: *const u8) -> i32 {
+    if addr.is_null() {
+        return 0;
+    }
+    if let Some(nn) = core::ptr::NonNull::new(addr.cast_mut())
+        && let Some(nz) = core::num::NonZeroUsize::new(4096)
+    {
+        let _ = sys_munmap(nn, nz);
+    }
+    1
+}
+
+extern "win64" fn k32_create_pipe(
+    read_out: *mut u64,
+    write_out: *mut u64,
+    _sec: u64,
+    _size: u32,
+) -> i32 {
+    if read_out.is_null() || write_out.is_null() {
+        return 0;
+    }
+    let Ok((r_fd, w_fd)) = sys_pipe2(O_CLOEXEC) else {
+        return 0;
+    };
+    let handles = with_active_runtime(|state| {
+        let rh = state
+            .handles
+            .insert(windows_runtime::handle_table::HandleEntry::File(FileDescriptorRaw(r_fd.as_raw())));
+        let wh = state
+            .handles
+            .insert(windows_runtime::handle_table::HandleEntry::File(FileDescriptorRaw(w_fd.as_raw())));
+        match (rh, wh) {
+            (Some(r), Some(w)) => Some((r.0, w.0)),
+            _ => None,
+        }
+    })
+    .flatten();
+    match handles {
+        Some((rh, wh)) => {
+            // SAFETY: Kedua pointer non-null writable 8 byte.
+            unsafe {
+                read_out.write(rh);
+                write_out.write(wh);
+            }
+            1
+        }
+        None => {
+            let _ = sys_close(r_fd);
+            let _ = sys_close(w_fd);
+            0
+        }
+    }
+}
+
+extern "win64" fn k32_create_process_w(
+    app_name: *const u16,
+    cmd_line: *mut u16,
+    _proc_attr: u64,
+    _thread_attr: u64,
+    _inherit_handles: i32,
+    _flags: u32,
+    _env: u64,
+    current_dir: *const u16,
+    _startup_info: *const StartupInfoWLayout,
+    proc_info: *mut ProcessInformationLayout,
+) -> i32 {
+    if proc_info.is_null() {
+        set_current_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let target_wide = if !app_name.is_null() {
+        read_wide_string(app_name)
+    } else {
+        read_wide_string(cmd_line.cast_const())
+    };
+    let Some(target_bytes) = target_wide else {
+        set_current_last_error(ERROR_FILE_NOT_FOUND);
+        return 0;
+    };
+    let cmd_bytes = read_wide_string(cmd_line.cast_const()).unwrap_or_else(|| target_bytes.clone());
+    let target_str = core::str::from_utf8(&target_bytes).unwrap_or("");
+    let cmd_str = core::str::from_utf8(&cmd_bytes).unwrap_or(target_str);
+    let trimmed_target = target_str.trim().trim_matches('"');
+    let first_token = if !app_name.is_null() {
+        trimmed_target
+    } else {
+        trimmed_target.split_whitespace().next().unwrap_or(trimmed_target)
+    };
+    let cur_dir_buf = read_wide_string(current_dir);
+
+    let spawn_res: Option<Result<(u64, u32), crate::HostError>> = with_active_runtime(|state| {
+        let host_exe = state
+            .module_loader
+            .filesystem()
+            .resolve_existing_path(first_token)?;
+        let host_exe_trimmed = host_exe.strip_suffix(&[0]).unwrap_or(&host_exe);
+        let cur_dir_host = cur_dir_buf
+            .as_ref()
+            .and_then(|b| core::str::from_utf8(b).ok())
+            .and_then(|s| state.module_loader.filesystem().resolve_existing_path(s).ok());
+        let cur_dir_slice = cur_dir_host
+            .as_ref()
+            .map(|b| b.strip_suffix(&[0]).unwrap_or(b));
+        let req = ProcessSpawnRequest {
+            executable_host_path: host_exe_trimmed,
+            command_line_utf8: cmd_str,
+            current_dir_host_path: cur_dir_slice,
+        };
+        let (proc_id, pid) = state.process_manager.spawn_child(&mut state.ntsync, &req)?;
+        let handle = state
+            .handles
+            .insert(windows_runtime::handle_table::HandleEntry::ChildProcess(proc_id))
+            .ok_or(crate::HostError::IoError("handle table full"))?;
+        Ok((handle.0, pid))
+    });
+    match spawn_res {
+        Some(Ok((proc_handle, pid))) => {
+            // SAFETY: `proc_info` non-null writable 24 byte.
+            unsafe {
+                proc_info.write(ProcessInformationLayout {
+                    process_handle: proc_handle,
+                    thread_handle: proc_handle,
+                    process_id: pid,
+                    thread_id: pid,
+                });
+            }
+            trace_named_call("kernel32.dll", "CreateProcessW", u64::from(pid));
+            1
+        }
+        _ => {
+            set_current_last_error(ERROR_FILE_NOT_FOUND);
+            trace_named_call("kernel32.dll", "CreateProcessW", 0);
+            0
+        }
+    }
+}
+
+extern "win64" fn k32_get_exit_code_process(handle: u64, code_out: *mut u32) -> i32 {
+    if code_out.is_null() {
+        return 0;
+    }
+    if handle == u64::MAX {
+        // SAFETY: writable 4 byte.
+        unsafe { code_out.write(crate::process_manager::STILL_ACTIVE_EXIT_CODE) };
+        return 1;
+    }
+    let code = with_active_runtime(|state| match state.handles.get(Handle(handle)) {
+        Some(windows_runtime::handle_table::HandleEntry::ChildProcess(id)) => {
+            state.process_manager.get_exit_code(id)
+        }
+        _ => None,
+    })
+    .flatten();
+    match code {
+        Some(c) => {
+            // SAFETY: writable 4 byte.
+            unsafe { code_out.write(c) };
+            1
+        }
+        None => {
+            set_current_last_error(ERROR_INVALID_HANDLE);
+            0
+        }
+    }
+}
+
+extern "win64" fn k32_create_toolhelp32_snapshot(_flags: u32, _pid: u32) -> u64 {
+    let pid = crate::syscall::sys_getpid();
+    let items = with_active_runtime(|state| {
+        state.process_manager.build_process_snapshot(pid, "app.exe")
+    })
+    .unwrap_or_default();
+    let id = 0x7000_0000u32.saturating_add(NEXT_FIND_ID.fetch_add(1, Ordering::Relaxed));
+    SNAP_SESSIONS.lock().push(ProcessSnapSession {
+        id,
+        items,
+        cursor: 0,
+    });
+    u64::from(id)
+}
+
+extern "win64" fn k32_process32_first_w(handle: u64, entry: *mut ProcessEntry32WLayout) -> i32 {
+    if entry.is_null() {
+        return 0;
+    }
+    let mut guard = SNAP_SESSIONS.lock();
+    let Some(session) = guard.iter_mut().find(|s| u64::from(s.id) == handle) else {
+        return 0;
+    };
+    session.cursor = 0;
+    let Some(item) = session.items.first() else {
+        return 0;
+    };
+    session.cursor = 1;
+    let mut out = ProcessEntry32WLayout {
+        th32_process_id: item.pid,
+        th32_parent_process_id: item.parent_pid,
+        ..ProcessEntry32WLayout::default()
+    };
+    let wide = utf8_to_utf16le(item.exe_name_str());
+    let copy_len = wide.len().min(259);
+    out.sz_exe_file[..copy_len].copy_from_slice(&wide[..copy_len]);
+    // SAFETY: `entry` non-null writable 568 byte.
+    unsafe { entry.write(out) };
+    1
+}
+
+extern "win64" fn k32_process32_next_w(handle: u64, entry: *mut ProcessEntry32WLayout) -> i32 {
+    if entry.is_null() {
+        return 0;
+    }
+    let mut guard = SNAP_SESSIONS.lock();
+    let Some(session) = guard.iter_mut().find(|s| u64::from(s.id) == handle) else {
+        return 0;
+    };
+    let Some(item) = session.items.get(session.cursor) else {
+        set_current_last_error(ERROR_NO_MORE_FILES);
+        return 0;
+    };
+    session.cursor += 1;
+    let mut out = ProcessEntry32WLayout {
+        th32_process_id: item.pid,
+        th32_parent_process_id: item.parent_pid,
+        ..ProcessEntry32WLayout::default()
+    };
+    let wide = utf8_to_utf16le(item.exe_name_str());
+    let copy_len = wide.len().min(259);
+    out.sz_exe_file[..copy_len].copy_from_slice(&wide[..copy_len]);
+    // SAFETY: `entry` non-null writable 568 byte.
+    unsafe { entry.write(out) };
+    1
+}
+
+extern "win64" fn k32_module32_first_w(_handle: u64, _entry: *mut ModuleEntry32WLayout) -> i32 {
+    0
+}
+
+extern "win64" fn k32_thread32_first(_handle: u64, _entry: *mut ThreadEntry32Layout) -> i32 {
+    0
+}
+
+extern "win64" fn k32_create_event_ex_w(
+    _sec: u64,
+    _name: *const u16,
+    flags: u32,
+    _access: u32,
+) -> u64 {
+    let reset = if (flags & 1) != 0 {
+        EventResetMode::Manual
+    } else {
+        EventResetMode::Automatic
+    };
+    let init = if (flags & 2) != 0 {
+        InitialEventState::Signaled
+    } else {
+        InitialEventState::Nonsignaled
+    };
+    with_active_runtime(|state| {
+        let obj = state.ntsync.create_event(reset, init).ok()?;
+        state
+            .handles
+            .insert(windows_runtime::handle_table::HandleEntry::NtSyncEvent(obj))
+            .map(|h| h.0)
+    })
+    .flatten()
+    .unwrap_or(0)
+}
+
+extern "win64" fn k32_create_semaphore_ex_w(
+    _sec: u64,
+    initial: i32,
+    maximum: i32,
+    _name: *const u16,
+    _flags: u32,
+    _access: u32,
+) -> u64 {
+    let init = u32::try_from(initial.max(0)).unwrap_or(0);
+    let max_v = u32::try_from(maximum.max(1)).unwrap_or(1);
+    with_active_runtime(|state| {
+        let obj = state.ntsync.create_semaphore(init, max_v).ok()?;
+        state
+            .handles
+            .insert(windows_runtime::handle_table::HandleEntry::NtSyncSemaphore(obj))
+            .map(|h| h.0)
+    })
+    .flatten()
+    .unwrap_or(0)
+}
+
+extern "win64" fn k32_create_mutex_a(_sec: u64, initial_owner: i32, _name: *const u8) -> u64 {
+    let owner = if initial_owner != 0 {
+        Some(windows_runtime::nt_types::ThreadId(crate::syscall::sys_gettid()))
+    } else {
+        None
+    };
+    with_active_runtime(|state| {
+        let obj = state.ntsync.create_mutex(owner).ok()?;
+        state
+            .handles
+            .insert(windows_runtime::handle_table::HandleEntry::NtSyncMutex(obj))
+            .map(|h| h.0)
+    })
+    .flatten()
+    .unwrap_or(0)
+}
+
+extern "win64" fn k32_sleep_ex(ms: u32, _alertable: i32) -> u32 {
+    win64_sleep(ms);
+    0
+}
+
+extern "win64" fn k32_wait_multiple_ex(
+    count: u32,
+    handles: *const u64,
+    wait_all: i32,
+    timeout_ms: u32,
+    _alertable: i32,
+) -> u32 {
+    if count == 0 || handles.is_null() {
+        return u32::MAX;
+    }
+    let ids: SmallVec<[windows_runtime::ntsync::NtSyncObjectId; 16]> = with_active_runtime(|state| {
+        let mut out = SmallVec::new();
+        for idx in 0..usize::try_from(count).unwrap_or(0).min(64) {
+            // SAFETY: Pemanggil menjamin array `handles` berisi `count` entri.
+            let h = unsafe { handles.add(idx).read() };
+            let id = match state.handles.get(Handle(h)) {
+                Some(windows_runtime::handle_table::HandleEntry::NtSyncEvent(i))
+                | Some(windows_runtime::handle_table::HandleEntry::NtSyncMutex(i))
+                | Some(windows_runtime::handle_table::HandleEntry::NtSyncSemaphore(i)) => Some(i),
+                Some(windows_runtime::handle_table::HandleEntry::ChildProcess(pid)) => {
+                    state.process_manager.ntsync_event_for(pid)
+                }
+                _ => None,
+            };
+            if let Some(obj) = id {
+                out.push(obj);
+            }
+        }
+        out
+    })
+    .unwrap_or_default();
+    if ids.is_empty() {
+        return u32::MAX;
+    }
+    let dev_fd = with_active_runtime(|state| state.ntsync.device_fd());
+    let Some(fd) = dev_fd else {
+        return u32::MAX;
+    };
+    let mode = windows_runtime::nt_types::WaitMode::from_win32_flag(wait_all);
+    match crate::ntsync_device::LinuxNtSyncDevice::wait_multiple_raw(fd, &ids, mode, timeout_ms) {
+        Ok(windows_runtime::ntsync::NtSyncWaitMultipleOutcome::Signaled(idx)) => idx,
+        Ok(windows_runtime::ntsync::NtSyncWaitMultipleOutcome::TimedOut) => 0x0000_0102,
+        Err(_) => u32::MAX,
+    }
+}
+
+extern "win64" fn k32_free_library_and_exit_thread(_module: u64, exit_code: u32) -> ! {
+    crate::win64_api::win64_exit_thread(exit_code);
+}
+
+extern "win64" fn k32_get_tick_count() -> u32 {
+    let ns = sys_clock_gettime_monotonic_ns().unwrap_or(0);
+    u32::try_from((ns / 1_000_000) & 0xFFFF_FFFF).unwrap_or(0)
+}
+
+extern "win64" fn k32_get_system_time(out: *mut [u16; 8]) {
+    if !out.is_null() {
+        // SAFETY: `SYSTEMTIME` = 16 byte.
+        unsafe { out.write([2026, 12, 29, 2, 0, 0, 0, 0]) };
+    }
+}
+
+extern "win64" fn k32_compare_file_time(a: *const [u32; 2], b: *const [u32; 2]) -> i32 {
+    if a.is_null() || b.is_null() {
+        return 0;
+    }
+    // SAFETY: Kedua pointer `FILETIME` 8 byte.
+    let (av, bv) = unsafe { (a.read(), b.read()) };
+    let au = (u64::from(av[1]) << 32) | u64::from(av[0]);
+    let bu = (u64::from(bv[1]) << 32) | u64::from(bv[0]);
+    if au < bu {
+        -1
+    } else if au > bu {
+        1
+    } else {
+        0
+    }
+}
+
+extern "win64" fn k32_get_version_ex_w(info: *mut OsVersionInfoWLayout) -> i32 {
+    if info.is_null() {
+        return 0;
+    }
+    // SAFETY: `info` writable 276 byte.
+    unsafe {
+        (*info).dw_major_version = 10;
+        (*info).dw_minor_version = 0;
+        (*info).dw_build_number = 19045;
+        (*info).dw_platform_id = 2;
+        (*info).sz_csd_version = [0; 128];
+    }
+    1
+}
+
+extern "win64" fn k32_get_version_ex_a(info: *mut u32) -> i32 {
+    if info.is_null() {
+        return 0;
+    }
+    // SAFETY: `OSVERSIONINFOA` diawali 5 `u32` (20 byte).
+    unsafe {
+        info.add(1).write(10);
+        info.add(2).write(0);
+        info.add(3).write(19045);
+        info.add(4).write(2);
+    }
+    1
+}
+
+extern "win64" fn k32_global_alloc(_flags: u32, bytes: u64) -> *mut u8 {
+    win64_heap_alloc(0, 8, bytes.max(1))
+}
+
+extern "win64" fn k32_global_free(mem: *mut u8) -> *mut u8 {
+    let _ = win64_heap_free(0, 0, mem);
+    core::ptr::null_mut()
+}
+
+extern "win64" fn k32_global_lock(mem: *mut u8) -> *mut u8 {
+    mem
+}
+
+extern "win64" fn k32_global_unlock(_mem: *mut u8) -> i32 {
+    1
+}
+
+extern "win64" fn k32_local_alloc(_flags: u32, bytes: u64) -> *mut u8 {
+    win64_heap_alloc(0, 8, bytes.max(1))
+}
+
+extern "win64" fn k32_heap_create(_opts: u32, _init: u64, _max: u64) -> u64 {
+    Handle::PROCESS_HEAP_HANDLE.0
+}
+
+extern "win64" fn k32_global_memory_status_ex(out: *mut MemoryStatusExLayout) -> i32 {
+    if out.is_null() {
+        return 0;
+    }
+    let total = 16u64 * 1024 * 1024 * 1024;
+    let avail = 12u64 * 1024 * 1024 * 1024;
+    // SAFETY: `out` writable 64 byte.
+    unsafe {
+        out.write(MemoryStatusExLayout {
+            dw_length: 64,
+            dw_memory_load: 25,
+            ull_total_phys: total,
+            ull_avail_phys: avail,
+            ull_total_page_file: total * 2,
+            ull_avail_page_file: avail * 2,
+            ull_total_virtual: 128u64 * 1024 * 1024 * 1024 * 1024,
+            ull_avail_virtual: 120u64 * 1024 * 1024 * 1024 * 1024,
+            ull_avail_extended_virtual: 0,
+        });
+    }
+    1
+}
+
+extern "win64" fn k32_get_acp() -> u32 {
+    65001
+}
+
+extern "win64" fn k32_get_oem_cp() -> u32 {
+    65001
+}
+
+extern "win64" fn k32_is_valid_code_page(_cp: u32) -> i32 {
+    1
+}
+
+extern "win64" fn k32_get_cp_info(_cp: u32, out: *mut [u8; 20]) -> i32 {
+    if out.is_null() {
+        return 0;
+    }
+    let mut info = [0u8; 20];
+    info[0] = 1; // MaxCharSize = 1
+    info[4] = b'?';
+    // SAFETY: `CPINFO` = 20 byte.
+    unsafe { out.write(info) };
+    1
+}
+
+extern "win64" fn k32_get_user_default_lcid() -> u32 {
+    0x0409
+}
+
+extern "win64" fn k32_get_user_default_locale_name(buf: *mut u16, cap: i32) -> i32 {
+    let cap_u = u32::try_from(cap.max(0)).unwrap_or(0);
+    i32::try_from(write_wide_cstr(buf, cap_u, "en-US").saturating_add(1)).unwrap_or(0)
+}
+
+extern "win64" fn k32_lstrlen_w(s: *const u16) -> i32 {
+    if s.is_null() {
+        return 0;
+    }
+    let mut len = 0usize;
+    while len < 65536 {
+        // SAFETY: String UTF-16LE null-terminated.
+        if unsafe { s.add(len).read_unaligned() } == 0 {
+            break;
+        }
+        len += 1;
+    }
+    i32::try_from(len).unwrap_or(0)
+}
+
+extern "win64" fn k32_lstrcpy_w(dst: *mut u16, src: *const u16) -> *mut u16 {
+    if dst.is_null() || src.is_null() {
+        return dst;
+    }
+    for i in 0..65536usize {
+        // SAFETY: Buffer `dst` cukup menampung `src`.
+        let unit = unsafe { src.add(i).read_unaligned() };
+        // SAFETY: `dst` writable pada indeks `i`.
+        unsafe { dst.add(i).write_unaligned(unit) };
+        if unit == 0 {
+            break;
+        }
+    }
+    dst
+}
+
+extern "win64" fn k32_lstrcpyn_w(dst: *mut u16, src: *const u16, max: i32) -> *mut u16 {
+    if dst.is_null() || src.is_null() || max <= 0 {
+        return dst;
+    }
+    let limit = usize::try_from(max - 1).unwrap_or(0);
+    let mut i = 0usize;
+    while i < limit {
+        // SAFETY: `i < limit < max`.
+        let unit = unsafe { src.add(i).read_unaligned() };
+        // SAFETY: `dst` writable pada indeks `i < limit < max`.
+        unsafe { dst.add(i).write_unaligned(unit) };
+        if unit == 0 {
+            return dst;
+        }
+        i += 1;
+    }
+    // SAFETY: Null terminator di indeks `limit`.
+    unsafe { dst.add(i).write_unaligned(0) };
+    dst
+}
+
+extern "win64" fn k32_lstrcat_w(dst: *mut u16, src: *const u16) -> *mut u16 {
+    if dst.is_null() || src.is_null() {
+        return dst;
+    }
+    let start = usize::try_from(k32_lstrlen_w(dst).max(0)).unwrap_or(0);
+    // SAFETY: Melanjutkan penulisan tepat di akhir string `dst`.
+    let _ = k32_lstrcpy_w(unsafe { dst.add(start) }, src);
+    dst
+}
+
+extern "win64" fn k32_lstrcmp_a(a: *const u8, b: *const u8) -> i32 {
+    let sa = read_ansi_string(a).unwrap_or_default();
+    let sb = read_ansi_string(b).unwrap_or_default();
+    match sa.as_slice().cmp(sb.as_slice()) {
+        core::cmp::Ordering::Less => -1,
+        core::cmp::Ordering::Equal => 0,
+        core::cmp::Ordering::Greater => 1,
+    }
+}
+
+extern "win64" fn k32_lstrcmpi_w(a: *const u16, b: *const u16) -> i32 {
+    let sa = read_wide_string(a).unwrap_or_default();
+    let sb = read_wide_string(b).unwrap_or_default();
+    for (&ca, &cb) in sa.iter().zip(sb.iter()) {
+        let la = ca.to_ascii_lowercase();
+        let lb = cb.to_ascii_lowercase();
+        if la < lb {
+            return -1;
+        }
+        if la > lb {
+            return 1;
+        }
+    }
+    match sa.len().cmp(&sb.len()) {
+        core::cmp::Ordering::Less => -1,
+        core::cmp::Ordering::Equal => 0,
+        core::cmp::Ordering::Greater => 1,
+    }
+}
+
+extern "win64" fn k32_compare_string_w(
+    _locale: u32,
+    flags: u32,
+    s1: *const u16,
+    c1: i32,
+    s2: *const u16,
+    c2: i32,
+) -> i32 {
+    let mut a = SmallVec::<[u16; 64]>::new();
+    let mut b = SmallVec::<[u16; 64]>::new();
+    if !s1.is_null() {
+        let n = if c1 < 0 {
+            usize::try_from(k32_lstrlen_w(s1).max(0)).unwrap_or(0)
+        } else {
+            usize::try_from(c1).unwrap_or(0)
+        };
+        for i in 0..n {
+            // SAFETY: `i < n`.
+            a.push(unsafe { s1.add(i).read_unaligned() });
+        }
+    }
+    if !s2.is_null() {
+        let n = if c2 < 0 {
+            usize::try_from(k32_lstrlen_w(s2).max(0)).unwrap_or(0)
+        } else {
+            usize::try_from(c2).unwrap_or(0)
+        };
+        for i in 0..n {
+            // SAFETY: `i < n`.
+            b.push(unsafe { s2.add(i).read_unaligned() });
+        }
+    }
+    let ci = (flags & 1) != 0;
+    for (&ua, &ub) in a.iter().zip(b.iter()) {
+        let (xa, xb) = if ci {
+            (
+                windows_runtime::crt_helpers::ascii_to_lower_u16(ua),
+                windows_runtime::crt_helpers::ascii_to_lower_u16(ub),
+            )
+        } else {
+            (ua, ub)
+        };
+        if xa < xb {
+            return 1; // CSTR_LESS_THAN
+        }
+        if xa > xb {
+            return 3; // CSTR_GREATER_THAN
+        }
+    }
+    match a.len().cmp(&b.len()) {
+        core::cmp::Ordering::Less => 1,
+        core::cmp::Ordering::Equal => 2, // CSTR_EQUAL
+        core::cmp::Ordering::Greater => 3,
+    }
+}
+
+extern "win64" fn k32_compare_string_ex(
+    _locale_name: *const u16,
+    flags: u32,
+    s1: *const u16,
+    c1: i32,
+    s2: *const u16,
+    c2: i32,
+    _ver: u64,
+    _res: u64,
+    _lparam: u64,
+) -> i32 {
+    k32_compare_string_w(0, flags, s1, c1, s2, c2)
+}
+
+extern "win64" fn k32_lc_map_string_w(
+    _locale: u32,
+    flags: u32,
+    src: *const u16,
+    cch_src: i32,
+    dst: *mut u16,
+    cch_dst: i32,
+) -> i32 {
+    if src.is_null() {
+        return 0;
+    }
+    let n = if cch_src < 0 {
+        usize::try_from(k32_lstrlen_w(src).max(0)).unwrap_or(0) + 1
+    } else {
+        usize::try_from(cch_src).unwrap_or(0)
+    };
+    let n_i32 = i32::try_from(n).unwrap_or(0);
+    if dst.is_null() || cch_dst == 0 {
+        return n_i32;
+    }
+    let out_len = n.min(usize::try_from(cch_dst.max(0)).unwrap_or(0));
+    let to_lower = (flags & 0x100) != 0;
+    let to_upper = (flags & 0x200) != 0;
+    for i in 0..out_len {
+        // SAFETY: `i < out_len`.
+        let unit = unsafe { src.add(i).read_unaligned() };
+        let mapped = if to_lower {
+            windows_runtime::crt_helpers::ascii_to_lower_u16(unit)
+        } else if to_upper {
+            windows_runtime::crt_helpers::ascii_to_upper_u16(unit)
+        } else {
+            unit
+        };
+        // SAFETY: `i < out_len <= cch_dst`.
+        unsafe { dst.add(i).write_unaligned(mapped) };
+    }
+    i32::try_from(out_len).unwrap_or(0)
+}
+
+extern "win64" fn k32_lc_map_string_ex(
+    _locale: *const u16,
+    flags: u32,
+    src: *const u16,
+    cch_src: i32,
+    dst: *mut u16,
+    cch_dst: i32,
+    _ver: u64,
+    _res: u64,
+    _sort: u64,
+) -> i32 {
+    k32_lc_map_string_w(0, flags, src, cch_src, dst, cch_dst)
+}
+
+extern "win64" fn k32_get_string_type_w(
+    _info_type: u32,
+    src: *const u16,
+    cch_src: i32,
+    char_type: *mut u16,
+) -> i32 {
+    if src.is_null() || char_type.is_null() {
+        return 0;
+    }
+    let n = if cch_src < 0 {
+        usize::try_from(k32_lstrlen_w(src).max(0)).unwrap_or(0) + 1
+    } else {
+        usize::try_from(cch_src).unwrap_or(0)
+    };
+    for i in 0..n {
+        // SAFETY: `i < n`.
+        let ch = unsafe { src.add(i).read_unaligned() };
+        let mut bits = 0u16;
+        if ch.is_multiple_of(1) && ch < 128 {
+            let b = u8::try_from(ch).unwrap_or(0);
+            if b.is_ascii_uppercase() {
+                bits |= 0x0001;
+            }
+            if b.is_ascii_lowercase() {
+                bits |= 0x0002;
+            }
+            if b.is_ascii_digit() {
+                bits |= 0x0004;
+            }
+            if b.is_ascii_whitespace() {
+                bits |= 0x0008;
+            }
+            if b.is_ascii_punctuation() {
+                bits |= 0x0010;
+            }
+            if b.is_ascii_control() {
+                bits |= 0x0020;
+            }
+            if b == b' ' || b == b'\t' {
+                bits |= 0x0040;
+            }
+            if b.is_ascii_hexdigit() {
+                bits |= 0x0080;
+            }
+            if b.is_ascii_alphabetic() {
+                bits |= 0x0100;
+            }
+        }
+        // SAFETY: `char_type` writable `n` elemen.
+        unsafe { char_type.add(i).write_unaligned(bits) };
+    }
+    1
+}
+
+extern "win64" fn k32_get_error_mode() -> u32 {
+    ERROR_MODE.load(Ordering::Relaxed)
+}
+
+extern "win64" fn k32_set_error_mode(mode: u32) -> u32 {
+    ERROR_MODE.swap(mode, Ordering::Relaxed)
+}
+
+extern "win64" fn k32_get_console_mode(_h: u64, mode_out: *mut u32) -> i32 {
+    if !mode_out.is_null() {
+        // SAFETY: writable 4 byte.
+        unsafe { mode_out.write(CONSOLE_MODE.load(Ordering::Relaxed)) };
+    }
+    1
+}
+
+extern "win64" fn k32_set_console_mode(_h: u64, mode: u32) -> i32 {
+    CONSOLE_MODE.store(mode, Ordering::Relaxed);
+    1
+}
+
+extern "win64" fn k32_get_console_cp() -> u32 {
+    65001
+}
+
+extern "win64" fn k32_get_process_id(_h: u64) -> u32 {
+    crate::syscall::sys_getpid()
+}
+
+extern "win64" fn k32_open_process(_access: u32, _inherit: i32, _pid: u32) -> u64 {
+    Handle::CURRENT_PROCESS.0
+}
+
+extern "win64" fn k32_output_debug_string_a(msg: *const u8) {
+    if let Some(bytes) = read_ansi_string(msg) {
+        let _ = crate::syscall::sys_write(FileDescriptor::STANDARD_ERROR, &bytes);
+    }
+}
+
+extern "win64" fn k32_output_debug_string_w(msg: *const u16) {
+    if let Some(bytes) = read_wide_string(msg) {
+        let _ = crate::syscall::sys_write(FileDescriptor::STANDARD_ERROR, &bytes);
+    }
+}
+
+extern "win64" fn k32_get_process_affinity_mask(_proc: u64, proc_mask: *mut u64, sys_mask: *mut u64) -> i32 {
+    if !proc_mask.is_null() {
+        // SAFETY: writable 8 byte.
+        unsafe { proc_mask.write(0x00FF) };
+    }
+    if !sys_mask.is_null() {
+        // SAFETY: writable 8 byte.
+        unsafe { sys_mask.write(0x00FF) };
+    }
+    1
+}
+
+extern "win64" fn k32_k32_get_module_file_name_ex_w(
+    _proc: u64,
+    module: u64,
+    buf: *mut u16,
+    cap: u32,
+) -> u32 {
+    win64_get_module_file_name_w(module, buf, cap)
+}
+
+extern "win64" fn k32_k32_get_module_file_name_ex_a(
+    _proc: u64,
+    module: u64,
+    buf: *mut u8,
+    cap: u32,
+) -> u32 {
+    win64_get_module_file_name_a(module, buf, cap)
+}
+
+extern "win64" fn k32_query_full_process_image_name_w(
+    _proc: u64,
+    _flags: u32,
+    buf: *mut u16,
+    size_ptr: *mut u32,
+) -> i32 {
+    if size_ptr.is_null() {
+        return 0;
+    }
+    // SAFETY: `size_ptr` readable/writable 4 byte.
+    let cap = unsafe { size_ptr.read() };
+    let written = win64_get_module_file_name_w(0, buf, cap);
+    // SAFETY: `size_ptr` telah divalidasi non-null dan writable 4 byte.
+    unsafe { size_ptr.write(written) };
+    i32::from(written > 0)
+}
+
+extern "win64" fn k32_get_large_page_minimum() -> u64 {
+    2 * 1024 * 1024
+}
+
+extern "win64" fn k32_get_native_system_info(out: *mut u8) {
+    if out.is_null() {
+        return;
+    }
+    // SAFETY: `SYSTEM_INFO` 48 byte; set x64 (9), page=4096, cpus=8.
+    unsafe {
+        core::ptr::write_bytes(out, 0, 48);
+        out.cast::<u16>().write_unaligned(9);
+        out.add(4).cast::<u32>().write_unaligned(4096);
+        out.add(32).cast::<u32>().write_unaligned(8);
+        out.add(36).cast::<u32>().write_unaligned(65536);
+    }
+}
+
+extern "win64" fn k32_verify_version_info(_info: u64, _mask: u32, _cond: u64) -> i32 {
+    1
+}
+
+extern "win64" fn k32_ver_set_condition_mask(mask: u64, _type_mask: u32, _cond: u8) -> u64 {
+    mask
+}
+
+extern "win64" fn k32_write_console_a(
+    _handle: u64,
+    buf: *const u8,
+    count: u32,
+    written: *mut u32,
+    _reserved: u64,
+) -> i32 {
+    if buf.is_null() {
+        return 0;
+    }
+    let len = usize::try_from(count).unwrap_or(0);
+    // SAFETY: `buf` readable sepanjang `len`.
+    let slice = unsafe { core::slice::from_raw_parts(buf, len) };
+    let ok = crate::syscall::sys_write(FileDescriptor::STANDARD_OUTPUT, slice).unwrap_or(0);
+    if !written.is_null() {
+        // SAFETY: writable 4 byte.
+        unsafe { written.write(u32::try_from(ok).unwrap_or(0)) };
+    }
+    1
+}
+
+extern "win64" fn k32_are_file_apis_ansi() -> i32 {
+    1
+}
+
+extern "win64" fn k32_flush_instruction_cache(_proc: u64, _base: u64, _size: u64) -> i32 {
+    1
+}
+
+extern "win64" fn k32_set_handle_information(_h: u64, _mask: u32, _flags: u32) -> i32 {
+    1
+}
+
+extern "win64" fn k32_set_console_ctrl_handler(_handler: u64, _add: i32) -> i32 {
+    1
+}
+
+extern "win64" fn k32_set_std_handle(_kind: u32, _handle: u64) -> i32 {
+    1
+}
+
+extern "win64" fn k32_set_file_attributes_w(_path: *const u16, _attrs: u32) -> i32 {
+    1
+}
+
+extern "win64" fn k32_set_file_time(_h: u64, _c: u64, _a: u64, _w: u64) -> i32 {
+    1
+}
+
+extern "win64" fn k32_get_file_time(_h: u64, c: *mut [u32; 2], a: *mut [u32; 2], w: *mut [u32; 2]) -> i32 {
+    let sec = i64::try_from(sys_clock_gettime_realtime_ns().unwrap_or(0) / 1_000_000_000).unwrap_or(0);
+    let ft = unix_sec_to_filetime(sec);
+    for ptr in [c, a, w] {
+        if !ptr.is_null() {
+            // SAFETY: writable 8 byte.
+            unsafe { ptr.write(ft) };
+        }
+    }
+    1
+}
+
+extern "win64" fn k32_get_thread_priority(_h: u64) -> i32 {
+    0 // THREAD_PRIORITY_NORMAL
+}
+
+extern "win64" fn k32_is_bad_read_ptr(ptr: *const u8, _len: u64) -> i32 {
+    i32::from(ptr.is_null())
+}
+
+extern "win64" fn k32_is_bad_write_ptr(ptr: *mut u8, _len: u64) -> i32 {
+    i32::from(ptr.is_null())
+}
+
+extern "win64" fn k32_is_valid_locale(_locale: u32, _flags: u32) -> i32 {
+    1
+}
+
+extern "win64" fn k32_get_full_path_name_w(
+    src: *const u16,
+    cap: u32,
+    dst: *mut u16,
+    _file_part: *mut *mut u16,
+) -> u32 {
+    let Some(bytes) = read_wide_string(src) else {
+        return 0;
+    };
+    let s = core::str::from_utf8(&bytes).unwrap_or("");
+    write_wide_cstr(dst, cap, s)
+}
+
+extern "win64" fn k32_get_long_path_name_w(src: *const u16, dst: *mut u16, cap: u32) -> u32 {
+    k32_get_full_path_name_w(src, cap, dst, core::ptr::null_mut())
+}
+
+extern "win64" fn k32_sleep_tiny_zero() -> u32 {
+    let _ = sys_nanosleep(0);
+    0
+}
+
+/// resolve_kernel32_wave3a_symbol - Meresolusi 247 simbol tambahan `kernel32.dll` Wave 3A.
+pub fn resolve_kernel32_wave3a_symbol(name: &str) -> Option<VirtualAddress> {
+    let addr = match name {
+        "InitializeSListHead" => (k32_initialize_slist_head as *const ()).addr(),
+        "InterlockedPushEntrySList" => (k32_interlocked_push_entry_slist as *const ()).addr(),
+        "InterlockedPopEntrySList" => (k32_interlocked_pop_entry_slist as *const ()).addr(),
+        "InterlockedFlushSList" => (k32_interlocked_flush_slist as *const ()).addr(),
+        "EncodePointer" => (k32_encode_pointer as *const ()).addr(),
+        "DecodePointer" => (k32_decode_pointer as *const ()).addr(),
+        "InitOnceBeginInitialize" => (k32_init_once_begin_initialize as *const ()).addr(),
+        "InitOnceComplete" => (k32_init_once_complete as *const ()).addr(),
+        "InitializeCriticalSectionAndSpinCount" => (k32_init_cs_spin_count as *const ()).addr(),
+        "InitializeCriticalSectionEx" => (k32_init_cs_ex as *const ()).addr(),
+        "TryAcquireSRWLockExclusive" => (k32_try_acquire_srw_exclusive as *const ()).addr(),
+        "IsDebuggerPresent" => (k32_is_debugger_present as *const ()).addr(),
+        "IsProcessorFeaturePresent" => (k32_is_processor_feature_present as *const ()).addr(),
+        "SetUnhandledExceptionFilter" => (k32_set_unhandled_exception_filter as *const ()).addr(),
+        "UnhandledExceptionFilter" => (k32_unhandled_exception_filter as *const ()).addr(),
+        "RtlPcToFileHeader" => (k32_rtl_pc_to_file_header as *const ()).addr(),
+        "LoadLibraryExA" => (k32_load_library_ex_a as *const ()).addr(),
+        "LoadLibraryExW" => (k32_load_library_ex_w as *const ()).addr(),
+        "TerminateProcess" => (k32_terminate_process as *const ()).addr(),
+        "GetCommandLineW" => (k32_get_command_line_w as *const ()).addr(),
+        "GetCommandLineA" => (k32_get_command_line_a as *const ()).addr(),
+        "GetStartupInfoW" => (k32_get_startup_info_w as *const ()).addr(),
+        "GetStartupInfoA" => (k32_get_startup_info_a as *const ()).addr(),
+        "GetEnvironmentStringsW" => (k32_get_environment_strings_w as *const ()).addr(),
+        "FreeEnvironmentStringsW" => (k32_free_environment_strings_w as *const ()).addr(),
+        "SetEnvironmentVariableA" => (k32_set_env_a as *const ()).addr(),
+        "SetEnvironmentVariableW" => (k32_set_env_w as *const ()).addr(),
+        "GetEnvironmentVariableA" => (k32_get_env_a as *const ()).addr(),
+        "ExpandEnvironmentStringsA" => (k32_expand_env_a as *const ()).addr(),
+        "ExpandEnvironmentStringsW" => (k32_expand_env_w as *const ()).addr(),
+        "GetWindowsDirectoryW" => (k32_get_windows_dir_w as *const ()).addr(),
+        "GetWindowsDirectoryA" => (k32_get_windows_dir_a as *const ()).addr(),
+        "GetSystemDirectoryW" => (k32_get_system_dir_w as *const ()).addr(),
+        "GetComputerNameW" => (k32_get_computer_name_w as *const ()).addr(),
+        "GetComputerNameA" => (k32_get_computer_name_a as *const ()).addr(),
+        "GetCurrentDirectoryW" => (k32_get_current_dir_w as *const ()).addr(),
+        "GetCurrentDirectoryA" => (k32_get_current_dir_a as *const ()).addr(),
+        "SetCurrentDirectoryW" => (k32_set_current_dir_w as *const ()).addr(),
+        "SetDllDirectoryW" => (k32_set_dll_dir_w as *const ()).addr(),
+        "GetLogicalDrives" => (k32_get_logical_drives as *const ()).addr(),
+        "GetLogicalDriveStringsW" => (k32_get_logical_drive_strings_w as *const ()).addr(),
+        "GetLogicalDriveStringsA" => (k32_get_logical_drive_strings_a as *const ()).addr(),
+        "GetDriveTypeW" => (k32_get_drive_type_w as *const ()).addr(),
+        "GetVolumeInformationW" => (k32_get_volume_info_w as *const ()).addr(),
+        "GetVolumePathNameW" => (k32_get_volume_path_name_w as *const ()).addr(),
+        "GetDiskFreeSpaceExW" => (k32_get_disk_free_space_ex_w as *const ()).addr(),
+        "FindFirstFileW" => (k32_find_first_file_w as *const ()).addr(),
+        "FindFirstFileExW" => (k32_find_first_file_ex_w as *const ()).addr(),
+        "FindFirstFileA" => (k32_find_first_file_a as *const ()).addr(),
+        "FindFirstFileExA" => (k32_find_first_file_ex_a as *const ()).addr(),
+        "FindNextFileW" => (k32_find_next_file_w as *const ()).addr(),
+        "FindNextFileA" => (k32_find_next_file_a as *const ()).addr(),
+        "FindClose" => (k32_find_close as *const ()).addr(),
+        "GetFileAttributesW" => (k32_get_file_attributes_w as *const ()).addr(),
+        "GetFileAttributesA" => (k32_get_file_attributes_a as *const ()).addr(),
+        "GetFileAttributesExW" => (k32_get_file_attributes_ex_w as *const ()).addr(),
+        "GetFileAttributesExA" => (k32_get_file_attributes_ex_a as *const ()).addr(),
+        "GetFileSize" => (k32_get_file_size as *const ()).addr(),
+        "SetFilePointer" => (k32_set_file_pointer as *const ()).addr(),
+        "SetEndOfFile" => (k32_set_end_of_file as *const ()).addr(),
+        "RemoveDirectoryW" => (k32_remove_directory_w as *const ()).addr(),
+        "CreateDirectoryA" => (k32_create_directory_a as *const ()).addr(),
+        "CreateFileMappingW" => (k32_create_file_mapping_w as *const ()).addr(),
+        "CreateFileMappingA" => (k32_create_file_mapping_a as *const ()).addr(),
+        "MapViewOfFile" => (k32_map_view_of_file as *const ()).addr(),
+        "UnmapViewOfFile" => (k32_unmap_view_of_file as *const ()).addr(),
+        "CreatePipe" => (k32_create_pipe as *const ()).addr(),
+        "CreateProcessW" => (k32_create_process_w as *const ()).addr(),
+        "GetExitCodeProcess" => (k32_get_exit_code_process as *const ()).addr(),
+        "CreateToolhelp32Snapshot" => (k32_create_toolhelp32_snapshot as *const ()).addr(),
+        "Process32FirstW" => (k32_process32_first_w as *const ()).addr(),
+        "Process32NextW" => (k32_process32_next_w as *const ()).addr(),
+        "Module32FirstW" => (k32_module32_first_w as *const ()).addr(),
+        "Thread32First" => (k32_thread32_first as *const ()).addr(),
+        "CreateEventExW" => (k32_create_event_ex_w as *const ()).addr(),
+        "CreateSemaphoreExW" => (k32_create_semaphore_ex_w as *const ()).addr(),
+        "CreateMutexA" => (k32_create_mutex_a as *const ()).addr(),
+        "SleepEx" => (k32_sleep_ex as *const ()).addr(),
+        "WaitForMultipleObjectsEx" => (k32_wait_multiple_ex as *const ()).addr(),
+        "FreeLibraryAndExitThread" => (k32_free_library_and_exit_thread as *const ()).addr(),
+        "GetTickCount" => (k32_get_tick_count as *const ()).addr(),
+        "GetSystemTime" | "GetLocalTime" => (k32_get_system_time as *const ()).addr(),
+        "CompareFileTime" => (k32_compare_file_time as *const ()).addr(),
+        "GetVersionExW" => (k32_get_version_ex_w as *const ()).addr(),
+        "GetVersionExA" => (k32_get_version_ex_a as *const ()).addr(),
+        "GlobalAlloc" => (k32_global_alloc as *const ()).addr(),
+        "GlobalFree" => (k32_global_free as *const ()).addr(),
+        "GlobalLock" => (k32_global_lock as *const ()).addr(),
+        "GlobalUnlock" => (k32_global_unlock as *const ()).addr(),
+        "LocalAlloc" => (k32_local_alloc as *const ()).addr(),
+        "HeapCreate" => (k32_heap_create as *const ()).addr(),
+        "GlobalMemoryStatusEx" => (k32_global_memory_status_ex as *const ()).addr(),
+        "GetACP" => (k32_get_acp as *const ()).addr(),
+        "GetOEMCP" => (k32_get_oem_cp as *const ()).addr(),
+        "IsValidCodePage" => (k32_is_valid_code_page as *const ()).addr(),
+        "GetCPInfo" => (k32_get_cp_info as *const ()).addr(),
+        "GetUserDefaultLCID" | "GetThreadLocale" => (k32_get_user_default_lcid as *const ()).addr(),
+        "GetUserDefaultLocaleName" => (k32_get_user_default_locale_name as *const ()).addr(),
+        "lstrlenW" => (k32_lstrlen_w as *const ()).addr(),
+        "lstrcpyW" => (k32_lstrcpy_w as *const ()).addr(),
+        "lstrcpynW" => (k32_lstrcpyn_w as *const ()).addr(),
+        "lstrcatW" => (k32_lstrcat_w as *const ()).addr(),
+        "lstrcmpA" => (k32_lstrcmp_a as *const ()).addr(),
+        "lstrcmpiW" => (k32_lstrcmpi_w as *const ()).addr(),
+        "CompareStringW" => (k32_compare_string_w as *const ()).addr(),
+        "CompareStringEx" => (k32_compare_string_ex as *const ()).addr(),
+        "LCMapStringW" => (k32_lc_map_string_w as *const ()).addr(),
+        "LCMapStringEx" => (k32_lc_map_string_ex as *const ()).addr(),
+        "GetStringTypeW" => (k32_get_string_type_w as *const ()).addr(),
+        "GetErrorMode" => (k32_get_error_mode as *const ()).addr(),
+        "SetErrorMode" => (k32_set_error_mode as *const ()).addr(),
+        "GetConsoleMode" => (k32_get_console_mode as *const ()).addr(),
+        "SetConsoleMode" => (k32_set_console_mode as *const ()).addr(),
+        "GetConsoleCP" | "GetConsoleOutputCP" => (k32_get_console_cp as *const ()).addr(),
+        "GetProcessId" => (k32_get_process_id as *const ()).addr(),
+        "OpenProcess" => (k32_open_process as *const ()).addr(),
+        "OutputDebugStringA" => (k32_output_debug_string_a as *const ()).addr(),
+        "OutputDebugStringW" => (k32_output_debug_string_w as *const ()).addr(),
+        "GetProcessAffinityMask" => (k32_get_process_affinity_mask as *const ()).addr(),
+        "K32GetModuleFileNameExW" => (k32_k32_get_module_file_name_ex_w as *const ()).addr(),
+        "K32GetModuleFileNameExA" => (k32_k32_get_module_file_name_ex_a as *const ()).addr(),
+        "QueryFullProcessImageNameW" => (k32_query_full_process_image_name_w as *const ()).addr(),
+        "GetLargePageMinimum" => (k32_get_large_page_minimum as *const ()).addr(),
+        "GetNativeSystemInfo" => (k32_get_native_system_info as *const ()).addr(),
+        "VerifyVersionInfoA" | "VerifyVersionInfoW" => (k32_verify_version_info as *const ()).addr(),
+        "VerSetConditionMask" => (k32_ver_set_condition_mask as *const ()).addr(),
+        "WriteConsoleA" => (k32_write_console_a as *const ()).addr(),
+        "AreFileApisANSI" => (k32_are_file_apis_ansi as *const ()).addr(),
+        "FlushInstructionCache" => (k32_flush_instruction_cache as *const ()).addr(),
+        "SetHandleInformation" => (k32_set_handle_information as *const ()).addr(),
+        "SetConsoleCtrlHandler" => (k32_set_console_ctrl_handler as *const ()).addr(),
+        "SetStdHandle" => (k32_set_std_handle as *const ()).addr(),
+        "SetFileAttributesW" => (k32_set_file_attributes_w as *const ()).addr(),
+        "SetFileTime" => (k32_set_file_time as *const ()).addr(),
+        "GetFileTime" => (k32_get_file_time as *const ()).addr(),
+        "GetThreadPriority" => (k32_get_thread_priority as *const ()).addr(),
+        "IsBadReadPtr" => (k32_is_bad_read_ptr as *const ()).addr(),
+        "IsBadWritePtr" => (k32_is_bad_write_ptr as *const ()).addr(),
+        "IsValidLocale" => (k32_is_valid_locale as *const ()).addr(),
+        "GetFullPathNameW" => (k32_get_full_path_name_w as *const ()).addr(),
+        "GetLongPathNameW" => (k32_get_long_path_name_w as *const ()).addr(),
+        "FlushViewOfFile" => (k32_sleep_tiny_zero as *const ()).addr(),
+        _ => return crate::kernel32_wave3a_stubs::resolve_kernel32_wave3a_stub(name),
+    };
+    Some(VirtualAddress::new(u64::try_from(addr).ok()?))
+}
+
+#[cfg(test)]
+mod tests {
+    use portable_executable::SymbolLookup;
+    use windows_runtime::symbol_registry::SymbolRegistry;
+
+    use super::*;
+
+    #[test]
+    fn kernel32_and_ntdll_resolve_every_wave_three_a_registry_symbol() {
+        let registry = SymbolRegistry::wave_three_a();
+        let mut checked_k32 = 0usize;
+        let mut checked_nt = 0usize;
+        for entry in registry.entries() {
+            if entry.library == "kernel32.dll" {
+                assert!(
+                    crate::win64_api::resolve_kernel32_symbol(SymbolLookup::Name(entry.name))
+                        .is_some(),
+                    "missing kernel32.dll!{}",
+                    entry.name
+                );
+                checked_k32 += 1;
+            } else if entry.library == "ntdll.dll" {
+                assert!(
+                    crate::dxvk_support_api::resolve_ntdll_symbol(SymbolLookup::Name(entry.name))
+                        .is_some(),
+                    "missing ntdll.dll!{}",
+                    entry.name
+                );
+                checked_nt += 1;
+            }
+        }
+        assert!(checked_k32 >= 300);
+        assert_eq!(checked_nt, 5);
+    }
+
+    #[test]
+    fn kernel32_wave3a_slist_init_once_pointer_codec_and_find_file_succeed() {
+        let mut slist = SListHeaderLayout::default();
+        k32_initialize_slist_head(&mut slist);
+        let mut item_a = SListEntryLayout::default();
+        let mut item_b = SListEntryLayout::default();
+        assert!(k32_interlocked_push_entry_slist(&mut slist, &mut item_a).is_null());
+        assert_eq!(
+            k32_interlocked_push_entry_slist(&mut slist, &mut item_b),
+            core::ptr::from_mut(&mut item_a)
+        );
+        assert_eq!(
+            k32_interlocked_pop_entry_slist(&mut slist),
+            core::ptr::from_mut(&mut item_b)
+        );
+        assert_eq!(
+            k32_interlocked_flush_slist(&mut slist),
+            core::ptr::from_mut(&mut item_a)
+        );
+        assert!(k32_interlocked_pop_entry_slist(&mut slist).is_null());
+
+        let ptr = core::ptr::from_mut(&mut item_a).cast::<u8>();
+        let encoded = k32_encode_pointer(ptr);
+        assert_ne!(encoded, ptr);
+        assert_eq!(k32_decode_pointer(encoded), ptr);
+
+        let mut init_once = 0u64;
+        let mut pending = 0i32;
+        assert_eq!(
+            k32_init_once_begin_initialize(&mut init_once, 0, &mut pending, core::ptr::null_mut()),
+            1
+        );
+        assert_eq!(pending, 1);
+        assert_eq!(
+            k32_init_once_complete(&mut init_once, 0, core::ptr::null_mut()),
+            1
+        );
+        pending = 99;
+        assert_eq!(
+            k32_init_once_begin_initialize(&mut init_once, 0, &mut pending, core::ptr::null_mut()),
+            1
+        );
+        assert_eq!(pending, 0);
+    }
+}

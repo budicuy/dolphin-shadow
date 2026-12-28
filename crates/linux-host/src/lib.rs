@@ -8,6 +8,8 @@ pub mod crash_handler;
 pub mod dxvk_support_api;
 pub mod filesystem;
 pub mod image_loader;
+pub mod kernel32_wave3a;
+mod kernel32_wave3a_stubs;
 pub mod module_loader;
 pub mod msvcrt_api;
 pub mod ntsync_device;

@@ -180,11 +180,11 @@ impl ProcessFlsTable {
 /// `ThreadContext` setiap thread (termasuk main thread) dimiliki secara eksklusif oleh thread
 /// tersebut dan diakses melalui `gs:[0x30]` tanpa menyentuh `FutexLock`, mencegah aliasing UB.
 pub struct RuntimeState {
-    ntsync: LinuxNtSyncDevice,
-    handles: HandleTable,
+    pub(crate) ntsync: LinuxNtSyncDevice,
+    pub(crate) handles: HandleTable,
     trap_table: TrapTable,
     pub(crate) module_loader: ModuleLoader,
-    main_module: ModuleHandle,
+    pub(crate) main_module: ModuleHandle,
     peb_image_base: u64,
     trace_mode: SymbolTraceMode,
     thread_spawner: Option<&'static dyn crate::thread_manager::ThreadSpawner>,
@@ -928,7 +928,7 @@ extern "win64" fn win64_get_process_heap() -> u64 {
     handle
 }
 
-extern "win64" fn win64_heap_alloc(heap: u64, flags: u32, bytes: u64) -> *mut u8 {
+pub(crate) extern "win64" fn win64_heap_alloc(heap: u64, flags: u32, bytes: u64) -> *mut u8 {
     let res = with_runtime(|state| {
         if Handle(heap) != Handle::PROCESS_HEAP_HANDLE {
             return Err(Win32Error::ERROR_INVALID_HANDLE.0);
@@ -1029,7 +1029,7 @@ extern "win64" fn win64_heap_realloc(
     ptr
 }
 
-extern "win64" fn win64_heap_free(heap: u64, _flags: u32, mem: *mut u8) -> i32 {
+pub(crate) extern "win64" fn win64_heap_free(heap: u64, _flags: u32, mem: *mut u8) -> i32 {
     let res = with_runtime(|state| {
         if Handle(heap) != Handle::PROCESS_HEAP_HANDLE {
             return Err(Win32Error::ERROR_INVALID_HANDLE.0);
@@ -1573,14 +1573,14 @@ fn load_library_by_str(name: &str, api_name: &str) -> u64 {
     }
 }
 
-extern "win64" fn win64_load_library_a(name_ptr: *const u8) -> u64 {
+pub(crate) extern "win64" fn win64_load_library_a(name_ptr: *const u8) -> u64 {
     let Some(name) = read_ansi_c_str(name_ptr) else {
         return 0;
     };
     load_library_by_str(name, "LoadLibraryA")
 }
 
-extern "win64" fn win64_load_library_w(name_ptr: *const u16) -> u64 {
+pub(crate) extern "win64" fn win64_load_library_w(name_ptr: *const u16) -> u64 {
     let Some(name_bytes) = read_wide_c_str(name_ptr) else {
         return 0;
     };
@@ -1763,7 +1763,7 @@ extern "win64" fn win64_get_proc_address(module: u64, proc_name_or_ord: *const u
     }
 }
 
-extern "win64" fn win64_get_module_file_name_w(
+pub(crate) extern "win64" fn win64_get_module_file_name_w(
     module: u64,
     buffer: *mut u16,
     capacity: u32,
@@ -1948,7 +1948,7 @@ extern "win64" fn win64_query_performance_frequency(out: *mut i64) -> i32 {
     1
 }
 
-extern "win64" fn win64_sleep(milliseconds: u32) {
+pub(crate) extern "win64" fn win64_sleep(milliseconds: u32) {
     let ns = u64::from(milliseconds).saturating_mul(1_000_000);
     let _ = sys_nanosleep(ns);
     trace_named_call("kernel32.dll", "Sleep", u64::from(milliseconds));
@@ -2285,8 +2285,10 @@ pub fn resolve_kernel32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddres
     let SymbolLookup::Name(name) = lookup else {
         return None;
     };
-    let id = SymbolRegistry::wave_two_a().resolve("kernel32.dll", name)?;
-    Some(handler_address(id))
+    if let Some(id) = SymbolRegistry::wave_two_a().resolve("kernel32.dll", name) {
+        return Some(handler_address(id));
+    }
+    crate::kernel32_wave3a::resolve_kernel32_wave3a_symbol(name)
 }
 
 /// handler_address - Mengembalikan `VirtualAddress` handler `extern "win64"` untuk `id`.
@@ -2578,7 +2580,7 @@ extern "win64" fn win64_create_thread(
     handle.0
 }
 
-extern "win64" fn win64_exit_thread(exit_code: u32) -> ! {
+pub(crate) extern "win64" fn win64_exit_thread(exit_code: u32) -> ! {
     trace_named_call("kernel32.dll", "ExitThread", u64::from(exit_code));
     guest_thread_exit_hook(exit_code);
 }
@@ -2993,7 +2995,7 @@ extern "win64" fn win64_wait_for_multiple_objects(
 
 // --- Wave 1B Handlers: Primitif Futex (`CriticalSection`, `SRWLock`, `ConditionVariable`) ---
 
-extern "win64" fn win64_initialize_critical_section(cs: *mut CriticalSectionLayout) {
+pub(crate) extern "win64" fn win64_initialize_critical_section(cs: *mut CriticalSectionLayout) {
     // SAFETY: Pemanggil Win64 menjamin `cs` valid 40 byte.
     unsafe { CriticalSectionLayout::initialize(cs) };
     trace_named_call("kernel32.dll", "InitializeCriticalSection", 0);
@@ -3666,7 +3668,7 @@ extern "win64" fn win64_format_message_a(
     0
 }
 
-extern "win64" fn win64_get_module_file_name_a(
+pub(crate) extern "win64" fn win64_get_module_file_name_a(
     module: u64,
     buffer: *mut u8,
     buffer_len: u32,

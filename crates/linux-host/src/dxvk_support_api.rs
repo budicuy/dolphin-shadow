@@ -31,16 +31,156 @@ extern "win64" fn ntdll_rtl_dll_shutdown_in_progress() -> u8 {
     active
 }
 
-/// resolve_ntdll_symbol - Resolver modul builtin minimal `ntdll.dll` untuk query dinamis DXVK.
+extern "win64" fn ntdll_rtl_init_unicode_string(
+    dest: *mut crate::process_manager::UnicodeStringLayout,
+    src: *const u16,
+) {
+    if dest.is_null() {
+        return;
+    }
+    let mut len_units = 0usize;
+    if !src.is_null() {
+        while len_units < 32766 {
+            // SAFETY: Pemanggil menjamin `src` adalah string UTF-16LE null-terminated.
+            let unit = unsafe { src.add(len_units).read_unaligned() };
+            if unit == 0 {
+                break;
+            }
+            len_units += 1;
+        }
+    }
+    let byte_len = u16::try_from(len_units.saturating_mul(2)).unwrap_or(u16::MAX - 1);
+    let max_len = if src.is_null() {
+        0
+    } else {
+        byte_len.saturating_add(2)
+    };
+    // SAFETY: `dest` non-null dan writable 16 byte.
+    unsafe {
+        dest.write(crate::process_manager::UnicodeStringLayout {
+            length: byte_len,
+            maximum_length: max_len,
+            padding0: 0,
+            buffer: u64::try_from(src.addr()).unwrap_or(0),
+        });
+    }
+    trace_named_call("ntdll.dll", "RtlInitUnicodeString", u64::from(byte_len));
+}
+
+extern "win64" fn ntdll_rtl_pc_to_file_header(pc: u64, base_out: *mut u64) -> u64 {
+    let base = crate::win64_api::with_active_runtime(|state| {
+        state
+            .module_loader
+            .get_module_handle_by_address(VirtualAddress::new(pc))
+            .map(|h| h.0)
+            .unwrap_or(0)
+    })
+    .unwrap_or(0);
+    if !base_out.is_null() {
+        // SAFETY: `base_out` non-null dan writable 8 byte.
+        unsafe { base_out.write(base) };
+    }
+    trace_named_call("ntdll.dll", "RtlPcToFileHeader", base);
+    base
+}
+
+extern "win64" fn ntdll_nt_query_information_thread(
+    _thread_handle: u64,
+    info_class: u32,
+    info_buf: *mut u8,
+    info_len: u32,
+    ret_len: *mut u32,
+) -> u32 {
+    if !ret_len.is_null() {
+        // SAFETY: `ret_len` non-null writable 4 byte.
+        unsafe { ret_len.write(0) };
+    }
+    // ThreadBasicInformation (0) -> struct minimal berisi nol kecuali exit/teb bila diminta.
+    if info_class == 0 && !info_buf.is_null() && info_len >= 48 {
+        // SAFETY: `info_buf` writable sepanjang `info_len >= 48`.
+        unsafe { core::ptr::write_bytes(info_buf, 0, 48) };
+        if !ret_len.is_null() {
+            // SAFETY: `ret_len` non-null writable 4 byte.
+            unsafe { ret_len.write(48) };
+        }
+        trace_named_call("ntdll.dll", "NtQueryInformationThread", 0);
+        return 0;
+    }
+    let status = 0xC000_0003u32; // STATUS_INVALID_INFO_CLASS
+    trace_named_call("ntdll.dll", "NtQueryInformationThread", u64::from(status));
+    status
+}
+
+extern "win64" fn ntdll_nt_query_system_information(
+    info_class: u32,
+    info_buf: *mut u8,
+    info_len: u32,
+    ret_len: *mut u32,
+) -> u32 {
+    // SystemProcessInformation (5)
+    if info_class == 5 {
+        let len_usize = usize::try_from(info_len).unwrap_or(0);
+        let pid = crate::syscall::sys_getpid();
+        let res = crate::win64_api::with_active_runtime(|state| {
+            let mut slice_buf: &mut [u8] = if info_buf.is_null() || len_usize == 0 {
+                &mut []
+            } else {
+                // SAFETY: `info_buf` writable sepanjang `len_usize`.
+                unsafe { core::slice::from_raw_parts_mut(info_buf, len_usize) }
+            };
+            let exe_name = "app.exe";
+            let out = state
+                .process_manager
+                .write_system_process_information(pid, exe_name, slice_buf);
+            let _ = &mut slice_buf;
+            out
+        });
+        return match res {
+            Some(Ok(written)) => {
+                if !ret_len.is_null() {
+                    let w32 = u32::try_from(written).unwrap_or(u32::MAX);
+                    // SAFETY: `ret_len` writable 4 byte.
+                    unsafe { ret_len.write(w32) };
+                }
+                trace_named_call("ntdll.dll", "NtQuerySystemInformation", 0);
+                0
+            }
+            Some(Err(needed)) => {
+                if !ret_len.is_null() {
+                    let n32 = u32::try_from(needed).unwrap_or(u32::MAX);
+                    // SAFETY: `ret_len` writable 4 byte.
+                    unsafe { ret_len.write(n32) };
+                }
+                let status = 0xC000_0004u32; // STATUS_INFO_LENGTH_MISMATCH
+                trace_named_call("ntdll.dll", "NtQuerySystemInformation", u64::from(status));
+                status
+            }
+            None => 0xC000_0001u32,
+        };
+    }
+    if !ret_len.is_null() {
+        // SAFETY: `ret_len` writable 4 byte.
+        unsafe { ret_len.write(0) };
+    }
+    let status = 0xC000_0003u32;
+    trace_named_call("ntdll.dll", "NtQuerySystemInformation", u64::from(status));
+    status
+}
+
+/// resolve_ntdll_symbol - Resolver modul builtin `ntdll.dll` (DXVK + Wave 3A).
 pub fn resolve_ntdll_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> {
     let SymbolLookup::Name(name) = lookup else {
         return None;
     };
-    if name == "RtlDllShutdownInProgress" {
-        let addr = (ntdll_rtl_dll_shutdown_in_progress as *const ()).addr();
-        return Some(VirtualAddress::new(u64::try_from(addr).ok()?));
-    }
-    None
+    let addr = match name {
+        "RtlDllShutdownInProgress" => (ntdll_rtl_dll_shutdown_in_progress as *const ()).addr(),
+        "RtlInitUnicodeString" => (ntdll_rtl_init_unicode_string as *const ()).addr(),
+        "RtlPcToFileHeader" => (ntdll_rtl_pc_to_file_header as *const ()).addr(),
+        "NtQueryInformationThread" => (ntdll_nt_query_information_thread as *const ()).addr(),
+        "NtQuerySystemInformation" => (ntdll_nt_query_system_information as *const ()).addr(),
+        _ => return None,
+    };
+    Some(VirtualAddress::new(u64::try_from(addr).ok()?))
 }
 
 const ERROR_SUCCESS: u32 = 0;
