@@ -20,7 +20,9 @@ use windows_runtime::ntsync::{
 };
 use windows_runtime::symbol_registry::{SymbolId, SymbolRegistry};
 use windows_runtime::unicode::{utf8_to_utf16le, utf16le_to_utf8};
-use windows_runtime::unwind::{MAX_UNWIND_CHAIN_DEPTH, X64ContextSubset, unwind_frame};
+use windows_runtime::unwind::{
+    MAX_UNWIND_CHAIN_DEPTH, X64ContextSubset, parse_unwind_header, unwind_frame_at_offset,
+};
 use windows_runtime::virtual_memory::{MemoryBasicInformation, VirtualMemoryTracker};
 
 use crate::allocator::MmapAllocator;
@@ -29,8 +31,9 @@ use crate::module_loader::{DllCallReason, ModuleLoader, PendingModuleCallback};
 use crate::msvcrt_api::{CrtAllocation, CrtFile};
 use crate::ntsync_device::LinuxNtSyncDevice;
 use crate::seh_host::{
-    EXCEPTION_MAXIMUM_PARAMETERS, ExceptionPointers, ExceptionRecord, VectoredExceptionHandlerFn,
-    VectoredHandlerOrder, VectoredHandlerTable, dispatch_vectored_handlers,
+    EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_MAXIMUM_PARAMETERS, ExceptionPointers, ExceptionRecord,
+    VectoredExceptionHandlerFn, VectoredHandlerOrder, VectoredHandlerTable,
+    dispatch_vectored_handlers,
 };
 use crate::sync_primitives::{
     ConditionVariableLayout, CriticalSectionLayout, FutexLock, LockMode, SrwLockLayout,
@@ -2950,20 +2953,30 @@ extern "win64" fn win64_rtl_lookup_function_entry(
     result
 }
 
-fn read_guest_stack_u64(address: u64) -> Option<u64> {
-    if address < 0x1000 || !address.is_multiple_of(8) {
+fn read_guest_stack_u64_in_bounds(address: u64, stack_limit: u64, stack_base: u64) -> Option<u64> {
+    if !address.is_multiple_of(8) || address < stack_limit {
+        return None;
+    }
+    let end = address.checked_add(8)?;
+    if end > stack_base {
         return None;
     }
     let addr_usize = usize::try_from(address).ok()?;
     let ptr = core::ptr::with_exposed_provenance::<u64>(addr_usize);
-    // SAFETY: `addr_usize` diselaraskan 8-byte, non-null, dan berasal dari stack frame aktif guest.
+    // SAFETY: `address..address+8` berada di dalam rentang `[stack_limit, stack_base]` thread aktif
+    // dan sudah diselaraskan 8-byte.
     Some(unsafe { core::ptr::read_unaligned(ptr) })
+}
+
+fn read_guest_stack_u64(address: u64) -> Option<u64> {
+    let (stack_limit, stack_base) = with_current_thread(|ctx| ctx.stack_bounds())?;
+    read_guest_stack_u64_in_bounds(address, stack_limit, stack_base)
 }
 
 extern "win64" fn win64_rtl_virtual_unwind(
     _handler_type: u32,
     image_base: u64,
-    _control_pc: u64,
+    control_pc: u64,
     function_entry: *const RuntimeFunction,
     context_record: *mut X64ContextSubset,
     handler_data: *mut u64,
@@ -2982,9 +2995,11 @@ extern "win64" fn win64_rtl_virtual_unwind(
     let mut current_rf = unsafe { core::ptr::read_unaligned(function_entry) };
     // SAFETY: `context_record` sudah dicek non-null dan menunjuk `X64ContextSubset` eksklusif.
     let context = unsafe { &mut *context_record };
+    let saved_context = *context;
     let mut final_establisher: Option<u64> = None;
+    let mut reached_terminal = false;
 
-    for _depth in 0..MAX_UNWIND_CHAIN_DEPTH {
+    for depth in 0..MAX_UNWIND_CHAIN_DEPTH {
         let region = with_runtime(|state| {
             state
                 .module_loader
@@ -2996,7 +3011,19 @@ extern "win64" fn win64_rtl_virtual_unwind(
         };
         // SAFETY: `ptr..ptr+len` berada di dalam section readable modul yang sudah dipetakan.
         let unwind_bytes = unsafe { core::slice::from_raw_parts(ptr.as_ptr(), len) };
-        match unwind_frame(unwind_bytes, read_guest_stack_u64, context) {
+        let prolog_offset = if depth == 0 {
+            let fn_start = image_base.checked_add(u64::from(current_rf.begin_address.as_u32()));
+            match (fn_start, parse_unwind_header(unwind_bytes)) {
+                (Some(start), Ok(header)) => control_pc
+                    .checked_sub(start)
+                    .filter(|&delta| delta < u64::from(header.size_of_prolog))
+                    .and_then(|delta| u8::try_from(delta).ok()),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        match unwind_frame_at_offset(unwind_bytes, prolog_offset, read_guest_stack_u64, context) {
             Ok((est, Some(chained))) => {
                 if final_establisher.is_none() {
                     final_establisher = Some(est.as_u64());
@@ -3009,9 +3036,18 @@ extern "win64" fn win64_rtl_virtual_unwind(
                     // SAFETY: Pemanggil Win64 menjamin `establisher_frame` writable bila non-null.
                     unsafe { establisher_frame.write(frame_out) };
                 }
+                reached_terminal = true;
                 break;
             }
             Err(_) => break,
+        }
+    }
+
+    if !reached_terminal {
+        *context = saved_context;
+        if !establisher_frame.is_null() {
+            // SAFETY: Pemanggil Win64 menjamin `establisher_frame` writable bila non-null.
+            unsafe { establisher_frame.write(0) };
         }
     }
 
@@ -3078,11 +3114,14 @@ extern "win64" fn win64_remove_vectored_exception_handler(handle: u64) -> u32 {
     result
 }
 
-extern "win64" fn win64_raise_exception(
+const EXCEPTION_NONCONTINUABLE: u32 = 0x0000_0001;
+
+extern "win64" fn raise_exception_impl(
     exception_code: u32,
     exception_flags: u32,
     num_args: u32,
     args: *const u64,
+    context_ptr: *mut X64ContextSubset,
 ) {
     let mut info = [0u64; EXCEPTION_MAXIMUM_PARAMETERS];
     let count_usize = if args.is_null() {
@@ -3098,27 +3137,87 @@ extern "win64" fn win64_raise_exception(
         info[..count_usize].copy_from_slice(slice);
     }
 
-    let mut context = X64ContextSubset::default();
-    win64_rtl_capture_context(core::ptr::from_mut(&mut context));
+    // SAFETY: `context_ptr` selalu menunjuk `X64ContextSubset` yang disiapkan oleh stub naked di stack.
+    let caller_rip = unsafe { (*context_ptr).rip };
 
     let mut record = ExceptionRecord {
         exception_code,
         exception_flags,
         exception_record: 0,
-        exception_address: context.rip,
+        exception_address: caller_rip,
         number_parameters: u32::try_from(count_usize).unwrap_or(0),
         padding0: 0,
         exception_information: info,
     };
     let mut pointers = ExceptionPointers {
         exception_record: u64::try_from(core::ptr::from_mut(&mut record).addr()).unwrap_or(0),
-        context_record: u64::try_from(core::ptr::from_mut(&mut context).addr()).unwrap_or(0),
+        context_record: u64::try_from(context_ptr.addr()).unwrap_or(0),
     };
 
     // Ambil snapshot handler di bawah lock, lalu eksekusi di luar lock agar callback bebas memanggil API Win64.
     let handlers = with_runtime(|state| state.vectored_handlers.snapshot()).unwrap_or_default();
-    let _ = dispatch_vectored_handlers(&handlers, core::ptr::from_mut(&mut pointers));
+    let disposition = dispatch_vectored_handlers(&handlers, core::ptr::from_mut(&mut pointers));
     trace_named_call("kernel32.dll", "RaiseException", u64::from(exception_code));
+
+    if (exception_flags & EXCEPTION_NONCONTINUABLE) != 0
+        || disposition != EXCEPTION_CONTINUE_EXECUTION
+    {
+        let mut msg = StackWriter::new();
+        let _ = core::fmt::Write::write_fmt(
+            &mut msg,
+            format_args!(
+                "[UNHANDLED] exception 0x{exception_code:08X} at 0x{caller_rip:X}\n"
+            ),
+        );
+        let _ = sys_write(FileDescriptor::STANDARD_ERROR, msg.as_bytes());
+        sys_exit_group(1);
+    }
+}
+
+#[unsafe(naked)]
+extern "win64" fn win64_raise_exception(
+    _exception_code: u32,
+    _exception_flags: u32,
+    _num_args: u32,
+    _args: *const u64,
+) {
+    // Frame 0xC8 byte menyelaraskan rsp ke kelipatan 16 sebelum `call raise_exception_impl`:
+    //   [rsp + 0x00..0x20] ruang cadangan 32-byte ABI Win64
+    //   [rsp + 0x20..0x28] argumen ke-5 (pointer ke X64ContextSubset)
+    //   [rsp + 0x28..0xB8] X64ContextSubset (144 byte) berisi konteks asli pemanggil guest
+    //   [rsp + 0xC8]       return address pemanggil guest (rip)
+    //   rsp + 0xD0         stack pointer pemanggil guest (rsp)
+    core::arch::naked_asm!(
+        "sub rsp, 0xC8",
+        "mov [rsp + 0x28 + 0], rax",
+        "mov [rsp + 0x28 + 8], rcx",
+        "mov [rsp + 0x28 + 16], rdx",
+        "mov [rsp + 0x28 + 24], rbx",
+        "lea rax, [rsp + 0xD0]",
+        "mov [rsp + 0x28 + 32], rax",
+        "mov [rsp + 0x28 + 40], rbp",
+        "mov [rsp + 0x28 + 48], rsi",
+        "mov [rsp + 0x28 + 56], rdi",
+        "mov [rsp + 0x28 + 64], r8",
+        "mov [rsp + 0x28 + 72], r9",
+        "mov [rsp + 0x28 + 80], r10",
+        "mov [rsp + 0x28 + 88], r11",
+        "mov [rsp + 0x28 + 96], r12",
+        "mov [rsp + 0x28 + 104], r13",
+        "mov [rsp + 0x28 + 112], r14",
+        "mov [rsp + 0x28 + 120], r15",
+        "mov rax, [rsp + 0xC8]",
+        "mov [rsp + 0x28 + 128], rax",
+        "pushfq",
+        "pop rax",
+        "mov [rsp + 0x28 + 136], rax",
+        "lea rax, [rsp + 0x28]",
+        "mov [rsp + 0x20], rax",
+        "call {impl_fn}",
+        "add rsp, 0xC8",
+        "ret",
+        impl_fn = sym raise_exception_impl,
+    );
 }
 
 #[cfg(test)]
@@ -3346,5 +3445,24 @@ mod tests {
         assert_eq!(idx, idx2);
         assert_ne!(g1, g2);
         assert_eq!(ctx.fls_get_value_gen(idx2, g2), Some(core::ptr::null_mut()));
+    }
+
+    #[test]
+    fn win64_api_read_guest_stack_u64_rejects_address_outside_bounds() {
+        let mut slot: u64 = 0xDEAD_BEEF_CAFE_BABE;
+        let addr = u64::try_from(core::ptr::from_mut(&mut slot).addr()).unwrap_or(0);
+        assert_eq!(
+            read_guest_stack_u64_in_bounds(addr, addr, addr + 8),
+            Some(0xDEAD_BEEF_CAFE_BABE)
+        );
+        assert_eq!(
+            read_guest_stack_u64_in_bounds(addr, addr + 8, addr + 64),
+            None
+        );
+        assert_eq!(
+            read_guest_stack_u64_in_bounds(addr, addr.saturating_sub(64), addr + 7),
+            None
+        );
+        assert_eq!(read_guest_stack_u64_in_bounds(addr + 4, addr, addr + 64), None);
     }
 }

@@ -67,12 +67,26 @@ impl core::fmt::Write for ReportBuffer {
 pub fn inspect_executable(pe_bytes: &[u8], out_fd: FileDescriptor) -> Result<(), HostError> {
     let executable = PortableExecutable::parse(pe_bytes)?;
     executable.validate_image_layout()?;
+    let exports = executable.parse_exports()?;
+    let tls_dir = executable.parse_tls_directory()?;
+    let pdata_entries = executable.parse_exception_directory()?;
     let imports = executable.parse_imports()?;
     let report = SymbolRegistry::wave_one_c().audit_imports(&imports);
 
     let mut buffer = ReportBuffer::new();
     format_inspect_report(&mut buffer, &executable, &report)
         .map_err(|_| HostError::IoError("failed to format inspect report"))?;
+    let tls_label = if tls_dir.is_some() { "present" } else { "none" };
+    core::fmt::Write::write_fmt(
+        &mut buffer,
+        format_args!(
+            "Directories: exports={}, tls={}, pdata={}\n",
+            exports.symbols.len(),
+            tls_label,
+            pdata_entries.len()
+        ),
+    )
+    .map_err(|_| HostError::IoError("failed to format directory summary"))?;
 
     let mut offset = 0usize;
     while offset < buffer.bytes.len() {

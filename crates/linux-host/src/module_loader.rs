@@ -11,7 +11,7 @@ use portable_executable::{
     BASE_RELOCATION_DIRECTORY_INDEX, EXCEPTION_DIRECTORY_INDEX, ExportTarget,
     IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ, IMAGE_SCN_MEM_WRITE, PortableExecutable,
     RelativeVirtualAddress, RuntimeFunction, SymbolLookup, TlsDirectory64, VirtualAddress,
-    apply_relocations, find_runtime_function,
+    apply_relocations,
 };
 use smallvec::SmallVec;
 use windows_runtime::MAX_STATIC_TLS_SLOTS;
@@ -69,7 +69,7 @@ struct LoadedImageData {
     tls_slot: Option<u32>,
     tls_template: Vec<u8>,
     tls_zero_fill: usize,
-    pdata_functions: Vec<RuntimeFunction>,
+    pdata_functions: Vec<(RuntimeFunction, u32)>,
     pdata_dir: Option<(RelativeVirtualAddress, usize)>,
     readable_spans: SmallVec<[(u32, u32); 16]>,
 }
@@ -741,32 +741,38 @@ impl ModuleLoader {
             }
             let rva_u32 = u32::try_from(pc.checked_sub(base)?).ok()?;
             let rva = RelativeVirtualAddress::new(rva_u32);
-            let target = find_runtime_function(&img.pdata_functions, rva)?;
-            let (pdata_rva, entry_count) = img.pdata_dir?;
-            let pdata_off = usize::try_from(pdata_rva.as_u32()).ok()?;
-            let pdata_bytes = entry_count.checked_mul(12)?;
-            if pdata_off.checked_add(pdata_bytes)? > img.image_size {
+            let idx = img
+                .pdata_functions
+                .partition_point(|(entry, _)| entry.begin_address <= rva);
+            let candidate_idx = idx.checked_sub(1)?;
+            let &(target, entry_byte_off) = img.pdata_functions.get(candidate_idx)?;
+            if rva < target.begin_address || rva >= target.end_address {
                 return None;
             }
-            // SAFETY: `.pdata` telah terpetakan `PROT_READ` sepanjang `entry_count * 12` byte.
-            let mapped_base = unsafe { img.base.byte_add(pdata_off).as_ptr() };
-            for idx in 0..entry_count {
-                let byte_off = idx.checked_mul(12)?;
-                // SAFETY: `byte_off + 12 <= pdata_bytes` dan dalam batas `image_size`.
-                let entry_ptr = unsafe { mapped_base.add(byte_off) };
-                // SAFETY: Membaca 12 byte `RUNTIME_FUNCTION` via `read_unaligned` bebas alignment UB.
-                let raw = unsafe { core::ptr::read_unaligned(entry_ptr.cast::<[u8; 12]>()) };
-                let begin = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
-                let fn_end = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
-                let unwind = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]);
-                if begin == target.begin_address.as_u32()
-                    && fn_end == target.end_address.as_u32()
-                    && unwind == target.unwind_data.as_u32()
-                {
-                    return Some((entry_ptr.cast::<RuntimeFunction>(), img.handle));
-                }
+            let (pdata_rva, entry_count) = img.pdata_dir?;
+            let pdata_rva_u32 = pdata_rva.as_u32();
+            let pdata_bytes = entry_count.checked_mul(12)?;
+            let pdata_end_rva = pdata_rva_u32.checked_add(u32::try_from(pdata_bytes).ok()?)?;
+            // Pastikan seluruh rentang `.pdata` berada di dalam section berizin `IMAGE_SCN_MEM_READ`.
+            let is_readable = img
+                .readable_spans
+                .iter()
+                .any(|&(start, span_end)| pdata_rva_u32 >= start && pdata_end_rva <= span_end);
+            if !is_readable {
+                return None;
             }
-            return None;
+            let pdata_off = usize::try_from(pdata_rva_u32).ok()?;
+            let entry_off = usize::try_from(entry_byte_off).ok()?;
+            if entry_off.checked_add(12)? > pdata_bytes {
+                return None;
+            }
+            let mapped_off = pdata_off.checked_add(entry_off)?;
+            if mapped_off.checked_add(12)? > img.image_size {
+                return None;
+            }
+            // SAFETY: Rentang `mapped_off..mapped_off+12` berada dalam `readable_spans` (`PROT_READ`) dan `image_size`.
+            let entry_ptr = unsafe { img.base.byte_add(mapped_off).as_ptr() };
+            return Some((entry_ptr.cast::<RuntimeFunction>(), img.handle));
         }
         None
     }
@@ -940,7 +946,7 @@ impl ModuleLoader {
         let imports = executable.parse_imports()?;
         let cached_exports = cache_exports(&executable)?;
         let tls_dir = executable.parse_tls_directory()?;
-        let pdata_functions = executable.parse_exception_directory()?.into_vec();
+        let parsed_pdata = executable.parse_exception_directory()?;
         let pdata_dir = executable
             .data_directory(EXCEPTION_DIRECTORY_INDEX)
             .and_then(|dir| {
@@ -952,6 +958,38 @@ impl ModuleLoader {
                         .map(|count| (dir.virtual_address, count))
                 }
             });
+        // Simpan pasangan (RuntimeFunction, offset_byte_asli_di_pdata) terurut agar lookup O(log N).
+        let mut pdata_functions: Vec<(RuntimeFunction, u32)> = Vec::new();
+        if let Some((pdata_rva, entry_count)) = pdata_dir {
+            let start_file_off = executable.rva_to_file_offset(pdata_rva)?.as_usize();
+            let raw_bytes = executable.raw_bytes();
+            pdata_functions.reserve(parsed_pdata.len());
+            for idx in 0..entry_count {
+                let rel_off = idx
+                    .checked_mul(12)
+                    .ok_or(HostError::IoError("pdata offset overflow"))?;
+                let abs_off = start_file_off
+                    .checked_add(rel_off)
+                    .ok_or(HostError::IoError("pdata file offset overflow"))?;
+                let slice = raw_bytes
+                    .get(abs_off..abs_off.saturating_add(12))
+                    .ok_or(HostError::IoError("pdata entry truncated"))?;
+                let begin = u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]);
+                let end = u32::from_le_bytes([slice[4], slice[5], slice[6], slice[7]]);
+                let unwind = u32::from_le_bytes([slice[8], slice[9], slice[10], slice[11]]);
+                pdata_functions.push((
+                    RuntimeFunction {
+                        begin_address: RelativeVirtualAddress::new(begin),
+                        end_address: RelativeVirtualAddress::new(end),
+                        unwind_data: RelativeVirtualAddress::new(unwind),
+                    },
+                    u32::try_from(rel_off).map_err(|_| HostError::IoError("pdata offset overflow"))?,
+                ));
+            }
+            pdata_functions.sort_unstable_by_key(|(entry, _)| entry.begin_address.as_u32());
+        } else {
+            let _ = parsed_pdata;
+        }
         let mut readable_spans = SmallVec::<[(u32, u32); 16]>::new();
         for section in executable.sections() {
             if (section.characteristics & IMAGE_SCN_MEM_READ) == 0 {
@@ -1430,6 +1468,61 @@ mod tests {
 
         assert_eq!(
             loader.get_proc_address(handle, SymbolLookup::Name("Loop")),
+            None
+        );
+    }
+
+    #[test]
+    fn module_loader_lookup_runtime_function_rejects_non_readable_pdata() {
+        let fs = HostFilesystem::new(b"/tmp");
+        let mut loader = ModuleLoader::new(fs, VirtualAddress::new(0x1000));
+        let page_len = match NonZeroUsize::new(4096) {
+            Some(len) => len,
+            None => panic!("constant page size"),
+        };
+        let dummy_base = match sys_mmap(
+            None,
+            page_len,
+            PROT_READ | PROT_WRITE,
+            MAP_PRIVATE | MAP_ANONYMOUS,
+            None,
+            0,
+        ) {
+            Ok(ptr) => ptr,
+            Err(err) => panic!("expected mmap: {err:?}"),
+        };
+        let handle = ModuleHandle(u64::try_from(dummy_base.as_ptr().addr()).unwrap_or(0));
+        let rf = RuntimeFunction {
+            begin_address: RelativeVirtualAddress::new(0x100),
+            end_address: RelativeVirtualAddress::new(0x180),
+            unwind_data: RelativeVirtualAddress::new(0x200),
+        };
+        // Tulis satu entri RuntimeFunction di offset 0x400, tetapi readable_spans kosong!
+        // SAFETY: `dummy_base` berukuran 4096 byte writable.
+        unsafe {
+            let p = dummy_base.byte_add(0x400).as_ptr();
+            core::ptr::copy_nonoverlapping(0x100u32.to_le_bytes().as_ptr(), p, 4);
+            core::ptr::copy_nonoverlapping(0x180u32.to_le_bytes().as_ptr(), p.add(4), 4);
+            core::ptr::copy_nonoverlapping(0x200u32.to_le_bytes().as_ptr(), p.add(8), 4);
+        }
+        loader.images.push(LoadedImageData {
+            handle,
+            base: dummy_base,
+            mapped_len: page_len,
+            image_size: 4096,
+            entry_point_rva: RelativeVirtualAddress::new(0),
+            is_dll: false,
+            exports: SmallVec::new(),
+            tls_callbacks: SmallVec::new(),
+            tls_slot: None,
+            tls_template: Vec::new(),
+            tls_zero_fill: 0,
+            pdata_functions: vec![(rf, 0)],
+            pdata_dir: Some((RelativeVirtualAddress::new(0x400), 1)),
+            readable_spans: SmallVec::new(),
+        });
+        assert_eq!(
+            loader.lookup_runtime_function_ptr(VirtualAddress::new(handle.0 + 0x110)),
             None
         );
     }

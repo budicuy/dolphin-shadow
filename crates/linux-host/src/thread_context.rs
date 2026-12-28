@@ -274,6 +274,21 @@ impl ThreadContext {
         }
     }
 
+    /// stack_bounds - Mengembalikan batas stack thread `(stack_limit, stack_base)` dari TEB.
+    ///
+    /// # Returns
+    /// Pasangan `(limit_bawah, base_atas)` sesuai `TEB.StackLimit` dan `TEB.StackBase`.
+    ///
+    /// # Context
+    /// Dipakai oleh `read_guest_stack_u64` untuk mencegah pembacaan di luar stack aktif.
+    pub fn stack_bounds(&self) -> (u64, u64) {
+        // SAFETY: `teb_mapping` berukuran `TEB_PAGE_SIZE >= size_of::<ThreadEnvironmentBlock>()`.
+        unsafe {
+            let teb = self.teb_mapping.cast::<ThreadEnvironmentBlock>().as_ptr();
+            ((*teb).stack_limit, (*teb).stack_base)
+        }
+    }
+
     /// clear_host_context_ptr - Mengosongkan pointer `ThreadContext` pada tail `HostTebPage`.
     ///
     /// # Context

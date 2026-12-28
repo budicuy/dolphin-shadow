@@ -1,7 +1,7 @@
 # Laporan Audit Kesiapan DXVK — Akhir Milestone 1 (Wave 1C)
 
 > **Tanggal:** 2026-12-29
-> **Binary:** `target/release/win64-runner` (`339K`, ELF 64-bit x86-64 statis murni, nol `libc`/`libstd`, nol dynamic section)
+> **Binary:** `target/release/win64-runner` (`348K`, ELF 64-bit x86-64 statis murni, nol `libc`/`libstd`, nol dynamic section)
 > **Sumber DLL Audit:** `/home/budicuy/Faugus/stella-sora/drive_c/windows/system32/{dxgi.dll,d3d11.dll}` (DXVK Windows asli, read-only)
 > **Total Simbol Host M1:** **104 simbol** (`WAVE_ONE_C_SYMBOLS`: `kernel32.dll` + `msvcrt.dll` + forwarding `api-ms-win-core-*`)
 
@@ -14,7 +14,9 @@
 | **`dxgi.dll`** | 199 | `11 ready / 188 missing` | `50 ready / 149 missing` | `70 ready / 129 missing` | **`74 ready / 125 missing`** | **+63 simbol (+31,7%)** |
 | **`d3d11.dll`** | 200 | `12 ready / 188 missing` | `52 ready / 148 missing` | `74 ready / 126 missing` | **`78 ready / 122 missing`** | **+66 simbol (+33,0%)** |
 
-Kedua DLL DXVK nyata berhasil di-parse penuh oleh `win64-runner inspect` (header PE32+, `EXPORT`, `IMPORT`, `TLS`, `.pdata`, dan validasi layout) tanpa panic, error, maupun crash.
+Kedua DLL DXVK nyata berhasil di-parse penuh oleh `win64-runner inspect` (header PE32+, `EXPORT`, `IMPORT`, `TLS`, `.pdata`, dan validasi layout) tanpa panic, error, maupun crash:
+- `dxgi.dll`: `Directories: exports=5, tls=present, pdata=7653`
+- `d3d11.dll`: `Directories: exports=4, tls=present, pdata=10971`
 
 ---
 
@@ -67,12 +69,12 @@ Kedua DLL DXVK nyata berhasil di-parse penuh oleh `win64-runner inspect` (header
 
 | Gerbang | Hasil |
 |---|---|
-| `cargo test --workspace` | **118/118 PASS** (`portable-executable` 21, `windows-runtime` 36, `linux-host` 45, `executable-runner` E2E 16) |
-| `cargo +nightly miri test -p portable-executable -p windows-runtime` | **57/57 PASS** (0 UB, 0 leak, 0 pelanggaran strict provenance) |
+| `cargo test --workspace` | **121/121 PASS** (`portable-executable` 21, `windows-runtime` 37, `linux-host` 47, `executable-runner` E2E 16) |
+| `cargo +nightly miri test -p portable-executable -p windows-runtime` | **58/58 PASS** (0 UB, 0 leak, 0 pelanggaran strict provenance) |
 | `cargo clippy --workspace --all-targets -- -D warnings` | **0 warning** |
 | Audit statis `AGENTS.md` | **0 `#[allow(...)]`**, **0 `.unwrap()`/`.expect()`**, **0 `dolphin`/`shadow`** di luar header copyright & 3 asersi negatif di test, **100% header `.rs` sesuai** |
-| Binary release `win64-runner` | **`339K`**, ELF 64-bit statis murni, `readelf -d`: nol dynamic section |
-| Fixture PE64 Wave 1C (`seh_unwind_test.exe`) | PASS (`PASS PDATA_LOOKUP`, `PASS VIRTUAL_UNWIND`, `PASS VEH_RAISE`, `SEH_UNWIND_OK`, exit `0`) |
+| Binary release `win64-runner` | **`348K`**, ELF 64-bit statis murni, `readelf -d`: nol dynamic section |
+| Fixture PE64 Wave 1C (`seh_unwind_test.exe`) | PASS (`PASS PDATA_LOOKUP`, `PASS VIRTUAL_UNWIND`, `PASS VEH_RAISE` dengan verifikasi caller `RIP` + self-remove reentrancy + `TlsGetValue` di dalam callback, `SEH_UNWIND_OK`, exit `0`) |
 | Hook `EXTERNAL_WINDOWS_PE_PATH` | Teruji lulus (skip bersih bila tidak diset; tidak meng-commit binary eksternal berhak cipta) |
 
 ---

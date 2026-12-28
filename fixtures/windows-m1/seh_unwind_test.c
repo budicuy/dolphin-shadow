@@ -77,7 +77,10 @@ static u32 g_veh_count;
 static u32 g_veh_code;
 static u32 g_veh_params;
 static u64 g_veh_arg0;
+static u64 g_veh_addr;
 static u64 g_veh_tls_val;
+static u64 g_veh_self_handle;
+static u32 g_veh_self_removed;
 static volatile u64 g_sink;
 
 static void write_str(const char *s) {
@@ -172,8 +175,12 @@ static i32 veh_first(EXCEPTION_POINTERS *info) {
         g_veh_code = info->ExceptionRecord->ExceptionCode;
         g_veh_params = info->ExceptionRecord->NumberParameters;
         g_veh_arg0 = info->ExceptionRecord->ExceptionInformation[0];
+        g_veh_addr = info->ExceptionRecord->ExceptionAddress;
     }
     g_veh_tls_val = (u64)TlsGetValue(g_tls_slot);
+    if (g_veh_self_handle != 0) {
+        g_veh_self_removed = RemoveVectoredExceptionHandler(g_veh_self_handle);
+    }
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
@@ -206,6 +213,10 @@ void mainCRTStartup(void) {
     if (h_first == 0 || h_second == 0) {
         fail("VEH_ADD", 32);
     }
+    g_veh_self_handle = h_first;
+
+    u64 exe_base = 0;
+    (void)RtlLookupFunctionEntry((u64)&outer_frame, &exe_base, (void *)0);
 
     u64 args[2];
     args[0] = 0x1122334455667788ULL;
@@ -221,9 +232,11 @@ void mainCRTStartup(void) {
     if (g_veh_tls_val != 0xCAFEBABEULL) {
         fail("VEH_TLS", 35);
     }
-
-    if (RemoveVectoredExceptionHandler(h_first) == 0) {
-        fail("VEH_REM1", 36);
+    if (exe_base == 0 || g_veh_addr < exe_base || g_veh_addr >= exe_base + 0x10000ULL) {
+        fail("VEH_CALLER_RIP", 39);
+    }
+    if (g_veh_self_removed == 0) {
+        fail("VEH_SELF_REM", 36);
     }
     if (RemoveVectoredExceptionHandler(h_second) == 0) {
         fail("VEH_REM2", 37);

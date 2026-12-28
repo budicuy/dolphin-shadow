@@ -37,7 +37,7 @@ pub use symbol_registry::{
 pub use unicode::{utf8_to_utf16le, utf16le_to_utf8};
 pub use unwind::{
     MAX_UNWIND_CHAIN_DEPTH, UNW_FLAG_CHAININFO, UnwindCode, UnwindError, UnwindInfoHeader,
-    UnwindOp, X64ContextSubset, parse_unwind_header, unwind_frame,
+    UnwindOp, X64ContextSubset, parse_unwind_header, unwind_frame, unwind_frame_at_offset,
 };
 pub use virtual_memory::{
     MEM_PRIVATE, MemoryBasicInformation, RegionEntry, VIRTUAL_PAGE_SIZE, VirtualMemoryError,

@@ -392,6 +392,8 @@ fn wave_one_c_dxvk_inspect_audit_reports_readiness() {
         );
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(stdout.contains("Summary:"), "missing Summary in {dll}: {stdout}");
+        assert!(stdout.contains("Directories:"), "missing Directories line in {dll}: {stdout}");
+        assert!(stdout.contains("pdata="), "missing pdata count in {dll}: {stdout}");
         let lowered = stdout.to_ascii_lowercase();
         assert!(!lowered.contains("dolphin"));
         assert!(!lowered.contains("shadow"));
