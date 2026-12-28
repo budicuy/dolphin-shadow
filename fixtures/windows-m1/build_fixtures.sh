@@ -16,6 +16,12 @@ for name in plugin_core plugin_forwarder module_loader_test crt_fs_tls_test thre
         -o "${BUILD_DIR}/${name}.obj"
 done
 
+# Kompilasi fixture SEH tanpa -fno-unwind-tables agar clang memancarkan .pdata/.xdata nyata.
+clang --target=x86_64-pc-windows-msvc \
+    -ffreestanding -fno-stack-protector -mno-stack-arg-probe -funwind-tables -O2 \
+    -c "${SCRIPT_DIR}/seh_unwind_test.c" \
+    -o "${BUILD_DIR}/seh_unwind_test.obj"
+
 lld-link /dll /entry:DllMain /nodefaultlib /dynamicbase /highentropyva:no \
     /def:"${SCRIPT_DIR}/plugin_core.def" \
     /out:"${BUILD_DIR}/plugin_core.dll" \
@@ -43,4 +49,9 @@ lld-link /subsystem:console /entry:mainCRTStartup /nodefaultlib /dynamicbase /hi
 lld-link /subsystem:console /entry:mainCRTStartup /nodefaultlib /dynamicbase /highentropyva:no \
     /out:"${BUILD_DIR}/threads_sync_vm_test.exe" \
     "${BUILD_DIR}/threads_sync_vm_test.obj" \
+    "${BUILD_DIR}/kernel32_m1.lib"
+
+lld-link /subsystem:console /entry:mainCRTStartup /nodefaultlib /dynamicbase /highentropyva:no \
+    /out:"${BUILD_DIR}/seh_unwind_test.exe" \
+    "${BUILD_DIR}/seh_unwind_test.obj" \
     "${BUILD_DIR}/kernel32_m1.lib"

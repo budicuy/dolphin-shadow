@@ -347,3 +347,88 @@ fn wave_one_b_threads_sync_vm_trace_reports_key_symbols() {
         assert!(stderr.contains(&marker), "missing {marker} in:\n{stderr}");
     }
 }
+
+#[test]
+fn wave_one_c_seh_unwind_fixture_succeeds() {
+    let exe = m1_fixture_path("seh_unwind_test.exe");
+    let output = match Command::new(runner_binary()).arg("run").arg(&exe).output() {
+        Ok(out) => out,
+        Err(err) => panic!("failed to run seh_unwind_test.exe: {err}"),
+    };
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("PASS PDATA_LOOKUP\n"), "stdout: {stdout}");
+    assert!(stdout.contains("PASS VIRTUAL_UNWIND\n"), "stdout: {stdout}");
+    assert!(stdout.contains("PASS VEH_RAISE\n"), "stdout: {stdout}");
+    assert!(stdout.contains("SEH_UNWIND_OK\n"), "stdout: {stdout}");
+}
+
+#[test]
+fn wave_one_c_dxvk_inspect_audit_reports_readiness() {
+    let base = PathBuf::from("/home/budicuy/Faugus/stella-sora/drive_c/windows/system32");
+    for dll in ["dxgi.dll", "d3d11.dll"] {
+        let path = base.join(dll);
+        if !path.is_file() {
+            return;
+        }
+        let output = match Command::new(runner_binary())
+            .arg("inspect")
+            .arg(&path)
+            .output()
+        {
+            Ok(out) => out,
+            Err(err) => panic!("failed to inspect {dll}: {err}"),
+        };
+        assert!(
+            output.status.success(),
+            "inspect {dll} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains("Summary:"), "missing Summary in {dll}: {stdout}");
+        let lowered = stdout.to_ascii_lowercase();
+        assert!(!lowered.contains("dolphin"));
+        assert!(!lowered.contains("shadow"));
+    }
+}
+
+#[test]
+fn wave_one_c_external_windows_pe_smoke_check() {
+    let Ok(pe_path) = std::env::var("EXTERNAL_WINDOWS_PE_PATH") else {
+        return;
+    };
+    let path = PathBuf::from(pe_path);
+    assert!(path.is_file(), "EXTERNAL_WINDOWS_PE_PATH does not exist: {}", path.display());
+
+    let inspect = match Command::new(runner_binary())
+        .arg("inspect")
+        .arg(&path)
+        .output()
+    {
+        Ok(out) => out,
+        Err(err) => panic!("failed to inspect external PE: {err}"),
+    };
+    assert_eq!(
+        inspect.status.code(),
+        Some(0),
+        "external inspect stderr: {}",
+        String::from_utf8_lossy(&inspect.stderr)
+    );
+
+    let run = match Command::new(runner_binary()).arg("run").arg(&path).output() {
+        Ok(out) => out,
+        Err(err) => panic!("failed to run external PE: {err}"),
+    };
+    let code = run.status.code();
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(
+        code == Some(0) || (code == Some(127) && stderr.contains("[MISSING] ")),
+        "external PE unexpected exit {code:?}, stderr: {stderr}"
+    );
+}

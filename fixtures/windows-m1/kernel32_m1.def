@@ -69,3 +69,9 @@ EXPORTS
     WakeAllConditionVariable
     VirtualProtect
     VirtualQuery
+    RtlLookupFunctionEntry
+    RtlVirtualUnwind
+    RtlCaptureContext
+    AddVectoredExceptionHandler
+    RemoveVectoredExceptionHandler
+    RaiseException
