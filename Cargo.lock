@@ -3,6 +3,14 @@
 version = 4
 
 [[package]]
+name = "executable-runner"
+version = "0.1.0"
+dependencies = [
+ "linux-host",
+ "smallvec",
+]
+
+[[package]]
 name = "linux-host"
 version = "0.1.0"
 dependencies = [
