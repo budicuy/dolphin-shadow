@@ -20,7 +20,9 @@ pub mod unwind;
 pub mod virtual_memory;
 pub mod wave3a_symbols;
 pub mod wave3b_symbols;
+pub mod wave3c_symbols;
 pub mod window_types;
+pub mod xinput_types;
 
 pub use cert_pem::{PemError, parse_pem_certificates};
 pub use compat_config::{CompatConfigError, CompatOptions, PrefixMode, parse_drive_spec};
@@ -58,7 +60,7 @@ pub use path::{
 pub use symbol_registry::{
     AuditedSymbol, ImportAuditReport, OrdinalSymbolEntry, SymbolEntry, SymbolId, SymbolRegistry,
     SymbolStatus, WAVE_ONE_A_SYMBOLS, WAVE_ONE_B_SYMBOLS, WAVE_ONE_C_SYMBOLS,
-    WAVE_THREE_A_SYMBOLS, WAVE_TWO_A_SYMBOLS, WAVE_TWO_B_SYMBOLS,
+    WAVE_THREE_A_SYMBOLS, WAVE_THREE_C_SYMBOLS, WAVE_TWO_A_SYMBOLS, WAVE_TWO_B_SYMBOLS,
 };
 pub use trace_filter::TraceFilter;
 pub use unicode::{utf8_to_utf16le, utf16le_to_utf8};
@@ -73,9 +75,20 @@ pub use virtual_memory::{
 };
 pub use window_types::{
     GWL_EXSTYLE, GWL_STYLE, GWLP_HINSTANCE, GWLP_ID, GWLP_USERDATA, GWLP_WNDPROC, KeyStateTable,
-    MessageQueue, MsgLayout, PM_NOREMOVE, PM_REMOVE, PointLayout, RectLayout, WM_CHAR, WM_CLOSE,
-    WM_DESTROY, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_NULL, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WS_BORDER, WS_CAPTION,
-    WS_DLGFRAME, WS_POPUP, WS_THICKFRAME, WindowClassRecord, WindowHandle, WindowRecord,
-    WindowRegistry,
+    MOUSE_MOVE_RELATIVE, MessageQueue, MsgLayout, PM_NOREMOVE, PM_REMOVE, PointLayout,
+    RIM_TYPEMOUSE, RawMouseEvent, RawMouseQueue, RectLayout, WM_CHAR, WM_CLOSE, WM_DESTROY,
+    WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_NULL, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WS_BORDER, WS_CAPTION, WS_DLGFRAME, WS_POPUP,
+    WS_THICKFRAME, WindowClassRecord, WindowHandle, WindowRecord, WindowRegistry,
+};
+pub use xinput_types::{
+    AxisPolarity, BATTERY_LEVEL_FULL, BATTERY_TYPE_WIRED, ERROR_DEVICE_NOT_CONNECTED, ERROR_EMPTY,
+    ERROR_SUCCESS, EvdevAxisRange, GamepadButtonState, GuideButtonMask, XINPUT_DEVSUBTYPE_GAMEPAD,
+    XINPUT_DEVTYPE_GAMEPAD, XINPUT_GAMEPAD_A, XINPUT_GAMEPAD_B, XINPUT_GAMEPAD_BACK,
+    XINPUT_GAMEPAD_DPAD_DOWN, XINPUT_GAMEPAD_DPAD_LEFT, XINPUT_GAMEPAD_DPAD_RIGHT,
+    XINPUT_GAMEPAD_DPAD_UP, XINPUT_GAMEPAD_GUIDE, XINPUT_GAMEPAD_LEFT_SHOULDER,
+    XINPUT_GAMEPAD_LEFT_THUMB, XINPUT_GAMEPAD_RIGHT_SHOULDER, XINPUT_GAMEPAD_RIGHT_THUMB,
+    XINPUT_GAMEPAD_START, XINPUT_GAMEPAD_X, XINPUT_GAMEPAD_Y, XINPUT_MAX_USERS,
+    XInputBatteryInfoLayout, XInputCapabilitiesLayout, XInputGamepadLayout, XInputStateLayout,
+    XInputVibrationLayout, normalize_axis_i16, normalize_trigger_u8,
 };

@@ -59,6 +59,69 @@ pub const WM_RBUTTONUP: u32 = 0x0205;
 pub const WM_MOUSEWHEEL: u32 = 0x020A;
 /// Pesan input mentah (`WM_INPUT`).
 pub const WM_INPUT: u32 = 0x00FF;
+/// Tipe perangkat raw input mouse (`RIM_TYPEMOUSE`).
+pub const RIM_TYPEMOUSE: u32 = 0;
+/// Flag perpindahan mouse relatif pada `RAWMOUSE.usFlags` (`MOUSE_MOVE_RELATIVE`).
+pub const MOUSE_MOVE_RELATIVE: u16 = 0x0000;
+
+/// RawMouseEvent - Satu event delta perpindahan mouse relatif dari Wayland.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RawMouseEvent {
+    /// Delta horizontal relatif (unit logis pixel).
+    pub dx: i32,
+    /// Delta vertikal relatif (unit logis pixel).
+    pub dy: i32,
+    /// Timestamp event compositor (ms).
+    pub time_ms: u32,
+}
+
+/// RawMouseQueue - Antrean FIFO inline-first untuk event `WM_INPUT` mouse relatif.
+#[derive(Clone, Debug, Default)]
+pub struct RawMouseQueue {
+    items: SmallVec<[RawMouseEvent; 64]>,
+}
+
+impl RawMouseQueue {
+    /// new - Membuat antrean raw mouse kosong tanpa alokasi heap hingga 64 event.
+    pub fn new() -> Self {
+        Self {
+            items: SmallVec::new(),
+        }
+    }
+
+    /// push - Menambahkan satu delta relatif ke ekor antrean.
+    pub fn push(&mut self, event: RawMouseEvent) {
+        self.items.push(event);
+    }
+
+    /// pop_front - Mengambil satu event delta terlama jika ada.
+    pub fn pop_front(&mut self) -> Option<RawMouseEvent> {
+        if self.items.is_empty() {
+            None
+        } else {
+            Some(self.items.remove(0))
+        }
+    }
+
+    /// is_empty - `true` jika tidak ada delta menunggu.
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    /// drain_accumulated - Mengosongkan antrean dan menjumlahkan seluruh `(dx, dy)` dengan saturasi `i32`.
+    pub fn drain_accumulated(&mut self) -> Option<(i32, i32)> {
+        if self.items.is_empty() {
+            return None;
+        }
+        let mut total_dx = 0i32;
+        let mut total_dy = 0i32;
+        for ev in self.items.drain(..) {
+            total_dx = total_dx.saturating_add(ev.dx);
+            total_dy = total_dy.saturating_add(ev.dy);
+        }
+        Some((total_dx, total_dy))
+    }
+}
 
 /// PointLayout - Representasi ABI `POINT` Windows (8 byte fixed-width).
 #[repr(C)]
@@ -862,5 +925,46 @@ mod tests {
         keys.set_key(0x41, false);
         assert_eq!(keys.async_key_state(0x41), 0);
         assert_eq!(keys.key_state(0x41), 1);
+    }
+
+    #[test]
+    fn raw_mouse_queue_records_relative_deltas_and_clamps_overflow() {
+        let mut q = RawMouseQueue::new();
+        assert!(q.pop_front().is_none());
+        q.push(RawMouseEvent {
+            dx: 12,
+            dy: -7,
+            time_ms: 100,
+        });
+        q.push(RawMouseEvent {
+            dx: -4,
+            dy: 9,
+            time_ms: 101,
+        });
+        assert_eq!(q.drain_accumulated(), Some((8, 2)));
+        assert!(q.is_empty());
+
+        for i in 0..80i32 {
+            q.push(RawMouseEvent {
+                dx: i,
+                dy: -i,
+                time_ms: 200,
+            });
+        }
+        assert_eq!(q.pop_front().map(|e| e.dx), Some(0));
+        assert_eq!(q.pop_front().map(|e| e.dx), Some(1));
+
+        let mut sat = RawMouseQueue::new();
+        sat.push(RawMouseEvent {
+            dx: i32::MAX,
+            dy: i32::MIN,
+            time_ms: 1,
+        });
+        sat.push(RawMouseEvent {
+            dx: 50,
+            dy: -50,
+            time_ms: 2,
+        });
+        assert_eq!(sat.drain_accumulated(), Some((i32::MAX, i32::MIN)));
     }
 }
