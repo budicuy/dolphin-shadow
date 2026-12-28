@@ -28,26 +28,27 @@ const _: () = assert!(core::mem::offset_of!(RuntimeFunction, end_address) == 4);
 const _: () = assert!(core::mem::offset_of!(RuntimeFunction, unwind_data) == 8);
 
 impl<'a> PortableExecutable<'a> {
-    /// parse_exception_directory - Mem-parse tabel `.pdata` menjadi daftar `RuntimeFunction` terurut.
+    /// validate_exception_directory_bounds - Memvalidasi batas dan alignment tabel `.pdata` tanpa alokasi heap.
     ///
     /// # Returns
-    /// `SmallVec<[RuntimeFunction; 32]>` berisi entri terurut menaik berdasarkan `begin_address`.
-    /// Mengembalikan vector kosong bila direktori exception tidak ada atau berukuran nol.
+    /// `Ok(Some((rva, entry_count)))` bila direktori `.pdata` ada, kelipatan 12 byte,
+    /// dan seluruhnya berada dalam satu rentang kontigu header/section.
+    /// Mengembalikan `Ok(None)` jika direktori exception tidak ada atau berukuran nol.
     ///
     /// # Errors
     /// Mengembalikan `InvalidExceptionDirectory`, `OutOfBounds`, atau `IntegerOverflow`
-    /// bila ukuran direktori bukan kelipatan 12 byte, terpotong, atau `end_address <= begin_address`.
+    /// bila ukuran bukan kelipatan 12 byte atau melampaui batas raw section/berkas.
     ///
     /// # Context
-    /// Fungsi `no_std` murni; menyimpan hingga 32 entri secara inline di stack.
-    pub fn parse_exception_directory(
+    /// Fungsi `no_std` murni bebas alokasi heap; aman dipanggil pada image PE jumbo (> 512 MB).
+    pub fn validate_exception_directory_bounds(
         &self,
-    ) -> Result<SmallVec<[RuntimeFunction; 32]>, PortableExecutableError> {
+    ) -> Result<Option<(RelativeVirtualAddress, usize)>, PortableExecutableError> {
         let Some(directory) = self.data_directory(EXCEPTION_DIRECTORY_INDEX) else {
-            return Ok(SmallVec::new());
+            return Ok(None);
         };
         if directory.size == 0 || directory.virtual_address.as_u32() == 0 {
-            return Ok(SmallVec::new());
+            return Ok(None);
         }
         if !directory.size.is_multiple_of(RUNTIME_FUNCTION_SIZE) {
             return Err(PortableExecutableError::InvalidExceptionDirectory);
@@ -58,8 +59,7 @@ impl<'a> PortableExecutable<'a> {
             .as_usize();
         let dir_size_usize = u32_to_usize(directory.size)?;
         let end_offset = checked_add_usize(start_offset, dir_size_usize)?;
-        let bytes = self.raw_bytes();
-        if end_offset > bytes.len() {
+        if end_offset > self.raw_bytes().len() {
             return Err(PortableExecutableError::InvalidExceptionDirectory);
         }
 
@@ -93,6 +93,29 @@ impl<'a> PortableExecutable<'a> {
         }
 
         let entry_count = u32_to_usize(directory.size / RUNTIME_FUNCTION_SIZE)?;
+        Ok(Some((directory.virtual_address, entry_count)))
+    }
+
+    /// parse_exception_directory - Mem-parse tabel `.pdata` menjadi daftar `RuntimeFunction` terurut.
+    ///
+    /// # Returns
+    /// `SmallVec<[RuntimeFunction; 32]>` berisi entri terurut menaik berdasarkan `begin_address`.
+    /// Mengembalikan vector kosong bila direktori exception tidak ada atau berukuran nol.
+    ///
+    /// # Errors
+    /// Mengembalikan `InvalidExceptionDirectory`, `OutOfBounds`, atau `IntegerOverflow`
+    /// bila ukuran direktori bukan kelipatan 12 byte, terpotong, atau `end_address <= begin_address`.
+    ///
+    /// # Context
+    /// Fungsi `no_std` murni; menyimpan hingga 32 entri secara inline di stack.
+    pub fn parse_exception_directory(
+        &self,
+    ) -> Result<SmallVec<[RuntimeFunction; 32]>, PortableExecutableError> {
+        let Some((pdata_rva, entry_count)) = self.validate_exception_directory_bounds()? else {
+            return Ok(SmallVec::new());
+        };
+        let start_offset = self.rva_to_file_offset(pdata_rva)?.as_usize();
+        let bytes = self.raw_bytes();
         let mut functions = SmallVec::<[RuntimeFunction; 32]>::new();
         for index in 0..entry_count {
             let delta = index
@@ -369,6 +392,47 @@ mod tests {
         assert_eq!(
             find_runtime_function(&table, RelativeVirtualAddress::new(0x1180)),
             None
+        );
+    }
+
+    #[test]
+    fn validate_exception_directory_bounds_accepts_valid_missing_and_rejects_unaligned_or_oob() {
+        let pdata = vec![0u8; 36];
+        let valid_bytes = build_pe_with_exception_dir(0x1000, 36, &pdata);
+        let valid_pe = match PortableExecutable::parse(&valid_bytes) {
+            Ok(p) => p,
+            Err(err) => panic!("expected valid PE32+: {err:?}"),
+        };
+        assert_eq!(
+            valid_pe.validate_exception_directory_bounds(),
+            Ok(Some((RelativeVirtualAddress::new(0x1000), 3)))
+        );
+
+        let missing_bytes = build_pe_with_exception_dir(0, 0, &[]);
+        let missing_pe = match PortableExecutable::parse(&missing_bytes) {
+            Ok(p) => p,
+            Err(err) => panic!("expected valid PE32+: {err:?}"),
+        };
+        assert_eq!(missing_pe.validate_exception_directory_bounds(), Ok(None));
+
+        let unaligned_bytes = build_pe_with_exception_dir(0x1000, 14, &[0u8; 24]);
+        let unaligned_pe = match PortableExecutable::parse(&unaligned_bytes) {
+            Ok(p) => p,
+            Err(err) => panic!("expected valid PE32+: {err:?}"),
+        };
+        assert_eq!(
+            unaligned_pe.validate_exception_directory_bounds(),
+            Err(PortableExecutableError::InvalidExceptionDirectory)
+        );
+
+        let oob_bytes = build_pe_with_exception_dir(0x1000, 0x300, &[0u8; 12]);
+        let oob_pe = match PortableExecutable::parse(&oob_bytes) {
+            Ok(p) => p,
+            Err(err) => panic!("expected valid PE32+: {err:?}"),
+        };
+        assert_eq!(
+            oob_pe.validate_exception_directory_bounds(),
+            Err(PortableExecutableError::InvalidExceptionDirectory)
         );
     }
 }

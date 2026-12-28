@@ -8,6 +8,23 @@ use smallvec::SmallVec;
 
 use crate::module_table::normalize_ascii_lower;
 
+/// LoaderTraceMode - Kebijakan pencatatan kegagalan `LoadLibrary*` / `GetProcAddress`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LoaderTraceMode {
+    /// Tidak mencetak baris `[LOAD-MISS]` maupun `[PROC-MISS]`.
+    #[default]
+    Disabled,
+    /// Mencetak `[LOAD-MISS]` dan `[PROC-MISS]` ke `stderr` saat resolusi gagal.
+    MissesOnly,
+}
+
+impl LoaderTraceMode {
+    /// is_enabled - Mengembalikan `true` jika pencatatan kegagalan loader aktif.
+    pub const fn is_enabled(self) -> bool {
+        matches!(self, Self::MissesOnly)
+    }
+}
+
 /// TraceFilter - Kebijakan pencatatan `[CALL]` lintas seluruh modul DLL runtime.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TraceFilter {
@@ -112,5 +129,13 @@ mod tests {
         assert!(TraceFilter::parse_modules("   ").is_err());
         assert!(TraceFilter::parse_modules("dxgi,").is_err());
         assert!(TraceFilter::parse_modules("dxgi,,d3d11").is_err());
+    }
+
+    #[test]
+    fn loader_trace_mode_defaults_to_disabled_and_distinguishes_misses_only() {
+        assert_eq!(LoaderTraceMode::default(), LoaderTraceMode::Disabled);
+        assert_ne!(LoaderTraceMode::Disabled, LoaderTraceMode::MissesOnly);
+        assert!(!LoaderTraceMode::Disabled.is_enabled());
+        assert!(LoaderTraceMode::MissesOnly.is_enabled());
     }
 }

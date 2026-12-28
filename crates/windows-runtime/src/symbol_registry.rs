@@ -537,6 +537,8 @@ pub enum SymbolId {
     WaveThreeC(u16),
     /// Simbol ordinal tambahan Milestone 3 Wave 3C (berindeks ke `WAVE_THREE_C_ORDINALS`).
     WaveThreeCOrdinal(u16),
+    /// Simbol bernama tambahan Milestone 4 Wave 4A (berindeks ke `WAVE_FOUR_A_EXTRA_SYMBOLS`).
+    WaveFourA(u16),
 }
 
 /// OrdinalSymbolEntry - Satu entri tabel simbol yang diimpor berdasarkan ordinal 16-bit.
@@ -1346,6 +1348,51 @@ pub static WAVE_THREE_C_SYMBOLS: [SymbolEntry; WAVE_THREE_C_TOTAL_NAMED] =
 pub static WAVE_THREE_C_ALL_ORDINALS: [OrdinalSymbolEntry; WAVE_THREE_C_TOTAL_ORDINALS] =
     build_wave_three_c_ordinals();
 
+const WAVE_FOUR_A_TOTAL_NAMED: usize =
+    WAVE_THREE_C_TOTAL_NAMED + crate::wave4a_symbols::WAVE_FOUR_A_EXTRA_COUNT;
+
+const fn build_wave_four_a_symbols() -> [SymbolEntry; WAVE_FOUR_A_TOTAL_NAMED] {
+    let mut out = [SymbolEntry {
+        id: SymbolId::GetStdHandle,
+        library: "kernel32.dll",
+        name: "GetStdHandle",
+    }; WAVE_FOUR_A_TOTAL_NAMED];
+    let mut i = 0usize;
+    while i < WAVE_TWO_B_SYMBOLS.len() {
+        out[i] = WAVE_TWO_B_SYMBOLS[i];
+        i += 1;
+    }
+    let base_a = WAVE_TWO_B_SYMBOLS.len();
+    let mut j = 0usize;
+    while j < crate::wave3a_symbols::WAVE_THREE_A_EXTRA_SYMBOLS.len() {
+        out[base_a + j] = crate::wave3a_symbols::WAVE_THREE_A_EXTRA_SYMBOLS[j];
+        j += 1;
+    }
+    let base_b = base_a + crate::wave3a_symbols::WAVE_THREE_A_EXTRA_SYMBOLS.len();
+    let mut k = 0usize;
+    while k < crate::wave3b_symbols::WAVE_THREE_B_EXTRA_SYMBOLS.len() {
+        out[base_b + k] = crate::wave3b_symbols::WAVE_THREE_B_EXTRA_SYMBOLS[k];
+        k += 1;
+    }
+    let base_c = base_b + crate::wave3b_symbols::WAVE_THREE_B_EXTRA_SYMBOLS.len();
+    let mut m = 0usize;
+    while m < crate::wave3c_symbols::WAVE_THREE_C_EXTRA_SYMBOLS.len() {
+        out[base_c + m] = crate::wave3c_symbols::WAVE_THREE_C_EXTRA_SYMBOLS[m];
+        m += 1;
+    }
+    let base_4a = base_c + crate::wave3c_symbols::WAVE_THREE_C_EXTRA_SYMBOLS.len();
+    let mut n = 0usize;
+    while n < crate::wave4a_symbols::WAVE_FOUR_A_EXTRA_SYMBOLS.len() {
+        out[base_4a + n] = crate::wave4a_symbols::WAVE_FOUR_A_EXTRA_SYMBOLS[n];
+        n += 1;
+    }
+    out
+}
+
+/// WAVE_FOUR_A_SYMBOLS - Daftar statis seluruh 890 simbol bernama M0–M3 + Wave 4A.
+pub static WAVE_FOUR_A_SYMBOLS: [SymbolEntry; WAVE_FOUR_A_TOTAL_NAMED] =
+    build_wave_four_a_symbols();
+
 /// SymbolRegistry - Tabel resolusi simbol host dan auditor impor PE32+.
 #[derive(Clone, Copy, Debug)]
 pub struct SymbolRegistry {
@@ -1468,6 +1515,14 @@ impl SymbolRegistry {
         }
     }
 
+    /// wave_four_a - Membuat registri seluruh simbol M0–M3 + Wave 4A (890 nama + 78 ordinal).
+    pub fn wave_four_a() -> Self {
+        Self {
+            entries: &WAVE_FOUR_A_SYMBOLS,
+            ordinal_entries: &WAVE_THREE_C_ALL_ORDINALS,
+        }
+    }
+
     /// entries - Mengembalikan irisan seluruh entri simbol terdaftar.
     ///
     /// # Returns
@@ -1490,19 +1545,25 @@ impl SymbolRegistry {
         self.ordinal_entries
     }
 
-    /// canonicalize_library_name - Menerapkan forwarding `api-ms-win-core-*` ke `kernel32.dll`.
+    /// canonicalize_library_name - Menerapkan forwarding `kernelbase.dll`, `api-ms-win-*`, dan `ext-ms-win-*`.
     ///
     /// # Parameters
     /// - `lowercase_library`: Nama DLL yang sudah dinormalisasi lowercase ASCII.
     ///
     /// # Returns
-    /// `"kernel32.dll"` jika berawalan `"api-ms-win-core-"`, selain itu nilai asli.
+    /// Nama pustaka kanonis host (`"kernel32.dll"`, `"advapi32.dll"`, `"user32.dll"`), atau input asli.
     ///
     /// # Context
     /// Fungsi `no_std` murni tanpa alokasi heap.
     pub fn canonicalize_library_name(lowercase_library: &str) -> &str {
-        if lowercase_library.starts_with("api-ms-win-core-") {
+        if lowercase_library == "kernelbase.dll"
+            || lowercase_library.starts_with("api-ms-win-core-")
+        {
             "kernel32.dll"
+        } else if lowercase_library.starts_with("api-ms-win-security-") {
+            "advapi32.dll"
+        } else if lowercase_library.starts_with("ext-ms-win-ntuser-") {
+            "user32.dll"
         } else {
             lowercase_library
         }
@@ -1948,6 +2009,71 @@ mod tests {
                     "duplicate ordinal symbol {}!#{}",
                     ords[i].library,
                     ords[i].ordinal
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn symbol_registry_wave_four_a_forwards_kernelbase_security_ntuser_and_resolves_extras() {
+        assert_eq!(
+            SymbolRegistry::canonicalize_library_name("kernelbase.dll"),
+            "kernel32.dll"
+        );
+        assert_eq!(
+            SymbolRegistry::canonicalize_library_name("api-ms-win-core-fibers-l1-1-1.dll"),
+            "kernel32.dll"
+        );
+        assert_eq!(
+            SymbolRegistry::canonicalize_library_name("api-ms-win-security-base-l1-1-0.dll"),
+            "advapi32.dll"
+        );
+        assert_eq!(
+            SymbolRegistry::canonicalize_library_name("ext-ms-win-ntuser-dialogbox-l1-1-0.dll"),
+            "user32.dll"
+        );
+        assert_eq!(
+            SymbolRegistry::canonicalize_library_name("kernel_custom.dll"),
+            "kernel_custom.dll"
+        );
+        assert_eq!(
+            SymbolRegistry::canonicalize_library_name("user32_extra.dll"),
+            "user32_extra.dll"
+        );
+
+        let registry = SymbolRegistry::wave_four_a();
+        assert_eq!(registry.entries().len(), 888 + 2);
+        assert_eq!(registry.ordinal_entries().len(), 78);
+        assert!(
+            registry
+                .resolve("advapi32.dll", "SystemFunction036")
+                .is_some()
+        );
+        assert!(
+            registry
+                .resolve("api-ms-win-security-base-l1-1-0.dll", "RegOpenKeyExW")
+                .is_some()
+        );
+        assert!(
+            registry
+                .resolve("kernelbase.dll", "VirtualProtect")
+                .is_some()
+        );
+        assert!(
+            registry
+                .resolve("ext-ms-win-ntuser-dialogbox-l1-1-0.dll", "PeekMessageW")
+                .is_some()
+        );
+        assert!(registry.resolve("user32.dll", "PeekMessageW").is_some());
+
+        let entries = registry.entries();
+        for i in 0..entries.len() {
+            for j in (i + 1)..entries.len() {
+                assert!(
+                    entries[i].library != entries[j].library || entries[i].name != entries[j].name,
+                    "duplicate named symbol {}!{}",
+                    entries[i].library,
+                    entries[i].name
                 );
             }
         }
