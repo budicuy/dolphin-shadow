@@ -862,6 +862,7 @@ extern "win64" fn win64_get_file_type(handle: u64) -> u32 {
 }
 
 extern "win64" fn win64_exit_process(exit_code: u32) -> ! {
+    crate::dxvk_support_api::set_process_shutdown_in_progress(true);
     // Kumpulkan callback di dalam borrow singkat, lalu eksekusi DI LUAR `with_runtime`
     // agar `DllMain(DLL_PROCESS_DETACH)` / destructor FLS tidak memicu deadlock maupun aliasing.
     let detach_callbacks = with_runtime(|state| state.module_loader.take_detach_callbacks());

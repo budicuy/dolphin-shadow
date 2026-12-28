@@ -174,7 +174,8 @@ static VULKAN_LIB: OnceLock<Result<&'static VulkanLibrary, String>> = OnceLock::
 static VULKAN_LOADER_LOCK: Mutex<()> = Mutex::new(());
 static RAW_CREATE_WAYLAND_SURFACE: AtomicUsize = AtomicUsize::new(0);
 static RAW_WAYLAND_PRESENT_SUPPORT: AtomicUsize = AtomicUsize::new(0);
-static RAW_QUEUE_PRESENT: AtomicUsize = AtomicUsize::new(0);
+static RAW_INST_QUEUE_PRESENT: AtomicUsize = AtomicUsize::new(0);
+static RAW_DEV_QUEUE_PRESENT: AtomicUsize = AtomicUsize::new(0);
 
 impl VulkanLibrary {
     fn get() -> Result<&'static Self, String> {
@@ -413,16 +414,12 @@ extern "win64" fn vk_create_instance(
                     instance,
                     c"vkCreateWaylandSurfaceKHR".as_ptr(),
                 );
-                if !c_surf.is_null() {
-                    RAW_CREATE_WAYLAND_SURFACE.store(c_surf.addr(), Ordering::Release);
-                }
+                RAW_CREATE_WAYLAND_SURFACE.store(c_surf.addr(), Ordering::Release);
                 let c_pres = (vk.get_instance_proc_addr)(
                     instance,
                     c"vkGetPhysicalDeviceWaylandPresentationSupportKHR".as_ptr(),
                 );
-                if !c_pres.is_null() {
-                    RAW_WAYLAND_PRESENT_SUPPORT.store(c_pres.addr(), Ordering::Release);
-                }
+                RAW_WAYLAND_PRESENT_SUPPORT.store(c_pres.addr(), Ordering::Release);
             }
         }
     }
@@ -512,8 +509,8 @@ extern "win64" fn vk_get_physical_device_win32_presentation_support_khr(
     supported
 }
 
-extern "win64" fn vk_queue_present_khr(queue: u64, present_info: *const u8) -> i32 {
-    let raw_fn = RAW_QUEUE_PRESENT.load(Ordering::Acquire);
+fn vk_queue_present_via_slot(slot: &AtomicUsize, queue: u64, present_info: *const u8) -> i32 {
+    let raw_fn = slot.load(Ordering::Acquire);
     if raw_fn == 0 {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
@@ -529,6 +526,14 @@ extern "win64" fn vk_queue_present_khr(queue: u64, present_info: *const u8) -> i
         u64::from(u32::from_ne_bytes(rc.to_ne_bytes())),
     );
     rc
+}
+
+extern "win64" fn vk_inst_queue_present_khr(queue: u64, present_info: *const u8) -> i32 {
+    vk_queue_present_via_slot(&RAW_INST_QUEUE_PRESENT, queue, present_info)
+}
+
+extern "win64" fn vk_dev_queue_present_khr(queue: u64, present_info: *const u8) -> i32 {
+    vk_queue_present_via_slot(&RAW_DEV_QUEUE_PRESENT, queue, present_info)
 }
 
 extern "win64" fn vk_win32_ext_not_present() -> i32 {
@@ -584,8 +589,8 @@ extern "win64" fn vk_get_instance_proc_addr(instance: u64, name_ptr: *const u8) 
         if raw.is_null() {
             return 0;
         }
-        RAW_QUEUE_PRESENT.store(raw.addr(), Ordering::Release);
-        return (vk_queue_present_khr as *const ()).addr();
+        RAW_INST_QUEUE_PRESENT.store(raw.addr(), Ordering::Release);
+        return (vk_inst_queue_present_khr as *const ()).addr();
     }
     // SAFETY: Query pointer SysV asli dari `libvulkan.so.1`; JANGAN pernah dikembalikan mentah!
     let raw = unsafe { (vk.get_instance_proc_addr)(instance, name_ptr.cast::<c_char>()) };
@@ -621,8 +626,8 @@ extern "win64" fn vk_get_device_proc_addr(device: u64, name_ptr: *const u8) -> u
         if raw.is_null() {
             return 0;
         }
-        RAW_QUEUE_PRESENT.store(raw.addr(), Ordering::Release);
-        return (vk_queue_present_khr as *const ()).addr();
+        RAW_DEV_QUEUE_PRESENT.store(raw.addr(), Ordering::Release);
+        return (vk_dev_queue_present_khr as *const ()).addr();
     }
     // SAFETY: Query pointer SysV asli dari `libvulkan.so.1`; selalu dibungkus trampoline Win64.
     let raw = unsafe { (vk.get_device_proc_addr)(device, name_ptr.cast::<c_char>()) };
@@ -722,6 +727,27 @@ mod tests {
         );
         let missing = vk_get_instance_proc_addr(0, c"vkDoesNotExistFake".as_ptr().cast::<u8>());
         assert_eq!(missing, 0);
+    }
+
+    #[test]
+    fn vulkan_bridge_separates_instance_and_device_queue_present_thunks() {
+        let inst_p = vk_get_instance_proc_addr(0, c"vkQueuePresentKHR".as_ptr().cast::<u8>());
+        let dev_p = vk_get_device_proc_addr(0, c"vkQueuePresentKHR".as_ptr().cast::<u8>());
+        // Even if loader returns 0 for instance=0/device=0, our distinct wrappers must differ.
+        let _ = (inst_p, dev_p);
+        assert_ne!(
+            (vk_inst_queue_present_khr as *const ()).addr(),
+            (vk_dev_queue_present_khr as *const ()).addr()
+        );
+    }
+
+    #[test]
+    fn vulkan_thunks_classify_enum_args_as_u32_not_u64() {
+        // Verifikasi tipe fungsi Win64 pada `vkCmdSetFrontFace` (VkFrontFace = u32, bukan u64).
+        let addr = vulkan_thunks::resolve_device_thunk("vkCmdSetFrontFace", 0x4444);
+        assert!(addr.is_some());
+        let expected_sig: extern "win64" fn(u64, u32) = vulkan_thunks::assert_front_face_sig;
+        assert_ne!((expected_sig as *const ()).addr(), 0);
     }
 
     #[test]

@@ -50,8 +50,13 @@ Ringkasan log DXVK (`app_dxgi.log` / `app_d3d11.log`):
 
 ## Hasil Verifikasi Akhir Milestone 2
 
-- **`cargo test --workspace`:** **163/163 PASS** (`executable-runner` E2E 19, `linux-host` 61, `portable-executable` 21, `wayland-runner` 15, `windows-runtime` 47).
+- **`cargo test --workspace`:** **165/165 PASS** (`executable-runner` E2E 19, `linux-host` 61, `portable-executable` 21, `wayland-runner` 17, `windows-runtime` 47).
 - **`cargo clippy --workspace --all-targets -- -D warnings`:** **0 warning**.
+- **Perbaikan Final Review Pass (4 Important):**
+  - `scripts/gen_vulkan_thunks.py` kini mem-parse `typedef enum`, `VK_DEFINE_*HANDLE`, dan rantai `typedef` transitif langsung dari `vulkan_core.h` (memperbaiki 11 parameter enum 32-bit yang sebelumnya terklasifikasi `u64`, tanpa heuristik sufiks; **307 entries, 63 unique signatures**).
+  - Urutan vertex segitiga di `scripts/gen_dxbc_shaders.py` diperbaiki ke **clockwise** (`(-0.6,-0.5) → (0.0,0.6) → (0.6,-0.5)`) agar lolos default D3D11 back-face culling (`CULL_BACK`, `FrontCounterClockwise = FALSE`).
+  - `win64_exit_process` kini memanggil `set_process_shutdown_in_progress(true)` sebelum `DLL_PROCESS_DETACH`.
+  - `vulkan_bridge.rs` mereset `RAW_CREATE_WAYLAND_SURFACE`/`RAW_WAYLAND_PRESENT_SUPPORT` secara tidak bersyarat pada `vkCreateInstance` dan memisahkan slot/wrapper `RAW_INST_QUEUE_PRESENT` vs `RAW_DEV_QUEUE_PRESENT`.
 - **Release Binaries:**
   - `win64-runner`: **`409K`**, ELF64 statis murni (`readelf -d`: nol daerah dinamis).
   - `win64-wayland-runner`: **`1.3M`**, ELF64 dinamis glibc + `libwayland-client.so.0` + `libvulkan.so.1`.

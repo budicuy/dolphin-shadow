@@ -17,38 +17,38 @@ pub const fn thunk_count() -> usize {
 }
 
 #[inline]
-fn call_sig_0(slot: &AtomicUsize, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u32 {
+fn call_sig_0(slot: &AtomicUsize, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 {
     let raw = slot.load(Ordering::Acquire);
-    if raw == 0 { return u32::from_ne_bytes((-3i32).to_ne_bytes()); }
+    if raw == 0 { return u64::from(u32::from_ne_bytes((-3i32).to_ne_bytes())); }
     // SAFETY: Slot diisi pointer SysV AMD64 dari `libvulkan.so.1` bertipe cocok.
-    let f: extern "C" fn(u64, u64, u64, u64, u64, u64) -> u32 = unsafe { core::mem::transmute(raw) };
+    let f: extern "C" fn(u64, u64, u64, u64, u64, u64) -> u64 = unsafe { core::mem::transmute(raw) };
     f(a0, a1, a2, a3, a4, a5)
 }
 
 #[inline]
-fn call_sig_1(slot: &AtomicUsize, a0: u64, a1: u64, a2: u64) -> u32 {
+fn call_sig_1(slot: &AtomicUsize, a0: u64, a1: u64, a2: u64) -> u64 {
     let raw = slot.load(Ordering::Acquire);
-    if raw == 0 { return u32::from_ne_bytes((-3i32).to_ne_bytes()); }
+    if raw == 0 { return u64::from(u32::from_ne_bytes((-3i32).to_ne_bytes())); }
     // SAFETY: Slot diisi pointer SysV AMD64 dari `libvulkan.so.1` bertipe cocok.
-    let f: extern "C" fn(u64, u64, u64) -> u32 = unsafe { core::mem::transmute(raw) };
+    let f: extern "C" fn(u64, u64, u64) -> u64 = unsafe { core::mem::transmute(raw) };
     f(a0, a1, a2)
 }
 
 #[inline]
-fn call_sig_2(slot: &AtomicUsize, a0: u64, a1: u64, a2: u64, a3: u64) -> u32 {
+fn call_sig_2(slot: &AtomicUsize, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
     let raw = slot.load(Ordering::Acquire);
-    if raw == 0 { return u32::from_ne_bytes((-3i32).to_ne_bytes()); }
+    if raw == 0 { return u64::from(u32::from_ne_bytes((-3i32).to_ne_bytes())); }
     // SAFETY: Slot diisi pointer SysV AMD64 dari `libvulkan.so.1` bertipe cocok.
-    let f: extern "C" fn(u64, u64, u64, u64) -> u32 = unsafe { core::mem::transmute(raw) };
+    let f: extern "C" fn(u64, u64, u64, u64) -> u64 = unsafe { core::mem::transmute(raw) };
     f(a0, a1, a2, a3)
 }
 
 #[inline]
-fn call_sig_3(slot: &AtomicUsize, a0: u64, a1: u64) -> u32 {
+fn call_sig_3(slot: &AtomicUsize, a0: u64, a1: u64) -> u64 {
     let raw = slot.load(Ordering::Acquire);
-    if raw == 0 { return u32::from_ne_bytes((-3i32).to_ne_bytes()); }
+    if raw == 0 { return u64::from(u32::from_ne_bytes((-3i32).to_ne_bytes())); }
     // SAFETY: Slot diisi pointer SysV AMD64 dari `libvulkan.so.1` bertipe cocok.
-    let f: extern "C" fn(u64, u64) -> u32 = unsafe { core::mem::transmute(raw) };
+    let f: extern "C" fn(u64, u64) -> u64 = unsafe { core::mem::transmute(raw) };
     f(a0, a1)
 }
 
@@ -170,11 +170,11 @@ fn call_sig_16(slot: &AtomicUsize, a0: u64, a1: u32, a2: u32, a3: u64, a4: u64, 
 }
 
 #[inline]
-fn call_sig_17(slot: &AtomicUsize, a0: u64, a1: u64, a2: u32, a3: u64, a4: u32, a5: u32, a6: u64, a7: u64) {
+fn call_sig_17(slot: &AtomicUsize, a0: u64, a1: u64, a2: u32, a3: u64, a4: u32, a5: u32, a6: u64, a7: u32) {
     let raw = slot.load(Ordering::Acquire);
     if raw == 0 { return; }
     // SAFETY: Slot diisi pointer SysV AMD64 dari `libvulkan.so.1` bertipe cocok.
-    let f: extern "C" fn(u64, u64, u32, u64, u32, u32, u64, u64) -> () = unsafe { core::mem::transmute(raw) };
+    let f: extern "C" fn(u64, u64, u32, u64, u32, u32, u64, u32) -> () = unsafe { core::mem::transmute(raw) };
     f(a0, a1, a2, a3, a4, a5, a6, a7)
 }
 
@@ -395,16 +395,7 @@ fn call_sig_41(slot: &AtomicUsize, a0: u64, a1: u32, a2: u32) {
 }
 
 #[inline]
-fn call_sig_42(slot: &AtomicUsize, a0: u64, a1: u32, a2: u64, a3: u64, a4: u64, a5: u64) {
-    let raw = slot.load(Ordering::Acquire);
-    if raw == 0 { return; }
-    // SAFETY: Slot diisi pointer SysV AMD64 dari `libvulkan.so.1` bertipe cocok.
-    let f: extern "C" fn(u64, u32, u64, u64, u64, u64) -> () = unsafe { core::mem::transmute(raw) };
-    f(a0, a1, a2, a3, a4, a5)
-}
-
-#[inline]
-fn call_sig_43(slot: &AtomicUsize, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) {
+fn call_sig_42(slot: &AtomicUsize, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) {
     let raw = slot.load(Ordering::Acquire);
     if raw == 0 { return; }
     // SAFETY: Slot diisi pointer SysV AMD64 dari `libvulkan.so.1` bertipe cocok.
@@ -413,7 +404,7 @@ fn call_sig_43(slot: &AtomicUsize, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) 
 }
 
 #[inline]
-fn call_sig_44(slot: &AtomicUsize, a0: u64, a1: u32, a2: u64, a3: u32, a4: u32, a5: u32, a6: u64, a7: u32, a8: u64, a9: u32, a10: u64) {
+fn call_sig_43(slot: &AtomicUsize, a0: u64, a1: u32, a2: u64, a3: u32, a4: u32, a5: u32, a6: u64, a7: u32, a8: u64, a9: u32, a10: u64) {
     let raw = slot.load(Ordering::Acquire);
     if raw == 0 { return; }
     // SAFETY: Slot diisi pointer SysV AMD64 dari `libvulkan.so.1` bertipe cocok.
@@ -422,7 +413,7 @@ fn call_sig_44(slot: &AtomicUsize, a0: u64, a1: u32, a2: u64, a3: u32, a4: u32, 
 }
 
 #[inline]
-fn call_sig_45(slot: &AtomicUsize, a0: u64, a1: u32, a2: u64, a3: u64) {
+fn call_sig_44(slot: &AtomicUsize, a0: u64, a1: u32, a2: u64, a3: u64) {
     let raw = slot.load(Ordering::Acquire);
     if raw == 0 { return; }
     // SAFETY: Slot diisi pointer SysV AMD64 dari `libvulkan.so.1` bertipe cocok.
@@ -431,7 +422,7 @@ fn call_sig_45(slot: &AtomicUsize, a0: u64, a1: u32, a2: u64, a3: u64) {
 }
 
 #[inline]
-fn call_sig_46(slot: &AtomicUsize, a0: u64, a1: u32, a2: u64, a3: u64, a4: u32) {
+fn call_sig_45(slot: &AtomicUsize, a0: u64, a1: u32, a2: u64, a3: u64, a4: u32) {
     let raw = slot.load(Ordering::Acquire);
     if raw == 0 { return; }
     // SAFETY: Slot diisi pointer SysV AMD64 dari `libvulkan.so.1` bertipe cocok.
@@ -440,34 +431,34 @@ fn call_sig_46(slot: &AtomicUsize, a0: u64, a1: u32, a2: u64, a3: u64, a4: u32) 
 }
 
 #[inline]
-fn call_sig_47(slot: &AtomicUsize, a0: u64, a1: u64, a2: u32, a3: u64, a4: u64, a5: u64) -> u32 {
+fn call_sig_46(slot: &AtomicUsize, a0: u64, a1: u64, a2: u32, a3: u64, a4: u64, a5: u64) -> u64 {
     let raw = slot.load(Ordering::Acquire);
-    if raw == 0 { return u32::from_ne_bytes((-3i32).to_ne_bytes()); }
+    if raw == 0 { return u64::from(u32::from_ne_bytes((-3i32).to_ne_bytes())); }
     // SAFETY: Slot diisi pointer SysV AMD64 dari `libvulkan.so.1` bertipe cocok.
-    let f: extern "C" fn(u64, u64, u32, u64, u64, u64) -> u32 = unsafe { core::mem::transmute(raw) };
+    let f: extern "C" fn(u64, u64, u32, u64, u64, u64) -> u64 = unsafe { core::mem::transmute(raw) };
     f(a0, a1, a2, a3, a4, a5)
 }
 
 #[inline]
-fn call_sig_48(slot: &AtomicUsize, a0: u64) -> u32 {
+fn call_sig_47(slot: &AtomicUsize, a0: u64) -> u64 {
     let raw = slot.load(Ordering::Acquire);
-    if raw == 0 { return u32::from_ne_bytes((-3i32).to_ne_bytes()); }
+    if raw == 0 { return u64::from(u32::from_ne_bytes((-3i32).to_ne_bytes())); }
     // SAFETY: Slot diisi pointer SysV AMD64 dari `libvulkan.so.1` bertipe cocok.
-    let f: extern "C" fn(u64) -> u32 = unsafe { core::mem::transmute(raw) };
+    let f: extern "C" fn(u64) -> u64 = unsafe { core::mem::transmute(raw) };
     f(a0)
 }
 
 #[inline]
-fn call_sig_49(slot: &AtomicUsize, a0: u64, a1: u32, a2: u64) -> u32 {
+fn call_sig_48(slot: &AtomicUsize, a0: u64, a1: u32, a2: u64) -> u64 {
     let raw = slot.load(Ordering::Acquire);
-    if raw == 0 { return u32::from_ne_bytes((-3i32).to_ne_bytes()); }
+    if raw == 0 { return u64::from(u32::from_ne_bytes((-3i32).to_ne_bytes())); }
     // SAFETY: Slot diisi pointer SysV AMD64 dari `libvulkan.so.1` bertipe cocok.
-    let f: extern "C" fn(u64, u32, u64) -> u32 = unsafe { core::mem::transmute(raw) };
+    let f: extern "C" fn(u64, u32, u64) -> u64 = unsafe { core::mem::transmute(raw) };
     f(a0, a1, a2)
 }
 
 #[inline]
-fn call_sig_50(slot: &AtomicUsize, a0: u64, a1: u64, a2: u32, a3: u64) {
+fn call_sig_49(slot: &AtomicUsize, a0: u64, a1: u64, a2: u32, a3: u64) {
     let raw = slot.load(Ordering::Acquire);
     if raw == 0 { return; }
     // SAFETY: Slot diisi pointer SysV AMD64 dari `libvulkan.so.1` bertipe cocok.
@@ -476,34 +467,25 @@ fn call_sig_50(slot: &AtomicUsize, a0: u64, a1: u64, a2: u32, a3: u64) {
 }
 
 #[inline]
-fn call_sig_51(slot: &AtomicUsize, a0: u64, a1: u64, a2: u32, a3: u64) -> u32 {
+fn call_sig_50(slot: &AtomicUsize, a0: u64, a1: u64, a2: u32, a3: u64) -> u64 {
     let raw = slot.load(Ordering::Acquire);
-    if raw == 0 { return u32::from_ne_bytes((-3i32).to_ne_bytes()); }
+    if raw == 0 { return u64::from(u32::from_ne_bytes((-3i32).to_ne_bytes())); }
     // SAFETY: Slot diisi pointer SysV AMD64 dari `libvulkan.so.1` bertipe cocok.
-    let f: extern "C" fn(u64, u64, u32, u64) -> u32 = unsafe { core::mem::transmute(raw) };
+    let f: extern "C" fn(u64, u64, u32, u64) -> u64 = unsafe { core::mem::transmute(raw) };
     f(a0, a1, a2, a3)
 }
 
 #[inline]
-fn call_sig_52(slot: &AtomicUsize, a0: u64, a1: u64) -> u64 {
+fn call_sig_51(slot: &AtomicUsize, a0: u64, a1: u32, a2: u64, a3: u64, a4: u64) -> u64 {
     let raw = slot.load(Ordering::Acquire);
     if raw == 0 { return u64::from(u32::from_ne_bytes((-3i32).to_ne_bytes())); }
     // SAFETY: Slot diisi pointer SysV AMD64 dari `libvulkan.so.1` bertipe cocok.
-    let f: extern "C" fn(u64, u64) -> u64 = unsafe { core::mem::transmute(raw) };
-    f(a0, a1)
-}
-
-#[inline]
-fn call_sig_53(slot: &AtomicUsize, a0: u64, a1: u32, a2: u64, a3: u64, a4: u64) -> u32 {
-    let raw = slot.load(Ordering::Acquire);
-    if raw == 0 { return u32::from_ne_bytes((-3i32).to_ne_bytes()); }
-    // SAFETY: Slot diisi pointer SysV AMD64 dari `libvulkan.so.1` bertipe cocok.
-    let f: extern "C" fn(u64, u32, u64, u64, u64) -> u32 = unsafe { core::mem::transmute(raw) };
+    let f: extern "C" fn(u64, u32, u64, u64, u64) -> u64 = unsafe { core::mem::transmute(raw) };
     f(a0, a1, a2, a3, a4)
 }
 
 #[inline]
-fn call_sig_54(slot: &AtomicUsize, a0: u64, a1: u64, a2: u64, a3: u64) {
+fn call_sig_52(slot: &AtomicUsize, a0: u64, a1: u64, a2: u64, a3: u64) {
     let raw = slot.load(Ordering::Acquire);
     if raw == 0 { return; }
     // SAFETY: Slot diisi pointer SysV AMD64 dari `libvulkan.so.1` bertipe cocok.
@@ -512,16 +494,25 @@ fn call_sig_54(slot: &AtomicUsize, a0: u64, a1: u64, a2: u64, a3: u64) {
 }
 
 #[inline]
-fn call_sig_55(slot: &AtomicUsize, a0: u64, a1: u32, a2: u64, a3: u64) -> u32 {
+fn call_sig_53(slot: &AtomicUsize, a0: u64, a1: u32, a2: u64, a3: u64) -> u64 {
     let raw = slot.load(Ordering::Acquire);
-    if raw == 0 { return u32::from_ne_bytes((-3i32).to_ne_bytes()); }
+    if raw == 0 { return u64::from(u32::from_ne_bytes((-3i32).to_ne_bytes())); }
     // SAFETY: Slot diisi pointer SysV AMD64 dari `libvulkan.so.1` bertipe cocok.
-    let f: extern "C" fn(u64, u32, u64, u64) -> u32 = unsafe { core::mem::transmute(raw) };
+    let f: extern "C" fn(u64, u32, u64, u64) -> u64 = unsafe { core::mem::transmute(raw) };
     f(a0, a1, a2, a3)
 }
 
 #[inline]
-fn call_sig_56(slot: &AtomicUsize, a0: u64, a1: u32) -> u64 {
+fn call_sig_54(slot: &AtomicUsize, a0: u64, a1: u64) -> u32 {
+    let raw = slot.load(Ordering::Acquire);
+    if raw == 0 { return u32::from_ne_bytes((-3i32).to_ne_bytes()); }
+    // SAFETY: Slot diisi pointer SysV AMD64 dari `libvulkan.so.1` bertipe cocok.
+    let f: extern "C" fn(u64, u64) -> u32 = unsafe { core::mem::transmute(raw) };
+    f(a0, a1)
+}
+
+#[inline]
+fn call_sig_55(slot: &AtomicUsize, a0: u64, a1: u32) -> u64 {
     let raw = slot.load(Ordering::Acquire);
     if raw == 0 { return u64::from(u32::from_ne_bytes((-3i32).to_ne_bytes())); }
     // SAFETY: Slot diisi pointer SysV AMD64 dari `libvulkan.so.1` bertipe cocok.
@@ -530,16 +521,16 @@ fn call_sig_56(slot: &AtomicUsize, a0: u64, a1: u32) -> u64 {
 }
 
 #[inline]
-fn call_sig_57(slot: &AtomicUsize, a0: u64, a1: u32, a2: u32, a3: u32, a4: u32, a5: u32, a6: u64) -> u32 {
+fn call_sig_56(slot: &AtomicUsize, a0: u64, a1: u32, a2: u32, a3: u32, a4: u32, a5: u32, a6: u64) -> u64 {
     let raw = slot.load(Ordering::Acquire);
-    if raw == 0 { return u32::from_ne_bytes((-3i32).to_ne_bytes()); }
+    if raw == 0 { return u64::from(u32::from_ne_bytes((-3i32).to_ne_bytes())); }
     // SAFETY: Slot diisi pointer SysV AMD64 dari `libvulkan.so.1` bertipe cocok.
-    let f: extern "C" fn(u64, u32, u32, u32, u32, u32, u64) -> u32 = unsafe { core::mem::transmute(raw) };
+    let f: extern "C" fn(u64, u32, u32, u32, u32, u32, u64) -> u64 = unsafe { core::mem::transmute(raw) };
     f(a0, a1, a2, a3, a4, a5, a6)
 }
 
 #[inline]
-fn call_sig_58(slot: &AtomicUsize, a0: u64, a1: u32, a2: u32, a3: u32, a4: u32, a5: u32, a6: u64, a7: u64) {
+fn call_sig_57(slot: &AtomicUsize, a0: u64, a1: u32, a2: u32, a3: u32, a4: u32, a5: u32, a6: u64, a7: u64) {
     let raw = slot.load(Ordering::Acquire);
     if raw == 0 { return; }
     // SAFETY: Slot diisi pointer SysV AMD64 dari `libvulkan.so.1` bertipe cocok.
@@ -548,43 +539,34 @@ fn call_sig_58(slot: &AtomicUsize, a0: u64, a1: u32, a2: u32, a3: u32, a4: u32, 
 }
 
 #[inline]
-fn call_sig_59(slot: &AtomicUsize, a0: u64, a1: u64, a2: u32, a3: u32, a4: u64, a5: u64, a6: u64, a7: u32) -> u32 {
+fn call_sig_58(slot: &AtomicUsize, a0: u64, a1: u64, a2: u32, a3: u32, a4: u64, a5: u64, a6: u64, a7: u32) -> u64 {
     let raw = slot.load(Ordering::Acquire);
-    if raw == 0 { return u32::from_ne_bytes((-3i32).to_ne_bytes()); }
+    if raw == 0 { return u64::from(u32::from_ne_bytes((-3i32).to_ne_bytes())); }
     // SAFETY: Slot diisi pointer SysV AMD64 dari `libvulkan.so.1` bertipe cocok.
-    let f: extern "C" fn(u64, u64, u32, u32, u64, u64, u64, u32) -> u32 = unsafe { core::mem::transmute(raw) };
+    let f: extern "C" fn(u64, u64, u32, u32, u64, u64, u64, u32) -> u64 = unsafe { core::mem::transmute(raw) };
     f(a0, a1, a2, a3, a4, a5, a6, a7)
 }
 
 #[inline]
-fn call_sig_60(slot: &AtomicUsize, a0: u64, a1: u64, a2: u64, a3: u64, a4: u32, a5: u64) -> u32 {
+fn call_sig_59(slot: &AtomicUsize, a0: u64, a1: u64, a2: u64, a3: u64, a4: u32, a5: u64) -> u64 {
     let raw = slot.load(Ordering::Acquire);
-    if raw == 0 { return u32::from_ne_bytes((-3i32).to_ne_bytes()); }
+    if raw == 0 { return u64::from(u32::from_ne_bytes((-3i32).to_ne_bytes())); }
     // SAFETY: Slot diisi pointer SysV AMD64 dari `libvulkan.so.1` bertipe cocok.
-    let f: extern "C" fn(u64, u64, u64, u64, u32, u64) -> u32 = unsafe { core::mem::transmute(raw) };
+    let f: extern "C" fn(u64, u64, u64, u64, u32, u64) -> u64 = unsafe { core::mem::transmute(raw) };
     f(a0, a1, a2, a3, a4, a5)
 }
 
 #[inline]
-fn call_sig_61(slot: &AtomicUsize, a0: u64, a1: u32) -> u32 {
+fn call_sig_60(slot: &AtomicUsize, a0: u64, a1: u64, a2: u32) -> u64 {
     let raw = slot.load(Ordering::Acquire);
-    if raw == 0 { return u32::from_ne_bytes((-3i32).to_ne_bytes()); }
+    if raw == 0 { return u64::from(u32::from_ne_bytes((-3i32).to_ne_bytes())); }
     // SAFETY: Slot diisi pointer SysV AMD64 dari `libvulkan.so.1` bertipe cocok.
-    let f: extern "C" fn(u64, u32) -> u32 = unsafe { core::mem::transmute(raw) };
-    f(a0, a1)
-}
-
-#[inline]
-fn call_sig_62(slot: &AtomicUsize, a0: u64, a1: u64, a2: u32) -> u32 {
-    let raw = slot.load(Ordering::Acquire);
-    if raw == 0 { return u32::from_ne_bytes((-3i32).to_ne_bytes()); }
-    // SAFETY: Slot diisi pointer SysV AMD64 dari `libvulkan.so.1` bertipe cocok.
-    let f: extern "C" fn(u64, u64, u32) -> u32 = unsafe { core::mem::transmute(raw) };
+    let f: extern "C" fn(u64, u64, u32) -> u64 = unsafe { core::mem::transmute(raw) };
     f(a0, a1, a2)
 }
 
 #[inline]
-fn call_sig_63(slot: &AtomicUsize, a0: u64, a1: u64, a2: f32) {
+fn call_sig_61(slot: &AtomicUsize, a0: u64, a1: u64, a2: f32) {
     let raw = slot.load(Ordering::Acquire);
     if raw == 0 { return; }
     // SAFETY: Slot diisi pointer SysV AMD64 dari `libvulkan.so.1` bertipe cocok.
@@ -593,28 +575,28 @@ fn call_sig_63(slot: &AtomicUsize, a0: u64, a1: u64, a2: f32) {
 }
 
 #[inline]
-fn call_sig_64(slot: &AtomicUsize, a0: u64, a1: u32, a2: u64, a3: u32, a4: u64) -> u32 {
+fn call_sig_62(slot: &AtomicUsize, a0: u64, a1: u32, a2: u64, a3: u32, a4: u64) -> u64 {
     let raw = slot.load(Ordering::Acquire);
-    if raw == 0 { return u32::from_ne_bytes((-3i32).to_ne_bytes()); }
+    if raw == 0 { return u64::from(u32::from_ne_bytes((-3i32).to_ne_bytes())); }
     // SAFETY: Slot diisi pointer SysV AMD64 dari `libvulkan.so.1` bertipe cocok.
-    let f: extern "C" fn(u64, u32, u64, u32, u64) -> u32 = unsafe { core::mem::transmute(raw) };
+    let f: extern "C" fn(u64, u32, u64, u32, u64) -> u64 = unsafe { core::mem::transmute(raw) };
     f(a0, a1, a2, a3, a4)
 }
 
-extern "win64" fn inst_0(a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u32 { call_sig_0(&INSTANCE_SLOTS[0], a0, a1, a2, a3, a4, a5) }
-extern "win64" fn dev_0(a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u32 { call_sig_0(&DEVICE_SLOTS[0], a0, a1, a2, a3, a4, a5) }
-extern "win64" fn inst_1(a0: u64, a1: u64, a2: u64) -> u32 { call_sig_1(&INSTANCE_SLOTS[1], a0, a1, a2) }
-extern "win64" fn dev_1(a0: u64, a1: u64, a2: u64) -> u32 { call_sig_1(&DEVICE_SLOTS[1], a0, a1, a2) }
-extern "win64" fn inst_2(a0: u64, a1: u64, a2: u64) -> u32 { call_sig_1(&INSTANCE_SLOTS[2], a0, a1, a2) }
-extern "win64" fn dev_2(a0: u64, a1: u64, a2: u64) -> u32 { call_sig_1(&DEVICE_SLOTS[2], a0, a1, a2) }
-extern "win64" fn inst_3(a0: u64, a1: u64, a2: u64, a3: u64) -> u32 { call_sig_2(&INSTANCE_SLOTS[3], a0, a1, a2, a3) }
-extern "win64" fn dev_3(a0: u64, a1: u64, a2: u64, a3: u64) -> u32 { call_sig_2(&DEVICE_SLOTS[3], a0, a1, a2, a3) }
-extern "win64" fn inst_4(a0: u64, a1: u64) -> u32 { call_sig_3(&INSTANCE_SLOTS[4], a0, a1) }
-extern "win64" fn dev_4(a0: u64, a1: u64) -> u32 { call_sig_3(&DEVICE_SLOTS[4], a0, a1) }
-extern "win64" fn inst_5(a0: u64, a1: u64, a2: u64, a3: u64) -> u32 { call_sig_2(&INSTANCE_SLOTS[5], a0, a1, a2, a3) }
-extern "win64" fn dev_5(a0: u64, a1: u64, a2: u64, a3: u64) -> u32 { call_sig_2(&DEVICE_SLOTS[5], a0, a1, a2, a3) }
-extern "win64" fn inst_6(a0: u64, a1: u64, a2: u64, a3: u64) -> u32 { call_sig_2(&INSTANCE_SLOTS[6], a0, a1, a2, a3) }
-extern "win64" fn dev_6(a0: u64, a1: u64, a2: u64, a3: u64) -> u32 { call_sig_2(&DEVICE_SLOTS[6], a0, a1, a2, a3) }
+extern "win64" fn inst_0(a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 { call_sig_0(&INSTANCE_SLOTS[0], a0, a1, a2, a3, a4, a5) }
+extern "win64" fn dev_0(a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 { call_sig_0(&DEVICE_SLOTS[0], a0, a1, a2, a3, a4, a5) }
+extern "win64" fn inst_1(a0: u64, a1: u64, a2: u64) -> u64 { call_sig_1(&INSTANCE_SLOTS[1], a0, a1, a2) }
+extern "win64" fn dev_1(a0: u64, a1: u64, a2: u64) -> u64 { call_sig_1(&DEVICE_SLOTS[1], a0, a1, a2) }
+extern "win64" fn inst_2(a0: u64, a1: u64, a2: u64) -> u64 { call_sig_1(&INSTANCE_SLOTS[2], a0, a1, a2) }
+extern "win64" fn dev_2(a0: u64, a1: u64, a2: u64) -> u64 { call_sig_1(&DEVICE_SLOTS[2], a0, a1, a2) }
+extern "win64" fn inst_3(a0: u64, a1: u64, a2: u64, a3: u64) -> u64 { call_sig_2(&INSTANCE_SLOTS[3], a0, a1, a2, a3) }
+extern "win64" fn dev_3(a0: u64, a1: u64, a2: u64, a3: u64) -> u64 { call_sig_2(&DEVICE_SLOTS[3], a0, a1, a2, a3) }
+extern "win64" fn inst_4(a0: u64, a1: u64) -> u64 { call_sig_3(&INSTANCE_SLOTS[4], a0, a1) }
+extern "win64" fn dev_4(a0: u64, a1: u64) -> u64 { call_sig_3(&DEVICE_SLOTS[4], a0, a1) }
+extern "win64" fn inst_5(a0: u64, a1: u64, a2: u64, a3: u64) -> u64 { call_sig_2(&INSTANCE_SLOTS[5], a0, a1, a2, a3) }
+extern "win64" fn dev_5(a0: u64, a1: u64, a2: u64, a3: u64) -> u64 { call_sig_2(&DEVICE_SLOTS[5], a0, a1, a2, a3) }
+extern "win64" fn inst_6(a0: u64, a1: u64, a2: u64, a3: u64) -> u64 { call_sig_2(&INSTANCE_SLOTS[6], a0, a1, a2, a3) }
+extern "win64" fn dev_6(a0: u64, a1: u64, a2: u64, a3: u64) -> u64 { call_sig_2(&DEVICE_SLOTS[6], a0, a1, a2, a3) }
 extern "win64" fn inst_7(a0: u64, a1: u64) { call_sig_4(&INSTANCE_SLOTS[7], a0, a1) }
 extern "win64" fn dev_7(a0: u64, a1: u64) { call_sig_4(&DEVICE_SLOTS[7], a0, a1) }
 extern "win64" fn inst_8(a0: u64, a1: u64) { call_sig_4(&INSTANCE_SLOTS[8], a0, a1) }
@@ -657,8 +639,8 @@ extern "win64" fn inst_26(a0: u64, a1: u32, a2: u32, a3: u64, a4: u64) { call_si
 extern "win64" fn dev_26(a0: u64, a1: u32, a2: u32, a3: u64, a4: u64) { call_sig_9(&DEVICE_SLOTS[26], a0, a1, a2, a3, a4) }
 extern "win64" fn inst_27(a0: u64, a1: u32, a2: u32, a3: u64, a4: u64, a5: u64, a6: u64) { call_sig_16(&INSTANCE_SLOTS[27], a0, a1, a2, a3, a4, a5, a6) }
 extern "win64" fn dev_27(a0: u64, a1: u32, a2: u32, a3: u64, a4: u64, a5: u64, a6: u64) { call_sig_16(&DEVICE_SLOTS[27], a0, a1, a2, a3, a4, a5, a6) }
-extern "win64" fn inst_28(a0: u64, a1: u64, a2: u32, a3: u64, a4: u32, a5: u32, a6: u64, a7: u64) { call_sig_17(&INSTANCE_SLOTS[28], a0, a1, a2, a3, a4, a5, a6, a7) }
-extern "win64" fn dev_28(a0: u64, a1: u64, a2: u32, a3: u64, a4: u32, a5: u32, a6: u64, a7: u64) { call_sig_17(&DEVICE_SLOTS[28], a0, a1, a2, a3, a4, a5, a6, a7) }
+extern "win64" fn inst_28(a0: u64, a1: u64, a2: u32, a3: u64, a4: u32, a5: u32, a6: u64, a7: u32) { call_sig_17(&INSTANCE_SLOTS[28], a0, a1, a2, a3, a4, a5, a6, a7) }
+extern "win64" fn dev_28(a0: u64, a1: u64, a2: u32, a3: u64, a4: u32, a5: u32, a6: u64, a7: u32) { call_sig_17(&DEVICE_SLOTS[28], a0, a1, a2, a3, a4, a5, a6, a7) }
 extern "win64" fn inst_29(a0: u64, a1: u64) { call_sig_4(&INSTANCE_SLOTS[29], a0, a1) }
 extern "win64" fn dev_29(a0: u64, a1: u64) { call_sig_4(&DEVICE_SLOTS[29], a0, a1) }
 extern "win64" fn inst_30(a0: u64, a1: u32, a2: u64, a3: u32, a4: u64) { call_sig_18(&INSTANCE_SLOTS[30], a0, a1, a2, a3, a4) }
@@ -773,8 +755,8 @@ extern "win64" fn inst_84(a0: u64, a1: u32, a2: u32, a3: u64) { call_sig_36(&INS
 extern "win64" fn dev_84(a0: u64, a1: u32, a2: u32, a3: u64) { call_sig_36(&DEVICE_SLOTS[84], a0, a1, a2, a3) }
 extern "win64" fn inst_85(a0: u64, a1: u32, a2: u32, a3: u64) { call_sig_36(&INSTANCE_SLOTS[85], a0, a1, a2, a3) }
 extern "win64" fn dev_85(a0: u64, a1: u32, a2: u32, a3: u64) { call_sig_36(&DEVICE_SLOTS[85], a0, a1, a2, a3) }
-extern "win64" fn inst_86(a0: u64, a1: u64) { call_sig_4(&INSTANCE_SLOTS[86], a0, a1) }
-extern "win64" fn dev_86(a0: u64, a1: u64) { call_sig_4(&DEVICE_SLOTS[86], a0, a1) }
+extern "win64" fn inst_86(a0: u64, a1: u32) { call_sig_33(&INSTANCE_SLOTS[86], a0, a1) }
+extern "win64" fn dev_86(a0: u64, a1: u32) { call_sig_33(&DEVICE_SLOTS[86], a0, a1) }
 extern "win64" fn inst_87(a0: u64, a1: u32) { call_sig_33(&INSTANCE_SLOTS[87], a0, a1) }
 extern "win64" fn dev_87(a0: u64, a1: u32) { call_sig_33(&DEVICE_SLOTS[87], a0, a1) }
 extern "win64" fn inst_88(a0: u64, a1: f32, a2: f32, a3: f32) { call_sig_37(&INSTANCE_SLOTS[88], a0, a1, a2, a3) }
@@ -791,8 +773,8 @@ extern "win64" fn inst_93(a0: u64, a1: u32) { call_sig_33(&INSTANCE_SLOTS[93], a
 extern "win64" fn dev_93(a0: u64, a1: u32) { call_sig_33(&DEVICE_SLOTS[93], a0, a1) }
 extern "win64" fn inst_94(a0: u64, a1: u32) { call_sig_33(&INSTANCE_SLOTS[94], a0, a1) }
 extern "win64" fn dev_94(a0: u64, a1: u32) { call_sig_33(&DEVICE_SLOTS[94], a0, a1) }
-extern "win64" fn inst_95(a0: u64, a1: u64) { call_sig_4(&INSTANCE_SLOTS[95], a0, a1) }
-extern "win64" fn dev_95(a0: u64, a1: u64) { call_sig_4(&DEVICE_SLOTS[95], a0, a1) }
+extern "win64" fn inst_95(a0: u64, a1: u32) { call_sig_33(&INSTANCE_SLOTS[95], a0, a1) }
+extern "win64" fn dev_95(a0: u64, a1: u32) { call_sig_33(&DEVICE_SLOTS[95], a0, a1) }
 extern "win64" fn inst_96(a0: u64, a1: u32) { call_sig_33(&INSTANCE_SLOTS[96], a0, a1) }
 extern "win64" fn dev_96(a0: u64, a1: u32) { call_sig_33(&DEVICE_SLOTS[96], a0, a1) }
 extern "win64" fn inst_97(a0: u64, a1: u32) { call_sig_33(&INSTANCE_SLOTS[97], a0, a1) }
@@ -807,16 +789,16 @@ extern "win64" fn inst_101(a0: u64, a1: u64, a2: u64) { call_sig_8(&INSTANCE_SLO
 extern "win64" fn dev_101(a0: u64, a1: u64, a2: u64) { call_sig_8(&DEVICE_SLOTS[101], a0, a1, a2) }
 extern "win64" fn inst_102(a0: u64, a1: f32) { call_sig_40(&INSTANCE_SLOTS[102], a0, a1) }
 extern "win64" fn dev_102(a0: u64, a1: f32) { call_sig_40(&DEVICE_SLOTS[102], a0, a1) }
-extern "win64" fn inst_103(a0: u64, a1: u64) { call_sig_4(&INSTANCE_SLOTS[103], a0, a1) }
-extern "win64" fn dev_103(a0: u64, a1: u64) { call_sig_4(&DEVICE_SLOTS[103], a0, a1) }
-extern "win64" fn inst_104(a0: u64, a1: u64) { call_sig_4(&INSTANCE_SLOTS[104], a0, a1) }
-extern "win64" fn dev_104(a0: u64, a1: u64) { call_sig_4(&DEVICE_SLOTS[104], a0, a1) }
+extern "win64" fn inst_103(a0: u64, a1: u32) { call_sig_33(&INSTANCE_SLOTS[103], a0, a1) }
+extern "win64" fn dev_103(a0: u64, a1: u32) { call_sig_33(&DEVICE_SLOTS[103], a0, a1) }
+extern "win64" fn inst_104(a0: u64, a1: u32) { call_sig_33(&INSTANCE_SLOTS[104], a0, a1) }
+extern "win64" fn dev_104(a0: u64, a1: u32) { call_sig_33(&DEVICE_SLOTS[104], a0, a1) }
 extern "win64" fn inst_105(a0: u64, a1: f32) { call_sig_40(&INSTANCE_SLOTS[105], a0, a1) }
 extern "win64" fn dev_105(a0: u64, a1: f32) { call_sig_40(&DEVICE_SLOTS[105], a0, a1) }
 extern "win64" fn inst_106(a0: u64, a1: u32) { call_sig_33(&INSTANCE_SLOTS[106], a0, a1) }
 extern "win64" fn dev_106(a0: u64, a1: u32) { call_sig_33(&DEVICE_SLOTS[106], a0, a1) }
-extern "win64" fn inst_107(a0: u64, a1: u64) { call_sig_4(&INSTANCE_SLOTS[107], a0, a1) }
-extern "win64" fn dev_107(a0: u64, a1: u64) { call_sig_4(&DEVICE_SLOTS[107], a0, a1) }
+extern "win64" fn inst_107(a0: u64, a1: u32) { call_sig_33(&INSTANCE_SLOTS[107], a0, a1) }
+extern "win64" fn dev_107(a0: u64, a1: u32) { call_sig_33(&DEVICE_SLOTS[107], a0, a1) }
 extern "win64" fn inst_108(a0: u64, a1: u32) { call_sig_33(&INSTANCE_SLOTS[108], a0, a1) }
 extern "win64" fn dev_108(a0: u64, a1: u32) { call_sig_33(&DEVICE_SLOTS[108], a0, a1) }
 extern "win64" fn inst_109(a0: u64, a1: u32) { call_sig_33(&INSTANCE_SLOTS[109], a0, a1) }
@@ -839,88 +821,88 @@ extern "win64" fn inst_117(a0: u64, a1: u32, a2: u64) { call_sig_11(&INSTANCE_SL
 extern "win64" fn dev_117(a0: u64, a1: u32, a2: u64) { call_sig_11(&DEVICE_SLOTS[117], a0, a1, a2) }
 extern "win64" fn inst_118(a0: u64, a1: u32, a2: u32) { call_sig_41(&INSTANCE_SLOTS[118], a0, a1, a2) }
 extern "win64" fn dev_118(a0: u64, a1: u32, a2: u32) { call_sig_41(&DEVICE_SLOTS[118], a0, a1, a2) }
-extern "win64" fn inst_119(a0: u64, a1: u32, a2: u64, a3: u64, a4: u64, a5: u64) { call_sig_42(&INSTANCE_SLOTS[119], a0, a1, a2, a3, a4, a5) }
-extern "win64" fn dev_119(a0: u64, a1: u32, a2: u64, a3: u64, a4: u64, a5: u64) { call_sig_42(&DEVICE_SLOTS[119], a0, a1, a2, a3, a4, a5) }
+extern "win64" fn inst_119(a0: u64, a1: u32, a2: u32, a3: u32, a4: u32, a5: u32) { call_sig_26(&INSTANCE_SLOTS[119], a0, a1, a2, a3, a4, a5) }
+extern "win64" fn dev_119(a0: u64, a1: u32, a2: u32, a3: u32, a4: u32, a5: u32) { call_sig_26(&DEVICE_SLOTS[119], a0, a1, a2, a3, a4, a5) }
 extern "win64" fn inst_120(a0: u64, a1: u32, a2: u32) { call_sig_41(&INSTANCE_SLOTS[120], a0, a1, a2) }
 extern "win64" fn dev_120(a0: u64, a1: u32, a2: u32) { call_sig_41(&DEVICE_SLOTS[120], a0, a1, a2) }
 extern "win64" fn inst_121(a0: u64, a1: u32) { call_sig_33(&INSTANCE_SLOTS[121], a0, a1) }
 extern "win64" fn dev_121(a0: u64, a1: u32) { call_sig_33(&DEVICE_SLOTS[121], a0, a1) }
 extern "win64" fn inst_122(a0: u64, a1: u32, a2: u32) { call_sig_41(&INSTANCE_SLOTS[122], a0, a1, a2) }
 extern "win64" fn dev_122(a0: u64, a1: u32, a2: u32) { call_sig_41(&DEVICE_SLOTS[122], a0, a1, a2) }
-extern "win64" fn inst_123(a0: u64, a1: u64) { call_sig_4(&INSTANCE_SLOTS[123], a0, a1) }
-extern "win64" fn dev_123(a0: u64, a1: u64) { call_sig_4(&DEVICE_SLOTS[123], a0, a1) }
+extern "win64" fn inst_123(a0: u64, a1: u32) { call_sig_33(&INSTANCE_SLOTS[123], a0, a1) }
+extern "win64" fn dev_123(a0: u64, a1: u32) { call_sig_33(&DEVICE_SLOTS[123], a0, a1) }
 extern "win64" fn inst_124(a0: u64, a1: u32, a2: u32, a3: u64) { call_sig_36(&INSTANCE_SLOTS[124], a0, a1, a2, a3) }
 extern "win64" fn dev_124(a0: u64, a1: u32, a2: u32, a3: u64) { call_sig_36(&DEVICE_SLOTS[124], a0, a1, a2, a3) }
 extern "win64" fn inst_125(a0: u64, a1: u32, a2: u64) { call_sig_11(&INSTANCE_SLOTS[125], a0, a1, a2) }
 extern "win64" fn dev_125(a0: u64, a1: u32, a2: u64) { call_sig_11(&DEVICE_SLOTS[125], a0, a1, a2) }
-extern "win64" fn inst_126(a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) { call_sig_43(&INSTANCE_SLOTS[126], a0, a1, a2, a3, a4) }
-extern "win64" fn dev_126(a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) { call_sig_43(&DEVICE_SLOTS[126], a0, a1, a2, a3, a4) }
-extern "win64" fn inst_127(a0: u64, a1: u32, a2: u64, a3: u32, a4: u32, a5: u32, a6: u64, a7: u32, a8: u64, a9: u32, a10: u64) { call_sig_44(&INSTANCE_SLOTS[127], a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10) }
-extern "win64" fn dev_127(a0: u64, a1: u32, a2: u64, a3: u32, a4: u32, a5: u32, a6: u64, a7: u32, a8: u64, a9: u32, a10: u64) { call_sig_44(&DEVICE_SLOTS[127], a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10) }
-extern "win64" fn inst_128(a0: u64, a1: u32, a2: u64, a3: u64) { call_sig_45(&INSTANCE_SLOTS[128], a0, a1, a2, a3) }
-extern "win64" fn dev_128(a0: u64, a1: u32, a2: u64, a3: u64) { call_sig_45(&DEVICE_SLOTS[128], a0, a1, a2, a3) }
+extern "win64" fn inst_126(a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) { call_sig_42(&INSTANCE_SLOTS[126], a0, a1, a2, a3, a4) }
+extern "win64" fn dev_126(a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) { call_sig_42(&DEVICE_SLOTS[126], a0, a1, a2, a3, a4) }
+extern "win64" fn inst_127(a0: u64, a1: u32, a2: u64, a3: u32, a4: u32, a5: u32, a6: u64, a7: u32, a8: u64, a9: u32, a10: u64) { call_sig_43(&INSTANCE_SLOTS[127], a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10) }
+extern "win64" fn dev_127(a0: u64, a1: u32, a2: u64, a3: u32, a4: u32, a5: u32, a6: u64, a7: u32, a8: u64, a9: u32, a10: u64) { call_sig_43(&DEVICE_SLOTS[127], a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10) }
+extern "win64" fn inst_128(a0: u64, a1: u32, a2: u64, a3: u64) { call_sig_44(&INSTANCE_SLOTS[128], a0, a1, a2, a3) }
+extern "win64" fn dev_128(a0: u64, a1: u32, a2: u64, a3: u64) { call_sig_44(&DEVICE_SLOTS[128], a0, a1, a2, a3) }
 extern "win64" fn inst_129(a0: u64, a1: u64, a2: u64, a3: u64, a4: u32) { call_sig_14(&INSTANCE_SLOTS[129], a0, a1, a2, a3, a4) }
 extern "win64" fn dev_129(a0: u64, a1: u64, a2: u64, a3: u64, a4: u32) { call_sig_14(&DEVICE_SLOTS[129], a0, a1, a2, a3, a4) }
-extern "win64" fn inst_130(a0: u64, a1: u32, a2: u64, a3: u64, a4: u32) { call_sig_46(&INSTANCE_SLOTS[130], a0, a1, a2, a3, a4) }
-extern "win64" fn dev_130(a0: u64, a1: u32, a2: u64, a3: u64, a4: u32) { call_sig_46(&DEVICE_SLOTS[130], a0, a1, a2, a3, a4) }
+extern "win64" fn inst_130(a0: u64, a1: u32, a2: u64, a3: u64, a4: u32) { call_sig_45(&INSTANCE_SLOTS[130], a0, a1, a2, a3, a4) }
+extern "win64" fn dev_130(a0: u64, a1: u32, a2: u64, a3: u64, a4: u32) { call_sig_45(&DEVICE_SLOTS[130], a0, a1, a2, a3, a4) }
 extern "win64" fn inst_131(a0: u64, a1: u32, a2: u64, a3: u32) { call_sig_10(&INSTANCE_SLOTS[131], a0, a1, a2, a3) }
 extern "win64" fn dev_131(a0: u64, a1: u32, a2: u64, a3: u32) { call_sig_10(&DEVICE_SLOTS[131], a0, a1, a2, a3) }
 extern "win64" fn inst_132(a0: u64, a1: u64, a2: u64, a3: u32) { call_sig_13(&INSTANCE_SLOTS[132], a0, a1, a2, a3) }
 extern "win64" fn dev_132(a0: u64, a1: u64, a2: u64, a3: u32) { call_sig_13(&DEVICE_SLOTS[132], a0, a1, a2, a3) }
-extern "win64" fn inst_133(a0: u64, a1: u64, a2: u64, a3: u64) -> u32 { call_sig_2(&INSTANCE_SLOTS[133], a0, a1, a2, a3) }
-extern "win64" fn dev_133(a0: u64, a1: u64, a2: u64, a3: u64) -> u32 { call_sig_2(&DEVICE_SLOTS[133], a0, a1, a2, a3) }
-extern "win64" fn inst_134(a0: u64, a1: u64, a2: u64, a3: u64) -> u32 { call_sig_2(&INSTANCE_SLOTS[134], a0, a1, a2, a3) }
-extern "win64" fn dev_134(a0: u64, a1: u64, a2: u64, a3: u64) -> u32 { call_sig_2(&DEVICE_SLOTS[134], a0, a1, a2, a3) }
-extern "win64" fn inst_135(a0: u64, a1: u64, a2: u64, a3: u64) -> u32 { call_sig_2(&INSTANCE_SLOTS[135], a0, a1, a2, a3) }
-extern "win64" fn dev_135(a0: u64, a1: u64, a2: u64, a3: u64) -> u32 { call_sig_2(&DEVICE_SLOTS[135], a0, a1, a2, a3) }
-extern "win64" fn inst_136(a0: u64, a1: u64, a2: u32, a3: u64, a4: u64, a5: u64) -> u32 { call_sig_47(&INSTANCE_SLOTS[136], a0, a1, a2, a3, a4, a5) }
-extern "win64" fn dev_136(a0: u64, a1: u64, a2: u32, a3: u64, a4: u64, a5: u64) -> u32 { call_sig_47(&DEVICE_SLOTS[136], a0, a1, a2, a3, a4, a5) }
-extern "win64" fn inst_137(a0: u64, a1: u64, a2: u64, a3: u64) -> u32 { call_sig_2(&INSTANCE_SLOTS[137], a0, a1, a2, a3) }
-extern "win64" fn dev_137(a0: u64, a1: u64, a2: u64, a3: u64) -> u32 { call_sig_2(&DEVICE_SLOTS[137], a0, a1, a2, a3) }
-extern "win64" fn inst_138(a0: u64, a1: u64, a2: u64, a3: u64) -> u32 { call_sig_2(&INSTANCE_SLOTS[138], a0, a1, a2, a3) }
-extern "win64" fn dev_138(a0: u64, a1: u64, a2: u64, a3: u64) -> u32 { call_sig_2(&DEVICE_SLOTS[138], a0, a1, a2, a3) }
-extern "win64" fn inst_139(a0: u64, a1: u64, a2: u64, a3: u64) -> u32 { call_sig_2(&INSTANCE_SLOTS[139], a0, a1, a2, a3) }
-extern "win64" fn dev_139(a0: u64, a1: u64, a2: u64, a3: u64) -> u32 { call_sig_2(&DEVICE_SLOTS[139], a0, a1, a2, a3) }
-extern "win64" fn inst_140(a0: u64, a1: u64, a2: u64, a3: u64) -> u32 { call_sig_2(&INSTANCE_SLOTS[140], a0, a1, a2, a3) }
-extern "win64" fn dev_140(a0: u64, a1: u64, a2: u64, a3: u64) -> u32 { call_sig_2(&DEVICE_SLOTS[140], a0, a1, a2, a3) }
-extern "win64" fn inst_141(a0: u64, a1: u64, a2: u64, a3: u64) -> u32 { call_sig_2(&INSTANCE_SLOTS[141], a0, a1, a2, a3) }
-extern "win64" fn dev_141(a0: u64, a1: u64, a2: u64, a3: u64) -> u32 { call_sig_2(&DEVICE_SLOTS[141], a0, a1, a2, a3) }
-extern "win64" fn inst_142(a0: u64, a1: u64, a2: u64, a3: u64) -> u32 { call_sig_2(&INSTANCE_SLOTS[142], a0, a1, a2, a3) }
-extern "win64" fn dev_142(a0: u64, a1: u64, a2: u64, a3: u64) -> u32 { call_sig_2(&DEVICE_SLOTS[142], a0, a1, a2, a3) }
-extern "win64" fn inst_143(a0: u64, a1: u64, a2: u64, a3: u64) -> u32 { call_sig_2(&INSTANCE_SLOTS[143], a0, a1, a2, a3) }
-extern "win64" fn dev_143(a0: u64, a1: u64, a2: u64, a3: u64) -> u32 { call_sig_2(&DEVICE_SLOTS[143], a0, a1, a2, a3) }
-extern "win64" fn inst_144(a0: u64, a1: u64, a2: u64, a3: u64) -> u32 { call_sig_2(&INSTANCE_SLOTS[144], a0, a1, a2, a3) }
-extern "win64" fn dev_144(a0: u64, a1: u64, a2: u64, a3: u64) -> u32 { call_sig_2(&DEVICE_SLOTS[144], a0, a1, a2, a3) }
-extern "win64" fn inst_145(a0: u64, a1: u64, a2: u64, a3: u64) -> u32 { call_sig_2(&INSTANCE_SLOTS[145], a0, a1, a2, a3) }
-extern "win64" fn dev_145(a0: u64, a1: u64, a2: u64, a3: u64) -> u32 { call_sig_2(&DEVICE_SLOTS[145], a0, a1, a2, a3) }
-extern "win64" fn inst_146(a0: u64, a1: u64, a2: u64, a3: u64) -> u32 { call_sig_2(&INSTANCE_SLOTS[146], a0, a1, a2, a3) }
-extern "win64" fn dev_146(a0: u64, a1: u64, a2: u64, a3: u64) -> u32 { call_sig_2(&DEVICE_SLOTS[146], a0, a1, a2, a3) }
-extern "win64" fn inst_147(a0: u64, a1: u64, a2: u32, a3: u64, a4: u64, a5: u64) -> u32 { call_sig_47(&INSTANCE_SLOTS[147], a0, a1, a2, a3, a4, a5) }
-extern "win64" fn dev_147(a0: u64, a1: u64, a2: u32, a3: u64, a4: u64, a5: u64) -> u32 { call_sig_47(&DEVICE_SLOTS[147], a0, a1, a2, a3, a4, a5) }
-extern "win64" fn inst_148(a0: u64, a1: u64, a2: u64, a3: u64) -> u32 { call_sig_2(&INSTANCE_SLOTS[148], a0, a1, a2, a3) }
-extern "win64" fn dev_148(a0: u64, a1: u64, a2: u64, a3: u64) -> u32 { call_sig_2(&DEVICE_SLOTS[148], a0, a1, a2, a3) }
-extern "win64" fn inst_149(a0: u64, a1: u64, a2: u64, a3: u64) -> u32 { call_sig_2(&INSTANCE_SLOTS[149], a0, a1, a2, a3) }
-extern "win64" fn dev_149(a0: u64, a1: u64, a2: u64, a3: u64) -> u32 { call_sig_2(&DEVICE_SLOTS[149], a0, a1, a2, a3) }
-extern "win64" fn inst_150(a0: u64, a1: u64, a2: u64) -> u32 { call_sig_1(&INSTANCE_SLOTS[150], a0, a1, a2) }
-extern "win64" fn dev_150(a0: u64, a1: u64, a2: u64) -> u32 { call_sig_1(&DEVICE_SLOTS[150], a0, a1, a2) }
-extern "win64" fn inst_151(a0: u64, a1: u64, a2: u64, a3: u64) -> u32 { call_sig_2(&INSTANCE_SLOTS[151], a0, a1, a2, a3) }
-extern "win64" fn dev_151(a0: u64, a1: u64, a2: u64, a3: u64) -> u32 { call_sig_2(&DEVICE_SLOTS[151], a0, a1, a2, a3) }
-extern "win64" fn inst_152(a0: u64, a1: u64, a2: u64, a3: u64) -> u32 { call_sig_2(&INSTANCE_SLOTS[152], a0, a1, a2, a3) }
-extern "win64" fn dev_152(a0: u64, a1: u64, a2: u64, a3: u64) -> u32 { call_sig_2(&DEVICE_SLOTS[152], a0, a1, a2, a3) }
-extern "win64" fn inst_153(a0: u64, a1: u64, a2: u64, a3: u64) -> u32 { call_sig_2(&INSTANCE_SLOTS[153], a0, a1, a2, a3) }
-extern "win64" fn dev_153(a0: u64, a1: u64, a2: u64, a3: u64) -> u32 { call_sig_2(&DEVICE_SLOTS[153], a0, a1, a2, a3) }
-extern "win64" fn inst_154(a0: u64, a1: u64, a2: u64, a3: u64) -> u32 { call_sig_2(&INSTANCE_SLOTS[154], a0, a1, a2, a3) }
-extern "win64" fn dev_154(a0: u64, a1: u64, a2: u64, a3: u64) -> u32 { call_sig_2(&DEVICE_SLOTS[154], a0, a1, a2, a3) }
-extern "win64" fn inst_155(a0: u64, a1: u64, a2: u64, a3: u64) -> u32 { call_sig_2(&INSTANCE_SLOTS[155], a0, a1, a2, a3) }
-extern "win64" fn dev_155(a0: u64, a1: u64, a2: u64, a3: u64) -> u32 { call_sig_2(&DEVICE_SLOTS[155], a0, a1, a2, a3) }
-extern "win64" fn inst_156(a0: u64, a1: u64, a2: u64, a3: u64) -> u32 { call_sig_2(&INSTANCE_SLOTS[156], a0, a1, a2, a3) }
-extern "win64" fn dev_156(a0: u64, a1: u64, a2: u64, a3: u64) -> u32 { call_sig_2(&DEVICE_SLOTS[156], a0, a1, a2, a3) }
-extern "win64" fn inst_157(a0: u64, a1: u64, a2: u64, a3: u64) -> u32 { call_sig_2(&INSTANCE_SLOTS[157], a0, a1, a2, a3) }
-extern "win64" fn dev_157(a0: u64, a1: u64, a2: u64, a3: u64) -> u32 { call_sig_2(&DEVICE_SLOTS[157], a0, a1, a2, a3) }
-extern "win64" fn inst_158(a0: u64, a1: u64, a2: u64, a3: u64) -> u32 { call_sig_2(&INSTANCE_SLOTS[158], a0, a1, a2, a3) }
-extern "win64" fn dev_158(a0: u64, a1: u64, a2: u64, a3: u64) -> u32 { call_sig_2(&DEVICE_SLOTS[158], a0, a1, a2, a3) }
-extern "win64" fn inst_159(a0: u64, a1: u64, a2: u64, a3: u64) -> u32 { call_sig_2(&INSTANCE_SLOTS[159], a0, a1, a2, a3) }
-extern "win64" fn dev_159(a0: u64, a1: u64, a2: u64, a3: u64) -> u32 { call_sig_2(&DEVICE_SLOTS[159], a0, a1, a2, a3) }
+extern "win64" fn inst_133(a0: u64, a1: u64, a2: u64, a3: u64) -> u64 { call_sig_2(&INSTANCE_SLOTS[133], a0, a1, a2, a3) }
+extern "win64" fn dev_133(a0: u64, a1: u64, a2: u64, a3: u64) -> u64 { call_sig_2(&DEVICE_SLOTS[133], a0, a1, a2, a3) }
+extern "win64" fn inst_134(a0: u64, a1: u64, a2: u64, a3: u64) -> u64 { call_sig_2(&INSTANCE_SLOTS[134], a0, a1, a2, a3) }
+extern "win64" fn dev_134(a0: u64, a1: u64, a2: u64, a3: u64) -> u64 { call_sig_2(&DEVICE_SLOTS[134], a0, a1, a2, a3) }
+extern "win64" fn inst_135(a0: u64, a1: u64, a2: u64, a3: u64) -> u64 { call_sig_2(&INSTANCE_SLOTS[135], a0, a1, a2, a3) }
+extern "win64" fn dev_135(a0: u64, a1: u64, a2: u64, a3: u64) -> u64 { call_sig_2(&DEVICE_SLOTS[135], a0, a1, a2, a3) }
+extern "win64" fn inst_136(a0: u64, a1: u64, a2: u32, a3: u64, a4: u64, a5: u64) -> u64 { call_sig_46(&INSTANCE_SLOTS[136], a0, a1, a2, a3, a4, a5) }
+extern "win64" fn dev_136(a0: u64, a1: u64, a2: u32, a3: u64, a4: u64, a5: u64) -> u64 { call_sig_46(&DEVICE_SLOTS[136], a0, a1, a2, a3, a4, a5) }
+extern "win64" fn inst_137(a0: u64, a1: u64, a2: u64, a3: u64) -> u64 { call_sig_2(&INSTANCE_SLOTS[137], a0, a1, a2, a3) }
+extern "win64" fn dev_137(a0: u64, a1: u64, a2: u64, a3: u64) -> u64 { call_sig_2(&DEVICE_SLOTS[137], a0, a1, a2, a3) }
+extern "win64" fn inst_138(a0: u64, a1: u64, a2: u64, a3: u64) -> u64 { call_sig_2(&INSTANCE_SLOTS[138], a0, a1, a2, a3) }
+extern "win64" fn dev_138(a0: u64, a1: u64, a2: u64, a3: u64) -> u64 { call_sig_2(&DEVICE_SLOTS[138], a0, a1, a2, a3) }
+extern "win64" fn inst_139(a0: u64, a1: u64, a2: u64, a3: u64) -> u64 { call_sig_2(&INSTANCE_SLOTS[139], a0, a1, a2, a3) }
+extern "win64" fn dev_139(a0: u64, a1: u64, a2: u64, a3: u64) -> u64 { call_sig_2(&DEVICE_SLOTS[139], a0, a1, a2, a3) }
+extern "win64" fn inst_140(a0: u64, a1: u64, a2: u64, a3: u64) -> u64 { call_sig_2(&INSTANCE_SLOTS[140], a0, a1, a2, a3) }
+extern "win64" fn dev_140(a0: u64, a1: u64, a2: u64, a3: u64) -> u64 { call_sig_2(&DEVICE_SLOTS[140], a0, a1, a2, a3) }
+extern "win64" fn inst_141(a0: u64, a1: u64, a2: u64, a3: u64) -> u64 { call_sig_2(&INSTANCE_SLOTS[141], a0, a1, a2, a3) }
+extern "win64" fn dev_141(a0: u64, a1: u64, a2: u64, a3: u64) -> u64 { call_sig_2(&DEVICE_SLOTS[141], a0, a1, a2, a3) }
+extern "win64" fn inst_142(a0: u64, a1: u64, a2: u64, a3: u64) -> u64 { call_sig_2(&INSTANCE_SLOTS[142], a0, a1, a2, a3) }
+extern "win64" fn dev_142(a0: u64, a1: u64, a2: u64, a3: u64) -> u64 { call_sig_2(&DEVICE_SLOTS[142], a0, a1, a2, a3) }
+extern "win64" fn inst_143(a0: u64, a1: u64, a2: u64, a3: u64) -> u64 { call_sig_2(&INSTANCE_SLOTS[143], a0, a1, a2, a3) }
+extern "win64" fn dev_143(a0: u64, a1: u64, a2: u64, a3: u64) -> u64 { call_sig_2(&DEVICE_SLOTS[143], a0, a1, a2, a3) }
+extern "win64" fn inst_144(a0: u64, a1: u64, a2: u64, a3: u64) -> u64 { call_sig_2(&INSTANCE_SLOTS[144], a0, a1, a2, a3) }
+extern "win64" fn dev_144(a0: u64, a1: u64, a2: u64, a3: u64) -> u64 { call_sig_2(&DEVICE_SLOTS[144], a0, a1, a2, a3) }
+extern "win64" fn inst_145(a0: u64, a1: u64, a2: u64, a3: u64) -> u64 { call_sig_2(&INSTANCE_SLOTS[145], a0, a1, a2, a3) }
+extern "win64" fn dev_145(a0: u64, a1: u64, a2: u64, a3: u64) -> u64 { call_sig_2(&DEVICE_SLOTS[145], a0, a1, a2, a3) }
+extern "win64" fn inst_146(a0: u64, a1: u64, a2: u64, a3: u64) -> u64 { call_sig_2(&INSTANCE_SLOTS[146], a0, a1, a2, a3) }
+extern "win64" fn dev_146(a0: u64, a1: u64, a2: u64, a3: u64) -> u64 { call_sig_2(&DEVICE_SLOTS[146], a0, a1, a2, a3) }
+extern "win64" fn inst_147(a0: u64, a1: u64, a2: u32, a3: u64, a4: u64, a5: u64) -> u64 { call_sig_46(&INSTANCE_SLOTS[147], a0, a1, a2, a3, a4, a5) }
+extern "win64" fn dev_147(a0: u64, a1: u64, a2: u32, a3: u64, a4: u64, a5: u64) -> u64 { call_sig_46(&DEVICE_SLOTS[147], a0, a1, a2, a3, a4, a5) }
+extern "win64" fn inst_148(a0: u64, a1: u64, a2: u64, a3: u64) -> u64 { call_sig_2(&INSTANCE_SLOTS[148], a0, a1, a2, a3) }
+extern "win64" fn dev_148(a0: u64, a1: u64, a2: u64, a3: u64) -> u64 { call_sig_2(&DEVICE_SLOTS[148], a0, a1, a2, a3) }
+extern "win64" fn inst_149(a0: u64, a1: u64, a2: u64, a3: u64) -> u64 { call_sig_2(&INSTANCE_SLOTS[149], a0, a1, a2, a3) }
+extern "win64" fn dev_149(a0: u64, a1: u64, a2: u64, a3: u64) -> u64 { call_sig_2(&DEVICE_SLOTS[149], a0, a1, a2, a3) }
+extern "win64" fn inst_150(a0: u64, a1: u64, a2: u64) -> u64 { call_sig_1(&INSTANCE_SLOTS[150], a0, a1, a2) }
+extern "win64" fn dev_150(a0: u64, a1: u64, a2: u64) -> u64 { call_sig_1(&DEVICE_SLOTS[150], a0, a1, a2) }
+extern "win64" fn inst_151(a0: u64, a1: u64, a2: u64, a3: u64) -> u64 { call_sig_2(&INSTANCE_SLOTS[151], a0, a1, a2, a3) }
+extern "win64" fn dev_151(a0: u64, a1: u64, a2: u64, a3: u64) -> u64 { call_sig_2(&DEVICE_SLOTS[151], a0, a1, a2, a3) }
+extern "win64" fn inst_152(a0: u64, a1: u64, a2: u64, a3: u64) -> u64 { call_sig_2(&INSTANCE_SLOTS[152], a0, a1, a2, a3) }
+extern "win64" fn dev_152(a0: u64, a1: u64, a2: u64, a3: u64) -> u64 { call_sig_2(&DEVICE_SLOTS[152], a0, a1, a2, a3) }
+extern "win64" fn inst_153(a0: u64, a1: u64, a2: u64, a3: u64) -> u64 { call_sig_2(&INSTANCE_SLOTS[153], a0, a1, a2, a3) }
+extern "win64" fn dev_153(a0: u64, a1: u64, a2: u64, a3: u64) -> u64 { call_sig_2(&DEVICE_SLOTS[153], a0, a1, a2, a3) }
+extern "win64" fn inst_154(a0: u64, a1: u64, a2: u64, a3: u64) -> u64 { call_sig_2(&INSTANCE_SLOTS[154], a0, a1, a2, a3) }
+extern "win64" fn dev_154(a0: u64, a1: u64, a2: u64, a3: u64) -> u64 { call_sig_2(&DEVICE_SLOTS[154], a0, a1, a2, a3) }
+extern "win64" fn inst_155(a0: u64, a1: u64, a2: u64, a3: u64) -> u64 { call_sig_2(&INSTANCE_SLOTS[155], a0, a1, a2, a3) }
+extern "win64" fn dev_155(a0: u64, a1: u64, a2: u64, a3: u64) -> u64 { call_sig_2(&DEVICE_SLOTS[155], a0, a1, a2, a3) }
+extern "win64" fn inst_156(a0: u64, a1: u64, a2: u64, a3: u64) -> u64 { call_sig_2(&INSTANCE_SLOTS[156], a0, a1, a2, a3) }
+extern "win64" fn dev_156(a0: u64, a1: u64, a2: u64, a3: u64) -> u64 { call_sig_2(&DEVICE_SLOTS[156], a0, a1, a2, a3) }
+extern "win64" fn inst_157(a0: u64, a1: u64, a2: u64, a3: u64) -> u64 { call_sig_2(&INSTANCE_SLOTS[157], a0, a1, a2, a3) }
+extern "win64" fn dev_157(a0: u64, a1: u64, a2: u64, a3: u64) -> u64 { call_sig_2(&DEVICE_SLOTS[157], a0, a1, a2, a3) }
+extern "win64" fn inst_158(a0: u64, a1: u64, a2: u64, a3: u64) -> u64 { call_sig_2(&INSTANCE_SLOTS[158], a0, a1, a2, a3) }
+extern "win64" fn dev_158(a0: u64, a1: u64, a2: u64, a3: u64) -> u64 { call_sig_2(&DEVICE_SLOTS[158], a0, a1, a2, a3) }
+extern "win64" fn inst_159(a0: u64, a1: u64, a2: u64, a3: u64) -> u64 { call_sig_2(&INSTANCE_SLOTS[159], a0, a1, a2, a3) }
+extern "win64" fn dev_159(a0: u64, a1: u64, a2: u64, a3: u64) -> u64 { call_sig_2(&DEVICE_SLOTS[159], a0, a1, a2, a3) }
 extern "win64" fn inst_160(a0: u64, a1: u64, a2: u64) { call_sig_8(&INSTANCE_SLOTS[160], a0, a1, a2) }
 extern "win64" fn dev_160(a0: u64, a1: u64, a2: u64) { call_sig_8(&DEVICE_SLOTS[160], a0, a1, a2) }
 extern "win64" fn inst_161(a0: u64, a1: u64, a2: u64) { call_sig_8(&INSTANCE_SLOTS[161], a0, a1, a2) }
@@ -973,96 +955,96 @@ extern "win64" fn inst_184(a0: u64, a1: u64, a2: u64) { call_sig_8(&INSTANCE_SLO
 extern "win64" fn dev_184(a0: u64, a1: u64, a2: u64) { call_sig_8(&DEVICE_SLOTS[184], a0, a1, a2) }
 extern "win64" fn inst_185(a0: u64, a1: u64, a2: u64) { call_sig_8(&INSTANCE_SLOTS[185], a0, a1, a2) }
 extern "win64" fn dev_185(a0: u64, a1: u64, a2: u64) { call_sig_8(&DEVICE_SLOTS[185], a0, a1, a2) }
-extern "win64" fn inst_186(a0: u64) -> u32 { call_sig_48(&INSTANCE_SLOTS[186], a0) }
-extern "win64" fn dev_186(a0: u64) -> u32 { call_sig_48(&DEVICE_SLOTS[186], a0) }
-extern "win64" fn inst_187(a0: u64) -> u32 { call_sig_48(&INSTANCE_SLOTS[187], a0) }
-extern "win64" fn dev_187(a0: u64) -> u32 { call_sig_48(&DEVICE_SLOTS[187], a0) }
-extern "win64" fn inst_188(a0: u64, a1: u64, a2: u64, a3: u64) -> u32 { call_sig_2(&INSTANCE_SLOTS[188], a0, a1, a2, a3) }
-extern "win64" fn dev_188(a0: u64, a1: u64, a2: u64, a3: u64) -> u32 { call_sig_2(&DEVICE_SLOTS[188], a0, a1, a2, a3) }
-extern "win64" fn inst_189(a0: u64, a1: u64, a2: u64) -> u32 { call_sig_1(&INSTANCE_SLOTS[189], a0, a1, a2) }
-extern "win64" fn dev_189(a0: u64, a1: u64, a2: u64) -> u32 { call_sig_1(&DEVICE_SLOTS[189], a0, a1, a2) }
-extern "win64" fn inst_190(a0: u64, a1: u64) -> u32 { call_sig_3(&INSTANCE_SLOTS[190], a0, a1) }
-extern "win64" fn dev_190(a0: u64, a1: u64) -> u32 { call_sig_3(&DEVICE_SLOTS[190], a0, a1) }
-extern "win64" fn inst_191(a0: u64, a1: u64, a2: u64) -> u32 { call_sig_1(&INSTANCE_SLOTS[191], a0, a1, a2) }
-extern "win64" fn dev_191(a0: u64, a1: u64, a2: u64) -> u32 { call_sig_1(&DEVICE_SLOTS[191], a0, a1, a2) }
-extern "win64" fn inst_192(a0: u64, a1: u32, a2: u64) -> u32 { call_sig_49(&INSTANCE_SLOTS[192], a0, a1, a2) }
-extern "win64" fn dev_192(a0: u64, a1: u32, a2: u64) -> u32 { call_sig_49(&DEVICE_SLOTS[192], a0, a1, a2) }
-extern "win64" fn inst_193(a0: u64, a1: u64, a2: u32, a3: u64) { call_sig_50(&INSTANCE_SLOTS[193], a0, a1, a2, a3) }
-extern "win64" fn dev_193(a0: u64, a1: u64, a2: u32, a3: u64) { call_sig_50(&DEVICE_SLOTS[193], a0, a1, a2, a3) }
-extern "win64" fn inst_194(a0: u64, a1: u64, a2: u32, a3: u64) -> u32 { call_sig_51(&INSTANCE_SLOTS[194], a0, a1, a2, a3) }
-extern "win64" fn dev_194(a0: u64, a1: u64, a2: u32, a3: u64) -> u32 { call_sig_51(&DEVICE_SLOTS[194], a0, a1, a2, a3) }
+extern "win64" fn inst_186(a0: u64) -> u64 { call_sig_47(&INSTANCE_SLOTS[186], a0) }
+extern "win64" fn dev_186(a0: u64) -> u64 { call_sig_47(&DEVICE_SLOTS[186], a0) }
+extern "win64" fn inst_187(a0: u64) -> u64 { call_sig_47(&INSTANCE_SLOTS[187], a0) }
+extern "win64" fn dev_187(a0: u64) -> u64 { call_sig_47(&DEVICE_SLOTS[187], a0) }
+extern "win64" fn inst_188(a0: u64, a1: u64, a2: u64, a3: u64) -> u64 { call_sig_2(&INSTANCE_SLOTS[188], a0, a1, a2, a3) }
+extern "win64" fn dev_188(a0: u64, a1: u64, a2: u64, a3: u64) -> u64 { call_sig_2(&DEVICE_SLOTS[188], a0, a1, a2, a3) }
+extern "win64" fn inst_189(a0: u64, a1: u64, a2: u64) -> u64 { call_sig_1(&INSTANCE_SLOTS[189], a0, a1, a2) }
+extern "win64" fn dev_189(a0: u64, a1: u64, a2: u64) -> u64 { call_sig_1(&DEVICE_SLOTS[189], a0, a1, a2) }
+extern "win64" fn inst_190(a0: u64, a1: u64) -> u64 { call_sig_3(&INSTANCE_SLOTS[190], a0, a1) }
+extern "win64" fn dev_190(a0: u64, a1: u64) -> u64 { call_sig_3(&DEVICE_SLOTS[190], a0, a1) }
+extern "win64" fn inst_191(a0: u64, a1: u64, a2: u64) -> u64 { call_sig_1(&INSTANCE_SLOTS[191], a0, a1, a2) }
+extern "win64" fn dev_191(a0: u64, a1: u64, a2: u64) -> u64 { call_sig_1(&DEVICE_SLOTS[191], a0, a1, a2) }
+extern "win64" fn inst_192(a0: u64, a1: u32, a2: u64) -> u64 { call_sig_48(&INSTANCE_SLOTS[192], a0, a1, a2) }
+extern "win64" fn dev_192(a0: u64, a1: u32, a2: u64) -> u64 { call_sig_48(&DEVICE_SLOTS[192], a0, a1, a2) }
+extern "win64" fn inst_193(a0: u64, a1: u64, a2: u32, a3: u64) { call_sig_49(&INSTANCE_SLOTS[193], a0, a1, a2, a3) }
+extern "win64" fn dev_193(a0: u64, a1: u64, a2: u32, a3: u64) { call_sig_49(&DEVICE_SLOTS[193], a0, a1, a2, a3) }
+extern "win64" fn inst_194(a0: u64, a1: u64, a2: u32, a3: u64) -> u64 { call_sig_50(&INSTANCE_SLOTS[194], a0, a1, a2, a3) }
+extern "win64" fn dev_194(a0: u64, a1: u64, a2: u32, a3: u64) -> u64 { call_sig_50(&DEVICE_SLOTS[194], a0, a1, a2, a3) }
 extern "win64" fn inst_195(a0: u64, a1: u64, a2: u64) { call_sig_8(&INSTANCE_SLOTS[195], a0, a1, a2) }
 extern "win64" fn dev_195(a0: u64, a1: u64, a2: u64) { call_sig_8(&DEVICE_SLOTS[195], a0, a1, a2) }
-extern "win64" fn inst_196(a0: u64, a1: u64, a2: u64) -> u32 { call_sig_1(&INSTANCE_SLOTS[196], a0, a1, a2) }
-extern "win64" fn dev_196(a0: u64, a1: u64, a2: u64) -> u32 { call_sig_1(&DEVICE_SLOTS[196], a0, a1, a2) }
-extern "win64" fn inst_197(a0: u64, a1: u64) -> u64 { call_sig_52(&INSTANCE_SLOTS[197], a0, a1) }
-extern "win64" fn dev_197(a0: u64, a1: u64) -> u64 { call_sig_52(&DEVICE_SLOTS[197], a0, a1) }
+extern "win64" fn inst_196(a0: u64, a1: u64, a2: u64) -> u64 { call_sig_1(&INSTANCE_SLOTS[196], a0, a1, a2) }
+extern "win64" fn dev_196(a0: u64, a1: u64, a2: u64) -> u64 { call_sig_1(&DEVICE_SLOTS[196], a0, a1, a2) }
+extern "win64" fn inst_197(a0: u64, a1: u64) -> u64 { call_sig_3(&INSTANCE_SLOTS[197], a0, a1) }
+extern "win64" fn dev_197(a0: u64, a1: u64) -> u64 { call_sig_3(&DEVICE_SLOTS[197], a0, a1) }
 extern "win64" fn inst_198(a0: u64, a1: u64, a2: u64) { call_sig_8(&INSTANCE_SLOTS[198], a0, a1, a2) }
 extern "win64" fn dev_198(a0: u64, a1: u64, a2: u64) { call_sig_8(&DEVICE_SLOTS[198], a0, a1, a2) }
 extern "win64" fn inst_199(a0: u64, a1: u64, a2: u64) { call_sig_8(&INSTANCE_SLOTS[199], a0, a1, a2) }
 extern "win64" fn dev_199(a0: u64, a1: u64, a2: u64) { call_sig_8(&DEVICE_SLOTS[199], a0, a1, a2) }
-extern "win64" fn inst_200(a0: u64, a1: u64, a2: u64) -> u32 { call_sig_1(&INSTANCE_SLOTS[200], a0, a1, a2) }
-extern "win64" fn dev_200(a0: u64, a1: u64, a2: u64) -> u32 { call_sig_1(&DEVICE_SLOTS[200], a0, a1, a2) }
-extern "win64" fn inst_201(a0: u64, a1: u32, a2: u64, a3: u64, a4: u64) -> u32 { call_sig_53(&INSTANCE_SLOTS[201], a0, a1, a2, a3, a4) }
-extern "win64" fn dev_201(a0: u64, a1: u32, a2: u64, a3: u64, a4: u64) -> u32 { call_sig_53(&DEVICE_SLOTS[201], a0, a1, a2, a3, a4) }
-extern "win64" fn inst_202(a0: u64, a1: u64, a2: u64, a3: u64) { call_sig_54(&INSTANCE_SLOTS[202], a0, a1, a2, a3) }
-extern "win64" fn dev_202(a0: u64, a1: u64, a2: u64, a3: u64) { call_sig_54(&DEVICE_SLOTS[202], a0, a1, a2, a3) }
-extern "win64" fn inst_203(a0: u64, a1: u64, a2: u32, a3: u64) { call_sig_50(&INSTANCE_SLOTS[203], a0, a1, a2, a3) }
-extern "win64" fn dev_203(a0: u64, a1: u64, a2: u32, a3: u64) { call_sig_50(&DEVICE_SLOTS[203], a0, a1, a2, a3) }
+extern "win64" fn inst_200(a0: u64, a1: u64, a2: u64) -> u64 { call_sig_1(&INSTANCE_SLOTS[200], a0, a1, a2) }
+extern "win64" fn dev_200(a0: u64, a1: u64, a2: u64) -> u64 { call_sig_1(&DEVICE_SLOTS[200], a0, a1, a2) }
+extern "win64" fn inst_201(a0: u64, a1: u32, a2: u64, a3: u64, a4: u64) -> u64 { call_sig_51(&INSTANCE_SLOTS[201], a0, a1, a2, a3, a4) }
+extern "win64" fn dev_201(a0: u64, a1: u32, a2: u64, a3: u64, a4: u64) -> u64 { call_sig_51(&DEVICE_SLOTS[201], a0, a1, a2, a3, a4) }
+extern "win64" fn inst_202(a0: u64, a1: u64, a2: u64, a3: u64) { call_sig_52(&INSTANCE_SLOTS[202], a0, a1, a2, a3) }
+extern "win64" fn dev_202(a0: u64, a1: u64, a2: u64, a3: u64) { call_sig_52(&DEVICE_SLOTS[202], a0, a1, a2, a3) }
+extern "win64" fn inst_203(a0: u64, a1: u64, a2: u32, a3: u64) { call_sig_49(&INSTANCE_SLOTS[203], a0, a1, a2, a3) }
+extern "win64" fn dev_203(a0: u64, a1: u64, a2: u32, a3: u64) { call_sig_49(&DEVICE_SLOTS[203], a0, a1, a2, a3) }
 extern "win64" fn inst_204(a0: u64, a1: u64, a2: u64) { call_sig_8(&INSTANCE_SLOTS[204], a0, a1, a2) }
 extern "win64" fn dev_204(a0: u64, a1: u64, a2: u64) { call_sig_8(&DEVICE_SLOTS[204], a0, a1, a2) }
 extern "win64" fn inst_205(a0: u64, a1: u64, a2: u64) { call_sig_8(&INSTANCE_SLOTS[205], a0, a1, a2) }
 extern "win64" fn dev_205(a0: u64, a1: u64, a2: u64) { call_sig_8(&DEVICE_SLOTS[205], a0, a1, a2) }
-extern "win64" fn inst_206(a0: u64, a1: u64) -> u32 { call_sig_3(&INSTANCE_SLOTS[206], a0, a1) }
-extern "win64" fn dev_206(a0: u64, a1: u64) -> u32 { call_sig_3(&DEVICE_SLOTS[206], a0, a1) }
-extern "win64" fn inst_207(a0: u64, a1: u64, a2: u64, a3: u64) -> u32 { call_sig_2(&INSTANCE_SLOTS[207], a0, a1, a2, a3) }
-extern "win64" fn dev_207(a0: u64, a1: u64, a2: u64, a3: u64) -> u32 { call_sig_2(&DEVICE_SLOTS[207], a0, a1, a2, a3) }
+extern "win64" fn inst_206(a0: u64, a1: u64) -> u64 { call_sig_3(&INSTANCE_SLOTS[206], a0, a1) }
+extern "win64" fn dev_206(a0: u64, a1: u64) -> u64 { call_sig_3(&DEVICE_SLOTS[206], a0, a1) }
+extern "win64" fn inst_207(a0: u64, a1: u64, a2: u64, a3: u64) -> u64 { call_sig_2(&INSTANCE_SLOTS[207], a0, a1, a2, a3) }
+extern "win64" fn dev_207(a0: u64, a1: u64, a2: u64, a3: u64) -> u64 { call_sig_2(&DEVICE_SLOTS[207], a0, a1, a2, a3) }
 extern "win64" fn inst_208(a0: u64, a1: u64, a2: u64) { call_sig_8(&INSTANCE_SLOTS[208], a0, a1, a2) }
 extern "win64" fn dev_208(a0: u64, a1: u64, a2: u64) { call_sig_8(&DEVICE_SLOTS[208], a0, a1, a2) }
 extern "win64" fn inst_209(a0: u64, a1: u64, a2: u64) { call_sig_8(&INSTANCE_SLOTS[209], a0, a1, a2) }
 extern "win64" fn dev_209(a0: u64, a1: u64, a2: u64) { call_sig_8(&DEVICE_SLOTS[209], a0, a1, a2) }
 extern "win64" fn inst_210(a0: u64, a1: u64, a2: u64) { call_sig_8(&INSTANCE_SLOTS[210], a0, a1, a2) }
 extern "win64" fn dev_210(a0: u64, a1: u64, a2: u64) { call_sig_8(&DEVICE_SLOTS[210], a0, a1, a2) }
-extern "win64" fn inst_211(a0: u64, a1: u64) -> u64 { call_sig_52(&INSTANCE_SLOTS[211], a0, a1) }
-extern "win64" fn dev_211(a0: u64, a1: u64) -> u64 { call_sig_52(&DEVICE_SLOTS[211], a0, a1) }
+extern "win64" fn inst_211(a0: u64, a1: u64) -> u64 { call_sig_3(&INSTANCE_SLOTS[211], a0, a1) }
+extern "win64" fn dev_211(a0: u64, a1: u64) -> u64 { call_sig_3(&DEVICE_SLOTS[211], a0, a1) }
 extern "win64" fn inst_212(a0: u64, a1: u32, a2: u32, a3: u64) { call_sig_36(&INSTANCE_SLOTS[212], a0, a1, a2, a3) }
 extern "win64" fn dev_212(a0: u64, a1: u32, a2: u32, a3: u64) { call_sig_36(&DEVICE_SLOTS[212], a0, a1, a2, a3) }
-extern "win64" fn inst_213(a0: u64, a1: u64) -> u32 { call_sig_3(&INSTANCE_SLOTS[213], a0, a1) }
-extern "win64" fn dev_213(a0: u64, a1: u64) -> u32 { call_sig_3(&DEVICE_SLOTS[213], a0, a1) }
-extern "win64" fn inst_214(a0: u64, a1: u64) -> u32 { call_sig_3(&INSTANCE_SLOTS[214], a0, a1) }
-extern "win64" fn dev_214(a0: u64, a1: u64) -> u32 { call_sig_3(&DEVICE_SLOTS[214], a0, a1) }
+extern "win64" fn inst_213(a0: u64, a1: u64) -> u64 { call_sig_3(&INSTANCE_SLOTS[213], a0, a1) }
+extern "win64" fn dev_213(a0: u64, a1: u64) -> u64 { call_sig_3(&DEVICE_SLOTS[213], a0, a1) }
+extern "win64" fn inst_214(a0: u64, a1: u64) -> u64 { call_sig_3(&INSTANCE_SLOTS[214], a0, a1) }
+extern "win64" fn dev_214(a0: u64, a1: u64) -> u64 { call_sig_3(&DEVICE_SLOTS[214], a0, a1) }
 extern "win64" fn inst_215(a0: u64, a1: u64, a2: u64) { call_sig_8(&INSTANCE_SLOTS[215], a0, a1, a2) }
 extern "win64" fn dev_215(a0: u64, a1: u64, a2: u64) { call_sig_8(&DEVICE_SLOTS[215], a0, a1, a2) }
 extern "win64" fn inst_216(a0: u64, a1: u64, a2: u64) { call_sig_8(&INSTANCE_SLOTS[216], a0, a1, a2) }
 extern "win64" fn dev_216(a0: u64, a1: u64, a2: u64) { call_sig_8(&DEVICE_SLOTS[216], a0, a1, a2) }
-extern "win64" fn inst_217(a0: u64, a1: u32, a2: u64, a3: u64) -> u32 { call_sig_55(&INSTANCE_SLOTS[217], a0, a1, a2, a3) }
-extern "win64" fn dev_217(a0: u64, a1: u32, a2: u64, a3: u64) -> u32 { call_sig_55(&DEVICE_SLOTS[217], a0, a1, a2, a3) }
-extern "win64" fn inst_218(a0: u64, a1: u64, a2: u64) -> u32 { call_sig_1(&INSTANCE_SLOTS[218], a0, a1, a2) }
-extern "win64" fn dev_218(a0: u64, a1: u64, a2: u64) -> u32 { call_sig_1(&DEVICE_SLOTS[218], a0, a1, a2) }
-extern "win64" fn inst_219(a0: u64, a1: u64, a2: u64, a3: u64) { call_sig_54(&INSTANCE_SLOTS[219], a0, a1, a2, a3) }
-extern "win64" fn dev_219(a0: u64, a1: u64, a2: u64, a3: u64) { call_sig_54(&DEVICE_SLOTS[219], a0, a1, a2, a3) }
-extern "win64" fn inst_220(a0: u64, a1: u64, a2: u64, a3: u64) { call_sig_54(&INSTANCE_SLOTS[220], a0, a1, a2, a3) }
-extern "win64" fn dev_220(a0: u64, a1: u64, a2: u64, a3: u64) { call_sig_54(&DEVICE_SLOTS[220], a0, a1, a2, a3) }
-extern "win64" fn inst_221(a0: u64, a1: u64, a2: u64, a3: u64) { call_sig_54(&INSTANCE_SLOTS[221], a0, a1, a2, a3) }
-extern "win64" fn dev_221(a0: u64, a1: u64, a2: u64, a3: u64) { call_sig_54(&DEVICE_SLOTS[221], a0, a1, a2, a3) }
-extern "win64" fn inst_222(a0: u64, a1: u64, a2: u64, a3: u64) { call_sig_54(&INSTANCE_SLOTS[222], a0, a1, a2, a3) }
-extern "win64" fn dev_222(a0: u64, a1: u64, a2: u64, a3: u64) { call_sig_54(&DEVICE_SLOTS[222], a0, a1, a2, a3) }
-extern "win64" fn inst_223(a0: u64, a1: u64, a2: u64) -> u32 { call_sig_1(&INSTANCE_SLOTS[223], a0, a1, a2) }
-extern "win64" fn dev_223(a0: u64, a1: u64, a2: u64) -> u32 { call_sig_1(&DEVICE_SLOTS[223], a0, a1, a2) }
-extern "win64" fn inst_224(a0: u64, a1: u64) -> u32 { call_sig_3(&INSTANCE_SLOTS[224], a0, a1) }
-extern "win64" fn dev_224(a0: u64, a1: u64) -> u32 { call_sig_3(&DEVICE_SLOTS[224], a0, a1) }
-extern "win64" fn inst_225(a0: u64, a1: u64, a2: u64) -> u32 { call_sig_1(&INSTANCE_SLOTS[225], a0, a1, a2) }
-extern "win64" fn dev_225(a0: u64, a1: u64, a2: u64) -> u32 { call_sig_1(&DEVICE_SLOTS[225], a0, a1, a2) }
-extern "win64" fn inst_226(a0: u64, a1: u64) -> u64 { call_sig_52(&INSTANCE_SLOTS[226], a0, a1) }
-extern "win64" fn dev_226(a0: u64, a1: u64) -> u64 { call_sig_52(&DEVICE_SLOTS[226], a0, a1) }
+extern "win64" fn inst_217(a0: u64, a1: u32, a2: u64, a3: u64) -> u64 { call_sig_53(&INSTANCE_SLOTS[217], a0, a1, a2, a3) }
+extern "win64" fn dev_217(a0: u64, a1: u32, a2: u64, a3: u64) -> u64 { call_sig_53(&DEVICE_SLOTS[217], a0, a1, a2, a3) }
+extern "win64" fn inst_218(a0: u64, a1: u64, a2: u64) -> u64 { call_sig_1(&INSTANCE_SLOTS[218], a0, a1, a2) }
+extern "win64" fn dev_218(a0: u64, a1: u64, a2: u64) -> u64 { call_sig_1(&DEVICE_SLOTS[218], a0, a1, a2) }
+extern "win64" fn inst_219(a0: u64, a1: u64, a2: u64, a3: u64) { call_sig_52(&INSTANCE_SLOTS[219], a0, a1, a2, a3) }
+extern "win64" fn dev_219(a0: u64, a1: u64, a2: u64, a3: u64) { call_sig_52(&DEVICE_SLOTS[219], a0, a1, a2, a3) }
+extern "win64" fn inst_220(a0: u64, a1: u64, a2: u64, a3: u64) { call_sig_52(&INSTANCE_SLOTS[220], a0, a1, a2, a3) }
+extern "win64" fn dev_220(a0: u64, a1: u64, a2: u64, a3: u64) { call_sig_52(&DEVICE_SLOTS[220], a0, a1, a2, a3) }
+extern "win64" fn inst_221(a0: u64, a1: u64, a2: u64, a3: u64) { call_sig_52(&INSTANCE_SLOTS[221], a0, a1, a2, a3) }
+extern "win64" fn dev_221(a0: u64, a1: u64, a2: u64, a3: u64) { call_sig_52(&DEVICE_SLOTS[221], a0, a1, a2, a3) }
+extern "win64" fn inst_222(a0: u64, a1: u64, a2: u64, a3: u64) { call_sig_52(&INSTANCE_SLOTS[222], a0, a1, a2, a3) }
+extern "win64" fn dev_222(a0: u64, a1: u64, a2: u64, a3: u64) { call_sig_52(&DEVICE_SLOTS[222], a0, a1, a2, a3) }
+extern "win64" fn inst_223(a0: u64, a1: u64, a2: u64) -> u64 { call_sig_1(&INSTANCE_SLOTS[223], a0, a1, a2) }
+extern "win64" fn dev_223(a0: u64, a1: u64, a2: u64) -> u64 { call_sig_1(&DEVICE_SLOTS[223], a0, a1, a2) }
+extern "win64" fn inst_224(a0: u64, a1: u64) -> u32 { call_sig_54(&INSTANCE_SLOTS[224], a0, a1) }
+extern "win64" fn dev_224(a0: u64, a1: u64) -> u32 { call_sig_54(&DEVICE_SLOTS[224], a0, a1) }
+extern "win64" fn inst_225(a0: u64, a1: u64, a2: u64) -> u64 { call_sig_1(&INSTANCE_SLOTS[225], a0, a1, a2) }
+extern "win64" fn dev_225(a0: u64, a1: u64, a2: u64) -> u64 { call_sig_1(&DEVICE_SLOTS[225], a0, a1, a2) }
+extern "win64" fn inst_226(a0: u64, a1: u64) -> u64 { call_sig_3(&INSTANCE_SLOTS[226], a0, a1) }
+extern "win64" fn dev_226(a0: u64, a1: u64) -> u64 { call_sig_3(&DEVICE_SLOTS[226], a0, a1) }
 extern "win64" fn inst_227(a0: u64, a1: u64, a2: u64) { call_sig_8(&INSTANCE_SLOTS[227], a0, a1, a2) }
 extern "win64" fn dev_227(a0: u64, a1: u64, a2: u64) { call_sig_8(&DEVICE_SLOTS[227], a0, a1, a2) }
-extern "win64" fn inst_228(a0: u64, a1: u64, a2: u64) -> u32 { call_sig_1(&INSTANCE_SLOTS[228], a0, a1, a2) }
-extern "win64" fn dev_228(a0: u64, a1: u64, a2: u64) -> u32 { call_sig_1(&DEVICE_SLOTS[228], a0, a1, a2) }
-extern "win64" fn inst_229(a0: u64, a1: u64, a2: u64) -> u32 { call_sig_1(&INSTANCE_SLOTS[229], a0, a1, a2) }
-extern "win64" fn dev_229(a0: u64, a1: u64, a2: u64) -> u32 { call_sig_1(&DEVICE_SLOTS[229], a0, a1, a2) }
-extern "win64" fn inst_230(a0: u64, a1: u32) -> u64 { call_sig_56(&INSTANCE_SLOTS[230], a0, a1) }
-extern "win64" fn dev_230(a0: u64, a1: u32) -> u64 { call_sig_56(&DEVICE_SLOTS[230], a0, a1) }
+extern "win64" fn inst_228(a0: u64, a1: u64, a2: u64) -> u64 { call_sig_1(&INSTANCE_SLOTS[228], a0, a1, a2) }
+extern "win64" fn dev_228(a0: u64, a1: u64, a2: u64) -> u64 { call_sig_1(&DEVICE_SLOTS[228], a0, a1, a2) }
+extern "win64" fn inst_229(a0: u64, a1: u64, a2: u64) -> u64 { call_sig_1(&INSTANCE_SLOTS[229], a0, a1, a2) }
+extern "win64" fn dev_229(a0: u64, a1: u64, a2: u64) -> u64 { call_sig_1(&DEVICE_SLOTS[229], a0, a1, a2) }
+extern "win64" fn inst_230(a0: u64, a1: u32) -> u64 { call_sig_55(&INSTANCE_SLOTS[230], a0, a1) }
+extern "win64" fn dev_230(a0: u64, a1: u32) -> u64 { call_sig_55(&DEVICE_SLOTS[230], a0, a1) }
 extern "win64" fn inst_231(a0: u64, a1: u64, a2: u64) { call_sig_8(&INSTANCE_SLOTS[231], a0, a1, a2) }
 extern "win64" fn dev_231(a0: u64, a1: u64, a2: u64) { call_sig_8(&DEVICE_SLOTS[231], a0, a1, a2) }
 extern "win64" fn inst_232(a0: u64, a1: u64) { call_sig_4(&INSTANCE_SLOTS[232], a0, a1) }
@@ -1073,10 +1055,10 @@ extern "win64" fn inst_234(a0: u64, a1: u32, a2: u64) { call_sig_11(&INSTANCE_SL
 extern "win64" fn dev_234(a0: u64, a1: u32, a2: u64) { call_sig_11(&DEVICE_SLOTS[234], a0, a1, a2) }
 extern "win64" fn inst_235(a0: u64, a1: u32, a2: u64) { call_sig_11(&INSTANCE_SLOTS[235], a0, a1, a2) }
 extern "win64" fn dev_235(a0: u64, a1: u32, a2: u64) { call_sig_11(&DEVICE_SLOTS[235], a0, a1, a2) }
-extern "win64" fn inst_236(a0: u64, a1: u32, a2: u32, a3: u32, a4: u32, a5: u32, a6: u64) -> u32 { call_sig_57(&INSTANCE_SLOTS[236], a0, a1, a2, a3, a4, a5, a6) }
-extern "win64" fn dev_236(a0: u64, a1: u32, a2: u32, a3: u32, a4: u32, a5: u32, a6: u64) -> u32 { call_sig_57(&DEVICE_SLOTS[236], a0, a1, a2, a3, a4, a5, a6) }
-extern "win64" fn inst_237(a0: u64, a1: u64, a2: u64) -> u32 { call_sig_1(&INSTANCE_SLOTS[237], a0, a1, a2) }
-extern "win64" fn dev_237(a0: u64, a1: u64, a2: u64) -> u32 { call_sig_1(&DEVICE_SLOTS[237], a0, a1, a2) }
+extern "win64" fn inst_236(a0: u64, a1: u32, a2: u32, a3: u32, a4: u32, a5: u32, a6: u64) -> u64 { call_sig_56(&INSTANCE_SLOTS[236], a0, a1, a2, a3, a4, a5, a6) }
+extern "win64" fn dev_236(a0: u64, a1: u32, a2: u32, a3: u32, a4: u32, a5: u32, a6: u64) -> u64 { call_sig_56(&DEVICE_SLOTS[236], a0, a1, a2, a3, a4, a5, a6) }
+extern "win64" fn inst_237(a0: u64, a1: u64, a2: u64) -> u64 { call_sig_1(&INSTANCE_SLOTS[237], a0, a1, a2) }
+extern "win64" fn dev_237(a0: u64, a1: u64, a2: u64) -> u64 { call_sig_1(&DEVICE_SLOTS[237], a0, a1, a2) }
 extern "win64" fn inst_238(a0: u64, a1: u64) { call_sig_4(&INSTANCE_SLOTS[238], a0, a1) }
 extern "win64" fn dev_238(a0: u64, a1: u64) { call_sig_4(&DEVICE_SLOTS[238], a0, a1) }
 extern "win64" fn inst_239(a0: u64, a1: u64) { call_sig_4(&INSTANCE_SLOTS[239], a0, a1) }
@@ -1091,26 +1073,26 @@ extern "win64" fn inst_243(a0: u64, a1: u64, a2: u64) { call_sig_8(&INSTANCE_SLO
 extern "win64" fn dev_243(a0: u64, a1: u64, a2: u64) { call_sig_8(&DEVICE_SLOTS[243], a0, a1, a2) }
 extern "win64" fn inst_244(a0: u64, a1: u64, a2: u64) { call_sig_8(&INSTANCE_SLOTS[244], a0, a1, a2) }
 extern "win64" fn dev_244(a0: u64, a1: u64, a2: u64) { call_sig_8(&DEVICE_SLOTS[244], a0, a1, a2) }
-extern "win64" fn inst_245(a0: u64, a1: u32, a2: u32, a3: u32, a4: u32, a5: u32, a6: u64, a7: u64) { call_sig_58(&INSTANCE_SLOTS[245], a0, a1, a2, a3, a4, a5, a6, a7) }
-extern "win64" fn dev_245(a0: u64, a1: u32, a2: u32, a3: u32, a4: u32, a5: u32, a6: u64, a7: u64) { call_sig_58(&DEVICE_SLOTS[245], a0, a1, a2, a3, a4, a5, a6, a7) }
-extern "win64" fn inst_246(a0: u64, a1: u64, a2: u64, a3: u64) { call_sig_54(&INSTANCE_SLOTS[246], a0, a1, a2, a3) }
-extern "win64" fn dev_246(a0: u64, a1: u64, a2: u64, a3: u64) { call_sig_54(&DEVICE_SLOTS[246], a0, a1, a2, a3) }
-extern "win64" fn inst_247(a0: u64, a1: u64, a2: u64) -> u32 { call_sig_1(&INSTANCE_SLOTS[247], a0, a1, a2) }
-extern "win64" fn dev_247(a0: u64, a1: u64, a2: u64) -> u32 { call_sig_1(&DEVICE_SLOTS[247], a0, a1, a2) }
-extern "win64" fn inst_248(a0: u64, a1: u64, a2: u64) -> u32 { call_sig_1(&INSTANCE_SLOTS[248], a0, a1, a2) }
-extern "win64" fn dev_248(a0: u64, a1: u64, a2: u64) -> u32 { call_sig_1(&DEVICE_SLOTS[248], a0, a1, a2) }
-extern "win64" fn inst_249(a0: u64, a1: u64, a2: u64, a3: u64) -> u32 { call_sig_2(&INSTANCE_SLOTS[249], a0, a1, a2, a3) }
-extern "win64" fn dev_249(a0: u64, a1: u64, a2: u64, a3: u64) -> u32 { call_sig_2(&DEVICE_SLOTS[249], a0, a1, a2, a3) }
-extern "win64" fn inst_250(a0: u64, a1: u64, a2: u64, a3: u64) -> u32 { call_sig_2(&INSTANCE_SLOTS[250], a0, a1, a2, a3) }
-extern "win64" fn dev_250(a0: u64, a1: u64, a2: u64, a3: u64) -> u32 { call_sig_2(&DEVICE_SLOTS[250], a0, a1, a2, a3) }
-extern "win64" fn inst_251(a0: u64, a1: u64, a2: u64, a3: u64) -> u32 { call_sig_2(&INSTANCE_SLOTS[251], a0, a1, a2, a3) }
-extern "win64" fn dev_251(a0: u64, a1: u64, a2: u64, a3: u64) -> u32 { call_sig_2(&DEVICE_SLOTS[251], a0, a1, a2, a3) }
-extern "win64" fn inst_252(a0: u64, a1: u32, a2: u64, a3: u64) -> u32 { call_sig_55(&INSTANCE_SLOTS[252], a0, a1, a2, a3) }
-extern "win64" fn dev_252(a0: u64, a1: u32, a2: u64, a3: u64) -> u32 { call_sig_55(&DEVICE_SLOTS[252], a0, a1, a2, a3) }
-extern "win64" fn inst_253(a0: u64, a1: u64, a2: u64, a3: u64) -> u32 { call_sig_2(&INSTANCE_SLOTS[253], a0, a1, a2, a3) }
-extern "win64" fn dev_253(a0: u64, a1: u64, a2: u64, a3: u64) -> u32 { call_sig_2(&DEVICE_SLOTS[253], a0, a1, a2, a3) }
-extern "win64" fn inst_254(a0: u64, a1: u64, a2: u32, a3: u32, a4: u64, a5: u64, a6: u64, a7: u32) -> u32 { call_sig_59(&INSTANCE_SLOTS[254], a0, a1, a2, a3, a4, a5, a6, a7) }
-extern "win64" fn dev_254(a0: u64, a1: u64, a2: u32, a3: u32, a4: u64, a5: u64, a6: u64, a7: u32) -> u32 { call_sig_59(&DEVICE_SLOTS[254], a0, a1, a2, a3, a4, a5, a6, a7) }
+extern "win64" fn inst_245(a0: u64, a1: u32, a2: u32, a3: u32, a4: u32, a5: u32, a6: u64, a7: u64) { call_sig_57(&INSTANCE_SLOTS[245], a0, a1, a2, a3, a4, a5, a6, a7) }
+extern "win64" fn dev_245(a0: u64, a1: u32, a2: u32, a3: u32, a4: u32, a5: u32, a6: u64, a7: u64) { call_sig_57(&DEVICE_SLOTS[245], a0, a1, a2, a3, a4, a5, a6, a7) }
+extern "win64" fn inst_246(a0: u64, a1: u64, a2: u64, a3: u64) { call_sig_52(&INSTANCE_SLOTS[246], a0, a1, a2, a3) }
+extern "win64" fn dev_246(a0: u64, a1: u64, a2: u64, a3: u64) { call_sig_52(&DEVICE_SLOTS[246], a0, a1, a2, a3) }
+extern "win64" fn inst_247(a0: u64, a1: u64, a2: u64) -> u64 { call_sig_1(&INSTANCE_SLOTS[247], a0, a1, a2) }
+extern "win64" fn dev_247(a0: u64, a1: u64, a2: u64) -> u64 { call_sig_1(&DEVICE_SLOTS[247], a0, a1, a2) }
+extern "win64" fn inst_248(a0: u64, a1: u64, a2: u64) -> u64 { call_sig_1(&INSTANCE_SLOTS[248], a0, a1, a2) }
+extern "win64" fn dev_248(a0: u64, a1: u64, a2: u64) -> u64 { call_sig_1(&DEVICE_SLOTS[248], a0, a1, a2) }
+extern "win64" fn inst_249(a0: u64, a1: u64, a2: u64, a3: u64) -> u64 { call_sig_2(&INSTANCE_SLOTS[249], a0, a1, a2, a3) }
+extern "win64" fn dev_249(a0: u64, a1: u64, a2: u64, a3: u64) -> u64 { call_sig_2(&DEVICE_SLOTS[249], a0, a1, a2, a3) }
+extern "win64" fn inst_250(a0: u64, a1: u64, a2: u64, a3: u64) -> u64 { call_sig_2(&INSTANCE_SLOTS[250], a0, a1, a2, a3) }
+extern "win64" fn dev_250(a0: u64, a1: u64, a2: u64, a3: u64) -> u64 { call_sig_2(&DEVICE_SLOTS[250], a0, a1, a2, a3) }
+extern "win64" fn inst_251(a0: u64, a1: u64, a2: u64, a3: u64) -> u64 { call_sig_2(&INSTANCE_SLOTS[251], a0, a1, a2, a3) }
+extern "win64" fn dev_251(a0: u64, a1: u64, a2: u64, a3: u64) -> u64 { call_sig_2(&DEVICE_SLOTS[251], a0, a1, a2, a3) }
+extern "win64" fn inst_252(a0: u64, a1: u32, a2: u64, a3: u64) -> u64 { call_sig_53(&INSTANCE_SLOTS[252], a0, a1, a2, a3) }
+extern "win64" fn dev_252(a0: u64, a1: u32, a2: u64, a3: u64) -> u64 { call_sig_53(&DEVICE_SLOTS[252], a0, a1, a2, a3) }
+extern "win64" fn inst_253(a0: u64, a1: u64, a2: u64, a3: u64) -> u64 { call_sig_2(&INSTANCE_SLOTS[253], a0, a1, a2, a3) }
+extern "win64" fn dev_253(a0: u64, a1: u64, a2: u64, a3: u64) -> u64 { call_sig_2(&DEVICE_SLOTS[253], a0, a1, a2, a3) }
+extern "win64" fn inst_254(a0: u64, a1: u64, a2: u32, a3: u32, a4: u64, a5: u64, a6: u64, a7: u32) -> u64 { call_sig_58(&INSTANCE_SLOTS[254], a0, a1, a2, a3, a4, a5, a6, a7) }
+extern "win64" fn dev_254(a0: u64, a1: u64, a2: u32, a3: u32, a4: u64, a5: u64, a6: u64, a7: u32) -> u64 { call_sig_58(&DEVICE_SLOTS[254], a0, a1, a2, a3, a4, a5, a6, a7) }
 extern "win64" fn inst_255(a0: u64, a1: u64, a2: u64) { call_sig_8(&INSTANCE_SLOTS[255], a0, a1, a2) }
 extern "win64" fn dev_255(a0: u64, a1: u64, a2: u64) { call_sig_8(&DEVICE_SLOTS[255], a0, a1, a2) }
 extern "win64" fn inst_256(a0: u64, a1: u64, a2: u64) { call_sig_8(&INSTANCE_SLOTS[256], a0, a1, a2) }
@@ -1119,102 +1101,102 @@ extern "win64" fn inst_257(a0: u64, a1: u64, a2: u64) { call_sig_8(&INSTANCE_SLO
 extern "win64" fn dev_257(a0: u64, a1: u64, a2: u64) { call_sig_8(&DEVICE_SLOTS[257], a0, a1, a2) }
 extern "win64" fn inst_258(a0: u64, a1: u64, a2: u64) { call_sig_8(&INSTANCE_SLOTS[258], a0, a1, a2) }
 extern "win64" fn dev_258(a0: u64, a1: u64, a2: u64) { call_sig_8(&DEVICE_SLOTS[258], a0, a1, a2) }
-extern "win64" fn inst_259(a0: u64, a1: u64, a2: u64) -> u32 { call_sig_1(&INSTANCE_SLOTS[259], a0, a1, a2) }
-extern "win64" fn dev_259(a0: u64, a1: u64, a2: u64) -> u32 { call_sig_1(&DEVICE_SLOTS[259], a0, a1, a2) }
-extern "win64" fn inst_260(a0: u64, a1: u64, a2: u64) -> u32 { call_sig_1(&INSTANCE_SLOTS[260], a0, a1, a2) }
-extern "win64" fn dev_260(a0: u64, a1: u64, a2: u64) -> u32 { call_sig_1(&DEVICE_SLOTS[260], a0, a1, a2) }
+extern "win64" fn inst_259(a0: u64, a1: u64, a2: u64) -> u64 { call_sig_1(&INSTANCE_SLOTS[259], a0, a1, a2) }
+extern "win64" fn dev_259(a0: u64, a1: u64, a2: u64) -> u64 { call_sig_1(&DEVICE_SLOTS[259], a0, a1, a2) }
+extern "win64" fn inst_260(a0: u64, a1: u64, a2: u64) -> u64 { call_sig_1(&INSTANCE_SLOTS[260], a0, a1, a2) }
+extern "win64" fn dev_260(a0: u64, a1: u64, a2: u64) -> u64 { call_sig_1(&DEVICE_SLOTS[260], a0, a1, a2) }
 extern "win64" fn inst_261(a0: u64, a1: u64, a2: u64) { call_sig_8(&INSTANCE_SLOTS[261], a0, a1, a2) }
 extern "win64" fn dev_261(a0: u64, a1: u64, a2: u64) { call_sig_8(&DEVICE_SLOTS[261], a0, a1, a2) }
 extern "win64" fn inst_262(a0: u64, a1: u64, a2: u64) { call_sig_8(&INSTANCE_SLOTS[262], a0, a1, a2) }
 extern "win64" fn dev_262(a0: u64, a1: u64, a2: u64) { call_sig_8(&DEVICE_SLOTS[262], a0, a1, a2) }
-extern "win64" fn inst_263(a0: u64, a1: u64, a2: u64, a3: u64) -> u32 { call_sig_2(&INSTANCE_SLOTS[263], a0, a1, a2, a3) }
-extern "win64" fn dev_263(a0: u64, a1: u64, a2: u64, a3: u64) -> u32 { call_sig_2(&DEVICE_SLOTS[263], a0, a1, a2, a3) }
-extern "win64" fn inst_264(a0: u64, a1: u64, a2: u64, a3: u64) -> u32 { call_sig_2(&INSTANCE_SLOTS[264], a0, a1, a2, a3) }
-extern "win64" fn dev_264(a0: u64, a1: u64, a2: u64, a3: u64) -> u32 { call_sig_2(&DEVICE_SLOTS[264], a0, a1, a2, a3) }
-extern "win64" fn inst_265(a0: u64, a1: u64, a2: u64, a3: u64) -> u32 { call_sig_2(&INSTANCE_SLOTS[265], a0, a1, a2, a3) }
-extern "win64" fn dev_265(a0: u64, a1: u64, a2: u64, a3: u64) -> u32 { call_sig_2(&DEVICE_SLOTS[265], a0, a1, a2, a3) }
-extern "win64" fn inst_266(a0: u64, a1: u32, a2: u64) -> u32 { call_sig_49(&INSTANCE_SLOTS[266], a0, a1, a2) }
-extern "win64" fn dev_266(a0: u64, a1: u32, a2: u64) -> u32 { call_sig_49(&DEVICE_SLOTS[266], a0, a1, a2) }
-extern "win64" fn inst_267(a0: u64, a1: u64, a2: u64) -> u32 { call_sig_1(&INSTANCE_SLOTS[267], a0, a1, a2) }
-extern "win64" fn dev_267(a0: u64, a1: u64, a2: u64) -> u32 { call_sig_1(&DEVICE_SLOTS[267], a0, a1, a2) }
-extern "win64" fn inst_268(a0: u64, a1: u64, a2: u64, a3: u64, a4: u32, a5: u64) -> u32 { call_sig_60(&INSTANCE_SLOTS[268], a0, a1, a2, a3, a4, a5) }
-extern "win64" fn dev_268(a0: u64, a1: u64, a2: u64, a3: u64, a4: u32, a5: u64) -> u32 { call_sig_60(&DEVICE_SLOTS[268], a0, a1, a2, a3, a4, a5) }
-extern "win64" fn inst_269(a0: u64, a1: u64, a2: u32, a3: u64) -> u32 { call_sig_51(&INSTANCE_SLOTS[269], a0, a1, a2, a3) }
-extern "win64" fn dev_269(a0: u64, a1: u64, a2: u32, a3: u64) -> u32 { call_sig_51(&DEVICE_SLOTS[269], a0, a1, a2, a3) }
+extern "win64" fn inst_263(a0: u64, a1: u64, a2: u64, a3: u64) -> u64 { call_sig_2(&INSTANCE_SLOTS[263], a0, a1, a2, a3) }
+extern "win64" fn dev_263(a0: u64, a1: u64, a2: u64, a3: u64) -> u64 { call_sig_2(&DEVICE_SLOTS[263], a0, a1, a2, a3) }
+extern "win64" fn inst_264(a0: u64, a1: u64, a2: u64, a3: u64) -> u64 { call_sig_2(&INSTANCE_SLOTS[264], a0, a1, a2, a3) }
+extern "win64" fn dev_264(a0: u64, a1: u64, a2: u64, a3: u64) -> u64 { call_sig_2(&DEVICE_SLOTS[264], a0, a1, a2, a3) }
+extern "win64" fn inst_265(a0: u64, a1: u64, a2: u64, a3: u64) -> u64 { call_sig_2(&INSTANCE_SLOTS[265], a0, a1, a2, a3) }
+extern "win64" fn dev_265(a0: u64, a1: u64, a2: u64, a3: u64) -> u64 { call_sig_2(&DEVICE_SLOTS[265], a0, a1, a2, a3) }
+extern "win64" fn inst_266(a0: u64, a1: u32, a2: u64) -> u64 { call_sig_48(&INSTANCE_SLOTS[266], a0, a1, a2) }
+extern "win64" fn dev_266(a0: u64, a1: u32, a2: u64) -> u64 { call_sig_48(&DEVICE_SLOTS[266], a0, a1, a2) }
+extern "win64" fn inst_267(a0: u64, a1: u64, a2: u64) -> u64 { call_sig_1(&INSTANCE_SLOTS[267], a0, a1, a2) }
+extern "win64" fn dev_267(a0: u64, a1: u64, a2: u64) -> u64 { call_sig_1(&DEVICE_SLOTS[267], a0, a1, a2) }
+extern "win64" fn inst_268(a0: u64, a1: u64, a2: u64, a3: u64, a4: u32, a5: u64) -> u64 { call_sig_59(&INSTANCE_SLOTS[268], a0, a1, a2, a3, a4, a5) }
+extern "win64" fn dev_268(a0: u64, a1: u64, a2: u64, a3: u64, a4: u32, a5: u64) -> u64 { call_sig_59(&DEVICE_SLOTS[268], a0, a1, a2, a3, a4, a5) }
+extern "win64" fn inst_269(a0: u64, a1: u64, a2: u32, a3: u64) -> u64 { call_sig_50(&INSTANCE_SLOTS[269], a0, a1, a2, a3) }
+extern "win64" fn dev_269(a0: u64, a1: u64, a2: u32, a3: u64) -> u64 { call_sig_50(&DEVICE_SLOTS[269], a0, a1, a2, a3) }
 extern "win64" fn inst_270(a0: u64, a1: u64) { call_sig_4(&INSTANCE_SLOTS[270], a0, a1) }
 extern "win64" fn dev_270(a0: u64, a1: u64) { call_sig_4(&DEVICE_SLOTS[270], a0, a1) }
-extern "win64" fn inst_271(a0: u64, a1: u32, a2: u64, a3: u64) -> u32 { call_sig_55(&INSTANCE_SLOTS[271], a0, a1, a2, a3) }
-extern "win64" fn dev_271(a0: u64, a1: u32, a2: u64, a3: u64) -> u32 { call_sig_55(&DEVICE_SLOTS[271], a0, a1, a2, a3) }
+extern "win64" fn inst_271(a0: u64, a1: u32, a2: u64, a3: u64) -> u64 { call_sig_53(&INSTANCE_SLOTS[271], a0, a1, a2, a3) }
+extern "win64" fn dev_271(a0: u64, a1: u32, a2: u64, a3: u64) -> u64 { call_sig_53(&DEVICE_SLOTS[271], a0, a1, a2, a3) }
 extern "win64" fn inst_272(a0: u64) { call_sig_32(&INSTANCE_SLOTS[272], a0) }
 extern "win64" fn dev_272(a0: u64) { call_sig_32(&DEVICE_SLOTS[272], a0) }
 extern "win64" fn inst_273(a0: u64, a1: u64) { call_sig_4(&INSTANCE_SLOTS[273], a0, a1) }
 extern "win64" fn dev_273(a0: u64, a1: u64) { call_sig_4(&DEVICE_SLOTS[273], a0, a1) }
 extern "win64" fn inst_274(a0: u64, a1: u64) { call_sig_4(&INSTANCE_SLOTS[274], a0, a1) }
 extern "win64" fn dev_274(a0: u64, a1: u64) { call_sig_4(&DEVICE_SLOTS[274], a0, a1) }
-extern "win64" fn inst_275(a0: u64, a1: u64) -> u32 { call_sig_3(&INSTANCE_SLOTS[275], a0, a1) }
-extern "win64" fn dev_275(a0: u64, a1: u64) -> u32 { call_sig_3(&DEVICE_SLOTS[275], a0, a1) }
-extern "win64" fn inst_276(a0: u64, a1: u32, a2: u64, a3: u64) -> u32 { call_sig_55(&INSTANCE_SLOTS[276], a0, a1, a2, a3) }
-extern "win64" fn dev_276(a0: u64, a1: u32, a2: u64, a3: u64) -> u32 { call_sig_55(&DEVICE_SLOTS[276], a0, a1, a2, a3) }
-extern "win64" fn inst_277(a0: u64, a1: u32, a2: u64, a3: u64) -> u32 { call_sig_55(&INSTANCE_SLOTS[277], a0, a1, a2, a3) }
-extern "win64" fn dev_277(a0: u64, a1: u32, a2: u64, a3: u64) -> u32 { call_sig_55(&DEVICE_SLOTS[277], a0, a1, a2, a3) }
-extern "win64" fn inst_278(a0: u64) -> u32 { call_sig_48(&INSTANCE_SLOTS[278], a0) }
-extern "win64" fn dev_278(a0: u64) -> u32 { call_sig_48(&DEVICE_SLOTS[278], a0) }
-extern "win64" fn inst_279(a0: u64, a1: u64, a2: u32, a3: u64) -> u32 { call_sig_51(&INSTANCE_SLOTS[279], a0, a1, a2, a3) }
-extern "win64" fn dev_279(a0: u64, a1: u64, a2: u32, a3: u64) -> u32 { call_sig_51(&DEVICE_SLOTS[279], a0, a1, a2, a3) }
-extern "win64" fn inst_280(a0: u64, a1: u64) -> u32 { call_sig_3(&INSTANCE_SLOTS[280], a0, a1) }
-extern "win64" fn dev_280(a0: u64, a1: u64) -> u32 { call_sig_3(&DEVICE_SLOTS[280], a0, a1) }
-extern "win64" fn inst_281(a0: u64, a1: u32) -> u32 { call_sig_61(&INSTANCE_SLOTS[281], a0, a1) }
-extern "win64" fn dev_281(a0: u64, a1: u32) -> u32 { call_sig_61(&DEVICE_SLOTS[281], a0, a1) }
-extern "win64" fn inst_282(a0: u64, a1: u64, a2: u32) -> u32 { call_sig_62(&INSTANCE_SLOTS[282], a0, a1, a2) }
-extern "win64" fn dev_282(a0: u64, a1: u64, a2: u32) -> u32 { call_sig_62(&DEVICE_SLOTS[282], a0, a1, a2) }
-extern "win64" fn inst_283(a0: u64, a1: u64, a2: u32) -> u32 { call_sig_62(&INSTANCE_SLOTS[283], a0, a1, a2) }
-extern "win64" fn dev_283(a0: u64, a1: u64, a2: u32) -> u32 { call_sig_62(&DEVICE_SLOTS[283], a0, a1, a2) }
-extern "win64" fn inst_284(a0: u64, a1: u64) -> u32 { call_sig_3(&INSTANCE_SLOTS[284], a0, a1) }
-extern "win64" fn dev_284(a0: u64, a1: u64) -> u32 { call_sig_3(&DEVICE_SLOTS[284], a0, a1) }
-extern "win64" fn inst_285(a0: u64, a1: u32, a2: u64) -> u32 { call_sig_49(&INSTANCE_SLOTS[285], a0, a1, a2) }
-extern "win64" fn dev_285(a0: u64, a1: u32, a2: u64) -> u32 { call_sig_49(&DEVICE_SLOTS[285], a0, a1, a2) }
+extern "win64" fn inst_275(a0: u64, a1: u64) -> u64 { call_sig_3(&INSTANCE_SLOTS[275], a0, a1) }
+extern "win64" fn dev_275(a0: u64, a1: u64) -> u64 { call_sig_3(&DEVICE_SLOTS[275], a0, a1) }
+extern "win64" fn inst_276(a0: u64, a1: u32, a2: u64, a3: u64) -> u64 { call_sig_53(&INSTANCE_SLOTS[276], a0, a1, a2, a3) }
+extern "win64" fn dev_276(a0: u64, a1: u32, a2: u64, a3: u64) -> u64 { call_sig_53(&DEVICE_SLOTS[276], a0, a1, a2, a3) }
+extern "win64" fn inst_277(a0: u64, a1: u32, a2: u64, a3: u64) -> u64 { call_sig_53(&INSTANCE_SLOTS[277], a0, a1, a2, a3) }
+extern "win64" fn dev_277(a0: u64, a1: u32, a2: u64, a3: u64) -> u64 { call_sig_53(&DEVICE_SLOTS[277], a0, a1, a2, a3) }
+extern "win64" fn inst_278(a0: u64) -> u64 { call_sig_47(&INSTANCE_SLOTS[278], a0) }
+extern "win64" fn dev_278(a0: u64) -> u64 { call_sig_47(&DEVICE_SLOTS[278], a0) }
+extern "win64" fn inst_279(a0: u64, a1: u64, a2: u32, a3: u64) -> u64 { call_sig_50(&INSTANCE_SLOTS[279], a0, a1, a2, a3) }
+extern "win64" fn dev_279(a0: u64, a1: u64, a2: u32, a3: u64) -> u64 { call_sig_50(&DEVICE_SLOTS[279], a0, a1, a2, a3) }
+extern "win64" fn inst_280(a0: u64, a1: u64) -> u64 { call_sig_3(&INSTANCE_SLOTS[280], a0, a1) }
+extern "win64" fn dev_280(a0: u64, a1: u64) -> u64 { call_sig_3(&DEVICE_SLOTS[280], a0, a1) }
+extern "win64" fn inst_281(a0: u64, a1: u32) -> u64 { call_sig_55(&INSTANCE_SLOTS[281], a0, a1) }
+extern "win64" fn dev_281(a0: u64, a1: u32) -> u64 { call_sig_55(&DEVICE_SLOTS[281], a0, a1) }
+extern "win64" fn inst_282(a0: u64, a1: u64, a2: u32) -> u64 { call_sig_60(&INSTANCE_SLOTS[282], a0, a1, a2) }
+extern "win64" fn dev_282(a0: u64, a1: u64, a2: u32) -> u64 { call_sig_60(&DEVICE_SLOTS[282], a0, a1, a2) }
+extern "win64" fn inst_283(a0: u64, a1: u64, a2: u32) -> u64 { call_sig_60(&INSTANCE_SLOTS[283], a0, a1, a2) }
+extern "win64" fn dev_283(a0: u64, a1: u64, a2: u32) -> u64 { call_sig_60(&DEVICE_SLOTS[283], a0, a1, a2) }
+extern "win64" fn inst_284(a0: u64, a1: u64) -> u64 { call_sig_3(&INSTANCE_SLOTS[284], a0, a1) }
+extern "win64" fn dev_284(a0: u64, a1: u64) -> u64 { call_sig_3(&DEVICE_SLOTS[284], a0, a1) }
+extern "win64" fn inst_285(a0: u64, a1: u32, a2: u64) -> u64 { call_sig_48(&INSTANCE_SLOTS[285], a0, a1, a2) }
+extern "win64" fn dev_285(a0: u64, a1: u32, a2: u64) -> u64 { call_sig_48(&DEVICE_SLOTS[285], a0, a1, a2) }
 extern "win64" fn inst_286(a0: u64, a1: u64, a2: u32, a3: u32) { call_sig_5(&INSTANCE_SLOTS[286], a0, a1, a2, a3) }
 extern "win64" fn dev_286(a0: u64, a1: u64, a2: u32, a3: u32) { call_sig_5(&DEVICE_SLOTS[286], a0, a1, a2, a3) }
-extern "win64" fn inst_287(a0: u64, a1: u64) -> u32 { call_sig_3(&INSTANCE_SLOTS[287], a0, a1) }
-extern "win64" fn dev_287(a0: u64, a1: u64) -> u32 { call_sig_3(&DEVICE_SLOTS[287], a0, a1) }
-extern "win64" fn inst_288(a0: u64, a1: u64) -> u32 { call_sig_3(&INSTANCE_SLOTS[288], a0, a1) }
-extern "win64" fn dev_288(a0: u64, a1: u64) -> u32 { call_sig_3(&DEVICE_SLOTS[288], a0, a1) }
-extern "win64" fn inst_289(a0: u64, a1: u64, a2: f32) { call_sig_63(&INSTANCE_SLOTS[289], a0, a1, a2) }
-extern "win64" fn dev_289(a0: u64, a1: u64, a2: f32) { call_sig_63(&DEVICE_SLOTS[289], a0, a1, a2) }
-extern "win64" fn inst_290(a0: u64, a1: u64) -> u32 { call_sig_3(&INSTANCE_SLOTS[290], a0, a1) }
-extern "win64" fn dev_290(a0: u64, a1: u64) -> u32 { call_sig_3(&DEVICE_SLOTS[290], a0, a1) }
-extern "win64" fn inst_291(a0: u64, a1: u32, a2: u64, a3: u64) { call_sig_45(&INSTANCE_SLOTS[291], a0, a1, a2, a3) }
-extern "win64" fn dev_291(a0: u64, a1: u32, a2: u64, a3: u64) { call_sig_45(&DEVICE_SLOTS[291], a0, a1, a2, a3) }
+extern "win64" fn inst_287(a0: u64, a1: u64) -> u64 { call_sig_3(&INSTANCE_SLOTS[287], a0, a1) }
+extern "win64" fn dev_287(a0: u64, a1: u64) -> u64 { call_sig_3(&DEVICE_SLOTS[287], a0, a1) }
+extern "win64" fn inst_288(a0: u64, a1: u64) -> u64 { call_sig_3(&INSTANCE_SLOTS[288], a0, a1) }
+extern "win64" fn dev_288(a0: u64, a1: u64) -> u64 { call_sig_3(&DEVICE_SLOTS[288], a0, a1) }
+extern "win64" fn inst_289(a0: u64, a1: u64, a2: f32) { call_sig_61(&INSTANCE_SLOTS[289], a0, a1, a2) }
+extern "win64" fn dev_289(a0: u64, a1: u64, a2: f32) { call_sig_61(&DEVICE_SLOTS[289], a0, a1, a2) }
+extern "win64" fn inst_290(a0: u64, a1: u64) -> u64 { call_sig_3(&INSTANCE_SLOTS[290], a0, a1) }
+extern "win64" fn dev_290(a0: u64, a1: u64) -> u64 { call_sig_3(&DEVICE_SLOTS[290], a0, a1) }
+extern "win64" fn inst_291(a0: u64, a1: u32, a2: u64, a3: u64) { call_sig_44(&INSTANCE_SLOTS[291], a0, a1, a2, a3) }
+extern "win64" fn dev_291(a0: u64, a1: u32, a2: u64, a3: u64) { call_sig_44(&DEVICE_SLOTS[291], a0, a1, a2, a3) }
 extern "win64" fn inst_292(a0: u64, a1: u64, a2: u64) { call_sig_8(&INSTANCE_SLOTS[292], a0, a1, a2) }
 extern "win64" fn dev_292(a0: u64, a1: u64, a2: u64) { call_sig_8(&DEVICE_SLOTS[292], a0, a1, a2) }
-extern "win64" fn inst_293(a0: u64, a1: u64, a2: u64) -> u32 { call_sig_1(&INSTANCE_SLOTS[293], a0, a1, a2) }
-extern "win64" fn dev_293(a0: u64, a1: u64, a2: u64) -> u32 { call_sig_1(&DEVICE_SLOTS[293], a0, a1, a2) }
-extern "win64" fn inst_294(a0: u64, a1: u64, a2: u32) -> u32 { call_sig_62(&INSTANCE_SLOTS[294], a0, a1, a2) }
-extern "win64" fn dev_294(a0: u64, a1: u64, a2: u32) -> u32 { call_sig_62(&DEVICE_SLOTS[294], a0, a1, a2) }
-extern "win64" fn inst_295(a0: u64, a1: u64) -> u32 { call_sig_3(&INSTANCE_SLOTS[295], a0, a1) }
-extern "win64" fn dev_295(a0: u64, a1: u64) -> u32 { call_sig_3(&DEVICE_SLOTS[295], a0, a1) }
+extern "win64" fn inst_293(a0: u64, a1: u64, a2: u64) -> u64 { call_sig_1(&INSTANCE_SLOTS[293], a0, a1, a2) }
+extern "win64" fn dev_293(a0: u64, a1: u64, a2: u64) -> u64 { call_sig_1(&DEVICE_SLOTS[293], a0, a1, a2) }
+extern "win64" fn inst_294(a0: u64, a1: u64, a2: u32) -> u64 { call_sig_60(&INSTANCE_SLOTS[294], a0, a1, a2) }
+extern "win64" fn dev_294(a0: u64, a1: u64, a2: u32) -> u64 { call_sig_60(&DEVICE_SLOTS[294], a0, a1, a2) }
+extern "win64" fn inst_295(a0: u64, a1: u64) -> u64 { call_sig_3(&INSTANCE_SLOTS[295], a0, a1) }
+extern "win64" fn dev_295(a0: u64, a1: u64) -> u64 { call_sig_3(&DEVICE_SLOTS[295], a0, a1) }
 extern "win64" fn inst_296(a0: u64, a1: u32, a2: u32, a3: u64) { call_sig_36(&INSTANCE_SLOTS[296], a0, a1, a2, a3) }
 extern "win64" fn dev_296(a0: u64, a1: u32, a2: u32, a3: u64) { call_sig_36(&DEVICE_SLOTS[296], a0, a1, a2, a3) }
 extern "win64" fn inst_297(a0: u64, a1: u64) { call_sig_4(&INSTANCE_SLOTS[297], a0, a1) }
 extern "win64" fn dev_297(a0: u64, a1: u64) { call_sig_4(&DEVICE_SLOTS[297], a0, a1) }
 extern "win64" fn inst_298(a0: u64, a1: u32) { call_sig_33(&INSTANCE_SLOTS[298], a0, a1) }
 extern "win64" fn dev_298(a0: u64, a1: u32) { call_sig_33(&DEVICE_SLOTS[298], a0, a1) }
-extern "win64" fn inst_299(a0: u64, a1: u64, a2: u64, a3: u64) { call_sig_54(&INSTANCE_SLOTS[299], a0, a1, a2, a3) }
-extern "win64" fn dev_299(a0: u64, a1: u64, a2: u64, a3: u64) { call_sig_54(&DEVICE_SLOTS[299], a0, a1, a2, a3) }
+extern "win64" fn inst_299(a0: u64, a1: u64, a2: u64, a3: u64) { call_sig_52(&INSTANCE_SLOTS[299], a0, a1, a2, a3) }
+extern "win64" fn dev_299(a0: u64, a1: u64, a2: u64, a3: u64) { call_sig_52(&DEVICE_SLOTS[299], a0, a1, a2, a3) }
 extern "win64" fn inst_300(a0: u64, a1: u32, a2: u64, a3: u32, a4: u64) { call_sig_18(&INSTANCE_SLOTS[300], a0, a1, a2, a3, a4) }
 extern "win64" fn dev_300(a0: u64, a1: u32, a2: u64, a3: u32, a4: u64) { call_sig_18(&DEVICE_SLOTS[300], a0, a1, a2, a3, a4) }
-extern "win64" fn inst_301(a0: u64, a1: u32, a2: u64, a3: u32, a4: u64) -> u32 { call_sig_64(&INSTANCE_SLOTS[301], a0, a1, a2, a3, a4) }
-extern "win64" fn dev_301(a0: u64, a1: u32, a2: u64, a3: u32, a4: u64) -> u32 { call_sig_64(&DEVICE_SLOTS[301], a0, a1, a2, a3, a4) }
-extern "win64" fn inst_302(a0: u64, a1: u64, a2: u64) -> u32 { call_sig_1(&INSTANCE_SLOTS[302], a0, a1, a2) }
-extern "win64" fn dev_302(a0: u64, a1: u64, a2: u64) -> u32 { call_sig_1(&DEVICE_SLOTS[302], a0, a1, a2) }
-extern "win64" fn inst_303(a0: u64, a1: u64, a2: u64, a3: u64) -> u32 { call_sig_2(&INSTANCE_SLOTS[303], a0, a1, a2, a3) }
-extern "win64" fn dev_303(a0: u64, a1: u64, a2: u64, a3: u64) -> u32 { call_sig_2(&DEVICE_SLOTS[303], a0, a1, a2, a3) }
-extern "win64" fn inst_304(a0: u64, a1: u64, a2: u64) -> u32 { call_sig_1(&INSTANCE_SLOTS[304], a0, a1, a2) }
-extern "win64" fn dev_304(a0: u64, a1: u64, a2: u64) -> u32 { call_sig_1(&DEVICE_SLOTS[304], a0, a1, a2) }
-extern "win64" fn inst_305(a0: u64, a1: u32, a2: u64, a3: u64) -> u32 { call_sig_55(&INSTANCE_SLOTS[305], a0, a1, a2, a3) }
-extern "win64" fn dev_305(a0: u64, a1: u32, a2: u64, a3: u64) -> u32 { call_sig_55(&DEVICE_SLOTS[305], a0, a1, a2, a3) }
-extern "win64" fn inst_306(a0: u64, a1: u32, a2: u64, a3: u64) -> u32 { call_sig_55(&INSTANCE_SLOTS[306], a0, a1, a2, a3) }
-extern "win64" fn dev_306(a0: u64, a1: u32, a2: u64, a3: u64) -> u32 { call_sig_55(&DEVICE_SLOTS[306], a0, a1, a2, a3) }
+extern "win64" fn inst_301(a0: u64, a1: u32, a2: u64, a3: u32, a4: u64) -> u64 { call_sig_62(&INSTANCE_SLOTS[301], a0, a1, a2, a3, a4) }
+extern "win64" fn dev_301(a0: u64, a1: u32, a2: u64, a3: u32, a4: u64) -> u64 { call_sig_62(&DEVICE_SLOTS[301], a0, a1, a2, a3, a4) }
+extern "win64" fn inst_302(a0: u64, a1: u64, a2: u64) -> u64 { call_sig_1(&INSTANCE_SLOTS[302], a0, a1, a2) }
+extern "win64" fn dev_302(a0: u64, a1: u64, a2: u64) -> u64 { call_sig_1(&DEVICE_SLOTS[302], a0, a1, a2) }
+extern "win64" fn inst_303(a0: u64, a1: u64, a2: u64, a3: u64) -> u64 { call_sig_2(&INSTANCE_SLOTS[303], a0, a1, a2, a3) }
+extern "win64" fn dev_303(a0: u64, a1: u64, a2: u64, a3: u64) -> u64 { call_sig_2(&DEVICE_SLOTS[303], a0, a1, a2, a3) }
+extern "win64" fn inst_304(a0: u64, a1: u64, a2: u64) -> u64 { call_sig_1(&INSTANCE_SLOTS[304], a0, a1, a2) }
+extern "win64" fn dev_304(a0: u64, a1: u64, a2: u64) -> u64 { call_sig_1(&DEVICE_SLOTS[304], a0, a1, a2) }
+extern "win64" fn inst_305(a0: u64, a1: u32, a2: u64, a3: u64) -> u64 { call_sig_53(&INSTANCE_SLOTS[305], a0, a1, a2, a3) }
+extern "win64" fn dev_305(a0: u64, a1: u32, a2: u64, a3: u64) -> u64 { call_sig_53(&DEVICE_SLOTS[305], a0, a1, a2, a3) }
+extern "win64" fn inst_306(a0: u64, a1: u32, a2: u64, a3: u64) -> u64 { call_sig_53(&INSTANCE_SLOTS[306], a0, a1, a2, a3) }
+extern "win64" fn dev_306(a0: u64, a1: u32, a2: u64, a3: u64) -> u64 { call_sig_53(&DEVICE_SLOTS[306], a0, a1, a2, a3) }
 
 fn lookup_index(name: &str) -> Option<usize> {
     match name {
@@ -2175,4 +2157,9 @@ pub fn resolve_device_thunk(name: &str, raw_fn: usize) -> Option<usize> {
     let idx = lookup_index(name)?;
     DEVICE_SLOTS[idx].store(raw_fn, Ordering::Release);
     dev_thunk_ptr(idx)
+}
+
+#[cfg(test)]
+pub extern "win64" fn assert_front_face_sig(a0: u64, a1: u32) {
+    dev_103(a0, a1)
 }

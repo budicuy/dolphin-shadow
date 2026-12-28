@@ -8,8 +8,53 @@ import re
 import sys
 
 
+def build_type_map(core_h: str) -> dict[str, str]:
+    """Mem-parse enum, handle, dan rantai typedef langsung dari `vulkan_core.h`."""
+    base_types: dict[str, str] = {
+        "void": "void",
+        "float": "f32",
+        "double": "f64",
+        "char": "u32",
+        "int": "u32",
+        "int8_t": "u32",
+        "uint8_t": "u32",
+        "int16_t": "u32",
+        "uint16_t": "u32",
+        "int32_t": "u32",
+        "uint32_t": "u32",
+        "int64_t": "u64",
+        "uint64_t": "u64",
+        "size_t": "u64",
+    }
+    aliases: dict[str, str] = {}
+
+    for match in re.finditer(r"\btypedef\s+enum\s+([A-Za-z0-9_]+)\s*\{[^}]*\}\s*([A-Za-z0-9_]+)\s*;", core_h, re.S):
+        base_types[match.group(1)] = "u32"
+        base_types[match.group(2)] = "u32"
+    for match in re.finditer(r"\bVK_DEFINE_(?:NON_DISPATCHABLE_)?HANDLE\(([A-Za-z0-9_]+)\)", core_h):
+        base_types[match.group(1)] = "u64"
+    for match in re.finditer(r"\btypedef\s+([A-Za-z0-9_]+)\s+([A-Za-z0-9_]+)\s*;", core_h):
+        src, dst = match.group(1), match.group(2)
+        if src not in ("struct", "union", "enum"):
+            aliases[dst] = src
+    for match in re.finditer(r"\btypedef\s+[^;]*\(\s*VKAPI_PTR\s*\*\s*(PFN_[A-Za-z0-9_]+)\s*\)", core_h):
+        base_types[match.group(1)] = "u64"
+
+    resolved = dict(base_types)
+    for _ in range(8):
+        changed = False
+        for dst, src in aliases.items():
+            if dst not in resolved and src in resolved:
+                resolved[dst] = resolved[src]
+                changed = True
+        if not changed:
+            break
+    return resolved
+
+
 def load_symbols_from_header(core_h: str) -> list[tuple[str, str, list[str]]]:
     """Mengekstrak seluruh `PFN_vk*` dari `vulkan_core.h` dengan batas <= 11 argumen."""
+    type_map = build_type_map(core_h)
     pfn_re = re.compile(
         r"typedef\s+([A-Za-z0-9_*\s]+?)\s*\(VKAPI_PTR\s*\*(PFN_vk[A-Za-z0-9_]+)\)\s*\(([^;]*?)\);",
         re.S,
@@ -28,71 +73,33 @@ def load_symbols_from_header(core_h: str) -> list[tuple[str, str, list[str]]]:
             parts = [p.strip() for p in raw_args.split(",") if p.strip()]
         if len(parts) > 11:
             continue
-        arg_types = [classify_arg_type(p) for p in parts]
+        arg_types = [classify_arg_type(p, type_map) for p in parts]
         if any(t is None for t in arg_types):
             continue
         seen.add(fn_name)
-        ret_ty = classify_ret_type(ret_c)
+        ret_ty = classify_ret_type(ret_c, type_map)
         out.append((fn_name, ret_ty, [t for t in arg_types if t is not None]))
     return out
 
 
-U32_TOKENS = {
-    "int",
-    "int32_t",
-    "uint32_t",
-    "VkResult",
-    "VkBool32",
-    "VkFlags",
-    "VkStructureType",
-    "VkFormat",
-    "VkImageLayout",
-    "VkObjectType",
-    "VkIndexType",
-    "VkPipelineBindPoint",
-    "VkQueryType",
-    "VkPrimitiveTopology",
-    "VkSharingMode",
-    "VkImageTiling",
-    "VkImageType",
-    "VkImageViewType",
-    "VkDescriptorType",
-    "VkSubpassContents",
-    "VkDynamicState",
-    "VkSampleCountFlagBits",
-    "VkDebugUtilsMessageSeverityFlagBitsEXT",
-    "VkPresentModeKHR",
-    "VkColorSpaceKHR",
-}
-
-
-def classify_ret_type(ret_c: str) -> str:
+def classify_ret_type(ret_c: str, type_map: dict[str, str]) -> str:
     if ret_c == "void":
         return "void"
-    if "*" in ret_c or ret_c in ("uint64_t", "int64_t", "VkDeviceSize", "VkDeviceAddress", "size_t"):
+    if "*" in ret_c:
         return "u64"
-    if ret_c in U32_TOKENS or ret_c.endswith(("Flags", "FlagBits", "KHR", "EXT", "Type", "Mode", "Op")):
-        return "u32"
-    return "u64"
+    return type_map.get(ret_c.replace("const ", "").strip(), "u64")
 
 
-def classify_arg_type(param: str) -> str | None:
+def classify_arg_type(param: str, type_map: dict[str, str]) -> str | None:
     """Memetakan tipe parameter C Vulkan ke tipe ABI register fixed-width Rust."""
     if "*" in param or "[" in param:
         return "u64"
-    # Ambil token tipe sebelum nama parameter terakhir.
     tokens = param.replace("const ", "").strip().split()
     if len(tokens) < 2:
         c_type = tokens[0] if tokens else ""
     else:
         c_type = tokens[-2]
-    if c_type == "float":
-        return "f32"
-    if c_type == "double":
-        return "f64"
-    if c_type in U32_TOKENS or c_type.endswith(("Flags", "FlagBits", "FlagBitsKHR", "FlagBitsEXT", "FlagsKHR", "FlagsEXT")):
-        return "u32"
-    return "u64"
+    return type_map.get(c_type, "u64")
 
 
 def main() -> int:
@@ -248,6 +255,15 @@ def main() -> int:
         "}",
         "",
     ])
+    for idx, (name, _, arg_types) in enumerate(entries):
+        if name == "vkCmdSetFrontFace":
+            lines.extend([
+                "#[cfg(test)]",
+                f"pub extern \"win64\" fn assert_front_face_sig(a0: {arg_types[0]}, a1: {arg_types[1]}) {{",
+                f"    dev_{idx}(a0, a1)",
+                "}",
+                "",
+            ])
 
     os.makedirs(os.path.dirname(args.output), exist_ok=True)
     with open(args.output, "w", encoding="utf-8") as fh:

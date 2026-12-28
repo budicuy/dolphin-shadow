@@ -176,36 +176,37 @@ def build_vs_triangle_dxbc() -> bytes:
 
     # ieq r0.x, v0.xxxx, l(0)
     t_ieq0 = [operand_token(2, 0, 0x1, 0, 1), 0, operand_token(2, 2, 0, 1, 1), 0] + imm_scalar_u32(0)
-    tokens += [op_token(0x25, 1 + len(t_ieq0))] + t_ieq0
-    # movc r1.xyzw, r0.xxxx, l(-0.6,-0.5,0,1), l(0.6,-0.5,0,1)
+    # Urutan clockwise (depan di D3D11 default CULL_BACK): v0=(-0.6,-0.5), v1=(0.0,0.6), v2=(0.6,-0.5).
+    # movc r1.xyzw, r0.xxxx, l(-0.6,-0.5,0,1), l(0.0,0.6,0,1)
     t_p0 = (
         [operand_token(2, 0, 0xF, 0, 1), 1, operand_token(2, 1, swiz_xxxx, 0, 1), 0]
         + imm_vec4(-0.6, -0.5, 0.0, 1.0)
-        + imm_vec4(0.6, -0.5, 0.0, 1.0)
+        + imm_vec4(0.0, 0.6, 0.0, 1.0)
     )
+    tokens += [op_token(0x25, 1 + len(t_ieq0))] + t_ieq0
     tokens += [op_token(0x37, 1 + len(t_p0))] + t_p0
-    # movc r2.xyzw, r0.xxxx, l(1,0.2,0.2,1), l(0.2,1,0.2,1)
+    # movc r2.xyzw, r0.xxxx, l(1,0.2,0.2,1), l(0.2,0.4,1,1)
     t_c0 = (
         [operand_token(2, 0, 0xF, 0, 1), 2, operand_token(2, 1, swiz_xxxx, 0, 1), 0]
         + imm_vec4(1.0, 0.2, 0.2, 1.0)
-        + imm_vec4(0.2, 1.0, 0.2, 1.0)
+        + imm_vec4(0.2, 0.4, 1.0, 1.0)
     )
     tokens += [op_token(0x37, 1 + len(t_c0))] + t_c0
 
     # ieq r0.x, v0.xxxx, l(2)
     t_ieq2 = [operand_token(2, 0, 0x1, 0, 1), 0, operand_token(2, 2, 0, 1, 1), 0] + imm_scalar_u32(2)
     tokens += [op_token(0x25, 1 + len(t_ieq2))] + t_ieq2
-    # movc o0.xyzw, r0.xxxx, l(0.0,0.6,0,1), r1.xyzw
+    # movc o0.xyzw, r0.xxxx, l(0.6,-0.5,0,1), r1.xyzw
     t_p2 = (
         [operand_token(2, 0, 0xF, 2, 1), 0, operand_token(2, 1, swiz_xxxx, 0, 1), 0]
-        + imm_vec4(0.0, 0.6, 0.0, 1.0)
+        + imm_vec4(0.6, -0.5, 0.0, 1.0)
         + [operand_token(2, 1, swiz_xyzw, 0, 1), 1]
     )
     tokens += [op_token(0x37, 1 + len(t_p2))] + t_p2
-    # movc o1.xyzw, r0.xxxx, l(0.2,0.4,1,1), r2.xyzw
+    # movc o1.xyzw, r0.xxxx, l(0.2,1,0.2,1), r2.xyzw
     t_c2 = (
         [operand_token(2, 0, 0xF, 2, 1), 1, operand_token(2, 1, swiz_xxxx, 0, 1), 0]
-        + imm_vec4(0.2, 0.4, 1.0, 1.0)
+        + imm_vec4(0.2, 1.0, 0.2, 1.0)
         + [operand_token(2, 1, swiz_xyzw, 0, 1), 2]
     )
     tokens += [op_token(0x37, 1 + len(t_c2))] + t_c2
