@@ -244,6 +244,8 @@ fn run_cli() -> Result<i32, String> {
                 trace_filter,
                 thread_spawner: Some(&posix_spawner::POSIX_THREAD_SPAWNER),
                 process_spawner: Some(&posix_spawner::POSIX_PROCESS_SPAWNER),
+                dns_resolver: None,
+                crypto_verifier: None,
                 extra_builtins: &extras,
                 compat_options,
                 drive_map: drive_map_opt,

@@ -77,6 +77,10 @@ pub struct RunnerOptions<'a> {
     pub thread_spawner: Option<&'static dyn crate::thread_manager::ThreadSpawner>,
     /// Spawner proses anak kustom untuk `CreateProcessW` (`None` bila belum diaktifkan).
     pub process_spawner: Option<&'static dyn crate::process_manager::ProcessSpawner>,
+    /// Hook resolusi DNS host untuk `ws2_32!getaddrinfo` (`None` = hanya IPv4/IPv6 literal).
+    pub dns_resolver: Option<&'static dyn crate::ws2_32_api::DnsResolver>,
+    /// Hook verifikasi rantai sertifikat TLS untuk `crypt32.dll`.
+    pub crypto_verifier: Option<&'static dyn crate::crypto_wintrust_api::CryptoVerifier>,
     /// Daftar modul builtin tambahan di luar builtin inti host.
     pub extra_builtins: &'a [BuiltinRegistration],
     /// Opsi kompatibilitas generik (mode prefix, parent opt-in, dll.).
@@ -93,6 +97,8 @@ impl Default for RunnerOptions<'_> {
             trace_filter: TraceFilter::Disabled,
             thread_spawner: None,
             process_spawner: None,
+            dns_resolver: None,
+            crypto_verifier: None,
             extra_builtins: &[],
             compat_options: windows_runtime::compat_config::CompatOptions::default(),
             drive_map: None,
@@ -341,6 +347,45 @@ pub fn load_and_run_executable_with_options(
         crate::os_builtins_wave3a::BUILTIN_IPHLPAPI_HANDLE,
         crate::os_builtins_wave3a::resolve_iphlpapi_symbol,
     );
+    loader.builtins_mut().register(
+        "ws2_32.dll",
+        crate::ws2_32_api::BUILTIN_WS2_32_HANDLE,
+        crate::ws2_32_api::resolve_ws2_32_symbol,
+    );
+    loader.builtins_mut().register(
+        "crypt32.dll",
+        crate::crypto_wintrust_api::BUILTIN_CRYPT32_HANDLE,
+        crate::crypto_wintrust_api::resolve_crypt32_symbol,
+    );
+    loader.builtins_mut().register(
+        "wintrust.dll",
+        crate::crypto_wintrust_api::BUILTIN_WINTRUST_HANDLE,
+        crate::crypto_wintrust_api::resolve_wintrust_symbol,
+    );
+    loader.builtins_mut().register(
+        "winmm.dll",
+        crate::media_stubs_wave3b::BUILTIN_WINMM_HANDLE,
+        crate::media_stubs_wave3b::resolve_winmm_symbol,
+    );
+    loader.builtins_mut().register(
+        "hid.dll",
+        crate::media_stubs_wave3b::BUILTIN_HID_HANDLE,
+        crate::media_stubs_wave3b::resolve_hid_symbol,
+    );
+    loader.builtins_mut().register(
+        "imm32.dll",
+        crate::media_stubs_wave3b::BUILTIN_IMM32_HANDLE,
+        crate::media_stubs_wave3b::resolve_imm32_symbol,
+    );
+    loader.builtins_mut().register(
+        "opengl32.dll",
+        crate::media_stubs_wave3b::BUILTIN_OPENGL32_HANDLE,
+        crate::media_stubs_wave3b::resolve_opengl32_symbol,
+    );
+    crate::ws2_32_api::set_dns_resolver(options.dns_resolver);
+    crate::ws2_32_api::set_block_first_req_enabled(options.compat_options.block_first_net_req);
+    crate::crypto_wintrust_api::set_crypto_verifier(options.crypto_verifier);
+    crate::crypto_wintrust_api::set_stub_wintrust_enabled(options.compat_options.stub_wintrust);
     set_process_shutdown_in_progress(false);
     for extra in options.extra_builtins {
         loader

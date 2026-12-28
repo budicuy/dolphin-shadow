@@ -299,7 +299,7 @@ impl RuntimeState {
         self.module_loader.detach_all_modules();
     }
 
-    fn close_handle_inner(&mut self, handle: Handle) -> (i32, Option<NonNull<ThreadControlBlock>>) {
+    pub(crate) fn close_handle_inner(&mut self, handle: Handle) -> (i32, Option<NonNull<ThreadControlBlock>>) {
         if HandleTable::is_pseudo_console_handle(handle).is_some() {
             return (1, None);
         }
@@ -939,7 +939,7 @@ extern "win64" fn win64_get_process_heap() -> u64 {
     handle
 }
 
-pub(crate) extern "win64" fn win64_heap_alloc(heap: u64, flags: u32, bytes: u64) -> *mut u8 {
+pub extern "win64" fn win64_heap_alloc(heap: u64, flags: u32, bytes: u64) -> *mut u8 {
     let res = with_runtime(|state| {
         if Handle(heap) != Handle::PROCESS_HEAP_HANDLE {
             return Err(Win32Error::ERROR_INVALID_HANDLE.0);
@@ -1040,7 +1040,7 @@ extern "win64" fn win64_heap_realloc(
     ptr
 }
 
-pub(crate) extern "win64" fn win64_heap_free(heap: u64, _flags: u32, mem: *mut u8) -> i32 {
+pub extern "win64" fn win64_heap_free(heap: u64, _flags: u32, mem: *mut u8) -> i32 {
     let res = with_runtime(|state| {
         if Handle(heap) != Handle::PROCESS_HEAP_HANDLE {
             return Err(Win32Error::ERROR_INVALID_HANDLE.0);

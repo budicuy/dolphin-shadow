@@ -1100,7 +1100,21 @@ extern "win64" fn setupapi_destroy_list(_list: u64) -> i32 {
 }
 
 define_traced_stub!(setup_stub_enum_info, "setupapi.dll", "SetupDiEnumDeviceInfo", StubReturnKind::Win32Error(259));
-define_traced_stub!(setup_stub_class_a, "setupapi.dll", "SetupDiGetClassDevsA", StubReturnKind::Zero);
+extern "win64" fn setup_stub_class_a(
+    _class_guid: u64,
+    _enumerator: u64,
+    _hwnd_parent: u64,
+    _flags: u32,
+) -> u64 {
+    static SEEN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+    let _ = crate::traced_stub::log_traced_stub_once(
+        "setupapi.dll",
+        "SetupDiGetClassDevsA",
+        u64::MAX,
+        &SEEN,
+    );
+    u64::MAX
+}
 define_traced_stub!(setup_stub_inst_id_a, "setupapi.dll", "SetupDiGetDeviceInstanceIdA", StubReturnKind::Win32Error(122));
 define_traced_stub!(setup_stub_prop_a, "setupapi.dll", "SetupDiGetDeviceRegistryPropertyA", StubReturnKind::Win32Error(13));
 define_traced_stub!(setup_stub_prop_w, "setupapi.dll", "SetupDiGetDeviceRegistryPropertyW", StubReturnKind::Win32Error(13));

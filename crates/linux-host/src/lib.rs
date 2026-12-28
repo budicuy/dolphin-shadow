@@ -5,11 +5,13 @@
 
 pub mod allocator;
 pub mod crash_handler;
+pub mod crypto_wintrust_api;
 pub mod dxvk_support_api;
 pub mod filesystem;
 pub mod image_loader;
 pub mod kernel32_wave3a;
 mod kernel32_wave3a_stubs;
+pub mod media_stubs_wave3b;
 pub mod module_loader;
 pub mod msvcrt_api;
 pub mod ntsync_device;
@@ -23,6 +25,7 @@ pub mod thread_manager;
 pub mod traced_stub;
 pub mod trap_thunk;
 pub mod win64_api;
+pub mod ws2_32_api;
 
 use portable_executable::PortableExecutableError;
 
@@ -58,7 +61,19 @@ pub use thread_manager::{
     ThreadSpawner, destroy_unused_child_bootstrap, prepare_child_bootstrap,
     run_child_bootstrap_and_return,
 };
-pub use win64_api::{finalize_thread_exit_without_os_exit, set_last_error_code, trace_named_call};
+pub use win64_api::{
+    finalize_thread_exit_without_os_exit, set_last_error_code, trace_named_call, win64_heap_alloc,
+    win64_heap_free,
+};
+pub use ws2_32_api::{
+    BUILTIN_WS2_32_HANDLE, DnsAddressRecord, DnsResolver, resolve_ws2_32_symbol,
+    set_block_first_req_enabled, set_dns_resolver,
+};
+pub use crypto_wintrust_api::{
+    BUILTIN_CRYPT32_HANDLE, BUILTIN_WINTRUST_HANDLE, CryptoVerifier, load_system_ca_der_certs,
+    resolve_crypt32_symbol, resolve_wintrust_symbol, set_crypto_verifier,
+    set_stub_wintrust_enabled,
+};
 pub use windows_runtime::compat_config::{CompatOptions, PrefixMode, parse_drive_spec};
 pub use windows_runtime::path::{DriveLetter, DriveMap};
 pub use windows_runtime::symbol_registry::SymbolRegistry;
