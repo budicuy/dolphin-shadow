@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/portable-executable",
     "crates/windows-runtime",
+    "crates/linux-host",
 ]
 
 [workspace.package]

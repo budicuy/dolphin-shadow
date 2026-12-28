@@ -1,0 +1,35 @@
+// Copyright (c) budicuy by dolphin developer 2026
+//! Host runtime Linux x86-64 murni `no_std`: raw syscall, allocator `mmap`, dan `/dev/ntsync`.
+
+#![no_std]
+
+pub mod allocator;
+pub mod ntsync_device;
+pub mod syscall;
+
+use portable_executable::PortableExecutableError;
+
+pub use allocator::MmapAllocator;
+pub use ntsync_device::LinuxNtSyncDevice;
+pub use syscall::{Errno, FileDescriptor};
+
+/// HostError - Kesalahan pada lapisan host Linux x86-64.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostError {
+    /// Perangkat `/dev/ntsync` tidak tersedia atau gagal dibuka (tanpa fallback).
+    NtSyncUnavailable(Errno),
+    /// Syscall Linux mengembalikan kode error `errno`.
+    SyscallFailed(Errno),
+    /// Berkas PE32+ gagal di-parse atau divalidasi.
+    PortableExecutable(PortableExecutableError),
+    /// Kesalahan I/O atau format tingkat host.
+    IoError(&'static str),
+    /// Tabel stub trap simbol hilang meluap atau gagal dialokasikan.
+    TrapTableOverflow,
+}
+
+impl From<PortableExecutableError> for HostError {
+    fn from(value: PortableExecutableError) -> Self {
+        Self::PortableExecutable(value)
+    }
+}

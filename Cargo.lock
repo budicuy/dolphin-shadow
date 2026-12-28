@@ -3,6 +3,15 @@
 version = 4
 
 [[package]]
+name = "linux-host"
+version = "0.1.0"
+dependencies = [
+ "portable-executable",
+ "smallvec",
+ "windows-runtime",
+]
+
+[[package]]
 name = "portable-executable"
 version = "0.1.0"
 dependencies = [

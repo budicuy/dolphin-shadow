@@ -1,0 +1,704 @@
+// Copyright (c) budicuy by dolphin developer 2026
+//! Pembungkus raw syscall Linux x86-64 bebas `libc` dengan newtype domain.
+
+use core::arch::asm;
+use core::num::NonZeroUsize;
+use core::ptr::NonNull;
+use portable_executable::VirtualAddress;
+
+/// FileDescriptor - Newtype `#[repr(transparent)]` untuk file descriptor Linux.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct FileDescriptor(i32);
+
+const _: () = assert!(core::mem::size_of::<FileDescriptor>() == 4);
+
+impl FileDescriptor {
+    /// File descriptor input standar (`0`).
+    pub const STANDARD_INPUT: Self = Self(0);
+    /// File descriptor output standar (`1`).
+    pub const STANDARD_OUTPUT: Self = Self(1);
+    /// File descriptor error standar (`2`).
+    pub const STANDARD_ERROR: Self = Self(2);
+    /// Sentinel direktori kerja aktif untuk `openat` (`-100`).
+    pub const AT_FDCWD: Self = Self(-100);
+
+    /// from_raw - Membungkus nilai `i32` menjadi `FileDescriptor`.
+    ///
+    /// # Parameters
+    /// - `raw`: Nilai file descriptor mentah dari kernel.
+    ///
+    /// # Returns
+    /// Instance `FileDescriptor`.
+    ///
+    /// # Context
+    /// Fungsi `const` murni tanpa alokasi heap.
+    pub const fn from_raw(raw: i32) -> Self {
+        Self(raw)
+    }
+
+    /// as_raw - Mengembalikan nilai integer file descriptor mentah.
+    ///
+    /// # Returns
+    /// Nilai `i32` internal.
+    ///
+    /// # Context
+    /// Fungsi `const` murni tanpa alokasi heap.
+    pub const fn as_raw(self) -> i32 {
+        self.0
+    }
+}
+
+/// Errno - Newtype `#[repr(transparent)]` untuk kode error positif Linux (`-ret`).
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Errno(pub i32);
+
+const _: () = assert!(core::mem::size_of::<Errno>() == 4);
+
+impl Errno {
+    /// Berkas atau perangkat tidak ditemukan (`ENOENT`).
+    pub const ENOENT: Self = Self(2);
+    /// Izin ditolak (`EACCES`).
+    pub const EACCES: Self = Self(13);
+    /// Argumen tidak valid (`EINVAL`).
+    pub const EINVAL: Self = Self(22);
+    /// Operasi tunggu kehabisan waktu (`ETIMEDOUT`).
+    pub const ETIMEDOUT: Self = Self(110);
+}
+
+/// Proteksi halaman: tanpa akses (`PROT_NONE`).
+pub const PROT_NONE: i32 = 0x0;
+/// Proteksi halaman: baca (`PROT_READ`).
+pub const PROT_READ: i32 = 0x1;
+/// Proteksi halaman: tulis (`PROT_WRITE`).
+pub const PROT_WRITE: i32 = 0x2;
+/// Proteksi halaman: eksekusi (`PROT_EXEC`).
+pub const PROT_EXEC: i32 = 0x4;
+
+/// Flag `mmap`: pemetaan privat copy-on-write (`MAP_PRIVATE`).
+pub const MAP_PRIVATE: i32 = 0x02;
+/// Flag `mmap`: pemetaan anonim tidak berdasar berkas (`MAP_ANONYMOUS`).
+pub const MAP_ANONYMOUS: i32 = 0x20;
+/// Flag `mmap`: tempatkan tepat di hint tanpa menimpa pemetaan lama (`MAP_FIXED_NOREPLACE`).
+pub const MAP_FIXED_NOREPLACE: i32 = 0x10_0000;
+
+/// Flag `openat`: hanya baca (`O_RDONLY`).
+pub const O_RDONLY: i32 = 0;
+/// Flag `openat`: baca dan tulis (`O_RDWR`).
+pub const O_RDWR: i32 = 2;
+/// Flag `openat`: non-blocking (`O_NONBLOCK`).
+pub const O_NONBLOCK: i32 = 0x800;
+/// Flag `openat`: tutup otomatis saat `execve` (`O_CLOEXEC`).
+pub const O_CLOEXEC: i32 = 0x8_0000;
+
+/// Kode `arch_prctl`: menetapkan basis register segmen `GS` thread aktif.
+pub const ARCH_SET_GS: i32 = 0x1001;
+
+const SYS_READ: usize = 0;
+const SYS_WRITE: usize = 1;
+const SYS_CLOSE: usize = 3;
+const SYS_FSTAT: usize = 5;
+const SYS_MMAP: usize = 9;
+const SYS_MPROTECT: usize = 10;
+const SYS_MUNMAP: usize = 11;
+const SYS_IOCTL: usize = 16;
+const SYS_GETPID: usize = 39;
+const SYS_ARCH_PRCTL: usize = 158;
+const SYS_GETTID: usize = 186;
+const SYS_CLOCK_GETTIME: usize = 228;
+const SYS_EXIT_GROUP: usize = 231;
+const SYS_OPENAT: usize = 257;
+const CLOCK_MONOTONIC: i32 = 1;
+
+/// LinuxStat - Layout ABI `struct stat` Linux x86-64 (144 byte, `st_size` di offset `0x30`).
+#[repr(C)]
+struct LinuxStat {
+    st_dev: u64,
+    st_ino: u64,
+    st_nlink: u64,
+    st_mode: u32,
+    st_uid: u32,
+    st_gid: u32,
+    padding0: u32,
+    st_rdev: u64,
+    st_size: i64,
+    reserved_tail: [u64; 11],
+}
+
+const _: () = assert!(core::mem::size_of::<LinuxStat>() == 144);
+const _: () = assert!(core::mem::offset_of!(LinuxStat, st_size) == 48);
+
+/// LinuxTimespec - Layout ABI `struct timespec` Linux x86-64 (16 byte).
+#[repr(C)]
+struct LinuxTimespec {
+    tv_sec: i64,
+    tv_nsec: i64,
+}
+
+const _: () = assert!(core::mem::size_of::<LinuxTimespec>() == 16);
+
+fn decode_result(raw: isize) -> Result<usize, Errno> {
+    if (-4095..=-1).contains(&raw) {
+        let code = i32::try_from(-raw).unwrap_or(Errno::EINVAL.0);
+        Err(Errno(code))
+    } else {
+        usize::try_from(raw).map_err(|_| Errno::EINVAL)
+    }
+}
+
+/// # Safety
+/// Pemanggil bertanggung jawab atas validitas nomor syscall serta seluruh argumen register ABI.
+unsafe fn syscall1(number: usize, arg1: usize) -> isize {
+    let ret: isize;
+    // SAFETY: Instruksi `syscall` Linux x86-64 memakai `rax` sebagai nomor & return value,
+    // `rdi` sebagai argumen pertama, serta merusak `rcx` dan `r11`.
+    unsafe {
+        asm!(
+            "syscall",
+            inlateout("rax") number => ret,
+            in("rdi") arg1,
+            out("rcx") _,
+            out("r11") _,
+            options(nostack),
+        );
+    }
+    ret
+}
+
+/// # Safety
+/// Pemanggil bertanggung jawab atas validitas nomor syscall serta seluruh argumen register ABI.
+unsafe fn syscall2(number: usize, arg1: usize, arg2: usize) -> isize {
+    let ret: isize;
+    // SAFETY: Mengikuti ABI `syscall` Linux x86-64 (`rdi`, `rsi`; clobber `rcx`, `r11`).
+    unsafe {
+        asm!(
+            "syscall",
+            inlateout("rax") number => ret,
+            in("rdi") arg1,
+            in("rsi") arg2,
+            out("rcx") _,
+            out("r11") _,
+            options(nostack),
+        );
+    }
+    ret
+}
+
+/// # Safety
+/// Pemanggil bertanggung jawab atas validitas nomor syscall serta seluruh argumen register ABI.
+unsafe fn syscall3(number: usize, arg1: usize, arg2: usize, arg3: usize) -> isize {
+    let ret: isize;
+    // SAFETY: Mengikuti ABI `syscall` Linux x86-64 (`rdi`, `rsi`, `rdx`; clobber `rcx`, `r11`).
+    unsafe {
+        asm!(
+            "syscall",
+            inlateout("rax") number => ret,
+            in("rdi") arg1,
+            in("rsi") arg2,
+            in("rdx") arg3,
+            out("rcx") _,
+            out("r11") _,
+            options(nostack),
+        );
+    }
+    ret
+}
+
+/// # Safety
+/// Pemanggil bertanggung jawab atas validitas nomor syscall serta seluruh argumen register ABI.
+unsafe fn syscall4(number: usize, arg1: usize, arg2: usize, arg3: usize, arg4: usize) -> isize {
+    let ret: isize;
+    // SAFETY: Mengikuti ABI `syscall` Linux x86-64 (`rdi`, `rsi`, `rdx`, `r10`; clobber `rcx`, `r11`).
+    unsafe {
+        asm!(
+            "syscall",
+            inlateout("rax") number => ret,
+            in("rdi") arg1,
+            in("rsi") arg2,
+            in("rdx") arg3,
+            in("r10") arg4,
+            out("rcx") _,
+            out("r11") _,
+            options(nostack),
+        );
+    }
+    ret
+}
+
+/// # Safety
+/// Pemanggil bertanggung jawab atas validitas nomor syscall serta seluruh argumen register ABI.
+unsafe fn syscall6(
+    number: usize,
+    arg1: usize,
+    arg2: usize,
+    arg3: usize,
+    arg4: usize,
+    arg5: usize,
+    arg6: usize,
+) -> isize {
+    let ret: isize;
+    // SAFETY: Mengikuti ABI `syscall` Linux x86-64 (`rdi`, `rsi`, `rdx`, `r10`, `r8`, `r9`; clobber `rcx`, `r11`).
+    unsafe {
+        asm!(
+            "syscall",
+            inlateout("rax") number => ret,
+            in("rdi") arg1,
+            in("rsi") arg2,
+            in("rdx") arg3,
+            in("r10") arg4,
+            in("r8") arg5,
+            in("r9") arg6,
+            out("rcx") _,
+            out("r11") _,
+            options(nostack),
+        );
+    }
+    ret
+}
+
+/// sys_read - Membaca byte dari `fd` ke dalam `buf`.
+///
+/// # Parameters
+/// - `fd`: File descriptor sumber.
+/// - `buf`: Buffer tujuan.
+///
+/// # Returns
+/// Jumlah byte yang terbaca.
+///
+/// # Errors
+/// Mengembalikan `Errno` jika kernel menolak pembacaan.
+///
+/// # Context
+/// Syscall Linux x86-64 `read` (`SYS_READ`).
+pub fn sys_read(fd: FileDescriptor, buf: &mut [u8]) -> Result<usize, Errno> {
+    // SAFETY: `buf.as_mut_ptr()` valid dan writable sepanjang `buf.len()` byte.
+    let raw = unsafe {
+        syscall3(
+            SYS_READ,
+            usize::from_ne_bytes(i64::from(fd.as_raw()).to_ne_bytes()),
+            buf.as_mut_ptr().addr(),
+            buf.len(),
+        )
+    };
+    decode_result(raw)
+}
+
+/// sys_write - Menulis byte dari `buf` ke dalam `fd`.
+///
+/// # Parameters
+/// - `fd`: File descriptor tujuan.
+/// - `buf`: Slice byte yang akan ditulis.
+///
+/// # Returns
+/// Jumlah byte yang berhasil ditulis.
+///
+/// # Errors
+/// Mengembalikan `Errno` jika kernel menolak penulisan.
+///
+/// # Context
+/// Syscall Linux x86-64 `write` (`SYS_WRITE`).
+pub fn sys_write(fd: FileDescriptor, buf: &[u8]) -> Result<usize, Errno> {
+    // SAFETY: `buf.as_ptr()` valid dan readable sepanjang `buf.len()` byte.
+    let raw = unsafe {
+        syscall3(
+            SYS_WRITE,
+            usize::from_ne_bytes(i64::from(fd.as_raw()).to_ne_bytes()),
+            buf.as_ptr().addr(),
+            buf.len(),
+        )
+    };
+    decode_result(raw)
+}
+
+/// sys_openat - Membuka berkas atau perangkat berdasarkan path null-terminated.
+///
+/// # Parameters
+/// - `dirfd`: Direktori basis (`FileDescriptor::AT_FDCWD` untuk path relatif cwd/absolut).
+/// - `path_nul`: Slice path yang wajib berakhir dengan byte `\0`.
+/// - `flags`: Bitmask `O_*`.
+/// - `mode`: Permission bit ketika `O_CREAT` digunakan.
+///
+/// # Returns
+/// `FileDescriptor` yang baru dibuka.
+///
+/// # Errors
+/// Mengembalikan `Errno::EINVAL` bila `path_nul` tidak diakhiri `\0`, atau `Errno` kernel.
+///
+/// # Context
+/// Syscall Linux x86-64 `openat` (`SYS_OPENAT`).
+pub fn sys_openat(
+    dirfd: FileDescriptor,
+    path_nul: &[u8],
+    flags: i32,
+    mode: u32,
+) -> Result<FileDescriptor, Errno> {
+    if path_nul.last() != Some(&0) {
+        return Err(Errno::EINVAL);
+    }
+    // SAFETY: `path_nul` dijamin tidak kosong dan diakhiri byte null.
+    let raw = unsafe {
+        syscall4(
+            SYS_OPENAT,
+            usize::from_ne_bytes(i64::from(dirfd.as_raw()).to_ne_bytes()),
+            path_nul.as_ptr().addr(),
+            usize::from_ne_bytes(i64::from(flags).to_ne_bytes()),
+            usize::try_from(mode).unwrap_or(0),
+        )
+    };
+    let fd_usize = decode_result(raw)?;
+    let fd_i32 = i32::try_from(fd_usize).map_err(|_| Errno::EINVAL)?;
+    Ok(FileDescriptor::from_raw(fd_i32))
+}
+
+/// sys_close - Menutup file descriptor kernel.
+///
+/// # Parameters
+/// - `fd`: File descriptor yang akan ditutup.
+///
+/// # Returns
+/// `Ok(())` jika penutupan berhasil.
+///
+/// # Errors
+/// Mengembalikan `Errno` jika fd tidak valid atau gagal ditutup.
+///
+/// # Context
+/// Syscall Linux x86-64 `close` (`SYS_CLOSE`).
+pub fn sys_close(fd: FileDescriptor) -> Result<(), Errno> {
+    // SAFETY: `close` hanya menerima integer file descriptor.
+    let raw = unsafe {
+        syscall1(
+            SYS_CLOSE,
+            usize::from_ne_bytes(i64::from(fd.as_raw()).to_ne_bytes()),
+        )
+    };
+    decode_result(raw).map(|_| ())
+}
+
+/// sys_fstat_size - Membaca ukuran byte berkas terbuka melalui `fstat`.
+///
+/// # Parameters
+/// - `fd`: File descriptor berkas reguler.
+///
+/// # Returns
+/// Ukuran berkas dalam `u64`.
+///
+/// # Errors
+/// Mengembalikan `Errno` bila syscall gagal atau ukuran negatif.
+///
+/// # Context
+/// Syscall Linux x86-64 `fstat` (`SYS_FSTAT`) memakai struct `LinuxStat` 144 byte.
+pub fn sys_fstat_size(fd: FileDescriptor) -> Result<u64, Errno> {
+    let mut stat = LinuxStat {
+        st_dev: 0,
+        st_ino: 0,
+        st_nlink: 0,
+        st_mode: 0,
+        st_uid: 0,
+        st_gid: 0,
+        padding0: 0,
+        st_rdev: 0,
+        st_size: 0,
+        reserved_tail: [0; 11],
+    };
+    // SAFETY: `stat` terinisialisasi penuh dan berukuran tepat 144 byte sesuai ABI x86-64.
+    let raw = unsafe {
+        syscall2(
+            SYS_FSTAT,
+            usize::from_ne_bytes(i64::from(fd.as_raw()).to_ne_bytes()),
+            core::ptr::from_mut(&mut stat).addr(),
+        )
+    };
+    decode_result(raw)?;
+    u64::try_from(stat.st_size).map_err(|_| Errno::EINVAL)
+}
+
+/// sys_mmap - Memetakan region memori virtual anonim atau berbasis berkas.
+///
+/// # Parameters
+/// - `hint`: Alamat virtual preferensi opsional.
+/// - `len`: Ukuran pemetaan non-nol dalam byte.
+/// - `prot`: Bitmask `PROT_*`.
+/// - `flags`: Bitmask `MAP_*`.
+/// - `fd`: File descriptor opsional (`None` diterjemahkan ke `-1`).
+/// - `offset`: Offset berkas dalam byte.
+///
+/// # Returns
+/// `NonNull<u8>` menunjuk awal pemetaan baru.
+///
+/// # Errors
+/// Mengembalikan `Errno` bila kernel menolak pemetaan.
+///
+/// # Context
+/// Syscall Linux x86-64 `mmap` (`SYS_MMAP`).
+pub fn sys_mmap(
+    hint: Option<VirtualAddress>,
+    len: NonZeroUsize,
+    prot: i32,
+    flags: i32,
+    fd: Option<FileDescriptor>,
+    offset: i64,
+) -> Result<NonNull<u8>, Errno> {
+    let hint_arg = match hint {
+        Some(address) => usize::try_from(address.as_u64()).map_err(|_| Errno::EINVAL)?,
+        None => 0,
+    };
+    let fd_raw = match fd {
+        Some(descriptor) => descriptor.as_raw(),
+        None => -1,
+    };
+    // SAFETY: Argumen `mmap` divalidasi oleh kernel; pointer hasil dicek non-null & bebas errno.
+    let raw = unsafe {
+        syscall6(
+            SYS_MMAP,
+            hint_arg,
+            len.get(),
+            usize::from_ne_bytes(i64::from(prot).to_ne_bytes()),
+            usize::from_ne_bytes(i64::from(flags).to_ne_bytes()),
+            usize::from_ne_bytes(i64::from(fd_raw).to_ne_bytes()),
+            usize::from_ne_bytes(offset.to_ne_bytes()),
+        )
+    };
+    let addr = decode_result(raw)?;
+    let ptr = core::ptr::with_exposed_provenance_mut::<u8>(addr);
+    NonNull::new(ptr).ok_or(Errno::EINVAL)
+}
+
+/// sys_mprotect - Mengubah proteksi memori (`PROT_*`) untuk rentang terpetakan.
+///
+/// # Parameters
+/// - `addr`: Pointer basis region yang selaras halaman.
+/// - `len`: Ukuran region non-nol.
+/// - `prot`: Bitmask `PROT_*` baru.
+///
+/// # Returns
+/// `Ok(())` bila proteksi berhasil diubah.
+///
+/// # Errors
+/// Mengembalikan `Errno` jika alignment/alamat tidak valid.
+///
+/// # Context
+/// Syscall Linux x86-64 `mprotect` (`SYS_MPROTECT`).
+pub fn sys_mprotect(addr: NonNull<u8>, len: NonZeroUsize, prot: i32) -> Result<(), Errno> {
+    // SAFETY: Pemanggil menjamin rentang `(addr, len)` berasal dari pemetaan valid.
+    let raw = unsafe {
+        syscall3(
+            SYS_MPROTECT,
+            addr.as_ptr().addr(),
+            len.get(),
+            usize::from_ne_bytes(i64::from(prot).to_ne_bytes()),
+        )
+    };
+    decode_result(raw).map(|_| ())
+}
+
+/// sys_munmap - Melepaskan region memori virtual terpetakan.
+///
+/// # Parameters
+/// - `addr`: Pointer basis region yang akan dilepas.
+/// - `len`: Ukuran region non-nol.
+///
+/// # Returns
+/// `Ok(())` bila pelepasan berhasil.
+///
+/// # Errors
+/// Mengembalikan `Errno` bila kernel gagal melepas pemetaan.
+///
+/// # Context
+/// Syscall Linux x86-64 `munmap` (`SYS_MUNMAP`).
+pub fn sys_munmap(addr: NonNull<u8>, len: NonZeroUsize) -> Result<(), Errno> {
+    // SAFETY: Pemanggil menjamin tidak ada lagi referensi hidup ke `(addr, len)`.
+    let raw = unsafe { syscall2(SYS_MUNMAP, addr.as_ptr().addr(), len.get()) };
+    decode_result(raw).map(|_| ())
+}
+
+/// sys_ioctl - Mengirim permintaan `ioctl` ke perangkat kernel (mis. `/dev/ntsync`).
+///
+/// # Parameters
+/// - `fd`: File descriptor perangkat atau objek NTSync.
+/// - `request`: Kode request `ioctl` 64-bit.
+/// - `arg`: Pointer struct argumen sesuai spesifikasi kernel.
+///
+/// # Returns
+/// Nilai kembalian positif/nol dari kernel sebagai `u64`.
+///
+/// # Errors
+/// Mengembalikan `Errno` bila `ioctl` gagal.
+///
+/// # Context
+/// Syscall Linux x86-64 `ioctl` (`SYS_IOCTL`).
+pub fn sys_ioctl(fd: FileDescriptor, request: u64, arg: *mut u8) -> Result<u64, Errno> {
+    let req = usize::try_from(request).map_err(|_| Errno::EINVAL)?;
+    // SAFETY: Pemanggil menjamin `arg` valid sesuai kontrak `request` kernel.
+    let raw = unsafe {
+        syscall3(
+            SYS_IOCTL,
+            usize::from_ne_bytes(i64::from(fd.as_raw()).to_ne_bytes()),
+            req,
+            arg.addr(),
+        )
+    };
+    let ok = decode_result(raw)?;
+    u64::try_from(ok).map_err(|_| Errno::EINVAL)
+}
+
+/// sys_arch_prctl - Mengatur parameter arsitektur thread (mis. `ARCH_SET_GS`).
+///
+/// # Parameters
+/// - `code`: Kode operasi `arch_prctl`.
+/// - `addr`: Nilai alamat basis 64-bit.
+///
+/// # Returns
+/// `Ok(())` bila berhasil.
+///
+/// # Errors
+/// Mengembalikan `Errno` bila kernel menolak nilai register.
+///
+/// # Context
+/// Syscall Linux x86-64 `arch_prctl` (`SYS_ARCH_PRCTL`).
+pub fn sys_arch_prctl(code: i32, addr: u64) -> Result<(), Errno> {
+    let addr_usize = usize::try_from(addr).map_err(|_| Errno::EINVAL)?;
+    // SAFETY: Pemanggil menjamin `addr` menunjuk TEB valid selama `GS` digunakan.
+    let raw = unsafe {
+        syscall2(
+            SYS_ARCH_PRCTL,
+            usize::from_ne_bytes(i64::from(code).to_ne_bytes()),
+            addr_usize,
+        )
+    };
+    decode_result(raw).map(|_| ())
+}
+
+/// sys_clock_gettime_monotonic_ns - Membaca waktu monotonik kernel dalam nanodetik.
+///
+/// # Returns
+/// Timestamp monotonik `u64` dalam nanodetik.
+///
+/// # Errors
+/// Mengembalikan `Errno` bila syscall gagal atau timestamp negatif.
+///
+/// # Context
+/// Syscall Linux x86-64 `clock_gettime(CLOCK_MONOTONIC, ...)`.
+pub fn sys_clock_gettime_monotonic_ns() -> Result<u64, Errno> {
+    let mut ts = LinuxTimespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `ts` dialokasikan di stack dan writable sepanjang 16 byte.
+    let raw = unsafe {
+        syscall2(
+            SYS_CLOCK_GETTIME,
+            usize::from_ne_bytes(i64::from(CLOCK_MONOTONIC).to_ne_bytes()),
+            core::ptr::from_mut(&mut ts).addr(),
+        )
+    };
+    decode_result(raw)?;
+    let secs = u64::try_from(ts.tv_sec).map_err(|_| Errno::EINVAL)?;
+    let nsecs = u64::try_from(ts.tv_nsec).map_err(|_| Errno::EINVAL)?;
+    secs.checked_mul(1_000_000_000)
+        .and_then(|ns| ns.checked_add(nsecs))
+        .ok_or(Errno::EINVAL)
+}
+
+/// sys_getpid - Mengembalikan Process ID Linux saat ini sebagai `u32`.
+///
+/// # Returns
+/// PID proses aktif.
+///
+/// # Context
+/// Syscall Linux x86-64 `getpid` (`SYS_GETPID`).
+pub fn sys_getpid() -> u32 {
+    // SAFETY: `getpid` tidak mengambil pointer dan selalu berhasil di Linux.
+    let raw = unsafe { syscall1(SYS_GETPID, 0) };
+    u32::try_from(raw).unwrap_or(0)
+}
+
+/// sys_gettid - Mengembalikan Thread ID Linux saat ini sebagai `u32`.
+///
+/// # Returns
+/// TID thread aktif.
+///
+/// # Context
+/// Syscall Linux x86-64 `gettid` (`SYS_GETTID`).
+pub fn sys_gettid() -> u32 {
+    // SAFETY: `gettid` tidak mengambil pointer dan selalu berhasil di Linux.
+    let raw = unsafe { syscall1(SYS_GETTID, 0) };
+    u32::try_from(raw).unwrap_or(0)
+}
+
+/// sys_exit_group - Mengakhiri seluruh thread proses dengan exit code `code`.
+///
+/// # Parameters
+/// - `code`: Exit code proses Linux.
+///
+/// # Context
+/// Syscall Linux x86-64 `exit_group` (`SYS_EXIT_GROUP`); tidak pernah kembali.
+pub fn sys_exit_group(code: i32) -> ! {
+    // SAFETY: `exit_group` segera mengakhiri proses dan tidak pernah kembali.
+    let _ = unsafe {
+        syscall1(
+            SYS_EXIT_GROUP,
+            usize::from_ne_bytes(i64::from(code).to_ne_bytes()),
+        )
+    };
+    loop {
+        core::hint::spin_loop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn syscall_clock_pid_tid_and_mmap_round_trip_succeed() {
+        let first_ns = match sys_clock_gettime_monotonic_ns() {
+            Ok(ns) => ns,
+            Err(err) => panic!("expected monotonic clock read, got: {err:?}"),
+        };
+        let second_ns = match sys_clock_gettime_monotonic_ns() {
+            Ok(ns) => ns,
+            Err(err) => panic!("expected second monotonic clock read, got: {err:?}"),
+        };
+        assert!(first_ns > 0);
+        assert!(second_ns >= first_ns);
+        assert!(sys_getpid() > 0);
+        assert!(sys_gettid() > 0);
+
+        let Some(page_len) = NonZeroUsize::new(4096) else {
+            panic!("constant 4096 must be non-zero");
+        };
+        let mapped = match sys_mmap(
+            None,
+            page_len,
+            PROT_READ | PROT_WRITE,
+            MAP_PRIVATE | MAP_ANONYMOUS,
+            None,
+            0,
+        ) {
+            Ok(ptr) => ptr,
+            Err(err) => panic!("expected mmap success, got: {err:?}"),
+        };
+
+        // SAFETY: `mapped` baru dipetakan dengan `PROT_READ | PROT_WRITE` sepanjang 4096 byte.
+        unsafe {
+            mapped.as_ptr().write(0x5A);
+            assert_eq!(mapped.as_ptr().read(), 0x5A);
+        }
+        assert_eq!(sys_mprotect(mapped, page_len, PROT_READ), Ok(()));
+        assert_eq!(sys_munmap(mapped, page_len), Ok(()));
+    }
+
+    #[test]
+    fn syscall_openat_nonexistent_path_returns_enoent() {
+        assert_eq!(
+            sys_openat(
+                FileDescriptor::AT_FDCWD,
+                b"/nonexistent_win64_test_path\0",
+                O_RDONLY,
+                0
+            ),
+            Err(Errno::ENOENT)
+        );
+    }
+}
