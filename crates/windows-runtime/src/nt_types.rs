@@ -133,6 +133,27 @@ pub struct ThreadObjectId(pub u32);
 
 const _: () = assert!(core::mem::size_of::<ThreadObjectId>() == 4);
 
+/// ProcessObjectId - Identifikator slot objek proses anak pada `ProcessManager`.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ProcessObjectId(pub u32);
+
+const _: () = assert!(core::mem::size_of::<ProcessObjectId>() == 4);
+
+/// FindSearchId - Identifikator slot pencarian direktori `FindFirstFile*`.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct FindSearchId(pub u32);
+
+const _: () = assert!(core::mem::size_of::<FindSearchId>() == 4);
+
+/// FileMappingId - Identifikator slot pemetaan berkas `CreateFileMapping*`.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct FileMappingId(pub u32);
+
+const _: () = assert!(core::mem::size_of::<FileMappingId>() == 4);
+
 /// WaitMode - Mode tunggu untuk `WaitForMultipleObjects` (pengganti parameter `bool`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WaitMode {

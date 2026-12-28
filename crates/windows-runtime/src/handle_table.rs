@@ -3,7 +3,9 @@
 
 use smallvec::SmallVec;
 
-use crate::nt_types::{FileDescriptorRaw, Handle, ThreadObjectId};
+use crate::nt_types::{
+    FileDescriptorRaw, FileMappingId, FindSearchId, Handle, ProcessObjectId, ThreadObjectId,
+};
 use crate::ntsync::NtSyncObjectId;
 
 /// ConsoleStreamKind - Jenis aliran standar konsol.
@@ -32,6 +34,12 @@ pub enum HandleEntry {
     Thread(ThreadObjectId),
     /// Berkas reguler yang dibuka lewat `CreateFileA/W`.
     File(FileDescriptorRaw),
+    /// Proses anak yang diluncurkan lewat `CreateProcessW`.
+    ChildProcess(ProcessObjectId),
+    /// Sesi enumerasi direktori `FindFirstFile*`.
+    FindSearch(FindSearchId),
+    /// Objek pemetaan berkas `CreateFileMapping*`.
+    FileMapping(FileMappingId),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -352,5 +360,32 @@ mod tests {
         assert_eq!(table.remove(h_mutex), Some(mutex_entry));
         assert_eq!(table.remove(h_sem), Some(sem_entry));
         assert_eq!(table.remove(h_thread), Some(thread_entry));
+    }
+
+    #[test]
+    fn handle_table_child_process_find_search_and_mapping_lifecycle_succeeds() {
+        let mut table = HandleTable::new();
+        let proc_entry = HandleEntry::ChildProcess(ProcessObjectId(1));
+        let find_entry = HandleEntry::FindSearch(FindSearchId(2));
+        let map_entry = HandleEntry::FileMapping(FileMappingId(3));
+
+        let Some(h_proc) = table.insert(proc_entry) else {
+            panic!("expected process handle");
+        };
+        let Some(h_find) = table.insert(find_entry) else {
+            panic!("expected find search handle");
+        };
+        let Some(h_map) = table.insert(map_entry) else {
+            panic!("expected mapping handle");
+        };
+
+        assert_eq!(table.get(h_proc), Some(proc_entry));
+        assert_eq!(table.get(h_find), Some(find_entry));
+        assert_eq!(table.get(h_map), Some(map_entry));
+        assert_eq!(table.remove(h_proc), Some(proc_entry));
+        assert_eq!(table.remove(h_proc), None);
+        assert_eq!(table.get(h_proc), None);
+        assert_eq!(table.remove(h_find), Some(find_entry));
+        assert_eq!(table.remove(h_map), Some(map_entry));
     }
 }

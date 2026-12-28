@@ -1,0 +1,122 @@
+// Copyright (c) budicuy by dolphin developer 2026
+//! Opsi kompatibilitas generik (`PrefixMode`, `CompatOptions`, parser `--drive`).
+
+use smallvec::SmallVec;
+
+use crate::path::DriveLetter;
+
+/// PrefixMode - Mode tata letak prefix filesystem Windows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PrefixMode {
+    /// Mode legacy M1/M2: `C:\` langsung menunjuk direktori executable tanpa efek samping disk.
+    #[default]
+    FlatLegacy,
+    /// Mode prefix tipis: `C:\` menunjuk `<prefix>/drive_c/` dengan `Fonts/`, `AppData/`, dan `dxvk_cache/`.
+    ThinPrefix,
+}
+
+/// CompatConfigError - Kesalahan validasi argumen pemetaan drive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompatConfigError {
+    /// Format tidak mengikuti `<HURUF>=<PATH_LINUX>`.
+    InvalidFormat,
+    /// Huruf drive `Z:` dilarang dipetakan agar root Linux tidak bocor ke guest.
+    ForbiddenDriveZ,
+    /// Huruf drive `C:` sudah direservasi untuk root prefix.
+    ReservedDriveC,
+    /// Path tujuan pemetaan drive kosong.
+    EmptyDrivePath,
+    /// Huruf drive bukan karakter alfabet ASCII.
+    InvalidDriveLetter,
+}
+
+/// CompatOptions - Kumpulan flag opt-in kompatibilitas generik (nol hardcode nama game).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CompatOptions {
+    /// Mode tata letak prefix (`FlatLegacy` atau `ThinPrefix`).
+    pub prefix_mode: PrefixMode,
+    /// Nama proses induk sintetis opsional (mis. `steam.exe`) untuk snapshot proses.
+    pub parent_process_name: Option<SmallVec<[u8; 64]>>,
+    /// Menolak `connect`/`send` TCP non-loopback pertama dengan `WSAECONNREFUSED`.
+    pub block_first_net_req: bool,
+    /// Mengaktifkan stub katalog `wintrust.dll` untuk `CryptCATAdmin*`.
+    pub stub_wintrust: bool,
+}
+
+impl CompatOptions {
+    /// parent_process_str - Mengembalikan nama proses induk sintetis bila dikonfigurasi.
+    ///
+    /// # Returns
+    /// `Some(&str)` nama proses induk ASCII/UTF-8, atau `None` jika nonaktif.
+    ///
+    /// # Context
+    /// Fungsi `no_std` murni tanpa alokasi heap.
+    pub fn parent_process_str(&self) -> Option<&str> {
+        self.parent_process_name
+            .as_ref()
+            .and_then(|bytes| core::str::from_utf8(bytes).ok())
+    }
+}
+
+/// parse_drive_spec - Mem-parse spesifikasi `<HURUF>=<PATH_LINUX>` untuk opsi `--drive`.
+///
+/// # Parameters
+/// - `spec`: String argumen CLI (mis. `"D=/mnt/game"`).
+///
+/// # Returns
+/// Pasangan `(DriveLetter, &[u8])` bila huruf drive `'A'..='Y'` selain `'C'` dan path non-kosong.
+///
+/// # Errors
+/// Mengembalikan varian `CompatConfigError` untuk format tidak valid, drive `Z:`, drive `C:`, atau path kosong.
+///
+/// # Context
+/// Fungsi `no_std` murni tanpa alokasi heap.
+pub fn parse_drive_spec(spec: &str) -> Result<(DriveLetter, &[u8]), CompatConfigError> {
+    let (lhs, rhs) = spec.split_once('=').ok_or(CompatConfigError::InvalidFormat)?;
+    if lhs.len() != 1 {
+        return Err(CompatConfigError::InvalidDriveLetter);
+    }
+    let ch = lhs.as_bytes()[0].to_ascii_uppercase();
+    if ch == b'Z' {
+        return Err(CompatConfigError::ForbiddenDriveZ);
+    }
+    if ch == b'C' {
+        return Err(CompatConfigError::ReservedDriveC);
+    }
+    let letter = DriveLetter::new(ch).map_err(|_| CompatConfigError::InvalidDriveLetter)?;
+    if rhs.is_empty() {
+        return Err(CompatConfigError::EmptyDrivePath);
+    }
+    Ok((letter, rhs.as_bytes()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compat_config_parse_drive_spec_accepts_non_z_and_rejects_z_or_empty() {
+        let (letter, path) = match parse_drive_spec("D=/mnt/game") {
+            Ok(parsed) => parsed,
+            Err(err) => panic!("expected valid drive spec: {err:?}"),
+        };
+        assert_eq!(letter.as_upper_ascii(), b'D');
+        assert_eq!(path, b"/mnt/game");
+        assert_eq!(
+            parse_drive_spec("Z=/"),
+            Err(CompatConfigError::ForbiddenDriveZ)
+        );
+        assert_eq!(
+            parse_drive_spec("z=/tmp"),
+            Err(CompatConfigError::ForbiddenDriveZ)
+        );
+        assert_eq!(
+            parse_drive_spec("D="),
+            Err(CompatConfigError::EmptyDrivePath)
+        );
+        assert_eq!(
+            parse_drive_spec("C=/tmp"),
+            Err(CompatConfigError::ReservedDriveC)
+        );
+    }
+}

@@ -258,6 +258,31 @@ impl ModuleTable {
 /// Fungsi resolver simbol untuk modul virtual/builtin milik host.
 pub type BuiltinSymbolResolver = fn(lookup: SymbolLookup<'_>) -> Option<VirtualAddress>;
 
+/// BuiltinPriority - Kebijakan prioritas modul builtin terhadap DLL di disk.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BuiltinPriority {
+    /// Modul builtin selalu memprioritaskan implementasi host di atas berkas `.dll` disk.
+    #[default]
+    OverrideDisk,
+}
+
+/// extract_module_basename - Mengekstrak nama berkas modul dari path Windows maupun Unix.
+///
+/// # Parameters
+/// - `raw_name`: Nama DLL polos atau path lengkap (`D:\...\vulkan-1.dll`).
+///
+/// # Returns
+/// Irisan `&str` setelah separator `\` atau `/` terakhir.
+///
+/// # Context
+/// Fungsi `no_std` murni tanpa alokasi heap; mencegah file decoy di folder game membajak builtin.
+pub fn extract_module_basename(raw_name: &str) -> &str {
+    match raw_name.rfind(['\\', '/']) {
+        Some(pos) => raw_name.get(pos + 1..).unwrap_or(raw_name),
+        None => raw_name,
+    }
+}
+
 /// BuiltinModuleEntry - Satu definisi modul virtual milik host (mis. `kernel32.dll`, `vulkan-1.dll`).
 #[derive(Clone, Debug)]
 pub struct BuiltinModuleEntry {
@@ -267,6 +292,8 @@ pub struct BuiltinModuleEntry {
     pub handle: ModuleHandle,
     /// Callback resolusi simbol `GetProcAddress`.
     pub resolver: BuiltinSymbolResolver,
+    /// Kebijakan prioritas terhadap DLL di disk.
+    pub priority: BuiltinPriority,
 }
 
 /// BuiltinModuleRegistry - Hook registrasi modul virtual/builtin sebelum pencarian `.dll` di disk.
@@ -313,7 +340,23 @@ impl BuiltinModuleRegistry {
             canonical_name,
             handle,
             resolver,
+            priority: BuiltinPriority::OverrideDisk,
         });
+    }
+
+    /// find_by_path_or_name - Mengekstrak basename lalu mencari modul builtin case-insensitive.
+    ///
+    /// # Parameters
+    /// - `name_or_path`: Nama modul atau path penuh Windows/Unix.
+    ///
+    /// # Returns
+    /// `Some(&BuiltinModuleEntry)` bila basename cocok dengan modul builtin terdaftar.
+    ///
+    /// # Context
+    /// Fungsi `no_std` murni tanpa alokasi heap.
+    pub fn find_by_path_or_name(&self, name_or_path: &str) -> Option<&BuiltinModuleEntry> {
+        let basename = extract_module_basename(name_or_path);
+        self.find(basename)
     }
 
     /// find - Mencari modul builtin secara case-insensitive berdasarkan nama.
@@ -436,6 +479,29 @@ mod tests {
         assert_eq!(
             registry.resolve_symbol(handle, SymbolLookup::Name("Unknown")),
             None
+        );
+    }
+
+    #[test]
+    fn builtin_module_registry_extracts_basename_from_full_windows_and_unix_paths() {
+        assert_eq!(
+            extract_module_basename(r"D:\HSR\StarRail_Data\Plugins\x86_64\vulkan-1.dll"),
+            "vulkan-1.dll"
+        );
+        assert_eq!(
+            extract_module_basename("/tmp/pfx/drive_c/windows/system32/VULKAN-1.DLL"),
+            "VULKAN-1.DLL"
+        );
+        assert_eq!(extract_module_basename("kernel32.dll"), "kernel32.dll");
+
+        let mut registry = BuiltinModuleRegistry::new();
+        let handle = ModuleHandle(0xFFFF_0000_0000_0008);
+        registry.register("vulkan-1.dll", handle, sample_resolver);
+        assert_eq!(
+            registry
+                .find_by_path_or_name(r"D:\HSR\StarRail_Data\Plugins\x86_64\VULKAN-1.DLL")
+                .map(|entry| (entry.handle, entry.priority)),
+            Some((handle, BuiltinPriority::OverrideDisk))
         );
     }
 }

@@ -318,6 +318,9 @@ impl RuntimeState {
                 Ok(()) => (1, None),
                 Err(_) => (0, None),
             },
+            HandleEntry::ChildProcess(_)
+            | HandleEntry::FindSearch(_)
+            | HandleEntry::FileMapping(_) => (1, None),
         }
     }
 }
@@ -340,7 +343,10 @@ impl Drop for RuntimeState {
                         thread_refs.push(cb);
                     }
                 }
-                HandleEntry::ConsoleStream(_) => {}
+                HandleEntry::ConsoleStream(_)
+                | HandleEntry::ChildProcess(_)
+                | HandleEntry::FindSearch(_)
+                | HandleEntry::FileMapping(_) => {}
             }
         }
         // Tunggu seluruh worker keluar sebelum melepas referensi handle, stack, dan mapped PE code!
@@ -1427,7 +1433,11 @@ fn resolve_waitable_ntsync(state: &RuntimeState, handle: Handle) -> Option<NtSyn
             // SAFETY: `cb` hidup di bawah referensi `ThreadManager`.
             Some(unsafe { cb.as_ref().done_event() })
         }
-        HandleEntry::ConsoleStream(_) | HandleEntry::File(_) => None,
+        HandleEntry::ConsoleStream(_)
+        | HandleEntry::File(_)
+        | HandleEntry::ChildProcess(_)
+        | HandleEntry::FindSearch(_)
+        | HandleEntry::FileMapping(_) => None,
     }
 }
 
@@ -2666,6 +2676,9 @@ fn duplicate_handle_inner(state: &mut RuntimeState, source: Handle) -> Option<Ha
             unsafe { cb.as_ref().retain() };
             HandleEntry::Thread(obj_id)
         }
+        HandleEntry::ChildProcess(_)
+        | HandleEntry::FindSearch(_)
+        | HandleEntry::FileMapping(_) => return None,
     };
     state.handles.insert(duplicated)
 }

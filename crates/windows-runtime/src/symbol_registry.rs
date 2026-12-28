@@ -525,6 +525,23 @@ pub enum SymbolId {
     D3DKMTShareObjects,
     /// Menghapus device context GDI.
     DeleteDC,
+    /// Simbol bernama tambahan Milestone 3 Wave 3A (berindeks ke `WAVE_THREE_A_EXTRA_SYMBOLS`).
+    WaveThreeA(u16),
+    /// Simbol ordinal tambahan Milestone 3 Wave 3A (berindeks ke `WAVE_THREE_A_ORDINALS`).
+    WaveThreeAOrdinal(u16),
+}
+
+/// OrdinalSymbolEntry - Satu entri tabel simbol yang diimpor berdasarkan ordinal 16-bit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OrdinalSymbolEntry {
+    /// Identifikator enumerasi simbol.
+    pub id: SymbolId,
+    /// Nama pustaka kanonis lowercase (mis. `"wldap32.dll"`).
+    pub library: &'static str,
+    /// Nomor ordinal 16-bit sesuai tabel ekspor Windows.
+    pub ordinal: u16,
+    /// Nama kanonis deskriptif untuk log diagnostik.
+    pub canonical_name: &'static str,
 }
 
 /// SymbolEntry - Satu entri tabel simbol yang sudah tersedia pada runtime host.
@@ -1161,10 +1178,38 @@ const fn build_wave_two_b_symbols() -> [SymbolEntry; 241] {
 /// WAVE_TWO_B_SYMBOLS - Daftar statis seluruh 241 simbol Milestone 0 + Wave 1 + Wave 2A + Wave 2B.
 pub const WAVE_TWO_B_SYMBOLS: [SymbolEntry; 241] = build_wave_two_b_symbols();
 
+const WAVE_THREE_A_TOTAL_NAMED: usize =
+    WAVE_TWO_B_SYMBOLS.len() + crate::wave3a_symbols::WAVE_THREE_A_EXTRA_COUNT;
+
+const fn build_wave_three_a_symbols() -> [SymbolEntry; WAVE_THREE_A_TOTAL_NAMED] {
+    let mut out = [SymbolEntry {
+        id: SymbolId::GetStdHandle,
+        library: "kernel32.dll",
+        name: "GetStdHandle",
+    }; WAVE_THREE_A_TOTAL_NAMED];
+    let mut idx = 0usize;
+    while idx < WAVE_TWO_B_SYMBOLS.len() {
+        out[idx] = WAVE_TWO_B_SYMBOLS[idx];
+        idx += 1;
+    }
+    let mut extra = 0usize;
+    while extra < crate::wave3a_symbols::WAVE_THREE_A_EXTRA_SYMBOLS.len() {
+        out[WAVE_TWO_B_SYMBOLS.len() + extra] =
+            crate::wave3a_symbols::WAVE_THREE_A_EXTRA_SYMBOLS[extra];
+        extra += 1;
+    }
+    out
+}
+
+/// WAVE_THREE_A_SYMBOLS - Daftar statis seluruh 602 simbol bernama M0 + M1 + M2 + Wave 3A.
+pub static WAVE_THREE_A_SYMBOLS: [SymbolEntry; WAVE_THREE_A_TOTAL_NAMED] =
+    build_wave_three_a_symbols();
+
 /// SymbolRegistry - Tabel resolusi simbol host dan auditor impor PE32+.
 #[derive(Clone, Copy, Debug)]
 pub struct SymbolRegistry {
     entries: &'static [SymbolEntry],
+    ordinal_entries: &'static [OrdinalSymbolEntry],
 }
 
 impl SymbolRegistry {
@@ -1178,6 +1223,7 @@ impl SymbolRegistry {
     pub const fn milestone_zero() -> Self {
         Self {
             entries: &MILESTONE_ZERO_SYMBOLS,
+            ordinal_entries: &[],
         }
     }
 
@@ -1191,6 +1237,7 @@ impl SymbolRegistry {
     pub const fn wave_one_a() -> Self {
         Self {
             entries: &WAVE_ONE_A_SYMBOLS,
+            ordinal_entries: &[],
         }
     }
 
@@ -1204,6 +1251,7 @@ impl SymbolRegistry {
     pub const fn wave_one_b() -> Self {
         Self {
             entries: &WAVE_ONE_B_SYMBOLS,
+            ordinal_entries: &[],
         }
     }
 
@@ -1217,6 +1265,7 @@ impl SymbolRegistry {
     pub const fn wave_one_c() -> Self {
         Self {
             entries: &WAVE_ONE_C_SYMBOLS,
+            ordinal_entries: &[],
         }
     }
 
@@ -1230,6 +1279,7 @@ impl SymbolRegistry {
     pub const fn wave_two_a() -> Self {
         Self {
             entries: &WAVE_TWO_A_SYMBOLS,
+            ordinal_entries: &[],
         }
     }
 
@@ -1243,6 +1293,21 @@ impl SymbolRegistry {
     pub const fn wave_two_b() -> Self {
         Self {
             entries: &WAVE_TWO_B_SYMBOLS,
+            ordinal_entries: &[],
+        }
+    }
+
+    /// wave_three_a - Membuat registri seluruh simbol M0–M2 + Wave 3A termasuk entri ordinal.
+    ///
+    /// # Returns
+    /// `SymbolRegistry` yang merujuk pada `WAVE_THREE_A_SYMBOLS` dan `WAVE_THREE_A_ORDINALS`.
+    ///
+    /// # Context
+    /// Fungsi `const` murni tanpa alokasi heap.
+    pub fn wave_three_a() -> Self {
+        Self {
+            entries: &WAVE_THREE_A_SYMBOLS,
+            ordinal_entries: &crate::wave3a_symbols::WAVE_THREE_A_ORDINALS,
         }
     }
 
@@ -1255,6 +1320,17 @@ impl SymbolRegistry {
     /// Fungsi `const` murni tanpa alokasi heap.
     pub const fn entries(&self) -> &'static [SymbolEntry] {
         self.entries
+    }
+
+    /// ordinal_entries - Mengembalikan irisan seluruh entri simbol ordinal terdaftar.
+    ///
+    /// # Returns
+    /// Slice statis `&'static [OrdinalSymbolEntry]`.
+    ///
+    /// # Context
+    /// Fungsi `const` murni tanpa alokasi heap.
+    pub const fn ordinal_entries(&self) -> &'static [OrdinalSymbolEntry] {
+        self.ordinal_entries
     }
 
     /// canonicalize_library_name - Menerapkan forwarding `api-ms-win-core-*` ke `kernel32.dll`.
@@ -1296,6 +1372,27 @@ impl SymbolRegistry {
         None
     }
 
+    /// resolve_ordinal - Mencari `SymbolId` berdasarkan pasangan `(library_lowercase, ordinal)`.
+    ///
+    /// # Parameters
+    /// - `lowercase_library`: Nama DLL lowercase ASCII.
+    /// - `ordinal`: Nomor ordinal 16-bit yang dicari.
+    ///
+    /// # Returns
+    /// `Some(SymbolId)` jika ordinal tersedia pada host, atau `None` jika belum didukung.
+    ///
+    /// # Context
+    /// Fungsi `no_std` murni tanpa alokasi heap.
+    pub fn resolve_ordinal(&self, lowercase_library: &str, ordinal: u16) -> Option<SymbolId> {
+        let canonical = Self::canonicalize_library_name(lowercase_library);
+        for entry in self.ordinal_entries {
+            if entry.library == canonical && entry.ordinal == ordinal {
+                return Some(entry.id);
+            }
+        }
+        None
+    }
+
     /// audit_imports - Mengklasifikasikan seluruh simbol pada `ImportTable` PE32+.
     ///
     /// # Parameters
@@ -1321,7 +1418,12 @@ impl SymbolRegistry {
                     Some(id) => SymbolStatus::Ready(id),
                     None => SymbolStatus::Missing,
                 },
-                SymbolLookup::Ordinal(_) => SymbolStatus::Missing,
+                SymbolLookup::Ordinal(ordinal) => {
+                    match self.resolve_ordinal(library.canonical_str(), ordinal) {
+                        Some(id) => SymbolStatus::Ready(id),
+                        None => SymbolStatus::Missing,
+                    }
+                }
             };
 
             match status {
@@ -1501,5 +1603,101 @@ mod tests {
         assert_eq!(report.entries[1].status, SymbolStatus::Ready(SymbolId::HeapAlloc));
         assert_eq!(report.entries[2].status, SymbolStatus::Missing);
         assert_eq!(report.entries[3].status, SymbolStatus::Missing);
+    }
+
+    #[test]
+    fn symbol_registry_wave_three_a_resolves_ordinals_and_starrail_symbols() {
+        let registry = SymbolRegistry::wave_three_a();
+        assert!(registry.resolve_ordinal("wldap32.dll", 14).is_some());
+        assert!(registry.resolve_ordinal("wldap32.dll", 301).is_some());
+        assert_eq!(registry.resolve_ordinal("wldap32.dll", 999), None);
+
+        let mut imports = ImportTable::default();
+        imports
+            .libraries
+            .push(make_lib("WLDAP32.DLL", "wldap32.dll"));
+        imports.symbols.push(ImportedSymbol {
+            library_index: 0,
+            lookup: SymbolLookup::Ordinal(14),
+            iat_slot_rva: RelativeVirtualAddress::new(0x3000),
+        });
+        let report = registry.audit_imports(&imports);
+        assert_eq!(report.ready_count, 1);
+        assert_eq!(report.missing_count, 0);
+
+        assert!(registry.resolve("kernel32.dll", "CreateProcessW").is_some());
+        assert!(
+            registry
+                .resolve("kernel32.dll", "CreateToolhelp32Snapshot")
+                .is_some()
+        );
+        assert!(
+            registry
+                .resolve("ntdll.dll", "NtQuerySystemInformation")
+                .is_some()
+        );
+        assert!(
+            registry
+                .resolve("ntdll.dll", "RtlDllShutdownInProgress")
+                .is_some()
+        );
+        assert!(registry.resolve("bcrypt.dll", "BCryptGenRandom").is_some());
+        assert!(
+            registry
+                .resolve("shell32.dll", "SHGetKnownFolderPath")
+                .is_some()
+        );
+        assert!(registry.resolve("shlwapi.dll", "PathCombineW").is_some());
+        assert!(registry.resolve("normaliz.dll", "IdnToAscii").is_some());
+        assert!(registry.resolve("normaliz.dll", "IdnToUnicode").is_some());
+        assert!(
+            registry
+                .resolve("advapi32.dll", "RegCreateKeyExW")
+                .is_some()
+        );
+        assert!(
+            registry
+                .resolve("dbghelp.dll", "MiniDumpWriteDump")
+                .is_some()
+        );
+        assert!(
+            registry
+                .resolve("powrprof.dll", "CallNtPowerInformation")
+                .is_some()
+        );
+        assert!(
+            registry
+                .resolve("wlanapi.dll", "WlanOpenHandle")
+                .is_some()
+        );
+        assert!(
+            registry
+                .resolve("iphlpapi.dll", "GetAdaptersAddresses")
+                .is_some()
+        );
+
+        // Pastikan tidak ada duplikat (library, name) maupun (library, ordinal).
+        let entries = registry.entries();
+        for i in 0..entries.len() {
+            for j in (i + 1)..entries.len() {
+                assert!(
+                    entries[i].library != entries[j].library || entries[i].name != entries[j].name,
+                    "duplicate named symbol {}!{}",
+                    entries[i].library,
+                    entries[i].name
+                );
+            }
+        }
+        let ords = registry.ordinal_entries();
+        for i in 0..ords.len() {
+            for j in (i + 1)..ords.len() {
+                assert!(
+                    ords[i].library != ords[j].library || ords[i].ordinal != ords[j].ordinal,
+                    "duplicate ordinal symbol {}!#{}",
+                    ords[i].library,
+                    ords[i].ordinal
+                );
+            }
+        }
     }
 }

@@ -3,6 +3,7 @@
 
 #![no_std]
 
+pub mod compat_config;
 pub mod crt_helpers;
 pub mod diagnostics;
 pub mod handle_table;
@@ -15,7 +16,10 @@ pub mod trace_filter;
 pub mod unicode;
 pub mod unwind;
 pub mod virtual_memory;
+pub mod wave3a_symbols;
 pub mod window_types;
+
+pub use compat_config::{CompatConfigError, CompatOptions, PrefixMode, parse_drive_spec};
 
 pub use crt_helpers::{
     WCTYPE_ALPHA, WCTYPE_BLANK, WCTYPE_CONTROL, WCTYPE_DIGIT, WCTYPE_HEX, WCTYPE_LOWER,
@@ -25,23 +29,28 @@ pub use crt_helpers::{
 pub use diagnostics::{format_inspect_report, format_missing_symbol, format_symbol_call};
 pub use handle_table::{ConsoleStreamKind, HandleEntry, HandleTable};
 pub use module_table::{
-    BuiltinModuleEntry, BuiltinModuleRegistry, BuiltinSymbolResolver, ModuleEntry,
-    ModuleInitState, ModuleOrigin, ModuleTable, normalize_ascii_lower,
+    BuiltinModuleEntry, BuiltinModuleRegistry, BuiltinPriority, BuiltinSymbolResolver,
+    ModuleEntry, ModuleInitState, ModuleOrigin, ModuleTable, extract_module_basename,
+    normalize_ascii_lower,
 };
 pub use nt_types::{
-    FileAccessMode, FileCreationDisposition, FileDescriptorRaw, Handle, INFINITE,
-    MAX_STATIC_TLS_SLOTS, MemoryProtection, MemoryState, ModuleHandle, NtStatus, ProcessId,
-    ThreadId, ThreadObjectId, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT, WaitMode, Win32Error,
+    FileAccessMode, FileCreationDisposition, FileDescriptorRaw, FileMappingId, FindSearchId,
+    Handle, INFINITE, MAX_STATIC_TLS_SLOTS, MemoryProtection, MemoryState, ModuleHandle, NtStatus,
+    ProcessId, ProcessObjectId, ThreadId, ThreadObjectId, WAIT_FAILED, WAIT_OBJECT_0,
+    WAIT_TIMEOUT, WaitMode, Win32Error,
 };
 pub use ntsync::{
     EventResetMode, EventSignalState, InitialEventState, NtSyncBackend, NtSyncError,
     NtSyncObjectId, NtSyncWaitMultipleOutcome, NtSyncWaitOutcome,
 };
-pub use path::{PathError, RelativePathSegments, translate_windows_path};
+pub use path::{
+    DriveLetter, DriveMap, DriveMapping, PathError, RelativePathSegments, ResolvedWindowsPath,
+    host_path_to_windows_path, resolve_windows_path_with_drives, translate_windows_path,
+};
 pub use symbol_registry::{
-    AuditedSymbol, ImportAuditReport, SymbolEntry, SymbolId, SymbolRegistry, SymbolStatus,
-    WAVE_ONE_A_SYMBOLS, WAVE_ONE_B_SYMBOLS, WAVE_ONE_C_SYMBOLS, WAVE_TWO_A_SYMBOLS,
-    WAVE_TWO_B_SYMBOLS,
+    AuditedSymbol, ImportAuditReport, OrdinalSymbolEntry, SymbolEntry, SymbolId, SymbolRegistry,
+    SymbolStatus, WAVE_ONE_A_SYMBOLS, WAVE_ONE_B_SYMBOLS, WAVE_ONE_C_SYMBOLS,
+    WAVE_THREE_A_SYMBOLS, WAVE_TWO_A_SYMBOLS, WAVE_TWO_B_SYMBOLS,
 };
 pub use trace_filter::TraceFilter;
 pub use unicode::{utf8_to_utf16le, utf16le_to_utf8};
