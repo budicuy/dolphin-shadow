@@ -30,5 +30,6 @@ pub use ntsync::{
 pub use path::{PathError, RelativePathSegments, translate_windows_path};
 pub use symbol_registry::{
     AuditedSymbol, ImportAuditReport, SymbolEntry, SymbolId, SymbolRegistry, SymbolStatus,
+    WAVE_ONE_A_SYMBOLS,
 };
 pub use unicode::{utf8_to_utf16le, utf16le_to_utf8};
