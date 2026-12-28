@@ -1,0 +1,496 @@
+// Copyright (c) budicuy by dolphin developer 2026
+//! Layout ABI `libwayland-client` dan tabel `wl_interface` `xdg-shell` terverifikasi XML v7.
+
+use core::ffi::{c_char, c_int, c_void};
+use std::sync::OnceLock;
+
+/// Flag `wl_proxy_marshal_array_flags` untuk menghancurkan proxy setelah request terkirim.
+pub const WL_MARSHAL_FLAG_DESTROY: u32 = 1;
+
+// Opcode terverifikasi dari `/usr/share/wayland/wayland.xml`.
+/// Opcode `wl_display.get_registry`.
+pub const WL_DISPLAY_GET_REGISTRY: u32 = 1;
+/// Opcode `wl_registry.bind`.
+pub const WL_REGISTRY_BIND: u32 = 0;
+/// Opcode `wl_compositor.create_surface`.
+pub const WL_COMPOSITOR_CREATE_SURFACE: u32 = 0;
+/// Opcode `wl_surface.destroy`.
+pub const WL_SURFACE_DESTROY: u32 = 0;
+/// Opcode `wl_surface.commit`.
+pub const WL_SURFACE_COMMIT: u32 = 6;
+
+// Opcode terverifikasi dari `/usr/share/wayland-protocols/stable/xdg-shell/xdg-shell.xml` (v7).
+/// Opcode `xdg_wm_base.destroy`.
+pub const XDG_WM_BASE_DESTROY: u32 = 0;
+/// Opcode `xdg_wm_base.get_xdg_surface`.
+pub const XDG_WM_BASE_GET_XDG_SURFACE: u32 = 2;
+/// Opcode `xdg_wm_base.pong`.
+pub const XDG_WM_BASE_PONG: u32 = 3;
+/// Opcode `xdg_surface.destroy`.
+pub const XDG_SURFACE_DESTROY: u32 = 0;
+/// Opcode `xdg_surface.get_toplevel`.
+pub const XDG_SURFACE_GET_TOPLEVEL: u32 = 1;
+/// Opcode `xdg_surface.set_window_geometry`.
+pub const XDG_SURFACE_SET_WINDOW_GEOMETRY: u32 = 3;
+/// Opcode `xdg_surface.ack_configure`.
+pub const XDG_SURFACE_ACK_CONFIGURE: u32 = 4;
+/// Opcode `xdg_toplevel.destroy`.
+pub const XDG_TOPLEVEL_DESTROY: u32 = 0;
+/// Opcode `xdg_toplevel.set_title`.
+pub const XDG_TOPLEVEL_SET_TITLE: u32 = 2;
+/// Opcode `xdg_toplevel.set_app_id`.
+pub const XDG_TOPLEVEL_SET_APP_ID: u32 = 3;
+
+/// Versi maksimum `xdg_shell` yang dicocokkan dengan XML terpasang.
+pub const XDG_SHELL_VERSION: u32 = 7;
+
+/// WlMessage - Layout ABI `struct wl_message` pada `libwayland-client` x86-64 (24 byte).
+#[repr(C)]
+pub struct WlMessage {
+    /// Nama pesan ASCII null-terminated.
+    pub name: *const c_char,
+    /// Signature argumen ASCII null-terminated.
+    pub signature: *const c_char,
+    /// Array pointer ke `wl_interface` untuk argumen objek.
+    pub types: *const *const WlInterface,
+}
+
+const _: () = assert!(core::mem::size_of::<WlMessage>() == 24);
+const _: () = assert!(core::mem::offset_of!(WlMessage, signature) == 8);
+const _: () = assert!(core::mem::offset_of!(WlMessage, types) == 16);
+
+// SAFETY: Seluruh string dan tabel pointer `WlMessage` hidup `'static` dan immutable.
+unsafe impl Sync for WlMessage {}
+// SAFETY: Seluruh string dan tabel pointer `WlMessage` hidup `'static` dan immutable.
+unsafe impl Send for WlMessage {}
+
+/// WlInterface - Layout ABI `struct wl_interface` pada `libwayland-client` x86-64 (40 byte).
+#[repr(C)]
+pub struct WlInterface {
+    /// Nama interface ASCII null-terminated.
+    pub name: *const c_char,
+    /// Versi protokol maksimum yang dideklarasikan.
+    pub version: c_int,
+    /// Jumlah request.
+    pub method_count: c_int,
+    /// Pointer array `WlMessage` untuk request.
+    pub methods: *const WlMessage,
+    /// Jumlah event.
+    pub event_count: c_int,
+    /// Pointer array `WlMessage` untuk event.
+    pub events: *const WlMessage,
+}
+
+const _: () = assert!(core::mem::size_of::<WlInterface>() == 40);
+const _: () = assert!(core::mem::offset_of!(WlInterface, version) == 8);
+const _: () = assert!(core::mem::offset_of!(WlInterface, method_count) == 12);
+const _: () = assert!(core::mem::offset_of!(WlInterface, methods) == 16);
+const _: () = assert!(core::mem::offset_of!(WlInterface, event_count) == 24);
+const _: () = assert!(core::mem::offset_of!(WlInterface, events) == 32);
+
+// SAFETY: Tabel `WlInterface` immutable dan disimpan `'static` dalam `OnceLock`.
+unsafe impl Sync for WlInterface {}
+// SAFETY: Tabel `WlInterface` immutable dan disimpan `'static` dalam `OnceLock`.
+unsafe impl Send for WlInterface {}
+
+/// WlArgument - Layout ABI `union wl_argument` (8 byte) untuk `wl_proxy_marshal_array_flags`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub union WlArgument {
+    /// Argumen `int` (`i32`).
+    pub i: i32,
+    /// Argumen `uint` / `new_id` (`u32`).
+    pub u: u32,
+    /// Argumen `string` (`const char*`).
+    pub s: *const c_char,
+    /// Argumen `object` (`struct wl_object*`).
+    pub o: *mut c_void,
+}
+
+const _: () = assert!(core::mem::size_of::<WlArgument>() == 8);
+
+/// WlRegistryListener - Callback event `wl_registry` (`global`, `global_remove`).
+#[repr(C)]
+pub struct WlRegistryListener {
+    /// Event `[0] global "usu"`.
+    pub global: unsafe extern "C" fn(*mut c_void, *mut c_void, u32, *const c_char, u32),
+    /// Event `[1] global_remove "u"`.
+    pub global_remove: unsafe extern "C" fn(*mut c_void, *mut c_void, u32),
+}
+
+/// WlOutputListener - Callback event `wl_output` (6 event sesuai `wayland.xml`).
+#[repr(C)]
+pub struct WlOutputListener {
+    /// Event `[0] geometry "iiiiissi"`.
+    pub geometry: unsafe extern "C" fn(
+        *mut c_void,
+        *mut c_void,
+        i32,
+        i32,
+        i32,
+        i32,
+        i32,
+        *const c_char,
+        *const c_char,
+        i32,
+    ),
+    /// Event `[1] mode "uiii"`.
+    pub mode: unsafe extern "C" fn(*mut c_void, *mut c_void, u32, i32, i32, i32),
+    /// Event `[2] done "2"`.
+    pub done: unsafe extern "C" fn(*mut c_void, *mut c_void),
+    /// Event `[3] scale "2i"`.
+    pub scale: unsafe extern "C" fn(*mut c_void, *mut c_void, i32),
+    /// Event `[4] name "4s"`.
+    pub name: unsafe extern "C" fn(*mut c_void, *mut c_void, *const c_char),
+    /// Event `[5] description "4s"`.
+    pub description: unsafe extern "C" fn(*mut c_void, *mut c_void, *const c_char),
+}
+
+/// WlSeatListener - Callback event `wl_seat` (2 event sesuai `wayland.xml`).
+#[repr(C)]
+pub struct WlSeatListener {
+    /// Event `[0] capabilities "u"`.
+    pub capabilities: unsafe extern "C" fn(*mut c_void, *mut c_void, u32),
+    /// Event `[1] name "2s"`.
+    pub name: unsafe extern "C" fn(*mut c_void, *mut c_void, *const c_char),
+}
+
+/// XdgWmBaseListener - Callback event `xdg_wm_base` (`ping`).
+#[repr(C)]
+pub struct XdgWmBaseListener {
+    /// Event `[0] ping "u"`.
+    pub ping: unsafe extern "C" fn(*mut c_void, *mut c_void, u32),
+}
+
+/// XdgSurfaceListener - Callback event `xdg_surface` (`configure`).
+#[repr(C)]
+pub struct XdgSurfaceListener {
+    /// Event `[0] configure "u"`.
+    pub configure: unsafe extern "C" fn(*mut c_void, *mut c_void, u32),
+}
+
+/// XdgToplevelListener - Callback event `xdg_toplevel` (4 event sesuai `xdg-shell.xml` v7).
+#[repr(C)]
+pub struct XdgToplevelListener {
+    /// Event `[0] configure "iia"`.
+    pub configure: unsafe extern "C" fn(*mut c_void, *mut c_void, i32, i32, *mut c_void),
+    /// Event `[1] close ""`.
+    pub close: unsafe extern "C" fn(*mut c_void, *mut c_void),
+    /// Event `[2] configure_bounds "4ii"`.
+    pub configure_bounds: unsafe extern "C" fn(*mut c_void, *mut c_void, i32, i32),
+    /// Event `[3] wm_capabilities "5a"`.
+    pub wm_capabilities: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void),
+}
+
+/// XdgShellInterfaces - Kumpulan pointer `'static` `WlInterface` untuk `xdg-shell` v7.
+#[derive(Clone, Copy)]
+pub struct XdgShellInterfaces {
+    /// Pointer `xdg_wm_base_interface`.
+    pub wm_base: *const WlInterface,
+    /// Pointer `xdg_surface_interface`.
+    pub surface: *const WlInterface,
+    /// Pointer `xdg_toplevel_interface`.
+    pub toplevel: *const WlInterface,
+}
+
+// SAFETY: Seluruh pointer merujuk alokasi `Box::leak` immutable di dalam `OnceLock`.
+unsafe impl Send for XdgShellInterfaces {}
+// SAFETY: Seluruh pointer merujuk alokasi `Box::leak` immutable di dalam `OnceLock`.
+unsafe impl Sync for XdgShellInterfaces {}
+
+fn leak_types(types: Vec<*const WlInterface>) -> *const *const WlInterface {
+    Box::leak(types.into_boxed_slice()).as_ptr()
+}
+
+fn leak_messages(msgs: Vec<WlMessage>) -> *const WlMessage {
+    Box::leak(msgs.into_boxed_slice()).as_ptr()
+}
+
+fn leak_interface(iface: WlInterface) -> *const WlInterface {
+    Box::leak(Box::new(iface))
+}
+
+static XDG_INTERFACES: OnceLock<XdgShellInterfaces> = OnceLock::new();
+
+impl XdgShellInterfaces {
+    /// init - Menginisialisasi tabel `xdg-shell` v7 sekali seumur proses.
+    ///
+    /// # Parameters
+    /// - `wl_surface_iface`: Pointer `wl_surface_interface` dari `libwayland-client.so.0`.
+    /// - `wl_seat_iface`: Pointer `wl_seat_interface` dari `libwayland-client.so.0`.
+    /// - `wl_output_iface`: Pointer `wl_output_interface` dari `libwayland-client.so.0`.
+    ///
+    /// # Returns
+    /// `XdgShellInterfaces` dengan seluruh signature tepat sesuai `xdg-shell.xml` v7.
+    pub fn init(
+        wl_surface_iface: *const WlInterface,
+        wl_seat_iface: *const WlInterface,
+        wl_output_iface: *const WlInterface,
+    ) -> Self {
+        *XDG_INTERFACES.get_or_init(|| {
+            let null_types = leak_types(vec![core::ptr::null(); 4]);
+
+            let positioner = leak_interface(WlInterface {
+                name: c"xdg_positioner".as_ptr(),
+                version: 7,
+                method_count: 0,
+                methods: core::ptr::null(),
+                event_count: 0,
+                events: core::ptr::null(),
+            });
+            let popup = leak_interface(WlInterface {
+                name: c"xdg_popup".as_ptr(),
+                version: 7,
+                method_count: 0,
+                methods: core::ptr::null(),
+                event_count: 0,
+                events: core::ptr::null(),
+            });
+
+            // Buat slot terlebih dulu lalu isi pointer silang agar referensi `types[]` valid.
+            let wm_base_box = Box::leak(Box::new(WlInterface {
+                name: c"xdg_wm_base".as_ptr(),
+                version: 7,
+                method_count: 0,
+                methods: core::ptr::null(),
+                event_count: 0,
+                events: core::ptr::null(),
+            }));
+            let surface_box = Box::leak(Box::new(WlInterface {
+                name: c"xdg_surface".as_ptr(),
+                version: 7,
+                method_count: 0,
+                methods: core::ptr::null(),
+                event_count: 0,
+                events: core::ptr::null(),
+            }));
+            let toplevel_box = Box::leak(Box::new(WlInterface {
+                name: c"xdg_toplevel".as_ptr(),
+                version: 7,
+                method_count: 0,
+                methods: core::ptr::null(),
+                event_count: 0,
+                events: core::ptr::null(),
+            }));
+
+            let wm_base_ptr: *const WlInterface = wm_base_box;
+            let surface_ptr: *const WlInterface = surface_box;
+            let toplevel_ptr: *const WlInterface = toplevel_box;
+
+            // xdg_wm_base: 4 requests, 1 event.
+            let wm_base_methods = leak_messages(vec![
+                WlMessage {
+                    name: c"destroy".as_ptr(),
+                    signature: c"".as_ptr(),
+                    types: null_types,
+                },
+                WlMessage {
+                    name: c"create_positioner".as_ptr(),
+                    signature: c"n".as_ptr(),
+                    types: leak_types(vec![positioner]),
+                },
+                WlMessage {
+                    name: c"get_xdg_surface".as_ptr(),
+                    signature: c"no".as_ptr(),
+                    types: leak_types(vec![surface_ptr, wl_surface_iface]),
+                },
+                WlMessage {
+                    name: c"pong".as_ptr(),
+                    signature: c"u".as_ptr(),
+                    types: null_types,
+                },
+            ]);
+            let wm_base_events = leak_messages(vec![WlMessage {
+                name: c"ping".as_ptr(),
+                signature: c"u".as_ptr(),
+                types: null_types,
+            }]);
+            wm_base_box.method_count = 4;
+            wm_base_box.methods = wm_base_methods;
+            wm_base_box.event_count = 1;
+            wm_base_box.events = wm_base_events;
+
+            // xdg_surface: 5 requests, 1 event.
+            let surface_methods = leak_messages(vec![
+                WlMessage {
+                    name: c"destroy".as_ptr(),
+                    signature: c"".as_ptr(),
+                    types: null_types,
+                },
+                WlMessage {
+                    name: c"get_toplevel".as_ptr(),
+                    signature: c"n".as_ptr(),
+                    types: leak_types(vec![toplevel_ptr]),
+                },
+                WlMessage {
+                    name: c"get_popup".as_ptr(),
+                    signature: c"n?oo".as_ptr(),
+                    types: leak_types(vec![popup, surface_ptr, positioner]),
+                },
+                WlMessage {
+                    name: c"set_window_geometry".as_ptr(),
+                    signature: c"iiii".as_ptr(),
+                    types: null_types,
+                },
+                WlMessage {
+                    name: c"ack_configure".as_ptr(),
+                    signature: c"u".as_ptr(),
+                    types: null_types,
+                },
+            ]);
+            let surface_events = leak_messages(vec![WlMessage {
+                name: c"configure".as_ptr(),
+                signature: c"u".as_ptr(),
+                types: null_types,
+            }]);
+            surface_box.method_count = 5;
+            surface_box.methods = surface_methods;
+            surface_box.event_count = 1;
+            surface_box.events = surface_events;
+
+            // xdg_toplevel: 14 requests, 4 events.
+            let seat_types = leak_types(vec![
+                wl_seat_iface,
+                core::ptr::null(),
+                core::ptr::null(),
+                core::ptr::null(),
+            ]);
+            let toplevel_methods = leak_messages(vec![
+                WlMessage {
+                    name: c"destroy".as_ptr(),
+                    signature: c"".as_ptr(),
+                    types: null_types,
+                },
+                WlMessage {
+                    name: c"set_parent".as_ptr(),
+                    signature: c"?o".as_ptr(),
+                    types: leak_types(vec![toplevel_ptr]),
+                },
+                WlMessage {
+                    name: c"set_title".as_ptr(),
+                    signature: c"s".as_ptr(),
+                    types: null_types,
+                },
+                WlMessage {
+                    name: c"set_app_id".as_ptr(),
+                    signature: c"s".as_ptr(),
+                    types: null_types,
+                },
+                WlMessage {
+                    name: c"show_window_menu".as_ptr(),
+                    signature: c"ouii".as_ptr(),
+                    types: seat_types,
+                },
+                WlMessage {
+                    name: c"move".as_ptr(),
+                    signature: c"ou".as_ptr(),
+                    types: seat_types,
+                },
+                WlMessage {
+                    name: c"resize".as_ptr(),
+                    signature: c"ouu".as_ptr(),
+                    types: seat_types,
+                },
+                WlMessage {
+                    name: c"set_max_size".as_ptr(),
+                    signature: c"ii".as_ptr(),
+                    types: null_types,
+                },
+                WlMessage {
+                    name: c"set_min_size".as_ptr(),
+                    signature: c"ii".as_ptr(),
+                    types: null_types,
+                },
+                WlMessage {
+                    name: c"set_maximized".as_ptr(),
+                    signature: c"".as_ptr(),
+                    types: null_types,
+                },
+                WlMessage {
+                    name: c"unset_maximized".as_ptr(),
+                    signature: c"".as_ptr(),
+                    types: null_types,
+                },
+                WlMessage {
+                    name: c"set_fullscreen".as_ptr(),
+                    signature: c"?o".as_ptr(),
+                    types: leak_types(vec![wl_output_iface]),
+                },
+                WlMessage {
+                    name: c"unset_fullscreen".as_ptr(),
+                    signature: c"".as_ptr(),
+                    types: null_types,
+                },
+                WlMessage {
+                    name: c"set_minimized".as_ptr(),
+                    signature: c"".as_ptr(),
+                    types: null_types,
+                },
+            ]);
+            let toplevel_events = leak_messages(vec![
+                WlMessage {
+                    name: c"configure".as_ptr(),
+                    signature: c"iia".as_ptr(),
+                    types: null_types,
+                },
+                WlMessage {
+                    name: c"close".as_ptr(),
+                    signature: c"".as_ptr(),
+                    types: null_types,
+                },
+                WlMessage {
+                    name: c"configure_bounds".as_ptr(),
+                    signature: c"4ii".as_ptr(),
+                    types: null_types,
+                },
+                WlMessage {
+                    name: c"wm_capabilities".as_ptr(),
+                    signature: c"5a".as_ptr(),
+                    types: null_types,
+                },
+            ]);
+            toplevel_box.method_count = 14;
+            toplevel_box.methods = toplevel_methods;
+            toplevel_box.event_count = 4;
+            toplevel_box.events = toplevel_events;
+
+            Self {
+                wm_base: wm_base_ptr,
+                surface: surface_ptr,
+                toplevel: toplevel_ptr,
+            }
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wayland_protocol_abi_matches_libwayland_x86_64() {
+        assert_eq!(core::mem::size_of::<WlMessage>(), 24);
+        assert_eq!(core::mem::size_of::<WlInterface>(), 40);
+        assert_eq!(core::mem::size_of::<WlArgument>(), 8);
+        let null_iface = core::ptr::null::<WlInterface>();
+        let xdg = XdgShellInterfaces::init(null_iface, null_iface, null_iface);
+        // SAFETY: `XdgShellInterfaces::init` mengembalikan pointer statis hidup selamanya.
+        unsafe {
+            assert_eq!((*xdg.wm_base).version, 7);
+            assert_eq!((*xdg.wm_base).method_count, 4);
+            assert_eq!((*xdg.wm_base).event_count, 1);
+            assert_eq!((*xdg.surface).method_count, 5);
+            assert_eq!((*xdg.surface).event_count, 1);
+            assert_eq!((*xdg.toplevel).method_count, 14);
+            assert_eq!((*xdg.toplevel).event_count, 4);
+            let get_xdg_surface_sig =
+                core::ffi::CStr::from_ptr((*(*xdg.wm_base).methods.add(2)).signature);
+            assert_eq!(get_xdg_surface_sig.to_bytes(), b"no");
+            let toplevel_cfg_sig = core::ffi::CStr::from_ptr((*(*xdg.toplevel).events).signature);
+            assert_eq!(toplevel_cfg_sig.to_bytes(), b"iia");
+            let toplevel_caps_sig =
+                core::ffi::CStr::from_ptr((*(*xdg.toplevel).events.add(3)).signature);
+            assert_eq!(toplevel_caps_sig.to_bytes(), b"5a");
+        }
+    }
+}

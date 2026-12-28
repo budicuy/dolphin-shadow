@@ -1,0 +1,977 @@
+// Copyright (c) budicuy by dolphin developer 2026
+//! Klien Wayland tipis via `dlopen("libwayland-client.so.0")` dengan pointer `wl_display*`/`wl_surface*` asli.
+
+use core::ffi::{CStr, c_char, c_int, c_void};
+use std::ffi::CString;
+
+use crate::ffi::DynamicLibrary;
+use crate::wayland_protocol::{
+    WL_COMPOSITOR_CREATE_SURFACE, WL_DISPLAY_GET_REGISTRY, WL_MARSHAL_FLAG_DESTROY,
+    WL_REGISTRY_BIND, WL_SURFACE_COMMIT, WL_SURFACE_DESTROY, WlArgument, WlInterface,
+    WlOutputListener, WlRegistryListener, WlSeatListener, XDG_SHELL_VERSION,
+    XDG_SURFACE_ACK_CONFIGURE, XDG_SURFACE_DESTROY, XDG_SURFACE_GET_TOPLEVEL,
+    XDG_SURFACE_SET_WINDOW_GEOMETRY, XDG_TOPLEVEL_DESTROY, XDG_TOPLEVEL_SET_APP_ID,
+    XDG_TOPLEVEL_SET_TITLE, XDG_WM_BASE_DESTROY, XDG_WM_BASE_GET_XDG_SURFACE, XDG_WM_BASE_PONG,
+    XdgShellInterfaces, XdgSurfaceListener, XdgToplevelListener, XdgWmBaseListener,
+};
+
+type WlDisplayConnectFn = unsafe extern "C" fn(*const c_char) -> *mut c_void;
+type WlDisplayDisconnectFn = unsafe extern "C" fn(*mut c_void);
+type WlDisplayRoundtripFn = unsafe extern "C" fn(*mut c_void) -> c_int;
+type WlDisplayDispatchPendingFn = unsafe extern "C" fn(*mut c_void) -> c_int;
+type WlDisplayFlushFn = unsafe extern "C" fn(*mut c_void) -> c_int;
+type WlProxyMarshalArrayFlagsFn = unsafe extern "C" fn(
+    *mut c_void,
+    u32,
+    *const WlInterface,
+    u32,
+    u32,
+    *mut WlArgument,
+) -> *mut c_void;
+type WlProxyAddListenerFn =
+    unsafe extern "C" fn(*mut c_void, *const *const c_void, *mut c_void) -> c_int;
+type WlProxyDestroyFn = unsafe extern "C" fn(*mut c_void);
+type WlProxyGetVersionFn = unsafe extern "C" fn(*mut c_void) -> u32;
+
+struct WaylandLibrary {
+    _lib: DynamicLibrary,
+    display_connect: WlDisplayConnectFn,
+    display_disconnect: WlDisplayDisconnectFn,
+    display_roundtrip: WlDisplayRoundtripFn,
+    display_dispatch_pending: WlDisplayDispatchPendingFn,
+    display_flush: WlDisplayFlushFn,
+    proxy_marshal_array_flags: WlProxyMarshalArrayFlagsFn,
+    proxy_add_listener: WlProxyAddListenerFn,
+    proxy_destroy: WlProxyDestroyFn,
+    proxy_get_version: WlProxyGetVersionFn,
+    registry_iface: *const WlInterface,
+    compositor_iface: *const WlInterface,
+    surface_iface: *const WlInterface,
+    seat_iface: *const WlInterface,
+    output_iface: *const WlInterface,
+    xdg: XdgShellInterfaces,
+}
+
+// SAFETY: Seluruh pointer fungsi/interface berasal dari `libwayland-client.so.0` yang hidup `'static`.
+unsafe impl Send for WaylandLibrary {}
+// SAFETY: Seluruh pointer fungsi/interface bersifat immutable setelah `dlopen`.
+unsafe impl Sync for WaylandLibrary {}
+
+impl WaylandLibrary {
+    fn load() -> Result<Self, String> {
+        let lib = DynamicLibrary::open("libwayland-client.so.0")?;
+        // SAFETY: Setiap simbol dicocokkan langsung dengan ABI `libwayland-client.so.0` x86-64.
+        unsafe {
+            let display_connect: WlDisplayConnectFn =
+                core::mem::transmute(lib.symbol("wl_display_connect")?.as_ptr());
+            let display_disconnect: WlDisplayDisconnectFn =
+                core::mem::transmute(lib.symbol("wl_display_disconnect")?.as_ptr());
+            let display_roundtrip: WlDisplayRoundtripFn =
+                core::mem::transmute(lib.symbol("wl_display_roundtrip")?.as_ptr());
+            let display_dispatch_pending: WlDisplayDispatchPendingFn =
+                core::mem::transmute(lib.symbol("wl_display_dispatch_pending")?.as_ptr());
+            let display_flush: WlDisplayFlushFn =
+                core::mem::transmute(lib.symbol("wl_display_flush")?.as_ptr());
+            let proxy_marshal_array_flags: WlProxyMarshalArrayFlagsFn =
+                core::mem::transmute(lib.symbol("wl_proxy_marshal_array_flags")?.as_ptr());
+            let proxy_add_listener: WlProxyAddListenerFn =
+                core::mem::transmute(lib.symbol("wl_proxy_add_listener")?.as_ptr());
+            let proxy_destroy: WlProxyDestroyFn =
+                core::mem::transmute(lib.symbol("wl_proxy_destroy")?.as_ptr());
+            let proxy_get_version: WlProxyGetVersionFn =
+                core::mem::transmute(lib.symbol("wl_proxy_get_version")?.as_ptr());
+
+            let registry_iface = lib.symbol("wl_registry_interface")?.as_ptr().cast();
+            let compositor_iface = lib.symbol("wl_compositor_interface")?.as_ptr().cast();
+            let surface_iface = lib.symbol("wl_surface_interface")?.as_ptr().cast();
+            let seat_iface = lib.symbol("wl_seat_interface")?.as_ptr().cast();
+            let output_iface = lib.symbol("wl_output_interface")?.as_ptr().cast();
+            let xdg = XdgShellInterfaces::init(surface_iface, seat_iface, output_iface);
+
+            Ok(Self {
+                _lib: lib,
+                display_connect,
+                display_disconnect,
+                display_roundtrip,
+                display_dispatch_pending,
+                display_flush,
+                proxy_marshal_array_flags,
+                proxy_add_listener,
+                proxy_destroy,
+                proxy_get_version,
+                registry_iface,
+                compositor_iface,
+                surface_iface,
+                seat_iface,
+                output_iface,
+                xdg,
+            })
+        }
+    }
+}
+
+struct RegistryGlobals {
+    proxy_marshal_array_flags: WlProxyMarshalArrayFlagsFn,
+    proxy_add_listener: WlProxyAddListenerFn,
+    proxy_get_version: WlProxyGetVersionFn,
+    compositor_iface: *const WlInterface,
+    seat_iface: *const WlInterface,
+    output_iface: *const WlInterface,
+    xdg_wm_base_iface: *const WlInterface,
+    compositor: *mut c_void,
+    wm_base: *mut c_void,
+    seat: *mut c_void,
+    output: *mut c_void,
+    output_width: i32,
+    output_height: i32,
+    seat_capabilities: u32,
+}
+
+unsafe extern "C" fn on_output_geometry(
+    _data: *mut c_void,
+    _output: *mut c_void,
+    _x: i32,
+    _y: i32,
+    _phys_w: i32,
+    _phys_h: i32,
+    _subpixel: i32,
+    _make: *const c_char,
+    _model: *const c_char,
+    _transform: i32,
+) {
+}
+
+unsafe extern "C" fn on_output_mode(
+    data: *mut c_void,
+    _output: *mut c_void,
+    flags: u32,
+    width: i32,
+    height: i32,
+    _refresh: i32,
+) {
+    // WL_OUTPUT_MODE_CURRENT = 1.
+    if (flags & 1) != 0 && !data.is_null() && width > 0 && height > 0 {
+        // SAFETY: `data` menunjuk `Box<RegistryGlobals>` yang tetap hidup selama `WaylandConnection`.
+        let globals = unsafe { &mut *data.cast::<RegistryGlobals>() };
+        globals.output_width = width;
+        globals.output_height = height;
+    }
+}
+
+unsafe extern "C" fn on_output_done(_data: *mut c_void, _output: *mut c_void) {}
+unsafe extern "C" fn on_output_scale(_data: *mut c_void, _output: *mut c_void, _factor: i32) {}
+unsafe extern "C" fn on_output_name(
+    _data: *mut c_void,
+    _output: *mut c_void,
+    _name: *const c_char,
+) {
+}
+unsafe extern "C" fn on_output_description(
+    _data: *mut c_void,
+    _output: *mut c_void,
+    _desc: *const c_char,
+) {
+}
+
+static OUTPUT_LISTENER: WlOutputListener = WlOutputListener {
+    geometry: on_output_geometry,
+    mode: on_output_mode,
+    done: on_output_done,
+    scale: on_output_scale,
+    name: on_output_name,
+    description: on_output_description,
+};
+
+unsafe extern "C" fn on_seat_capabilities(data: *mut c_void, _seat: *mut c_void, caps: u32) {
+    if !data.is_null() {
+        // SAFETY: `data` menunjuk `Box<RegistryGlobals>` milik koneksi aktif.
+        let globals = unsafe { &mut *data.cast::<RegistryGlobals>() };
+        globals.seat_capabilities = caps;
+    }
+}
+
+unsafe extern "C" fn on_seat_name(_data: *mut c_void, _seat: *mut c_void, _name: *const c_char) {}
+
+static SEAT_LISTENER: WlSeatListener = WlSeatListener {
+    capabilities: on_seat_capabilities,
+    name: on_seat_name,
+};
+
+unsafe extern "C" fn on_wm_base_ping(data: *mut c_void, wm_base: *mut c_void, serial: u32) {
+    if data.is_null() || wm_base.is_null() {
+        return;
+    }
+    // SAFETY: `data` menunjuk `Box<RegistryGlobals>` milik koneksi aktif.
+    let globals = unsafe { &*data.cast::<RegistryGlobals>() };
+    let mut args = [WlArgument { u: serial }];
+    // SAFETY: `xdg_wm_base.pong` memiliki signature `"u"` (opcode 3).
+    let version = unsafe { (globals.proxy_get_version)(wm_base) };
+    // SAFETY: `args` berisi tepat satu `u32` sesuai XML `xdg_wm_base.pong`.
+    let _ = unsafe {
+        (globals.proxy_marshal_array_flags)(
+            wm_base,
+            XDG_WM_BASE_PONG,
+            core::ptr::null(),
+            version,
+            0,
+            args.as_mut_ptr(),
+        )
+    };
+}
+
+static WM_BASE_LISTENER: XdgWmBaseListener = XdgWmBaseListener {
+    ping: on_wm_base_ping,
+};
+
+unsafe extern "C" fn on_registry_global(
+    data: *mut c_void,
+    registry: *mut c_void,
+    name: u32,
+    interface: *const c_char,
+    version: u32,
+) {
+    if data.is_null() || registry.is_null() || interface.is_null() {
+        return;
+    }
+    // SAFETY: `data` menunjuk `Box<RegistryGlobals>` hidup selama `WaylandConnection`.
+    let globals = unsafe { &mut *data.cast::<RegistryGlobals>() };
+    // SAFETY: `interface` diberikan `libwayland-client` dan null-terminated.
+    let iface_bytes = unsafe { CStr::from_ptr(interface) }.to_bytes();
+    let bind_global = |iface: *const WlInterface, target_ver: u32| -> *mut c_void {
+        let mut args = [
+            WlArgument { u: name },
+            WlArgument { s: interface },
+            WlArgument { u: target_ver },
+            WlArgument { o: core::ptr::null_mut() },
+        ];
+        // SAFETY: `wl_registry.bind` memiliki signature `"usun"` (opcode 0).
+        unsafe {
+            (globals.proxy_marshal_array_flags)(
+                registry,
+                WL_REGISTRY_BIND,
+                iface,
+                target_ver,
+                0,
+                args.as_mut_ptr(),
+            )
+        }
+    };
+    match iface_bytes {
+        b"wl_compositor" if globals.compositor.is_null() => {
+            globals.compositor = bind_global(globals.compositor_iface, version.min(4));
+        }
+        b"xdg_wm_base" if globals.wm_base.is_null() => {
+            let wm = bind_global(globals.xdg_wm_base_iface, version.min(XDG_SHELL_VERSION));
+            if !wm.is_null() {
+                // SAFETY: `WM_BASE_LISTENER` hidup `'static` dengan pointer callback valid.
+                let _ = unsafe {
+                    (globals.proxy_add_listener)(
+                        wm,
+                        core::ptr::from_ref(&WM_BASE_LISTENER).cast(),
+                        data,
+                    )
+                };
+                globals.wm_base = wm;
+            }
+        }
+        b"wl_seat" if globals.seat.is_null() => {
+            let seat = bind_global(globals.seat_iface, version.min(5));
+            if !seat.is_null() {
+                // SAFETY: `SEAT_LISTENER` hidup `'static` dengan pointer callback valid.
+                let _ = unsafe {
+                    (globals.proxy_add_listener)(
+                        seat,
+                        core::ptr::from_ref(&SEAT_LISTENER).cast(),
+                        data,
+                    )
+                };
+                globals.seat = seat;
+            }
+        }
+        b"wl_output" if globals.output.is_null() => {
+            let output = bind_global(globals.output_iface, version.min(4));
+            if !output.is_null() {
+                // SAFETY: `OUTPUT_LISTENER` hidup `'static` dengan pointer callback valid.
+                let _ = unsafe {
+                    (globals.proxy_add_listener)(
+                        output,
+                        core::ptr::from_ref(&OUTPUT_LISTENER).cast(),
+                        data,
+                    )
+                };
+                globals.output = output;
+            }
+        }
+        _ => {}
+    }
+}
+
+unsafe extern "C" fn on_registry_global_remove(
+    _data: *mut c_void,
+    _registry: *mut c_void,
+    _name: u32,
+) {
+}
+
+static REGISTRY_LISTENER: WlRegistryListener = WlRegistryListener {
+    global: on_registry_global,
+    global_remove: on_registry_global_remove,
+};
+
+struct WindowCallbackCtx {
+    proxy_marshal_array_flags: WlProxyMarshalArrayFlagsFn,
+    proxy_get_version: WlProxyGetVersionFn,
+    width: i32,
+    height: i32,
+    configured: bool,
+    closed: bool,
+}
+
+unsafe extern "C" fn on_xdg_surface_configure(
+    data: *mut c_void,
+    xdg_surface: *mut c_void,
+    serial: u32,
+) {
+    if data.is_null() || xdg_surface.is_null() {
+        return;
+    }
+    // SAFETY: `data` menunjuk `Box<WindowCallbackCtx>` hidup hingga `destroy_window`.
+    let ctx = unsafe { &mut *data.cast::<WindowCallbackCtx>() };
+    let mut args = [WlArgument { u: serial }];
+    // SAFETY: Mengambil versi proxy `xdg_surface` yang valid.
+    let version = unsafe { (ctx.proxy_get_version)(xdg_surface) };
+    // SAFETY: `xdg_surface.ack_configure` memiliki signature `"u"` (opcode 4).
+    let _ = unsafe {
+        (ctx.proxy_marshal_array_flags)(
+            xdg_surface,
+            XDG_SURFACE_ACK_CONFIGURE,
+            core::ptr::null(),
+            version,
+            0,
+            args.as_mut_ptr(),
+        )
+    };
+    ctx.configured = true;
+}
+
+static XDG_SURFACE_LISTENER: XdgSurfaceListener = XdgSurfaceListener {
+    configure: on_xdg_surface_configure,
+};
+
+unsafe extern "C" fn on_xdg_toplevel_configure(
+    data: *mut c_void,
+    _toplevel: *mut c_void,
+    width: i32,
+    height: i32,
+    _states: *mut c_void,
+) {
+    if data.is_null() {
+        return;
+    }
+    // SAFETY: `data` menunjuk `Box<WindowCallbackCtx>` hidup hingga `destroy_window`.
+    let ctx = unsafe { &mut *data.cast::<WindowCallbackCtx>() };
+    if width > 0 && height > 0 {
+        ctx.width = width;
+        ctx.height = height;
+    }
+}
+
+unsafe extern "C" fn on_xdg_toplevel_close(data: *mut c_void, _toplevel: *mut c_void) {
+    if data.is_null() {
+        return;
+    }
+    // SAFETY: `data` menunjuk `Box<WindowCallbackCtx>` hidup hingga `destroy_window`.
+    let ctx = unsafe { &mut *data.cast::<WindowCallbackCtx>() };
+    ctx.closed = true;
+}
+
+unsafe extern "C" fn on_xdg_toplevel_configure_bounds(
+    _data: *mut c_void,
+    _toplevel: *mut c_void,
+    _width: i32,
+    _height: i32,
+) {
+}
+
+unsafe extern "C" fn on_xdg_toplevel_wm_capabilities(
+    _data: *mut c_void,
+    _toplevel: *mut c_void,
+    _caps: *mut c_void,
+) {
+}
+
+static XDG_TOPLEVEL_LISTENER: XdgToplevelListener = XdgToplevelListener {
+    configure: on_xdg_toplevel_configure,
+    close: on_xdg_toplevel_close,
+    configure_bounds: on_xdg_toplevel_configure_bounds,
+    wm_capabilities: on_xdg_toplevel_wm_capabilities,
+};
+
+/// WaylandWindowHandle - Kepemilikan satu jendela `wl_surface` + `xdg_toplevel` aktif.
+pub struct WaylandWindowHandle {
+    /// Pointer `wl_display*` asli dari `libwayland-client.so.0`.
+    pub display: *mut u8,
+    /// Pointer `wl_surface*` asli dari `libwayland-client.so.0`.
+    pub surface: *mut u8,
+    /// Pointer `xdg_surface*` aktif.
+    pub xdg_surface: *mut u8,
+    /// Pointer `xdg_toplevel*` aktif.
+    pub xdg_toplevel: *mut u8,
+    /// Lebar logis terkini.
+    pub width: i32,
+    /// Tinggi logis terkini.
+    pub height: i32,
+    /// Penanda event `xdg_surface.configure` pertama sudah diterima dan di-ack.
+    pub configured: bool,
+    /// Penanda compositor mengirim `xdg_toplevel.close`.
+    pub closed: bool,
+    callback_ctx: Box<WindowCallbackCtx>,
+}
+
+// SAFETY: Seluruh operasi Wayland dijalankan di bawah `Mutex` koneksi.
+unsafe impl Send for WaylandWindowHandle {}
+
+/// WaylandConnection - Koneksi aktif ke compositor Wayland melalui `libwayland-client.so.0`.
+pub struct WaylandConnection {
+    lib: WaylandLibrary,
+    display: *mut c_void,
+    registry: *mut c_void,
+    globals: Box<RegistryGlobals>,
+}
+
+// SAFETY: Koneksi diakses secara eksklusif melalui `&mut self` atau `std::sync::Mutex`.
+unsafe impl Send for WaylandConnection {}
+
+impl WaylandConnection {
+    /// connect - Menghubungkan ke `WAYLAND_DISPLAY` bawaan lingkungan proses.
+    ///
+    /// # Returns
+    /// `Ok(WaylandConnection)` siap membuat `wl_surface`.
+    ///
+    /// # Errors
+    /// Mengembalikan pesan error bila `libwayland-client.so.0`, compositor, `wl_compositor`,
+    /// atau `xdg_wm_base` tidak tersedia.
+    pub fn connect() -> Result<Self, String> {
+        Self::connect_to(None)
+    }
+
+    /// connect_to - Menghubungkan ke nama socket Wayland spesifik (atau default bila `None`).
+    ///
+    /// # Parameters
+    /// - `display_name`: Nama socket (mis. `Some("wayland-1")`) atau `None`.
+    ///
+    /// # Returns
+    /// `Ok(WaylandConnection)` jika handshake dan bind global berhasil.
+    ///
+    /// # Errors
+    /// Mengembalikan pesan error bila koneksi atau global wajib tidak ditemukan.
+    pub fn connect_to(display_name: Option<&str>) -> Result<Self, String> {
+        let lib = WaylandLibrary::load()?;
+        let c_name = match display_name {
+            Some(s) => Some(CString::new(s).map_err(|_| format!("invalid WAYLAND_DISPLAY: {s}"))?),
+            None => None,
+        };
+        let name_ptr = c_name.as_ref().map_or(core::ptr::null(), |s| s.as_ptr());
+        // SAFETY: `name_ptr` null atau string C valid.
+        let display = unsafe { (lib.display_connect)(name_ptr) };
+        if display.is_null() {
+            return Err("wl_display_connect failed (is WAYLAND_DISPLAY running?)".to_string());
+        }
+
+        let mut globals = Box::new(RegistryGlobals {
+            proxy_marshal_array_flags: lib.proxy_marshal_array_flags,
+            proxy_add_listener: lib.proxy_add_listener,
+            proxy_get_version: lib.proxy_get_version,
+            compositor_iface: lib.compositor_iface,
+            seat_iface: lib.seat_iface,
+            output_iface: lib.output_iface,
+            xdg_wm_base_iface: lib.xdg.wm_base,
+            compositor: core::ptr::null_mut(),
+            wm_base: core::ptr::null_mut(),
+            seat: core::ptr::null_mut(),
+            output: core::ptr::null_mut(),
+            output_width: 1920,
+            output_height: 1080,
+            seat_capabilities: 0,
+        });
+
+        let mut args = [WlArgument {
+            o: core::ptr::null_mut(),
+        }];
+        // SAFETY: `wl_display.get_registry` memiliki signature `"n"` (opcode 1).
+        let version = unsafe { (lib.proxy_get_version)(display) };
+        // SAFETY: `display` valid dari `wl_display_connect`.
+        let registry = unsafe {
+            (lib.proxy_marshal_array_flags)(
+                display,
+                WL_DISPLAY_GET_REGISTRY,
+                lib.registry_iface,
+                version,
+                0,
+                args.as_mut_ptr(),
+            )
+        };
+        if registry.is_null() {
+            // SAFETY: Menutup display yang baru terhubung pada jalur gagal.
+            unsafe { (lib.display_disconnect)(display) };
+            return Err("failed to obtain wl_registry".to_string());
+        }
+
+        let globals_ptr = core::ptr::from_mut(globals.as_mut()).cast::<c_void>();
+        // SAFETY: `REGISTRY_LISTENER` statis dan `globals` tetap di heap hingga `Drop`.
+        let _ = unsafe {
+            (lib.proxy_add_listener)(
+                registry,
+                core::ptr::from_ref(&REGISTRY_LISTENER).cast(),
+                globals_ptr,
+            )
+        };
+
+        // Roundtrip pertama mengikat global; kedua mengumpulkan event `wl_output.mode`.
+        // SAFETY: `display` valid.
+        let rc1 = unsafe { (lib.display_roundtrip)(display) };
+        // SAFETY: `display` valid.
+        let rc2 = unsafe { (lib.display_roundtrip)(display) };
+        if rc1 < 0 || rc2 < 0 {
+            // SAFETY: Bersihkan registry & display pada jalur error.
+            unsafe {
+                (lib.proxy_destroy)(registry);
+                (lib.display_disconnect)(display);
+            }
+            return Err("wl_display_roundtrip failed during Wayland setup".to_string());
+        }
+        if globals.compositor.is_null() || globals.wm_base.is_null() {
+            // SAFETY: Bersihkan proxy sebelum return error.
+            unsafe {
+                if !globals.output.is_null() {
+                    (lib.proxy_destroy)(globals.output);
+                }
+                if !globals.seat.is_null() {
+                    (lib.proxy_destroy)(globals.seat);
+                }
+                if !globals.wm_base.is_null() {
+                    (lib.proxy_destroy)(globals.wm_base);
+                }
+                if !globals.compositor.is_null() {
+                    (lib.proxy_destroy)(globals.compositor);
+                }
+                (lib.proxy_destroy)(registry);
+                (lib.display_disconnect)(display);
+            }
+            return Err("compositor lacks wl_compositor or xdg_wm_base".to_string());
+        }
+
+        Ok(Self {
+            lib,
+            display,
+            registry,
+            globals,
+        })
+    }
+
+    /// display_ptr - Mengembalikan pointer `wl_display*` asli untuk ICD Vulkan.
+    pub fn display_ptr(&self) -> *mut u8 {
+        self.display.cast::<u8>()
+    }
+
+    /// output_dimensions - Mengembalikan resolusi `wl_output` aktif (fallback `1920x1080`).
+    pub fn output_dimensions(&self) -> (i32, i32) {
+        (self.globals.output_width, self.globals.output_height)
+    }
+
+    /// create_window - Membuat `wl_surface` + `xdg_surface` + `xdg_toplevel` dan menunggu configure awal.
+    ///
+    /// # Parameters
+    /// - `title`: Judul jendela UTF-8.
+    /// - `width`, `height`: Ukuran logis awal (minimal `1x1`).
+    ///
+    /// # Returns
+    /// `Ok(Box<WaylandWindowHandle>)` ter-configure dan siap diserahkan ke `vkCreateWaylandSurfaceKHR`.
+    ///
+    /// # Errors
+    /// Mengembalikan pesan error jika pembuatan proxy atau `roundtrip` gagal.
+    pub fn create_window(
+        &mut self,
+        title: &str,
+        width: i32,
+        height: i32,
+    ) -> Result<Box<WaylandWindowHandle>, String> {
+        let w = width.max(1);
+        let h = height.max(1);
+        let mut comp_args = [WlArgument {
+            o: core::ptr::null_mut(),
+        }];
+        // SAFETY: `self.globals.compositor` terjamin non-null setelah `connect_to`.
+        let comp_ver = unsafe { (self.lib.proxy_get_version)(self.globals.compositor) };
+        // SAFETY: `wl_compositor.create_surface` signature `"n"` (opcode 0).
+        let wl_surface = unsafe {
+            (self.lib.proxy_marshal_array_flags)(
+                self.globals.compositor,
+                WL_COMPOSITOR_CREATE_SURFACE,
+                self.lib.surface_iface,
+                comp_ver,
+                0,
+                comp_args.as_mut_ptr(),
+            )
+        };
+        if wl_surface.is_null() {
+            return Err("wl_compositor.create_surface failed".to_string());
+        }
+
+        let mut wm_args = [
+            WlArgument {
+                o: core::ptr::null_mut(),
+            },
+            WlArgument { o: wl_surface },
+        ];
+        // SAFETY: `self.globals.wm_base` valid dan non-null.
+        let wm_ver = unsafe { (self.lib.proxy_get_version)(self.globals.wm_base) };
+        // SAFETY: `xdg_wm_base.get_xdg_surface` signature `"no"` (opcode 2).
+        let xdg_surface = unsafe {
+            (self.lib.proxy_marshal_array_flags)(
+                self.globals.wm_base,
+                XDG_WM_BASE_GET_XDG_SURFACE,
+                self.lib.xdg.surface,
+                wm_ver,
+                0,
+                wm_args.as_mut_ptr(),
+            )
+        };
+        if xdg_surface.is_null() {
+            // SAFETY: Bersihkan `wl_surface` yang baru dibuat.
+            unsafe {
+                let _ = (self.lib.proxy_marshal_array_flags)(
+                    wl_surface,
+                    WL_SURFACE_DESTROY,
+                    core::ptr::null(),
+                    comp_ver,
+                    WL_MARSHAL_FLAG_DESTROY,
+                    core::ptr::null_mut(),
+                );
+            }
+            return Err("xdg_wm_base.get_xdg_surface failed".to_string());
+        }
+
+        let mut callback_ctx = Box::new(WindowCallbackCtx {
+            proxy_marshal_array_flags: self.lib.proxy_marshal_array_flags,
+            proxy_get_version: self.lib.proxy_get_version,
+            width: w,
+            height: h,
+            configured: false,
+            closed: false,
+        });
+        let ctx_ptr = core::ptr::from_mut(callback_ctx.as_mut()).cast::<c_void>();
+        // SAFETY: `XDG_SURFACE_LISTENER` statis dan `callback_ctx` tetap di heap hingga `destroy_window`.
+        let _ = unsafe {
+            (self.lib.proxy_add_listener)(
+                xdg_surface,
+                core::ptr::from_ref(&XDG_SURFACE_LISTENER).cast(),
+                ctx_ptr,
+            )
+        };
+
+        let mut surf_args = [WlArgument {
+            o: core::ptr::null_mut(),
+        }];
+        // SAFETY: `xdg_surface` valid.
+        let xdg_surf_ver = unsafe { (self.lib.proxy_get_version)(xdg_surface) };
+        // SAFETY: `xdg_surface.get_toplevel` signature `"n"` (opcode 1).
+        let xdg_toplevel = unsafe {
+            (self.lib.proxy_marshal_array_flags)(
+                xdg_surface,
+                XDG_SURFACE_GET_TOPLEVEL,
+                self.lib.xdg.toplevel,
+                xdg_surf_ver,
+                0,
+                surf_args.as_mut_ptr(),
+            )
+        };
+        if xdg_toplevel.is_null() {
+            // SAFETY: Bersihkan `xdg_surface` dan `wl_surface` yang baru dibuat.
+            unsafe {
+                let _ = (self.lib.proxy_marshal_array_flags)(
+                    xdg_surface,
+                    XDG_SURFACE_DESTROY,
+                    core::ptr::null(),
+                    xdg_surf_ver,
+                    WL_MARSHAL_FLAG_DESTROY,
+                    core::ptr::null_mut(),
+                );
+                let _ = (self.lib.proxy_marshal_array_flags)(
+                    wl_surface,
+                    WL_SURFACE_DESTROY,
+                    core::ptr::null(),
+                    comp_ver,
+                    WL_MARSHAL_FLAG_DESTROY,
+                    core::ptr::null_mut(),
+                );
+            }
+            return Err("xdg_surface.get_toplevel failed".to_string());
+        }
+
+        // SAFETY: `XDG_TOPLEVEL_LISTENER` statis dan `callback_ctx` tetap di heap hingga `destroy_window`.
+        let _ = unsafe {
+            (self.lib.proxy_add_listener)(
+                xdg_toplevel,
+                core::ptr::from_ref(&XDG_TOPLEVEL_LISTENER).cast(),
+                ctx_ptr,
+            )
+        };
+
+        let c_title = CString::new(title).unwrap_or_else(|_| CString::from(c"win64"));
+        let mut title_args = [WlArgument {
+            s: c_title.as_ptr(),
+        }];
+        // SAFETY: `xdg_toplevel` valid.
+        let tl_ver = unsafe { (self.lib.proxy_get_version)(xdg_toplevel) };
+        // SAFETY: `xdg_toplevel.set_title` signature `"s"` (opcode 2).
+        let _ = unsafe {
+            (self.lib.proxy_marshal_array_flags)(
+                xdg_toplevel,
+                XDG_TOPLEVEL_SET_TITLE,
+                core::ptr::null(),
+                tl_ver,
+                0,
+                title_args.as_mut_ptr(),
+            )
+        };
+        let mut app_id_args = [WlArgument {
+            s: c"win64-wayland-runner".as_ptr(),
+        }];
+        // SAFETY: `xdg_toplevel.set_app_id` signature `"s"` (opcode 3).
+        let _ = unsafe {
+            (self.lib.proxy_marshal_array_flags)(
+                xdg_toplevel,
+                XDG_TOPLEVEL_SET_APP_ID,
+                core::ptr::null(),
+                tl_ver,
+                0,
+                app_id_args.as_mut_ptr(),
+            )
+        };
+        let mut geom_args = [
+            WlArgument { i: 0 },
+            WlArgument { i: 0 },
+            WlArgument { i: w },
+            WlArgument { i: h },
+        ];
+        // SAFETY: `xdg_surface.set_window_geometry` signature `"iiii"` (opcode 3).
+        let _ = unsafe {
+            (self.lib.proxy_marshal_array_flags)(
+                xdg_surface,
+                XDG_SURFACE_SET_WINDOW_GEOMETRY,
+                core::ptr::null(),
+                xdg_surf_ver,
+                0,
+                geom_args.as_mut_ptr(),
+            )
+        };
+        // SAFETY: Commit awal memicu event `xdg_surface.configure` dari compositor.
+        let _ = unsafe {
+            (self.lib.proxy_marshal_array_flags)(
+                wl_surface,
+                WL_SURFACE_COMMIT,
+                core::ptr::null(),
+                comp_ver,
+                0,
+                core::ptr::null_mut(),
+            )
+        };
+
+        for _ in 0..4 {
+            self.roundtrip()?;
+            if callback_ctx.configured {
+                break;
+            }
+        }
+
+        let configured = callback_ctx.configured;
+        let closed = callback_ctx.closed;
+        let final_w = callback_ctx.width;
+        let final_h = callback_ctx.height;
+        Ok(Box::new(WaylandWindowHandle {
+            display: self.display.cast::<u8>(),
+            surface: wl_surface.cast::<u8>(),
+            xdg_surface: xdg_surface.cast::<u8>(),
+            xdg_toplevel: xdg_toplevel.cast::<u8>(),
+            width: final_w,
+            height: final_h,
+            configured,
+            closed,
+            callback_ctx,
+        }))
+    }
+
+    /// resize_window - Memperbarui geometry `xdg_surface` dan melakukan commit.
+    pub fn resize_window(&self, window: &mut WaylandWindowHandle, width: i32, height: i32) {
+        let w = width.max(1);
+        let h = height.max(1);
+        window.width = w;
+        window.height = h;
+        window.callback_ctx.width = w;
+        window.callback_ctx.height = h;
+        let mut geom_args = [
+            WlArgument { i: 0 },
+            WlArgument { i: 0 },
+            WlArgument { i: w },
+            WlArgument { i: h },
+        ];
+        let xdg_surface = window.xdg_surface.cast::<c_void>();
+        let wl_surface = window.surface.cast::<c_void>();
+        // SAFETY: Proxy `xdg_surface` dan `wl_surface` dimiliki oleh `window` yang masih hidup.
+        unsafe {
+            let xdg_ver = (self.lib.proxy_get_version)(xdg_surface);
+            let _ = (self.lib.proxy_marshal_array_flags)(
+                xdg_surface,
+                XDG_SURFACE_SET_WINDOW_GEOMETRY,
+                core::ptr::null(),
+                xdg_ver,
+                0,
+                geom_args.as_mut_ptr(),
+            );
+            let surf_ver = (self.lib.proxy_get_version)(wl_surface);
+            let _ = (self.lib.proxy_marshal_array_flags)(
+                wl_surface,
+                WL_SURFACE_COMMIT,
+                core::ptr::null(),
+                surf_ver,
+                0,
+                core::ptr::null_mut(),
+            );
+            let _ = (self.lib.display_flush)(self.display);
+        }
+    }
+
+    /// destroy_window - Menghancurkan `xdg_toplevel`, `xdg_surface`, dan `wl_surface` berurutan.
+    pub fn destroy_window(&mut self, window: Box<WaylandWindowHandle>) {
+        // SAFETY: Menghancurkan child terlebih dahulu (`toplevel` -> `xdg_surface` -> `wl_surface`)
+        // sebelum `window.callback_ctx` dilepas saat akhir fungsi.
+        unsafe {
+            if !window.xdg_toplevel.is_null() {
+                let p = window.xdg_toplevel.cast::<c_void>();
+                let ver = (self.lib.proxy_get_version)(p);
+                let _ = (self.lib.proxy_marshal_array_flags)(
+                    p,
+                    XDG_TOPLEVEL_DESTROY,
+                    core::ptr::null(),
+                    ver,
+                    WL_MARSHAL_FLAG_DESTROY,
+                    core::ptr::null_mut(),
+                );
+            }
+            if !window.xdg_surface.is_null() {
+                let p = window.xdg_surface.cast::<c_void>();
+                let ver = (self.lib.proxy_get_version)(p);
+                let _ = (self.lib.proxy_marshal_array_flags)(
+                    p,
+                    XDG_SURFACE_DESTROY,
+                    core::ptr::null(),
+                    ver,
+                    WL_MARSHAL_FLAG_DESTROY,
+                    core::ptr::null_mut(),
+                );
+            }
+            if !window.surface.is_null() {
+                let p = window.surface.cast::<c_void>();
+                let ver = (self.lib.proxy_get_version)(p);
+                let _ = (self.lib.proxy_marshal_array_flags)(
+                    p,
+                    WL_SURFACE_DESTROY,
+                    core::ptr::null(),
+                    ver,
+                    WL_MARSHAL_FLAG_DESTROY,
+                    core::ptr::null_mut(),
+                );
+            }
+            let _ = (self.lib.display_flush)(self.display);
+        }
+        drop(window);
+    }
+
+    /// roundtrip - Menjalankan `wl_display_roundtrip` sinkron.
+    pub fn roundtrip(&self) -> Result<(), String> {
+        // SAFETY: `self.display` valid selama `WaylandConnection` hidup.
+        let rc = unsafe { (self.lib.display_roundtrip)(self.display) };
+        if rc < 0 {
+            Err("wl_display_roundtrip failed".to_string())
+        } else {
+            Ok(())
+        }
+    }
+
+    /// dispatch_pending - Memproses antrean event Wayland yang sudah masuk tanpa memblokir.
+    pub fn dispatch_pending(&self) -> Result<(), String> {
+        // SAFETY: `self.display` valid selama `WaylandConnection` hidup.
+        let rc = unsafe { (self.lib.display_dispatch_pending)(self.display) };
+        // SAFETY: Flush permintaan tertunda (mis. `pong`/`ack_configure`).
+        let _ = unsafe { (self.lib.display_flush)(self.display) };
+        if rc < 0 {
+            Err("wl_display_dispatch_pending failed".to_string())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl Drop for WaylandConnection {
+    fn drop(&mut self) {
+        // SAFETY: Menutup seluruh proxy global lalu memutus `wl_display` tepat sekali saat `Drop`.
+        unsafe {
+            if !self.globals.output.is_null() {
+                (self.lib.proxy_destroy)(self.globals.output);
+            }
+            if !self.globals.seat.is_null() {
+                (self.lib.proxy_destroy)(self.globals.seat);
+            }
+            if !self.globals.wm_base.is_null() {
+                let ver = (self.lib.proxy_get_version)(self.globals.wm_base);
+                let _ = (self.lib.proxy_marshal_array_flags)(
+                    self.globals.wm_base,
+                    XDG_WM_BASE_DESTROY,
+                    core::ptr::null(),
+                    ver,
+                    WL_MARSHAL_FLAG_DESTROY,
+                    core::ptr::null_mut(),
+                );
+            }
+            if !self.globals.compositor.is_null() {
+                (self.lib.proxy_destroy)(self.globals.compositor);
+            }
+            if !self.registry.is_null() {
+                (self.lib.proxy_destroy)(self.registry);
+            }
+            if !self.display.is_null() {
+                (self.lib.display_disconnect)(self.display);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wayland_client_opens_configures_and_destroys_real_window() {
+        let missing = WaylandConnection::connect_to(Some("nonexistent-test-socket-999"));
+        assert!(missing.is_err());
+
+        if std::env::var_os("WAYLAND_DISPLAY").is_none() {
+            return;
+        }
+        let mut conn = match WaylandConnection::connect() {
+            Ok(c) => c,
+            Err(err) => panic!("expected live Wayland display: {err}"),
+        };
+        assert!(!conn.display_ptr().is_null());
+        let win = match conn.create_window("win64-test", 320, 240) {
+            Ok(w) => w,
+            Err(err) => panic!("create_window failed: {err}"),
+        };
+        assert!(!win.display.is_null());
+        assert!(!win.surface.is_null());
+        assert!(win.configured);
+        assert!(conn.roundtrip().is_ok());
+        conn.destroy_window(win);
+    }
+}

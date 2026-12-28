@@ -5,6 +5,7 @@ members = [
     "crates/windows-runtime",
     "crates/linux-host",
     "crates/executable-runner",
+    "crates/wayland-runner",
 ]
 
 [workspace.package]
