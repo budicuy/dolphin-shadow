@@ -1,14 +1,14 @@
 // Copyright (c) budicuy by dolphin developer 2026
 //! Parser argumen CLI bebas `std` untuk binary `win64-runner`.
 
-use linux_host::SymbolTraceMode;
+use linux_host::TraceFilter;
 
 /// Pesan penggunaan ringkas CLI `win64-runner`.
 pub const USAGE_TEXT: &str =
-    "Usage:\n  win64-runner inspect <path.exe>\n  win64-runner run [--trace-symbols] [--prefix <dir>] <path.exe>\n";
+    "Usage:\n  win64-runner inspect <path.exe>\n  win64-runner run [--trace-symbols | --trace-module=<list>] [--prefix <dir>] <path.exe>\n";
 
 /// Command - Perintah CLI yang sudah tervalidasi.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command<'a> {
     /// Audit statis header dan Import Directory PE32+.
     Inspect {
@@ -21,8 +21,8 @@ pub enum Command<'a> {
         path_nul: &'a [u8],
         /// Direktori prefix opsional (`None` = direktori induk `path_nul`).
         prefix_nul: Option<&'a [u8]>,
-        /// Pilihan pencatatan `[CALL]` pada `stderr`.
-        trace_mode: SymbolTraceMode,
+        /// Kebijakan pelacakan panggilan API Win64 pada `stderr`.
+        trace_filter: TraceFilter,
     },
 }
 
@@ -45,7 +45,7 @@ fn strip_nul(arg: &[u8]) -> &[u8] {
 /// Mengembalikan `Err(USAGE_TEXT)` bila argumen kurang, berlebih, duplikat, atau tidak dikenal.
 ///
 /// # Context
-/// Fungsi `no_std` murni tanpa alokasi heap.
+/// Fungsi `no_std` murni tanpa alokasi heap untuk `Disabled`/`All`.
 pub fn parse_args<'a>(args: &[&'a [u8]]) -> Result<Command<'a>, &'static str> {
     let Some((cmd, rest)) = args.split_first() else {
         return Err(USAGE_TEXT);
@@ -56,7 +56,7 @@ pub fn parse_args<'a>(args: &[&'a [u8]]) -> Result<Command<'a>, &'static str> {
             _ => Err(USAGE_TEXT),
         },
         b"run" => {
-            let mut trace_mode = SymbolTraceMode::Disabled;
+            let mut trace_filter = TraceFilter::Disabled;
             let mut saw_trace = false;
             let mut prefix_nul: Option<&'a [u8]> = None;
             let mut target_path: Option<&'a [u8]> = None;
@@ -69,7 +69,20 @@ pub fn parse_args<'a>(args: &[&'a [u8]]) -> Result<Command<'a>, &'static str> {
                         return Err(USAGE_TEXT);
                     }
                     saw_trace = true;
-                    trace_mode = SymbolTraceMode::Enabled;
+                    trace_filter = TraceFilter::All;
+                    index += 1;
+                } else if let Some(csv_bytes) = token.strip_prefix(b"--trace-module=") {
+                    if saw_trace {
+                        return Err(USAGE_TEXT);
+                    }
+                    let Ok(csv_str) = core::str::from_utf8(csv_bytes) else {
+                        return Err(USAGE_TEXT);
+                    };
+                    let Ok(parsed) = TraceFilter::parse_modules(csv_str) else {
+                        return Err(USAGE_TEXT);
+                    };
+                    saw_trace = true;
+                    trace_filter = parsed;
                     index += 1;
                 } else if token == b"--prefix" {
                     if prefix_nul.is_some() || index + 1 >= rest.len() {
@@ -90,7 +103,7 @@ pub fn parse_args<'a>(args: &[&'a [u8]]) -> Result<Command<'a>, &'static str> {
             Ok(Command::Run {
                 path_nul,
                 prefix_nul,
-                trace_mode,
+                trace_filter,
             })
         }
         _ => Err(USAGE_TEXT),

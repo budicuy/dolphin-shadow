@@ -75,3 +75,10 @@ EXPORTS
     AddVectoredExceptionHandler
     RemoveVectoredExceptionHandler
     RaiseException
+    RtlUnwindEx
+    DeleteFileW
+    GetSystemInfo
+    GetSystemTimeAsFileTime
+    WideCharToMultiByte
+    TryEnterCriticalSection
+    SwitchToThread

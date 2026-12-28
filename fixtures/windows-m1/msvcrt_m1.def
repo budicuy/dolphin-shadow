@@ -19,3 +19,11 @@ EXPORTS
     _errno
     _wcsicmp
     abort
+    memmove
+    strtoul
+    _strtoui64
+    fseek
+    ftell
+    fputc
+    getc
+    ungetc

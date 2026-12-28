@@ -366,6 +366,7 @@ fn wave_one_c_seh_unwind_fixture_succeeds() {
     assert!(stdout.contains("PASS PDATA_LOOKUP\n"), "stdout: {stdout}");
     assert!(stdout.contains("PASS VIRTUAL_UNWIND\n"), "stdout: {stdout}");
     assert!(stdout.contains("PASS VEH_RAISE\n"), "stdout: {stdout}");
+    assert!(stdout.contains("PASS RTL_UNWIND_EX\n"), "stdout: {stdout}");
     assert!(stdout.contains("SEH_UNWIND_OK\n"), "stdout: {stdout}");
 }
 
@@ -433,4 +434,113 @@ fn wave_one_c_external_windows_pe_smoke_check() {
         code == Some(0) || (code == Some(127) && stderr.contains("[MISSING] ")),
         "external PE unexpected exit {code:?}, stderr: {stderr}"
     );
+}
+
+#[test]
+fn wave_two_a_prep_fixture_and_trace_module_filter_succeed() {
+    let exe = m1_fixture_path("wave2a_dxvk_prep_test.exe");
+    let prefix = std::env::temp_dir().join(format!("win64_w2a_prefix_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&prefix);
+    assert!(std::fs::create_dir_all(&prefix).is_ok());
+
+    let output = match Command::new(runner_binary())
+        .arg("run")
+        .arg("--trace-module=ADVAPI32")
+        .arg("--prefix")
+        .arg(&prefix)
+        .arg(&exe)
+        .output()
+    {
+        Ok(out) => out,
+        Err(err) => panic!("failed to run wave2a_dxvk_prep_test.exe: {err}"),
+    };
+    let _ = std::fs::remove_dir_all(&prefix);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "WAVE2A_DXVK_PREP_OK\n"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("[CALL] advapi32.dll!AllocateLocallyUniqueId -> 0x"),
+        "expected advapi32 trace in:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("[CALL] kernel32.dll!"),
+        "unexpected kernel32 trace with --trace-module=ADVAPI32:\n{stderr}"
+    );
+}
+
+#[test]
+fn wave_two_a_cli_rejects_invalid_trace_module_combinations() {
+    let both = match Command::new(runner_binary())
+        .args(["run", "--trace-symbols", "--trace-module=dxgi", "app.exe"])
+        .output()
+    {
+        Ok(out) => out,
+        Err(err) => panic!("failed to run win64-runner: {err}"),
+    };
+    assert_eq!(both.status.code(), Some(2));
+
+    let empty = match Command::new(runner_binary())
+        .args(["run", "--trace-module=", "app.exe"])
+        .output()
+    {
+        Ok(out) => out,
+        Err(err) => panic!("failed to run win64-runner: {err}"),
+    };
+    assert_eq!(empty.status.code(), Some(2));
+}
+
+#[test]
+fn wave_two_a_dxvk_inspect_reports_zero_non_graphics_missing() {
+    let base = PathBuf::from("/home/budicuy/Faugus/stella-sora/drive_c/windows/system32");
+    let expectations = [
+        ("dxgi.dll", "Summary: 161 ready, 38 missing"),
+        ("d3d11.dll", "Summary: 157 ready, 43 missing"),
+    ];
+    for (dll, expected_summary) in expectations {
+        let path = base.join(dll);
+        if !path.is_file() {
+            return;
+        }
+        let output = match Command::new(runner_binary())
+            .arg("inspect")
+            .arg(&path)
+            .output()
+        {
+            Ok(out) => out,
+            Err(err) => panic!("failed to inspect {dll}: {err}"),
+        };
+        assert!(output.status.success());
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains(expected_summary),
+            "expected '{expected_summary}' for {dll}, got:\n{stdout}"
+        );
+        for line in stdout.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("[MISSING] ") {
+                let lower = trimmed.to_ascii_lowercase();
+                for non_gfx in [
+                    "kernel32.dll!",
+                    "msvcrt.dll!",
+                    "advapi32.dll!",
+                    "setupapi.dll!",
+                    "version.dll!",
+                ] {
+                    assert!(
+                        !lower.contains(non_gfx),
+                        "unexpected non-graphics missing in {dll}: {trimmed}"
+                    );
+                }
+            }
+        }
+    }
 }

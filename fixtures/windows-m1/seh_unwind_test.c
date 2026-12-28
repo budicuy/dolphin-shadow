@@ -1,7 +1,8 @@
 /* Copyright (c) budicuy by dolphin developer 2026 */
-/* Fixture PE64 Wave 1C: .pdata, RtlLookupFunctionEntry, RtlCaptureContext, RtlVirtualUnwind, VEH + RaiseException. */
+/* Fixture PE64 Wave 2A: .pdata, CONTEXT 1232B, RtlVirtualUnwind, RtlUnwindEx, dan VEH + RaiseException. */
 
 typedef unsigned char u8;
+typedef unsigned short u16;
 typedef unsigned int u32;
 typedef unsigned long long u64;
 typedef int i32;
@@ -18,7 +19,13 @@ typedef struct _RUNTIME_FUNCTION {
     u32 UnwindData;
 } RUNTIME_FUNCTION;
 
-typedef struct _X64_CONTEXT_SUBSET {
+typedef struct __declspec(align(16)) _X64_CONTEXT {
+    u64 PHome[6];
+    u32 ContextFlags;
+    u32 MxCsr;
+    u16 SegCs, SegDs, SegEs, SegFs, SegGs, SegSs;
+    u32 EFlags;
+    u64 Dr[6];
     u64 Rax;
     u64 Rcx;
     u64 Rdx;
@@ -36,8 +43,19 @@ typedef struct _X64_CONTEXT_SUBSET {
     u64 R14;
     u64 R15;
     u64 Rip;
-    u64 EFlags;
-} X64_CONTEXT_SUBSET;
+    u8 FltSave[512];
+    u8 VectorRegister[416];
+    u64 VectorControl;
+    u64 DebugControl;
+    u64 LastBranchToRip;
+    u64 LastBranchFromRip;
+    u64 LastExceptionToRip;
+    u64 LastExceptionFromRip;
+} X64_CONTEXT;
+
+_Static_assert(sizeof(X64_CONTEXT) == 1232, "CONTEXT must be 1232 bytes");
+_Static_assert(__builtin_offsetof(X64_CONTEXT, Rsp) == 0x98, "Rsp offset mismatch");
+_Static_assert(__builtin_offsetof(X64_CONTEXT, Rip) == 0xF8, "Rip offset mismatch");
 
 typedef struct _EXCEPTION_RECORD {
     u32 ExceptionCode;
@@ -51,7 +69,7 @@ typedef struct _EXCEPTION_RECORD {
 
 typedef struct _EXCEPTION_POINTERS {
     EXCEPTION_RECORD *ExceptionRecord;
-    X64_CONTEXT_SUBSET *ContextRecord;
+    X64_CONTEXT *ContextRecord;
 } EXCEPTION_POINTERS;
 
 typedef i32 (__cdecl *PVECTORED_EXCEPTION_HANDLER)(EXCEPTION_POINTERS *ExceptionInfo);
@@ -64,8 +82,9 @@ __declspec(dllimport) i32 TlsSetValue(u32 dwTlsIndex, PVOID lpTlsValue);
 __declspec(dllimport) PVOID TlsGetValue(u32 dwTlsIndex);
 __declspec(dllimport) i32 TlsFree(u32 dwTlsIndex);
 __declspec(dllimport) RUNTIME_FUNCTION *RtlLookupFunctionEntry(u64 ControlPc, u64 *ImageBase, void *HistoryTable);
-__declspec(dllimport) u64 RtlVirtualUnwind(u32 HandlerType, u64 ImageBase, u64 ControlPc, const RUNTIME_FUNCTION *FunctionEntry, X64_CONTEXT_SUBSET *ContextRecord, u64 *HandlerData, u64 *EstablisherFrame, void *ContextPointers);
-__declspec(dllimport) void RtlCaptureContext(X64_CONTEXT_SUBSET *ContextRecord);
+__declspec(dllimport) u64 RtlVirtualUnwind(u32 HandlerType, u64 ImageBase, u64 ControlPc, const RUNTIME_FUNCTION *FunctionEntry, X64_CONTEXT *ContextRecord, u64 *HandlerData, u64 *EstablisherFrame, void *ContextPointers);
+__declspec(dllimport) void RtlCaptureContext(X64_CONTEXT *ContextRecord);
+__declspec(dllimport) void RtlUnwindEx(u64 TargetFrame, u64 TargetIp, const EXCEPTION_RECORD *ExceptionRecord, u64 ReturnValue, X64_CONTEXT *ContextRecord, void *HistoryTable);
 __declspec(dllimport) u64 AddVectoredExceptionHandler(u32 First, PVECTORED_EXCEPTION_HANDLER Handler);
 __declspec(dllimport) u32 RemoveVectoredExceptionHandler(u64 Handle);
 __declspec(dllimport) void RaiseException(u32 dwExceptionCode, u32 dwExceptionFlags, u32 nNumberOfArguments, const u64 *lpArguments);
@@ -82,6 +101,8 @@ static u64 g_veh_tls_val;
 static u64 g_veh_self_handle;
 static u32 g_veh_self_removed;
 static volatile u64 g_sink;
+static volatile u64 g_unwind_ret;
+static X64_CONTEXT g_unwind_target_ctx;
 
 static void write_str(const char *s) {
     u32 len = 0;
@@ -117,7 +138,7 @@ __declspec(noinline) static i32 inner_frame(u64 outer_base, u64 outer_begin, u64
     scratch[1] = outer_end;
     g_sink += scratch[0] & 0xF;
 
-    X64_CONTEXT_SUBSET ctx;
+    X64_CONTEXT ctx;
     zero_bytes(&ctx, (u32)sizeof(ctx));
     RtlCaptureContext(&ctx);
 
@@ -192,6 +213,19 @@ static i32 veh_second(EXCEPTION_POINTERS *info) {
     return EXCEPTION_CONTINUE_EXECUTION;
 }
 
+__declspec(noinline) static void unwind_ex_landing(void) {
+    /* Dipanggil lewat RtlUnwindEx dengan nilai rax = 0x12345678 dan rsp valid dari mainCRTStartup. */
+    u64 captured_rax = 0;
+    __asm__ volatile("mov %0, %%rax" : "=r"(captured_rax));
+    g_unwind_ret = captured_rax;
+    if (g_unwind_ret != 0x12345678ULL) {
+        fail("UNWIND_EX_RAX", 41);
+    }
+    write_str("PASS RTL_UNWIND_EX\n");
+    write_str("SEH_UNWIND_OK\n");
+    ExitProcess(0);
+}
+
 void mainCRTStartup(void) {
     g_stdout = GetStdHandle(STD_OUTPUT_HANDLE);
 
@@ -247,6 +281,11 @@ void mainCRTStartup(void) {
     (void)TlsFree(g_tls_slot);
 
     write_str("PASS VEH_RAISE\n");
-    write_str("SEH_UNWIND_OK\n");
-    ExitProcess(0);
+
+    zero_bytes(&g_unwind_target_ctx, (u32)sizeof(g_unwind_target_ctx));
+    RtlCaptureContext(&g_unwind_target_ctx);
+    /* Pindahkan rsp mundur 8 byte (slot return address palsu ter-align 16-byte) agar fungsi C biasa bisa dieksekusi. */
+    g_unwind_target_ctx.Rsp = (g_unwind_target_ctx.Rsp & ~0xFULL) - 0x28ULL;
+    RtlUnwindEx(0, (u64)&unwind_ex_landing, (const EXCEPTION_RECORD *)0, 0x12345678ULL, &g_unwind_target_ctx, (void *)0);
+    fail("UNWIND_EX_RETURNED", 40);
 }

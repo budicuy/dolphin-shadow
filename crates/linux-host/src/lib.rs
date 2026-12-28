@@ -39,6 +39,7 @@ pub use sync_primitives::{
 };
 pub use syscall::{Errno, FileDescriptor};
 pub use thread_manager::{GuestThreadStart, STILL_ACTIVE, ThreadControlBlock, ThreadManager};
+pub use windows_runtime::trace_filter::TraceFilter;
 
 /// HostError - Kesalahan pada lapisan host Linux x86-64.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

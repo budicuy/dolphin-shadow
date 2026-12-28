@@ -15,7 +15,9 @@ use linux_host::syscall::{
     FileDescriptor, O_CLOEXEC, O_RDONLY, sys_close, sys_exit_group, sys_fstat_size, sys_openat,
     sys_read, sys_write,
 };
-use linux_host::{HostError, MmapAllocator, inspect_executable, load_and_run_executable};
+use linux_host::{
+    HostError, MmapAllocator, inspect_executable, load_and_run_executable_filtered,
+};
 use smallvec::SmallVec;
 
 #[global_allocator]
@@ -177,14 +179,14 @@ extern "C" fn runner_main(argc: usize, argv: *const *const u8) -> ! {
         cli::Command::Run {
             path_nul,
             prefix_nul,
-            trace_mode,
+            trace_filter,
         } => {
             let prefix = match prefix_nul {
                 Some(p) => p.strip_suffix(&[0]).unwrap_or(p),
                 None => parent_dir_of(path_nul),
             };
             read_entire_file(path_nul)
-                .and_then(|bytes| load_and_run_executable(&bytes, prefix, trace_mode))
+                .and_then(|bytes| load_and_run_executable_filtered(&bytes, prefix, trace_filter))
         }
     };
 
