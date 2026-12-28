@@ -8,9 +8,10 @@ use alloc::vec::Vec;
 use core::num::NonZeroUsize;
 use core::ptr::NonNull;
 use portable_executable::{
-    BASE_RELOCATION_DIRECTORY_INDEX, ExportTarget, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ,
-    IMAGE_SCN_MEM_WRITE, PortableExecutable, RelativeVirtualAddress, SymbolLookup, TlsDirectory64,
-    VirtualAddress, apply_relocations,
+    BASE_RELOCATION_DIRECTORY_INDEX, EXCEPTION_DIRECTORY_INDEX, ExportTarget,
+    IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ, IMAGE_SCN_MEM_WRITE, PortableExecutable,
+    RelativeVirtualAddress, RuntimeFunction, SymbolLookup, TlsDirectory64, VirtualAddress,
+    apply_relocations, find_runtime_function,
 };
 use smallvec::SmallVec;
 use windows_runtime::MAX_STATIC_TLS_SLOTS;
@@ -68,6 +69,9 @@ struct LoadedImageData {
     tls_slot: Option<u32>,
     tls_template: Vec<u8>,
     tls_zero_fill: usize,
+    pdata_functions: Vec<RuntimeFunction>,
+    pdata_dir: Option<(RelativeVirtualAddress, usize)>,
+    readable_spans: SmallVec<[(u32, u32); 16]>,
 }
 
 /// StaticTlsTemplate - Snapshot template Static TLS satu modul untuk diinisialisasi di thread baru.
@@ -713,6 +717,91 @@ impl ModuleLoader {
         Some(&entry.full_path_utf16)
     }
 
+    /// lookup_runtime_function_ptr - Mencari pointer `RuntimeFunction` terpetakan untuk `control_pc`.
+    ///
+    /// # Parameters
+    /// - `control_pc`: Alamat instruksi absolut 64-bit.
+    ///
+    /// # Returns
+    /// `Some((*const RuntimeFunction, ModuleHandle))` yang menunjuk langsung ke `.pdata`
+    /// image terpetakan sehingga tetap valid setelah `FutexLock` dilepas.
+    ///
+    /// # Context
+    /// Dipanggil oleh `win64_rtl_lookup_function_entry`.
+    pub fn lookup_runtime_function_ptr(
+        &self,
+        control_pc: VirtualAddress,
+    ) -> Option<(*const RuntimeFunction, ModuleHandle)> {
+        let pc = control_pc.as_u64();
+        for img in &self.images {
+            let base = img.handle.0;
+            let end = base.checked_add(u64::try_from(img.image_size).ok()?)?;
+            if pc < base || pc >= end {
+                continue;
+            }
+            let rva_u32 = u32::try_from(pc.checked_sub(base)?).ok()?;
+            let rva = RelativeVirtualAddress::new(rva_u32);
+            let target = find_runtime_function(&img.pdata_functions, rva)?;
+            let (pdata_rva, entry_count) = img.pdata_dir?;
+            let pdata_off = usize::try_from(pdata_rva.as_u32()).ok()?;
+            let pdata_bytes = entry_count.checked_mul(12)?;
+            if pdata_off.checked_add(pdata_bytes)? > img.image_size {
+                return None;
+            }
+            // SAFETY: `.pdata` telah terpetakan `PROT_READ` sepanjang `entry_count * 12` byte.
+            let mapped_base = unsafe { img.base.byte_add(pdata_off).as_ptr() };
+            for idx in 0..entry_count {
+                let byte_off = idx.checked_mul(12)?;
+                // SAFETY: `byte_off + 12 <= pdata_bytes` dan dalam batas `image_size`.
+                let entry_ptr = unsafe { mapped_base.add(byte_off) };
+                // SAFETY: Membaca 12 byte `RUNTIME_FUNCTION` via `read_unaligned` bebas alignment UB.
+                let raw = unsafe { core::ptr::read_unaligned(entry_ptr.cast::<[u8; 12]>()) };
+                let begin = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+                let fn_end = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
+                let unwind = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]);
+                if begin == target.begin_address.as_u32()
+                    && fn_end == target.end_address.as_u32()
+                    && unwind == target.unwind_data.as_u32()
+                {
+                    return Some((entry_ptr.cast::<RuntimeFunction>(), img.handle));
+                }
+            }
+            return None;
+        }
+        None
+    }
+
+    /// unwind_region_for_rva - Mengembalikan pointer & batas panjang region readable untuk `UNWIND_INFO`.
+    ///
+    /// # Parameters
+    /// - `image_base`: `ModuleHandle` modul target.
+    /// - `unwind_rva`: RVA awal struktur `UNWIND_INFO`.
+    ///
+    /// # Returns
+    /// `Some((ptr, remaining_len))` yang dibatasi hingga akhir section readable terkait.
+    ///
+    /// # Context
+    /// Mencegah pembacaan `UNWIND_INFO` menyentuh halaman `PROT_NONE` atau luar image.
+    pub fn unwind_region_for_rva(
+        &self,
+        image_base: ModuleHandle,
+        unwind_rva: RelativeVirtualAddress,
+    ) -> Option<(NonNull<u8>, usize)> {
+        let img = self.images.iter().find(|item| item.handle == image_base)?;
+        let rva = unwind_rva.as_u32();
+        for &(start, end) in &img.readable_spans {
+            if rva >= start && rva < end {
+                let offset = usize::try_from(rva).ok()?;
+                let end_usize = usize::try_from(end).ok()?.min(img.image_size);
+                let len = end_usize.checked_sub(offset)?;
+                // SAFETY: `offset < end_usize <= img.image_size` pada region readable terpetakan.
+                let ptr = unsafe { img.base.byte_add(offset) };
+                return Some((ptr, len));
+            }
+        }
+        None
+    }
+
     /// load_executable_bytes - Memetakan `.exe` utama beserta dependensinya dan mengembalikan callback pending.
     ///
     /// # Parameters
@@ -851,6 +940,28 @@ impl ModuleLoader {
         let imports = executable.parse_imports()?;
         let cached_exports = cache_exports(&executable)?;
         let tls_dir = executable.parse_tls_directory()?;
+        let pdata_functions = executable.parse_exception_directory()?.into_vec();
+        let pdata_dir = executable
+            .data_directory(EXCEPTION_DIRECTORY_INDEX)
+            .and_then(|dir| {
+                if dir.size == 0 || dir.virtual_address.as_u32() == 0 {
+                    None
+                } else {
+                    usize::try_from(dir.size / 12)
+                        .ok()
+                        .map(|count| (dir.virtual_address, count))
+                }
+            });
+        let mut readable_spans = SmallVec::<[(u32, u32); 16]>::new();
+        for section in executable.sections() {
+            if (section.characteristics & IMAGE_SCN_MEM_READ) == 0 {
+                continue;
+            }
+            let span = section.virtual_size.max(section.size_of_raw_data);
+            if let Some(end) = section.virtual_address.as_u32().checked_add(span) {
+                readable_spans.push((section.virtual_address.as_u32(), end));
+            }
+        }
 
         let image_size = usize::try_from(executable.size_of_image())
             .map_err(|_| HostError::IoError("image size overflow"))?;
@@ -928,6 +1039,9 @@ impl ModuleLoader {
             tls_slot: tls_slot_index,
             tls_template,
             tls_zero_fill,
+            pdata_functions,
+            pdata_dir,
+            readable_spans,
         });
 
         // Muat setiap DLL unik tepat SEKALI agar `ref_count` tidak membengkak per simbol.
@@ -1299,6 +1413,9 @@ mod tests {
             tls_slot: None,
             tls_template: Vec::new(),
             tls_zero_fill: 0,
+            pdata_functions: Vec::new(),
+            pdata_dir: None,
+            readable_spans: SmallVec::new(),
         });
         loader.modules.insert(ModuleEntry {
             handle,

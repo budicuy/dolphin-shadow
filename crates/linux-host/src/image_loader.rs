@@ -68,7 +68,7 @@ pub fn inspect_executable(pe_bytes: &[u8], out_fd: FileDescriptor) -> Result<(),
     let executable = PortableExecutable::parse(pe_bytes)?;
     executable.validate_image_layout()?;
     let imports = executable.parse_imports()?;
-    let report = SymbolRegistry::wave_one_b().audit_imports(&imports);
+    let report = SymbolRegistry::wave_one_c().audit_imports(&imports);
 
     let mut buffer = ReportBuffer::new();
     format_inspect_report(&mut buffer, &executable, &report)

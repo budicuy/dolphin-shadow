@@ -9,6 +9,7 @@ pub mod image_loader;
 pub mod module_loader;
 pub mod msvcrt_api;
 pub mod ntsync_device;
+pub mod seh_host;
 pub mod sync_primitives;
 pub mod syscall;
 pub mod thread_context;
@@ -23,6 +24,11 @@ pub use filesystem::HostFilesystem;
 pub use image_loader::{SymbolTraceMode, inspect_executable, load_and_run_executable};
 pub use module_loader::{DllCallReason, ModuleLoader};
 pub use ntsync_device::LinuxNtSyncDevice;
+pub use seh_host::{
+    EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH, EXCEPTION_MAXIMUM_PARAMETERS,
+    ExceptionPointers, ExceptionRecord, VectoredExceptionHandlerFn, VectoredHandlerOrder,
+    VectoredHandlerTable, dispatch_vectored_handlers,
+};
 pub use sync_primitives::{
     ConditionVariableLayout, CriticalSectionLayout, FutexLock, FutexLockGuard, LockMode,
     SrwLockLayout,

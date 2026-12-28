@@ -5,7 +5,7 @@ use core::alloc::{GlobalAlloc, Layout};
 use core::num::NonZeroUsize;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
-use portable_executable::{SymbolLookup, VirtualAddress};
+use portable_executable::{RuntimeFunction, SymbolLookup, VirtualAddress};
 use smallvec::SmallVec;
 use windows_runtime::diagnostics::{format_missing_symbol, format_symbol_call};
 use windows_runtime::handle_table::{ConsoleStreamKind, HandleEntry, HandleTable};
@@ -20,6 +20,7 @@ use windows_runtime::ntsync::{
 };
 use windows_runtime::symbol_registry::{SymbolId, SymbolRegistry};
 use windows_runtime::unicode::{utf8_to_utf16le, utf16le_to_utf8};
+use windows_runtime::unwind::{MAX_UNWIND_CHAIN_DEPTH, X64ContextSubset, unwind_frame};
 use windows_runtime::virtual_memory::{MemoryBasicInformation, VirtualMemoryTracker};
 
 use crate::allocator::MmapAllocator;
@@ -27,6 +28,10 @@ use crate::image_loader::SymbolTraceMode;
 use crate::module_loader::{DllCallReason, ModuleLoader, PendingModuleCallback};
 use crate::msvcrt_api::{CrtAllocation, CrtFile};
 use crate::ntsync_device::LinuxNtSyncDevice;
+use crate::seh_host::{
+    EXCEPTION_MAXIMUM_PARAMETERS, ExceptionPointers, ExceptionRecord, VectoredExceptionHandlerFn,
+    VectoredHandlerOrder, VectoredHandlerTable, dispatch_vectored_handlers,
+};
 use crate::sync_primitives::{
     ConditionVariableLayout, CriticalSectionLayout, FutexLock, LockMode, SrwLockLayout,
 };
@@ -182,6 +187,7 @@ pub struct RuntimeState {
     heap_blocks: SmallVec<[HeapBlock; 32]>,
     pub(crate) virtual_memory: VirtualMemoryTracker,
     pub(crate) thread_manager: ThreadManager,
+    vectored_handlers: VectoredHandlerTable,
     fls_table: ProcessFlsTable,
     pub(crate) crt_allocs: SmallVec<[CrtAllocation; 32]>,
     pub(crate) crt_files: SmallVec<[NonNull<CrtFile>; 16]>,
@@ -221,6 +227,7 @@ impl RuntimeState {
             heap_blocks: SmallVec::new(),
             virtual_memory: VirtualMemoryTracker::new(),
             thread_manager: ThreadManager::new(),
+            vectored_handlers: VectoredHandlerTable::new(),
             fls_table: ProcessFlsTable::new(),
             crt_allocs: SmallVec::new(),
             crt_files: SmallVec::new(),
@@ -2150,7 +2157,7 @@ pub fn resolve_kernel32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddres
     let SymbolLookup::Name(name) = lookup else {
         return None;
     };
-    let id = SymbolRegistry::wave_one_b().resolve("kernel32.dll", name)?;
+    let id = SymbolRegistry::wave_one_c().resolve("kernel32.dll", name)?;
     Some(handler_address(id))
 }
 
@@ -2258,6 +2265,16 @@ pub fn handler_address(id: SymbolId) -> VirtualAddress {
         }
         SymbolId::VirtualProtect => (win64_virtual_protect as *const ()).addr(),
         SymbolId::VirtualQuery => (win64_virtual_query as *const ()).addr(),
+        SymbolId::RtlLookupFunctionEntry => (win64_rtl_lookup_function_entry as *const ()).addr(),
+        SymbolId::RtlVirtualUnwind => (win64_rtl_virtual_unwind as *const ()).addr(),
+        SymbolId::RtlCaptureContext => (win64_rtl_capture_context as *const ()).addr(),
+        SymbolId::AddVectoredExceptionHandler => {
+            (win64_add_vectored_exception_handler as *const ()).addr()
+        }
+        SymbolId::RemoveVectoredExceptionHandler => {
+            (win64_remove_vectored_exception_handler as *const ()).addr()
+        }
+        SymbolId::RaiseException => (win64_raise_exception as *const ()).addr(),
         _ => 0,
     };
     VirtualAddress::new(u64::try_from(raw).unwrap_or(0))
@@ -2896,6 +2913,214 @@ extern "win64" fn win64_wake_all_condition_variable(cv: *mut ConditionVariableLa
     trace_named_call("kernel32.dll", "WakeAllConditionVariable", 0);
 }
 
+// --- Wave 1C Handlers: SEH / Unwind x64 Ramping ---
+
+extern "win64" fn win64_rtl_lookup_function_entry(
+    control_pc: u64,
+    image_base_out: *mut u64,
+    _history_table: *mut u8,
+) -> *const RuntimeFunction {
+    let found = with_runtime(|state| {
+        state
+            .module_loader
+            .lookup_runtime_function_ptr(VirtualAddress::new(control_pc))
+    })
+    .flatten();
+    let result = match found {
+        Some((ptr, base)) => {
+            if !image_base_out.is_null() {
+                // SAFETY: Pemanggil Win64 menjamin `image_base_out` writable bila non-null.
+                unsafe { image_base_out.write(base.0) };
+            }
+            ptr
+        }
+        None => {
+            if !image_base_out.is_null() {
+                // SAFETY: Pemanggil Win64 menjamin `image_base_out` writable bila non-null.
+                unsafe { image_base_out.write(0) };
+            }
+            core::ptr::null()
+        }
+    };
+    trace_named_call(
+        "kernel32.dll",
+        "RtlLookupFunctionEntry",
+        u64::try_from(result.addr()).unwrap_or(0),
+    );
+    result
+}
+
+fn read_guest_stack_u64(address: u64) -> Option<u64> {
+    if address < 0x1000 || !address.is_multiple_of(8) {
+        return None;
+    }
+    let addr_usize = usize::try_from(address).ok()?;
+    let ptr = core::ptr::with_exposed_provenance::<u64>(addr_usize);
+    // SAFETY: `addr_usize` diselaraskan 8-byte, non-null, dan berasal dari stack frame aktif guest.
+    Some(unsafe { core::ptr::read_unaligned(ptr) })
+}
+
+extern "win64" fn win64_rtl_virtual_unwind(
+    _handler_type: u32,
+    image_base: u64,
+    _control_pc: u64,
+    function_entry: *const RuntimeFunction,
+    context_record: *mut X64ContextSubset,
+    handler_data: *mut u64,
+    establisher_frame: *mut u64,
+    _context_pointers: *mut u8,
+) -> u64 {
+    if image_base == 0 || function_entry.is_null() || context_record.is_null() {
+        trace_named_call("kernel32.dll", "RtlVirtualUnwind", 0);
+        return 0;
+    }
+    if !handler_data.is_null() {
+        // SAFETY: Pemanggil Win64 menjamin `handler_data` writable bila non-null.
+        unsafe { handler_data.write(0) };
+    }
+    // SAFETY: `function_entry` sudah dicek non-null dan menunjuk `RUNTIME_FUNCTION` valid.
+    let mut current_rf = unsafe { core::ptr::read_unaligned(function_entry) };
+    // SAFETY: `context_record` sudah dicek non-null dan menunjuk `X64ContextSubset` eksklusif.
+    let context = unsafe { &mut *context_record };
+    let mut final_establisher: Option<u64> = None;
+
+    for _depth in 0..MAX_UNWIND_CHAIN_DEPTH {
+        let region = with_runtime(|state| {
+            state
+                .module_loader
+                .unwind_region_for_rva(ModuleHandle(image_base), current_rf.unwind_data)
+        })
+        .flatten();
+        let Some((ptr, len)) = region else {
+            break;
+        };
+        // SAFETY: `ptr..ptr+len` berada di dalam section readable modul yang sudah dipetakan.
+        let unwind_bytes = unsafe { core::slice::from_raw_parts(ptr.as_ptr(), len) };
+        match unwind_frame(unwind_bytes, read_guest_stack_u64, context) {
+            Ok((est, Some(chained))) => {
+                if final_establisher.is_none() {
+                    final_establisher = Some(est.as_u64());
+                }
+                current_rf = chained;
+            }
+            Ok((est, None)) => {
+                let frame_out = final_establisher.unwrap_or(est.as_u64());
+                if !establisher_frame.is_null() {
+                    // SAFETY: Pemanggil Win64 menjamin `establisher_frame` writable bila non-null.
+                    unsafe { establisher_frame.write(frame_out) };
+                }
+                break;
+            }
+            Err(_) => break,
+        }
+    }
+
+    trace_named_call("kernel32.dll", "RtlVirtualUnwind", 0);
+    0
+}
+
+#[unsafe(naked)]
+extern "win64" fn win64_rtl_capture_context(context_record: *mut X64ContextSubset) {
+    core::arch::naked_asm!(
+        "test rcx, rcx",
+        "jz 2f",
+        "mov [rcx + 0], rax",
+        "mov [rcx + 8], rcx",
+        "mov [rcx + 16], rdx",
+        "mov [rcx + 24], rbx",
+        "lea rax, [rsp + 8]",
+        "mov [rcx + 32], rax",
+        "mov [rcx + 40], rbp",
+        "mov [rcx + 48], rsi",
+        "mov [rcx + 56], rdi",
+        "mov [rcx + 64], r8",
+        "mov [rcx + 72], r9",
+        "mov [rcx + 80], r10",
+        "mov [rcx + 88], r11",
+        "mov [rcx + 96], r12",
+        "mov [rcx + 104], r13",
+        "mov [rcx + 112], r14",
+        "mov [rcx + 120], r15",
+        "mov rax, [rsp]",
+        "mov [rcx + 128], rax",
+        "pushfq",
+        "pop rax",
+        "mov [rcx + 136], rax",
+        "mov rax, [rcx + 0]",
+        "2:",
+        "ret",
+    );
+}
+
+extern "win64" fn win64_add_vectored_exception_handler(
+    first: u32,
+    handler: Option<VectoredExceptionHandlerFn>,
+) -> u64 {
+    let Some(func) = handler else {
+        set_current_last_error(Win32Error::ERROR_INVALID_PARAMETER.0);
+        trace_named_call("kernel32.dll", "AddVectoredExceptionHandler", 0);
+        return 0;
+    };
+    let order = VectoredHandlerOrder::from_win32_first(first);
+    let handle = with_runtime(|state| state.vectored_handlers.add(order, func)).unwrap_or(0);
+    trace_named_call("kernel32.dll", "AddVectoredExceptionHandler", handle);
+    handle
+}
+
+extern "win64" fn win64_remove_vectored_exception_handler(handle: u64) -> u32 {
+    let removed = with_runtime(|state| state.vectored_handlers.remove(handle)).unwrap_or(false);
+    let result = u32::from(removed);
+    trace_named_call(
+        "kernel32.dll",
+        "RemoveVectoredExceptionHandler",
+        u64::from(result),
+    );
+    result
+}
+
+extern "win64" fn win64_raise_exception(
+    exception_code: u32,
+    exception_flags: u32,
+    num_args: u32,
+    args: *const u64,
+) {
+    let mut info = [0u64; EXCEPTION_MAXIMUM_PARAMETERS];
+    let count_usize = if args.is_null() {
+        0
+    } else {
+        usize::try_from(num_args)
+            .unwrap_or(0)
+            .min(EXCEPTION_MAXIMUM_PARAMETERS)
+    };
+    if count_usize > 0 {
+        // SAFETY: Pemanggil Win64 menjamin `args` berisi minimal `num_args` nilai `u64`.
+        let slice = unsafe { core::slice::from_raw_parts(args, count_usize) };
+        info[..count_usize].copy_from_slice(slice);
+    }
+
+    let mut context = X64ContextSubset::default();
+    win64_rtl_capture_context(core::ptr::from_mut(&mut context));
+
+    let mut record = ExceptionRecord {
+        exception_code,
+        exception_flags,
+        exception_record: 0,
+        exception_address: context.rip,
+        number_parameters: u32::try_from(count_usize).unwrap_or(0),
+        padding0: 0,
+        exception_information: info,
+    };
+    let mut pointers = ExceptionPointers {
+        exception_record: u64::try_from(core::ptr::from_mut(&mut record).addr()).unwrap_or(0),
+        context_record: u64::try_from(core::ptr::from_mut(&mut context).addr()).unwrap_or(0),
+    };
+
+    // Ambil snapshot handler di bawah lock, lalu eksekusi di luar lock agar callback bebas memanggil API Win64.
+    let handlers = with_runtime(|state| state.vectored_handlers.snapshot()).unwrap_or_default();
+    let _ = dispatch_vectored_handlers(&handlers, core::ptr::from_mut(&mut pointers));
+    trace_named_call("kernel32.dll", "RaiseException", u64::from(exception_code));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3000,6 +3225,19 @@ mod tests {
             seen.push(addr);
         }
         assert_eq!(seen.len(), 98);
+    }
+
+    #[test]
+    fn win64_api_handler_address_covers_all_one_hundred_four_wave_one_c_symbols_uniquely() {
+        extern crate alloc;
+        let mut seen = alloc::vec::Vec::new();
+        for entry in windows_runtime::symbol_registry::WAVE_ONE_C_SYMBOLS {
+            let addr = handler_address(entry.id);
+            assert_ne!(addr.as_u64(), 0, "zero handler for {}", entry.name);
+            assert!(!seen.contains(&addr), "duplicate handler for {}", entry.name);
+            seen.push(addr);
+        }
+        assert_eq!(seen.len(), 104);
     }
 
     #[test]
