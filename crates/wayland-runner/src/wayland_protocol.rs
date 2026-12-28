@@ -58,6 +58,18 @@ pub const XDG_TOPLEVEL_SET_APP_ID: u32 = 3;
 /// Versi maksimum `xdg_shell` yang dicocokkan dengan XML terpasang.
 pub const XDG_SHELL_VERSION: u32 = 7;
 
+// Opcode terverifikasi dari `relative-pointer-unstable-v1.xml` & `pointer-constraints-unstable-v1.xml`.
+/// Opcode `zwp_relative_pointer_manager_v1.get_relative_pointer`.
+pub const ZWP_REL_PTR_MGR_GET_RELATIVE_POINTER: u32 = 1;
+/// Opcode `zwp_relative_pointer_v1.destroy`.
+pub const ZWP_REL_PTR_DESTROY: u32 = 0;
+/// Opcode `zwp_pointer_constraints_v1.lock_pointer`.
+pub const ZWP_PTR_CONSTRAINTS_LOCK_POINTER: u32 = 1;
+/// Opcode `zwp_locked_pointer_v1.destroy`.
+pub const ZWP_LOCKED_PTR_DESTROY: u32 = 0;
+/// Lifetime `ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_PERSISTENT`.
+pub const ZWP_PTR_CONSTRAINTS_LIFETIME_PERSISTENT: u32 = 2;
+
 /// WlMessage - Layout ABI `struct wl_message` pada `libwayland-client` x86-64 (24 byte).
 #[repr(C)]
 pub struct WlMessage {
@@ -238,6 +250,193 @@ pub struct XdgToplevelListener {
     pub configure_bounds: unsafe extern "C" fn(*mut c_void, *mut c_void, i32, i32),
     /// Event `[3] wm_capabilities "5a"`.
     pub wm_capabilities: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void),
+}
+
+/// ZwpRelativePointerListener - Callback event `zwp_relative_pointer_v1` (1 event = 8 byte).
+#[repr(C)]
+pub struct ZwpRelativePointerListener {
+    /// Event `[0] relative_motion "uuuffff"`.
+    pub relative_motion:
+        unsafe extern "C" fn(*mut c_void, *mut c_void, u32, u32, i32, i32, i32, i32),
+}
+
+const _: () = assert!(core::mem::size_of::<ZwpRelativePointerListener>() == 8);
+
+/// ZwpLockedPointerListener - Callback event `zwp_locked_pointer_v1` (2 event = 16 byte).
+#[repr(C)]
+pub struct ZwpLockedPointerListener {
+    /// Event `[0] locked ""`.
+    pub locked: unsafe extern "C" fn(*mut c_void, *mut c_void),
+    /// Event `[1] unlocked ""`.
+    pub unlocked: unsafe extern "C" fn(*mut c_void, *mut c_void),
+}
+
+const _: () = assert!(core::mem::size_of::<ZwpLockedPointerListener>() == 16);
+
+/// UnstablePointerInterfaces - Kumpulan pointer `'static` `WlInterface` untuk unstable pointer v1.
+#[derive(Clone, Copy)]
+pub struct UnstablePointerInterfaces {
+    /// Pointer `zwp_relative_pointer_manager_v1_interface`.
+    pub relative_pointer_manager: *const WlInterface,
+    /// Pointer `zwp_relative_pointer_v1_interface`.
+    pub relative_pointer: *const WlInterface,
+    /// Pointer `zwp_pointer_constraints_v1_interface`.
+    pub pointer_constraints: *const WlInterface,
+    /// Pointer `zwp_locked_pointer_v1_interface`.
+    pub locked_pointer: *const WlInterface,
+}
+
+// SAFETY: Seluruh pointer merujuk alokasi `Box::leak` immutable di dalam `OnceLock`.
+unsafe impl Send for UnstablePointerInterfaces {}
+// SAFETY: Seluruh pointer merujuk alokasi `Box::leak` immutable di dalam `OnceLock`.
+unsafe impl Sync for UnstablePointerInterfaces {}
+
+static UNSTABLE_PTR_INTERFACES: OnceLock<UnstablePointerInterfaces> = OnceLock::new();
+
+impl UnstablePointerInterfaces {
+    /// init - Menginisialisasi tabel protokol unstable pointer v1 sekali seumur proses.
+    pub fn init(
+        wl_surface_iface: *const WlInterface,
+        wl_pointer_iface: *const WlInterface,
+    ) -> Self {
+        *UNSTABLE_PTR_INTERFACES.get_or_init(|| Self::build(wl_surface_iface, wl_pointer_iface))
+    }
+
+    fn build(
+        wl_surface_iface: *const WlInterface,
+        wl_pointer_iface: *const WlInterface,
+    ) -> Self {
+        let null_types = leak_types(vec![core::ptr::null(); 6]);
+        let rel_ptr_box = Box::leak(Box::new(WlInterface {
+            name: c"zwp_relative_pointer_v1".as_ptr(),
+            version: 1,
+            method_count: 1,
+            methods: leak_messages(vec![WlMessage {
+                name: c"destroy".as_ptr(),
+                signature: c"".as_ptr(),
+                types: null_types,
+            }]),
+            event_count: 1,
+            events: leak_messages(vec![WlMessage {
+                name: c"relative_motion".as_ptr(),
+                signature: c"uuuffff".as_ptr(),
+                types: null_types,
+            }]),
+        }));
+        let rel_ptr_iface: *const WlInterface = rel_ptr_box;
+
+        let rel_mgr_iface = leak_interface(WlInterface {
+            name: c"zwp_relative_pointer_manager_v1".as_ptr(),
+            version: 1,
+            method_count: 2,
+            methods: leak_messages(vec![
+                WlMessage {
+                    name: c"destroy".as_ptr(),
+                    signature: c"".as_ptr(),
+                    types: null_types,
+                },
+                WlMessage {
+                    name: c"get_relative_pointer".as_ptr(),
+                    signature: c"no".as_ptr(),
+                    types: leak_types(vec![rel_ptr_iface, wl_pointer_iface]),
+                },
+            ]),
+            event_count: 0,
+            events: core::ptr::null(),
+        });
+
+        let locked_ptr_iface = leak_interface(WlInterface {
+            name: c"zwp_locked_pointer_v1".as_ptr(),
+            version: 1,
+            method_count: 3,
+            methods: leak_messages(vec![
+                WlMessage {
+                    name: c"destroy".as_ptr(),
+                    signature: c"".as_ptr(),
+                    types: null_types,
+                },
+                WlMessage {
+                    name: c"set_cursor_position_hint".as_ptr(),
+                    signature: c"ff".as_ptr(),
+                    types: null_types,
+                },
+                WlMessage {
+                    name: c"set_region".as_ptr(),
+                    signature: c"?o".as_ptr(),
+                    types: null_types,
+                },
+            ]),
+            event_count: 2,
+            events: leak_messages(vec![
+                WlMessage {
+                    name: c"locked".as_ptr(),
+                    signature: c"".as_ptr(),
+                    types: null_types,
+                },
+                WlMessage {
+                    name: c"unlocked".as_ptr(),
+                    signature: c"".as_ptr(),
+                    types: null_types,
+                },
+            ]),
+        });
+
+        let confined_ptr_iface = leak_interface(WlInterface {
+            name: c"zwp_confined_pointer_v1".as_ptr(),
+            version: 1,
+            method_count: 0,
+            methods: core::ptr::null(),
+            event_count: 0,
+            events: core::ptr::null(),
+        });
+
+        let lock_types = leak_types(vec![
+            locked_ptr_iface,
+            wl_surface_iface,
+            wl_pointer_iface,
+            core::ptr::null(),
+            core::ptr::null(),
+        ]);
+        let confine_types = leak_types(vec![
+            confined_ptr_iface,
+            wl_surface_iface,
+            wl_pointer_iface,
+            core::ptr::null(),
+            core::ptr::null(),
+        ]);
+
+        let constraints_iface = leak_interface(WlInterface {
+            name: c"zwp_pointer_constraints_v1".as_ptr(),
+            version: 1,
+            method_count: 3,
+            methods: leak_messages(vec![
+                WlMessage {
+                    name: c"destroy".as_ptr(),
+                    signature: c"".as_ptr(),
+                    types: null_types,
+                },
+                WlMessage {
+                    name: c"lock_pointer".as_ptr(),
+                    signature: c"noo?ou".as_ptr(),
+                    types: lock_types,
+                },
+                WlMessage {
+                    name: c"confine_pointer".as_ptr(),
+                    signature: c"noo?ou".as_ptr(),
+                    types: confine_types,
+                },
+            ]),
+            event_count: 0,
+            events: core::ptr::null(),
+        });
+
+        Self {
+            relative_pointer_manager: rel_mgr_iface,
+            relative_pointer: rel_ptr_iface,
+            pointer_constraints: constraints_iface,
+            locked_pointer: locked_ptr_iface,
+        }
+    }
 }
 
 /// XdgShellInterfaces - Kumpulan pointer `'static` `WlInterface` untuk `xdg-shell` v7.
@@ -568,5 +767,34 @@ mod tests {
         assert_eq!(WL_SEAT_MAX_VERSION, 5);
         assert_eq!(11u32.min(WL_SEAT_MAX_VERSION), 5);
         assert_eq!(3u32.min(WL_SEAT_MAX_VERSION), 3);
+    }
+
+    #[test]
+    fn wayland_protocol_unstable_pointer_interfaces_match_xml_v1() {
+        assert_eq!(core::mem::size_of::<ZwpRelativePointerListener>(), 8);
+        assert_eq!(core::mem::size_of::<ZwpLockedPointerListener>(), 16);
+        let null_iface = core::ptr::null::<WlInterface>();
+        let unstable = UnstablePointerInterfaces::build(null_iface, null_iface);
+        // SAFETY: Pointer berasal dari `UnstablePointerInterfaces::build` yang hidup `'static`.
+        unsafe {
+            assert_eq!((*unstable.relative_pointer_manager).version, 1);
+            assert_eq!((*unstable.relative_pointer_manager).method_count, 2);
+            assert_eq!((*unstable.relative_pointer).version, 1);
+            assert_eq!((*unstable.relative_pointer).event_count, 1);
+            let rel_sig =
+                core::ffi::CStr::from_ptr((*(*unstable.relative_pointer).events).signature);
+            assert_eq!(rel_sig.to_bytes(), b"uuuffff");
+
+            assert_eq!((*unstable.pointer_constraints).version, 1);
+            assert_eq!((*unstable.pointer_constraints).method_count, 3);
+            let lock_sig = core::ffi::CStr::from_ptr(
+                (*(*unstable.pointer_constraints).methods.add(1)).signature,
+            );
+            assert_eq!(lock_sig.to_bytes(), b"noo?ou");
+
+            assert_eq!((*unstable.locked_pointer).version, 1);
+            assert_eq!((*unstable.locked_pointer).event_count, 2);
+            assert_eq!((*unstable.locked_pointer).method_count, 3);
+        }
     }
 }

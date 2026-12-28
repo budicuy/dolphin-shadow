@@ -1,5 +1,6 @@
 // Copyright (c) budicuy by dolphin developer 2026
-//! Modul builtin host `USER32.dll` (25 simbol DXVK) terhubung ke `WaylandConnection` dan `WindowRegistry`.
+//! Modul builtin host `USER32.dll` (DXVK + Wave 3B/3C message loop, raw input, & pointer lock)
+//! terhubung ke `WaylandConnection` dan `WindowRegistry`.
 
 use core::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -12,9 +13,10 @@ use windows_runtime::nt_types::ModuleHandle;
 use windows_runtime::symbol_registry::{SymbolId, SymbolRegistry};
 use windows_runtime::unicode::utf16le_to_utf8;
 use windows_runtime::window_types::{
-    KeyStateTable, MessageQueue, MsgLayout, PointLayout, RectLayout, WM_CHAR, WM_KEYDOWN,
-    WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WindowClassRecord, WindowHandle, WindowRegistry,
+    KeyStateTable, MOUSE_MOVE_RELATIVE, MessageQueue, MsgLayout, PointLayout, RIM_TYPEMOUSE,
+    RawMouseEvent, RawMouseQueue, RectLayout, WM_CHAR, WM_INPUT, WM_KEYDOWN, WM_KEYUP,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WindowClassRecord, WindowHandle, WindowRegistry,
 };
 use windows_runtime::Win32Error;
 
@@ -32,6 +34,76 @@ const PRIMARY_MONITOR_HANDLE: u64 = 0x0002_0001;
 const SWP_NOSIZE: u32 = 0x0001;
 const SWP_NOMOVE: u32 = 0x0002;
 const ERROR_SUCCESS: u32 = 0;
+const RID_INPUT: u32 = 0x1000_0003;
+
+/// RawInputDeviceLayout - Layout ABI `RAWINPUTDEVICE` Windows x64 (16 byte).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RawInputDeviceLayout {
+    /// Usage page HID (`1` = generic desktop).
+    pub us_usage_page: u16,
+    /// Usage ID HID (`2` = mouse).
+    pub us_usage: u16,
+    /// Bitmask `RIDEV_*`.
+    pub dw_flags: u32,
+    /// Target `HWND` (opsional).
+    pub hwnd_target: u64,
+}
+
+const _: () = assert!(core::mem::size_of::<RawInputDeviceLayout>() == 16);
+
+/// RawInputHeaderLayout - Layout ABI `RAWINPUTHEADER` Windows x64 (24 byte).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RawInputHeaderLayout {
+    /// Jenis perangkat (`RIM_TYPEMOUSE = 0`).
+    pub dw_type: u32,
+    /// Ukuran total struktur `RAWINPUT` (`48`).
+    pub dw_size: u32,
+    /// Handle perangkat sintetis.
+    pub h_device: u64,
+    /// Parameter pesan `wParam`.
+    pub w_param: u64,
+}
+
+const _: () = assert!(core::mem::size_of::<RawInputHeaderLayout>() == 24);
+
+/// RawMouseLayout - Layout ABI `RAWMOUSE` Windows x64 (24 byte).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RawMouseLayout {
+    /// Flag gerak mouse (`MOUSE_MOVE_RELATIVE = 0`).
+    pub us_flags: u16,
+    /// Padding union `ulButtons`.
+    pub pad0: u16,
+    /// Bitmask tombol berubah.
+    pub us_button_flags: u16,
+    /// Data roda mouse.
+    pub us_button_data: u16,
+    /// Status tombol mentah.
+    pub ul_raw_buttons: u32,
+    /// Delta horizontal relatif.
+    pub l_last_x: i32,
+    /// Delta vertikal relatif.
+    pub l_last_y: i32,
+    /// Data ekstra perangkat.
+    pub ul_extra_information: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<RawMouseLayout>() == 24);
+
+/// RawInputMouseLayout - Layout ABI gabungan `RAWINPUT` mouse Windows x64 (48 byte).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RawInputMouseLayout {
+    /// Header 24 byte.
+    pub header: RawInputHeaderLayout,
+    /// Payload mouse 24 byte.
+    pub mouse: RawMouseLayout,
+}
+
+const _: () = assert!(core::mem::size_of::<RawInputMouseLayout>() == 48);
+const _: () = assert!(core::mem::offset_of!(RawInputMouseLayout, mouse) == 24);
 
 /// WndClassExWLayout - Layout ABI `WNDCLASSEXW` Windows x64 (80 byte).
 #[repr(C)]
@@ -136,6 +208,11 @@ struct User32State {
     windows: Vec<(u64, Box<WaylandWindowHandle>)>,
     msg_queue: MessageQueue,
     key_state: KeyStateTable,
+    raw_mouse_queue: RawMouseQueue,
+    raw_mouse_registered: bool,
+    pointer_locked: bool,
+    locked_hwnd: u64,
+    cursor_display_count: i32,
     cursor_pos: PointLayout,
     last_msg_time: u32,
     active_hwnd: u64,
@@ -143,24 +220,38 @@ struct User32State {
     capture_hwnd: u64,
 }
 
-static USER32_STATE: OnceLock<Mutex<User32State>> = OnceLock::new();
-static NEXT_NATIVE_ID: AtomicU64 = AtomicU64::new(1);
-
-fn state_lock() -> &'static Mutex<User32State> {
-    USER32_STATE.get_or_init(|| {
-        Mutex::new(User32State {
+impl User32State {
+    fn new_empty() -> Self {
+        Self {
             registry: WindowRegistry::new(),
             wayland: None,
             windows: Vec::new(),
             msg_queue: MessageQueue::new(),
             key_state: KeyStateTable::new(),
+            raw_mouse_queue: RawMouseQueue::new(),
+            raw_mouse_registered: false,
+            pointer_locked: false,
+            locked_hwnd: 0,
+            cursor_display_count: 1,
             cursor_pos: PointLayout::default(),
             last_msg_time: 0,
             active_hwnd: 0,
             focus_hwnd: 0,
             capture_hwnd: 0,
-        })
-    })
+        }
+    }
+
+    #[cfg(test)]
+    fn new_for_test() -> Self {
+        Self::new_empty()
+    }
+}
+
+static USER32_STATE: OnceLock<Mutex<User32State>> = OnceLock::new();
+static NEXT_NATIVE_ID: AtomicU64 = AtomicU64::new(1);
+
+fn state_lock() -> &'static Mutex<User32State> {
+    USER32_STATE.get_or_init(|| Mutex::new(User32State::new_empty()))
 }
 
 fn ensure_wayland(state: &mut User32State) -> Result<&mut WaylandConnection, String> {
@@ -403,6 +494,7 @@ extern "win64" fn user32_def_window_proc_w(
 
 extern "win64" fn user32_destroy_window(hwnd: u64) -> i32 {
     let mut guard = state_lock().lock().unwrap_or_else(|e| e.into_inner());
+    release_pointer_lock_for_hwnd(&mut guard, hwnd);
     let Some(native_id) = guard.registry.destroy_window(WindowHandle(hwnd)) else {
         linux_host::trace_named_call("user32.dll", "DestroyWindow", 0);
         return 0;
@@ -884,6 +976,146 @@ fn pick_primary_hwnd(state: &User32State) -> u64 {
     }
 }
 
+fn unlock_pointer_state(state: &mut User32State) {
+    if let Some(conn) = state.wayland.as_mut() {
+        conn.unlock_pointer();
+    }
+    state.pointer_locked = false;
+    state.locked_hwnd = 0;
+}
+
+fn release_pointer_lock_for_hwnd(state: &mut User32State, hwnd: u64) {
+    if state.locked_hwnd == hwnd {
+        unlock_pointer_state(state);
+    }
+}
+
+fn apply_wayland_event_to_state(state: &mut User32State, target_hwnd: u64, ev: WaylandInputEvent) {
+    match ev {
+        WaylandInputEvent::Key {
+            key,
+            pressed,
+            time_ms,
+        } => {
+            let (vk, ch_opt) = evdev_to_vk(key);
+            if vk != 0 {
+                state.key_state.set_key(vk, pressed);
+                state.last_msg_time = time_ms;
+                state.msg_queue.push(MsgLayout {
+                    hwnd: target_hwnd,
+                    message: if pressed { WM_KEYDOWN } else { WM_KEYUP },
+                    padding0: 0,
+                    w_param: u64::from(vk),
+                    l_param: 0,
+                    time: time_ms,
+                    pt: state.cursor_pos,
+                    padding1: 0,
+                });
+                if pressed && let Some(ch) = ch_opt {
+                    state.msg_queue.push(MsgLayout {
+                        hwnd: target_hwnd,
+                        message: WM_CHAR,
+                        padding0: 0,
+                        w_param: u64::from(ch),
+                        l_param: 0,
+                        time: time_ms,
+                        pt: state.cursor_pos,
+                        padding1: 0,
+                    });
+                }
+            }
+        }
+        WaylandInputEvent::PointerMotion { x, y, time_ms } => {
+            let xi = x as i32;
+            let yi = y as i32;
+            state.cursor_pos = PointLayout { x: xi, y: yi };
+            state.last_msg_time = time_ms;
+            let l_param = i64::from(
+                (u32::from_ne_bytes(yi.to_ne_bytes()) & 0xFFFF) << 16
+                    | (u32::from_ne_bytes(xi.to_ne_bytes()) & 0xFFFF),
+            );
+            state.msg_queue.push(MsgLayout {
+                hwnd: target_hwnd,
+                message: WM_MOUSEMOVE,
+                padding0: 0,
+                w_param: 0,
+                l_param,
+                time: time_ms,
+                pt: state.cursor_pos,
+                padding1: 0,
+            });
+        }
+        WaylandInputEvent::PointerButton {
+            button,
+            pressed,
+            time_ms,
+        } => {
+            let msg_id = match (button, pressed) {
+                (0x110, true) => WM_LBUTTONDOWN,
+                (0x110, false) => WM_LBUTTONUP,
+                (0x111, true) => WM_RBUTTONDOWN,
+                (0x111, false) => WM_RBUTTONUP,
+                _ => return,
+            };
+            state.last_msg_time = time_ms;
+            state.msg_queue.push(MsgLayout {
+                hwnd: target_hwnd,
+                message: msg_id,
+                padding0: 0,
+                w_param: 0,
+                l_param: 0,
+                time: time_ms,
+                pt: state.cursor_pos,
+                padding1: 0,
+            });
+        }
+        WaylandInputEvent::PointerAxis {
+            vertical_delta,
+            time_ms,
+        } => {
+            let wheel = ((-vertical_delta * 12.0) as i32).clamp(-32_768, 32_767);
+            state.last_msg_time = time_ms;
+            let wp = u64::from(u32::from_ne_bytes(wheel.to_ne_bytes()) << 16);
+            state.msg_queue.push(MsgLayout {
+                hwnd: target_hwnd,
+                message: WM_MOUSEWHEEL,
+                padding0: 0,
+                w_param: wp,
+                l_param: 0,
+                time: time_ms,
+                pt: state.cursor_pos,
+                padding1: 0,
+            });
+        }
+        WaylandInputEvent::RelativeMotion {
+            dx_unaccel,
+            dy_unaccel,
+            time_ms,
+        } => {
+            let dx = dx_unaccel.round() as i32;
+            let dy = dy_unaccel.round() as i32;
+            state.last_msg_time = time_ms;
+            state.raw_mouse_queue.push(RawMouseEvent { dx, dy, time_ms });
+            if state.raw_mouse_registered {
+                state.msg_queue.push(MsgLayout {
+                    hwnd: target_hwnd,
+                    message: WM_INPUT,
+                    padding0: 0,
+                    w_param: 0,
+                    l_param: 1,
+                    time: time_ms,
+                    pt: state.cursor_pos,
+                    padding1: 0,
+                });
+            }
+        }
+        WaylandInputEvent::FocusLost => {
+            state.key_state = KeyStateTable::new();
+            unlock_pointer_state(state);
+        }
+    }
+}
+
 fn pump_wayland_into_state(state: &mut User32State) {
     let events = match state.wayland.as_mut() {
         Some(conn) => conn.pump_events(0),
@@ -891,106 +1123,7 @@ fn pump_wayland_into_state(state: &mut User32State) {
     };
     let target_hwnd = pick_primary_hwnd(state);
     for ev in events {
-        match ev {
-            WaylandInputEvent::Key {
-                key,
-                pressed,
-                time_ms,
-            } => {
-                let (vk, ch_opt) = evdev_to_vk(key);
-                if vk != 0 {
-                    state.key_state.set_key(vk, pressed);
-                    state.last_msg_time = time_ms;
-                    state.msg_queue.push(MsgLayout {
-                        hwnd: target_hwnd,
-                        message: if pressed { WM_KEYDOWN } else { WM_KEYUP },
-                        padding0: 0,
-                        w_param: u64::from(vk),
-                        l_param: 0,
-                        time: time_ms,
-                        pt: state.cursor_pos,
-                        padding1: 0,
-                    });
-                    if pressed && let Some(ch) = ch_opt {
-                        state.msg_queue.push(MsgLayout {
-                            hwnd: target_hwnd,
-                            message: WM_CHAR,
-                            padding0: 0,
-                            w_param: u64::from(ch),
-                            l_param: 0,
-                            time: time_ms,
-                            pt: state.cursor_pos,
-                            padding1: 0,
-                        });
-                    }
-                }
-            }
-            WaylandInputEvent::PointerMotion { x, y, time_ms } => {
-                let xi = x as i32;
-                let yi = y as i32;
-                state.cursor_pos = PointLayout { x: xi, y: yi };
-                state.last_msg_time = time_ms;
-                let l_param = i64::from(
-                    (u32::from_ne_bytes(yi.to_ne_bytes()) & 0xFFFF) << 16
-                        | (u32::from_ne_bytes(xi.to_ne_bytes()) & 0xFFFF),
-                );
-                state.msg_queue.push(MsgLayout {
-                    hwnd: target_hwnd,
-                    message: WM_MOUSEMOVE,
-                    padding0: 0,
-                    w_param: 0,
-                    l_param,
-                    time: time_ms,
-                    pt: state.cursor_pos,
-                    padding1: 0,
-                });
-            }
-            WaylandInputEvent::PointerButton {
-                button,
-                pressed,
-                time_ms,
-            } => {
-                let msg_id = match (button, pressed) {
-                    (0x110, true) => WM_LBUTTONDOWN,
-                    (0x110, false) => WM_LBUTTONUP,
-                    (0x111, true) => WM_RBUTTONDOWN,
-                    (0x111, false) => WM_RBUTTONUP,
-                    _ => continue,
-                };
-                state.last_msg_time = time_ms;
-                state.msg_queue.push(MsgLayout {
-                    hwnd: target_hwnd,
-                    message: msg_id,
-                    padding0: 0,
-                    w_param: 0,
-                    l_param: 0,
-                    time: time_ms,
-                    pt: state.cursor_pos,
-                    padding1: 0,
-                });
-            }
-            WaylandInputEvent::PointerAxis {
-                vertical_delta,
-                time_ms,
-            } => {
-                let wheel = ((-vertical_delta * 12.0) as i32).clamp(-32_768, 32_767);
-                state.last_msg_time = time_ms;
-                let wp = u64::from(u32::from_ne_bytes(wheel.to_ne_bytes()) << 16);
-                state.msg_queue.push(MsgLayout {
-                    hwnd: target_hwnd,
-                    message: WM_MOUSEWHEEL,
-                    padding0: 0,
-                    w_param: wp,
-                    l_param: 0,
-                    time: time_ms,
-                    pt: state.cursor_pos,
-                    padding1: 0,
-                });
-            }
-            WaylandInputEvent::FocusLost => {
-                state.key_state = KeyStateTable::new();
-            }
-        }
+        apply_wayland_event_to_state(state, target_hwnd, ev);
     }
 }
 
@@ -1387,8 +1520,64 @@ extern "win64" fn user32_get_caret_blink_time() -> u32 {
 extern "win64" fn user32_register_window_message_a(_s: *const u8) -> u32 {
     0xC001
 }
-extern "win64" fn user32_show_cursor(_show: i32) -> i32 {
+extern "win64" fn user32_clip_cursor(rect: *const RectLayout) -> i32 {
+    let mut guard = state_lock().lock().unwrap_or_else(|e| e.into_inner());
+    if rect.is_null() {
+        unlock_pointer_state(&mut guard);
+        return 1;
+    }
+    let hwnd = pick_primary_hwnd(&guard);
+    let native_id = guard
+        .registry
+        .get(WindowHandle(hwnd))
+        .map(|rec| rec.native_handle);
+    if let Some(nid) = native_id {
+        let mut locked = false;
+        let state = &mut *guard;
+        if let Some(conn) = state.wayland.as_mut()
+            && let Some((_, wl_win)) = state.windows.iter().find(|(id, _)| *id == nid)
+        {
+            locked = conn.lock_pointer(wl_win);
+        }
+        state.pointer_locked = locked;
+        state.locked_hwnd = if locked { hwnd } else { 0 };
+    }
+    // Tetap kembali TRUE agar game tidak crash bila compositor tidak menyediakan global v1.
     1
+}
+
+extern "win64" fn user32_register_raw_input_devices(
+    devices: *const RawInputDeviceLayout,
+    num_devices: u32,
+    cb_size: u32,
+) -> i32 {
+    if devices.is_null() || num_devices == 0 || cb_size < 16 {
+        return 0;
+    }
+    let count = usize::try_from(num_devices).unwrap_or(0).min(64);
+    let mut saw_mouse = false;
+    for i in 0..count {
+        // SAFETY: Pemanggil Win64 menjamin `devices` berisi `num_devices` entri valid.
+        let dev = unsafe { devices.add(i).read_unaligned() };
+        if dev.us_usage_page == 1 && dev.us_usage == 2 {
+            saw_mouse = true;
+        }
+    }
+    if saw_mouse {
+        let mut guard = state_lock().lock().unwrap_or_else(|e| e.into_inner());
+        guard.raw_mouse_registered = true;
+    }
+    1
+}
+
+extern "win64" fn user32_show_cursor(show: i32) -> i32 {
+    let mut guard = state_lock().lock().unwrap_or_else(|e| e.into_inner());
+    if show != 0 {
+        guard.cursor_display_count = guard.cursor_display_count.saturating_add(1);
+    } else {
+        guard.cursor_display_count = guard.cursor_display_count.saturating_sub(1);
+    }
+    guard.cursor_display_count
 }
 extern "win64" fn user32_get_raw_input_device_list(_list: *mut u8, count: *mut u32, _sz: u32) -> u32 {
     if !count.is_null() {
@@ -1404,12 +1593,62 @@ extern "win64" fn user32_get_raw_input_buffer(_data: *mut u8, size: *mut u32, _h
     }
     0
 }
-extern "win64" fn user32_get_raw_input_data(_hraw: u64, _cmd: u32, _data: *mut u8, size: *mut u32, _hdr: u32) -> u32 {
-    if !size.is_null() {
+extern "win64" fn user32_get_raw_input_data(
+    _hraw: u64,
+    command: u32,
+    data: *mut u8,
+    size: *mut u32,
+    _hdr: u32,
+) -> u32 {
+    if size.is_null() {
+        return u32::MAX;
+    }
+    let needed = u32::try_from(core::mem::size_of::<RawInputMouseLayout>()).unwrap_or(48);
+    if command != RID_INPUT {
         // SAFETY: `size` writable 4 byte.
         unsafe { size.write(0) };
+        return 0;
     }
-    0
+    if data.is_null() {
+        // SAFETY: `size` writable 4 byte.
+        unsafe { size.write(needed) };
+        return 0;
+    }
+    // SAFETY: `size` readable 4 byte.
+    let cap = unsafe { size.read() };
+    if cap < needed {
+        // SAFETY: `size` writable 4 byte.
+        unsafe { size.write(needed) };
+        return u32::MAX;
+    }
+    let ev_opt = {
+        let mut guard = state_lock().lock().unwrap_or_else(|e| e.into_inner());
+        guard.raw_mouse_queue.pop_front()
+    };
+    let Some(ev) = ev_opt else {
+        // SAFETY: `size` writable 4 byte.
+        unsafe { size.write(0) };
+        return 0;
+    };
+    let payload = RawInputMouseLayout {
+        header: RawInputHeaderLayout {
+            dw_type: RIM_TYPEMOUSE,
+            dw_size: needed,
+            h_device: 1,
+            w_param: 0,
+        },
+        mouse: RawMouseLayout {
+            us_flags: MOUSE_MOVE_RELATIVE,
+            l_last_x: ev.dx,
+            l_last_y: ev.dy,
+            ..RawMouseLayout::default()
+        },
+    };
+    // SAFETY: `data` non-null dan berkapasitas `cap >= needed` (48 byte).
+    unsafe { data.cast::<RawInputMouseLayout>().write_unaligned(payload) };
+    // SAFETY: `size` writable 4 byte.
+    unsafe { size.write(needed) };
+    needed
 }
 extern "win64" fn user32_get_raw_input_device_info_w(_dev: u64, _cmd: u32, _data: *mut u8, size: *mut u32) -> u32 {
     if !size.is_null() {
@@ -1444,17 +1683,19 @@ extern "win64" fn user32_wsprintf_w(buf: *mut u16, fmt: *const u16) -> i32 {
         return 0;
     }
     let mut i = 0usize;
-    while i < 512 {
+    while i < 511 {
         // SAFETY: `fmt` null-terminated UTF-16LE dan `buf` writable.
         let ch = unsafe { fmt.add(i).read() };
         // SAFETY: `buf` writable minimal sampai panjang format.
         unsafe { buf.add(i).write(ch) };
         if ch == 0 {
-            break;
+            return i32::try_from(i).unwrap_or(0);
         }
         i += 1;
     }
-    i32::try_from(i).unwrap_or(0)
+    // SAFETY: Pastikan terminator null selalu tertulis pada unit ke-512 (`index 511`).
+    unsafe { buf.add(511).write(0) };
+    511
 }
 
 define_traced_stub!(u32_stub_call_next_hook, "user32.dll", "CallNextHookEx", StubReturnKind::Zero);
@@ -1486,9 +1727,12 @@ define_traced_stub!(u32_stub_unreg_pwr_notif, "user32.dll", "UnregisterPowerSett
 
 fn resolve_user32_wave3b(name: &str) -> Option<usize> {
     let raw = match name {
-        "AllowSetForegroundWindow" | "ClipCursor" | "DestroyCursor" | "DestroyIcon"
-        | "KillTimer" | "RegisterRawInputDevices" | "SetWindowTextW" | "SystemParametersInfoW"
-        | "TrackMouseEvent" | "SetTimer" => (user32_ret_one as *const ()).addr(),
+        "AllowSetForegroundWindow" | "DestroyCursor" | "DestroyIcon" | "KillTimer"
+        | "SetWindowTextW" | "SystemParametersInfoW" | "TrackMouseEvent" | "SetTimer" => {
+            (user32_ret_one as *const ()).addr()
+        }
+        "ClipCursor" => (user32_clip_cursor as *const ()).addr(),
+        "RegisterRawInputDevices" => (user32_register_raw_input_devices as *const ()).addr(),
         "CallNextHookEx" => (u32_stub_call_next_hook as *const ()).addr(),
         "CallWindowProcW" => (user32_call_window_proc_w as *const ()).addr(),
         "ClientToScreen" => (user32_client_to_screen as *const ()).addr(),
@@ -1544,7 +1788,7 @@ fn resolve_user32_wave3b(name: &str) -> Option<usize> {
         "MonitorFromWindow" => (user32_monitor_from_window as *const ()).addr(),
         "MsgWaitForMultipleObjects" => (user32_msg_wait as *const ()).addr(),
         "OpenClipboard" => (u32_stub_open_cb as *const ()).addr(),
-        "PeekMessageA" => (user32_peek_message_a as *const ()).addr(),
+        "PeekMessageA" | "PeekMessageW" => (user32_peek_message_a as *const ()).addr(),
         "PostQuitMessage" => (user32_post_quit_message as *const ()).addr(),
         "PtInRect" => (user32_pt_in_rect as *const ()).addr(),
         "RegisterClassW" => (user32_register_class_w as *const ()).addr(),
@@ -1884,5 +2128,103 @@ mod tests {
         assert_eq!(user32_destroy_window(hwnd), 1);
         assert_ne!(user32_get_focus(), hwnd);
         assert_ne!(user32_get_active_window(), hwnd);
+    }
+
+    #[test]
+    fn user32_raw_input_mouse_and_clip_cursor_fallback_without_compositor_globals() {
+        assert_eq!(core::mem::size_of::<RawInputHeaderLayout>(), 24);
+        assert_eq!(core::mem::size_of::<RawMouseLayout>(), 24);
+        assert_eq!(core::mem::size_of::<RawInputMouseLayout>(), 48);
+        assert_eq!(core::mem::offset_of!(RawInputMouseLayout, mouse), 24);
+
+        let dev = RawInputDeviceLayout {
+            us_usage_page: 1,
+            us_usage: 2,
+            dw_flags: 0,
+            hwnd_target: 0,
+        };
+        assert_eq!(
+            user32_register_raw_input_devices(&dev, 1, 16),
+            1
+        );
+
+        {
+            let mut g = state_lock().lock().unwrap_or_else(|e| e.into_inner());
+            g.raw_mouse_queue.push(RawMouseEvent {
+                dx: 12,
+                dy: -7,
+                time_ms: 42,
+            });
+        }
+
+        let mut raw = RawInputMouseLayout::default();
+        let mut size = u32::try_from(core::mem::size_of::<RawInputMouseLayout>()).unwrap_or(0);
+        let written = user32_get_raw_input_data(
+            1,
+            RID_INPUT,
+            (&mut raw as *mut RawInputMouseLayout).cast::<u8>(),
+            &mut size,
+            24,
+        );
+        assert_eq!(written, 48);
+        assert_eq!(raw.header.dw_type, RIM_TYPEMOUSE);
+        assert_eq!(raw.mouse.us_flags, MOUSE_MOVE_RELATIVE);
+        assert_eq!(raw.mouse.l_last_x, 12);
+        assert_eq!(raw.mouse.l_last_y, -7);
+
+        let clip = RectLayout {
+            left: 10,
+            top: 10,
+            right: 200,
+            bottom: 200,
+        };
+        assert_eq!(user32_clip_cursor(&clip), 1);
+        assert_eq!(user32_clip_cursor(core::ptr::null()), 1);
+        assert_eq!(user32_show_cursor(0), 0);
+        assert_eq!(user32_show_cursor(1), 1);
+    }
+
+    #[test]
+    fn user32_focus_loss_and_destroy_window_release_pointer_lock() {
+        let mut state = User32State::new_for_test();
+        let cls: SmallVec<[u16; 64]> = SmallVec::from_slice(&[b'L' as u16, b'k' as u16]);
+        state.registry.register_class(WindowClassRecord {
+            class_name: cls.clone(),
+            window_proc: 0,
+            instance: 0,
+            style: 0,
+            cls_extra: 0,
+            wnd_extra: 0,
+        });
+        let r = RectLayout { left: 0, top: 0, right: 64, bottom: 64 };
+        let Some(hwnd) = state.registry.create_window(&cls, &cls, 0, 0, r, r, 0, 0).map(|h| h.0)
+        else {
+            panic!("failed to create test window");
+        };
+        state.active_hwnd = hwnd;
+        state.focus_hwnd = hwnd;
+        state.pointer_locked = true;
+        state.locked_hwnd = hwnd;
+
+        apply_wayland_event_to_state(&mut state, hwnd, WaylandInputEvent::FocusLost);
+        assert!(!state.pointer_locked);
+        assert_eq!(state.locked_hwnd, 0);
+
+        state.pointer_locked = true;
+        state.locked_hwnd = hwnd;
+        release_pointer_lock_for_hwnd(&mut state, hwnd);
+        assert!(!state.pointer_locked);
+        assert_eq!(state.locked_hwnd, 0);
+    }
+
+    #[test]
+    fn user32_peek_message_w_resolves_and_wsprintf_w_terminates() {
+        assert!(resolve_user32_symbol(SymbolLookup::Name("PeekMessageW")).is_some());
+        let mut src = [b'A' as u16; 600];
+        src[599] = 0;
+        let mut dst = [0x1111u16; 520];
+        let written = user32_wsprintf_w(dst.as_mut_ptr(), src.as_ptr());
+        assert_eq!(written, 511);
+        assert_eq!(dst[511], 0);
     }
 }

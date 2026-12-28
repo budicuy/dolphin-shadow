@@ -7,15 +7,19 @@ use std::sync::OnceLock;
 
 use crate::ffi::DynamicLibrary;
 use crate::wayland_protocol::{
-    WL_COMPOSITOR_CREATE_SURFACE, WL_DISPLAY_GET_REGISTRY, WL_KEYBOARD_RELEASE,
-    WL_MARSHAL_FLAG_DESTROY, WL_POINTER_RELEASE, WL_REGISTRY_BIND, WL_SEAT_CAPABILITY_KEYBOARD,
-    WL_SEAT_CAPABILITY_POINTER, WL_SEAT_GET_KEYBOARD, WL_SEAT_GET_POINTER, WL_SEAT_MAX_VERSION,
-    WL_SURFACE_COMMIT, WL_SURFACE_DESTROY, WlArgument, WlInterface, WlKeyboardListener,
-    WlOutputListener, WlPointerListener, WlRegistryListener, WlSeatListener, XDG_SHELL_VERSION,
-    XDG_SURFACE_ACK_CONFIGURE, XDG_SURFACE_DESTROY, XDG_SURFACE_GET_TOPLEVEL,
-    XDG_SURFACE_SET_WINDOW_GEOMETRY, XDG_TOPLEVEL_DESTROY, XDG_TOPLEVEL_SET_APP_ID,
-    XDG_TOPLEVEL_SET_TITLE, XDG_WM_BASE_DESTROY, XDG_WM_BASE_GET_XDG_SURFACE, XDG_WM_BASE_PONG,
-    XdgShellInterfaces, XdgSurfaceListener, XdgToplevelListener, XdgWmBaseListener,
+    UnstablePointerInterfaces, WL_COMPOSITOR_CREATE_SURFACE, WL_DISPLAY_GET_REGISTRY,
+    WL_KEYBOARD_RELEASE, WL_MARSHAL_FLAG_DESTROY, WL_POINTER_RELEASE, WL_REGISTRY_BIND,
+    WL_SEAT_CAPABILITY_KEYBOARD, WL_SEAT_CAPABILITY_POINTER, WL_SEAT_GET_KEYBOARD,
+    WL_SEAT_GET_POINTER, WL_SEAT_MAX_VERSION, WL_SURFACE_COMMIT, WL_SURFACE_DESTROY, WlArgument,
+    WlInterface, WlKeyboardListener, WlOutputListener, WlPointerListener, WlRegistryListener,
+    WlSeatListener, XDG_SHELL_VERSION, XDG_SURFACE_ACK_CONFIGURE, XDG_SURFACE_DESTROY,
+    XDG_SURFACE_GET_TOPLEVEL, XDG_SURFACE_SET_WINDOW_GEOMETRY, XDG_TOPLEVEL_DESTROY,
+    XDG_TOPLEVEL_SET_APP_ID, XDG_TOPLEVEL_SET_TITLE, XDG_WM_BASE_DESTROY,
+    XDG_WM_BASE_GET_XDG_SURFACE, XDG_WM_BASE_PONG, XdgShellInterfaces, XdgSurfaceListener,
+    XdgToplevelListener, XdgWmBaseListener, ZWP_LOCKED_PTR_DESTROY,
+    ZWP_PTR_CONSTRAINTS_LIFETIME_PERSISTENT, ZWP_PTR_CONSTRAINTS_LOCK_POINTER,
+    ZWP_REL_PTR_DESTROY, ZWP_REL_PTR_MGR_GET_RELATIVE_POINTER, ZwpLockedPointerListener,
+    ZwpRelativePointerListener,
 };
 
 unsafe extern "C" {
@@ -47,6 +51,12 @@ pub enum WaylandInputEvent {
     /// Gulir sumbu vertikal roda mouse (`wl_fixed_t` dikonversi ke `f64`).
     PointerAxis {
         vertical_delta: f64,
+        time_ms: u32,
+    },
+    /// Delta gerak relatif tanpa akselerasi dari `zwp_relative_pointer_v1`.
+    RelativeMotion {
+        dx_unaccel: f64,
+        dy_unaccel: f64,
         time_ms: u32,
     },
     /// Fokus keyboard atau pointer meninggalkan permukaan.
@@ -94,6 +104,7 @@ struct WaylandLibrary {
     keyboard_iface: *const WlInterface,
     output_iface: *const WlInterface,
     xdg: XdgShellInterfaces,
+    unstable_ptr: UnstablePointerInterfaces,
 }
 
 // SAFETY: Seluruh pointer fungsi/interface berasal dari `libwayland-client.so.0` yang hidup `'static`.
@@ -146,6 +157,7 @@ impl WaylandLibrary {
             let keyboard_iface = lib.symbol("wl_keyboard_interface")?.as_ptr().cast();
             let output_iface = lib.symbol("wl_output_interface")?.as_ptr().cast();
             let xdg = XdgShellInterfaces::init(surface_iface, seat_iface, output_iface);
+            let unstable_ptr = UnstablePointerInterfaces::init(surface_iface, pointer_iface);
 
             Ok(Self {
                 _lib: lib,
@@ -168,6 +180,7 @@ impl WaylandLibrary {
                 keyboard_iface,
                 output_iface,
                 xdg,
+                unstable_ptr,
             })
         }
     }
@@ -183,12 +196,19 @@ struct RegistryGlobals {
     keyboard_iface: *const WlInterface,
     output_iface: *const WlInterface,
     xdg_wm_base_iface: *const WlInterface,
+    rel_ptr_mgr_iface: *const WlInterface,
+    ptr_constraints_iface: *const WlInterface,
     compositor: *mut c_void,
     wm_base: *mut c_void,
     seat: *mut c_void,
     pointer: *mut c_void,
     keyboard: *mut c_void,
     output: *mut c_void,
+    relative_pointer_manager: *mut c_void,
+    pointer_constraints: *mut c_void,
+    relative_pointer: *mut c_void,
+    locked_pointer: *mut c_void,
+    pointer_locked: bool,
     output_width: i32,
     output_height: i32,
     seat_capabilities: u32,
@@ -519,6 +539,52 @@ static WM_BASE_LISTENER: XdgWmBaseListener = XdgWmBaseListener {
     ping: on_wm_base_ping,
 };
 
+unsafe extern "C" fn on_relative_motion(
+    data: *mut c_void,
+    _rel_ptr: *mut c_void,
+    _utime_hi: u32,
+    utime_lo: u32,
+    _dx: i32,
+    _dy: i32,
+    dx_unaccel: i32,
+    dy_unaccel: i32,
+) {
+    if !data.is_null() {
+        // SAFETY: `data` menunjuk `Box<RegistryGlobals>` milik koneksi aktif.
+        let globals = unsafe { &mut *data.cast::<RegistryGlobals>() };
+        globals.input_events.push(WaylandInputEvent::RelativeMotion {
+            dx_unaccel: f64::from(dx_unaccel) / 256.0,
+            dy_unaccel: f64::from(dy_unaccel) / 256.0,
+            time_ms: utime_lo / 1000,
+        });
+    }
+}
+
+static RELATIVE_POINTER_LISTENER: ZwpRelativePointerListener = ZwpRelativePointerListener {
+    relative_motion: on_relative_motion,
+};
+
+unsafe extern "C" fn on_locked_pointer_locked(data: *mut c_void, _lp: *mut c_void) {
+    if !data.is_null() {
+        // SAFETY: `data` menunjuk `Box<RegistryGlobals>` milik koneksi aktif.
+        let globals = unsafe { &mut *data.cast::<RegistryGlobals>() };
+        globals.pointer_locked = true;
+    }
+}
+
+unsafe extern "C" fn on_locked_pointer_unlocked(data: *mut c_void, _lp: *mut c_void) {
+    if !data.is_null() {
+        // SAFETY: `data` menunjuk `Box<RegistryGlobals>` milik koneksi aktif.
+        let globals = unsafe { &mut *data.cast::<RegistryGlobals>() };
+        globals.pointer_locked = false;
+    }
+}
+
+static LOCKED_POINTER_LISTENER: ZwpLockedPointerListener = ZwpLockedPointerListener {
+    locked: on_locked_pointer_locked,
+    unlocked: on_locked_pointer_unlocked,
+};
+
 unsafe extern "C" fn on_registry_global(
     data: *mut c_void,
     registry: *mut c_void,
@@ -597,6 +663,12 @@ unsafe extern "C" fn on_registry_global(
                 };
                 globals.output = output;
             }
+        }
+        b"zwp_relative_pointer_manager_v1" if globals.relative_pointer_manager.is_null() => {
+            globals.relative_pointer_manager = bind_global(globals.rel_ptr_mgr_iface, 1);
+        }
+        b"zwp_pointer_constraints_v1" if globals.pointer_constraints.is_null() => {
+            globals.pointer_constraints = bind_global(globals.ptr_constraints_iface, 1);
         }
         _ => {}
     }
@@ -798,12 +870,19 @@ impl WaylandConnection {
             keyboard_iface: lib.keyboard_iface,
             output_iface: lib.output_iface,
             xdg_wm_base_iface: lib.xdg.wm_base,
+            rel_ptr_mgr_iface: lib.unstable_ptr.relative_pointer_manager,
+            ptr_constraints_iface: lib.unstable_ptr.pointer_constraints,
             compositor: core::ptr::null_mut(),
             wm_base: core::ptr::null_mut(),
             seat: core::ptr::null_mut(),
             pointer: core::ptr::null_mut(),
             keyboard: core::ptr::null_mut(),
             output: core::ptr::null_mut(),
+            relative_pointer_manager: core::ptr::null_mut(),
+            pointer_constraints: core::ptr::null_mut(),
+            relative_pointer: core::ptr::null_mut(),
+            locked_pointer: core::ptr::null_mut(),
+            pointer_locked: false,
             output_width: 1920,
             output_height: 1080,
             seat_capabilities: 0,
@@ -1148,8 +1227,125 @@ impl WaylandConnection {
         }
     }
 
+    /// lock_pointer - Mengunci pointer pada `window` melalui unstable pointer v1 bila didukung compositor.
+    pub fn lock_pointer(&mut self, window: &WaylandWindowHandle) -> bool {
+        if self.globals.pointer.is_null()
+            || self.globals.pointer_constraints.is_null()
+            || self.globals.relative_pointer_manager.is_null()
+            || window.surface.is_null()
+        {
+            return false;
+        }
+        if !self.globals.locked_pointer.is_null() {
+            return true;
+        }
+        let globals_ptr = core::ptr::from_mut(self.globals.as_mut()).cast::<c_void>();
+        // SAFETY: `relative_pointer_manager`, `pointer_constraints`, `pointer`, dan `wl_surface` valid.
+        unsafe {
+            if self.globals.relative_pointer.is_null() {
+                let mut rel_args = [
+                    WlArgument {
+                        o: core::ptr::null_mut(),
+                    },
+                    WlArgument {
+                        o: self.globals.pointer,
+                    },
+                ];
+                let rel_ptr = (self.lib.proxy_marshal_array_flags)(
+                    self.globals.relative_pointer_manager,
+                    ZWP_REL_PTR_MGR_GET_RELATIVE_POINTER,
+                    self.lib.unstable_ptr.relative_pointer,
+                    1,
+                    0,
+                    rel_args.as_mut_ptr(),
+                );
+                if !rel_ptr.is_null() {
+                    let _ = (self.lib.proxy_add_listener)(
+                        rel_ptr,
+                        core::ptr::from_ref(&RELATIVE_POINTER_LISTENER).cast(),
+                        globals_ptr,
+                    );
+                    self.globals.relative_pointer = rel_ptr;
+                }
+            }
+            let mut lock_args = [
+                WlArgument {
+                    o: core::ptr::null_mut(),
+                },
+                WlArgument {
+                    o: window.surface.cast::<c_void>(),
+                },
+                WlArgument {
+                    o: self.globals.pointer,
+                },
+                WlArgument {
+                    o: core::ptr::null_mut(),
+                },
+                WlArgument {
+                    u: ZWP_PTR_CONSTRAINTS_LIFETIME_PERSISTENT,
+                },
+            ];
+            let locked = (self.lib.proxy_marshal_array_flags)(
+                self.globals.pointer_constraints,
+                ZWP_PTR_CONSTRAINTS_LOCK_POINTER,
+                self.lib.unstable_ptr.locked_pointer,
+                1,
+                0,
+                lock_args.as_mut_ptr(),
+            );
+            if locked.is_null() {
+                return false;
+            }
+            let _ = (self.lib.proxy_add_listener)(
+                locked,
+                core::ptr::from_ref(&LOCKED_POINTER_LISTENER).cast(),
+                globals_ptr,
+            );
+            self.globals.locked_pointer = locked;
+            self.globals.pointer_locked = true;
+            let _ = (self.lib.display_flush)(self.display);
+        }
+        true
+    }
+
+    /// unlock_pointer - Menghancurkan proxy `zwp_locked_pointer_v1` dan `zwp_relative_pointer_v1`.
+    pub fn unlock_pointer(&mut self) {
+        // SAFETY: Menghancurkan proxy child sebelum `pointer`/`wl_surface` dilepas.
+        unsafe {
+            if !self.globals.locked_pointer.is_null() {
+                let p = self.globals.locked_pointer;
+                let _ = (self.lib.proxy_marshal_array_flags)(
+                    p,
+                    ZWP_LOCKED_PTR_DESTROY,
+                    core::ptr::null(),
+                    1,
+                    WL_MARSHAL_FLAG_DESTROY,
+                    core::ptr::null_mut(),
+                );
+                self.globals.locked_pointer = core::ptr::null_mut();
+            }
+            if !self.globals.relative_pointer.is_null() {
+                let p = self.globals.relative_pointer;
+                let _ = (self.lib.proxy_marshal_array_flags)(
+                    p,
+                    ZWP_REL_PTR_DESTROY,
+                    core::ptr::null(),
+                    1,
+                    WL_MARSHAL_FLAG_DESTROY,
+                    core::ptr::null_mut(),
+                );
+                self.globals.relative_pointer = core::ptr::null_mut();
+            }
+            if !self.display.is_null() {
+                let _ = (self.lib.display_flush)(self.display);
+            }
+        }
+        self.globals.pointer_locked = false;
+    }
+
     /// destroy_window - Menghancurkan `xdg_toplevel`, `xdg_surface`, dan `wl_surface` berurutan.
     pub fn destroy_window(&mut self, window: Box<WaylandWindowHandle>) {
+        self.unlock_pointer();
         // SAFETY: Menghancurkan child terlebih dahulu (`toplevel` -> `xdg_surface` -> `wl_surface`)
         // sebelum `window.callback_ctx` dilepas saat akhir fungsi.
         unsafe {
@@ -1247,8 +1443,15 @@ impl WaylandConnection {
 
 impl Drop for WaylandConnection {
     fn drop(&mut self) {
+        self.unlock_pointer();
         // SAFETY: Menutup seluruh proxy global lalu memutus `wl_display` tepat sekali saat `Drop`.
         unsafe {
+            if !self.globals.pointer_constraints.is_null() {
+                (self.lib.proxy_destroy)(self.globals.pointer_constraints);
+            }
+            if !self.globals.relative_pointer_manager.is_null() {
+                (self.lib.proxy_destroy)(self.globals.relative_pointer_manager);
+            }
             if !self.globals.pointer.is_null() {
                 let ver = (self.lib.proxy_get_version)(self.globals.pointer);
                 if ver >= 3 {
