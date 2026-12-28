@@ -1031,6 +1031,8 @@ mod tests {
 
     use super::*;
 
+    static WS2_TEST_LOCK: FutexLock<()> = FutexLock::new(());
+
     #[test]
     fn ws2_32_resolves_all_wave_three_b_names_and_thirty_five_ordinals() {
         let registry = SymbolRegistry::wave_three_b();
@@ -1062,6 +1064,7 @@ mod tests {
 
     #[test]
     fn ws2_32_block_first_req_skips_loopback_tcp_and_blocks_first_non_loopback_once() {
+        let _guard = WS2_TEST_LOCK.lock();
         set_block_first_req_enabled(true);
         reset_first_request_gate_for_test();
 
@@ -1125,6 +1128,7 @@ mod tests {
 
     #[test]
     fn ws2_32_accepted_loopback_send_and_invalid_fd_preserve_first_req_gate() {
+        let _guard = WS2_TEST_LOCK.lock();
         set_block_first_req_enabled(true);
         reset_first_request_gate_for_test();
 
