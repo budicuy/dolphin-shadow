@@ -28,4 +28,8 @@ pub enum PortableExecutableError {
     InvalidImportDirectory,
     /// Nama DLL atau simbol impor bukan UTF-8 yang valid.
     InvalidUtf8String,
+    /// Struktur Export Directory rusak atau memiliki indeks/count tidak valid.
+    InvalidExportDirectory,
+    /// Struktur `IMAGE_TLS_DIRECTORY64` terpotong atau memiliki rentang `end < start`.
+    InvalidTlsDirectory,
 }

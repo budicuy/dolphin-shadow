@@ -4,17 +4,22 @@
 #![no_std]
 
 pub mod error;
+pub mod export;
 pub mod header;
 pub mod import;
 pub mod reader;
 pub mod relocation;
+pub mod tls;
 pub mod types;
 
 pub use error::PortableExecutableError;
+pub use export::{ExportTable, ExportTarget, ExportedSymbol};
 pub use header::{
-    BASE_RELOCATION_DIRECTORY_INDEX, DataDirectory, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ,
-    IMAGE_SCN_MEM_WRITE, IMPORT_DIRECTORY_INDEX, PortableExecutable, SectionHeader,
+    BASE_RELOCATION_DIRECTORY_INDEX, DataDirectory, EXPORT_DIRECTORY_INDEX, IMAGE_SCN_MEM_EXECUTE,
+    IMAGE_SCN_MEM_READ, IMAGE_SCN_MEM_WRITE, IMPORT_DIRECTORY_INDEX, PortableExecutable,
+    SectionHeader, TLS_DIRECTORY_INDEX,
 };
 pub use import::{ImportTable, ImportedLibrary, ImportedSymbol, SymbolLookup};
 pub use relocation::apply_relocations;
+pub use tls::TlsDirectory64;
 pub use types::{FileOffset, RelativeVirtualAddress, VirtualAddress};

@@ -22,10 +22,14 @@ const SECTION_HEADER_SIZE: usize = 40;
 const MINIMUM_PAGE_ALIGNMENT: u32 = 0x1000;
 const MAX_DATA_DIRECTORIES: usize = 16;
 
+/// Indeks direktori Export Table pada Optional Header PE32+.
+pub const EXPORT_DIRECTORY_INDEX: usize = 0;
 /// Indeks direktori Import Table pada Optional Header PE32+.
 pub const IMPORT_DIRECTORY_INDEX: usize = 1;
 /// Indeks direktori Base Relocation Table pada Optional Header PE32+.
 pub const BASE_RELOCATION_DIRECTORY_INDEX: usize = 5;
+/// Indeks direktori TLS Table (`IMAGE_TLS_DIRECTORY64`) pada Optional Header PE32+.
+pub const TLS_DIRECTORY_INDEX: usize = 9;
 
 /// Flag karakteristik section: memori dapat dieksekusi.
 pub const IMAGE_SCN_MEM_EXECUTE: u32 = 0x2000_0000;
