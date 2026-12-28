@@ -534,6 +534,20 @@ extern "win64" fn advapi32_crypt_gen_random(_prov: u64, len: u32, buf: *mut u8) 
     i32::from(sys_getrandom(slice, 0).is_ok())
 }
 
+/// advapi32_system_function_036 - Implementasi `RtlGenRandom` (ABI 2 argumen Win64).
+extern "win64" fn advapi32_system_function_036(buf: *mut u8, len: u32) -> u8 {
+    if len == 0 {
+        return 1;
+    }
+    if buf.is_null() {
+        return 0;
+    }
+    let n = usize::try_from(len).unwrap_or(0);
+    // SAFETY: `buf` non-null dan writable sepanjang `n` byte sesuai kontrak `RtlGenRandom`.
+    let slice = unsafe { core::slice::from_raw_parts_mut(buf, n) };
+    u8::from(sys_getrandom(slice, 0).is_ok())
+}
+
 // Stubs dingin advapi32 (SCM, CryptoAPI legacy, Token/SID, EventLog)
 define_traced_stub!(adv_stub_adj_tok, "advapi32.dll", "AdjustTokenPrivileges", StubReturnKind::One);
 define_traced_stub!(adv_stub_chg_svc, "advapi32.dll", "ChangeServiceConfigW", StubReturnKind::Win32Error(120));
@@ -591,6 +605,7 @@ pub fn resolve_advapi32_wave3a_symbol(name: &str) -> Option<VirtualAddress> {
         "GetUserNameW" => (advapi32_get_user_name_w as *const ()).addr(),
         "GetUserNameA" => (advapi32_get_user_name_a as *const ()).addr(),
         "CryptGenRandom" => (advapi32_crypt_gen_random as *const ()).addr(),
+        "SystemFunction036" => (advapi32_system_function_036 as *const ()).addr(),
         "AdjustTokenPrivileges" => (adv_stub_adj_tok as *const ()).addr(),
         "ChangeServiceConfigW" => (adv_stub_chg_svc as *const ()).addr(),
         "CloseServiceHandle" => (adv_stub_close_svc as *const ()).addr(),
@@ -1491,5 +1506,27 @@ mod tests {
         // SAFETY: Both pointers refer to `haystack`.
         let offset = unsafe { found.offset_from(haystack.as_ptr()) };
         assert_eq!(offset, 3);
+    }
+
+    #[test]
+    fn advapi32_system_function_036_fills_random_bytes_and_handles_null_or_zero() {
+        let Some(va) = crate::dxvk_support_api::resolve_advapi32_symbol(
+            SymbolLookup::Name("SystemFunction036"),
+        ) else {
+            panic!("missing advapi32.dll!SystemFunction036");
+        };
+        assert_ne!(va.as_u64(), 0);
+        let ptr =
+            core::ptr::with_exposed_provenance::<()>(usize::try_from(va.as_u64()).unwrap_or(0));
+        // SAFETY: ABI Windows `BOOLEAN SystemFunction036(PVOID buf, ULONG len)` (2 parameter).
+        let rtl_gen_random: extern "win64" fn(*mut u8, u32) -> u8 =
+            unsafe { core::mem::transmute(ptr) };
+        assert_eq!(rtl_gen_random(core::ptr::null_mut(), 16), 0);
+        assert_eq!(rtl_gen_random(core::ptr::null_mut(), 0), 1);
+        let mut buf_a = [0u8; 32];
+        let mut buf_b = [0u8; 32];
+        assert_eq!(rtl_gen_random(buf_a.as_mut_ptr(), 32), 1);
+        assert_eq!(rtl_gen_random(buf_b.as_mut_ptr(), 32), 1);
+        assert_ne!(buf_a, buf_b);
     }
 }

@@ -77,7 +77,7 @@ pub use crypto_wintrust_api::{
 pub use windows_runtime::compat_config::{CompatOptions, PrefixMode, parse_drive_spec};
 pub use windows_runtime::path::{DriveLetter, DriveMap};
 pub use windows_runtime::symbol_registry::SymbolRegistry;
-pub use windows_runtime::trace_filter::TraceFilter;
+pub use windows_runtime::trace_filter::{LoaderTraceMode, TraceFilter};
 
 /// HostError - Kesalahan pada lapisan host Linux x86-64.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

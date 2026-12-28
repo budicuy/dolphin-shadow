@@ -73,6 +73,8 @@ pub struct BuiltinRegistration {
 pub struct RunnerOptions<'a> {
     /// Kebijakan pelacakan `[CALL]` per modul.
     pub trace_filter: TraceFilter,
+    /// Kebijakan pencatatan kegagalan `LoadLibrary*`/`GetProcAddress`.
+    pub loader_trace: windows_runtime::trace_filter::LoaderTraceMode,
     /// Spawner thread OS kustom (`None` memakai raw `clone()` default).
     pub thread_spawner: Option<&'static dyn crate::thread_manager::ThreadSpawner>,
     /// Spawner proses anak kustom untuk `CreateProcessW` (`None` bila belum diaktifkan).
@@ -95,6 +97,7 @@ impl Default for RunnerOptions<'_> {
     fn default() -> Self {
         Self {
             trace_filter: TraceFilter::Disabled,
+            loader_trace: windows_runtime::trace_filter::LoaderTraceMode::Disabled,
             thread_spawner: None,
             process_spawner: None,
             dns_resolver: None,
@@ -404,6 +407,7 @@ pub fn load_and_run_executable_with_options(
         SymbolTraceMode::Enabled
     };
     crate::win64_api::install_trace_filter(&options.trace_filter);
+    crate::win64_api::install_loader_trace_mode(options.loader_trace);
 
     let current_rsp: u64;
     // SAFETY: Membaca register `rsp` aktif tanpa efek samping untuk menginisialisasi `TEB.StackBase`.

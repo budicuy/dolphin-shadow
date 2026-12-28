@@ -8,7 +8,7 @@ use alloc::vec::Vec;
 use core::num::NonZeroUsize;
 use core::ptr::NonNull;
 use portable_executable::{
-    BASE_RELOCATION_DIRECTORY_INDEX, EXCEPTION_DIRECTORY_INDEX, ExportTarget,
+    BASE_RELOCATION_DIRECTORY_INDEX, ExportTarget,
     IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ, IMAGE_SCN_MEM_WRITE, PortableExecutable,
     RelativeVirtualAddress, RuntimeFunction, SymbolLookup, TlsDirectory64, VirtualAddress,
     apply_relocations,
@@ -69,7 +69,6 @@ struct LoadedImageData {
     tls_slot: Option<u32>,
     tls_template: Vec<u8>,
     tls_zero_fill: usize,
-    pdata_functions: Vec<(RuntimeFunction, u32)>,
     pdata_dir: Option<(RelativeVirtualAddress, usize)>,
     readable_spans: SmallVec<[(u32, u32); 16]>,
 }
@@ -715,23 +714,50 @@ impl ModuleLoader {
     /// Fungsi `no_std` tanpa alokasi heap.
     pub fn get_module_handle_by_name(&self, name: &str) -> Option<ModuleHandle> {
         let basename = extract_module_basename(name);
-        if let Some(builtin) = self.builtins.find(basename) {
-            return Some(builtin.handle);
-        }
-        let with_ext = ensure_dll_extension(basename);
-        if let Ok(ext_str) = core::str::from_utf8(&with_ext)
-            && let Some(builtin) = self.builtins.find(ext_str)
+        let lowered_base = normalize_ascii_lower(basename);
+        let canonical_base = core::str::from_utf8(&lowered_base)
+            .map(SymbolRegistry::canonicalize_library_name)
+            .unwrap_or(basename);
+        if let Some(builtin) = self
+            .builtins
+            .find(canonical_base)
+            .or_else(|| self.builtins.find(basename))
         {
             return Some(builtin.handle);
         }
+        let with_ext = ensure_dll_extension(basename);
+        if let Ok(ext_str) = core::str::from_utf8(&with_ext) {
+            let canonical_ext = SymbolRegistry::canonicalize_library_name(ext_str);
+            if let Some(builtin) = self
+                .builtins
+                .find(canonical_ext)
+                .or_else(|| self.builtins.find(ext_str))
+            {
+                return Some(builtin.handle);
+            }
+        }
         self.modules
-            .find_by_name(basename)
+            .find_by_name(canonical_base)
+            .or_else(|| self.modules.find_by_name(basename))
             .or_else(|| {
-                core::str::from_utf8(&with_ext)
-                    .ok()
-                    .and_then(|s| self.modules.find_by_name(s))
+                core::str::from_utf8(&with_ext).ok().and_then(|s| {
+                    let canonical_ext = SymbolRegistry::canonicalize_library_name(s);
+                    self.modules
+                        .find_by_name(canonical_ext)
+                        .or_else(|| self.modules.find_by_name(s))
+                })
             })
             .map(|entry| entry.handle)
+    }
+
+    /// module_name_for_handle - Mengembalikan nama kanonis modul untuk log diagnostik loader.
+    pub fn module_name_for_handle(&self, handle: ModuleHandle) -> Option<&str> {
+        if let Some(builtin) = self.builtins.find_by_handle(handle) {
+            return core::str::from_utf8(&builtin.canonical_name).ok();
+        }
+        self.modules
+            .find_by_handle(handle)
+            .map(windows_runtime::ModuleEntry::canonical_str)
     }
 
     /// get_module_handle_by_address - Mencari `HMODULE` yang mencakup `address`.
@@ -864,15 +890,6 @@ impl ModuleLoader {
                 continue;
             }
             let rva_u32 = u32::try_from(pc.checked_sub(base)?).ok()?;
-            let rva = RelativeVirtualAddress::new(rva_u32);
-            let idx = img
-                .pdata_functions
-                .partition_point(|(entry, _)| entry.begin_address <= rva);
-            let candidate_idx = idx.checked_sub(1)?;
-            let &(target, entry_byte_off) = img.pdata_functions.get(candidate_idx)?;
-            if rva < target.begin_address || rva >= target.end_address {
-                return None;
-            }
             let (pdata_rva, entry_count) = img.pdata_dir?;
             let pdata_rva_u32 = pdata_rva.as_u32();
             let pdata_bytes = entry_count.checked_mul(12)?;
@@ -886,17 +903,34 @@ impl ModuleLoader {
                 return None;
             }
             let pdata_off = usize::try_from(pdata_rva_u32).ok()?;
-            let entry_off = usize::try_from(entry_byte_off).ok()?;
-            if entry_off.checked_add(12)? > pdata_bytes {
+            if pdata_off.checked_add(pdata_bytes)? > img.image_size {
                 return None;
             }
-            let mapped_off = pdata_off.checked_add(entry_off)?;
-            if mapped_off.checked_add(12)? > img.image_size {
-                return None;
+            // Binary search O(log N) langsung di memori `.pdata` terpetakan tanpa salinan heap.
+            let mut low = 0usize;
+            let mut high = entry_count;
+            while low < high {
+                let mid = low + (high - low) / 2;
+                let entry_off = pdata_off.checked_add(mid.checked_mul(12)?)?;
+                // SAFETY: `entry_off..entry_off+12` berada dalam `readable_spans` (`PROT_READ`) dan `image_size`.
+                let entry = unsafe {
+                    img.base
+                        .byte_add(entry_off)
+                        .as_ptr()
+                        .cast::<RuntimeFunction>()
+                        .read_unaligned()
+                };
+                if rva_u32 < entry.begin_address.as_u32() {
+                    high = mid;
+                } else if rva_u32 >= entry.end_address.as_u32() {
+                    low = mid + 1;
+                } else {
+                    // SAFETY: `entry_off..entry_off+12` berada dalam `readable_spans` dan `image_size`.
+                    let entry_ptr = unsafe { img.base.byte_add(entry_off).as_ptr() };
+                    return Some((entry_ptr.cast::<RuntimeFunction>(), img.handle));
+                }
             }
-            // SAFETY: Rentang `mapped_off..mapped_off+12` berada dalam `readable_spans` (`PROT_READ`) dan `image_size`.
-            let entry_ptr = unsafe { img.base.byte_add(mapped_off).as_ptr() };
-            return Some((entry_ptr.cast::<RuntimeFunction>(), img.handle));
+            return None;
         }
         None
     }
@@ -1075,13 +1109,24 @@ impl ModuleLoader {
         let normalized_bytes = ensure_dll_extension(basename_raw);
         let normalized_name = core::str::from_utf8(&normalized_bytes)
             .map_err(|_| HostError::IoError("invalid DLL name encoding"))?;
+        let canonical_name = SymbolRegistry::canonicalize_library_name(normalized_name);
 
         // Prioritas mutlak: modul builtin selalu mengungguli berkas `.dll` di disk,
-        // termasuk ketika pemanggil melewati path penuh (`D:\...\vulkan-1.dll`).
-        if let Some(builtin) = self.builtins.find(normalized_name) {
+        // termasuk ketika pemanggil melewati path penuh (`D:\...\vulkan-1.dll`) atau API-set.
+        if let Some(builtin) = self
+            .builtins
+            .find(canonical_name)
+            .or_else(|| self.builtins.find(normalized_name))
+        {
             return Ok(builtin.handle);
         }
-        if let Some(existing) = self.modules.find_by_name_mut(normalized_name) {
+        if let Some(existing) = self.modules.find_by_name_mut(canonical_name) {
+            existing.ref_count = existing.ref_count.saturating_add(1);
+            return Ok(existing.handle);
+        }
+        if canonical_name != normalized_name
+            && let Some(existing) = self.modules.find_by_name_mut(normalized_name)
+        {
             existing.ref_count = existing.ref_count.saturating_add(1);
             return Ok(existing.handle);
         }
@@ -1126,50 +1171,7 @@ impl ModuleLoader {
         let imports = executable.parse_imports()?;
         let cached_exports = cache_exports(&executable)?;
         let tls_dir = executable.parse_tls_directory()?;
-        let parsed_pdata = executable.parse_exception_directory()?;
-        let pdata_dir = executable
-            .data_directory(EXCEPTION_DIRECTORY_INDEX)
-            .and_then(|dir| {
-                if dir.size == 0 || dir.virtual_address.as_u32() == 0 {
-                    None
-                } else {
-                    usize::try_from(dir.size / 12)
-                        .ok()
-                        .map(|count| (dir.virtual_address, count))
-                }
-            });
-        // Simpan pasangan (RuntimeFunction, offset_byte_asli_di_pdata) terurut agar lookup O(log N).
-        let mut pdata_functions: Vec<(RuntimeFunction, u32)> = Vec::new();
-        if let Some((pdata_rva, entry_count)) = pdata_dir {
-            let start_file_off = executable.rva_to_file_offset(pdata_rva)?.as_usize();
-            let raw_bytes = executable.raw_bytes();
-            pdata_functions.reserve(parsed_pdata.len());
-            for idx in 0..entry_count {
-                let rel_off = idx
-                    .checked_mul(12)
-                    .ok_or(HostError::IoError("pdata offset overflow"))?;
-                let abs_off = start_file_off
-                    .checked_add(rel_off)
-                    .ok_or(HostError::IoError("pdata file offset overflow"))?;
-                let slice = raw_bytes
-                    .get(abs_off..abs_off.saturating_add(12))
-                    .ok_or(HostError::IoError("pdata entry truncated"))?;
-                let begin = u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]);
-                let end = u32::from_le_bytes([slice[4], slice[5], slice[6], slice[7]]);
-                let unwind = u32::from_le_bytes([slice[8], slice[9], slice[10], slice[11]]);
-                pdata_functions.push((
-                    RuntimeFunction {
-                        begin_address: RelativeVirtualAddress::new(begin),
-                        end_address: RelativeVirtualAddress::new(end),
-                        unwind_data: RelativeVirtualAddress::new(unwind),
-                    },
-                    u32::try_from(rel_off).map_err(|_| HostError::IoError("pdata offset overflow"))?,
-                ));
-            }
-            pdata_functions.sort_unstable_by_key(|(entry, _)| entry.begin_address.as_u32());
-        } else {
-            let _ = parsed_pdata;
-        }
+        let pdata_dir = executable.validate_exception_directory_bounds()?;
         let mut readable_spans = SmallVec::<[(u32, u32); 16]>::new();
         let mut section_prot_entries = SmallVec::<[(u32, u32, u32); 16]>::new();
         for section in executable.sections() {
@@ -1272,7 +1274,6 @@ impl ModuleLoader {
             tls_slot: tls_slot_index,
             tls_template,
             tls_zero_fill,
-            pdata_functions,
             pdata_dir,
             readable_spans,
         });
@@ -1651,7 +1652,6 @@ mod tests {
             tls_slot: None,
             tls_template: Vec::new(),
             tls_zero_fill: 0,
-            pdata_functions: Vec::new(),
             pdata_dir: None,
             readable_spans: SmallVec::new(),
         });
@@ -1692,11 +1692,6 @@ mod tests {
             Err(err) => panic!("expected mmap: {err:?}"),
         };
         let handle = ModuleHandle(u64::try_from(dummy_base.as_ptr().addr()).unwrap_or(0));
-        let rf = RuntimeFunction {
-            begin_address: RelativeVirtualAddress::new(0x100),
-            end_address: RelativeVirtualAddress::new(0x180),
-            unwind_data: RelativeVirtualAddress::new(0x200),
-        };
         // Tulis satu entri RuntimeFunction di offset 0x400, tetapi readable_spans kosong!
         // SAFETY: `dummy_base` berukuran 4096 byte writable.
         unsafe {
@@ -1717,7 +1712,6 @@ mod tests {
             tls_slot: None,
             tls_template: Vec::new(),
             tls_zero_fill: 0,
-            pdata_functions: vec![(rf, 0)],
             pdata_dir: Some((RelativeVirtualAddress::new(0x400), 1)),
             readable_spans: SmallVec::new(),
         });
@@ -1859,5 +1853,110 @@ mod tests {
         loader.set_exe_directory(Some(r"D:\"));
         let found = loader.resolve_dll_path_with_fallbacks("sibling_probe.dll", "sibling_probe.dll");
         assert!(found.is_ok(), "expected sibling_probe.dll found in D:\\");
+    }
+
+    #[test]
+    fn module_loader_forwards_kernelbase_and_api_set_to_canonical_builtins() {
+        let fs = HostFilesystem::new(b"/tmp");
+        let mut loader = ModuleLoader::new(fs, VirtualAddress::new(0x1000));
+        let k32 = ModuleHandle(0xFFFF_0000_0000_0001);
+        let adv = ModuleHandle(0xFFFF_0000_0000_0003);
+        let u32_h = ModuleHandle(0xFFFF_0000_0000_0006);
+        loader
+            .builtins_mut()
+            .register("kernel32.dll", k32, probe_ordinal_builtin_resolver);
+        loader
+            .builtins_mut()
+            .register("advapi32.dll", adv, probe_ordinal_builtin_resolver);
+        loader
+            .builtins_mut()
+            .register("user32.dll", u32_h, probe_ordinal_builtin_resolver);
+
+        let mut ctx = match ThreadContext::allocate(2, 0x7FFF_0000, 0x7FFE_0000) {
+            Ok(c) => c,
+            Err(err) => panic!("thread ctx failed: {err:?}"),
+        };
+        assert_eq!(loader.load_library("kernelbase.dll", &mut ctx), Ok(k32));
+        assert_eq!(
+            loader.load_library("api-ms-win-core-fibers-l1-1-1.dll", &mut ctx),
+            Ok(k32)
+        );
+        assert_eq!(
+            loader.load_library("api-ms-win-security-base-l1-1-0.dll", &mut ctx),
+            Ok(adv)
+        );
+        assert_eq!(
+            loader.load_library("ext-ms-win-ntuser-dialogbox-l1-1-0.dll", &mut ctx),
+            Ok(u32_h)
+        );
+        assert_eq!(loader.get_module_handle_by_name("kernelbase.dll"), Some(k32));
+        assert_eq!(
+            loader.get_module_handle_by_name("ext-ms-win-ntuser-dialogbox-l1-1-0.dll"),
+            Some(u32_h)
+        );
+        assert_eq!(loader.module_name_for_handle(k32), Some("kernel32.dll"));
+    }
+
+    #[test]
+    fn module_loader_lookup_runtime_function_uses_mapped_pdata_without_heap_copy() {
+        let fs = HostFilesystem::new(b"/tmp");
+        let mut loader = ModuleLoader::new(fs, VirtualAddress::new(0x1000));
+        let page_len = match NonZeroUsize::new(4096) {
+            Some(len) => len,
+            None => panic!("constant page size"),
+        };
+        let dummy_base = match sys_mmap(
+            None,
+            page_len,
+            PROT_READ | PROT_WRITE,
+            MAP_PRIVATE | MAP_ANONYMOUS,
+            None,
+            0,
+        ) {
+            Ok(ptr) => ptr,
+            Err(err) => panic!("expected mmap: {err:?}"),
+        };
+        let handle = ModuleHandle(u64::try_from(dummy_base.as_ptr().addr()).unwrap_or(0));
+        // Tulis dua entri RuntimeFunction langsung di memori terpetakan pada offset 0x400.
+        // SAFETY: `dummy_base` berukuran 4096 byte writable.
+        unsafe {
+            let p = dummy_base.byte_add(0x400).as_ptr();
+            core::ptr::copy_nonoverlapping(0x100u32.to_le_bytes().as_ptr(), p, 4);
+            core::ptr::copy_nonoverlapping(0x140u32.to_le_bytes().as_ptr(), p.add(4), 4);
+            core::ptr::copy_nonoverlapping(0x200u32.to_le_bytes().as_ptr(), p.add(8), 4);
+            core::ptr::copy_nonoverlapping(0x180u32.to_le_bytes().as_ptr(), p.add(12), 4);
+            core::ptr::copy_nonoverlapping(0x1C0u32.to_le_bytes().as_ptr(), p.add(16), 4);
+            core::ptr::copy_nonoverlapping(0x240u32.to_le_bytes().as_ptr(), p.add(20), 4);
+        }
+        let mut readable_spans = SmallVec::new();
+        readable_spans.push((0x400u32, 0x800u32));
+        loader.images.push(LoadedImageData {
+            handle,
+            base: dummy_base,
+            mapped_len: page_len,
+            image_size: 4096,
+            entry_point_rva: RelativeVirtualAddress::new(0),
+            is_dll: false,
+            exports: SmallVec::new(),
+            tls_callbacks: SmallVec::new(),
+            tls_slot: None,
+            tls_template: Vec::new(),
+            tls_zero_fill: 0,
+            pdata_dir: Some((RelativeVirtualAddress::new(0x400), 2)),
+            readable_spans,
+        });
+        let found = loader.lookup_runtime_function_ptr(VirtualAddress::new(handle.0 + 0x190));
+        let Some((rf_ptr, found_h)) = found else {
+            panic!("expected RuntimeFunction in mapped .pdata");
+        };
+        assert_eq!(found_h, handle);
+        // SAFETY: `rf_ptr` menunjuk entri kedua di `dummy_base + 0x400 + 12`.
+        let rf = unsafe { rf_ptr.read_unaligned() };
+        assert_eq!(rf.begin_address.as_u32(), 0x180);
+        assert_eq!(rf.end_address.as_u32(), 0x1C0);
+        assert_eq!(
+            loader.lookup_runtime_function_ptr(VirtualAddress::new(handle.0 + 0x150)),
+            None
+        );
     }
 }

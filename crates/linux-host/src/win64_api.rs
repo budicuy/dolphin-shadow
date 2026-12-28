@@ -503,8 +503,66 @@ fn get_current_last_error() -> u32 {
 }
 
 static TRACE_ALL: AtomicBool = AtomicBool::new(false);
+static LOADER_TRACE_ENABLED: AtomicBool = AtomicBool::new(false);
 static TRACE_MODULE_CSV_LEN: AtomicUsize = AtomicUsize::new(0);
 static TRACE_MODULE_CSV: [AtomicU8; 256] = [const { AtomicU8::new(0) }; 256];
+
+/// install_loader_trace_mode - Mengaktifkan atau mematikan log `[LOAD-MISS]`/`[PROC-MISS]`.
+pub(crate) fn install_loader_trace_mode(mode: windows_runtime::trace_filter::LoaderTraceMode) {
+    LOADER_TRACE_ENABLED.store(mode.is_enabled(), Ordering::Release);
+}
+
+fn loader_trace_enabled() -> bool {
+    LOADER_TRACE_ENABLED.load(Ordering::Relaxed)
+}
+
+fn format_load_miss(writer: &mut StackWriter, name: &str) -> core::fmt::Result {
+    use core::fmt::Write as _;
+    writeln!(writer, "[LOAD-MISS] LoadLibrary(\"{name}\")")
+}
+
+fn format_proc_miss(
+    writer: &mut StackWriter,
+    module_name: &str,
+    lookup: SymbolLookup<'_>,
+) -> core::fmt::Result {
+    use core::fmt::Write as _;
+    match lookup {
+        SymbolLookup::Name(sym) => {
+            writeln!(writer, "[PROC-MISS] GetProcAddress({module_name}, \"{sym}\")")
+        }
+        SymbolLookup::Ordinal(ord) => {
+            writeln!(writer, "[PROC-MISS] GetProcAddress({module_name}, #{ord})")
+        }
+    }
+}
+
+fn emit_load_miss(name: &str) {
+    if !loader_trace_enabled() {
+        return;
+    }
+    let mut writer = StackWriter::new();
+    if format_load_miss(&mut writer, name).is_ok() {
+        let _ = sys_write(FileDescriptor::STANDARD_ERROR, writer.as_bytes());
+    }
+}
+
+fn emit_proc_miss(module_handle: ModuleHandle, lookup: SymbolLookup<'_>) {
+    if !loader_trace_enabled() {
+        return;
+    }
+    let mut mod_name_buf = SmallVec::<[u8; 64]>::new();
+    let _ = with_runtime(|state| {
+        if let Some(name) = state.module_loader.module_name_for_handle(module_handle) {
+            mod_name_buf.extend_from_slice(name.as_bytes());
+        }
+    });
+    let mod_name = core::str::from_utf8(&mod_name_buf).unwrap_or("unknown");
+    let mut writer = StackWriter::new();
+    if format_proc_miss(&mut writer, mod_name, lookup).is_ok() {
+        let _ = sys_write(FileDescriptor::STANDARD_ERROR, writer.as_bytes());
+    }
+}
 
 /// install_trace_filter - Mengonfigurasi kebijakan filter `[CALL]` lock-free sebelum eksekusi.
 ///
@@ -1648,6 +1706,7 @@ fn load_library_by_str(name: &str, api_name: &str) -> u64 {
             handle.0
         }
         _ => {
+            emit_load_miss(name);
             set_current_last_error(ERROR_MOD_NOT_FOUND);
             trace_named_call("kernel32.dll", api_name, 0);
             0
@@ -1838,6 +1897,7 @@ extern "win64" fn win64_get_proc_address(module: u64, proc_name_or_ord: *const u
             va.as_u64()
         }
         None => {
+            emit_proc_miss(ModuleHandle(module), lookup);
             set_current_last_error(ERROR_PROC_NOT_FOUND);
             trace_named_call("kernel32.dll", "GetProcAddress", 0);
             0
@@ -4489,5 +4549,45 @@ mod tests {
         let block = win64_heap_alloc(Handle::PROCESS_HEAP_HANDLE.0, 0, 64);
         assert!(!block.is_null());
         assert!(win64_local_free(block).is_null());
+    }
+
+    #[test]
+    fn win64_api_format_loader_miss_handles_name_and_ordinal_safely() {
+        let mut load_msg = StackWriter::new();
+        assert!(format_load_miss(&mut load_msg, "missing_x.dll").is_ok());
+        assert_eq!(
+            load_msg.as_bytes(),
+            b"[LOAD-MISS] LoadLibrary(\"missing_x.dll\")\n"
+        );
+
+        let mut proc_name_msg = StackWriter::new();
+        assert!(
+            format_proc_miss(
+                &mut proc_name_msg,
+                "advapi32.dll",
+                SymbolLookup::Name("MissingFn")
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            proc_name_msg.as_bytes(),
+            b"[PROC-MISS] GetProcAddress(advapi32.dll, \"MissingFn\")\n"
+        );
+
+        let mut proc_ord_msg = StackWriter::new();
+        assert!(
+            format_proc_miss(&mut proc_ord_msg, "xinput1_4.dll", SymbolLookup::Ordinal(42))
+                .is_ok()
+        );
+        assert_eq!(
+            proc_ord_msg.as_bytes(),
+            b"[PROC-MISS] GetProcAddress(xinput1_4.dll, #42)\n"
+        );
+
+        install_loader_trace_mode(windows_runtime::trace_filter::LoaderTraceMode::Disabled);
+        assert!(!loader_trace_enabled());
+        install_loader_trace_mode(windows_runtime::trace_filter::LoaderTraceMode::MissesOnly);
+        assert!(loader_trace_enabled());
+        install_loader_trace_mode(windows_runtime::trace_filter::LoaderTraceMode::Disabled);
     }
 }
