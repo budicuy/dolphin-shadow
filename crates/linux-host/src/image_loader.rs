@@ -368,7 +368,7 @@ pub fn load_and_run_executable(
     let stack_limit = current_rsp.saturating_sub(0x0010_0000);
     let actual_base = u64::try_from(image.base.as_ptr().addr())
         .map_err(|_| HostError::IoError("image base exceeds 64-bit"))?;
-    let thread_context = ThreadContext::allocate(actual_base, current_rsp, stack_limit)?;
+    let mut thread_context = ThreadContext::allocate(actual_base, current_rsp, stack_limit)?;
     thread_context.install_gs()?;
 
     let mut runtime_state = RuntimeState::new(ntsync, thread_context, trap_table, trace_mode);

@@ -80,11 +80,13 @@ const _: () = assert!(core::mem::offset_of!(ThreadEnvironmentBlock, last_error_v
 const _: () = assert!(core::mem::offset_of!(ThreadEnvironmentBlock, tls_slots) == 0x1480);
 const _: () = assert!(core::mem::size_of::<ThreadEnvironmentBlock>() == 0x1680);
 
-/// ThreadContext - Kepemilikan memori `TEB`/`PEB` dan bitmap alokasi TLS 64-slot.
+/// ThreadContext - Kepemilikan memori `TEB`/`PEB`, status `GS`, dan bitmap TLS 64-slot.
 pub struct ThreadContext {
     teb_mapping: NonNull<u8>,
     peb_mapping: NonNull<u8>,
     tls_allocated_mask: u64,
+    tls_ptrs: [*mut u8; TLS_SLOT_COUNT],
+    gs_installed: bool,
 }
 
 impl ThreadContext {
@@ -166,6 +168,8 @@ impl ThreadContext {
             teb_mapping,
             peb_mapping,
             tls_allocated_mask: 0,
+            tls_ptrs: [core::ptr::null_mut(); TLS_SLOT_COUNT],
+            gs_installed: false,
         })
     }
 
@@ -179,10 +183,34 @@ impl ThreadContext {
     ///
     /// # Context
     /// Hanya boleh dipanggil ketika `self` tetap hidup selama kode PE64 berjalan.
-    pub fn install_gs(&self) -> Result<(), HostError> {
+    pub fn install_gs(&mut self) -> Result<(), HostError> {
         let teb_addr = u64::try_from(self.teb_mapping.as_ptr().addr())
             .map_err(|_| HostError::IoError("TEB address exceeds 64-bit"))?;
-        sys_arch_prctl(ARCH_SET_GS, teb_addr).map_err(HostError::SyscallFailed)
+        sys_arch_prctl(ARCH_SET_GS, teb_addr).map_err(HostError::SyscallFailed)?;
+        self.gs_installed = true;
+        Ok(())
+    }
+
+    /// reset_gs - Mengembalikan basis register segmen `GS` ke `0` bila sebelumnya terpasang.
+    ///
+    /// # Context
+    /// Mencegah `GS` menunjuk ke alamat `TEB` yang sudah di-`munmap`.
+    pub fn reset_gs(&mut self) {
+        if self.gs_installed {
+            let _ = sys_arch_prctl(ARCH_SET_GS, 0);
+            self.gs_installed = false;
+        }
+    }
+
+    /// is_gs_installed - Mengembalikan apakah basis register `GS` saat ini menunjuk `TEB` ini.
+    ///
+    /// # Returns
+    /// `true` jika `install_gs` sudah dipanggil dan belum di-reset.
+    ///
+    /// # Context
+    /// Fungsi `no_std` tanpa alokasi heap.
+    pub fn is_gs_installed(&self) -> bool {
+        self.gs_installed
     }
 
     /// teb - Mengembalikan referensi immutable ke `ThreadEnvironmentBlock`.
@@ -246,6 +274,9 @@ impl ThreadContext {
                 if let Some(slot) = self.teb_mut().tls_slots.get_mut(index) {
                     *slot = 0;
                 }
+                if let Some(ptr_slot) = self.tls_ptrs.get_mut(index) {
+                    *ptr_slot = core::ptr::null_mut();
+                }
                 return u32::try_from(index).ok();
             }
         }
@@ -296,6 +327,56 @@ impl ThreadContext {
         }
     }
 
+    /// tls_get_ptr - Membaca pointer TLS pada `index` dengan menjaga strict provenance.
+    ///
+    /// # Parameters
+    /// - `index`: Indeks TLS hasil `tls_alloc`.
+    ///
+    /// # Returns
+    /// `Some(*mut u8)` bila indeks valid dan sedang teralokasi.
+    ///
+    /// # Context
+    /// Mempertahankan provenance pointer asli tanpa round-trip integer-ke-pointer.
+    pub fn tls_get_ptr(&self, index: u32) -> Option<*mut u8> {
+        let idx = usize::try_from(index).ok()?;
+        if idx >= TLS_SLOT_COUNT || (self.tls_allocated_mask & (1u64 << idx)) == 0 {
+            return None;
+        }
+        self.tls_ptrs.get(idx).copied()
+    }
+
+    /// tls_set_ptr - Menyimpan pointer TLS dengan provenance utuh serta menyinkronkan `TEB.tls_slots`.
+    ///
+    /// # Parameters
+    /// - `index`: Indeks TLS hasil `tls_alloc`.
+    /// - `value`: Pointer `*mut u8` (boleh null atau sentinel tanpa provenance).
+    ///
+    /// # Returns
+    /// `true` jika slot valid dan diperbarui, `false` selain itu.
+    ///
+    /// # Context
+    /// Menyimpan `*mut u8` asli di `tls_ptrs` dan alamat numeriknya di `gs:[0x1480]`.
+    pub fn tls_set_ptr(&mut self, index: u32, value: *mut u8) -> bool {
+        let Ok(idx) = usize::try_from(index) else {
+            return false;
+        };
+        if idx >= TLS_SLOT_COUNT || (self.tls_allocated_mask & (1u64 << idx)) == 0 {
+            return false;
+        }
+        let raw_addr = u64::try_from(value.addr()).unwrap_or(0);
+        if let Some(slot) = self.teb_mut().tls_slots.get_mut(idx) {
+            *slot = raw_addr;
+        } else {
+            return false;
+        }
+        if let Some(ptr_slot) = self.tls_ptrs.get_mut(idx) {
+            *ptr_slot = value;
+            true
+        } else {
+            false
+        }
+    }
+
     /// tls_free - Membebaskan slot TLS pada `index`.
     ///
     /// # Parameters
@@ -317,12 +398,16 @@ impl ThreadContext {
         if let Some(slot) = self.teb_mut().tls_slots.get_mut(idx) {
             *slot = 0;
         }
+        if let Some(ptr_slot) = self.tls_ptrs.get_mut(idx) {
+            *ptr_slot = core::ptr::null_mut();
+        }
         true
     }
 }
 
 impl Drop for ThreadContext {
     fn drop(&mut self) {
+        self.reset_gs();
         if let Some(teb_len) = NonZeroUsize::new(TEB_PAGE_SIZE) {
             let _ = sys_munmap(self.teb_mapping, teb_len);
         }
@@ -370,5 +455,40 @@ mod tests {
         assert!(!ctx.tls_free(5));
         assert_eq!(ctx.tls_alloc(), Some(5));
         assert_eq!(ctx.tls_get_value(5), Some(0));
+    }
+
+    #[test]
+    fn thread_context_tls_preserves_pointer_provenance() {
+        let mut ctx = match ThreadContext::allocate(0x1_4000_0000, 0x7FFF_1000, 0x7FFF_0000) {
+            Ok(context) => context,
+            Err(err) => panic!("expected TEB/PEB allocation: {err:?}"),
+        };
+        let mut value: u64 = 0x1122_3344_5566_7788;
+        let ptr = core::ptr::from_mut(&mut value).cast::<u8>();
+        let index = match ctx.tls_alloc() {
+            Some(idx) => idx,
+            None => panic!("expected TLS slot"),
+        };
+        assert!(ctx.tls_set_ptr(index, ptr));
+        let restored = ctx.tls_get_ptr(index);
+        assert_eq!(restored, Some(ptr));
+        if let Some(p) = restored {
+            // SAFETY: `p` mempertahankan provenance asli dari `value` yang masih hidup di stack.
+            let read_back = unsafe { p.cast::<u64>().read() };
+            assert_eq!(read_back, 0x1122_3344_5566_7788);
+        }
+    }
+
+    #[test]
+    fn thread_context_install_and_reset_gs_updates_flag() {
+        let mut ctx = match ThreadContext::allocate(0x1_4000_0000, 0x7FFF_1000, 0x7FFF_0000) {
+            Ok(context) => context,
+            Err(err) => panic!("expected TEB/PEB allocation: {err:?}"),
+        };
+        assert!(!ctx.is_gs_installed());
+        assert_eq!(ctx.install_gs(), Ok(()));
+        assert!(ctx.is_gs_installed());
+        ctx.reset_gs();
+        assert!(!ctx.is_gs_installed());
     }
 }

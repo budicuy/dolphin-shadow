@@ -192,6 +192,24 @@ impl HandleTable {
             _ => None,
         }
     }
+
+    /// take_all_entries - Mengeluarkan seluruh `HandleEntry` aktif dan menaikkan generasi slot.
+    ///
+    /// # Returns
+    /// `SmallVec<[HandleEntry; 32]>` berisi seluruh objek kernel yang sebelumnya masih terbuka.
+    ///
+    /// # Context
+    /// Dipanggil saat `RuntimeState` di-drop agar tidak ada fd `/dev/ntsync` yang bocor.
+    pub fn take_all_entries(&mut self) -> SmallVec<[HandleEntry; 32]> {
+        let mut drained = SmallVec::new();
+        for slot in &mut self.slots {
+            if let Some(entry) = slot.entry.take() {
+                slot.generation = slot.generation.wrapping_add(1);
+                drained.push(entry);
+            }
+        }
+        drained
+    }
 }
 
 #[cfg(test)]

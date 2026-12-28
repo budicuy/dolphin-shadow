@@ -165,6 +165,11 @@ impl RuntimeState {
 
 impl Drop for RuntimeState {
     fn drop(&mut self) {
+        for entry in self.handles.take_all_entries() {
+            if let HandleEntry::NtSyncEvent(id) = entry {
+                let _ = self.ntsync.close_object(id);
+            }
+        }
         let allocator = self.allocator;
         for block in self.heap_blocks.drain(..) {
             if let Ok(layout) = Layout::from_size_align(block.size, 16) {
@@ -226,11 +231,11 @@ fn trace_call(state: &RuntimeState, name: &str, result_hex: u64) {
     }
 }
 
-fn console_fd(handle: Handle) -> Option<FileDescriptor> {
+fn console_output_fd(handle: Handle) -> Option<FileDescriptor> {
     match HandleTable::is_pseudo_console_handle(handle)? {
         ConsoleStreamKind::StandardOutput => Some(FileDescriptor::STANDARD_OUTPUT),
         ConsoleStreamKind::StandardError => Some(FileDescriptor::STANDARD_ERROR),
-        ConsoleStreamKind::StandardInput => Some(FileDescriptor::STANDARD_INPUT),
+        ConsoleStreamKind::StandardInput => None,
     }
 }
 
@@ -348,7 +353,7 @@ extern "win64" fn win64_write_file(
     _overlapped: *mut u8,
 ) -> i32 {
     with_runtime(|state| {
-        let Some(fd) = console_fd(Handle(handle)) else {
+        let Some(fd) = console_output_fd(Handle(handle)) else {
             state
                 .thread_context
                 .set_last_error(Win32Error::ERROR_INVALID_HANDLE.0);
@@ -395,7 +400,7 @@ extern "win64" fn win64_write_console_w(
     _reserved: *mut u8,
 ) -> i32 {
     with_runtime(|state| {
-        let Some(fd) = console_fd(Handle(handle)) else {
+        let Some(fd) = console_output_fd(Handle(handle)) else {
             state
                 .thread_context
                 .set_last_error(Win32Error::ERROR_INVALID_HANDLE.0);
@@ -720,7 +725,7 @@ extern "win64" fn win64_tls_alloc() -> u32 {
 
 extern "win64" fn win64_tls_get_value(index: u32) -> *mut u8 {
     with_runtime(|state| {
-        let Some(value) = state.thread_context.tls_get_value(index) else {
+        let Some(ptr) = state.thread_context.tls_get_ptr(index) else {
             state
                 .thread_context
                 .set_last_error(Win32Error::ERROR_INVALID_PARAMETER.0);
@@ -730,17 +735,15 @@ extern "win64" fn win64_tls_get_value(index: u32) -> *mut u8 {
         state
             .thread_context
             .set_last_error(Win32Error::ERROR_SUCCESS.0);
-        trace_call(state, "TlsGetValue", value);
-        let usize_val = usize::try_from(value).unwrap_or(0);
-        core::ptr::without_provenance_mut(usize_val)
+        trace_call(state, "TlsGetValue", u64::try_from(ptr.addr()).unwrap_or(0));
+        ptr
     })
     .unwrap_or(core::ptr::null_mut())
 }
 
 extern "win64" fn win64_tls_set_value(index: u32, value: *mut u8) -> i32 {
     with_runtime(|state| {
-        let raw_value = u64::try_from(value.addr()).unwrap_or(0);
-        let ok = if state.thread_context.tls_set_value(index, raw_value) {
+        let ok = if state.thread_context.tls_set_ptr(index, value) {
             1
         } else {
             state
@@ -978,6 +981,59 @@ mod tests {
         assert_eq!(
             state.thread_context.get_last_error(),
             Win32Error::ERROR_INVALID_HANDLE.0
+        );
+    }
+
+    #[test]
+    fn win64_api_rejects_write_to_standard_input_handle() {
+        assert_eq!(console_output_fd(Handle::STD_INPUT_HANDLE), None);
+        assert_eq!(
+            console_output_fd(Handle::STD_OUTPUT_HANDLE),
+            Some(FileDescriptor::STANDARD_OUTPUT)
+        );
+        assert_eq!(
+            console_output_fd(Handle::STD_ERROR_HANDLE),
+            Some(FileDescriptor::STANDARD_ERROR)
+        );
+    }
+
+    #[test]
+    fn win64_api_runtime_drop_closes_remaining_ntsync_events() {
+        let ntsync = match LinuxNtSyncDevice::open() {
+            Ok(dev) => dev,
+            Err(err) => panic!("expected /dev/ntsync available: {err:?}"),
+        };
+        let thread_context =
+            match ThreadContext::allocate(0x1_4000_0000, 0x7FFF_1000, 0x7FFF_0000) {
+                Ok(ctx) => ctx,
+                Err(err) => panic!("expected thread context: {err:?}"),
+            };
+        let trap_table = match TrapTable::build(SmallVec::new(), common_trap_stub_address()) {
+            Ok(table) => table,
+            Err(err) => panic!("expected empty trap table: {err:?}"),
+        };
+        let mut state = RuntimeState::new(
+            ntsync,
+            thread_context,
+            trap_table,
+            SymbolTraceMode::Disabled,
+        );
+        let object_id = match state
+            .ntsync
+            .create_event(EventResetMode::Manual, InitialEventState::Nonsignaled)
+        {
+            Ok(id) => id,
+            Err(err) => panic!("expected kernel event: {err:?}"),
+        };
+        let _handle = state.handles.insert(HandleEntry::NtSyncEvent(object_id));
+        drop(state);
+
+        // Setelah `RuntimeState` di-drop, fd kernel event wajib sudah tertutup (`EBADF = 9`).
+        assert_eq!(
+            crate::syscall::sys_close(FileDescriptor::from_raw(
+                i32::try_from(object_id.0).unwrap_or(-1)
+            )),
+            Err(crate::syscall::Errno(9))
         );
     }
 }
