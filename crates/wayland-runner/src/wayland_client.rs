@@ -3,6 +3,7 @@
 
 use core::ffi::{CStr, c_char, c_int, c_void};
 use std::ffi::CString;
+use std::sync::OnceLock;
 
 use crate::ffi::DynamicLibrary;
 use crate::wayland_protocol::{
@@ -57,7 +58,16 @@ unsafe impl Send for WaylandLibrary {}
 // SAFETY: Seluruh pointer fungsi/interface bersifat immutable setelah `dlopen`.
 unsafe impl Sync for WaylandLibrary {}
 
+static WAYLAND_LIB: OnceLock<Result<&'static WaylandLibrary, String>> = OnceLock::new();
+
 impl WaylandLibrary {
+    fn get() -> Result<&'static Self, String> {
+        match WAYLAND_LIB.get_or_init(|| Self::load().map(|lib| -> &'static Self { Box::leak(Box::new(lib)) })) {
+            Ok(lib) => Ok(*lib),
+            Err(err) => Err(err.clone()),
+        }
+    }
+
     fn load() -> Result<Self, String> {
         let lib = DynamicLibrary::open("libwayland-client.so.0")?;
         // SAFETY: Setiap simbol dicocokkan langsung dengan ABI `libwayland-client.so.0` x86-64.
@@ -417,15 +427,29 @@ pub struct WaylandWindowHandle {
     pub xdg_surface: *mut u8,
     /// Pointer `xdg_toplevel*` aktif.
     pub xdg_toplevel: *mut u8,
-    /// Lebar logis terkini.
-    pub width: i32,
-    /// Tinggi logis terkini.
-    pub height: i32,
-    /// Penanda event `xdg_surface.configure` pertama sudah diterima dan di-ack.
-    pub configured: bool,
-    /// Penanda compositor mengirim `xdg_toplevel.close`.
-    pub closed: bool,
     callback_ctx: Box<WindowCallbackCtx>,
+}
+
+impl WaylandWindowHandle {
+    /// width - Membaca lebar logis terbaru yang diterima dari `xdg_toplevel.configure`.
+    pub fn width(&self) -> i32 {
+        self.callback_ctx.width
+    }
+
+    /// height - Membaca tinggi logis terbaru yang diterima dari `xdg_toplevel.configure`.
+    pub fn height(&self) -> i32 {
+        self.callback_ctx.height
+    }
+
+    /// configured - Mengembalikan `true` setelah `xdg_surface.configure` pertama di-ack.
+    pub fn configured(&self) -> bool {
+        self.callback_ctx.configured
+    }
+
+    /// closed - Mengembalikan `true` setelah compositor mengirim `xdg_toplevel.close`.
+    pub fn closed(&self) -> bool {
+        self.callback_ctx.closed
+    }
 }
 
 // SAFETY: Seluruh operasi Wayland dijalankan di bawah `Mutex` koneksi.
@@ -433,7 +457,7 @@ unsafe impl Send for WaylandWindowHandle {}
 
 /// WaylandConnection - Koneksi aktif ke compositor Wayland melalui `libwayland-client.so.0`.
 pub struct WaylandConnection {
-    lib: WaylandLibrary,
+    lib: &'static WaylandLibrary,
     display: *mut c_void,
     registry: *mut c_void,
     globals: Box<RegistryGlobals>,
@@ -466,7 +490,7 @@ impl WaylandConnection {
     /// # Errors
     /// Mengembalikan pesan error bila koneksi atau global wajib tidak ditemukan.
     pub fn connect_to(display_name: Option<&str>) -> Result<Self, String> {
-        let lib = WaylandLibrary::load()?;
+        let lib = WaylandLibrary::get()?;
         let c_name = match display_name {
             Some(s) => Some(CString::new(s).map_err(|_| format!("invalid WAYLAND_DISPLAY: {s}"))?),
             None => None,
@@ -785,19 +809,11 @@ impl WaylandConnection {
             }
         }
 
-        let configured = callback_ctx.configured;
-        let closed = callback_ctx.closed;
-        let final_w = callback_ctx.width;
-        let final_h = callback_ctx.height;
         Ok(Box::new(WaylandWindowHandle {
             display: self.display.cast::<u8>(),
             surface: wl_surface.cast::<u8>(),
             xdg_surface: xdg_surface.cast::<u8>(),
             xdg_toplevel: xdg_toplevel.cast::<u8>(),
-            width: final_w,
-            height: final_h,
-            configured,
-            closed,
             callback_ctx,
         }))
     }
@@ -806,8 +822,6 @@ impl WaylandConnection {
     pub fn resize_window(&self, window: &mut WaylandWindowHandle, width: i32, height: i32) {
         let w = width.max(1);
         let h = height.max(1);
-        window.width = w;
-        window.height = h;
         window.callback_ctx.width = w;
         window.callback_ctx.height = h;
         let mut geom_args = [
@@ -970,8 +984,23 @@ mod tests {
         };
         assert!(!win.display.is_null());
         assert!(!win.surface.is_null());
-        assert!(win.configured);
+        assert!(win.configured());
+        assert!(!win.closed());
+        assert!(win.width() > 0 && win.height() > 0);
         assert!(conn.roundtrip().is_ok());
         conn.destroy_window(win);
+    }
+
+    #[test]
+    fn wayland_library_stays_resident_across_failed_connects() {
+        let first = WaylandLibrary::get();
+        assert!(first.is_ok());
+        let missing = WaylandConnection::connect_to(Some("nonexistent-test-socket-999"));
+        assert!(missing.is_err());
+        let second = WaylandLibrary::get();
+        assert!(second.is_ok());
+        if let (Ok(a), Ok(b)) = (first, second) {
+            assert_eq!(core::ptr::from_ref(a), core::ptr::from_ref(b));
+        }
     }
 }

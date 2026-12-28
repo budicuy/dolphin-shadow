@@ -247,6 +247,21 @@ impl WindowRegistry {
             .find(|entry| Self::eq_utf16_ascii_ci(&entry.class_name, name))
     }
 
+    /// find_class_by_atom - Mencari kelas jendela berdasarkan atom 16-bit hasil `RegisterClassExW`.
+    ///
+    /// # Parameters
+    /// - `atom`: Nilai atom 1-based (`1..=classes.len()`).
+    ///
+    /// # Returns
+    /// `Some(&WindowClassRecord)` jika atom valid dan terdaftar.
+    pub fn find_class_by_atom(&self, atom: u16) -> Option<&WindowClassRecord> {
+        if atom == 0 {
+            return None;
+        }
+        let idx = usize::from(atom).checked_sub(1)?;
+        self.classes.get(idx)
+    }
+
     /// create_window - Membuat entri jendela baru bila kelasnya sudah terdaftar.
     ///
     /// # Parameters
@@ -604,5 +619,26 @@ mod tests {
         assert!(!registry.is_window(hwnd));
         assert_eq!(registry.destroy_window(hwnd), None);
         assert_eq!(registry.foreground_window(), None);
+    }
+
+    #[test]
+    fn window_registry_find_class_by_atom_matches_registered_class() {
+        let mut registry = WindowRegistry::new();
+        let class_name: [u16; 4] = [b'A' as u16, b't' as u16, b'o' as u16, b'm' as u16];
+        let atom = registry.register_class(WindowClassRecord {
+            class_name: SmallVec::from_slice(&class_name),
+            window_proc: 0x7000,
+            instance: 0x2000,
+            style: 0,
+            cls_extra: 0,
+            wnd_extra: 0,
+        });
+        assert_ne!(atom, 0);
+        assert_eq!(
+            registry.find_class_by_atom(atom).map(|c| c.window_proc),
+            Some(0x7000)
+        );
+        assert!(registry.find_class_by_atom(0).is_none());
+        assert!(registry.find_class_by_atom(99).is_none());
     }
 }

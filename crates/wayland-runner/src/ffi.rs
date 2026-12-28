@@ -1,5 +1,5 @@
 // Copyright (c) budicuy by dolphin developer 2026
-//! Binding glibc minimal (`dlopen`/`dlsym`/`dlclose` dan `pthread_*`) tanpa crate eksternal.
+//! Binding glibc minimal (`dlopen`/`dlsym`, `pthread_*`, dan `sigsetjmp`/`siglongjmp`) tanpa crate eksternal.
 
 use core::ffi::{CStr, c_char, c_int, c_void};
 use core::ptr::NonNull;
@@ -15,6 +15,32 @@ pub type PthreadT = usize;
 
 const _: () = assert!(core::mem::size_of::<PthreadT>() == 8);
 
+/// SigJmpBuf - Buffer opaque `sigjmp_buf` glibc Linux x86-64 (200 byte, align 8).
+#[repr(C, align(8))]
+pub struct SigJmpBuf {
+    /// Penyimpanan state register `sigsetjmp`.
+    pub bytes: [u8; 200],
+}
+
+const _: () = assert!(core::mem::size_of::<SigJmpBuf>() == 200);
+const _: () = assert!(core::mem::align_of::<SigJmpBuf>() == 8);
+
+impl SigJmpBuf {
+    /// zeroed - Membuat buffer `sigjmp_buf` ter-nol.
+    pub const fn zeroed() -> Self {
+        Self { bytes: [0u8; 200] }
+    }
+}
+
+/// PthreadAttr - Buffer opaque `pthread_attr_t` glibc Linux x86-64 (56 byte, align 8).
+#[repr(C, align(8))]
+struct PthreadAttr {
+    bytes: [u8; 56],
+}
+
+const _: () = assert!(core::mem::size_of::<PthreadAttr>() == 56);
+const _: () = assert!(core::mem::align_of::<PthreadAttr>() == 8);
+
 unsafe extern "C" {
     fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
     fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
@@ -22,14 +48,23 @@ unsafe extern "C" {
     fn dlerror() -> *const c_char;
     fn pthread_create(
         thread: *mut PthreadT,
-        attr: *const c_void,
+        attr: *const PthreadAttr,
         start_routine: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
         arg: *mut c_void,
     ) -> c_int;
     fn pthread_join(thread: PthreadT, retval: *mut *mut c_void) -> c_int;
-    fn pthread_exit(retval: *mut c_void) -> !;
-    #[cfg(test)]
     fn pthread_self() -> PthreadT;
+    fn pthread_attr_init(attr: *mut PthreadAttr) -> c_int;
+    fn pthread_attr_setstacksize(attr: *mut PthreadAttr, stacksize: usize) -> c_int;
+    fn pthread_attr_destroy(attr: *mut PthreadAttr) -> c_int;
+    fn pthread_getattr_np(thread: PthreadT, attr: *mut PthreadAttr) -> c_int;
+    fn pthread_attr_getstack(
+        attr: *const PthreadAttr,
+        stackaddr: *mut *mut c_void,
+        stacksize: *mut usize,
+    ) -> c_int;
+    fn __sigsetjmp(env: *mut SigJmpBuf, savemask: c_int) -> c_int;
+    fn siglongjmp(env: *mut SigJmpBuf, val: c_int) -> !;
 }
 
 /// DynamicLibrary - Wrapper RAII untuk shared library Linux via `dlopen`.
@@ -98,11 +133,12 @@ impl Drop for DynamicLibrary {
     }
 }
 
-/// pthread_spawn_raw - Membuat thread POSIX baru lewat `pthread_create`.
+/// pthread_spawn_with_stack - Membuat thread POSIX baru dengan ukuran stack opsional.
 ///
 /// # Parameters
 /// - `entry`: Fungsi titik masuk `unsafe extern "C" fn(*mut c_void) -> *mut c_void`.
 /// - `arg`: Pointer argumen opaque untuk `entry`.
+/// - `stack_size`: Ukuran stack yang diminta dalam byte (`0` memakai default glibc).
 ///
 /// # Returns
 /// `Ok(PthreadT)` berisi ID thread POSIX baru.
@@ -112,14 +148,57 @@ impl Drop for DynamicLibrary {
 ///
 /// # Safety
 /// `arg` wajib valid diakses oleh `entry` sampai `entry` selesai memakainya.
-pub unsafe fn pthread_spawn_raw(
+pub unsafe fn pthread_spawn_with_stack(
     entry: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
     arg: *mut c_void,
+    stack_size: usize,
 ) -> Result<PthreadT, c_int> {
     let mut handle: PthreadT = 0;
-    // SAFETY: Atribut null memakai default glibc; `entry` dan `arg` dijamin oleh kontrak pemanggil.
-    let rc = unsafe { pthread_create(&mut handle, core::ptr::null(), entry, arg) };
+    if stack_size == 0 {
+        // SAFETY: Atribut null memakai default glibc; `entry` dan `arg` dijamin oleh pemanggil.
+        let rc = unsafe { pthread_create(&mut handle, core::ptr::null(), entry, arg) };
+        return if rc == 0 { Ok(handle) } else { Err(rc) };
+    }
+    let mut attr = PthreadAttr { bytes: [0u8; 56] };
+    // SAFETY: `attr` baru dialokasikan di stack dan diinisialisasi glibc.
+    if unsafe { pthread_attr_init(&mut attr) } != 0 {
+        // SAFETY: Fallback memakai atribut default jika init gagal.
+        let rc = unsafe { pthread_create(&mut handle, core::ptr::null(), entry, arg) };
+        return if rc == 0 { Ok(handle) } else { Err(rc) };
+    }
+    let page_aligned = (stack_size.max(64 * 1024).saturating_add(4095)) & !4095;
+    // SAFETY: `attr` terinisialisasi valid.
+    let _ = unsafe { pthread_attr_setstacksize(&mut attr, page_aligned) };
+    // SAFETY: `attr` valid selama `pthread_create` dan dihancurkan tepat sesudahnya.
+    let rc = unsafe { pthread_create(&mut handle, &attr, entry, arg) };
+    // SAFETY: `attr` sudah selesai dipakai oleh `pthread_create`.
+    let _ = unsafe { pthread_attr_destroy(&mut attr) };
     if rc == 0 { Ok(handle) } else { Err(rc) }
+}
+
+/// pthread_current_stack_bounds - Membaca `(stack_limit, stack_base)` asli thread POSIX aktif.
+///
+/// # Returns
+/// `Some((limit_bawah, base_atas))` bila `pthread_getattr_np` dan `pthread_attr_getstack` berhasil.
+pub fn pthread_current_stack_bounds() -> Option<(u64, u64)> {
+    let mut attr = PthreadAttr { bytes: [0u8; 56] };
+    let mut stack_addr: *mut c_void = core::ptr::null_mut();
+    let mut stack_size: usize = 0;
+    // SAFETY: Memanggil `pthread_getattr_np` pada thread aktif dengan buffer `PthreadAttr` valid.
+    unsafe {
+        let me = pthread_self();
+        if pthread_getattr_np(me, &mut attr) != 0 {
+            return None;
+        }
+        let ok = pthread_attr_getstack(&attr, &mut stack_addr, &mut stack_size) == 0;
+        let _ = pthread_attr_destroy(&mut attr);
+        if !ok || stack_addr.is_null() || stack_size == 0 {
+            return None;
+        }
+    }
+    let low = u64::try_from(stack_addr.addr()).ok()?;
+    let size = u64::try_from(stack_size).ok()?;
+    Some((low, low.checked_add(size)?))
 }
 
 /// pthread_join_raw - Menunggu thread POSIX selesai lewat `pthread_join`.
@@ -137,10 +216,50 @@ pub unsafe fn pthread_join_raw(handle: PthreadT) {
     let _ = unsafe { pthread_join(handle, core::ptr::null_mut()) };
 }
 
-/// pthread_exit_now - Mengakhiri thread POSIX aktif melalui `pthread_exit(NULL)`.
-pub fn pthread_exit_now() -> ! {
-    // SAFETY: `pthread_exit` membersihkan TLS glibc dan membangunkan `pthread_join`.
-    unsafe { pthread_exit(core::ptr::null_mut()) }
+/// siglongjmp_now - Melompat kembali ke `SigJmpBuf` yang dipasang di `posix_thread_entry`.
+///
+/// # Safety
+/// `env` wajib menunjuk `SigJmpBuf` aktif milik frame pemanggil di atas stack thread yang sama
+/// dan tidak boleh ada `Drop` guard aktif di antara titik lompat dan target.
+pub unsafe fn siglongjmp_now(env: *mut SigJmpBuf) -> ! {
+    // SAFETY: Kontrak fungsi menjamin `env` valid dan bebas live `Drop` guard.
+    unsafe { siglongjmp(env, 1) }
+}
+
+/// run_with_exit_jmp - Menjalankan `entry_fn(arg)` dengan titik kembali `__sigsetjmp` di luar IR Rust.
+///
+/// # Safety
+/// `jmp_buf` wajib menunjuk buffer 200-byte valid selama panggilan berlangsung.
+#[unsafe(naked)]
+pub unsafe extern "C" fn run_with_exit_jmp(
+    entry_fn: unsafe extern "C" fn(*mut c_void) -> u32,
+    arg: *mut c_void,
+    jmp_buf: *mut SigJmpBuf,
+) -> u32 {
+    core::arch::naked_asm!(
+        "push rbx",
+        "push r12",
+        "push r13",
+        "mov rbx, rdi",
+        "mov r12, rsi",
+        "mov r13, rdx",
+        "mov rdi, rdx",
+        "xor esi, esi",
+        "call {sigsetjmp}",
+        "test eax, eax",
+        "jnz 2f",
+        "mov rdi, r12",
+        "call rbx",
+        "jmp 3f",
+        "2:",
+        "xor eax, eax",
+        "3:",
+        "pop r13",
+        "pop r12",
+        "pop rbx",
+        "ret",
+        sigsetjmp = sym __sigsetjmp,
+    );
 }
 
 /// pthread_self_raw - Mengembalikan `pthread_t` thread aktif untuk verifikasi TCB glibc.

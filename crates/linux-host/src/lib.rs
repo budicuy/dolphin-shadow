@@ -42,9 +42,10 @@ pub use sync_primitives::{
 };
 pub use syscall::{Errno, FileDescriptor};
 pub use thread_manager::{
-    GuestThreadStart, RAW_CLONE_SPAWNER, RawCloneSpawner, STILL_ACTIVE, SpawnedThreadHandle,
-    ThreadControlBlock, ThreadJoinFn, ThreadLaunchRequest, ThreadManager, ThreadSpawner,
-    destroy_unused_child_bootstrap, prepare_child_bootstrap, run_child_bootstrap_and_return,
+    BootstrapExit, GuestThreadStart, RAW_CLONE_SPAWNER, RawCloneSpawner, STILL_ACTIVE,
+    SpawnedThreadHandle, ThreadControlBlock, ThreadJoinFn, ThreadLaunchRequest, ThreadManager,
+    ThreadSpawner, destroy_unused_child_bootstrap, prepare_child_bootstrap,
+    run_child_bootstrap_and_return,
 };
 pub use win64_api::{finalize_thread_exit_without_os_exit, set_last_error_code, trace_named_call};
 pub use windows_runtime::trace_filter::TraceFilter;

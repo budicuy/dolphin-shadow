@@ -323,27 +323,14 @@ pub struct CrashAltStackGuard {
     stack_ptr: core::ptr::NonNull<u8>,
     stack_len: NonZeroUsize,
     previous_stack: SigAltStack,
-    active: bool,
-}
-
-impl CrashAltStackGuard {
-    /// disarm - Melepas kepemilikan guard tanpa memanggil `sigaltstack` maupun `munmap`.
-    ///
-    /// # Context
-    /// Dipanggil pada jalur exit `clone()` bila proses segera mengakhiri thread.
-    pub fn disarm(mut self) {
-        self.active = false;
-    }
 }
 
 impl Drop for CrashAltStackGuard {
     fn drop(&mut self) {
-        if !self.active {
-            return;
-        }
         // SAFETY: Mengembalikan `sigaltstack` sebelumnya sebelum me-`munmap` stack milik guard.
-        let _ = unsafe { sys_sigaltstack(&self.previous_stack, core::ptr::null_mut()) };
-        let _ = sys_munmap(self.stack_ptr, self.stack_len);
+        if unsafe { sys_sigaltstack(&self.previous_stack, core::ptr::null_mut()) }.is_ok() {
+            let _ = sys_munmap(self.stack_ptr, self.stack_len);
+        }
     }
 }
 
@@ -383,7 +370,6 @@ pub fn install_current_thread_sigaltstack() -> Result<CrashAltStackGuard, HostEr
         stack_ptr,
         stack_len,
         previous_stack,
-        active: true,
     })
 }
 

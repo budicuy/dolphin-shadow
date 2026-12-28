@@ -156,14 +156,24 @@ fn ensure_wayland(state: &mut User32State) -> Result<&mut WaylandConnection, Str
         .ok_or_else(|| "Wayland connection missing".to_string())
 }
 
+fn is_atom_ptr(ptr: *const u16) -> Option<u16> {
+    let addr = ptr.addr();
+    if (1..=0xFFFF).contains(&addr) {
+        u16::try_from(addr).ok()
+    } else {
+        None
+    }
+}
+
 fn read_wide_cstr(ptr: *const u16, max_len: usize) -> SmallVec<[u16; 64]> {
     let mut out = SmallVec::new();
-    if ptr.is_null() {
+    if ptr.is_null() || is_atom_ptr(ptr).is_some() {
         return out;
     }
     for idx in 0..max_len {
-        // SAFETY: Pemanggil Win64 menjamin string UTF-16LE diakhiri null unit `0`.
-        let unit = unsafe { ptr.add(idx).read() };
+        // SAFETY: Pemanggil Win64 menjamin string UTF-16LE diakhiri null unit `0`;
+        // `read_unaligned` mencegah UB bila pointer tidak selaras 2 byte.
+        let unit = unsafe { ptr.add(idx).read_unaligned() };
         if unit == 0 {
             break;
         }
@@ -272,7 +282,17 @@ extern "win64" fn user32_create_window_ex_w(
     instance: u64,
     _param: *mut u8,
 ) -> u64 {
-    let class_name = read_wide_cstr(class_name_ptr, 128);
+    let class_name = {
+        let guard = state_lock().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(atom) = is_atom_ptr(class_name_ptr) {
+            match guard.registry.find_class_by_atom(atom) {
+                Some(rec) => rec.class_name.clone(),
+                None => SmallVec::new(),
+            }
+        } else {
+            read_wide_cstr(class_name_ptr, 128)
+        }
+    };
     if class_name.is_empty() {
         linux_host::set_last_error_code(Win32Error::ERROR_INVALID_PARAMETER.0);
         linux_host::trace_named_call("user32.dll", "CreateWindowExW", 0);
@@ -827,5 +847,45 @@ mod tests {
             }
         }
         assert_eq!(count, 25);
+    }
+
+    #[test]
+    fn user32_rejects_atom_in_register_class_and_handles_atom_in_create_window() {
+        let atom_ptr = core::ptr::without_provenance::<u16>(1);
+        let wc = WndClassExWLayout {
+            cb_size: 80,
+            style: 0,
+            wnd_proc: 0x1000,
+            cls_extra: 0,
+            wnd_extra: 0,
+            instance: 0x2000,
+            icon: 0,
+            cursor: 0,
+            background: 0,
+            menu_name: core::ptr::null(),
+            class_name: atom_ptr,
+            icon_sm: 0,
+        };
+        assert_eq!(user32_register_class_ex_w(&wc), 0);
+
+        // Atom tak terdaftar harus gagal bersih tanpa SIGSEGV.
+        let invalid_atom = core::ptr::without_provenance::<u16>(0xF001);
+        assert_eq!(
+            user32_create_window_ex_w(
+                0,
+                invalid_atom,
+                core::ptr::null(),
+                0,
+                0,
+                0,
+                64,
+                64,
+                0,
+                0,
+                0,
+                core::ptr::null_mut(),
+            ),
+            0
+        );
     }
 }

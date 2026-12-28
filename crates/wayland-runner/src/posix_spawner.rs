@@ -1,18 +1,28 @@
 // Copyright (c) budicuy by dolphin developer 2026
-//! `PosixThreadSpawner` berbasis `pthread_create` agar `FS`/TCB glibc aman untuk Vulkan dan Wayland.
+//! `PosixThreadSpawner` berbasis `pthread_create` + `sigsetjmp` agar `FS`/TCB glibc dan `ExitThread` aman.
 
-use core::arch::asm;
 use core::ffi::c_void;
 use core::ptr::NonNull;
+use core::sync::atomic::{AtomicU32, Ordering};
+use std::cell::Cell;
+use std::sync::Arc;
+
 use linux_host::HostError;
 use linux_host::thread_manager::{
-    ThreadControlBlock, ThreadLaunchRequest, ThreadSpawner, destroy_unused_child_bootstrap,
-    prepare_child_bootstrap, run_child_bootstrap_and_return,
+    BootstrapExit, ThreadControlBlock, ThreadLaunchRequest, ThreadSpawner,
+    destroy_unused_child_bootstrap, prepare_child_bootstrap, run_child_bootstrap_and_return,
 };
 use linux_host::finalize_thread_exit_without_os_exit;
 use windows_runtime::nt_types::ThreadId;
 
-use crate::ffi::{PthreadT, pthread_exit_now, pthread_join_raw, pthread_spawn_raw};
+use crate::ffi::{
+    PthreadT, SigJmpBuf, pthread_current_stack_bounds, pthread_join_raw, pthread_spawn_with_stack,
+    run_with_exit_jmp, siglongjmp_now,
+};
+
+thread_local! {
+    static ACTIVE_EXIT_JMP: Cell<*mut SigJmpBuf> = const { Cell::new(core::ptr::null_mut()) };
+}
 
 /// PosixThreadSpawner - Spawner thread guest berbasis `pthread_create`/`pthread_join`.
 #[derive(Clone, Copy, Debug, Default)]
@@ -21,16 +31,47 @@ pub struct PosixThreadSpawner;
 /// Instance statis `PosixThreadSpawner` untuk `win64-wayland-runner`.
 pub static POSIX_THREAD_SPAWNER: PosixThreadSpawner = PosixThreadSpawner;
 
+struct LaunchEnvelope {
+    bootstrap_ptr: *mut u8,
+    ready_tid: Arc<AtomicU32>,
+}
+
 unsafe extern "C" fn posix_join_callback(handle: *mut u8) {
     let tid: PthreadT = handle.addr();
-    // SAFETY: `tid` disimpan dari `pthread_spawn_raw` dan di-join tepat sekali.
+    // SAFETY: `tid` disimpan dari `pthread_spawn_with_stack` dan di-join tepat sekali.
     unsafe { pthread_join_raw(tid) };
 }
 
+unsafe extern "C" fn run_bootstrap_trampoline(arg: *mut c_void) -> u32 {
+    // SAFETY: `arg` menunjuk `Box<LaunchEnvelope>` yang diambil alih tunggal di sini.
+    let envelope = unsafe { Box::from_raw(arg.cast::<LaunchEnvelope>()) };
+    let (stack_limit, stack_base) = pthread_current_stack_bounds().unwrap_or((0, 0));
+    // SAFETY: `bootstrap_ptr` berasal dari `prepare_child_bootstrap` dan hanya dijalankan sekali.
+    match unsafe {
+        run_child_bootstrap_and_return(
+            envelope.bootstrap_ptr,
+            stack_limit,
+            stack_base,
+            Some(&envelope.ready_tid),
+        )
+    } {
+        BootstrapExit::Returned(code) => {
+            let _ = finalize_thread_exit_without_os_exit(code);
+            code
+        }
+        BootstrapExit::InitFailed => 1,
+    }
+}
+
 unsafe extern "C" fn posix_thread_entry(arg: *mut c_void) -> *mut c_void {
-    // SAFETY: `arg` berasal dari `prepare_child_bootstrap` dan hanya dijalankan sekali oleh thread ini.
-    let exit_code = unsafe { run_child_bootstrap_and_return(arg.cast::<u8>()) };
-    let _ = finalize_thread_exit_without_os_exit(exit_code);
+    let mut jmp_buf = SigJmpBuf::zeroed();
+    let jmp_ptr = core::ptr::from_mut(&mut jmp_buf);
+    ACTIVE_EXIT_JMP.with(|slot| slot.set(jmp_ptr));
+    // SAFETY: `jmp_ptr` tetap hidup di frame `posix_thread_entry` selama `run_with_exit_jmp`.
+    // Jika `ExitThread` memanggil `siglongjmp_now`, kontrol kembali ke sini tanpa forced unwind
+    // sehingga thread keluar normal dan glibc membersihkan TLS-nya dengan aman.
+    let _ = unsafe { run_with_exit_jmp(run_bootstrap_trampoline, arg, jmp_ptr) };
+    ACTIVE_EXIT_JMP.with(|slot| slot.set(core::ptr::null_mut()));
     core::ptr::null_mut()
 }
 
@@ -40,17 +81,8 @@ impl ThreadSpawner for PosixThreadSpawner {
         request: ThreadLaunchRequest,
     ) -> Result<(NonNull<ThreadControlBlock>, ThreadId), HostError> {
         let control_block = ThreadControlBlock::new_for_external(request.id, request.done_event)?;
-        let cur_rsp: u64;
-        // SAFETY: Nilai awal sementara sebelum thread child berjalan; tidak mengubah state.
-        unsafe {
-            asm!("mov {}, rsp", out(reg) cur_rsp, options(nomem, nostack, preserves_flags));
-        }
-        let bootstrap = match prepare_child_bootstrap(
-            &request,
-            control_block,
-            cur_rsp,
-            cur_rsp.saturating_sub(0x0010_0000),
-        ) {
+        // Nilai `stack_top`/`stack_limit` awal dihitung ulang dengan stack asli child di `posix_thread_entry`.
+        let bootstrap = match prepare_child_bootstrap(&request, control_block, 0, 0) {
             Ok(ptr) => ptr,
             Err(err) => {
                 // SAFETY: Melepas dua referensi awal karena thread gagal dibuat.
@@ -62,23 +94,42 @@ impl ThreadSpawner for PosixThreadSpawner {
             }
         };
 
-        // SAFETY: `bootstrap` valid hingga dikonsumsi oleh `posix_thread_entry`.
-        let pthread_id = unsafe { pthread_spawn_raw(posix_thread_entry, bootstrap.as_ptr().cast()) };
+        let ready_tid = Arc::new(AtomicU32::new(0));
+        let envelope = Box::new(LaunchEnvelope {
+            bootstrap_ptr: bootstrap.as_ptr(),
+            ready_tid: Arc::clone(&ready_tid),
+        });
+        let env_raw = Box::into_raw(envelope);
+
+        // SAFETY: `env_raw` diambil alih oleh `posix_thread_entry` bila `pthread_create` sukses.
+        let pthread_id = unsafe {
+            pthread_spawn_with_stack(posix_thread_entry, env_raw.cast(), request.stack_size_bytes)
+        };
         match pthread_id {
             Ok(handle) => {
                 // SAFETY: `control_block` hidup di bawah referensi registri + thread.
                 unsafe {
-                    control_block
-                        .as_ref()
-                        .set_join_handle(core::ptr::without_provenance_mut(handle), posix_join_callback);
+                    control_block.as_ref().set_join_handle(
+                        core::ptr::without_provenance_mut(handle),
+                        posix_join_callback,
+                    );
                 }
-                let tid32 = u32::try_from(handle & 0xFFFF_FFFF).unwrap_or(1);
-                Ok((control_block, ThreadId(tid32)))
+                let mut real_tid = 0u32;
+                while real_tid == 0 {
+                    real_tid = ready_tid.load(Ordering::Acquire);
+                    if real_tid == 0 {
+                        core::hint::spin_loop();
+                    }
+                }
+                Ok((control_block, ThreadId(real_tid)))
             }
             Err(_) => {
-                // SAFETY: Thread gagal dimulai; bersihkan bootstrap dan `control_block`.
+                // SAFETY: Thread gagal dimulai; ambil kembali `env_raw` dan bersihkan seluruh alokasi.
                 unsafe {
-                    destroy_unused_child_bootstrap(bootstrap);
+                    let leaked = Box::from_raw(env_raw);
+                    if let Some(boot_nn) = NonNull::new(leaked.bootstrap_ptr) {
+                        destroy_unused_child_bootstrap(boot_nn);
+                    }
                     ThreadControlBlock::release_raw(control_block, false);
                     ThreadControlBlock::release_raw(control_block, true);
                 }
@@ -88,14 +139,21 @@ impl ThreadSpawner for PosixThreadSpawner {
     }
 
     fn exit_current_thread(&self, _code: u32) -> ! {
-        pthread_exit_now();
+        let jmp_ptr = ACTIVE_EXIT_JMP.with(Cell::get);
+        if !jmp_ptr.is_null() {
+            // SAFETY: `jmp_ptr` dipasang oleh `posix_thread_entry` pada stack thread ini sendiri
+            // dan seluruh `Drop` guard (`ThreadContext`/`CrashAltStackGuard`) sudah dibersihkan
+            // oleh `finalize_thread_exit_without_os_exit`.
+            unsafe { siglongjmp_now(jmp_ptr) };
+        }
+        linux_host::syscall::sys_exit_thread(0);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use core::sync::atomic::{AtomicU32, Ordering};
+    use core::arch::asm;
     use linux_host::ntsync_device::LinuxNtSyncDevice;
     use linux_host::thread_context::ThreadContext;
     use linux_host::thread_manager::ThreadManager;
@@ -211,5 +269,76 @@ mod tests {
         assert_eq!(GLIBC_OK_COUNT.load(Ordering::Acquire), 2);
         assert_eq!(GS_OK_COUNT.load(Ordering::Acquire), 2);
         assert_eq!(SLEEP_DONE.load(Ordering::Acquire), 2);
+    }
+
+    static CHILD_REAL_TID: AtomicU32 = AtomicU32::new(0);
+    static CHILD_STACK_OK: AtomicU32 = AtomicU32::new(0);
+
+    extern "win64" fn exit_early_worker(_param: *mut u8) -> u32 {
+        let real_tid = linux_host::syscall::sys_gettid();
+        CHILD_REAL_TID.store(real_tid, Ordering::Release);
+        let cur_rsp: u64;
+        // SAFETY: Membaca `rsp` aktif milik thread POSIX child.
+        unsafe {
+            asm!("mov {}, rsp", out(reg) cur_rsp, options(nomem, nostack, preserves_flags));
+        }
+        // SAFETY: `GS` terpasang pada `HostTebPage` milik thread child ini.
+        if let Some(ctx_ptr) = unsafe { ThreadContext::current_thread_context() } {
+            // SAFETY: Eksklusif milik thread ini.
+            let (limit, base) = unsafe { (*ctx_ptr).stack_bounds() };
+            if limit <= cur_rsp && cur_rsp <= base {
+                CHILD_STACK_OK.store(1, Ordering::Release);
+            }
+        }
+        let _ = finalize_thread_exit_without_os_exit(55);
+        POSIX_THREAD_SPAWNER.exit_current_thread(55);
+    }
+
+    #[test]
+    fn posix_thread_spawner_reports_real_tid_child_stack_and_supports_exit_thread() {
+        CHILD_REAL_TID.store(0, Ordering::Release);
+        CHILD_STACK_OK.store(0, Ordering::Release);
+        let mut device = match LinuxNtSyncDevice::open() {
+            Ok(dev) => dev,
+            Err(err) => panic!("expected /dev/ntsync: {err:?}"),
+        };
+        let Ok(ev) = device.create_event(EventResetMode::Manual, InitialEventState::Nonsignaled)
+        else {
+            panic!("event failed");
+        };
+        let mut manager = ThreadManager::new();
+        let id = manager.allocate_id();
+        let (cb, spawned_tid) = match POSIX_THREAD_SPAWNER.spawn(ThreadLaunchRequest {
+            id,
+            done_event: ev,
+            peb_image_base: 0x1_4000_0000,
+            tls_templates: Vec::new(),
+            stack_size_bytes: 2 * 1024 * 1024,
+            start_routine: exit_early_worker,
+            parameter: core::ptr::null_mut(),
+            callbacks_provider: no_callbacks,
+            exit_hook: unused_exit_hook,
+        }) {
+            Ok(pair) => pair,
+            Err(err) => panic!("spawn failed: {err:?}"),
+        };
+        manager.register(cb);
+        assert_eq!(
+            LinuxNtSyncDevice::wait_multiple_raw(
+                device.device_fd(),
+                &[ev],
+                WaitMode::Any,
+                2000
+            ),
+            Ok(NtSyncWaitMultipleOutcome::Signaled(0))
+        );
+        // SAFETY: Thread telah memanggil `finalize_thread_exit_without_os_exit(55)`.
+        unsafe {
+            assert_eq!(cb.as_ref().exit_code(), 55);
+        }
+        manager.reap_all();
+        assert_ne!(spawned_tid.0, 0);
+        assert_eq!(spawned_tid.0, CHILD_REAL_TID.load(Ordering::Acquire));
+        assert_eq!(CHILD_STACK_OK.load(Ordering::Acquire), 1);
     }
 }

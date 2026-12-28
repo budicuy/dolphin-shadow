@@ -579,20 +579,38 @@ pub unsafe fn destroy_unused_child_bootstrap(bootstrap_ptr: NonNull<u8>) {
     }
 }
 
+/// BootstrapExit - Hasil eksekusi bootstrap thread eksternal (`PosixThreadSpawner`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BootstrapExit {
+    /// `start_routine` selesai secara normal dan mengembalikan exit code.
+    Returned(u32),
+    /// Pemasangan `GS`/TEB gagal; seluruh resource sudah dibersihkan dan `done_event` di-signal.
+    InitFailed,
+}
+
 /// run_child_bootstrap_and_return - Memasang `GS` + `sigaltstack`, menjalankan `THREAD_ATTACH` + `start_routine`.
 ///
 /// # Parameters
 /// - `arg`: Pointer opaque dari `prepare_child_bootstrap`.
+/// - `stack_limit`: Batas bawah stack thread child (`0` memakai perkiraan dari `rsp` child).
+/// - `stack_base`: Batas atas stack thread child (`0` memakai `rsp` child).
+/// - `ready_tid`: Pointer atomik opsional tempat child menulis `sys_gettid()` aslinya.
 ///
 /// # Returns
-/// Exit code 32-bit yang dikembalikan `start_routine` (tanpa memanggil `sys_exit_thread`).
+/// `BootstrapExit::Returned(code)` jika `start_routine` kembali normal, atau
+/// `BootstrapExit::InitFailed` jika `install_gs()` gagal (sudah dibersihkan seluruhnya).
 ///
 /// # Safety
 /// `arg` wajib berasal dari `prepare_child_bootstrap` dan dipanggil tepat satu kali di thread baru.
-pub unsafe fn run_child_bootstrap_and_return(arg: *mut u8) -> u32 {
+pub unsafe fn run_child_bootstrap_and_return(
+    arg: *mut u8,
+    stack_limit: u64,
+    stack_base: u64,
+    ready_tid: Option<&AtomicU32>,
+) -> BootstrapExit {
     let allocator = MmapAllocator::new();
     let Some(bootstrap_ptr) = NonNull::new(arg.cast::<ChildBootstrap>()) else {
-        return 1;
+        return BootstrapExit::InitFailed;
     };
     // SAFETY: `bootstrap_ptr` dialokasikan khusus oleh `prepare_child_bootstrap` dan diambil alih tunggal.
     let mut bootstrap = unsafe {
@@ -603,24 +621,54 @@ pub unsafe fn run_child_bootstrap_and_return(arg: *mut u8) -> u32 {
         value
     };
 
-    let _alt_stack = crate::crash_handler::install_current_thread_sigaltstack().ok();
+    let alt_stack = crate::crash_handler::install_current_thread_sigaltstack().ok();
+    let child_rsp: u64;
+    // SAFETY: Membaca register `rsp` aktual milik thread child ini.
+    unsafe {
+        core::arch::asm!("mov {}, rsp", out(reg) child_rsp, options(nomem, nostack, preserves_flags));
+    }
+    let resolved_base = if stack_base != 0 { stack_base } else { child_rsp };
+    let resolved_limit = if stack_limit != 0 {
+        stack_limit
+    } else {
+        child_rsp.saturating_sub(DEFAULT_STACK_SIZE as u64)
+    };
+
+    let tid = sys_gettid();
     // SAFETY: `thread_context_ptr` dimiliki tunggal oleh thread baru ini.
     unsafe {
         let ctx = bootstrap.thread_context_ptr.as_mut();
         ctx.set_host_context_ptr(bootstrap.thread_context_ptr.as_ptr());
         ctx.set_control_block_ptr(bootstrap.control_block.cast::<u8>().as_ptr());
+        ctx.set_stack_bounds(resolved_limit, resolved_base);
+        ctx.set_alt_stack_guard(alt_stack);
         if ctx.install_gs().is_err() {
-            return 1;
+            let done_event = {
+                bootstrap.control_block.as_ref().mark_exited(1);
+                bootstrap.control_block.as_ref().done_event()
+            };
+            if let Some(slot) = ready_tid {
+                slot.store(tid, Ordering::Release);
+            }
+            let _ = crate::ntsync_device::LinuxNtSyncDevice::set_event_raw(done_event);
+            ThreadControlBlock::release_raw(bootstrap.control_block, false);
+            core::ptr::drop_in_place(bootstrap.thread_context_ptr.as_ptr());
+            if let Ok(layout) = Layout::new::<ThreadContext>().align_to(16) {
+                allocator.dealloc(bootstrap.thread_context_ptr.cast::<u8>().as_ptr(), layout);
+            }
+            return BootstrapExit::InitFailed;
         }
         ctx.refresh_thread_id();
-        let tid = sys_gettid();
         bootstrap.control_block.as_ref().set_thread_id(ThreadId(tid));
+    }
+    if let Some(slot) = ready_tid {
+        slot.store(tid, Ordering::Release);
     }
 
     let attach_callbacks = (bootstrap.callbacks_provider)(DllCallReason::ThreadAttach);
     execute_pending_callbacks(&attach_callbacks);
 
-    (bootstrap.start_routine)(bootstrap.parameter)
+    BootstrapExit::Returned((bootstrap.start_routine)(bootstrap.parameter))
 }
 
 extern "C" fn child_thread_trampoline(arg: *mut u8) -> ! {
@@ -643,11 +691,19 @@ extern "C" fn child_thread_trampoline(arg: *mut u8) -> ! {
         let ctx = bootstrap.thread_context_ptr.as_mut();
         ctx.set_host_context_ptr(bootstrap.thread_context_ptr.as_ptr());
         ctx.set_control_block_ptr(bootstrap.control_block.cast::<u8>().as_ptr());
+        ctx.set_alt_stack_guard(alt_stack);
         if ctx.install_gs().is_err() {
-            if let Some(guard) = alt_stack {
-                guard.disarm();
+            let done_event = {
+                bootstrap.control_block.as_ref().mark_exited(1);
+                bootstrap.control_block.as_ref().done_event()
+            };
+            let _ = crate::ntsync_device::LinuxNtSyncDevice::set_event_raw(done_event);
+            ThreadControlBlock::release_raw(bootstrap.control_block, false);
+            core::ptr::drop_in_place(bootstrap.thread_context_ptr.as_ptr());
+            if let Ok(layout) = Layout::new::<ThreadContext>().align_to(16) {
+                allocator.dealloc(bootstrap.thread_context_ptr.cast::<u8>().as_ptr(), layout);
             }
-            (bootstrap.exit_hook)(1);
+            crate::syscall::sys_exit_thread(1);
         }
         ctx.refresh_thread_id();
         let tid = sys_gettid();
@@ -658,7 +714,6 @@ extern "C" fn child_thread_trampoline(arg: *mut u8) -> ! {
     execute_pending_callbacks(&attach_callbacks);
 
     let exit_code = (bootstrap.start_routine)(bootstrap.parameter);
-    drop(alt_stack);
     (bootstrap.exit_hook)(exit_code);
 }
 

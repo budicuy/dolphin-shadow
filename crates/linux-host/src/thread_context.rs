@@ -136,6 +136,7 @@ pub struct ThreadContext {
     gs_installed: bool,
     owns_peb: bool,
     control_block_ptr: *mut u8,
+    alt_stack: Option<crate::crash_handler::CrashAltStackGuard>,
 }
 
 impl ThreadContext {
@@ -256,6 +257,7 @@ impl ThreadContext {
             gs_installed: false,
             owns_peb: true,
             control_block_ptr: core::ptr::null_mut(),
+            alt_stack: None,
         })
     }
 
@@ -287,6 +289,28 @@ impl ThreadContext {
             let teb = self.teb_mapping.cast::<ThreadEnvironmentBlock>().as_ptr();
             ((*teb).stack_limit, (*teb).stack_base)
         }
+    }
+
+    /// set_stack_bounds - Memperbarui `TEB.StackLimit` dan `TEB.StackBase` milik thread aktif.
+    ///
+    /// # Parameters
+    /// - `stack_limit`: Batas bawah stack thread.
+    /// - `stack_base`: Batas atas stack thread.
+    pub fn set_stack_bounds(&mut self, stack_limit: u64, stack_base: u64) {
+        // SAFETY: `teb_mapping` berukuran `TEB_PAGE_SIZE >= size_of::<ThreadEnvironmentBlock>()`.
+        unsafe {
+            let teb = self.teb_mapping.cast::<ThreadEnvironmentBlock>().as_ptr();
+            (*teb).stack_limit = stack_limit;
+            (*teb).stack_base = stack_base;
+        }
+    }
+
+    /// set_alt_stack_guard - Menyimpan guard RAII `sigaltstack` agar dilepas saat `ThreadContext` di-drop.
+    ///
+    /// # Parameters
+    /// - `guard`: Guard `CrashAltStackGuard` milik thread ini.
+    pub fn set_alt_stack_guard(&mut self, guard: Option<crate::crash_handler::CrashAltStackGuard>) {
+        self.alt_stack = guard;
     }
 
     /// clear_host_context_ptr - Mengosongkan pointer `ThreadContext` pada tail `HostTebPage`.

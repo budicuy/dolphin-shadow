@@ -32,14 +32,16 @@ fn run_cli() -> Result<i32, String> {
             conn.resize_window(&mut win, 64, 64);
             let _ = conn.dispatch_pending();
             println!(
-                "wayland ok: display={:?}/{:?} surface={:?} output={}x{} configured={} closed={}",
+                "wayland ok: display={:?}/{:?} surface={:?} output={}x{} win={}x{} configured={} closed={}",
                 conn.display_ptr(),
                 win.display,
                 win.surface,
                 w,
                 h,
-                win.configured,
-                win.closed
+                win.width(),
+                win.height(),
+                win.configured(),
+                win.closed()
             );
             conn.destroy_window(win);
             Ok(0)

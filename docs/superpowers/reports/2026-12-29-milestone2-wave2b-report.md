@@ -24,12 +24,21 @@
 
 ## Hasil Verifikasi
 
-- **`cargo test --workspace`:** **153/153 PASS** (`executable-runner` E2E 19, `linux-host` 60, `portable-executable` 21, `wayland-runner` 7, `windows-runtime` 46).
-- **`cargo +nightly miri test -p portable-executable -p windows-runtime`:** **67/67 PASS** (0 UB, 0 leak, 0 provenance violation).
+- **`cargo test --workspace`:** **157/157 PASS** (`executable-runner` E2E 19, `linux-host` 60, `portable-executable` 21, `wayland-runner` 10, `windows-runtime` 47).
+- **`cargo +nightly miri test -p portable-executable -p windows-runtime`:** **68/68 PASS** (0 UB, 0 leak, 0 provenance violation; `window_types` 3/3 termasuk `find_class_by_atom` terverifikasi ulang setelah fix pass).
 - **`cargo clippy --workspace --all-targets -- -D warnings`:** **0 warning**.
 - **Binary Release:**
   - `win64-runner`: **`407K`**, ELF64 statis murni (`readelf -d`: nol daerah dinamis).
-  - `win64-wayland-runner`: **`995K`**, ELF64 dinamis glibc (`WAYLAND_DISPLAY` nyata: `output=1920x1080 configured=true closed=false`; `WAYLAND_DISPLAY=nonexistent-test-999`: exit `2` bersih).
+  - `win64-wayland-runner`: **`995K`**, ELF64 dinamis glibc (`WAYLAND_DISPLAY` nyata: `output=1920x1080 win=64x64 configured=true closed=false`; `WAYLAND_DISPLAY=nonexistent-test-999`: exit `2` bersih).
+- **Perbaikan Final Review Pass:**
+  - `WaylandLibrary` disimpan permanen dalam `OnceLock` (`Box::leak`) sehingga pointer `wl_*_interface` di `XDG_INTERFACES` dan pointer fungsi di `callback_ctx` tidak pernah use-after-`dlclose`.
+  - `ExitThread()` di bawah `PosixThreadSpawner` memakai naked `__sigsetjmp` + `siglongjmp` (tanpa `_Unwind_ForcedUnwind` lintas frame `extern "C"`/`extern "win64"`).
+  - `CrashAltStackGuard` dipindahkan ke `ThreadContext` agar dilepas otomatis saat `finalize_thread_exit_without_os_exit` tanpa leak di jalur `ExitThread`.
+  - `PosixThreadSpawner` kini memakai stack child asli (`pthread_getattr_np` + `pthread_attr_getstack`), menghormati `stack_size_bytes` (`pthread_attr_setstacksize`), dan mengembalikan OS TID asli (`sys_gettid()`).
+  - Kegagalan `ctx.install_gs()` di `run_child_bootstrap_and_return` membersihkan `ThreadContext`/`ThreadControlBlock` dan me-signal `done_event` (`BootstrapExit::InitFailed`).
+  - `USER32.dll` menangani pointer `ATOM` (`1..=0xFFFF`) secara aman (`find_class_by_atom` di `CreateWindowExW`, ditolak di `RegisterClassExW`) serta `read_unaligned` di `read_wide_cstr`.
+  - `WaylandWindowHandle` memakai accessor live (`width()`, `height()`, `configured()`, `closed()`).
+  - `Cargo.lock` turut di-stage dan di-commit.
 - **Audit DXVK Asli (`win64-wayland-runner inspect`):**
   - `dxgi.dll`: **`199 ready, 0 missing`** (`exports=5, tls=present, pdata=7653`).
   - `d3d11.dll`: **`199 ready, 1 missing`** (`dxgi.dll!CreateDXGIFactory1`; `exports=4, tls=present, pdata=10971`).
