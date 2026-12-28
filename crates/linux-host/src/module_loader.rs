@@ -611,6 +611,11 @@ impl ModuleLoader {
             _ => self.images.iter().map(|img| img.handle).collect(),
         };
         for handle in iter_order {
+            if let Some(entry) = self.modules.find_by_handle(handle)
+                && entry.state != ModuleInitState::Attached
+            {
+                continue;
+            }
             if let Some(img) = self.images.iter().find(|img| img.handle == handle) {
                 if !img.is_dll && img.tls_callbacks.is_empty() {
                     continue;

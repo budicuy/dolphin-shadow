@@ -406,10 +406,30 @@ impl SrwLockLayout {
         }
         // SAFETY: Kontrak fungsi menjamin `ptr` menunjuk `SRWLOCK` aktif.
         let srw = unsafe { &*ptr };
-        let prev = srw.state.fetch_sub(1, Ordering::Release);
-        if (prev & SRW_READER_MASK) == 1 && (prev & SRW_WAITING_BIT) != 0 {
-            srw.state.fetch_and(!SRW_WAITING_BIT, Ordering::Release);
-            let _ = sys_futex_wake(&srw.state, i32::MAX);
+        loop {
+            let cur = srw.state.load(Ordering::Relaxed);
+            let readers = cur & SRW_READER_MASK;
+            if readers == 0 {
+                return;
+            }
+            let (next, wake) = if readers == 1 {
+                (
+                    cur & !(SRW_READER_MASK | SRW_WAITING_BIT),
+                    (cur & SRW_WAITING_BIT) != 0,
+                )
+            } else {
+                (cur - 1, false)
+            };
+            if srw
+                .state
+                .compare_exchange_weak(cur, next, Ordering::Release, Ordering::Relaxed)
+                .is_ok()
+            {
+                if wake {
+                    let _ = sys_futex_wake(&srw.state, i32::MAX);
+                }
+                return;
+            }
         }
     }
 }
@@ -474,7 +494,7 @@ impl ConditionVariableLayout {
         }
         // SAFETY: Kontrak fungsi menjamin `cv` valid sepanjang durasi sleep.
         let cond = unsafe { &*cv };
-        let seq = cond.sequence.load(Ordering::Acquire);
+        let seq = cond.sequence.load(Ordering::SeqCst);
         cond.waiters.fetch_add(1, Ordering::SeqCst);
 
         // SAFETY: Kontrak fungsi menjamin `srw` sedang dipegang sesuai `mode`.

@@ -130,7 +130,9 @@ pub struct ThreadContext {
     static_tls_blocks: [Option<StaticTlsBlock>; MAX_STATIC_TLS_SLOTS],
     tls_allocated_mask: u64,
     tls_ptrs: [*mut u8; TLS_SLOT_COUNT],
+    tls_generations: [u32; TLS_SLOT_COUNT],
     fls_slots: [FlsSlot; FLS_SLOT_COUNT],
+    fls_generations: [u32; FLS_SLOT_COUNT],
     gs_installed: bool,
     owns_peb: bool,
     control_block_ptr: *mut u8,
@@ -244,11 +246,13 @@ impl ThreadContext {
             static_tls_blocks: [const { None }; MAX_STATIC_TLS_SLOTS],
             tls_allocated_mask: 0,
             tls_ptrs: [core::ptr::null_mut(); TLS_SLOT_COUNT],
+            tls_generations: [0; TLS_SLOT_COUNT],
             fls_slots: [FlsSlot {
                 allocated: false,
                 value: core::ptr::null_mut(),
                 callback: None,
             }; FLS_SLOT_COUNT],
+            fls_generations: [0; FLS_SLOT_COUNT],
             gs_installed: false,
             owns_peb: true,
             control_block_ptr: core::ptr::null_mut(),
@@ -305,7 +309,7 @@ impl ThreadContext {
             asm!(
                 "mov {}, gs:[0x30]",
                 out(reg) teb_addr,
-                options(nomem, nostack, preserves_flags),
+                options(nostack, readonly, preserves_flags),
             );
         }
         if teb_addr == 0 {
@@ -808,36 +812,52 @@ impl ThreadContext {
         }
     }
 
-    /// tls_get_ptr_slot - Membaca slot pointer TLS `0..64` tanpa memeriksa mask lokal thread.
+    /// tls_get_ptr_slot_gen - Membaca slot TLS sambil mereset nilai basi bila generasi proses berubah.
     ///
     /// # Parameters
     /// - `index`: Indeks TLS (`0..64`).
+    /// - `process_gen`: Counter generasi proses-wide untuk slot `index`.
     ///
     /// # Returns
-    /// `Some(*mut u8)` bila `index < 64`, atau `None` jika di luar rentang.
+    /// `Some(*mut u8)` bila `index < 64` (otomatis `null` jika slot baru dialokasikan ulang).
     ///
     /// # Context
-    /// Dipakai oleh `win64_api` ketika validasi alokasi slot dilakukan lewat mask TLS proses-wide.
-    pub fn tls_get_ptr_slot(&self, index: u32) -> Option<*mut u8> {
+    /// Mencegah kebocoran pointer basi antar-thread setelah `TlsFree` diikuti `TlsAlloc`.
+    pub fn tls_get_ptr_slot_gen(&mut self, index: u32, process_gen: u32) -> Option<*mut u8> {
         let idx = usize::try_from(index).ok()?;
+        if idx >= TLS_SLOT_COUNT {
+            return None;
+        }
+        if self.tls_generations[idx] != process_gen {
+            self.tls_generations[idx] = process_gen;
+            self.tls_ptrs[idx] = core::ptr::null_mut();
+            if let Some(slot) = self.teb_mut().tls_slots.get_mut(idx) {
+                *slot = 0;
+            }
+        }
         self.tls_ptrs.get(idx).copied()
     }
 
-    /// tls_set_ptr_slot - Menyimpan slot pointer TLS `0..64` tanpa memeriksa mask lokal thread.
+    /// tls_set_ptr_slot_gen - Menyimpan slot TLS dan menyinkronkan generasi proses-wide.
     ///
     /// # Parameters
     /// - `index`: Indeks TLS (`0..64`).
     /// - `value`: Pointer `*mut u8` dengan strict provenance.
+    /// - `process_gen`: Counter generasi proses-wide untuk slot `index`.
     ///
     /// # Returns
     /// `true` jika `index < 64` dan slot berhasil diperbarui.
     ///
     /// # Context
-    /// Dipakai oleh `win64_api` ketika validasi alokasi slot dilakukan lewat mask TLS proses-wide.
-    pub fn tls_set_ptr_slot(&mut self, index: u32, value: *mut u8) -> bool {
+    /// Mencegah penulisan/pembacaan nilai basi setelah reuse slot oleh thread lain.
+    pub fn tls_set_ptr_slot_gen(&mut self, index: u32, value: *mut u8, process_gen: u32) -> bool {
         let Ok(idx) = usize::try_from(index) else {
             return false;
         };
+        if idx >= TLS_SLOT_COUNT {
+            return false;
+        }
+        self.tls_generations[idx] = process_gen;
         let raw_addr = u64::try_from(value.addr()).unwrap_or(0);
         if let Some(slot) = self.teb_mut().tls_slots.get_mut(idx) {
             *slot = raw_addr;
@@ -850,6 +870,100 @@ impl ThreadContext {
         } else {
             false
         }
+    }
+
+    /// fls_get_value_gen - Membaca nilai FLS per-thread sambil memeriksa generasi proses-wide.
+    ///
+    /// # Parameters
+    /// - `index`: Indeks FLS (`0..64`).
+    /// - `process_gen`: Counter generasi proses-wide untuk slot `index`.
+    ///
+    /// # Returns
+    /// `Some(*mut u8)` bila `index < 64` (`null` jika slot baru dialokasikan ulang).
+    ///
+    /// # Context
+    /// Memungkinkan slot FLS yang dialokasikan main thread dibaca aman oleh worker thread.
+    pub fn fls_get_value_gen(&mut self, index: u32, process_gen: u32) -> Option<*mut u8> {
+        let idx = usize::try_from(index).ok()?;
+        if idx >= FLS_SLOT_COUNT {
+            return None;
+        }
+        if self.fls_generations[idx] != process_gen {
+            self.fls_generations[idx] = process_gen;
+            self.fls_slots[idx].value = core::ptr::null_mut();
+        }
+        Some(self.fls_slots[idx].value)
+    }
+
+    /// fls_set_value_gen - Menyimpan nilai FLS per-thread dan menyinkronkan generasi proses-wide.
+    ///
+    /// # Parameters
+    /// - `index`: Indeks FLS (`0..64`).
+    /// - `value`: Pointer nilai FLS.
+    /// - `process_gen`: Counter generasi proses-wide untuk slot `index`.
+    ///
+    /// # Returns
+    /// `true` jika `index < 64` dan nilai berhasil disimpan.
+    ///
+    /// # Context
+    /// Memungkinkan slot FLS yang dialokasikan main thread diisi aman oleh worker thread.
+    pub fn fls_set_value_gen(&mut self, index: u32, value: *mut u8, process_gen: u32) -> bool {
+        let Ok(idx) = usize::try_from(index) else {
+            return false;
+        };
+        if idx >= FLS_SLOT_COUNT {
+            return false;
+        }
+        self.fls_generations[idx] = process_gen;
+        self.fls_slots[idx].value = value;
+        true
+    }
+
+    /// take_fls_value_for_slot - Mengambil dan mengosongkan nilai FLS satu slot pada thread ini.
+    ///
+    /// # Parameters
+    /// - `index`: Indeks FLS (`0..64`).
+    /// - `process_gen`: Counter generasi slot saat ini sebelum di-free.
+    ///
+    /// # Returns
+    /// Pointer nilai yang tersimpan bila cocok dengan generasi aktif, selain itu null.
+    ///
+    /// # Context
+    /// Dipanggil oleh `FlsFree` untuk mengeksekusi destructor di luar lock.
+    pub fn take_fls_value_for_slot(&mut self, index: u32, process_gen: u32) -> *mut u8 {
+        let Ok(idx) = usize::try_from(index) else {
+            return core::ptr::null_mut();
+        };
+        if idx >= FLS_SLOT_COUNT {
+            return core::ptr::null_mut();
+        }
+        if self.fls_generations[idx] != process_gen {
+            self.fls_generations[idx] = process_gen;
+            self.fls_slots[idx].value = core::ptr::null_mut();
+            return core::ptr::null_mut();
+        }
+        let val = self.fls_slots[idx].value;
+        self.fls_slots[idx].value = core::ptr::null_mut();
+        val
+    }
+
+    /// snapshot_fls_values - Mengambil salinan seluruh nilai FLS non-null milik thread ini untuk exit.
+    ///
+    /// # Returns
+    /// Tuple `(values, generations)` ukuran `FLS_SLOT_COUNT`.
+    ///
+    /// # Context
+    /// Seluruh slot lokal di-reset ke null agar destructor tidak pernah dipanggil ganda.
+    pub fn snapshot_and_clear_fls_values(
+        &mut self,
+    ) -> ([*mut u8; FLS_SLOT_COUNT], [u32; FLS_SLOT_COUNT]) {
+        let mut vals = [core::ptr::null_mut(); FLS_SLOT_COUNT];
+        let gens = self.fls_generations;
+        for (idx, slot) in self.fls_slots.iter_mut().enumerate() {
+            vals[idx] = slot.value;
+            slot.value = core::ptr::null_mut();
+        }
+        (vals, gens)
     }
 
     /// tls_free - Membebaskan slot TLS pada `index`.

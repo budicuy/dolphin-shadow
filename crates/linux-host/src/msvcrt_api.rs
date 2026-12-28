@@ -726,11 +726,12 @@ mod tests {
         );
         let state = crate::win64_api::RuntimeState::new(
             ntsync,
-            ctx,
             trap,
             loader,
             crate::image_loader::SymbolTraceMode::Disabled,
+            0x1_4000_0000,
         );
+        let _ = ctx;
         let lock = crate::sync_primitives::FutexLock::new(state);
         let _guard = crate::win64_api::ActiveRuntimeGuard::install(&lock);
 

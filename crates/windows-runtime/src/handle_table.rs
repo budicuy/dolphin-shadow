@@ -110,6 +110,17 @@ impl HandleTable {
         }
     }
 
+    /// has_available_slot - Mengecek apakah tabel masih dapat menampung satu handle baru.
+    ///
+    /// # Returns
+    /// `true` jika ada slot kosong atau panjang tabel di bawah batas maksimum 14-bit (`0x3FFF`).
+    ///
+    /// # Context
+    /// Dipakai sebelum `clone` di `CreateThread` agar thread tidak terlanjur dibuat saat tabel penuh.
+    pub fn has_available_slot(&self) -> bool {
+        self.slots.iter().any(|slot| slot.entry.is_none()) || self.slots.len() < MAX_SLOT_COUNT
+    }
+
     /// insert - Menyimpan objek kernel baru dan mengembalikan handle Win64 unik.
     ///
     /// # Parameters

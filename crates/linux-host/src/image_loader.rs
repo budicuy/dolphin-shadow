@@ -130,28 +130,28 @@ pub fn load_and_run_executable(
         asm!("mov {}, rsp", out(reg) current_rsp, options(nomem, nostack, preserves_flags));
     }
     let stack_limit = current_rsp.saturating_sub(0x0010_0000);
-    let mut thread_context = ThreadContext::allocate(0, current_rsp, stack_limit)?;
-    thread_context.install_gs()?;
+    let mut main_thread_context = ThreadContext::allocate(0, current_rsp, stack_limit)?;
+    let main_ctx_ptr = core::ptr::from_mut(&mut main_thread_context);
+    main_thread_context.set_host_context_ptr(main_ctx_ptr);
+    main_thread_context.install_gs()?;
 
     let runtime_lock = FutexLock::new(RuntimeState::new(
         ntsync,
-        thread_context,
         trap_table,
         loader,
         trace_mode,
+        0,
     ));
-    runtime_lock.lock().install_main_host_context_ptr();
     let _runtime_guard = ActiveRuntimeGuard::install(&runtime_lock);
 
     let (main_handle, entry_va, pending_callbacks) = {
         let mut guard = runtime_lock.lock();
-        let RuntimeState {
-            module_loader,
-            thread_context,
-            ..
-        } = &mut *guard;
-        let loaded = module_loader.load_executable_bytes(pe_bytes, "app.exe", thread_context)?;
+        let loaded =
+            guard
+                .module_loader
+                .load_executable_bytes(pe_bytes, "app.exe", &mut main_thread_context)?;
         guard.set_main_module(loaded.0);
+        guard.set_peb_image_base(loaded.0.0);
         loaded
     };
     let _ = main_handle;
@@ -165,19 +165,10 @@ pub fn load_and_run_executable(
     let entry_fn: extern "win64" fn() -> u32 = unsafe { core::mem::transmute(entry_ptr) };
     let exit_code = entry_fn();
 
-    let (detach_callbacks, (fls_callbacks, fls_count)) = {
-        let mut guard = runtime_lock.lock();
-        (
-            guard.module_loader.take_detach_callbacks(),
-            guard.thread_context.take_all_fls_destructors(),
-        )
-    };
+    let detach_callbacks = runtime_lock.lock().module_loader.take_detach_callbacks();
     crate::module_loader::execute_pending_callbacks(&detach_callbacks);
-    for (callback, value) in fls_callbacks.into_iter().take(fls_count) {
-        if let Some(func) = callback {
-            func(value);
-        }
-    }
-    runtime_lock.lock().thread_context.clear_host_context_ptr();
+    crate::win64_api::run_current_thread_fls_destructors(&mut main_thread_context);
+    main_thread_context.clear_host_context_ptr();
+    main_thread_context.reset_gs();
     Ok(i32::from_ne_bytes(exit_code.to_ne_bytes()))
 }

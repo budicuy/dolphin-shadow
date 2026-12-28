@@ -142,6 +142,25 @@ impl ThreadControlBlock {
         self.has_exited.load(Ordering::Acquire)
     }
 
+    /// wait_for_exit - Menunggu kernel men-nol-kan `CLONE_CHILD_CLEARTID` (thread benar-benar keluar).
+    ///
+    /// # Parameters
+    /// - `cb`: Pointer valid ke `ThreadControlBlock`.
+    ///
+    /// # Safety
+    /// Pemanggil wajib memegang referensi hidup ke `cb` dan tidak memanggil dari thread milik `cb` sendiri.
+    pub unsafe fn wait_for_exit(cb: NonNull<Self>) {
+        // SAFETY: Kontrak fungsi menjamin `cb` tetap hidup selama loop tunggu cleartid.
+        let block = unsafe { cb.as_ref() };
+        loop {
+            let val = block.child_tid_futex.load(Ordering::Acquire);
+            if val == 0 {
+                break;
+            }
+            let _ = sys_futex_wait_cleartid(&block.child_tid_futex, val, None);
+        }
+    }
+
     /// release_raw - Menurunkan `ref_count` dan menunggu cleartid sebelum melepas stack/memory.
     ///
     /// # Parameters
@@ -276,14 +295,19 @@ impl ThreadManager {
         finished
     }
 
-    /// reap_all - Mengeluarkan dan melepas seluruh `ThreadControlBlock` tersisa saat shutdown.
+    /// reap_all - Menunggu seluruh thread tersisa benar-benar keluar lalu melepas referensinya.
     ///
     /// # Context
-    /// Hanya boleh dipanggil saat shutdown proses setelah seluruh thread guest diharapkan selesai.
+    /// Dipanggil saat shutdown proses sehingga tidak ada thread worker yang masih mengeksekusi
+    /// kode/stack saat `RuntimeState` me-`munmap` image PE dan stack.
     pub fn reap_all(&mut self) {
         let drained: SmallVec<[NonNull<ThreadControlBlock>; 16]> = self.entries.drain(..).collect();
+        for cb in &drained {
+            // SAFETY: Kita memegang referensi registri `ThreadManager` hingga `release_raw` di bawah.
+            unsafe { ThreadControlBlock::wait_for_exit(*cb) };
+        }
         for cb in drained {
-            // SAFETY: Melepas referensi milik registri di akhir masa hidup proses.
+            // SAFETY: Melepas referensi milik registri setelah `wait_for_exit` memastikan thread keluar.
             unsafe { ThreadControlBlock::release_raw(cb, true) };
         }
     }
@@ -688,13 +712,17 @@ mod tests {
         }
     }
 
+    static SLEEPING_WORKER_DONE: AtomicU32 = AtomicU32::new(0);
+
     extern "win64" fn sleeping_worker(_param: *mut u8) -> u32 {
-        let _ = crate::syscall::sys_nanosleep(10_000_000);
+        let _ = crate::syscall::sys_nanosleep(15_000_000);
+        SLEEPING_WORKER_DONE.store(1, Ordering::Release);
         77
     }
 
     #[test]
     fn thread_manager_early_close_handle_does_not_unmap_running_stack() {
+        SLEEPING_WORKER_DONE.store(0, Ordering::Release);
         let mut device = match LinuxNtSyncDevice::open() {
             Ok(dev) => dev,
             Err(err) => panic!("expected /dev/ntsync: {err:?}"),
@@ -726,7 +754,12 @@ mod tests {
             ThreadControlBlock::release_raw(cb, true);
         }
         manager.register(cb);
-        // `reap_all` menunggu `CLONE_CHILD_CLEARTID == 0` sebelum me-`munmap` stack!
+        // `reap_all` wajib menunggu `CLONE_CHILD_CLEARTID == 0` sebelum me-`munmap` stack!
         manager.reap_all();
+        assert_eq!(
+            SLEEPING_WORKER_DONE.load(Ordering::Acquire),
+            1,
+            "reap_all returned before sleeping worker finished!"
+        );
     }
 }
