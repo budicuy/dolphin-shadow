@@ -4,12 +4,17 @@
 #![no_std]
 
 pub mod allocator;
+pub mod image_loader;
 pub mod ntsync_device;
 pub mod syscall;
+pub mod thread_context;
+pub mod trap_thunk;
+pub mod win64_api;
 
 use portable_executable::PortableExecutableError;
 
 pub use allocator::MmapAllocator;
+pub use image_loader::{SymbolTraceMode, inspect_executable, load_and_run_executable};
 pub use ntsync_device::LinuxNtSyncDevice;
 pub use syscall::{Errno, FileDescriptor};
 
