@@ -4,7 +4,7 @@
 use core::alloc::{GlobalAlloc, Layout};
 use core::num::NonZeroUsize;
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 use portable_executable::{SymbolLookup, VirtualAddress};
 use smallvec::SmallVec;
 use windows_runtime::diagnostics::{format_missing_symbol, format_symbol_call};
@@ -315,6 +315,8 @@ impl Drop for RuntimeState {
 
 static ACTIVE_RUNTIME: AtomicPtr<FutexLock<RuntimeState>> = AtomicPtr::new(core::ptr::null_mut());
 static TRACE_ENABLED: AtomicBool = AtomicBool::new(false);
+// Indeks TLS (`TlsAlloc`/`TlsFree`) bersifat proses-wide di Windows; nilainya tetap per-thread di `TEB`.
+static PROCESS_TLS_ALLOCATED_MASK: AtomicU64 = AtomicU64::new(0);
 
 /// ActiveRuntimeGuard - Guard RAII yang menjaga `ACTIVE_RUNTIME` selalu bersih saat keluar.
 pub struct ActiveRuntimeGuard;
@@ -333,6 +335,7 @@ impl ActiveRuntimeGuard {
     pub fn install(state: &FutexLock<RuntimeState>) -> Self {
         let trace = state.lock().trace_mode == SymbolTraceMode::Enabled;
         TRACE_ENABLED.store(trace, Ordering::Release);
+        PROCESS_TLS_ALLOCATED_MASK.store(0, Ordering::Release);
         ACTIVE_RUNTIME.store(
             core::ptr::from_ref(state).cast_mut(),
             Ordering::Release,
@@ -344,6 +347,7 @@ impl ActiveRuntimeGuard {
 impl Drop for ActiveRuntimeGuard {
     fn drop(&mut self) {
         TRACE_ENABLED.store(false, Ordering::Release);
+        PROCESS_TLS_ALLOCATED_MASK.store(0, Ordering::Release);
         ACTIVE_RUNTIME.store(core::ptr::null_mut(), Ordering::Release);
     }
 }
@@ -1151,30 +1155,50 @@ extern "win64" fn win64_virtual_query(
 }
 
 extern "win64" fn win64_tls_alloc() -> u32 {
-    let index = with_current_thread(|ctx| match ctx.tls_alloc() {
-        Some(idx) => idx,
-        None => {
-            ctx.set_last_error(Win32Error::ERROR_NOT_ENOUGH_MEMORY.0);
-            TLS_OUT_OF_INDEXES
+    let mut allocated = TLS_OUT_OF_INDEXES;
+    loop {
+        let mask = PROCESS_TLS_ALLOCATED_MASK.load(Ordering::Acquire);
+        let free_idx = (0u32..64).find(|&idx| (mask & (1u64 << idx)) == 0);
+        let Some(idx) = free_idx else {
+            set_current_last_error(Win32Error::ERROR_NOT_ENOUGH_MEMORY.0);
+            break;
+        };
+        if PROCESS_TLS_ALLOCATED_MASK
+            .compare_exchange_weak(
+                mask,
+                mask | (1u64 << idx),
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            )
+            .is_ok()
+        {
+            let _ = with_current_thread(|ctx| ctx.tls_set_ptr_slot(idx, core::ptr::null_mut()));
+            allocated = idx;
+            break;
         }
-    })
-    .unwrap_or(TLS_OUT_OF_INDEXES);
-    trace_named_call("kernel32.dll", "TlsAlloc", u64::from(index));
-    index
+    }
+    trace_named_call("kernel32.dll", "TlsAlloc", u64::from(allocated));
+    allocated
 }
 
 extern "win64" fn win64_tls_get_value(index: u32) -> *mut u8 {
-    let ptr = with_current_thread(|ctx| match ctx.tls_get_ptr(index) {
-        Some(p) => {
-            ctx.set_last_error(Win32Error::ERROR_SUCCESS.0);
-            p
-        }
-        None => {
-            ctx.set_last_error(Win32Error::ERROR_INVALID_PARAMETER.0);
-            core::ptr::null_mut()
-        }
-    })
-    .unwrap_or(core::ptr::null_mut());
+    let valid = index < 64 && (PROCESS_TLS_ALLOCATED_MASK.load(Ordering::Acquire) & (1u64 << index)) != 0;
+    let ptr = if valid {
+        with_current_thread(|ctx| match ctx.tls_get_ptr_slot(index) {
+            Some(p) => {
+                ctx.set_last_error(Win32Error::ERROR_SUCCESS.0);
+                p
+            }
+            None => {
+                ctx.set_last_error(Win32Error::ERROR_INVALID_PARAMETER.0);
+                core::ptr::null_mut()
+            }
+        })
+        .unwrap_or(core::ptr::null_mut())
+    } else {
+        set_current_last_error(Win32Error::ERROR_INVALID_PARAMETER.0);
+        core::ptr::null_mut()
+    };
     trace_named_call(
         "kernel32.dll",
         "TlsGetValue",
@@ -1184,29 +1208,32 @@ extern "win64" fn win64_tls_get_value(index: u32) -> *mut u8 {
 }
 
 extern "win64" fn win64_tls_set_value(index: u32, value: *mut u8) -> i32 {
-    let ok = with_current_thread(|ctx| {
-        if ctx.tls_set_ptr(index, value) {
-            1
-        } else {
-            ctx.set_last_error(Win32Error::ERROR_INVALID_PARAMETER.0);
-            0
-        }
-    })
-    .unwrap_or(0);
+    let valid = index < 64 && (PROCESS_TLS_ALLOCATED_MASK.load(Ordering::Acquire) & (1u64 << index)) != 0;
+    let ok = if valid {
+        with_current_thread(|ctx| i32::from(ctx.tls_set_ptr_slot(index, value))).unwrap_or(0)
+    } else {
+        set_current_last_error(Win32Error::ERROR_INVALID_PARAMETER.0);
+        0
+    };
     trace_named_call("kernel32.dll", "TlsSetValue", u64::try_from(ok).unwrap_or(0));
     ok
 }
 
 extern "win64" fn win64_tls_free(index: u32) -> i32 {
-    let ok = with_current_thread(|ctx| {
-        if ctx.tls_free(index) {
+    let ok = if index < 64 {
+        let bit = 1u64 << index;
+        let prev = PROCESS_TLS_ALLOCATED_MASK.fetch_and(!bit, Ordering::AcqRel);
+        if (prev & bit) != 0 {
+            let _ = with_current_thread(|ctx| ctx.tls_set_ptr_slot(index, core::ptr::null_mut()));
             1
         } else {
-            ctx.set_last_error(Win32Error::ERROR_INVALID_PARAMETER.0);
+            set_current_last_error(Win32Error::ERROR_INVALID_PARAMETER.0);
             0
         }
-    })
-    .unwrap_or(0);
+    } else {
+        set_current_last_error(Win32Error::ERROR_INVALID_PARAMETER.0);
+        0
+    };
     trace_named_call("kernel32.dll", "TlsFree", u64::try_from(ok).unwrap_or(0));
     ok
 }
@@ -2030,7 +2057,7 @@ pub fn resolve_kernel32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddres
     let SymbolLookup::Name(name) = lookup else {
         return None;
     };
-    let id = SymbolRegistry::wave_one_a().resolve("kernel32.dll", name)?;
+    let id = SymbolRegistry::wave_one_b().resolve("kernel32.dll", name)?;
     Some(handler_address(id))
 }
 

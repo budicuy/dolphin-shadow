@@ -9,7 +9,7 @@ llvm-dlltool -m i386:x86-64 -d "${SCRIPT_DIR}/kernel32_m1.def" -l "${BUILD_DIR}/
 llvm-dlltool -m i386:x86-64 -d "${SCRIPT_DIR}/msvcrt_m1.def" -l "${BUILD_DIR}/msvcrt_m1.lib"
 llvm-dlltool -m i386:x86-64 -d "${SCRIPT_DIR}/plugin_core.def" -l "${BUILD_DIR}/plugin_core.lib"
 
-for name in plugin_core plugin_forwarder module_loader_test crt_fs_tls_test; do
+for name in plugin_core plugin_forwarder module_loader_test crt_fs_tls_test threads_sync_vm_test; do
     clang --target=x86_64-pc-windows-msvc \
         -ffreestanding -fno-stack-protector -mno-stack-arg-probe -O2 \
         -c "${SCRIPT_DIR}/${name}.c" \
@@ -39,3 +39,8 @@ lld-link /subsystem:console /entry:mainCRTStartup /nodefaultlib /dynamicbase /hi
     "${BUILD_DIR}/crt_fs_tls_test.obj" \
     "${BUILD_DIR}/kernel32_m1.lib" \
     "${BUILD_DIR}/msvcrt_m1.lib"
+
+lld-link /subsystem:console /entry:mainCRTStartup /nodefaultlib /dynamicbase /highentropyva:no \
+    /out:"${BUILD_DIR}/threads_sync_vm_test.exe" \
+    "${BUILD_DIR}/threads_sync_vm_test.obj" \
+    "${BUILD_DIR}/kernel32_m1.lib"

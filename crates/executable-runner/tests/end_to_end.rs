@@ -296,3 +296,54 @@ fn win64_runner_run_crt_fs_tls_test_exercises_tls_fls_fs_time_and_msvcrt() {
     );
     assert_eq!(String::from_utf8_lossy(&output.stdout), "CRT_FS_TLS_OK\n");
 }
+
+#[test]
+fn wave_one_b_threads_sync_vm_fixture_succeeds() {
+    let exe = m1_fixture_path("threads_sync_vm_test.exe");
+    let output = match Command::new(runner_binary()).arg("run").arg(&exe).output() {
+        Ok(out) => out,
+        Err(err) => panic!("failed to run threads_sync_vm_test.exe: {err}"),
+    };
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("PASS THREADS_TLS_CS\n"), "stdout: {stdout}");
+    assert!(stdout.contains("PASS NTSYNC_DUP\n"), "stdout: {stdout}");
+    assert!(stdout.contains("PASS SRW_CV\n"), "stdout: {stdout}");
+    assert!(stdout.contains("PASS VIRTUAL_MEMORY\n"), "stdout: {stdout}");
+    assert!(stdout.contains("THREADS_SYNC_VM_OK\n"), "stdout: {stdout}");
+}
+
+#[test]
+fn wave_one_b_threads_sync_vm_trace_reports_key_symbols() {
+    let exe = m1_fixture_path("threads_sync_vm_test.exe");
+    let output = match Command::new(runner_binary())
+        .args(["run", "--trace-symbols"])
+        .arg(&exe)
+        .output()
+    {
+        Ok(out) => out,
+        Err(err) => panic!("failed to run threads_sync_vm_test.exe with trace: {err}"),
+    };
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    for sym in [
+        "CreateThread",
+        "WaitForMultipleObjects",
+        "VirtualProtect",
+        "VirtualQuery",
+    ] {
+        let marker = format!("[CALL] kernel32.dll!{sym} -> 0x");
+        assert!(stderr.contains(&marker), "missing {marker} in:\n{stderr}");
+    }
+}

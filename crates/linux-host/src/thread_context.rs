@@ -808,6 +808,50 @@ impl ThreadContext {
         }
     }
 
+    /// tls_get_ptr_slot - Membaca slot pointer TLS `0..64` tanpa memeriksa mask lokal thread.
+    ///
+    /// # Parameters
+    /// - `index`: Indeks TLS (`0..64`).
+    ///
+    /// # Returns
+    /// `Some(*mut u8)` bila `index < 64`, atau `None` jika di luar rentang.
+    ///
+    /// # Context
+    /// Dipakai oleh `win64_api` ketika validasi alokasi slot dilakukan lewat mask TLS proses-wide.
+    pub fn tls_get_ptr_slot(&self, index: u32) -> Option<*mut u8> {
+        let idx = usize::try_from(index).ok()?;
+        self.tls_ptrs.get(idx).copied()
+    }
+
+    /// tls_set_ptr_slot - Menyimpan slot pointer TLS `0..64` tanpa memeriksa mask lokal thread.
+    ///
+    /// # Parameters
+    /// - `index`: Indeks TLS (`0..64`).
+    /// - `value`: Pointer `*mut u8` dengan strict provenance.
+    ///
+    /// # Returns
+    /// `true` jika `index < 64` dan slot berhasil diperbarui.
+    ///
+    /// # Context
+    /// Dipakai oleh `win64_api` ketika validasi alokasi slot dilakukan lewat mask TLS proses-wide.
+    pub fn tls_set_ptr_slot(&mut self, index: u32, value: *mut u8) -> bool {
+        let Ok(idx) = usize::try_from(index) else {
+            return false;
+        };
+        let raw_addr = u64::try_from(value.addr()).unwrap_or(0);
+        if let Some(slot) = self.teb_mut().tls_slots.get_mut(idx) {
+            *slot = raw_addr;
+        } else {
+            return false;
+        }
+        if let Some(ptr_slot) = self.tls_ptrs.get_mut(idx) {
+            *ptr_slot = value;
+            true
+        } else {
+            false
+        }
+    }
+
     /// tls_free - Membebaskan slot TLS pada `index`.
     ///
     /// # Parameters

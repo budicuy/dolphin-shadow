@@ -32,3 +32,40 @@ EXPORTS
     CreateDirectoryW
     FlushFileBuffers
     CloseHandle
+    GetCurrentThreadId
+    TlsAlloc
+    TlsGetValue
+    TlsSetValue
+    TlsFree
+    VirtualAlloc
+    VirtualFree
+    WaitForSingleObject
+    CreateThread
+    ExitThread
+    GetExitCodeThread
+    GetThreadId
+    GetCurrentThread
+    GetCurrentProcess
+    DuplicateHandle
+    CreateEventA
+    CreateMutexW
+    ReleaseMutex
+    CreateSemaphoreA
+    CreateSemaphoreW
+    ReleaseSemaphore
+    WaitForMultipleObjects
+    InitializeCriticalSection
+    EnterCriticalSection
+    LeaveCriticalSection
+    DeleteCriticalSection
+    InitializeSRWLock
+    AcquireSRWLockExclusive
+    ReleaseSRWLockExclusive
+    AcquireSRWLockShared
+    ReleaseSRWLockShared
+    InitializeConditionVariable
+    SleepConditionVariableSRW
+    WakeConditionVariable
+    WakeAllConditionVariable
+    VirtualProtect
+    VirtualQuery
