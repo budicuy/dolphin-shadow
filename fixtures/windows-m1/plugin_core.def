@@ -1,0 +1,4 @@
+LIBRARY plugin_core.dll
+EXPORTS
+    AddNumbers @1
+    MultiplyNumbers @2 NONAME

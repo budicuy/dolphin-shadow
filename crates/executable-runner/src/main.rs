@@ -135,6 +135,19 @@ unsafe fn c_str_with_nul<'a>(ptr: *const u8) -> &'a [u8] {
     unsafe { core::slice::from_raw_parts(ptr, len.saturating_add(1)) }
 }
 
+fn parent_dir_of(path_nul: &[u8]) -> &[u8] {
+    let trimmed = path_nul.strip_suffix(&[0]).unwrap_or(path_nul);
+    if let Some(pos) = trimmed.iter().rposition(|byte| *byte == b'/') {
+        if pos == 0 {
+            b"/"
+        } else {
+            &trimmed[..pos]
+        }
+    } else {
+        b"."
+    }
+}
+
 extern "C" fn runner_main(argc: usize, argv: *const *const u8) -> ! {
     let mut args = SmallVec::<[&[u8]; 8]>::new();
     if argc > 1 && !argv.is_null() {
@@ -163,9 +176,16 @@ extern "C" fn runner_main(argc: usize, argv: *const *const u8) -> ! {
             .map(|()| 0),
         cli::Command::Run {
             path_nul,
+            prefix_nul,
             trace_mode,
-        } => read_entire_file(path_nul)
-            .and_then(|bytes| load_and_run_executable(&bytes, trace_mode)),
+        } => {
+            let prefix = match prefix_nul {
+                Some(p) => p.strip_suffix(&[0]).unwrap_or(p),
+                None => parent_dir_of(path_nul),
+            };
+            read_entire_file(path_nul)
+                .and_then(|bytes| load_and_run_executable(&bytes, prefix, trace_mode))
+        }
     };
 
     match result {

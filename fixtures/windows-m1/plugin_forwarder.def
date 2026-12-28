@@ -1,0 +1,4 @@
+LIBRARY plugin_forwarder.dll
+EXPORTS
+    ForwardedAdd=plugin_core.AddNumbers
+    LocalTag

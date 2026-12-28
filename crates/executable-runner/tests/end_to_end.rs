@@ -217,3 +217,82 @@ fn win64_runner_run_hello_runtime_with_trace_exercises_all_handlers() {
         assert!(stderr.contains(&marker), "missing trace '{marker}' in:\n{stderr}");
     }
 }
+
+static BUILD_M1_FIXTURES: Once = Once::new();
+
+fn m1_fixture_path(name: &str) -> PathBuf {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("fixtures")
+        .join("windows-m1");
+    BUILD_M1_FIXTURES.call_once(|| {
+        let script = root.join("build_fixtures.sh");
+        let status = match Command::new("bash").arg(&script).status() {
+            Ok(st) => st,
+            Err(err) => panic!("failed to run Wave 1A build_fixtures.sh: {err}"),
+        };
+        assert!(status.success(), "Wave 1A build_fixtures.sh failed: {status}");
+    });
+    root.join("build").join(name)
+}
+
+#[test]
+fn win64_runner_rejects_duplicate_trace_symbols_flag() {
+    let output = match Command::new(runner_binary())
+        .args(["run", "--trace-symbols", "--trace-symbols"])
+        .output()
+    {
+        Ok(out) => out,
+        Err(err) => panic!("failed to execute win64-runner: {err}"),
+    };
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Usage:"));
+}
+
+#[test]
+fn win64_runner_run_module_loader_test_exercises_dlls_forwarders_and_dllmain() {
+    let exe = m1_fixture_path("module_loader_test.exe");
+    let output = match Command::new(runner_binary()).arg("run").arg(&exe).output() {
+        Ok(out) => out,
+        Err(err) => panic!("failed to run module_loader_test.exe: {err}"),
+    };
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("CORE_ATTACH\n"), "stdout: {stdout}");
+    assert!(stdout.contains("CORE_DETACH\n"), "stdout: {stdout}");
+    assert!(stdout.contains("LOADER_OK\n"), "stdout: {stdout}");
+}
+
+#[test]
+fn win64_runner_run_crt_fs_tls_test_exercises_tls_fls_fs_time_and_msvcrt() {
+    let exe = m1_fixture_path("crt_fs_tls_test.exe");
+    let prefix = std::env::temp_dir().join(format!("win64_m1_prefix_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&prefix);
+    assert!(std::fs::create_dir_all(&prefix).is_ok());
+    let output = match Command::new(runner_binary())
+        .arg("run")
+        .arg("--prefix")
+        .arg(&prefix)
+        .arg(&exe)
+        .output()
+    {
+        Ok(out) => out,
+        Err(err) => panic!("failed to run crt_fs_tls_test.exe: {err}"),
+    };
+    let _ = std::fs::remove_dir_all(&prefix);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "CRT_FS_TLS_OK\n");
+}

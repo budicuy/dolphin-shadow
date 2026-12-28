@@ -1,0 +1,21 @@
+LIBRARY msvcrt.dll
+EXPORTS
+    malloc
+    calloc
+    realloc
+    free
+    _aligned_malloc
+    _aligned_free
+    fopen
+    _wfopen
+    fread
+    fwrite
+    fflush
+    fclose
+    _fstat64
+    _initterm
+    _lock
+    _unlock
+    _errno
+    _wcsicmp
+    abort

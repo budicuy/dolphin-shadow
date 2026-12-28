@@ -5,7 +5,7 @@ use linux_host::SymbolTraceMode;
 
 /// Pesan penggunaan ringkas CLI `win64-runner`.
 pub const USAGE_TEXT: &str =
-    "Usage:\n  win64-runner inspect <path.exe>\n  win64-runner run [--trace-symbols] <path.exe>\n";
+    "Usage:\n  win64-runner inspect <path.exe>\n  win64-runner run [--trace-symbols] [--prefix <dir>] <path.exe>\n";
 
 /// Command - Perintah CLI yang sudah tervalidasi.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -15,10 +15,12 @@ pub enum Command<'a> {
         /// Path berkas null-terminated untuk `openat`.
         path_nul: &'a [u8],
     },
-    /// Eksekusi PE32+ x86-64 dengan `/dev/ntsync`.
+    /// Eksekusi PE32+ x86-64 dengan `/dev/ntsync` dan prefix Windows.
     Run {
         /// Path berkas null-terminated untuk `openat`.
         path_nul: &'a [u8],
+        /// Direktori prefix opsional (`None` = direktori induk `path_nul`).
+        prefix_nul: Option<&'a [u8]>,
         /// Pilihan pencatatan `[CALL]` pada `stderr`.
         trace_mode: SymbolTraceMode,
     },
@@ -40,33 +42,55 @@ fn strip_nul(arg: &[u8]) -> &[u8] {
 /// `Ok(Command)` bila kombinasi subcommand dan flag valid.
 ///
 /// # Errors
-/// Mengembalikan `Err(USAGE_TEXT)` bila argumen kurang, berlebih, atau tidak dikenal.
+/// Mengembalikan `Err(USAGE_TEXT)` bila argumen kurang, berlebih, duplikat, atau tidak dikenal.
 ///
 /// # Context
 /// Fungsi `no_std` murni tanpa alokasi heap.
 pub fn parse_args<'a>(args: &[&'a [u8]]) -> Result<Command<'a>, &'static str> {
-    match args {
-        [cmd, path] if strip_nul(cmd) == b"inspect" => Ok(Command::Inspect { path_nul: path }),
-        [cmd, path] if strip_nul(cmd) == b"run" && strip_nul(path) != b"--trace-symbols" => {
+    let Some((cmd, rest)) = args.split_first() else {
+        return Err(USAGE_TEXT);
+    };
+    match strip_nul(cmd) {
+        b"inspect" => match rest {
+            [path] => Ok(Command::Inspect { path_nul: path }),
+            _ => Err(USAGE_TEXT),
+        },
+        b"run" => {
+            let mut trace_mode = SymbolTraceMode::Disabled;
+            let mut saw_trace = false;
+            let mut prefix_nul: Option<&'a [u8]> = None;
+            let mut target_path: Option<&'a [u8]> = None;
+            let mut index = 0usize;
+            while index < rest.len() {
+                let raw = rest[index];
+                let token = strip_nul(raw);
+                if token == b"--trace-symbols" {
+                    if saw_trace {
+                        return Err(USAGE_TEXT);
+                    }
+                    saw_trace = true;
+                    trace_mode = SymbolTraceMode::Enabled;
+                    index += 1;
+                } else if token == b"--prefix" {
+                    if prefix_nul.is_some() || index + 1 >= rest.len() {
+                        return Err(USAGE_TEXT);
+                    }
+                    prefix_nul = Some(rest[index + 1]);
+                    index += 2;
+                } else if token.starts_with(b"--") || target_path.is_some() {
+                    return Err(USAGE_TEXT);
+                } else {
+                    target_path = Some(raw);
+                    index += 1;
+                }
+            }
+            let Some(path_nul) = target_path else {
+                return Err(USAGE_TEXT);
+            };
             Ok(Command::Run {
-                path_nul: path,
-                trace_mode: SymbolTraceMode::Disabled,
-            })
-        }
-        [cmd, flag, path]
-            if strip_nul(cmd) == b"run" && strip_nul(flag) == b"--trace-symbols" =>
-        {
-            Ok(Command::Run {
-                path_nul: path,
-                trace_mode: SymbolTraceMode::Enabled,
-            })
-        }
-        [cmd, path, flag]
-            if strip_nul(cmd) == b"run" && strip_nul(flag) == b"--trace-symbols" =>
-        {
-            Ok(Command::Run {
-                path_nul: path,
-                trace_mode: SymbolTraceMode::Enabled,
+                path_nul,
+                prefix_nul,
+                trace_mode,
             })
         }
         _ => Err(USAGE_TEXT),
