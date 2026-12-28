@@ -152,12 +152,15 @@ const SYS_MPROTECT: usize = 10;
 const SYS_MUNMAP: usize = 11;
 const SYS_IOCTL: usize = 16;
 const SYS_DUP: usize = 32;
+const SYS_RT_SIGACTION: usize = 13;
+const SYS_SCHED_YIELD: usize = 24;
 const SYS_NANOSLEEP: usize = 35;
 const SYS_GETPID: usize = 39;
 const SYS_CLONE: usize = 56;
 const SYS_EXIT: usize = 60;
 const SYS_FSYNC: usize = 74;
 const SYS_FTRUNCATE: usize = 77;
+const SYS_SIGALTSTACK: usize = 131;
 const SYS_ARCH_PRCTL: usize = 158;
 const SYS_GETTID: usize = 186;
 const SYS_FUTEX: usize = 202;
@@ -166,10 +169,56 @@ const SYS_CLOCK_GETTIME: usize = 228;
 const SYS_EXIT_GROUP: usize = 231;
 const SYS_OPENAT: usize = 257;
 const SYS_MKDIRAT: usize = 258;
+const SYS_UNLINKAT: usize = 263;
+const CLOCK_REALTIME: i32 = 0;
 const CLOCK_MONOTONIC: i32 = 1;
 const FUTEX_WAIT: i32 = 0;
 const FUTEX_WAIT_PRIVATE: i32 = 128;
 const FUTEX_WAKE_PRIVATE: i32 = 129;
+
+/// Flag `rt_sigaction`: gunakan handler 3-argumen `(sig, info, ucontext)`.
+pub const SA_SIGINFO: u64 = 0x0000_0004;
+/// Flag `rt_sigaction`: jalankan handler di atas `sigaltstack`.
+pub const SA_ONSTACK: u64 = 0x0800_0000;
+/// Flag `rt_sigaction`: sertakan trampoline `sa_restorer`.
+pub const SA_RESTORER: u64 = 0x0400_0000;
+
+/// SigAction - Layout ABI `struct kernel_sigaction` Linux x86-64 (32 byte).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SigAction {
+    /// Alamat fungsi handler sinyal (`sa_handler` / `sa_sigaction`).
+    pub sa_handler: u64,
+    /// Bitmask flag (`SA_SIGINFO`, `SA_ONSTACK`, `SA_RESTORER`).
+    pub sa_flags: u64,
+    /// Alamat trampoline restorer (`__restore_rt`).
+    pub sa_restorer: u64,
+    /// Bitmask sinyal 64-bit yang diblokir selama handler aktif.
+    pub sa_mask: u64,
+}
+
+const _: () = assert!(core::mem::size_of::<SigAction>() == 32);
+const _: () = assert!(core::mem::offset_of!(SigAction, sa_flags) == 8);
+const _: () = assert!(core::mem::offset_of!(SigAction, sa_restorer) == 16);
+const _: () = assert!(core::mem::offset_of!(SigAction, sa_mask) == 24);
+
+/// SigAltStack - Layout ABI `stack_t` Linux x86-64 (24 byte).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SigAltStack {
+    /// Alamat dasar buffer stack alternatif.
+    pub ss_sp: u64,
+    /// Flag `SS_*` (`0` = aktif).
+    pub ss_flags: i32,
+    /// Padding penyelarasan 64-bit.
+    pub padding0: i32,
+    /// Ukuran buffer stack alternatif dalam byte.
+    pub ss_size: u64,
+}
+
+const _: () = assert!(core::mem::size_of::<SigAltStack>() == 24);
+const _: () = assert!(core::mem::offset_of!(SigAltStack, ss_flags) == 8);
+const _: () = assert!(core::mem::offset_of!(SigAltStack, ss_size) == 16);
 
 /// LinuxStat - Layout ABI `struct stat` Linux x86-64 (144 byte, `st_size` di offset `0x30`).
 #[repr(C)]
@@ -1105,6 +1154,126 @@ pub fn sys_exit_thread(code: i32) -> ! {
     }
 }
 
+/// sys_rt_sigaction - Memasang handler sinyal kernel Linux x86-64.
+///
+/// # Parameters
+/// - `sig`: Nomor sinyal POSIX (mis. `11` untuk `SIGSEGV`).
+/// - `act`: Pointer `SigAction` baru (boleh null bila hanya membaca).
+/// - `old_act`: Pointer keluaran `SigAction` sebelumnya (boleh null).
+///
+/// # Returns
+/// `Ok(())` bila berhasil.
+///
+/// # Errors
+/// Mengembalikan `Errno` jika nomor sinyal atau argumen ditolak kernel.
+///
+/// # Safety
+/// Pemanggil wajib memastikan `act`/`old_act` valid sesuai ukuran `SigAction` dan handler
+/// bersifat async-signal-safe.
+pub unsafe fn sys_rt_sigaction(
+    sig: i32,
+    act: *const SigAction,
+    old_act: *mut SigAction,
+) -> Result<(), Errno> {
+    let sig_usize = usize::from_ne_bytes(i64::from(sig).to_ne_bytes());
+    // SAFETY: ABI `SYS_rt_sigaction` Linux x86-64 memakai `sigsetsize = 8`.
+    let raw = unsafe { syscall4(SYS_RT_SIGACTION, sig_usize, act.addr(), old_act.addr(), 8) };
+    decode_result(raw).map(|_| ())
+}
+
+/// sys_sigaltstack - Memasang stack alternatif sinyal untuk thread aktif.
+///
+/// # Parameters
+/// - `ss`: Pointer `SigAltStack` baru.
+/// - `old_ss`: Pointer keluaran `SigAltStack` sebelumnya (boleh null).
+///
+/// # Returns
+/// `Ok(())` bila berhasil.
+///
+/// # Errors
+/// Mengembalikan `Errno` jika buffer terlalu kecil atau stack sedang dipakai.
+///
+/// # Safety
+/// Buffer `ss.ss_sp..ss.ss_sp + ss.ss_size` wajib valid dan tetap hidup selama handler aktif.
+pub unsafe fn sys_sigaltstack(
+    ss: *const SigAltStack,
+    old_ss: *mut SigAltStack,
+) -> Result<(), Errno> {
+    // SAFETY: ABI `SYS_sigaltstack` Linux x86-64 meneruskan `(ss, old_ss)`.
+    let raw = unsafe { syscall2(SYS_SIGALTSTACK, ss.addr(), old_ss.addr()) };
+    decode_result(raw).map(|_| ())
+}
+
+/// sys_unlinkat - Menghapus berkas relatif terhadap `dir_fd`.
+///
+/// # Parameters
+/// - `dir_fd`: Descriptor direktori dasar (`AT_FDCWD` untuk path relatif proses).
+/// - `path_nul`: Path null-terminated UTF-8.
+/// - `flags`: Flag `unlinkat` (`0` untuk berkas, `AT_REMOVEDIR` untuk direktori).
+///
+/// # Returns
+/// `Ok(())` bila berkas berhasil dihapus.
+///
+/// # Errors
+/// Mengembalikan `Errno` bila berkas tidak ditemukan atau izin ditolak.
+///
+/// # Context
+/// Dipakai oleh `DeleteFileW` di `win64_api.rs`.
+pub fn sys_unlinkat(dir_fd: FileDescriptor, path_nul: &[u8], flags: i32) -> Result<(), Errno> {
+    if !path_nul.ends_with(&[0]) {
+        return Err(Errno::EINVAL);
+    }
+    let dir_usize = usize::from_ne_bytes(i64::from(dir_fd.as_raw()).to_ne_bytes());
+    let flags_usize = usize::from_ne_bytes(i64::from(flags).to_ne_bytes());
+    // SAFETY: `path_nul` dijamin berakhir nol dan valid selama syscall.
+    let raw = unsafe { syscall3(SYS_UNLINKAT, dir_usize, path_nul.as_ptr().addr(), flags_usize) };
+    decode_result(raw).map(|_| ())
+}
+
+/// sys_sched_yield - Menyerahkan sisa kuantum CPU thread aktif ke scheduler Linux.
+///
+/// # Returns
+/// `Ok(())` bila syscall berhasil.
+///
+/// # Errors
+/// Mengembalikan `Errno` jika syscall gagal.
+///
+/// # Context
+/// Dipakai oleh `SwitchToThread`.
+pub fn sys_sched_yield() -> Result<(), Errno> {
+    // SAFETY: `SYS_sched_yield` tidak mengambil argumen.
+    let raw = unsafe { syscall1(SYS_SCHED_YIELD, 0) };
+    decode_result(raw).map(|_| ())
+}
+
+/// sys_clock_gettime_realtime_ns - Membaca waktu `CLOCK_REALTIME` dalam nanodetik sejak Unix epoch.
+///
+/// # Returns
+/// Nanodetik bertanda sejak 1970-01-01T00:00:00Z.
+///
+/// # Errors
+/// Mengembalikan `Errno` bila kernel menolak pembacaan jam.
+///
+/// # Context
+/// Dipakai oleh `GetSystemTimeAsFileTime`.
+pub fn sys_clock_gettime_realtime_ns() -> Result<i128, Errno> {
+    let mut ts = LinuxTimespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    let clock_usize = usize::from_ne_bytes(i64::from(CLOCK_REALTIME).to_ne_bytes());
+    // SAFETY: `ts` valid dan writable pada stack selama `clock_gettime`.
+    let raw = unsafe {
+        syscall2(
+            SYS_CLOCK_GETTIME,
+            clock_usize,
+            core::ptr::from_mut(&mut ts).addr(),
+        )
+    };
+    decode_result(raw)?;
+    Ok(i128::from(ts.tv_sec) * 1_000_000_000 + i128::from(ts.tv_nsec))
+}
+
 /// sys_exit_group - Mengakhiri seluruh thread proses dengan exit code `code`.
 ///
 /// # Parameters
@@ -1199,5 +1368,15 @@ mod tests {
             Err(Errno::ETIMEDOUT)
         );
         assert_eq!(sys_futex_wake(&word, 1), Ok(0));
+    }
+
+    #[test]
+    fn syscall_sched_yield_and_realtime_clock_succeed() {
+        assert_eq!(sys_sched_yield(), Ok(()));
+        let now = match sys_clock_gettime_realtime_ns() {
+            Ok(ns) => ns,
+            Err(err) => panic!("expected realtime clock read: {err:?}"),
+        };
+        assert!(now > 1_700_000_000_000_000_000i128);
     }
 }

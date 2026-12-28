@@ -1081,6 +1081,11 @@ impl ModuleLoader {
             pdata_dir,
             readable_spans,
         });
+        crate::crash_handler::publish_module_snapshot(
+            handle.0,
+            u64::from(executable.size_of_image()),
+            display_name,
+        );
 
         // Muat setiap DLL unik tepat SEKALI agar `ref_count` tidak membengkak per simbol.
         let mut resolved_libs = SmallVec::<[Option<ModuleHandle>; 8]>::new();

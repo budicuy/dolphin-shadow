@@ -21,7 +21,8 @@ use windows_runtime::ntsync::{
 use windows_runtime::symbol_registry::{SymbolId, SymbolRegistry};
 use windows_runtime::unicode::{utf8_to_utf16le, utf16le_to_utf8};
 use windows_runtime::unwind::{
-    MAX_UNWIND_CHAIN_DEPTH, X64ContextSubset, parse_unwind_header, unwind_frame_at_offset,
+    MAX_UNWIND_CHAIN_DEPTH, X64Context as X64ContextSubset, parse_unwind_header,
+    unwind_frame_at_offset,
 };
 use windows_runtime::virtual_memory::{MemoryBasicInformation, VirtualMemoryTracker};
 

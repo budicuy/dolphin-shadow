@@ -1,0 +1,320 @@
+// Copyright (c) budicuy by dolphin developer 2026
+//! Handler crash async-signal-safe (`SIGSEGV`/`SIGILL`/`SIGFPE`/`SIGBUS`) dengan backtrace `<modul>+0xRVA`.
+
+use core::num::NonZeroUsize;
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+
+use crate::HostError;
+use crate::syscall::{
+    FileDescriptor, MAP_ANONYMOUS, MAP_PRIVATE, PROT_READ, PROT_WRITE, SA_ONSTACK, SA_RESTORER,
+    SA_SIGINFO, SigAction, SigAltStack, sys_exit_group, sys_mmap, sys_rt_sigaction,
+    sys_sigaltstack, sys_write,
+};
+
+/// Kapasitas maksimum snapshot modul untuk lookup async-signal-safe saat crash.
+pub const MAX_CRASH_MODULES: usize = 64;
+
+const CRASH_STACK_SIZE: usize = 64 * 1024;
+const MAX_MOD_NAME_LEN: usize = 64;
+const SIGILL: i32 = 4;
+const SIGBUS: i32 = 7;
+const SIGFPE: i32 = 8;
+const SIGSEGV: i32 = 11;
+
+const UCONTEXT_GREGS_OFFSET: usize = 40;
+const REG_R8: usize = 0;
+const REG_R9: usize = 1;
+const REG_R10: usize = 2;
+const REG_R11: usize = 3;
+const REG_R12: usize = 4;
+const REG_R13: usize = 5;
+const REG_R14: usize = 6;
+const REG_R15: usize = 7;
+const REG_RDI: usize = 8;
+const REG_RSI: usize = 9;
+const REG_RBP: usize = 10;
+const REG_RBX: usize = 11;
+const REG_RDX: usize = 12;
+const REG_RAX: usize = 13;
+const REG_RCX: usize = 14;
+const REG_RSP: usize = 15;
+const REG_RIP: usize = 16;
+
+struct CrashModuleSlot {
+    base: AtomicU64,
+    size: AtomicU64,
+    name_len: AtomicUsize,
+    name_bytes: [AtomicU8; MAX_MOD_NAME_LEN],
+}
+
+impl CrashModuleSlot {
+    const fn empty() -> Self {
+        Self {
+            base: AtomicU64::new(0),
+            size: AtomicU64::new(0),
+            name_len: AtomicUsize::new(0),
+            name_bytes: [const { AtomicU8::new(0) }; MAX_MOD_NAME_LEN],
+        }
+    }
+}
+
+static CRASH_MODULES: [CrashModuleSlot; MAX_CRASH_MODULES] =
+    [const { CrashModuleSlot::empty() }; MAX_CRASH_MODULES];
+static CRASH_STACK_INSTALLED: AtomicBool = AtomicBool::new(false);
+
+/// publish_module_snapshot - Menyimpan rentang memori & nama modul ke tabel statis lock-free.
+///
+/// # Parameters
+/// - `base`: Alamat basis image terpetakan.
+/// - `size`: Ukuran image virtual dalam byte.
+/// - `name`: Nama berkas modul (dipotong maksimal 64 byte ASCII).
+///
+/// # Context
+/// Dipanggil dari `ModuleLoader` saat modul selesai dipetakan; dibaca dari signal handler tanpa lock.
+pub fn publish_module_snapshot(base: u64, size: u64, name: &str) {
+    if size == 0 {
+        return;
+    }
+    let bytes = name.as_bytes();
+    let copy_len = bytes.len().min(MAX_MOD_NAME_LEN);
+    for slot in &CRASH_MODULES {
+        if slot
+            .size
+            .compare_exchange(0, size, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            for (idx, dst) in slot.name_bytes.iter().enumerate().take(copy_len) {
+                dst.store(bytes[idx], Ordering::Relaxed);
+            }
+            slot.name_len.store(copy_len, Ordering::Release);
+            slot.base.store(base, Ordering::Release);
+            return;
+        }
+    }
+}
+
+/// clear_module_snapshots - Mengosongkan seluruh slot snapshot modul crash.
+///
+/// # Context
+/// Dipakai oleh unit test untuk isolasi antar-test.
+pub fn clear_module_snapshots() {
+    for slot in &CRASH_MODULES {
+        slot.base.store(0, Ordering::Release);
+        slot.name_len.store(0, Ordering::Release);
+        slot.size.store(0, Ordering::Release);
+    }
+}
+
+/// format_fault_location - Memformat `rip` menjadi `<nama_modul>+0x<RVA>` atau `unknown+0x<RIP>`.
+///
+/// # Parameters
+/// - `rip`: Instruction pointer saat sinyal fault terjadi.
+/// - `out`: Buffer tujuan stack (async-signal-safe, nol alokasi heap).
+///
+/// # Returns
+/// Jumlah byte valid yang ditulis ke `out`.
+///
+/// # Context
+/// 100% async-signal-safe: tidak mengambil `FutexLock` maupun allocator heap.
+pub fn format_fault_location(rip: u64, out: &mut [u8]) -> usize {
+    let mut pos = 0usize;
+    for slot in &CRASH_MODULES {
+        let base = slot.base.load(Ordering::Acquire);
+        let size = slot.size.load(Ordering::Acquire);
+        if size == 0 || base == 0 {
+            continue;
+        }
+        let Some(end) = base.checked_add(size) else {
+            continue;
+        };
+        if rip >= base && rip < end {
+            let name_len = slot.name_len.load(Ordering::Acquire).min(MAX_MOD_NAME_LEN);
+            let mut local_name = [0u8; MAX_MOD_NAME_LEN];
+            for (idx, dst) in local_name.iter_mut().enumerate().take(name_len) {
+                *dst = slot.name_bytes[idx].load(Ordering::Relaxed);
+            }
+            push_bytes(out, &mut pos, &local_name[..name_len]);
+            push_bytes(out, &mut pos, b"+0x");
+            push_hex_u64(out, &mut pos, rip.saturating_sub(base));
+            return pos;
+        }
+    }
+    push_bytes(out, &mut pos, b"unknown+0x");
+    push_hex_u64(out, &mut pos, rip);
+    pos
+}
+
+#[unsafe(naked)]
+unsafe extern "C" fn signal_restorer() {
+    // SYS_rt_sigreturn = 15 (Linux x86-64).
+    core::arch::naked_asm!("mov eax, 15", "syscall");
+}
+
+fn push_bytes(out: &mut [u8], pos: &mut usize, src: &[u8]) {
+    let avail = out.len().saturating_sub(*pos);
+    let count = avail.min(src.len());
+    if count > 0 {
+        out[*pos..*pos + count].copy_from_slice(&src[..count]);
+        *pos += count;
+    }
+}
+
+fn push_hex_u64(out: &mut [u8], pos: &mut usize, mut value: u64) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut digits = [0u8; 16];
+    let mut len = 0usize;
+    if value == 0 {
+        digits[0] = b'0';
+        len = 1;
+    } else {
+        while value != 0 && len < 16 {
+            let nibble = usize::try_from(value & 0xF).unwrap_or(0);
+            digits[len] = HEX[nibble];
+            len += 1;
+            value >>= 4;
+        }
+    }
+    while len > 0 {
+        len -= 1;
+        push_bytes(out, pos, &digits[len..len + 1]);
+    }
+}
+
+fn read_greg(ucontext: *const u8, index: usize) -> u64 {
+    if ucontext.is_null() {
+        return 0;
+    }
+    let offset = UCONTEXT_GREGS_OFFSET.saturating_add(index.saturating_mul(8));
+    // SAFETY: Kernel Linux x86-64 menjamin `ucontext_t.uc_mcontext.gregs` berada di offset 40.
+    unsafe { core::ptr::read_unaligned(ucontext.add(offset).cast::<u64>()) }
+}
+
+fn read_si_addr(siginfo: *const u8) -> u64 {
+    if siginfo.is_null() {
+        return 0;
+    }
+    // SAFETY: Kernel Linux x86-64 menempatkan `siginfo_t.si_addr` di offset 16.
+    unsafe { core::ptr::read_unaligned(siginfo.add(16).cast::<u64>()) }
+}
+
+extern "C" fn crash_signal_handler(sig: i32, siginfo: *const u8, ucontext: *const u8) {
+    let mut buf = [0u8; 512];
+    let mut pos = 0usize;
+    let sig_name: &[u8] = match sig {
+        SIGILL => b"SIGILL",
+        SIGBUS => b"SIGBUS",
+        SIGFPE => b"SIGFPE",
+        SIGSEGV => b"SIGSEGV",
+        _ => b"SIGNAL",
+    };
+    push_bytes(&mut buf, &mut pos, b"[CRASH] ");
+    push_bytes(&mut buf, &mut pos, sig_name);
+    push_bytes(&mut buf, &mut pos, b" at ");
+    let rip = read_greg(ucontext, REG_RIP);
+    let loc_len = format_fault_location(rip, &mut buf[pos..]);
+    pos = pos.saturating_add(loc_len);
+    push_bytes(&mut buf, &mut pos, b" (si_addr=0x");
+    push_hex_u64(&mut buf, &mut pos, read_si_addr(siginfo));
+    push_bytes(&mut buf, &mut pos, b")\n");
+
+    let regs: [(&[u8], usize); 16] = [
+        (b"rax", REG_RAX),
+        (b"rbx", REG_RBX),
+        (b"rcx", REG_RCX),
+        (b"rdx", REG_RDX),
+        (b"rsi", REG_RSI),
+        (b"rdi", REG_RDI),
+        (b"rbp", REG_RBP),
+        (b"rsp", REG_RSP),
+        (b"r8 ", REG_R8),
+        (b"r9 ", REG_R9),
+        (b"r10", REG_R10),
+        (b"r11", REG_R11),
+        (b"r12", REG_R12),
+        (b"r13", REG_R13),
+        (b"r14", REG_R14),
+        (b"r15", REG_R15),
+    ];
+    for (idx, (label, reg_idx)) in regs.iter().enumerate() {
+        push_bytes(&mut buf, &mut pos, if idx % 4 == 0 { b"  " } else { b" " });
+        push_bytes(&mut buf, &mut pos, label);
+        push_bytes(&mut buf, &mut pos, b"=0x");
+        push_hex_u64(&mut buf, &mut pos, read_greg(ucontext, *reg_idx));
+        if idx % 4 == 3 {
+            push_bytes(&mut buf, &mut pos, b"\n");
+        }
+    }
+
+    let _ = sys_write(FileDescriptor::STANDARD_ERROR, &buf[..pos]);
+    sys_exit_group(128i32.saturating_add(sig));
+}
+
+/// install_crash_handlers - Mengalokasikan `sigaltstack` 64 KiB dan memasang handler fault.
+///
+/// # Returns
+/// `Ok(())` bila seluruh handler sinyal berhasil terpasang.
+///
+/// # Errors
+/// Mengembalikan `HostError::SyscallFailed` jika `mmap`, `sigaltstack`, atau `rt_sigaction` gagal.
+///
+/// # Context
+/// Dipanggil sekali di awal `load_and_run_executable`.
+pub fn install_crash_handlers() -> Result<(), HostError> {
+    if !CRASH_STACK_INSTALLED.swap(true, Ordering::AcqRel) {
+        let Some(stack_len) = NonZeroUsize::new(CRASH_STACK_SIZE) else {
+            return Err(HostError::IoError("invalid crash stack size"));
+        };
+        let stack_ptr = sys_mmap(
+            None,
+            stack_len,
+            PROT_READ | PROT_WRITE,
+            MAP_PRIVATE | MAP_ANONYMOUS,
+            None,
+            0,
+        )
+        .map_err(HostError::SyscallFailed)?;
+        let alt = SigAltStack {
+            ss_sp: u64::try_from(stack_ptr.as_ptr().addr()).unwrap_or(0),
+            ss_flags: 0,
+            padding0: 0,
+            ss_size: u64::try_from(CRASH_STACK_SIZE).unwrap_or(0),
+        };
+        // SAFETY: `stack_ptr` baru dipetakan sepanjang `CRASH_STACK_SIZE` dan tidak pernah di-unmap.
+        unsafe { sys_sigaltstack(&alt, core::ptr::null_mut()) }.map_err(HostError::SyscallFailed)?;
+    }
+
+    let action = SigAction {
+        sa_handler: u64::try_from((crash_signal_handler as *const ()).addr()).unwrap_or(0),
+        sa_flags: SA_SIGINFO | SA_ONSTACK | SA_RESTORER,
+        sa_restorer: u64::try_from((signal_restorer as *const ()).addr()).unwrap_or(0),
+        sa_mask: 0,
+    };
+    for sig in [SIGILL, SIGBUS, SIGFPE, SIGSEGV] {
+        // SAFETY: `crash_signal_handler` 100% async-signal-safe dan `signal_restorer` memanggil `rt_sigreturn`.
+        unsafe { sys_rt_sigaction(sig, &action, core::ptr::null_mut()) }
+            .map_err(HostError::SyscallFailed)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn crash_handler_formats_known_module_plus_rva_and_unknown_address_lock_free() {
+        clear_module_snapshots();
+        publish_module_snapshot(0x1_8000_0000, 0x10_0000, "dxgi.dll");
+        let mut out = [0u8; 128];
+        let len_known = format_fault_location(0x1_8000_1234, &mut out);
+        assert_eq!(&out[..len_known], b"dxgi.dll+0x1234");
+
+        let len_unknown = format_fault_location(0xDEAD_BEEF, &mut out);
+        assert_eq!(&out[..len_unknown], b"unknown+0xdeadbeef");
+    }
+
+    #[test]
+    fn crash_handler_install_and_sigaltstack_succeeds() {
+        assert_eq!(install_crash_handlers(), Ok(()));
+    }
+}

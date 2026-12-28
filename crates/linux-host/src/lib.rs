@@ -4,6 +4,7 @@
 #![no_std]
 
 pub mod allocator;
+pub mod crash_handler;
 pub mod filesystem;
 pub mod image_loader;
 pub mod module_loader;
