@@ -13,6 +13,7 @@ mod vulkan_thunks;
 mod wayland_client;
 mod wayland_protocol;
 mod winhttp_api;
+mod xinput_api;
 
 use std::path::Path;
 use std::process::ExitCode;
@@ -257,6 +258,21 @@ fn run_cli() -> Result<i32, String> {
                     name: "oleaut32.dll",
                     handle: ole_com_api::BUILTIN_OLEAUT32_HANDLE,
                     resolver: ole_com_api::resolve_oleaut32_symbol,
+                },
+                BuiltinRegistration {
+                    name: "xinput1_4.dll",
+                    handle: xinput_api::BUILTIN_XINPUT_HANDLE,
+                    resolver: xinput_api::resolve_xinput_symbol,
+                },
+                BuiltinRegistration {
+                    name: "xinput1_3.dll",
+                    handle: xinput_api::BUILTIN_XINPUT_HANDLE,
+                    resolver: xinput_api::resolve_xinput_symbol,
+                },
+                BuiltinRegistration {
+                    name: "xinput9_1_0.dll",
+                    handle: xinput_api::BUILTIN_XINPUT_HANDLE,
+                    resolver: xinput_api::resolve_xinput_symbol,
                 },
             ];
             let options = RunnerOptions {
