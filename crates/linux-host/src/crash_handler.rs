@@ -93,6 +93,27 @@ pub fn publish_module_snapshot(base: u64, size: u64, name: &str) {
     }
 }
 
+/// remove_module_snapshot - Menghapus entri snapshot modul untuk `base` saat rollback/unload.
+///
+/// # Parameters
+/// - `base`: Alamat basis image yang gagal dimuat atau dilepas.
+///
+/// # Context
+/// Aman dipanggil dari `ModuleLoader::rollback_failed_module`.
+pub fn remove_module_snapshot(base: u64) {
+    if base == 0 {
+        return;
+    }
+    for slot in &CRASH_MODULES {
+        if slot.base.load(Ordering::Acquire) == base {
+            slot.base.store(0, Ordering::Release);
+            slot.name_len.store(0, Ordering::Release);
+            slot.size.store(0, Ordering::Release);
+            return;
+        }
+    }
+}
+
 /// clear_module_snapshots - Mengosongkan seluruh slot snapshot modul crash.
 ///
 /// # Context
@@ -311,6 +332,10 @@ mod tests {
 
         let len_unknown = format_fault_location(0xDEAD_BEEF, &mut out);
         assert_eq!(&out[..len_unknown], b"unknown+0xdeadbeef");
+
+        remove_module_snapshot(0x1_8000_0000);
+        let len_removed = format_fault_location(0x1_8000_1234, &mut out);
+        assert_eq!(&out[..len_removed], b"unknown+0x180001234");
     }
 
     #[test]

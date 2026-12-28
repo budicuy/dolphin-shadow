@@ -216,7 +216,7 @@ static i32 veh_second(EXCEPTION_POINTERS *info) {
 __declspec(noinline) static void unwind_ex_landing(void) {
     /* Dipanggil lewat RtlUnwindEx dengan nilai rax = 0x12345678 dan rsp valid dari mainCRTStartup. */
     u64 captured_rax = 0;
-    __asm__ volatile("mov %0, %%rax" : "=r"(captured_rax));
+    __asm__ volatile("movq %%rax, %0" : "=r"(captured_rax));
     g_unwind_ret = captured_rax;
     if (g_unwind_ret != 0x12345678ULL) {
         fail("UNWIND_EX_RAX", 41);

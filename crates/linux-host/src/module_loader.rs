@@ -927,6 +927,7 @@ impl ModuleLoader {
     }
 
     fn rollback_failed_module(&mut self, handle: ModuleHandle) {
+        crate::crash_handler::remove_module_snapshot(handle.0);
         let _ = self.modules.remove_by_handle(handle);
         if let Some(pos) = self.images.iter().position(|img| img.handle == handle) {
             let _ = self.images.remove(pos);

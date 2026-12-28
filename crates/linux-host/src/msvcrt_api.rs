@@ -118,7 +118,11 @@ static mut STANDARD_IOB: [CrtFile; 3] = [
     },
 ];
 
-/// CrtLconv - Subset minimal `struct lconv` locale `"C"` Windows x64.
+const C_WIDE_DOT: [u16; 2] = [b'.' as u16, 0];
+const C_WIDE_EMPTY: [u16; 1] = [0];
+const CHAR_MAX: i8 = 127;
+
+/// CrtLconv - Layout lengkap `struct lconv` `msvcrt.dll` Windows x64 (`152` byte fixed-width).
 #[repr(C)]
 pub struct CrtLconv {
     /// Pemisah desimal (`"."`).
@@ -141,9 +145,45 @@ pub struct CrtLconv {
     pub positive_sign: *const u8,
     /// Tanda negatif (`""`).
     pub negative_sign: *const u8,
+    /// Digit pecahan internasional (`CHAR_MAX`).
+    pub int_frac_digits: i8,
+    /// Digit pecahan lokal (`CHAR_MAX`).
+    pub frac_digits: i8,
+    /// Posisi simbol positif (`CHAR_MAX`).
+    pub p_cs_precedes: i8,
+    /// Pemisahan spasi positif (`CHAR_MAX`).
+    pub p_sep_by_space: i8,
+    /// Posisi simbol negatif (`CHAR_MAX`).
+    pub n_cs_precedes: i8,
+    /// Pemisahan spasi negatif (`CHAR_MAX`).
+    pub n_sep_by_space: i8,
+    /// Posisi tanda positif (`CHAR_MAX`).
+    pub p_sign_posn: i8,
+    /// Posisi tanda negatif (`CHAR_MAX`).
+    pub n_sign_posn: i8,
+    /// Pemisah desimal UTF-16LE (`L"."`).
+    pub w_decimal_point: *const u16,
+    /// Pemisah ribuan UTF-16LE (`L""`).
+    pub w_thousands_sep: *const u16,
+    /// Simbol mata uang internasional UTF-16LE (`L""`).
+    pub w_int_curr_symbol: *const u16,
+    /// Simbol mata uang lokal UTF-16LE (`L""`).
+    pub w_currency_symbol: *const u16,
+    /// Pemisah desimal mata uang UTF-16LE (`L""`).
+    pub w_mon_decimal_point: *const u16,
+    /// Pemisah ribuan mata uang UTF-16LE (`L""`).
+    pub w_mon_thousands_sep: *const u16,
+    /// Tanda positif UTF-16LE (`L""`).
+    pub w_positive_sign: *const u16,
+    /// Tanda negatif UTF-16LE (`L""`).
+    pub w_negative_sign: *const u16,
 }
 
-// SAFETY: Seluruh pointer di `C_LOCALE_LCONV` menunjuk literal byte `'static` immutable.
+const _: () = assert!(core::mem::size_of::<CrtLconv>() == 152);
+const _: () = assert!(core::mem::offset_of!(CrtLconv, int_frac_digits) == 0x50);
+const _: () = assert!(core::mem::offset_of!(CrtLconv, w_decimal_point) == 0x58);
+
+// SAFETY: Seluruh pointer di `C_LOCALE_LCONV` menunjuk literal `'static` immutable.
 unsafe impl Sync for CrtLconv {}
 
 static C_LOCALE_LCONV: CrtLconv = CrtLconv {
@@ -157,6 +197,22 @@ static C_LOCALE_LCONV: CrtLconv = CrtLconv {
     mon_grouping: c"".as_ptr().cast::<u8>(),
     positive_sign: c"".as_ptr().cast::<u8>(),
     negative_sign: c"".as_ptr().cast::<u8>(),
+    int_frac_digits: CHAR_MAX,
+    frac_digits: CHAR_MAX,
+    p_cs_precedes: CHAR_MAX,
+    p_sep_by_space: CHAR_MAX,
+    n_cs_precedes: CHAR_MAX,
+    n_sep_by_space: CHAR_MAX,
+    p_sign_posn: CHAR_MAX,
+    n_sign_posn: CHAR_MAX,
+    w_decimal_point: C_WIDE_DOT.as_ptr(),
+    w_thousands_sep: C_WIDE_EMPTY.as_ptr(),
+    w_int_curr_symbol: C_WIDE_EMPTY.as_ptr(),
+    w_currency_symbol: C_WIDE_EMPTY.as_ptr(),
+    w_mon_decimal_point: C_WIDE_EMPTY.as_ptr(),
+    w_mon_thousands_sep: C_WIDE_EMPTY.as_ptr(),
+    w_positive_sign: C_WIDE_EMPTY.as_ptr(),
+    w_negative_sign: C_WIDE_EMPTY.as_ptr(),
 };
 
 fn read_c_str<'a>(ptr: *const u8) -> Option<&'a str> {
@@ -479,7 +535,7 @@ extern "win64" fn msvcrt_fread(
     if buffer.is_null() || elem_size == 0 || elem_count == 0 {
         return 0;
     }
-    let Some(fd) = lookup_open_crt_fd(stream) else {
+    let Some(fd) = lookup_open_crt_fd_any(stream) else {
         set_crt_errno(CRT_EBADF);
         return 0;
     };
@@ -494,6 +550,23 @@ extern "win64" fn msvcrt_fread(
     // SAFETY: Pemanggil Win64 menjamin `buffer` writable sepanjang `total` byte.
     let slice = unsafe { core::slice::from_raw_parts_mut(buffer, total) };
     let mut read_total = 0usize;
+    let pushed = with_active_runtime(|state| {
+        let entry = state.crt_files.iter_mut().find(|p| p.as_ptr() == stream)?;
+        // SAFETY: `entry` dimiliki oleh `state.crt_files`.
+        let file = unsafe { entry.as_mut() };
+        if file.pushback >= 0 {
+            let b = file.pushback;
+            file.pushback = -1;
+            Some(b)
+        } else {
+            None
+        }
+    })
+    .flatten();
+    if let Some(b) = pushed {
+        slice[0] = u8::try_from(b & 0xFF).unwrap_or(0);
+        read_total = 1;
+    }
     while read_total < total {
         match sys_read(fd, &mut slice[read_total..]) {
             Ok(0) => break,
@@ -518,7 +591,7 @@ extern "win64" fn msvcrt_fwrite(
     if buffer.is_null() || elem_size == 0 || elem_count == 0 {
         return 0;
     }
-    let Some(fd) = lookup_open_crt_fd(stream) else {
+    let Some(fd) = lookup_open_crt_fd_any(stream) else {
         set_crt_errno(CRT_EBADF);
         return 0;
     };
@@ -553,10 +626,14 @@ extern "win64" fn msvcrt_fflush(stream: *mut CrtFile) -> i32 {
         trace_named_call("msvcrt.dll", "fflush", 0);
         return 0;
     }
-    let Some(fd) = lookup_open_crt_fd(stream) else {
+    let Some(fd) = lookup_open_crt_fd_any(stream) else {
         set_crt_errno(CRT_EBADF);
         return -1;
     };
+    if is_standard_iob(stream).is_some() {
+        trace_named_call("msvcrt.dll", "fflush", 0);
+        return 0;
+    }
     let rc = if sys_fsync(fd).is_ok() {
         0
     } else {
@@ -974,6 +1051,14 @@ fn c_str_bytes<'a>(ptr: *const u8) -> Option<&'a [u8]> {
 }
 
 extern "win64" fn msvcrt_strtoui64(nptr: *const u8, endptr: *mut *const u8, base: i32) -> u64 {
+    if !(base == 0 || (2..=36).contains(&base)) {
+        set_crt_errno(CRT_EINVAL);
+        if !endptr.is_null() {
+            // SAFETY: `endptr` non-null dan writable.
+            unsafe { endptr.write(nptr) };
+        }
+        return 0;
+    }
     let Some(bytes) = c_str_bytes(nptr) else {
         if !endptr.is_null() {
             // SAFETY: `endptr` non-null dan writable.
@@ -997,8 +1082,38 @@ extern "win64" fn msvcrt_strtoui64(nptr: *const u8, endptr: *mut *const u8, base
 }
 
 extern "win64" fn msvcrt_strtoul(nptr: *const u8, endptr: *mut *const u8, base: i32) -> u32 {
-    let val = msvcrt_strtoui64(nptr, endptr, base);
-    u32::try_from(val).unwrap_or(u32::MAX)
+    if !(base == 0 || (2..=36).contains(&base)) {
+        set_crt_errno(CRT_EINVAL);
+        if !endptr.is_null() {
+            // SAFETY: `endptr` non-null dan writable.
+            unsafe { endptr.write(nptr) };
+        }
+        return 0;
+    }
+    let Some(bytes) = c_str_bytes(nptr) else {
+        if !endptr.is_null() {
+            // SAFETY: `endptr` non-null dan writable.
+            unsafe { endptr.write(nptr) };
+        }
+        return 0;
+    };
+    let radix = u32::try_from(base).unwrap_or(0);
+    let (val, consumed, overflow) = parse_u64_base(bytes, radix);
+    if !endptr.is_null() {
+        // SAFETY: `consumed <= bytes.len()` berada di dalam string input.
+        let end = unsafe { nptr.add(consumed) };
+        // SAFETY: `endptr` non-null dan writable.
+        unsafe { endptr.write(end) };
+    }
+    // Deteksi apakah hasil 64-bit berada di rentang u32 atau merupakan negasi 32-bit (`-1`, `-2`, ...).
+    let truncated = if overflow || (val > u64::from(u32::MAX) && val < (u64::MAX - u64::from(u32::MAX))) {
+        set_crt_errno(34);
+        u32::MAX
+    } else {
+        u32::try_from(val & 0xFFFF_FFFF).unwrap_or(u32::MAX)
+    };
+    trace_named_call("msvcrt.dll", "strtoul", u64::from(truncated));
+    truncated
 }
 
 extern "win64" fn msvcrt_fputc(ch: i32, stream: *mut CrtFile) -> i32 {
@@ -1154,6 +1269,15 @@ extern "win64" fn msvcrt_fsetpos(stream: *mut CrtFile, pos_in: *const i64) -> i3
     };
     // SAFETY: `pos_in` non-null dan readable 8 byte.
     let target = unsafe { pos_in.read() };
+    let _ = with_active_runtime(|state| {
+        if let Some(entry) = state.crt_files.iter_mut().find(|p| p.as_ptr() == stream) {
+            // SAFETY: `entry` dimiliki oleh `state.crt_files`.
+            unsafe {
+                entry.as_mut().pushback = -1;
+                entry.as_mut().pushback_w = -1;
+            }
+        }
+    });
     if sys_lseek(fd, target, SEEK_SET).is_ok() {
         0
     } else {
@@ -1247,35 +1371,173 @@ extern "win64" fn msvcrt_setvbuf(
     0
 }
 
+fn write_all_fd(fd: FileDescriptor, bytes: &[u8]) -> bool {
+    let mut off = 0usize;
+    while off < bytes.len() {
+        match sys_write(fd, &bytes[off..]) {
+            Ok(0) | Err(_) => return false,
+            Ok(n) => off = off.saturating_add(n),
+        }
+    }
+    true
+}
+
+struct FmtBytes(SmallVec<[u8; 256]>);
+
+impl core::fmt::Write for FmtBytes {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        self.0.extend_from_slice(s.as_bytes());
+        Ok(())
+    }
+}
+
+fn format_minimal_bytes(fmt: &[u8], args: &[u64]) -> SmallVec<[u8; 256]> {
+    let mut out = FmtBytes(SmallVec::<[u8; 256]>::new());
+    let mut i = 0usize;
+    let mut arg_idx = 0usize;
+    while i < fmt.len() {
+        if fmt[i] != b'%' {
+            out.0.push(fmt[i]);
+            i += 1;
+            continue;
+        }
+        i += 1;
+        if i >= fmt.len() {
+            break;
+        }
+        if fmt[i] == b'%' {
+            out.0.push(b'%');
+            i += 1;
+            continue;
+        }
+        let mut is_long_long = false;
+        while i < fmt.len() && fmt[i] == b'l' {
+            is_long_long = true;
+            i += 1;
+        }
+        if i >= fmt.len() {
+            break;
+        }
+        let spec = fmt[i];
+        i += 1;
+        let raw_arg = args.get(arg_idx).copied().unwrap_or(0);
+        arg_idx = arg_idx.saturating_add(1);
+        match spec {
+            b's' => {
+                let ptr = core::ptr::with_exposed_provenance::<u8>(
+                    usize::try_from(raw_arg).unwrap_or(0),
+                );
+                if let Some(s) = c_str_bytes(ptr) {
+                    out.0.extend_from_slice(s);
+                } else {
+                    out.0.extend_from_slice(b"(null)");
+                }
+            }
+            b'S' => {
+                let ptr = core::ptr::with_exposed_provenance::<u16>(
+                    usize::try_from(raw_arg).unwrap_or(0),
+                );
+                if let Some(s) = read_wide_c_str(ptr) {
+                    out.0.extend_from_slice(&s);
+                } else {
+                    out.0.extend_from_slice(b"(null)");
+                }
+            }
+            b'c' => {
+                out.0.push(u8::try_from(raw_arg & 0xFF).unwrap_or(0));
+            }
+            b'd' | b'i' => {
+                let signed = if is_long_long {
+                    i64::from_ne_bytes(raw_arg.to_ne_bytes())
+                } else {
+                    i64::from(i32::from_ne_bytes(
+                        u32::try_from(raw_arg & 0xFFFF_FFFF)
+                            .unwrap_or(0)
+                            .to_ne_bytes(),
+                    ))
+                };
+                let _ = core::fmt::Write::write_fmt(&mut out, format_args!("{signed}"));
+            }
+            b'u' => {
+                let val = if is_long_long {
+                    raw_arg
+                } else {
+                    raw_arg & 0xFFFF_FFFF
+                };
+                let _ = core::fmt::Write::write_fmt(&mut out, format_args!("{val}"));
+            }
+            b'x' => {
+                let val = if is_long_long {
+                    raw_arg
+                } else {
+                    raw_arg & 0xFFFF_FFFF
+                };
+                let _ = core::fmt::Write::write_fmt(&mut out, format_args!("{val:x}"));
+            }
+            b'X' => {
+                let val = if is_long_long {
+                    raw_arg
+                } else {
+                    raw_arg & 0xFFFF_FFFF
+                };
+                let _ = core::fmt::Write::write_fmt(&mut out, format_args!("{val:X}"));
+            }
+            b'p' => {
+                let _ = core::fmt::Write::write_fmt(&mut out, format_args!("0x{raw_arg:x}"));
+            }
+            _ => {
+                out.0.push(b'%');
+                out.0.push(spec);
+            }
+        }
+    }
+    out.0
+}
+
 extern "win64" fn msvcrt_vfprintf(
     stream: *mut CrtFile,
     format: *const u8,
-    _va_list: *const u64,
+    va_list: *const u64,
 ) -> i32 {
-    let Some(bytes) = c_str_bytes(format) else {
+    let Some(fmt_bytes) = c_str_bytes(format) else {
         return -1;
     };
     let Some(fd) = lookup_open_crt_fd_any(stream) else {
         return -1;
     };
-    let _ = sys_write(fd, bytes);
-    i32::try_from(bytes.len()).unwrap_or(0)
+    let mut args = [0u64; 16];
+    if !va_list.is_null() {
+        for (idx, dst) in args.iter_mut().enumerate() {
+            // SAFETY: Pemanggil Win64 menyediakan slot argumen variadik berurutan 8-byte.
+            *dst = unsafe { va_list.add(idx).read() };
+        }
+    }
+    let formatted = format_minimal_bytes(fmt_bytes, &args);
+    if !write_all_fd(fd, &formatted) {
+        return -1;
+    }
+    i32::try_from(formatted.len()).unwrap_or(0)
 }
 
 extern "win64" fn msvcrt_fwprintf(
     stream: *mut CrtFile,
     format: *const u16,
-    _a0: u64,
-    _a1: u64,
+    a0: u64,
+    a1: u64,
 ) -> i32 {
-    let Some(bytes) = read_wide_c_str(format) else {
+    let Some(fmt_utf8) = read_wide_c_str(format) else {
         return -1;
     };
     let Some(fd) = lookup_open_crt_fd_any(stream) else {
         return -1;
     };
-    let _ = sys_write(fd, &bytes);
-    i32::try_from(bytes.len()).unwrap_or(0)
+    let formatted = format_minimal_bytes(&fmt_utf8, &[a0, a1]);
+    if !write_all_fd(fd, &formatted) {
+        return -1;
+    }
+    let ok_str = core::str::from_utf8(&formatted).unwrap_or("");
+    let wide_count = ok_str.encode_utf16().count();
+    i32::try_from(wide_count).unwrap_or(0)
 }
 
 extern "win64" fn msvcrt_getenv(_name: *const u8) -> *const u8 {
@@ -1779,5 +2041,25 @@ mod tests {
             ),
             u64::MAX
         );
+        set_crt_errno(0);
+        assert_eq!(
+            msvcrt_strtoul(c"0x100000000".as_ptr().cast::<u8>(), core::ptr::null_mut(), 0),
+            u32::MAX
+        );
+        assert_eq!(CRT_ERRNO.load(Ordering::Relaxed), 34);
+        assert_eq!(
+            msvcrt_strtoul(c"-2".as_ptr().cast::<u8>(), core::ptr::null_mut(), 10),
+            u32::MAX - 1
+        );
+        set_crt_errno(0);
+        assert_eq!(
+            msvcrt_strtoul(c"10".as_ptr().cast::<u8>(), core::ptr::null_mut(), -5),
+            0
+        );
+        assert_eq!(CRT_ERRNO.load(Ordering::Relaxed), CRT_EINVAL);
+
+        let formatted = format_minimal_bytes(b"val=%d hex=0x%x %%", &[42, 0xAB]);
+        assert_eq!(formatted.as_slice(), b"val=42 hex=0xab %");
+        assert_eq!(core::mem::size_of::<CrtLconv>(), 152);
     }
 }

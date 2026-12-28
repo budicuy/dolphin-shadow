@@ -3257,6 +3257,7 @@ extern "win64" fn win64_rtl_unwind_ex(
         if fn_entry.is_null() {
             break;
         }
+        let prev_ctx = *ctx;
         let mut handler_data = 0u64;
         let mut establisher = 0u64;
         let _ = win64_rtl_virtual_unwind(
@@ -3269,7 +3270,12 @@ extern "win64" fn win64_rtl_unwind_ex(
             core::ptr::from_mut(&mut establisher),
             core::ptr::null_mut(),
         );
+        // Hentikan segera jika unwind gagal / tidak membuat progres.
+        if ctx.rip == prev_ctx.rip && ctx.rsp == prev_ctx.rsp {
+            break;
+        }
         if target_frame != 0 && establisher >= target_frame {
+            *ctx = prev_ctx;
             break;
         }
     }
@@ -3385,7 +3391,26 @@ extern "win64" fn win64_raise_exception(
     //   rsp + 0x510         stack pointer pemanggil guest (rsp)
     core::arch::naked_asm!(
         "sub rsp, 0x508",
+        // Simpan register argumen dan scratch sementara agar `rep stosq` men-nol-kan penuh 1232B.
+        "mov [rsp + 0x00], rcx",
+        "mov [rsp + 0x08], rdx",
+        "mov [rsp + 0x10], r8",
+        "mov [rsp + 0x18], r9",
+        "mov [rsp + 0x20], rax",
+        "mov [rsp + 0x28], rdi",
+        "lea rdi, [rsp + 0x30]",
+        "xor eax, eax",
+        "mov ecx, 154",
+        "cld",
+        "rep stosq",
+        "mov rcx, [rsp + 0x00]",
+        "mov rdx, [rsp + 0x08]",
+        "mov r8,  [rsp + 0x10]",
+        "mov r9,  [rsp + 0x18]",
+        "mov rax, [rsp + 0x20]",
+        "mov rdi, [rsp + 0x28]",
         "mov dword ptr [rsp + 0x30 + 0x30], {ctx_full}",
+        "stmxcsr [rsp + 0x30 + 0x34]",
         "mov [rsp + 0x30 + 0x78], rax",
         "mov [rsp + 0x30 + 0x80], rcx",
         "mov [rsp + 0x30 + 0x88], rdx",
@@ -3408,6 +3433,22 @@ extern "win64" fn win64_raise_exception(
         "pushfq",
         "pop rax",
         "mov dword ptr [rsp + 0x30 + 0x44], eax",
+        "movdqu [rsp + 0x30 + 0x1A0], xmm0",
+        "movdqu [rsp + 0x30 + 0x1B0], xmm1",
+        "movdqu [rsp + 0x30 + 0x1C0], xmm2",
+        "movdqu [rsp + 0x30 + 0x1D0], xmm3",
+        "movdqu [rsp + 0x30 + 0x1E0], xmm4",
+        "movdqu [rsp + 0x30 + 0x1F0], xmm5",
+        "movdqu [rsp + 0x30 + 0x200], xmm6",
+        "movdqu [rsp + 0x30 + 0x210], xmm7",
+        "movdqu [rsp + 0x30 + 0x220], xmm8",
+        "movdqu [rsp + 0x30 + 0x230], xmm9",
+        "movdqu [rsp + 0x30 + 0x240], xmm10",
+        "movdqu [rsp + 0x30 + 0x250], xmm11",
+        "movdqu [rsp + 0x30 + 0x260], xmm12",
+        "movdqu [rsp + 0x30 + 0x270], xmm13",
+        "movdqu [rsp + 0x30 + 0x280], xmm14",
+        "movdqu [rsp + 0x30 + 0x290], xmm15",
         "lea rax, [rsp + 0x30]",
         "mov [rsp + 0x20], rax",
         "call {impl_fn}",
@@ -3707,11 +3748,22 @@ extern "win64" fn win64_is_dbcs_lead_byte_ex(_code_page: u32, _test_char: u8) ->
 }
 
 extern "win64" fn win64_local_free(ptr: *mut u8) -> *mut u8 {
-    if !ptr.is_null() {
-        let _ = win64_heap_free(0, 0, ptr);
+    if ptr.is_null() {
+        trace_named_call("kernel32.dll", "LocalFree", 0);
+        return core::ptr::null_mut();
     }
-    trace_named_call("kernel32.dll", "LocalFree", 0);
-    core::ptr::null_mut()
+    let ok = win64_heap_free(Handle::PROCESS_HEAP_HANDLE.0, 0, ptr);
+    let ret = if ok != 0 {
+        core::ptr::null_mut()
+    } else {
+        ptr
+    };
+    trace_named_call(
+        "kernel32.dll",
+        "LocalFree",
+        u64::try_from(ret.addr()).unwrap_or(0),
+    );
+    ret
 }
 
 extern "win64" fn win64_process_id_to_session_id(_pid: u32, session_id_out: *mut u32) -> i32 {
@@ -4129,5 +4181,12 @@ mod tests {
             CriticalSectionLayout::leave(&mut cs);
         }
         assert!(win64_local_free(core::ptr::null_mut()).is_null());
+
+        let state = make_test_state();
+        let lock = FutexLock::new(state);
+        let _guard = ActiveRuntimeGuard::install(&lock);
+        let block = win64_heap_alloc(Handle::PROCESS_HEAP_HANDLE.0, 0, 64);
+        assert!(!block.is_null());
+        assert!(win64_local_free(block).is_null());
     }
 }
