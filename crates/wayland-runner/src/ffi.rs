@@ -28,6 +28,7 @@ unsafe extern "C" {
     ) -> c_int;
     fn pthread_join(thread: PthreadT, retval: *mut *mut c_void) -> c_int;
     fn pthread_exit(retval: *mut c_void) -> !;
+    #[cfg(test)]
     fn pthread_self() -> PthreadT;
 }
 
@@ -146,6 +147,7 @@ pub fn pthread_exit_now() -> ! {
 ///
 /// # Safety
 /// Aman dipanggil pada thread mana pun yang memiliki TCB glibc valid.
+#[cfg(test)]
 pub unsafe fn pthread_self_raw() -> PthreadT {
     // SAFETY: `pthread_self` selalu aman dipanggil di thread yang diinisialisasi glibc.
     unsafe { pthread_self() }
