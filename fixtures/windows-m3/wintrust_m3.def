@@ -1,0 +1,7 @@
+LIBRARY wintrust.dll
+EXPORTS
+    CryptCATAdminAcquireContext
+    CryptCATAdminEnumCatalogFromHash
+    CryptCATCatalogInfoFromContext
+    CryptCATAdminReleaseCatalogContext
+    CryptCATAdminReleaseContext

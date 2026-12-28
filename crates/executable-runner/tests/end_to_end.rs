@@ -612,3 +612,54 @@ fn wave_three_a_prefix_parent_and_child_process_fixture_passes_e2e() {
     assert!(pfx_dir.join("dxvk_cache").is_dir());
     let _ = std::fs::remove_dir_all(&pfx_dir);
 }
+
+#[test]
+fn wave_three_b_net_wintrust_msgloop_and_wasapi_fixture_passes_e2e() {
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let wayland_bin = repo_root.join("target/release/win64-wayland-runner");
+    let test_exe = repo_root.join("fixtures/windows-m3/build/wave3b_net_win_audio_test.exe");
+    if !wayland_bin.is_file() || !test_exe.is_file() {
+        return;
+    }
+    let out = match Command::new(&wayland_bin)
+        .args(["run", "--block-first-net-req", "--stub-wintrust"])
+        .arg(&test_exe)
+        .output()
+    {
+        Ok(o) => o,
+        Err(err) => panic!("failed to run wave3b fixture: {err}"),
+    };
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(stdout.contains("NET_GATE_BLOCKED=1"), "stdout:\n{stdout}");
+    assert!(
+        stdout.contains("PASS: wave3b-complete"),
+        "stdout:\n{stdout}"
+    );
+}
+
+#[test]
+fn wave_three_b_wintrust_disabled_rejects_catalog_stub() {
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let wayland_bin = repo_root.join("target/release/win64-wayland-runner");
+    let test_exe = repo_root.join("fixtures/windows-m3/build/wave3b_net_win_audio_test.exe");
+    if !wayland_bin.is_file() || !test_exe.is_file() {
+        return;
+    }
+    let out = match Command::new(&wayland_bin)
+        .args(["run", "--block-first-net-req"])
+        .arg(&test_exe)
+        .output()
+    {
+        Ok(o) => o,
+        Err(err) => panic!("failed to run wave3b fixture without stub-wintrust: {err}"),
+    };
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(30), "stdout:\n{stdout}");
+    assert!(stdout.contains("WINTRUST_DISABLED"), "stdout:\n{stdout}");
+}

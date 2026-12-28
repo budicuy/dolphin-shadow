@@ -1,0 +1,6 @@
+LIBRARY crypt32.dll
+EXPORTS
+    CertOpenSystemStoreW
+    CertEnumCertificatesInStore
+    CertFreeCertificateContext
+    CertCloseStore

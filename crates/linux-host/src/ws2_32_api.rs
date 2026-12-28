@@ -800,19 +800,23 @@ extern "win64" fn ws2_getaddrinfo(
     let Ok(addrs) = resolver.resolve(node_s, svc_s) else {
         return 11001;
     };
-    let Some(first) = addrs.first() else {
+    let Some(chosen) = addrs
+        .iter()
+        .find(|r| matches!(r, DnsAddressRecord::Ipv4 { .. }))
+        .or_else(|| addrs.first())
+    else {
         return 11001;
     };
-    // Alokasikan satu struct `ADDRINFOA` (48 byte) + `sockaddr_in` (16 byte).
+    // Alokasikan satu struct `ADDRINFOA` (48 byte) + `sockaddr_in`/`sockaddr_in6` (maks 28 byte).
     let block = crate::win64_api::win64_heap_alloc(
         windows_runtime::nt_types::Handle::PROCESS_HEAP_HANDLE.0,
         8,
-        64,
+        80,
     );
     if block.is_null() {
         return 8;
     }
-    let (family, sock_addr_ptr, sock_len) = match *first {
+    let (family, sock_addr_ptr, sock_len) = match *chosen {
         DnsAddressRecord::Ipv4 { addr, port_be } => {
             let sa = SockAddrIn {
                 sin_family: AF_INET,
@@ -820,7 +824,7 @@ extern "win64" fn ws2_getaddrinfo(
                 sin_addr: addr,
                 sin_zero: [0; 8],
             };
-            // SAFETY: `block` memiliki kapasitas 64 byte; sockaddr berada di offset 48.
+            // SAFETY: `block` memiliki kapasitas 80 byte; sockaddr berada di offset 48.
             unsafe {
                 core::ptr::copy_nonoverlapping(
                     core::ptr::from_ref(&sa).cast::<u8>(),
@@ -830,8 +834,15 @@ extern "win64" fn ws2_getaddrinfo(
                 (2i32, block.add(48), 16u64)
             }
         }
-        DnsAddressRecord::Ipv6 { .. } => {
-            return 11001;
+        DnsAddressRecord::Ipv6 { addr, port_be } => {
+            // SAFETY: `block` memiliki kapasitas 80 byte (`48 + 28 = 76 <= 80`).
+            unsafe {
+                let sa6 = block.add(48);
+                sa6.cast::<u16>().write_unaligned(23); // AF_INET6 Windows
+                sa6.add(2).cast::<u16>().write_unaligned(port_be);
+                core::ptr::copy_nonoverlapping(addr.as_ptr(), sa6.add(8), 16);
+                (23i32, sa6, 28u64)
+            }
         }
     };
     // SAFETY: Tata letak `ADDRINFOA` x64: family@4, socktype@8, proto@12, addrlen@16, addr@32, next@40.

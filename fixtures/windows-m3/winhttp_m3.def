@@ -1,0 +1,4 @@
+LIBRARY winhttp.dll
+EXPORTS
+    WinHttpOpen
+    WinHttpCloseHandle

@@ -167,9 +167,140 @@ extern "win64" fn crypt32_add_encoded_cert(
     1
 }
 
+/// CertContextLayout - Layout ABI `CERT_CONTEXT` Windows x64 (40 byte fixed-width).
+#[repr(C)]
+pub struct CertContextLayout {
+    /// Tipe encoding sertifikat (`X509_ASN_ENCODING = 1`).
+    pub dw_cert_encoding_type: u32,
+    /// Padding penyelarasan 64-bit.
+    pub padding0: u32,
+    /// Pointer ke byte DER sertifikat.
+    pub pb_cert_encoded: *const u8,
+    /// Ukuran byte DER sertifikat.
+    pub cb_cert_encoded: u32,
+    /// Padding penyelarasan 64-bit.
+    pub padding1: u32,
+    /// Pointer `CERT_INFO` (opsional, nol jika belum didekode).
+    pub p_cert_info: *mut u8,
+    /// Handle store pemilik sertifikat.
+    pub h_cert_store: u64,
+}
+
+const _: () = assert!(core::mem::size_of::<CertContextLayout>() == 40);
+const _: () = assert!(core::mem::offset_of!(CertContextLayout, pb_cert_encoded) == 8);
+const _: () = assert!(core::mem::offset_of!(CertContextLayout, cb_cert_encoded) == 16);
+const _: () = assert!(core::mem::offset_of!(CertContextLayout, h_cert_store) == 32);
+
+struct CertContextAlloc {
+    ctx: CertContextLayout,
+    index: usize,
+    refs: u32,
+}
+
+// SAFETY: Akses `CertContextAlloc` selalu diserialisasi oleh `CERT_CONTEXTS` (`FutexLock`),
+// dan `pb_cert_encoded` menunjuk buffer DER immutable yang disimpan hingga `CertCloseStore`.
+unsafe impl Send for CertContextAlloc {}
+
+struct CertContextPtr(core::ptr::NonNull<CertContextAlloc>);
+
+// SAFETY: Pointer dimiliki eksklusif oleh `CERT_CONTEXTS` (`FutexLock`) dan dibebaskan via `Box::from_raw`.
+unsafe impl Send for CertContextPtr {}
+
+static CERT_CONTEXTS: FutexLock<Vec<CertContextPtr>> = FutexLock::new(Vec::new());
+
+extern "win64" fn crypt32_enum_certs_in_store(
+    store: u64,
+    prev: *const CertContextLayout,
+) -> *const CertContextLayout {
+    let next_idx = if prev.is_null() {
+        0usize
+    } else {
+        let ctxs = CERT_CONTEXTS.lock();
+        let found_idx = ctxs.iter().find_map(|p| {
+            // SAFETY: `p.0` valid selama tersimpan di `CERT_CONTEXTS`.
+            let entry = unsafe { p.0.as_ref() };
+            core::ptr::addr_eq(&entry.ctx, prev).then_some(entry.index)
+        });
+        let Some(idx) = found_idx else {
+            return core::ptr::null();
+        };
+        idx.saturating_add(1)
+    };
+    let (der_ptr, der_len) = {
+        let stores = CERT_STORES.lock();
+        let Some(st) = stores.iter().find(|s| s.handle == store) else {
+            return core::ptr::null();
+        };
+        let Some(cert) = st.certs.get(next_idx) else {
+            return core::ptr::null();
+        };
+        (cert.as_ptr(), u32::try_from(cert.len()).unwrap_or(0))
+    };
+    let raw = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(CertContextAlloc {
+        ctx: CertContextLayout {
+            dw_cert_encoding_type: 1, // X509_ASN_ENCODING
+            padding0: 0,
+            pb_cert_encoded: der_ptr,
+            cb_cert_encoded: der_len,
+            padding1: 0,
+            p_cert_info: core::ptr::null_mut(),
+            h_cert_store: store,
+        },
+        index: next_idx,
+        refs: 1,
+    }));
+    let Some(nn) = core::ptr::NonNull::new(raw) else {
+        return core::ptr::null();
+    };
+    // SAFETY: `nn` baru dialokasikan dari `Box::into_raw` dan tetap stabil di heap.
+    let out_ptr: *const CertContextLayout = unsafe { &raw const (*nn.as_ptr()).ctx };
+    CERT_CONTEXTS.lock().push(CertContextPtr(nn));
+    out_ptr
+}
+
+extern "win64" fn crypt32_dup_cert_ctx(ctx: *const CertContextLayout) -> *const CertContextLayout {
+    if ctx.is_null() {
+        return core::ptr::null();
+    }
+    let mut ctxs = CERT_CONTEXTS.lock();
+    for slot in ctxs.iter_mut() {
+        // SAFETY: `slot.0` valid selama tersimpan di `CERT_CONTEXTS`.
+        let entry = unsafe { slot.0.as_mut() };
+        if core::ptr::addr_eq(&entry.ctx, ctx) {
+            entry.refs = entry.refs.saturating_add(1);
+            return ctx;
+        }
+    }
+    core::ptr::null()
+}
+
+extern "win64" fn crypt32_free_cert_ctx(ctx: *const CertContextLayout) -> i32 {
+    if ctx.is_null() {
+        return 1;
+    }
+    let mut ctxs = CERT_CONTEXTS.lock();
+    let pos_opt = ctxs.iter().position(|slot| {
+        // SAFETY: `slot.0` valid selama tersimpan di `CERT_CONTEXTS`.
+        let entry = unsafe { slot.0.as_ref() };
+        core::ptr::addr_eq(&entry.ctx, ctx)
+    });
+    if let Some(pos) = pos_opt {
+        // SAFETY: `ctxs[pos].0` valid dan dimiliki eksklusif di bawah lock.
+        let entry = unsafe { ctxs[pos].0.as_mut() };
+        if entry.refs <= 1 {
+            let removed = ctxs.swap_remove(pos);
+            // SAFETY: `removed.0` berasal dari `Box::into_raw` dan refcount mencapai 0.
+            unsafe { drop(alloc::boxed::Box::from_raw(removed.0.as_ptr())) };
+        } else {
+            entry.refs -= 1;
+        }
+    }
+    1
+}
+
 extern "win64" fn crypt32_get_cert_chain(
     _engine: u64,
-    _ctx: u64,
+    ctx: *const CertContextLayout,
     _time: u64,
     _additional: u64,
     _para: u64,
@@ -177,19 +308,52 @@ extern "win64" fn crypt32_get_cert_chain(
     _res: u64,
     chain_out: *mut u64,
 ) -> i32 {
-    let _ = &CRYPTO_VERIFIER;
+    let verified = if !ctx.is_null() {
+        // SAFETY: `ctx` menunjuk `CertContextLayout` valid yang dihasilkan store.
+        let (pb, cb) = unsafe { ((*ctx).pb_cert_encoded, (*ctx).cb_cert_encoded) };
+        if !pb.is_null() && cb > 0 {
+            let len = usize::try_from(cb).unwrap_or(0);
+            // SAFETY: `pb` valid sepanjang `len` byte.
+            let leaf = unsafe { core::slice::from_raw_parts(pb, len) };
+            let verifier = *CRYPTO_VERIFIER.lock();
+            if let Some(v) = verifier {
+                let roots = load_system_ca_der_certs();
+                v.verify_der_chain(leaf, &roots)
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    } else {
+        false
+    };
     if !chain_out.is_null() {
         // SAFETY: `chain_out` non-null writable 8 byte.
-        unsafe { chain_out.write(0) };
+        unsafe { chain_out.write(u64::from(verified)) };
     }
-    0
+    i32::from(verified)
 }
 
-define_traced_stub!(c32_stub_dup, "crypt32.dll", "CertDuplicateCertificateContext", StubReturnKind::Zero);
-define_traced_stub!(c32_stub_enum, "crypt32.dll", "CertEnumCertificatesInStore", StubReturnKind::Zero);
+extern "win64" fn crypt32_verify_chain_policy(
+    _policy_oid: u64,
+    chain_ctx: u64,
+    _para: u64,
+    status_out: *mut u8,
+) -> i32 {
+    let ok = chain_ctx != 0;
+    if !status_out.is_null() {
+        // SAFETY: `CERT_CHAIN_POLICY_STATUS` berukuran minimal 16 byte (`cbSize`, `dwError`).
+        unsafe {
+            let err_code: u32 = if ok { 0 } else { 0x800B_0109 }; // CERT_E_UNTRUSTEDROOT
+            status_out.add(4).cast::<u32>().write_unaligned(err_code);
+        }
+    }
+    1
+}
+
 define_traced_stub!(c32_stub_find, "crypt32.dll", "CertFindCertificateInStore", StubReturnKind::Zero);
 define_traced_stub!(c32_stub_free_chain, "crypt32.dll", "CertFreeCertificateChain", StubReturnKind::Zero);
-define_traced_stub!(c32_stub_free_ctx, "crypt32.dll", "CertFreeCertificateContext", StubReturnKind::One);
 define_traced_stub!(c32_stub_prop, "crypt32.dll", "CertGetCertificateContextProperty", StubReturnKind::Zero);
 define_traced_stub!(c32_stub_eku, "crypt32.dll", "CertGetEnhancedKeyUsage", StubReturnKind::Zero);
 define_traced_stub!(c32_stub_iku, "crypt32.dll", "CertGetIntendedKeyUsage", StubReturnKind::Zero);
@@ -197,7 +361,6 @@ define_traced_stub!(c32_stub_name_a, "crypt32.dll", "CertGetNameStringA", StubRe
 define_traced_stub!(c32_stub_name_w, "crypt32.dll", "CertGetNameStringW", StubReturnKind::Zero);
 define_traced_stub!(c32_stub_subj, "crypt32.dll", "CertGetSubjectCertificateFromStore", StubReturnKind::Zero);
 define_traced_stub!(c32_stub_name_str, "crypt32.dll", "CertNameToStrW", StubReturnKind::Zero);
-define_traced_stub!(c32_stub_verify_policy, "crypt32.dll", "CertVerifyCertificateChainPolicy", StubReturnKind::Zero);
 define_traced_stub!(c32_stub_decode, "crypt32.dll", "CryptDecodeObject", StubReturnKind::Zero);
 define_traced_stub!(c32_stub_msg_close, "crypt32.dll", "CryptMsgClose", StubReturnKind::One);
 define_traced_stub!(c32_stub_msg_param, "crypt32.dll", "CryptMsgGetParam", StubReturnKind::Zero);
@@ -216,11 +379,11 @@ pub fn resolve_crypt32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress
         "CertCloseStore" => (crypt32_close_store as *const ()).addr(),
         "CertAddEncodedCertificateToStore" => (crypt32_add_encoded_cert as *const ()).addr(),
         "CertGetCertificateChain" => (crypt32_get_cert_chain as *const ()).addr(),
-        "CertDuplicateCertificateContext" => (c32_stub_dup as *const ()).addr(),
-        "CertEnumCertificatesInStore" => (c32_stub_enum as *const ()).addr(),
+        "CertDuplicateCertificateContext" => (crypt32_dup_cert_ctx as *const ()).addr(),
+        "CertEnumCertificatesInStore" => (crypt32_enum_certs_in_store as *const ()).addr(),
         "CertFindCertificateInStore" => (c32_stub_find as *const ()).addr(),
         "CertFreeCertificateChain" => (c32_stub_free_chain as *const ()).addr(),
-        "CertFreeCertificateContext" => (c32_stub_free_ctx as *const ()).addr(),
+        "CertFreeCertificateContext" => (crypt32_free_cert_ctx as *const ()).addr(),
         "CertGetCertificateContextProperty" => (c32_stub_prop as *const ()).addr(),
         "CertGetEnhancedKeyUsage" => (c32_stub_eku as *const ()).addr(),
         "CertGetIntendedKeyUsage" => (c32_stub_iku as *const ()).addr(),
@@ -228,7 +391,7 @@ pub fn resolve_crypt32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress
         "CertGetNameStringW" => (c32_stub_name_w as *const ()).addr(),
         "CertGetSubjectCertificateFromStore" => (c32_stub_subj as *const ()).addr(),
         "CertNameToStrW" => (c32_stub_name_str as *const ()).addr(),
-        "CertVerifyCertificateChainPolicy" => (c32_stub_verify_policy as *const ()).addr(),
+        "CertVerifyCertificateChainPolicy" => (crypt32_verify_chain_policy as *const ()).addr(),
         "CryptDecodeObject" => (c32_stub_decode as *const ()).addr(),
         "CryptMsgClose" => (c32_stub_msg_close as *const ()).addr(),
         "CryptMsgGetParam" => (c32_stub_msg_param as *const ()).addr(),
