@@ -65,6 +65,20 @@ struct LoadedImageData {
     is_dll: bool,
     exports: SmallVec<[CachedExport; 32]>,
     tls_callbacks: SmallVec<[VirtualAddress; 8]>,
+    tls_slot: Option<u32>,
+    tls_template: Vec<u8>,
+    tls_zero_fill: usize,
+}
+
+/// StaticTlsTemplate - Snapshot template Static TLS satu modul untuk diinisialisasi di thread baru.
+#[derive(Clone, Debug)]
+pub struct StaticTlsTemplate {
+    /// Indeks slot `gs:[0x58][slot]`.
+    pub slot: u32,
+    /// Byte template awal dari berkas PE32+.
+    pub data: Vec<u8>,
+    /// Jumlah byte nol tambahan setelah `data`.
+    pub zero_fill: usize,
 }
 
 impl Drop for LoadedImageData {
@@ -284,6 +298,13 @@ fn cache_exports(executable: &PortableExecutable<'_>) -> Result<SmallVec<[Cached
     Ok(cached)
 }
 
+struct StaticTlsSetup {
+    slot: u32,
+    callbacks: SmallVec<[VirtualAddress; 8]>,
+    template: Vec<u8>,
+    zero_fill: usize,
+}
+
 fn setup_static_tls(
     executable: &PortableExecutable<'_>,
     tls_dir: &TlsDirectory64,
@@ -293,7 +314,7 @@ fn setup_static_tls(
     image_size: usize,
     next_tls_slot: &mut u32,
     thread_context: &mut ThreadContext,
-) -> Result<(u32, SmallVec<[VirtualAddress; 8]>), HostError> {
+) -> Result<StaticTlsSetup, HostError> {
     let slot = *next_tls_slot;
     if usize::try_from(slot).unwrap_or(MAX_STATIC_TLS_SLOTS) >= MAX_STATIC_TLS_SLOTS {
         return Err(HostError::IoError("static TLS slots exhausted"));
@@ -375,7 +396,12 @@ fn setup_static_tls(
         }
     }
 
-    Ok((slot, callbacks))
+    Ok(StaticTlsSetup {
+        slot,
+        callbacks,
+        template: template_buf,
+        zero_fill,
+    })
 }
 
 /// PendingModuleCallback - Aksi TLS callback / `DllMain` yang wajib dieksekusi di luar borrow `RuntimeState`.
@@ -542,6 +568,63 @@ impl ModuleLoader {
     /// Jalur resmi yang dipakai `kernel32.dll`, `msvcrt.dll`, dan nantinya `vulkan-1.dll` (M2).
     pub fn builtins_mut(&mut self) -> &mut BuiltinModuleRegistry {
         &mut self.builtins
+    }
+
+    /// snapshot_tls_templates - Mengambil salinan seluruh template Static TLS modul aktif.
+    ///
+    /// # Returns
+    /// `Vec<StaticTlsTemplate>` siap dimaterialisasi ke `ThreadContext` thread baru.
+    ///
+    /// # Context
+    /// Dipanggil di dalam lock singkat `FutexLock<SharedRuntimeState>` sebelum `clone`.
+    pub fn snapshot_tls_templates(&self) -> Vec<StaticTlsTemplate> {
+        let mut templates = Vec::new();
+        for img in &self.images {
+            if let Some(slot) = img.tls_slot {
+                templates.push(StaticTlsTemplate {
+                    slot,
+                    data: img.tls_template.clone(),
+                    zero_fill: img.tls_zero_fill,
+                });
+            }
+        }
+        templates
+    }
+
+    /// take_thread_callbacks - Mengambil daftar callback `THREAD_ATTACH`/`THREAD_DETACH` modul aktif.
+    ///
+    /// # Parameters
+    /// - `reason`: `DllCallReason::ThreadAttach` atau `DllCallReason::ThreadDetach`.
+    ///
+    /// # Returns
+    /// `SmallVec<[PendingModuleCallback; 16]>` siap dijalankan di luar lock.
+    ///
+    /// # Context
+    /// Modul `ThreadDetach` dikembalikan dalam urutan terbalik sesuai konvensi loader Windows.
+    pub fn take_thread_callbacks(
+        &self,
+        reason: DllCallReason,
+    ) -> SmallVec<[PendingModuleCallback; 16]> {
+        let mut pending = SmallVec::new();
+        let iter_order: SmallVec<[ModuleHandle; 16]> = match reason {
+            DllCallReason::ThreadDetach => self.modules.detach_order_reversed().into_iter().collect(),
+            _ => self.images.iter().map(|img| img.handle).collect(),
+        };
+        for handle in iter_order {
+            if let Some(img) = self.images.iter().find(|img| img.handle == handle) {
+                if !img.is_dll && img.tls_callbacks.is_empty() {
+                    continue;
+                }
+                pending.push(PendingModuleCallback {
+                    handle: img.handle,
+                    entry_rva: img.entry_point_rva,
+                    tls_callbacks: img.tls_callbacks.clone(),
+                    reason,
+                    invoke_dll_main: img.is_dll,
+                });
+            }
+        }
+        pending
     }
 
     /// modules - Mengembalikan referensi immutable ke `ModuleTable`.
@@ -786,7 +869,7 @@ impl ModuleLoader {
         };
         let handle = ModuleHandle(actual_base.as_u64());
 
-        let (tls_slot_index, tls_callbacks) = match tls_dir {
+        let (tls_slot_index, tls_callbacks, tls_template, tls_zero_fill) = match tls_dir {
             Some(ref dir) => match setup_static_tls(
                 &executable,
                 dir,
@@ -797,13 +880,18 @@ impl ModuleLoader {
                 &mut self.next_tls_slot,
                 thread_context,
             ) {
-                Ok((slot, cbs)) => (Some(slot), cbs),
+                Ok(setup) => (
+                    Some(setup.slot),
+                    setup.callbacks,
+                    setup.template,
+                    setup.zero_fill,
+                ),
                 Err(err) => {
                     let _ = sys_munmap(base, mapped_len);
                     return Err(err);
                 }
             },
-            None => (None, SmallVec::new()),
+            None => (None, SmallVec::new(), Vec::new(), 0),
         };
 
         let mut win_path = SmallVec::<[u8; 64]>::new();
@@ -832,6 +920,9 @@ impl ModuleLoader {
             is_dll,
             exports: cached_exports,
             tls_callbacks: tls_callbacks.clone(),
+            tls_slot: tls_slot_index,
+            tls_template,
+            tls_zero_fill,
         });
 
         // Muat setiap DLL unik tepat SEKALI agar `ref_count` tidak membengkak per simbol.
@@ -1200,6 +1291,9 @@ mod tests {
             is_dll: true,
             exports,
             tls_callbacks: SmallVec::new(),
+            tls_slot: None,
+            tls_template: Vec::new(),
+            tls_zero_fill: 0,
         });
         loader.modules.insert(ModuleEntry {
             handle,

@@ -12,6 +12,7 @@ pub mod ntsync_device;
 pub mod sync_primitives;
 pub mod syscall;
 pub mod thread_context;
+pub mod thread_manager;
 pub mod trap_thunk;
 pub mod win64_api;
 
@@ -27,6 +28,7 @@ pub use sync_primitives::{
     SrwLockLayout,
 };
 pub use syscall::{Errno, FileDescriptor};
+pub use thread_manager::{GuestThreadStart, STILL_ACTIVE, ThreadControlBlock, ThreadManager};
 
 /// HostError - Kesalahan pada lapisan host Linux x86-64.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

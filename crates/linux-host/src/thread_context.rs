@@ -2,6 +2,7 @@
 //! Thread Environment Block (TEB), Process Environment Block (PEB), `ARCH_SET_GS`, dan TLS 64-slot.
 
 use core::alloc::{GlobalAlloc, Layout};
+use core::arch::asm;
 use core::num::NonZeroUsize;
 use core::ptr::NonNull;
 use windows_runtime::MAX_STATIC_TLS_SLOTS;
@@ -103,11 +104,23 @@ const _: () = assert!(core::mem::offset_of!(ThreadEnvironmentBlock, stack_limit)
 const _: () = assert!(core::mem::offset_of!(ThreadEnvironmentBlock, self_pointer) == 0x30);
 const _: () = assert!(core::mem::offset_of!(ThreadEnvironmentBlock, process_id) == 0x40);
 const _: () = assert!(core::mem::offset_of!(ThreadEnvironmentBlock, thread_id) == 0x48);
+const _: () = assert!(
+    core::mem::offset_of!(ThreadEnvironmentBlock, thread_local_storage_pointer) == 0x58
+);
 const _: () =
     assert!(core::mem::offset_of!(ThreadEnvironmentBlock, process_environment_block) == 0x60);
 const _: () = assert!(core::mem::offset_of!(ThreadEnvironmentBlock, last_error_value) == 0x68);
 const _: () = assert!(core::mem::offset_of!(ThreadEnvironmentBlock, tls_slots) == 0x1480);
 const _: () = assert!(core::mem::size_of::<ThreadEnvironmentBlock>() == 0x1680);
+
+/// HostTebPage - Pembungkus halaman TEB dengan tail pointer host di luar layout ABI Windows.
+#[repr(C)]
+struct HostTebPage {
+    teb: ThreadEnvironmentBlock,
+    host_context_ptr: *mut ThreadContext,
+}
+
+const _: () = assert!(core::mem::size_of::<HostTebPage>() <= TEB_PAGE_SIZE);
 
 /// ThreadContext - Kepemilikan memori `TEB`/`PEB`, status `GS`, Static TLS `gs:[0x58]`, TLS, dan FLS.
 pub struct ThreadContext {
@@ -119,6 +132,8 @@ pub struct ThreadContext {
     tls_ptrs: [*mut u8; TLS_SLOT_COUNT],
     fls_slots: [FlsSlot; FLS_SLOT_COUNT],
     gs_installed: bool,
+    owns_peb: bool,
+    control_block_ptr: *mut u8,
 }
 
 impl ThreadContext {
@@ -235,7 +250,138 @@ impl ThreadContext {
                 callback: None,
             }; FLS_SLOT_COUNT],
             gs_installed: false,
+            owns_peb: true,
+            control_block_ptr: core::ptr::null_mut(),
         })
+    }
+
+    /// set_host_context_ptr - Menyimpan pointer `ThreadContext` pada tail `HostTebPage`.
+    ///
+    /// # Parameters
+    /// - `ctx_ptr`: Pointer valid ke `ThreadContext` aktif yang hidup selama `GS` terpasang.
+    ///
+    /// # Context
+    /// Memungkinkan `current_thread_context()` membaca konteks per-thread melalui `gs:[0x30]`.
+    pub fn set_host_context_ptr(&mut self, ctx_ptr: *mut Self) {
+        // SAFETY: `teb_mapping` berukuran `TEB_PAGE_SIZE >= size_of::<HostTebPage>()`.
+        unsafe {
+            let page = self.teb_mapping.cast::<HostTebPage>().as_ptr();
+            (*page).host_context_ptr = ctx_ptr;
+        }
+    }
+
+    /// clear_host_context_ptr - Mengosongkan pointer `ThreadContext` pada tail `HostTebPage`.
+    ///
+    /// # Context
+    /// Dipanggil saat teardown agar `gs:[0x30]` tidak lagi menunjuk konteks yang sudah di-drop.
+    pub fn clear_host_context_ptr(&mut self) {
+        // SAFETY: `teb_mapping` berukuran `TEB_PAGE_SIZE >= size_of::<HostTebPage>()`.
+        unsafe {
+            let page = self.teb_mapping.cast::<HostTebPage>().as_ptr();
+            (*page).host_context_ptr = core::ptr::null_mut();
+        }
+    }
+
+    /// current_thread_context - Membaca pointer `ThreadContext` thread aktif dari `gs:[0x30]`.
+    ///
+    /// # Returns
+    /// `Some(*mut ThreadContext)` bila tail `HostTebPage` non-null.
+    ///
+    /// # Safety
+    /// Pemanggil wajib memastikan register segmen `GS` thread aktif sudah terpasang lewat `install_gs()`.
+    ///
+    /// # Context
+    /// Operasi lock-free murni; dipakai agar `Tls*`, `Fls*`, dan `GetLastError` terisolasi per thread.
+    pub unsafe fn current_thread_context() -> Option<*mut Self> {
+        let teb_addr: usize;
+        // SAFETY: Kontrak fungsi menjamin `GS` menunjuk `HostTebPage` valid; offset `0x30` adalah `self_pointer`.
+        unsafe {
+            asm!(
+                "mov {}, gs:[0x30]",
+                out(reg) teb_addr,
+                options(nomem, nostack, preserves_flags),
+            );
+        }
+        if teb_addr == 0 {
+            return None;
+        }
+        let page_ptr = core::ptr::with_exposed_provenance::<HostTebPage>(teb_addr);
+        // SAFETY: `teb_addr` berasal dari `self_pointer` `HostTebPage` milik thread aktif.
+        let ctx_ptr = unsafe { (*page_ptr).host_context_ptr };
+        if ctx_ptr.is_null() {
+            None
+        } else {
+            Some(ctx_ptr)
+        }
+    }
+
+    /// set_control_block_ptr - Mengaitkan `ThreadControlBlock` mentah dengan konteks thread ini.
+    ///
+    /// # Parameters
+    /// - `ptr`: Pointer opaque ke `ThreadControlBlock`.
+    ///
+    /// # Context
+    /// Dipakai oleh `ExitThread` untuk men-set `exit_code` dan membangunkan `done_event`.
+    pub fn set_control_block_ptr(&mut self, ptr: *mut u8) {
+        self.control_block_ptr = ptr;
+    }
+
+    /// control_block_ptr - Mengembalikan pointer opaque `ThreadControlBlock` milik thread ini.
+    ///
+    /// # Returns
+    /// Pointer mentah (null untuk main thread bila belum dikaitkan).
+    ///
+    /// # Context
+    /// Fungsi `no_std` tanpa alokasi heap.
+    pub fn control_block_ptr(&self) -> *mut u8 {
+        self.control_block_ptr
+    }
+
+    /// peb_image_base - Mengembalikan `image_base_address` dari `PEB` aktif.
+    ///
+    /// # Returns
+    /// Alamat basis executable utama.
+    ///
+    /// # Context
+    /// Fungsi `no_std` tanpa alokasi heap.
+    pub fn peb_image_base(&self) -> u64 {
+        // SAFETY: `peb_mapping` valid selama `self` hidup.
+        unsafe {
+            self.peb_mapping
+                .cast::<ProcessEnvironmentBlock>()
+                .as_ref()
+                .image_base_address
+        }
+    }
+
+    /// teb_thread_id - Mengembalikan `thread_id` tersimpan pada `TEB`.
+    ///
+    /// # Returns
+    /// Thread ID 32-bit.
+    ///
+    /// # Context
+    /// Fungsi `no_std` tanpa alokasi heap.
+    pub fn teb_thread_id(&self) -> u32 {
+        u32::try_from(self.teb().thread_id).unwrap_or(0)
+    }
+
+    /// refresh_thread_id - Memperbarui `TEB.thread_id` memakai `sys_gettid()` aktif.
+    ///
+    /// # Context
+    /// Dipanggil tepat di dalam thread child baru setelah `clone`.
+    pub fn refresh_thread_id(&mut self) {
+        self.teb_mut().thread_id = u64::from(sys_gettid());
+    }
+
+    /// static_tls_array_ptr - Mengembalikan pointer tabel `gs:[0x58]` untuk inspeksi/verifikasi.
+    ///
+    /// # Returns
+    /// Alamat tabel pointer Static TLS 64-slot.
+    ///
+    /// # Context
+    /// Fungsi `no_std` tanpa alokasi heap.
+    pub fn static_tls_array_ptr(&self) -> u64 {
+        self.teb().thread_local_storage_pointer
     }
 
     /// install_gs - Memasang alamat `TEB` sebagai basis register segmen `GS` thread aktif.
@@ -704,7 +850,9 @@ impl Drop for ThreadContext {
         if let Some(teb_len) = NonZeroUsize::new(TEB_PAGE_SIZE) {
             let _ = sys_munmap(self.teb_mapping, teb_len);
         }
-        if let Some(peb_len) = NonZeroUsize::new(PEB_PAGE_SIZE) {
+        if self.owns_peb
+            && let Some(peb_len) = NonZeroUsize::new(PEB_PAGE_SIZE)
+        {
             let _ = sys_munmap(self.peb_mapping, peb_len);
         }
     }
@@ -831,5 +979,23 @@ mod tests {
         assert!(ctx.fls_free(index));
         assert_eq!(DESTRUCTOR_HIT.load(Ordering::SeqCst), 1);
         assert_eq!(ctx.fls_get_value(index), None);
+    }
+
+    #[test]
+    fn thread_context_exposes_self_via_gs_0x30_and_asserts_tls_0x58_offset() {
+        let mut ctx = match ThreadContext::allocate(0x1_4000_0000, 0x7FFF_1000, 0x7FFF_0000) {
+            Ok(context) => context,
+            Err(err) => panic!("expected TEB/PEB allocation: {err:?}"),
+        };
+        let self_ptr = core::ptr::from_mut(&mut ctx);
+        ctx.set_host_context_ptr(self_ptr);
+        assert_eq!(ctx.install_gs(), Ok(()));
+        // SAFETY: `install_gs()` baru berhasil dan `ctx` masih hidup di stack.
+        let found = unsafe { ThreadContext::current_thread_context() };
+        assert_eq!(found, Some(self_ptr));
+        ctx.clear_host_context_ptr();
+        ctx.reset_gs();
+        assert_eq!(ctx.peb_image_base(), 0x1_4000_0000);
+        assert_ne!(ctx.static_tls_array_ptr(), 0);
     }
 }
