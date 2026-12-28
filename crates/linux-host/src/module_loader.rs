@@ -115,6 +115,20 @@ fn section_characteristics_to_prot(characteristics: u32) -> i32 {
     prot
 }
 
+fn section_characteristics_to_win32_prot(characteristics: u32) -> u32 {
+    let r = (characteristics & IMAGE_SCN_MEM_READ) != 0;
+    let w = (characteristics & IMAGE_SCN_MEM_WRITE) != 0;
+    let x = (characteristics & IMAGE_SCN_MEM_EXECUTE) != 0;
+    match (x, w, r) {
+        (true, true, _) => 0x40,  // PAGE_EXECUTE_READWRITE
+        (true, false, true) => 0x20,  // PAGE_EXECUTE_READ
+        (true, false, false) => 0x10, // PAGE_EXECUTE
+        (false, true, _) => 0x04, // PAGE_READWRITE
+        (false, false, true) => 0x02, // PAGE_READONLY
+        (false, false, false) => 0x01, // PAGE_NOACCESS
+    }
+}
+
 fn signed_delta(actual: VirtualAddress, preferred: VirtualAddress) -> i64 {
     let diff = actual.as_u64().wrapping_sub(preferred.as_u64());
     i64::from_ne_bytes(diff.to_ne_bytes())
@@ -514,6 +528,8 @@ pub struct ModuleLoader {
     filesystem: HostFilesystem,
     dll_directory: Option<SmallVec<[u8; 256]>>,
     exe_directory: Option<SmallVec<[u8; 256]>>,
+    module_section_prots: Vec<(ModuleHandle, u32, u32, u32)>,
+    module_page_prots: Vec<(ModuleHandle, u64, u32)>,
     common_trap_handler: VirtualAddress,
     next_tls_slot: u32,
 }
@@ -540,6 +556,8 @@ impl ModuleLoader {
             filesystem,
             dll_directory: None,
             exe_directory: None,
+            module_section_prots: Vec::new(),
+            module_page_prots: Vec::new(),
             common_trap_handler,
             next_tls_slot: 0,
         }
@@ -730,6 +748,53 @@ impl ModuleLoader {
         self.modules.find_by_address(address).map(|e| e.handle)
     }
 
+    /// lookup_module_page_protect - Mengembalikan proteksi Win32 aktual untuk satu halaman modul PE.
+    pub fn lookup_module_page_protect(&self, handle: ModuleHandle, aligned_addr: u64) -> Option<u32> {
+        if let Some(&(_, _, prot)) = self
+            .module_page_prots
+            .iter()
+            .find(|(h, addr, _)| *h == handle && *addr == aligned_addr)
+        {
+            return Some(prot);
+        }
+        let rva_u64 = aligned_addr.checked_sub(handle.0)?;
+        let rva = u32::try_from(rva_u64).ok()?;
+        if let Some(&(_, _, _, prot)) = self
+            .module_section_prots
+            .iter()
+            .find(|(h, start, end, _)| *h == handle && rva >= *start && rva < *end)
+        {
+            return Some(prot);
+        }
+        Some(0x02) // Default header PE: PAGE_READONLY.
+    }
+
+    /// set_module_page_protect - Memperbarui catatan proteksi Win32 halaman modul PE pasca `mprotect`.
+    pub fn set_module_page_protect(
+        &mut self,
+        handle: ModuleHandle,
+        aligned_start: u64,
+        aligned_end: u64,
+        new_protect: u32,
+    ) {
+        let mut cur = aligned_start;
+        while cur < aligned_end {
+            if let Some(entry) = self
+                .module_page_prots
+                .iter_mut()
+                .find(|(h, addr, _)| *h == handle && *addr == cur)
+            {
+                entry.2 = new_protect;
+            } else {
+                self.module_page_prots.push((handle, cur, new_protect));
+            }
+            let Some(next) = cur.checked_add(4096) else {
+                break;
+            };
+            cur = next;
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn register_test_module_range(
         &mut self,
@@ -747,6 +812,18 @@ impl ModuleLoader {
             origin: ModuleOrigin::MappedImage,
             state: ModuleInitState::Attached,
         });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn register_test_module_range_with_prot(
+        &mut self,
+        handle: ModuleHandle,
+        image_size: u32,
+        initial_protect: u32,
+    ) {
+        self.register_test_module_range(handle, VirtualAddress::new(handle.0), image_size);
+        self.module_section_prots
+            .push((handle, 0, image_size, initial_protect));
     }
 
     /// get_module_file_name_w - Mengambil path UTF-16LE modul berdasarkan `handle`.
@@ -1028,6 +1105,8 @@ impl ModuleLoader {
 
     fn rollback_failed_module(&mut self, handle: ModuleHandle) {
         crate::crash_handler::remove_module_snapshot(handle.0);
+        self.module_section_prots.retain(|(h, _, _, _)| *h != handle);
+        self.module_page_prots.retain(|(h, _, _)| *h != handle);
         let _ = self.modules.remove_by_handle(handle);
         if let Some(pos) = self.images.iter().position(|img| img.handle == handle) {
             let _ = self.images.remove(pos);
@@ -1092,13 +1171,18 @@ impl ModuleLoader {
             let _ = parsed_pdata;
         }
         let mut readable_spans = SmallVec::<[(u32, u32); 16]>::new();
+        let mut section_prot_entries = SmallVec::<[(u32, u32, u32); 16]>::new();
         for section in executable.sections() {
-            if (section.characteristics & IMAGE_SCN_MEM_READ) == 0 {
-                continue;
-            }
             let span = section.virtual_size.max(section.size_of_raw_data);
             if let Some(end) = section.virtual_address.as_u32().checked_add(span) {
-                readable_spans.push((section.virtual_address.as_u32(), end));
+                section_prot_entries.push((
+                    section.virtual_address.as_u32(),
+                    end,
+                    section_characteristics_to_win32_prot(section.characteristics),
+                ));
+                if (section.characteristics & IMAGE_SCN_MEM_READ) != 0 {
+                    readable_spans.push((section.virtual_address.as_u32(), end));
+                }
             }
         }
 
@@ -1123,6 +1207,9 @@ impl ModuleLoader {
             }
         };
         let handle = ModuleHandle(actual_base.as_u64());
+        for (start, end, prot) in section_prot_entries {
+            self.module_section_prots.push((handle, start, end, prot));
+        }
 
         let (tls_slot_index, tls_callbacks, tls_template, tls_zero_fill) = match tls_dir {
             Some(ref dir) => match setup_static_tls(

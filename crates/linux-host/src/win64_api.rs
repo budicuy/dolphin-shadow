@@ -1257,11 +1257,11 @@ fn virtual_protect_inner(
     };
     let addr_u64 = u64::try_from(address.addr()).unwrap_or(0);
     let mut preview = state.virtual_memory.clone();
-    let (aligned_base, aligned_size, old_prot_flags, update_tracker) =
+    let (aligned_base, aligned_size, old_prot_flags, tracked_module) =
         match preview.protect(addr_u64, size, prot_enum) {
-            Ok((base, len, old_prot)) => (base, len, old_prot.to_win32_flags(), true),
+            Ok((base, len, old_prot)) => (base, len, old_prot.to_win32_flags(), None),
             Err(_) if size > 0 => {
-                // Izinkan VirtualProtect pada halaman image PE termuat (tidak dialokasikan lewat VirtualAlloc).
+                // Izinkan VirtualProtect hanya bila kedua ujung rentang berada dalam modul PE YANG SAMA.
                 let Some(end_u64) = addr_u64.checked_add(size) else {
                     set_current_last_error(Win32Error::ERROR_INVALID_PARAMETER.0);
                     return 0;
@@ -1272,21 +1272,28 @@ fn virtual_protect_inner(
                     return 0;
                 };
                 let aligned_len = aligned_end.saturating_sub(aligned_start);
-                let in_loaded_module = state
-                    .module_loader
-                    .get_module_handle_by_address(VirtualAddress::new(aligned_start))
-                    .is_some()
-                    && state
+                let (Some(start_h), Some(end_h)) = (
+                    state
+                        .module_loader
+                        .get_module_handle_by_address(VirtualAddress::new(aligned_start)),
+                    state
                         .module_loader
                         .get_module_handle_by_address(VirtualAddress::new(
                             aligned_end.saturating_sub(1),
-                        ))
-                        .is_some();
-                if !in_loaded_module || aligned_len == 0 {
+                        )),
+                ) else {
+                    set_current_last_error(Win32Error::ERROR_INVALID_PARAMETER.0);
+                    return 0;
+                };
+                if start_h != end_h || aligned_len == 0 {
                     set_current_last_error(Win32Error::ERROR_INVALID_PARAMETER.0);
                     return 0;
                 }
-                (aligned_start, aligned_len, PAGE_EXECUTE_READWRITE, false)
+                let prior = state
+                    .module_loader
+                    .lookup_module_page_protect(start_h, aligned_start)
+                    .unwrap_or(PAGE_READONLY);
+                (aligned_start, aligned_len, prior, Some(start_h))
             }
             Err(_) => {
                 set_current_last_error(Win32Error::ERROR_INVALID_PARAMETER.0);
@@ -1308,8 +1315,14 @@ fn virtual_protect_inner(
         set_current_last_error(Win32Error::ERROR_INVALID_PARAMETER.0);
         return 0;
     }
-    if update_tracker {
-        state.virtual_memory = preview;
+    match tracked_module {
+        None => state.virtual_memory = preview,
+        Some(handle) => state.module_loader.set_module_page_protect(
+            handle,
+            aligned_base,
+            aligned_base.saturating_add(aligned_size),
+            new_protect,
+        ),
     }
     if !old_protect_out.is_null() {
         // SAFETY: Pemanggil Win64 menjamin `old_protect_out` writable bila non-null.
@@ -4263,6 +4276,71 @@ mod tests {
             heap_size_inner(&state, Handle::PROCESS_HEAP_HANDLE.0, core::ptr::null()),
             None
         );
+    }
+
+    #[test]
+    fn win64_api_virtual_protect_rejects_cross_module_range_and_preserves_prior_protect() {
+        let mut state = make_test_state();
+        let Some(two_pages) = NonZeroUsize::new(8192) else {
+            panic!("invalid page size");
+        };
+        let Ok(mapped) = sys_mmap(
+            None,
+            two_pages,
+            PROT_READ | PROT_WRITE,
+            MAP_PRIVATE | MAP_ANONYMOUS,
+            None,
+            0,
+        ) else {
+            panic!("mmap failed");
+        };
+        let base_a = u64::try_from(mapped.as_ptr().addr()).unwrap_or(0);
+        let base_b = base_a.saturating_add(4096);
+        state
+            .module_loader
+            .register_test_module_range_with_prot(ModuleHandle(base_a), 4096, PAGE_READONLY);
+        state
+            .module_loader
+            .register_test_module_range_with_prot(ModuleHandle(base_b), 4096, PAGE_READWRITE);
+
+        // Rentang lintas dua modul berbeda wajib ditolak.
+        let mut old_prot = 0u32;
+        assert_eq!(
+            virtual_protect_inner(
+                &mut state,
+                mapped.as_ptr(),
+                8192,
+                PAGE_READWRITE,
+                core::ptr::from_mut(&mut old_prot),
+            ),
+            0
+        );
+
+        // Protect-and-restore pada satu modul harus mengembalikan proteksi sebelumnya yang akurat.
+        assert_eq!(
+            virtual_protect_inner(
+                &mut state,
+                mapped.as_ptr(),
+                4096,
+                PAGE_READWRITE,
+                core::ptr::from_mut(&mut old_prot),
+            ),
+            1
+        );
+        assert_eq!(old_prot, PAGE_READONLY);
+        let mut old_prot_second = 0u32;
+        assert_eq!(
+            virtual_protect_inner(
+                &mut state,
+                mapped.as_ptr(),
+                4096,
+                old_prot,
+                core::ptr::from_mut(&mut old_prot_second),
+            ),
+            1
+        );
+        assert_eq!(old_prot_second, PAGE_READWRITE);
+        let _ = sys_munmap(mapped, two_pages);
     }
 
     #[test]

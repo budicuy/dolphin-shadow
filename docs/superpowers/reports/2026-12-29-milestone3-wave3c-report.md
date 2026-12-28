@@ -22,12 +22,12 @@ Wave 3C menambahkan:
 
 | Gerbang | Hasil |
 |---|---|
-| `cargo test --workspace` | **225/225 PASS** (`executable-runner` E2E 25, `linux-host` 83, `portable-executable` 21, `wayland-runner` 36, `windows-runtime` 60) |
+| `cargo test --workspace` | **227/227 PASS** (`executable-runner` E2E 25, `linux-host` 84, `portable-executable` 21, `wayland-runner` 37, `windows-runtime` 60) |
 | `cargo +nightly miri test -p portable-executable -p windows-runtime` | **81/81 PASS** (`portable-executable` 21, `windows-runtime` 60) |
 | `cargo clippy --workspace --all-targets -- -D warnings` | **0 warning** |
-| `win64-runner` statis (`readelf -d`) | **916K**, nol daerah dinamis (`Disana tidak ada daerah dinamis dalam berkas ini`) |
+| `win64-runner` statis (`readelf -d`) | **918K** (`939.448` byte), nol daerah dinamis (`Disana tidak ada daerah dinamis dalam berkas ini`) |
 | `win64-wayland-runner` release | **2.2M** |
-| Audit statis `AGENTS.md` | 0 `#[allow]`/`#![allow]`, 0 `.unwrap()`/`.expect()` di 4 crate inti, 0 kebocoran `dolphin`/`shadow` di luar header baris 1 & negative test `diagnostics.rs`, 0 dependensi `libc`/grafis di 4 crate inti |
+| Audit statis `AGENTS.md` | 0 `#[allow]`/`#![allow]`, 0 `.unwrap()`/`.expect()` di 4 crate inti, 0 kebocoran `dolphin`/`shadow` di luar header copyright, negative assertions (`diagnostics.rs`, `end_to_end.rs`), dan komentar baris 2 skrip build fixture (`build_m{2,3}_fixtures.sh`), 0 dependensi `libc`/grafis di 4 crate inti |
 
 ## 3. Audit `inspect` Biner Honkai: Star Rail (Read-Only)
 
@@ -53,7 +53,7 @@ Prefix `/tmp/hsr_m3_prefix` dan seluruh berkas log sementara di `/tmp/` sudah di
 
 ## 5. Status Pencapaian vs Batas 1A & Langkah Berikutnya (M3.5 / M4)
 
-- **Seluruh target kode, audit simbol (`0 missing OS`), Miri, Clippy, fixture E2E Wave 3C (`xinput*`, `#100`, `vulkan-1.dll` override, raw input & pointer lock), dan muat-eksekusi live `UnityPlayer.dll` sudah berhasil.**
+- **Status Milestone 3:** **TERBUKA (OPEN — kriteria lulus 1A belum terpenuhi).** Infrastruktur Wave 3C, audit simbol (`0 missing OS`), Miri, Clippy, fixture E2E Wave 3C (`xinput*`, `#100`, `vulkan-1.dll` override, raw input & pointer lock), dan muat-eksekusi live `UnityPlayer.dll` (5.123 panggilan Win64) sudah berhasil. Namun, presentasi frame DX11 / layar judul `StarRail.exe` di Wayland belum tercapai.
 - **Blocker aktual menuju presentasi frame DX11 `StarRail.exe` / layar judul:**
   1. `UnityPlayer.dll` masih mengakhiri inisialisasi dengan `__fastfail(7)` di `unityplayer.dll+0x1ada129` tepat setelah `LoadLibraryW(advapi32.dll)` + `GetProcAddress -> 0x0` dan dua panggilan `VirtualProtect -> 0x1`. Langkah diagnostik pertama di iterasi berikutnya: cetak nama argumen `LoadLibraryW` / `GetProcAddress` pada kegagalan (`0x0`) dan cek `DllMain` `UnityPlayer.dll`.
   2. Setelah `UnityPlayer.dll` melewati `DllMain` → `UnityMain`, iterasi berikutnya akan menguji inisialisasi `dxgi.dll`/`d3d11.dll` DXVK, `GameAssembly.dll`, `AkSoundEngine.dll`, `XInputInterface64.dll`, dan menentukan apakah login berhenti di `zf_cef.dll` atau `HoYoKProtect.sys` (target M4).

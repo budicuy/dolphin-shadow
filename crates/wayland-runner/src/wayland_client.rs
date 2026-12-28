@@ -208,6 +208,7 @@ struct RegistryGlobals {
     pointer_constraints: *mut c_void,
     relative_pointer: *mut c_void,
     locked_pointer: *mut c_void,
+    locked_surface: *mut c_void,
     pointer_locked: bool,
     output_width: i32,
     output_height: i32,
@@ -824,6 +825,18 @@ pub struct WaylandConnection {
 // SAFETY: Koneksi diakses secara eksklusif melalui `&mut self` atau `std::sync::Mutex`.
 unsafe impl Send for WaylandConnection {}
 
+fn should_unlock_on_destroy(locked_surface: *mut c_void, destroyed_surface: *mut c_void) -> bool {
+    !locked_surface.is_null() && locked_surface == destroyed_surface
+}
+
+fn needs_relock(
+    locked_pointer: *mut c_void,
+    locked_surface: *mut c_void,
+    target_surface: *mut c_void,
+) -> bool {
+    !locked_pointer.is_null() && locked_surface != target_surface
+}
+
 impl WaylandConnection {
     /// connect - Menghubungkan ke `WAYLAND_DISPLAY` bawaan lingkungan proses.
     ///
@@ -882,6 +895,7 @@ impl WaylandConnection {
             pointer_constraints: core::ptr::null_mut(),
             relative_pointer: core::ptr::null_mut(),
             locked_pointer: core::ptr::null_mut(),
+            locked_surface: core::ptr::null_mut(),
             pointer_locked: false,
             output_width: 1920,
             output_height: 1080,
@@ -1236,13 +1250,22 @@ impl WaylandConnection {
         {
             return false;
         }
+        let target_surface = window.surface.cast::<c_void>();
         if !self.globals.locked_pointer.is_null() {
-            return true;
+            if !needs_relock(
+                self.globals.locked_pointer,
+                self.globals.locked_surface,
+                target_surface,
+            ) {
+                return true;
+            }
+            self.unlock_pointer();
         }
+        let created_rel_ptr = self.globals.relative_pointer.is_null();
         let globals_ptr = core::ptr::from_mut(self.globals.as_mut()).cast::<c_void>();
         // SAFETY: `relative_pointer_manager`, `pointer_constraints`, `pointer`, dan `wl_surface` valid.
         unsafe {
-            if self.globals.relative_pointer.is_null() {
+            if created_rel_ptr {
                 let mut rel_args = [
                     WlArgument {
                         o: core::ptr::null_mut(),
@@ -1273,7 +1296,7 @@ impl WaylandConnection {
                     o: core::ptr::null_mut(),
                 },
                 WlArgument {
-                    o: window.surface.cast::<c_void>(),
+                    o: target_surface,
                 },
                 WlArgument {
                     o: self.globals.pointer,
@@ -1294,6 +1317,18 @@ impl WaylandConnection {
                 lock_args.as_mut_ptr(),
             );
             if locked.is_null() {
+                if created_rel_ptr && !self.globals.relative_pointer.is_null() {
+                    let p = self.globals.relative_pointer;
+                    let _ = (self.lib.proxy_marshal_array_flags)(
+                        p,
+                        ZWP_REL_PTR_DESTROY,
+                        core::ptr::null(),
+                        1,
+                        WL_MARSHAL_FLAG_DESTROY,
+                        core::ptr::null_mut(),
+                    );
+                    self.globals.relative_pointer = core::ptr::null_mut();
+                }
                 return false;
             }
             let _ = (self.lib.proxy_add_listener)(
@@ -1302,6 +1337,7 @@ impl WaylandConnection {
                 globals_ptr,
             );
             self.globals.locked_pointer = locked;
+            self.globals.locked_surface = target_surface;
             self.globals.pointer_locked = true;
             let _ = (self.lib.display_flush)(self.display);
         }
@@ -1340,12 +1376,18 @@ impl WaylandConnection {
                 let _ = (self.lib.display_flush)(self.display);
             }
         }
+        self.globals.locked_surface = core::ptr::null_mut();
         self.globals.pointer_locked = false;
     }
 
     /// destroy_window - Menghancurkan `xdg_toplevel`, `xdg_surface`, dan `wl_surface` berurutan.
     pub fn destroy_window(&mut self, window: Box<WaylandWindowHandle>) {
-        self.unlock_pointer();
+        if should_unlock_on_destroy(
+            self.globals.locked_surface,
+            window.surface.cast::<c_void>(),
+        ) {
+            self.unlock_pointer();
+        }
         // SAFETY: Menghancurkan child terlebih dahulu (`toplevel` -> `xdg_surface` -> `wl_surface`)
         // sebelum `window.callback_ctx` dilepas saat akhir fungsi.
         unsafe {
@@ -1552,6 +1594,40 @@ mod tests {
         assert!(second.is_ok());
         if let (Ok(a), Ok(b)) = (first, second) {
             assert_eq!(core::ptr::from_ref(a), core::ptr::from_ref(b));
+        }
+    }
+
+    #[test]
+    fn wayland_pointer_lock_guards_target_surface_and_destroy_matching() {
+        let surf_a = core::ptr::without_provenance_mut::<c_void>(0x1000);
+        let surf_b = core::ptr::without_provenance_mut::<c_void>(0x2000);
+        let lp_fake = core::ptr::without_provenance_mut::<c_void>(0x3000);
+
+        assert!(!should_unlock_on_destroy(core::ptr::null_mut(), surf_a));
+        assert!(!should_unlock_on_destroy(surf_a, surf_b));
+        assert!(should_unlock_on_destroy(surf_a, surf_a));
+
+        assert!(!needs_relock(lp_fake, surf_a, surf_a));
+        assert!(needs_relock(lp_fake, surf_a, surf_b));
+        assert!(!needs_relock(core::ptr::null_mut(), core::ptr::null_mut(), surf_a));
+
+        if std::env::var_os("WAYLAND_DISPLAY").is_some()
+            && let Ok(mut conn) = WaylandConnection::connect()
+            && let (Ok(win_a), Ok(win_b)) = (
+                conn.create_window("lock-a", 64, 64),
+                conn.create_window("lock-b", 64, 64),
+            )
+        {
+            let locked_a = conn.lock_pointer(&win_a);
+            let surf_a_ptr = win_a.surface.cast::<c_void>();
+            conn.destroy_window(win_b);
+            if locked_a {
+                assert_eq!(conn.globals.locked_surface, surf_a_ptr);
+                assert!(!conn.globals.locked_pointer.is_null());
+            }
+            conn.destroy_window(win_a);
+            assert!(conn.globals.locked_surface.is_null());
+            assert!(conn.globals.locked_pointer.is_null());
         }
     }
 }
