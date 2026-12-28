@@ -4,6 +4,8 @@
 use core::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
+use linux_host::define_traced_stub;
+use linux_host::traced_stub::StubReturnKind;
 use portable_executable::{SymbolLookup, VirtualAddress};
 use windows_runtime::nt_types::ModuleHandle;
 use windows_runtime::symbol_registry::{SymbolId, SymbolRegistry};
@@ -152,17 +154,75 @@ extern "win64" fn gdi32_d3dkmt_share_objects(
     STATUS_NOT_SUPPORTED
 }
 
-/// resolve_gdi32_symbol - Resolver modul builtin `gdi32.dll` (21 simbol DXVK).
+extern "win64" fn gdi32_choose_pixel_format(_hdc: u64, _pfd: *const u8) -> i32 {
+    1
+}
+extern "win64" fn gdi32_set_pixel_format(_hdc: u64, _fmt: i32, _pfd: *const u8) -> i32 {
+    1
+}
+extern "win64" fn gdi32_swap_buffers(_hdc: u64) -> i32 {
+    1
+}
+extern "win64" fn gdi32_delete_object(_obj: u64) -> i32 {
+    1
+}
+extern "win64" fn gdi32_select_object(_hdc: u64, obj: u64) -> u64 {
+    obj
+}
+extern "win64" fn gdi32_get_device_caps(_hdc: u64, index: i32) -> i32 {
+    match index {
+        8 => 1920,   // HORZRES
+        10 => 1080,  // VERTRES
+        12 => 32,    // BITSPIXEL
+        14 => 1,     // PLANES
+        88 => 96,    // LOGPIXELSX
+        90 => 96,    // LOGPIXELSY
+        116 => 60,   // VREFRESH
+        117 => 1080, // DESKTOPVERTRES
+        118 => 1920, // DESKTOPHORZRES
+        _ => 0,
+    }
+}
+extern "win64" fn gdi32_set_text_align(_hdc: u64, _align: u32) -> u32 {
+    0
+}
+extern "win64" fn gdi32_set_text_color(_hdc: u64, _color: u32) -> u32 {
+    0
+}
+define_traced_stub!(gdi_stub_create_bitmap, "gdi32.dll", "CreateBitmap", StubReturnKind::Zero);
+define_traced_stub!(gdi_stub_create_dib, "gdi32.dll", "CreateDIBSection", StubReturnKind::Zero);
+define_traced_stub!(gdi_stub_create_font_a, "gdi32.dll", "CreateFontA", StubReturnKind::Zero);
+define_traced_stub!(gdi_stub_text_out_a, "gdi32.dll", "TextOutA", StubReturnKind::Zero);
+
+/// resolve_gdi32_symbol - Resolver modul builtin `gdi32.dll` (33 simbol: 21 Wave 2B + 12 Wave 3B).
 ///
 /// # Parameters
 /// - `lookup`: Lookup nama atau ordinal simbol.
 ///
 /// # Returns
-/// `Some(VirtualAddress)` jika simbol termasuk 21 simbol `gdi32.dll` Wave 2B.
+/// `Some(VirtualAddress)` jika simbol termasuk `gdi32.dll`.
 pub fn resolve_gdi32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> {
     let SymbolLookup::Name(name) = lookup else {
         return None;
     };
+    let wave3b = match name {
+        "ChoosePixelFormat" => Some((gdi32_choose_pixel_format as *const ()).addr()),
+        "CreateBitmap" => Some((gdi_stub_create_bitmap as *const ()).addr()),
+        "CreateDIBSection" => Some((gdi_stub_create_dib as *const ()).addr()),
+        "CreateFontA" => Some((gdi_stub_create_font_a as *const ()).addr()),
+        "DeleteObject" => Some((gdi32_delete_object as *const ()).addr()),
+        "GetDeviceCaps" => Some((gdi32_get_device_caps as *const ()).addr()),
+        "SelectObject" => Some((gdi32_select_object as *const ()).addr()),
+        "SetPixelFormat" => Some((gdi32_set_pixel_format as *const ()).addr()),
+        "SetTextAlign" => Some((gdi32_set_text_align as *const ()).addr()),
+        "SetTextColor" => Some((gdi32_set_text_color as *const ()).addr()),
+        "SwapBuffers" => Some((gdi32_swap_buffers as *const ()).addr()),
+        "TextOutA" => Some((gdi_stub_text_out_a as *const ()).addr()),
+        _ => None,
+    };
+    if let Some(raw) = wave3b {
+        return Some(VirtualAddress::new(u64::try_from(raw).ok()?));
+    }
     let id = SymbolRegistry::wave_two_b().resolve("gdi32.dll", name)?;
     let raw = match id {
         SymbolId::CreateCompatibleDC => (gdi32_create_compatible_dc as *const ()).addr(),

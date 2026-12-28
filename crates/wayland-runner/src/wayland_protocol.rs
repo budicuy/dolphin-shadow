@@ -14,6 +14,20 @@ pub const WL_DISPLAY_GET_REGISTRY: u32 = 1;
 pub const WL_REGISTRY_BIND: u32 = 0;
 /// Opcode `wl_compositor.create_surface`.
 pub const WL_COMPOSITOR_CREATE_SURFACE: u32 = 0;
+/// Opcode `wl_seat.get_pointer`.
+pub const WL_SEAT_GET_POINTER: u32 = 0;
+/// Opcode `wl_seat.get_keyboard`.
+pub const WL_SEAT_GET_KEYBOARD: u32 = 1;
+/// Opcode `wl_pointer.release` (since v3).
+pub const WL_POINTER_RELEASE: u32 = 1;
+/// Opcode `wl_keyboard.release` (since v3).
+pub const WL_KEYBOARD_RELEASE: u32 = 0;
+/// Versi maksimum `wl_seat`/`wl_pointer`/`wl_keyboard` yang di-bind agar listener cocok ABI v5.
+pub const WL_SEAT_MAX_VERSION: u32 = 5;
+/// Bit kapabilitas `wl_seat`: pointer tersedia.
+pub const WL_SEAT_CAPABILITY_POINTER: u32 = 1;
+/// Bit kapabilitas `wl_seat`: keyboard tersedia.
+pub const WL_SEAT_CAPABILITY_KEYBOARD: u32 = 2;
 /// Opcode `wl_surface.destroy`.
 pub const WL_SURFACE_DESTROY: u32 = 0;
 /// Opcode `wl_surface.commit`.
@@ -154,6 +168,50 @@ pub struct WlSeatListener {
     /// Event `[1] name "2s"`.
     pub name: unsafe extern "C" fn(*mut c_void, *mut c_void, *const c_char),
 }
+
+/// WlPointerListener - Callback event `wl_pointer` versi <= 5 (9 event = 72 byte).
+#[repr(C)]
+pub struct WlPointerListener {
+    /// Event `[0] enter "uoff"`.
+    pub enter: unsafe extern "C" fn(*mut c_void, *mut c_void, u32, *mut c_void, i32, i32),
+    /// Event `[1] leave "uo"`.
+    pub leave: unsafe extern "C" fn(*mut c_void, *mut c_void, u32, *mut c_void),
+    /// Event `[2] motion "uff"`.
+    pub motion: unsafe extern "C" fn(*mut c_void, *mut c_void, u32, i32, i32),
+    /// Event `[3] button "uuuu"`.
+    pub button: unsafe extern "C" fn(*mut c_void, *mut c_void, u32, u32, u32, u32),
+    /// Event `[4] axis "uuf"`.
+    pub axis: unsafe extern "C" fn(*mut c_void, *mut c_void, u32, u32, i32),
+    /// Event `[5] frame "5"`.
+    pub frame: unsafe extern "C" fn(*mut c_void, *mut c_void),
+    /// Event `[6] axis_source "5u"`.
+    pub axis_source: unsafe extern "C" fn(*mut c_void, *mut c_void, u32),
+    /// Event `[7] axis_stop "5uu"`.
+    pub axis_stop: unsafe extern "C" fn(*mut c_void, *mut c_void, u32, u32),
+    /// Event `[8] axis_discrete "5ui"`.
+    pub axis_discrete: unsafe extern "C" fn(*mut c_void, *mut c_void, u32, i32),
+}
+
+const _: () = assert!(core::mem::size_of::<WlPointerListener>() == 72);
+
+/// WlKeyboardListener - Callback event `wl_keyboard` versi <= 5 (6 event = 48 byte).
+#[repr(C)]
+pub struct WlKeyboardListener {
+    /// Event `[0] keymap "uhu"`.
+    pub keymap: unsafe extern "C" fn(*mut c_void, *mut c_void, u32, c_int, u32),
+    /// Event `[1] enter "uoa"`.
+    pub enter: unsafe extern "C" fn(*mut c_void, *mut c_void, u32, *mut c_void, *mut c_void),
+    /// Event `[2] leave "uo"`.
+    pub leave: unsafe extern "C" fn(*mut c_void, *mut c_void, u32, *mut c_void),
+    /// Event `[3] key "uuuu"`.
+    pub key: unsafe extern "C" fn(*mut c_void, *mut c_void, u32, u32, u32, u32),
+    /// Event `[4] modifiers "uuuuu"`.
+    pub modifiers: unsafe extern "C" fn(*mut c_void, *mut c_void, u32, u32, u32, u32, u32),
+    /// Event `[5] repeat_info "4ii"`.
+    pub repeat_info: unsafe extern "C" fn(*mut c_void, *mut c_void, i32, i32),
+}
+
+const _: () = assert!(core::mem::size_of::<WlKeyboardListener>() == 48);
 
 /// XdgWmBaseListener - Callback event `xdg_wm_base` (`ping`).
 #[repr(C)]
@@ -500,5 +558,15 @@ mod tests {
                 core::ffi::CStr::from_ptr((*(*xdg.toplevel).events.add(3)).signature);
             assert_eq!(toplevel_caps_sig.to_bytes(), b"5a");
         }
+    }
+
+    #[test]
+    fn wayland_protocol_seat_keyboard_pointer_listener_sizes_match_v5_abi() {
+        assert_eq!(core::mem::size_of::<WlSeatListener>(), 16);
+        assert_eq!(core::mem::size_of::<WlPointerListener>(), 72);
+        assert_eq!(core::mem::size_of::<WlKeyboardListener>(), 48);
+        assert_eq!(WL_SEAT_MAX_VERSION, 5);
+        assert_eq!(11u32.min(WL_SEAT_MAX_VERSION), 5);
+        assert_eq!(3u32.min(WL_SEAT_MAX_VERSION), 3);
     }
 }

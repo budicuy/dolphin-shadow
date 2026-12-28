@@ -7,20 +7,59 @@ use std::sync::OnceLock;
 
 use crate::ffi::DynamicLibrary;
 use crate::wayland_protocol::{
-    WL_COMPOSITOR_CREATE_SURFACE, WL_DISPLAY_GET_REGISTRY, WL_MARSHAL_FLAG_DESTROY,
-    WL_REGISTRY_BIND, WL_SURFACE_COMMIT, WL_SURFACE_DESTROY, WlArgument, WlInterface,
-    WlOutputListener, WlRegistryListener, WlSeatListener, XDG_SHELL_VERSION,
+    WL_COMPOSITOR_CREATE_SURFACE, WL_DISPLAY_GET_REGISTRY, WL_KEYBOARD_RELEASE,
+    WL_MARSHAL_FLAG_DESTROY, WL_POINTER_RELEASE, WL_REGISTRY_BIND, WL_SEAT_CAPABILITY_KEYBOARD,
+    WL_SEAT_CAPABILITY_POINTER, WL_SEAT_GET_KEYBOARD, WL_SEAT_GET_POINTER, WL_SEAT_MAX_VERSION,
+    WL_SURFACE_COMMIT, WL_SURFACE_DESTROY, WlArgument, WlInterface, WlKeyboardListener,
+    WlOutputListener, WlPointerListener, WlRegistryListener, WlSeatListener, XDG_SHELL_VERSION,
     XDG_SURFACE_ACK_CONFIGURE, XDG_SURFACE_DESTROY, XDG_SURFACE_GET_TOPLEVEL,
     XDG_SURFACE_SET_WINDOW_GEOMETRY, XDG_TOPLEVEL_DESTROY, XDG_TOPLEVEL_SET_APP_ID,
     XDG_TOPLEVEL_SET_TITLE, XDG_WM_BASE_DESTROY, XDG_WM_BASE_GET_XDG_SURFACE, XDG_WM_BASE_PONG,
     XdgShellInterfaces, XdgSurfaceListener, XdgToplevelListener, XdgWmBaseListener,
 };
 
+unsafe extern "C" {
+    fn close(fd: c_int) -> c_int;
+    fn poll(fds: *mut linux_host::syscall::PollFdLayout, nfds: usize, timeout: c_int) -> c_int;
+}
+
+/// WaylandInputEvent - Event input mentah dari `wl_keyboard` / `wl_pointer` versi <= 5.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum WaylandInputEvent {
+    /// Penekanan atau pelepasan tombol keyboard evdev.
+    Key {
+        key: u32,
+        pressed: bool,
+        time_ms: u32,
+    },
+    /// Gerakan pointer absolut dalam koordinat permukaan Wayland.
+    PointerMotion {
+        x: f64,
+        y: f64,
+        time_ms: u32,
+    },
+    /// Penekanan atau pelepasan tombol mouse evdev (`0x110` = BTN_LEFT, `0x111` = BTN_RIGHT).
+    PointerButton {
+        button: u32,
+        pressed: bool,
+        time_ms: u32,
+    },
+    /// Gulir sumbu vertikal roda mouse (`wl_fixed_t` dikonversi ke `f64`).
+    PointerAxis {
+        vertical_delta: f64,
+        time_ms: u32,
+    },
+    /// Fokus keyboard atau pointer meninggalkan permukaan.
+    FocusLost,
+}
+
 type WlDisplayConnectFn = unsafe extern "C" fn(*const c_char) -> *mut c_void;
 type WlDisplayDisconnectFn = unsafe extern "C" fn(*mut c_void);
 type WlDisplayRoundtripFn = unsafe extern "C" fn(*mut c_void) -> c_int;
+type WlDisplayDispatchFn = unsafe extern "C" fn(*mut c_void) -> c_int;
 type WlDisplayDispatchPendingFn = unsafe extern "C" fn(*mut c_void) -> c_int;
 type WlDisplayFlushFn = unsafe extern "C" fn(*mut c_void) -> c_int;
+type WlDisplayGetFdFn = unsafe extern "C" fn(*mut c_void) -> c_int;
 type WlProxyMarshalArrayFlagsFn = unsafe extern "C" fn(
     *mut c_void,
     u32,
@@ -39,8 +78,10 @@ struct WaylandLibrary {
     display_connect: WlDisplayConnectFn,
     display_disconnect: WlDisplayDisconnectFn,
     display_roundtrip: WlDisplayRoundtripFn,
+    display_dispatch: WlDisplayDispatchFn,
     display_dispatch_pending: WlDisplayDispatchPendingFn,
     display_flush: WlDisplayFlushFn,
+    display_get_fd: WlDisplayGetFdFn,
     proxy_marshal_array_flags: WlProxyMarshalArrayFlagsFn,
     proxy_add_listener: WlProxyAddListenerFn,
     proxy_destroy: WlProxyDestroyFn,
@@ -49,6 +90,8 @@ struct WaylandLibrary {
     compositor_iface: *const WlInterface,
     surface_iface: *const WlInterface,
     seat_iface: *const WlInterface,
+    pointer_iface: *const WlInterface,
+    keyboard_iface: *const WlInterface,
     output_iface: *const WlInterface,
     xdg: XdgShellInterfaces,
 }
@@ -78,10 +121,14 @@ impl WaylandLibrary {
                 core::mem::transmute(lib.symbol("wl_display_disconnect")?.as_ptr());
             let display_roundtrip: WlDisplayRoundtripFn =
                 core::mem::transmute(lib.symbol("wl_display_roundtrip")?.as_ptr());
+            let display_dispatch: WlDisplayDispatchFn =
+                core::mem::transmute(lib.symbol("wl_display_dispatch")?.as_ptr());
             let display_dispatch_pending: WlDisplayDispatchPendingFn =
                 core::mem::transmute(lib.symbol("wl_display_dispatch_pending")?.as_ptr());
             let display_flush: WlDisplayFlushFn =
                 core::mem::transmute(lib.symbol("wl_display_flush")?.as_ptr());
+            let display_get_fd: WlDisplayGetFdFn =
+                core::mem::transmute(lib.symbol("wl_display_get_fd")?.as_ptr());
             let proxy_marshal_array_flags: WlProxyMarshalArrayFlagsFn =
                 core::mem::transmute(lib.symbol("wl_proxy_marshal_array_flags")?.as_ptr());
             let proxy_add_listener: WlProxyAddListenerFn =
@@ -95,6 +142,8 @@ impl WaylandLibrary {
             let compositor_iface = lib.symbol("wl_compositor_interface")?.as_ptr().cast();
             let surface_iface = lib.symbol("wl_surface_interface")?.as_ptr().cast();
             let seat_iface = lib.symbol("wl_seat_interface")?.as_ptr().cast();
+            let pointer_iface = lib.symbol("wl_pointer_interface")?.as_ptr().cast();
+            let keyboard_iface = lib.symbol("wl_keyboard_interface")?.as_ptr().cast();
             let output_iface = lib.symbol("wl_output_interface")?.as_ptr().cast();
             let xdg = XdgShellInterfaces::init(surface_iface, seat_iface, output_iface);
 
@@ -103,8 +152,10 @@ impl WaylandLibrary {
                 display_connect,
                 display_disconnect,
                 display_roundtrip,
+                display_dispatch,
                 display_dispatch_pending,
                 display_flush,
+                display_get_fd,
                 proxy_marshal_array_flags,
                 proxy_add_listener,
                 proxy_destroy,
@@ -113,6 +164,8 @@ impl WaylandLibrary {
                 compositor_iface,
                 surface_iface,
                 seat_iface,
+                pointer_iface,
+                keyboard_iface,
                 output_iface,
                 xdg,
             })
@@ -126,15 +179,21 @@ struct RegistryGlobals {
     proxy_get_version: WlProxyGetVersionFn,
     compositor_iface: *const WlInterface,
     seat_iface: *const WlInterface,
+    pointer_iface: *const WlInterface,
+    keyboard_iface: *const WlInterface,
     output_iface: *const WlInterface,
     xdg_wm_base_iface: *const WlInterface,
     compositor: *mut c_void,
     wm_base: *mut c_void,
     seat: *mut c_void,
+    pointer: *mut c_void,
+    keyboard: *mut c_void,
     output: *mut c_void,
     output_width: i32,
     output_height: i32,
     seat_capabilities: u32,
+    input_events: Vec<WaylandInputEvent>,
+    last_motion_time: u32,
 }
 
 unsafe extern "C" fn on_output_geometry(
@@ -192,11 +251,238 @@ static OUTPUT_LISTENER: WlOutputListener = WlOutputListener {
     description: on_output_description,
 };
 
-unsafe extern "C" fn on_seat_capabilities(data: *mut c_void, _seat: *mut c_void, caps: u32) {
+unsafe extern "C" fn on_ptr_enter(
+    data: *mut c_void,
+    _ptr: *mut c_void,
+    _serial: u32,
+    _surf: *mut c_void,
+    sx: i32,
+    sy: i32,
+) {
     if !data.is_null() {
         // SAFETY: `data` menunjuk `Box<RegistryGlobals>` milik koneksi aktif.
         let globals = unsafe { &mut *data.cast::<RegistryGlobals>() };
-        globals.seat_capabilities = caps;
+        globals.input_events.push(WaylandInputEvent::PointerMotion {
+            x: f64::from(sx) / 256.0,
+            y: f64::from(sy) / 256.0,
+            time_ms: globals.last_motion_time,
+        });
+    }
+}
+unsafe extern "C" fn on_ptr_leave(
+    data: *mut c_void,
+    _ptr: *mut c_void,
+    _serial: u32,
+    _surf: *mut c_void,
+) {
+    if !data.is_null() {
+        // SAFETY: `data` menunjuk `Box<RegistryGlobals>` milik koneksi aktif.
+        let globals = unsafe { &mut *data.cast::<RegistryGlobals>() };
+        globals.input_events.push(WaylandInputEvent::FocusLost);
+    }
+}
+unsafe extern "C" fn on_ptr_motion(
+    data: *mut c_void,
+    _ptr: *mut c_void,
+    time_ms: u32,
+    sx: i32,
+    sy: i32,
+) {
+    if !data.is_null() {
+        // SAFETY: `data` menunjuk `Box<RegistryGlobals>` milik koneksi aktif.
+        let globals = unsafe { &mut *data.cast::<RegistryGlobals>() };
+        globals.last_motion_time = time_ms;
+        globals.input_events.push(WaylandInputEvent::PointerMotion {
+            x: f64::from(sx) / 256.0,
+            y: f64::from(sy) / 256.0,
+            time_ms,
+        });
+    }
+}
+unsafe extern "C" fn on_ptr_button(
+    data: *mut c_void,
+    _ptr: *mut c_void,
+    _serial: u32,
+    time_ms: u32,
+    button: u32,
+    state: u32,
+) {
+    if !data.is_null() {
+        // SAFETY: `data` menunjuk `Box<RegistryGlobals>` milik koneksi aktif.
+        let globals = unsafe { &mut *data.cast::<RegistryGlobals>() };
+        globals.input_events.push(WaylandInputEvent::PointerButton {
+            button,
+            pressed: state != 0,
+            time_ms,
+        });
+    }
+}
+unsafe extern "C" fn on_ptr_axis(
+    data: *mut c_void,
+    _ptr: *mut c_void,
+    time_ms: u32,
+    axis: u32,
+    value: i32,
+) {
+    if !data.is_null() && axis == 0 {
+        // SAFETY: `data` menunjuk `Box<RegistryGlobals>` milik koneksi aktif.
+        let globals = unsafe { &mut *data.cast::<RegistryGlobals>() };
+        globals.input_events.push(WaylandInputEvent::PointerAxis {
+            vertical_delta: f64::from(value) / 256.0,
+            time_ms,
+        });
+    }
+}
+unsafe extern "C" fn on_ptr_frame(_data: *mut c_void, _ptr: *mut c_void) {}
+unsafe extern "C" fn on_ptr_axis_source(_data: *mut c_void, _ptr: *mut c_void, _src: u32) {}
+unsafe extern "C" fn on_ptr_axis_stop(_data: *mut c_void, _ptr: *mut c_void, _t: u32, _a: u32) {}
+unsafe extern "C" fn on_ptr_axis_discrete(_data: *mut c_void, _ptr: *mut c_void, _a: u32, _d: i32) {}
+
+static POINTER_LISTENER: WlPointerListener = WlPointerListener {
+    enter: on_ptr_enter,
+    leave: on_ptr_leave,
+    motion: on_ptr_motion,
+    button: on_ptr_button,
+    axis: on_ptr_axis,
+    frame: on_ptr_frame,
+    axis_source: on_ptr_axis_source,
+    axis_stop: on_ptr_axis_stop,
+    axis_discrete: on_ptr_axis_discrete,
+};
+
+unsafe extern "C" fn on_kbd_keymap(
+    _data: *mut c_void,
+    _kbd: *mut c_void,
+    _format: u32,
+    fd: c_int,
+    _size: u32,
+) {
+    if fd >= 0 {
+        // SAFETY: Compositor menyerahkan kepemilikan `fd` keymap ke klien untuk ditutup.
+        let _ = unsafe { close(fd) };
+    }
+}
+unsafe extern "C" fn on_kbd_enter(
+    _data: *mut c_void,
+    _kbd: *mut c_void,
+    _serial: u32,
+    _surf: *mut c_void,
+    _keys: *mut c_void,
+) {
+}
+unsafe extern "C" fn on_kbd_leave(
+    data: *mut c_void,
+    _kbd: *mut c_void,
+    _serial: u32,
+    _surf: *mut c_void,
+) {
+    if !data.is_null() {
+        // SAFETY: `data` menunjuk `Box<RegistryGlobals>` milik koneksi aktif.
+        let globals = unsafe { &mut *data.cast::<RegistryGlobals>() };
+        globals.input_events.push(WaylandInputEvent::FocusLost);
+    }
+}
+unsafe extern "C" fn on_kbd_key(
+    data: *mut c_void,
+    _kbd: *mut c_void,
+    _serial: u32,
+    time_ms: u32,
+    key: u32,
+    state: u32,
+) {
+    if !data.is_null() {
+        // SAFETY: `data` menunjuk `Box<RegistryGlobals>` milik koneksi aktif.
+        let globals = unsafe { &mut *data.cast::<RegistryGlobals>() };
+        globals.input_events.push(WaylandInputEvent::Key {
+            key,
+            pressed: state != 0,
+            time_ms,
+        });
+    }
+}
+unsafe extern "C" fn on_kbd_modifiers(
+    _data: *mut c_void,
+    _kbd: *mut c_void,
+    _serial: u32,
+    _depressed: u32,
+    _latched: u32,
+    _locked: u32,
+    _group: u32,
+) {
+}
+unsafe extern "C" fn on_kbd_repeat_info(_data: *mut c_void, _kbd: *mut c_void, _rate: i32, _delay: i32) {}
+
+static KEYBOARD_LISTENER: WlKeyboardListener = WlKeyboardListener {
+    keymap: on_kbd_keymap,
+    enter: on_kbd_enter,
+    leave: on_kbd_leave,
+    key: on_kbd_key,
+    modifiers: on_kbd_modifiers,
+    repeat_info: on_kbd_repeat_info,
+};
+
+unsafe extern "C" fn on_seat_capabilities(data: *mut c_void, seat: *mut c_void, caps: u32) {
+    if data.is_null() || seat.is_null() {
+        return;
+    }
+    // SAFETY: `data` menunjuk `Box<RegistryGlobals>` milik koneksi aktif.
+    let globals = unsafe { &mut *data.cast::<RegistryGlobals>() };
+    globals.seat_capabilities = caps;
+    // SAFETY: `seat` valid dan versi telah di-clamp <= `WL_SEAT_MAX_VERSION`.
+    let seat_ver = unsafe { (globals.proxy_get_version)(seat) }.min(WL_SEAT_MAX_VERSION);
+    if (caps & WL_SEAT_CAPABILITY_POINTER) != 0 && globals.pointer.is_null() {
+        let mut args = [WlArgument {
+            o: core::ptr::null_mut(),
+        }];
+        // SAFETY: `wl_seat.get_pointer` signature `"n"` (opcode 0).
+        let ptr = unsafe {
+            (globals.proxy_marshal_array_flags)(
+                seat,
+                WL_SEAT_GET_POINTER,
+                globals.pointer_iface,
+                seat_ver,
+                0,
+                args.as_mut_ptr(),
+            )
+        };
+        if !ptr.is_null() {
+            // SAFETY: `POINTER_LISTENER` statis dan cocok dengan versi <= 5.
+            let _ = unsafe {
+                (globals.proxy_add_listener)(
+                    ptr,
+                    core::ptr::from_ref(&POINTER_LISTENER).cast(),
+                    data,
+                )
+            };
+            globals.pointer = ptr;
+        }
+    }
+    if (caps & WL_SEAT_CAPABILITY_KEYBOARD) != 0 && globals.keyboard.is_null() {
+        let mut args = [WlArgument {
+            o: core::ptr::null_mut(),
+        }];
+        // SAFETY: `wl_seat.get_keyboard` signature `"n"` (opcode 1).
+        let kbd = unsafe {
+            (globals.proxy_marshal_array_flags)(
+                seat,
+                WL_SEAT_GET_KEYBOARD,
+                globals.keyboard_iface,
+                seat_ver,
+                0,
+                args.as_mut_ptr(),
+            )
+        };
+        if !kbd.is_null() {
+            // SAFETY: `KEYBOARD_LISTENER` statis dan cocok dengan versi <= 5.
+            let _ = unsafe {
+                (globals.proxy_add_listener)(
+                    kbd,
+                    core::ptr::from_ref(&KEYBOARD_LISTENER).cast(),
+                    data,
+                )
+            };
+            globals.keyboard = kbd;
+        }
     }
 }
 
@@ -285,7 +571,7 @@ unsafe extern "C" fn on_registry_global(
             }
         }
         b"wl_seat" if globals.seat.is_null() => {
-            let seat = bind_global(globals.seat_iface, version.min(5));
+            let seat = bind_global(globals.seat_iface, version.min(WL_SEAT_MAX_VERSION));
             if !seat.is_null() {
                 // SAFETY: `SEAT_LISTENER` hidup `'static` dengan pointer callback valid.
                 let _ = unsafe {
@@ -508,15 +794,21 @@ impl WaylandConnection {
             proxy_get_version: lib.proxy_get_version,
             compositor_iface: lib.compositor_iface,
             seat_iface: lib.seat_iface,
+            pointer_iface: lib.pointer_iface,
+            keyboard_iface: lib.keyboard_iface,
             output_iface: lib.output_iface,
             xdg_wm_base_iface: lib.xdg.wm_base,
             compositor: core::ptr::null_mut(),
             wm_base: core::ptr::null_mut(),
             seat: core::ptr::null_mut(),
+            pointer: core::ptr::null_mut(),
+            keyboard: core::ptr::null_mut(),
             output: core::ptr::null_mut(),
             output_width: 1920,
             output_height: 1080,
             seat_capabilities: 0,
+            input_events: Vec::new(),
+            last_motion_time: 0,
         });
 
         let mut args = [WlArgument {
@@ -925,12 +1217,64 @@ impl WaylandConnection {
             Ok(())
         }
     }
+
+    /// pump_events - Melakukan `poll` pada `wl_display_get_fd` hingga `timeout_ms` lalu menguras event input.
+    pub fn pump_events(&mut self, timeout_ms: i32) -> Vec<WaylandInputEvent> {
+        // SAFETY: `self.display` valid selama `WaylandConnection` hidup.
+        unsafe {
+            let _ = (self.lib.display_flush)(self.display);
+            let _ = (self.lib.display_dispatch_pending)(self.display);
+            let fd = (self.lib.display_get_fd)(self.display);
+            if fd >= 0 {
+                let mut pfd = linux_host::syscall::PollFdLayout {
+                    fd,
+                    events: 1, // POLLIN
+                    revents: 0,
+                };
+                let ready = poll(&mut pfd, 1, timeout_ms.max(0));
+                if ready > 0 && (pfd.revents & 1) != 0 {
+                    let _ = (self.lib.display_dispatch)(self.display);
+                }
+            }
+        }
+        core::mem::take(&mut self.globals.input_events)
+    }
 }
 
 impl Drop for WaylandConnection {
     fn drop(&mut self) {
         // SAFETY: Menutup seluruh proxy global lalu memutus `wl_display` tepat sekali saat `Drop`.
         unsafe {
+            if !self.globals.pointer.is_null() {
+                let ver = (self.lib.proxy_get_version)(self.globals.pointer);
+                if ver >= 3 {
+                    let _ = (self.lib.proxy_marshal_array_flags)(
+                        self.globals.pointer,
+                        WL_POINTER_RELEASE,
+                        core::ptr::null(),
+                        ver,
+                        WL_MARSHAL_FLAG_DESTROY,
+                        core::ptr::null_mut(),
+                    );
+                } else {
+                    (self.lib.proxy_destroy)(self.globals.pointer);
+                }
+            }
+            if !self.globals.keyboard.is_null() {
+                let ver = (self.lib.proxy_get_version)(self.globals.keyboard);
+                if ver >= 3 {
+                    let _ = (self.lib.proxy_marshal_array_flags)(
+                        self.globals.keyboard,
+                        WL_KEYBOARD_RELEASE,
+                        core::ptr::null(),
+                        ver,
+                        WL_MARSHAL_FLAG_DESTROY,
+                        core::ptr::null_mut(),
+                    );
+                } else {
+                    (self.lib.proxy_destroy)(self.globals.keyboard);
+                }
+            }
             if !self.globals.output.is_null() {
                 (self.lib.proxy_destroy)(self.globals.output);
             }
