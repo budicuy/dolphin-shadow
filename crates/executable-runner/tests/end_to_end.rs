@@ -735,3 +735,61 @@ fn wave_three_c_vulkan_builtin_overrides_local_disk_dll() {
         "stdout:\n{stdout}"
     );
 }
+
+#[test]
+fn wave_four_a_loader_forwarding_and_trace_loader_passes_e2e() {
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let wayland_bin = repo_root.join("target/release/win64-wayland-runner");
+    let test_exe = repo_root.join("fixtures/windows-m4/build/wave4a_loader_forward_test.exe");
+    if !wayland_bin.is_file() || !test_exe.is_file() {
+        return;
+    }
+
+    let quiet = match Command::new(&wayland_bin).arg("run").arg(&test_exe).output() {
+        Ok(o) => o,
+        Err(err) => panic!("failed to run wave4a fixture without --trace-loader: {err}"),
+    };
+    let quiet_out = String::from_utf8_lossy(&quiet.stdout);
+    let quiet_err = String::from_utf8_lossy(&quiet.stderr);
+    assert_eq!(
+        quiet.status.code(),
+        Some(0),
+        "stdout:\n{quiet_out}\nstderr:\n{quiet_err}"
+    );
+    assert!(
+        quiet_out.contains("PASS: wave4a-complete"),
+        "stdout:\n{quiet_out}"
+    );
+    assert!(
+        !quiet_err.contains("[LOAD-MISS]") && !quiet_err.contains("[PROC-MISS]"),
+        "expected quiet stderr without --trace-loader, got:\n{quiet_err}"
+    );
+
+    let traced = match Command::new(&wayland_bin)
+        .args(["run", "--trace-loader"])
+        .arg(&test_exe)
+        .output()
+    {
+        Ok(o) => o,
+        Err(err) => panic!("failed to run wave4a fixture with --trace-loader: {err}"),
+    };
+    let traced_out = String::from_utf8_lossy(&traced.stdout);
+    let traced_err = String::from_utf8_lossy(&traced.stderr);
+    assert_eq!(
+        traced.status.code(),
+        Some(0),
+        "stdout:\n{traced_out}\nstderr:\n{traced_err}"
+    );
+    assert!(
+        traced_out.contains("PASS: wave4a-complete"),
+        "stdout:\n{traced_out}"
+    );
+    assert!(
+        traced_err.contains("[LOAD-MISS]") && traced_err.contains("missing_probe_4a.dll"),
+        "expected [LOAD-MISS] for missing_probe_4a.dll, got:\n{traced_err}"
+    );
+    assert!(
+        traced_err.contains("[PROC-MISS]") && traced_err.contains("MissingProc4A"),
+        "expected [PROC-MISS] for MissingProc4A, got:\n{traced_err}"
+    );
+}

@@ -19,14 +19,14 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use linux_host::{
-    BuiltinRegistration, FileDescriptor, HostFilesystem, RunnerOptions, TraceFilter,
-    inspect_executable_with_registry, load_and_run_executable_with_options,
+    BuiltinRegistration, FileDescriptor, HostFilesystem, LoaderTraceMode, RunnerOptions,
+    TraceFilter, inspect_executable_with_registry, load_and_run_executable_with_options,
 };
 use windows_runtime::compat_config::{CompatOptions, PrefixMode, parse_drive_spec};
 use windows_runtime::path::{DriveLetter, DriveMap};
 use windows_runtime::symbol_registry::SymbolRegistry;
 
-const USAGE: &str = "usage: win64-wayland-runner <inspect <file> | run [--prefix=<dir>] [--drive=<L>=<path>] [--emulate-parent-process=<name>] [--block-first-net-req] [--stub-wintrust] [--trace-symbols | --trace-module=<csv>] <exe> | --wayland-check>\n";
+const USAGE: &str = "usage: win64-wayland-runner <inspect <file> | run [--prefix=<dir>] [--drive=<L>=<path>] [--emulate-parent-process=<name>] [--block-first-net-req] [--stub-wintrust] [--trace-loader] [--trace-symbols | --trace-module=<csv>] <exe> | --wayland-check>\n";
 
 fn run_cli() -> Result<i32, String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -61,7 +61,7 @@ fn run_cli() -> Result<i32, String> {
             inspect_executable_with_registry(
                 &bytes,
                 FileDescriptor::STANDARD_OUTPUT,
-                &SymbolRegistry::wave_three_c(),
+                &SymbolRegistry::wave_four_a(),
             )
             .map_err(|err| format!("inspect failed: {err:?}"))?;
             Ok(0)
@@ -73,6 +73,7 @@ fn run_cli() -> Result<i32, String> {
             let mut block_first_net = false;
             let mut stub_wintrust = false;
             let mut trace_symbols = false;
+            let mut trace_loader = false;
             let mut trace_module: Option<String> = None;
             let mut exe_path: Option<String> = None;
             let mut forwarded_flags: Vec<String> = Vec::new();
@@ -111,6 +112,9 @@ fn run_cli() -> Result<i32, String> {
                     forwarded_flags.push(arg.clone());
                 } else if arg == "--stub-wintrust" {
                     stub_wintrust = true;
+                    forwarded_flags.push(arg.clone());
+                } else if arg == "--trace-loader" {
+                    trace_loader = true;
                     forwarded_flags.push(arg.clone());
                 } else if arg == "--trace-symbols" {
                     if trace_symbols || trace_module.is_some() {
@@ -163,6 +167,11 @@ fn run_cli() -> Result<i32, String> {
                 TraceFilter::parse_modules(&csv).map_err(|_| USAGE.to_string())?
             } else {
                 TraceFilter::Disabled
+            };
+            let loader_trace = if trace_loader || trace_symbols {
+                LoaderTraceMode::MissesOnly
+            } else {
+                LoaderTraceMode::Disabled
             };
             let exe_parent = Path::new(&path)
                 .parent()
@@ -277,6 +286,7 @@ fn run_cli() -> Result<i32, String> {
             ];
             let options = RunnerOptions {
                 trace_filter,
+                loader_trace,
                 thread_spawner: Some(&posix_spawner::POSIX_THREAD_SPAWNER),
                 process_spawner: Some(&posix_spawner::POSIX_PROCESS_SPAWNER),
                 dns_resolver: Some(&net_crypto_hooks::GLIBC_DNS_RESOLVER),

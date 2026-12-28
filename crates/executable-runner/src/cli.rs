@@ -1,12 +1,12 @@
 // Copyright (c) budicuy by dolphin developer 2026
 //! Parser argumen CLI bebas `std` untuk binary `win64-runner`.
 
-use linux_host::{DriveLetter, TraceFilter, parse_drive_spec};
+use linux_host::{DriveLetter, LoaderTraceMode, TraceFilter, parse_drive_spec};
 use smallvec::SmallVec;
 
 /// Pesan penggunaan ringkas CLI `win64-runner`.
 pub const USAGE_TEXT: &str =
-    "Usage:\n  win64-runner inspect <path.exe>\n  win64-runner run [--trace-symbols | --trace-module=<list>] [--prefix <dir> | --prefix=<dir>] [--drive=<L>=<path>] [--emulate-parent-process=<name>] [--block-first-net-req] [--stub-wintrust] <path.exe>\n";
+    "Usage:\n  win64-runner inspect <path.exe>\n  win64-runner run [--trace-symbols | --trace-module=<list>] [--trace-loader] [--prefix <dir> | --prefix=<dir>] [--drive=<L>=<path>] [--emulate-parent-process=<name>] [--block-first-net-req] [--stub-wintrust] <path.exe>\n";
 
 /// Command - Perintah CLI yang sudah tervalidasi.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -32,6 +32,8 @@ pub enum Command<'a> {
         stub_wintrust: bool,
         /// Kebijakan pelacakan panggilan API Win64 pada `stderr`.
         trace_filter: TraceFilter,
+        /// Kebijakan pelacakan kegagalan `LoadLibrary`/`GetProcAddress` pada `stderr`.
+        loader_trace: LoaderTraceMode,
     },
 }
 
@@ -54,6 +56,7 @@ pub fn parse_args<'a>(args: &[&'a [u8]]) -> Result<Command<'a>, &'static str> {
         },
         b"run" => {
             let mut trace_filter = TraceFilter::Disabled;
+            let mut loader_trace = LoaderTraceMode::Disabled;
             let mut saw_trace = false;
             let mut prefix_nul: Option<&'a [u8]> = None;
             let mut drives: SmallVec<[(DriveLetter, &'a [u8]); 4]> = SmallVec::new();
@@ -84,6 +87,9 @@ pub fn parse_args<'a>(args: &[&'a [u8]]) -> Result<Command<'a>, &'static str> {
                     };
                     saw_trace = true;
                     trace_filter = parsed;
+                    index += 1;
+                } else if token == b"--trace-loader" {
+                    loader_trace = LoaderTraceMode::MissesOnly;
                     index += 1;
                 } else if token == b"--prefix" {
                     if prefix_nul.is_some() || index + 1 >= rest.len() {
@@ -136,6 +142,7 @@ pub fn parse_args<'a>(args: &[&'a [u8]]) -> Result<Command<'a>, &'static str> {
                 block_first_net_req,
                 stub_wintrust,
                 trace_filter,
+                loader_trace,
             })
         }
         _ => Err(USAGE_TEXT),

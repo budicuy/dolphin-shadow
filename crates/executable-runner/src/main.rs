@@ -180,7 +180,7 @@ extern "C" fn runner_main(argc: usize, argv: *const *const u8) -> ! {
                 inspect_executable_with_registry(
                     &bytes,
                     FileDescriptor::STANDARD_OUTPUT,
-                    &SymbolRegistry::wave_three_c(),
+                    &SymbolRegistry::wave_four_a(),
                 )
             })
             .map(|()| 0),
@@ -192,6 +192,7 @@ extern "C" fn runner_main(argc: usize, argv: *const *const u8) -> ! {
             block_first_net_req,
             stub_wintrust,
             trace_filter,
+            loader_trace,
         } => {
             let exe_parent = parent_dir_of(path_nul);
             let exe_trimmed = path_nul.strip_suffix(&[0]).unwrap_or(path_nul);
@@ -243,6 +244,7 @@ extern "C" fn runner_main(argc: usize, argv: *const *const u8) -> ! {
             };
             let options = RunnerOptions {
                 trace_filter,
+                loader_trace,
                 compat_options,
                 drive_map: drive_map_opt,
                 main_exe_host_path: Some(exe_trimmed),
