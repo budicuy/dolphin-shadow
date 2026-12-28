@@ -6,11 +6,17 @@ use core::ptr::NonNull;
 use core::sync::atomic::{AtomicI32, Ordering};
 use portable_executable::{SymbolLookup, VirtualAddress};
 use smallvec::SmallVec;
+use windows_runtime::crt_helpers::{
+    ascii_to_lower_u16, ascii_to_upper_u16, is_wctype_match, ldexp_f64, parse_u64_base,
+};
 use windows_runtime::nt_types::{FileAccessMode, FileCreationDisposition};
 use windows_runtime::symbol_registry::{SymbolId, SymbolRegistry};
 use windows_runtime::unicode::utf16le_to_utf8;
 
-use crate::syscall::{FileDescriptor, sys_close, sys_fstat_size, sys_fsync, sys_read, sys_write};
+use crate::syscall::{
+    FileDescriptor, SEEK_CUR, SEEK_END, SEEK_SET, sys_close, sys_fstat_size, sys_fsync, sys_lseek,
+    sys_read, sys_write,
+};
 use crate::win64_api::{trace_named_call, with_active_runtime};
 
 const CRT_ENOENT: i32 = 2;
@@ -71,13 +77,87 @@ pub struct CrtAllocation {
     pub align: usize,
 }
 
-/// CrtFile - State stream `FILE*` minimal pada host.
+/// CrtFile - State stream `FILE*` minimal pada host (48 byte selaras ukuran `_iobuf` Windows x64).
+#[repr(C)]
 pub struct CrtFile {
-    /// File descriptor Linux yang dimiliki stream ini.
+    /// File descriptor Linux yang dimiliki stream ini (`0x00`).
     pub fd: FileDescriptor,
-    /// Penanda status terbuka (`false` bila sudah ditutup).
+    /// Penanda status terbuka (`true` bila masih aktif).
     pub open: bool,
+    /// Slot pushback byte untuk `ungetc` (`-1` bila kosong).
+    pub pushback: i32,
+    /// Slot pushback wide char untuk `ungetwc` (`-1` bila kosong).
+    pub pushback_w: i32,
+    /// Padding penyelarasan hingga 48 byte sesuai `sizeof(FILE)` x64.
+    pub reserved: [u8; 32],
 }
+
+const _: () = assert!(core::mem::size_of::<CrtFile>() == 48);
+
+static mut STANDARD_IOB: [CrtFile; 3] = [
+    CrtFile {
+        fd: FileDescriptor::STANDARD_INPUT,
+        open: true,
+        pushback: -1,
+        pushback_w: -1,
+        reserved: [0; 32],
+    },
+    CrtFile {
+        fd: FileDescriptor::STANDARD_OUTPUT,
+        open: true,
+        pushback: -1,
+        pushback_w: -1,
+        reserved: [0; 32],
+    },
+    CrtFile {
+        fd: FileDescriptor::STANDARD_ERROR,
+        open: true,
+        pushback: -1,
+        pushback_w: -1,
+        reserved: [0; 32],
+    },
+];
+
+/// CrtLconv - Subset minimal `struct lconv` locale `"C"` Windows x64.
+#[repr(C)]
+pub struct CrtLconv {
+    /// Pemisah desimal (`"."`).
+    pub decimal_point: *const u8,
+    /// Pemisah ribuan (`""`).
+    pub thousands_sep: *const u8,
+    /// Aturan grouping (`""`).
+    pub grouping: *const u8,
+    /// Simbol mata uang internasional (`""`).
+    pub int_curr_symbol: *const u8,
+    /// Simbol mata uang lokal (`""`).
+    pub currency_symbol: *const u8,
+    /// Pemisah desimal mata uang (`""`).
+    pub mon_decimal_point: *const u8,
+    /// Pemisah ribuan mata uang (`""`).
+    pub mon_thousands_sep: *const u8,
+    /// Grouping mata uang (`""`).
+    pub mon_grouping: *const u8,
+    /// Tanda positif (`""`).
+    pub positive_sign: *const u8,
+    /// Tanda negatif (`""`).
+    pub negative_sign: *const u8,
+}
+
+// SAFETY: Seluruh pointer di `C_LOCALE_LCONV` menunjuk literal byte `'static` immutable.
+unsafe impl Sync for CrtLconv {}
+
+static C_LOCALE_LCONV: CrtLconv = CrtLconv {
+    decimal_point: c".".as_ptr().cast::<u8>(),
+    thousands_sep: c"".as_ptr().cast::<u8>(),
+    grouping: c"".as_ptr().cast::<u8>(),
+    int_curr_symbol: c"".as_ptr().cast::<u8>(),
+    currency_symbol: c"".as_ptr().cast::<u8>(),
+    mon_decimal_point: c"".as_ptr().cast::<u8>(),
+    mon_thousands_sep: c"".as_ptr().cast::<u8>(),
+    mon_grouping: c"".as_ptr().cast::<u8>(),
+    positive_sign: c"".as_ptr().cast::<u8>(),
+    negative_sign: c"".as_ptr().cast::<u8>(),
+};
 
 fn read_c_str<'a>(ptr: *const u8) -> Option<&'a str> {
     if ptr.is_null() {
@@ -213,7 +293,13 @@ fn open_crt_stream(path: &str, mode: &str) -> *mut CrtFile {
         let typed = ptr.cast::<CrtFile>();
         // SAFETY: `typed` unik dan writable.
         unsafe {
-            typed.as_ptr().write(CrtFile { fd, open: true });
+            typed.as_ptr().write(CrtFile {
+                fd,
+                open: true,
+                pushback: -1,
+                pushback_w: -1,
+                reserved: [0; 32],
+            });
         }
         state.crt_files.push(typed);
         typed.as_ptr()
@@ -622,6 +708,860 @@ extern "win64" fn msvcrt_abort() -> ! {
     crate::syscall::sys_exit_group(134)
 }
 
+/// # Safety
+/// `stream` tidak boleh null dan tidak boleh digunakan bersamaan dari luar kontrak CRT.
+fn is_standard_iob(stream: *mut CrtFile) -> Option<usize> {
+    let base = core::ptr::addr_of!(STANDARD_IOB).addr();
+    let target = stream.addr();
+    let stride = core::mem::size_of::<CrtFile>();
+    let delta = target.checked_sub(base)?;
+    if delta.is_multiple_of(stride) {
+        let idx = delta / stride;
+        if idx < 3 {
+            return Some(idx);
+        }
+    }
+    None
+}
+
+fn alloc_crt_file_for_fd(fd: FileDescriptor) -> *mut CrtFile {
+    with_active_runtime(|state| {
+        let layout = Layout::new::<CrtFile>();
+        // SAFETY: `MmapAllocator` mengembalikan blok valid untuk `Layout::new::<CrtFile>()`.
+        let raw = unsafe { state.allocator.alloc(layout) };
+        let nn = NonNull::new(raw)?;
+        let typed = nn.cast::<CrtFile>();
+        // SAFETY: `typed` unik dan berukuran tepat `size_of::<CrtFile>()`.
+        unsafe {
+            typed.as_ptr().write(CrtFile {
+                fd,
+                open: true,
+                pushback: -1,
+                pushback_w: -1,
+                reserved: [0; 32],
+            });
+        }
+        state.crt_files.push(typed);
+        Some(typed.as_ptr())
+    })
+    .flatten()
+    .unwrap_or(core::ptr::null_mut())
+}
+
+fn lookup_open_crt_fd_any(stream: *mut CrtFile) -> Option<FileDescriptor> {
+    if let Some(idx) = is_standard_iob(stream) {
+        return match idx {
+            0 => Some(FileDescriptor::STANDARD_INPUT),
+            1 => Some(FileDescriptor::STANDARD_OUTPUT),
+            _ => Some(FileDescriptor::STANDARD_ERROR),
+        };
+    }
+    lookup_open_crt_fd(stream)
+}
+
+extern "win64" fn msvcrt_lc_codepage_func() -> u32 {
+    trace_named_call("msvcrt.dll", "___lc_codepage_func", 65001);
+    65001
+}
+
+extern "win64" fn msvcrt_mb_cur_max_func() -> i32 {
+    trace_named_call("msvcrt.dll", "___mb_cur_max_func", 1);
+    1
+}
+
+extern "win64" fn msvcrt_iob_func() -> *mut CrtFile {
+    let ptr = core::ptr::addr_of_mut!(STANDARD_IOB).cast::<CrtFile>();
+    trace_named_call(
+        "msvcrt.dll",
+        "__iob_func",
+        u64::try_from(ptr.addr()).unwrap_or(0),
+    );
+    ptr
+}
+
+extern "win64" fn msvcrt_setusermatherr(_handler: *const u8) {
+    trace_named_call("msvcrt.dll", "__setusermatherr", 0);
+}
+
+extern "win64" fn msvcrt_amsg_exit(code: i32) -> ! {
+    trace_named_call(
+        "msvcrt.dll",
+        "_amsg_exit",
+        u64::from_ne_bytes(i64::from(code).to_ne_bytes()),
+    );
+    crate::syscall::sys_exit_group(if code == 0 { 3 } else { code })
+}
+
+extern "win64" fn msvcrt_fdopen(fd_raw: i32, _mode: *const u8) -> *mut CrtFile {
+    if fd_raw < 0 {
+        set_crt_errno(CRT_EBADF);
+        return core::ptr::null_mut();
+    }
+    let ptr = alloc_crt_file_for_fd(FileDescriptor::from_raw(fd_raw));
+    trace_named_call(
+        "msvcrt.dll",
+        "_fdopen",
+        u64::try_from(ptr.addr()).unwrap_or(0),
+    );
+    ptr
+}
+
+extern "win64" fn msvcrt_filelengthi64(fd_raw: i32) -> i64 {
+    if fd_raw < 0 {
+        set_crt_errno(CRT_EBADF);
+        return -1;
+    }
+    let result = match sys_fstat_size(FileDescriptor::from_raw(fd_raw)) {
+        Ok(sz) => i64::try_from(sz).unwrap_or(-1),
+        Err(err) => {
+            set_crt_errno(err.0);
+            -1
+        }
+    };
+    trace_named_call(
+        "msvcrt.dll",
+        "_filelengthi64",
+        u64::from_ne_bytes(result.to_ne_bytes()),
+    );
+    result
+}
+
+extern "win64" fn msvcrt_fileno(stream: *mut CrtFile) -> i32 {
+    if stream.is_null() {
+        set_crt_errno(CRT_EINVAL);
+        return -1;
+    }
+    let fd_val = lookup_open_crt_fd_any(stream)
+        .map(FileDescriptor::as_raw)
+        .unwrap_or(-1);
+    if fd_val < 0 {
+        set_crt_errno(CRT_EBADF);
+    }
+    trace_named_call(
+        "msvcrt.dll",
+        "_fileno",
+        u64::from_ne_bytes(i64::from(fd_val).to_ne_bytes()),
+    );
+    fd_val
+}
+
+extern "win64" fn msvcrt_get_osfhandle(fd_raw: i32) -> i64 {
+    let val = if fd_raw < 0 {
+        set_crt_errno(CRT_EBADF);
+        -1
+    } else {
+        i64::from(fd_raw)
+    };
+    trace_named_call(
+        "msvcrt.dll",
+        "_get_osfhandle",
+        u64::from_ne_bytes(val.to_ne_bytes()),
+    );
+    val
+}
+
+extern "win64" fn msvcrt_lseeki64(fd_raw: i32, offset: i64, origin: i32) -> i64 {
+    if fd_raw < 0 {
+        set_crt_errno(CRT_EBADF);
+        return -1;
+    }
+    let whence = match origin {
+        0 => SEEK_SET,
+        1 => SEEK_CUR,
+        2 => SEEK_END,
+        _ => {
+            set_crt_errno(CRT_EINVAL);
+            return -1;
+        }
+    };
+    let pos = match sys_lseek(FileDescriptor::from_raw(fd_raw), offset, whence) {
+        Ok(p) => i64::try_from(p).unwrap_or(-1),
+        Err(err) => {
+            set_crt_errno(err.0);
+            -1
+        }
+    };
+    trace_named_call(
+        "msvcrt.dll",
+        "_lseeki64",
+        u64::from_ne_bytes(pos.to_ne_bytes()),
+    );
+    pos
+}
+
+extern "win64" fn msvcrt_read(fd_raw: i32, buf: *mut u8, count: u32) -> i32 {
+    if fd_raw < 0 || (buf.is_null() && count > 0) {
+        set_crt_errno(CRT_EINVAL);
+        return -1;
+    }
+    if count == 0 {
+        return 0;
+    }
+    let Ok(len) = usize::try_from(count) else {
+        return -1;
+    };
+    // SAFETY: Pemanggil Win64 menjamin `buf` writable sepanjang `count` byte.
+    let slice = unsafe { core::slice::from_raw_parts_mut(buf, len) };
+    let res = match sys_read(FileDescriptor::from_raw(fd_raw), slice) {
+        Ok(n) => i32::try_from(n).unwrap_or(-1),
+        Err(err) => {
+            set_crt_errno(err.0);
+            -1
+        }
+    };
+    trace_named_call(
+        "msvcrt.dll",
+        "_read",
+        u64::from_ne_bytes(i64::from(res).to_ne_bytes()),
+    );
+    res
+}
+
+extern "win64" fn msvcrt_write(fd_raw: i32, buf: *const u8, count: u32) -> i32 {
+    if fd_raw < 0 || (buf.is_null() && count > 0) {
+        set_crt_errno(CRT_EINVAL);
+        return -1;
+    }
+    if count == 0 {
+        return 0;
+    }
+    let Ok(len) = usize::try_from(count) else {
+        return -1;
+    };
+    // SAFETY: Pemanggil Win64 menjamin `buf` readable sepanjang `count` byte.
+    let slice = unsafe { core::slice::from_raw_parts(buf, len) };
+    let res = match sys_write(FileDescriptor::from_raw(fd_raw), slice) {
+        Ok(n) => i32::try_from(n).unwrap_or(-1),
+        Err(err) => {
+            set_crt_errno(err.0);
+            -1
+        }
+    };
+    trace_named_call(
+        "msvcrt.dll",
+        "_write",
+        u64::from_ne_bytes(i64::from(res).to_ne_bytes()),
+    );
+    res
+}
+
+extern "win64" fn msvcrt_wfopen_s(
+    out_file: *mut *mut CrtFile,
+    path: *const u16,
+    mode: *const u16,
+) -> i32 {
+    if out_file.is_null() || path.is_null() || mode.is_null() {
+        set_crt_errno(CRT_EINVAL);
+        return CRT_EINVAL;
+    }
+    let opened = msvcrt_wfopen(path, mode);
+    // SAFETY: `out_file` sudah dicek non-null.
+    unsafe { out_file.write(opened) };
+    if opened.is_null() { CRT_ENOENT } else { 0 }
+}
+
+fn c_str_bytes<'a>(ptr: *const u8) -> Option<&'a [u8]> {
+    if ptr.is_null() {
+        return None;
+    }
+    let mut len = 0usize;
+    // SAFETY: Pemanggil Win64 menjamin C-string null-terminated.
+    while unsafe { ptr.add(len).read() } != 0 {
+        len = len.saturating_add(1);
+    }
+    // SAFETY: Rentang `len` byte valid dan immutable.
+    Some(unsafe { core::slice::from_raw_parts(ptr, len) })
+}
+
+extern "win64" fn msvcrt_strtoui64(nptr: *const u8, endptr: *mut *const u8, base: i32) -> u64 {
+    let Some(bytes) = c_str_bytes(nptr) else {
+        if !endptr.is_null() {
+            // SAFETY: `endptr` non-null dan writable.
+            unsafe { endptr.write(nptr) };
+        }
+        return 0;
+    };
+    let radix = u32::try_from(base).unwrap_or(0);
+    let (val, consumed, overflow) = parse_u64_base(bytes, radix);
+    if overflow {
+        set_crt_errno(34);
+    }
+    if !endptr.is_null() {
+        // SAFETY: `consumed <= bytes.len()` berada di dalam string input.
+        let end = unsafe { nptr.add(consumed) };
+        // SAFETY: `endptr` non-null dan writable.
+        unsafe { endptr.write(end) };
+    }
+    trace_named_call("msvcrt.dll", "_strtoui64", val);
+    val
+}
+
+extern "win64" fn msvcrt_strtoul(nptr: *const u8, endptr: *mut *const u8, base: i32) -> u32 {
+    let val = msvcrt_strtoui64(nptr, endptr, base);
+    u32::try_from(val).unwrap_or(u32::MAX)
+}
+
+extern "win64" fn msvcrt_fputc(ch: i32, stream: *mut CrtFile) -> i32 {
+    let Some(fd) = lookup_open_crt_fd_any(stream) else {
+        set_crt_errno(CRT_EBADF);
+        return -1;
+    };
+    let byte = [u8::try_from(ch & 0xFF).unwrap_or(0)];
+    let rc = match sys_write(fd, &byte) {
+        Ok(1) => i32::from(byte[0]),
+        _ => -1,
+    };
+    trace_named_call(
+        "msvcrt.dll",
+        "fputc",
+        u64::from_ne_bytes(i64::from(rc).to_ne_bytes()),
+    );
+    rc
+}
+
+extern "win64" fn msvcrt_putc(ch: i32, stream: *mut CrtFile) -> i32 {
+    let Some(fd) = lookup_open_crt_fd_any(stream) else {
+        set_crt_errno(CRT_EBADF);
+        return -1;
+    };
+    let byte = [u8::try_from(ch & 0xFF).unwrap_or(0)];
+    match sys_write(fd, &byte) {
+        Ok(1) => i32::from(byte[0]),
+        _ => -1,
+    }
+}
+
+extern "win64" fn msvcrt_fputs(text: *const u8, stream: *mut CrtFile) -> i32 {
+    let Some(bytes) = c_str_bytes(text) else {
+        return -1;
+    };
+    let Some(fd) = lookup_open_crt_fd_any(stream) else {
+        set_crt_errno(CRT_EBADF);
+        return -1;
+    };
+    let mut off = 0usize;
+    while off < bytes.len() {
+        match sys_write(fd, &bytes[off..]) {
+            Ok(0) | Err(_) => return -1,
+            Ok(n) => off = off.saturating_add(n),
+        }
+    }
+    0
+}
+
+extern "win64" fn msvcrt_fputwc(ch: u16, stream: *mut CrtFile) -> i32 {
+    let Some(fd) = lookup_open_crt_fd_any(stream) else {
+        set_crt_errno(CRT_EBADF);
+        return -1;
+    };
+    let units = [ch];
+    let utf8 = utf16le_to_utf8(&units);
+    if sys_write(fd, &utf8).is_ok() {
+        i32::from(ch)
+    } else {
+        -1
+    }
+}
+
+extern "win64" fn msvcrt_putwc(ch: u16, stream: *mut CrtFile) -> i32 {
+    let Some(fd) = lookup_open_crt_fd_any(stream) else {
+        set_crt_errno(CRT_EBADF);
+        return -1;
+    };
+    let utf8 = utf16le_to_utf8(&[ch]);
+    if sys_write(fd, &utf8).is_ok() {
+        i32::from(ch)
+    } else {
+        -1
+    }
+}
+
+extern "win64" fn msvcrt_fseek(stream: *mut CrtFile, offset: i32, origin: i32) -> i32 {
+    let Some(fd) = lookup_open_crt_fd_any(stream) else {
+        set_crt_errno(CRT_EBADF);
+        return -1;
+    };
+    let whence = match origin {
+        0 => SEEK_SET,
+        1 => SEEK_CUR,
+        2 => SEEK_END,
+        _ => {
+            set_crt_errno(CRT_EINVAL);
+            return -1;
+        }
+    };
+    let clear_pushback = with_active_runtime(|state| {
+        if let Some(entry) = state.crt_files.iter_mut().find(|p| p.as_ptr() == stream) {
+            // SAFETY: `entry` dimiliki oleh `state.crt_files`.
+            unsafe {
+                entry.as_mut().pushback = -1;
+                entry.as_mut().pushback_w = -1;
+            }
+        }
+    });
+    let _ = clear_pushback;
+    if sys_lseek(fd, i64::from(offset), whence).is_ok() {
+        0
+    } else {
+        -1
+    }
+}
+
+extern "win64" fn msvcrt_ftell(stream: *mut CrtFile) -> i32 {
+    let Some(fd) = lookup_open_crt_fd_any(stream) else {
+        set_crt_errno(CRT_EBADF);
+        return -1;
+    };
+    let pos = match sys_lseek(fd, 0, SEEK_CUR) {
+        Ok(p) => i32::try_from(p).unwrap_or(-1),
+        Err(_) => -1,
+    };
+    trace_named_call(
+        "msvcrt.dll",
+        "ftell",
+        u64::from_ne_bytes(i64::from(pos).to_ne_bytes()),
+    );
+    pos
+}
+
+extern "win64" fn msvcrt_fgetpos(stream: *mut CrtFile, pos_out: *mut i64) -> i32 {
+    if pos_out.is_null() {
+        set_crt_errno(CRT_EINVAL);
+        return -1;
+    }
+    let Some(fd) = lookup_open_crt_fd_any(stream) else {
+        set_crt_errno(CRT_EBADF);
+        return -1;
+    };
+    match sys_lseek(fd, 0, SEEK_CUR) {
+        Ok(p) => {
+            // SAFETY: `pos_out` non-null dan writable 8 byte.
+            unsafe { pos_out.write(i64::try_from(p).unwrap_or(0)) };
+            0
+        }
+        Err(_) => -1,
+    }
+}
+
+extern "win64" fn msvcrt_fsetpos(stream: *mut CrtFile, pos_in: *const i64) -> i32 {
+    if pos_in.is_null() {
+        set_crt_errno(CRT_EINVAL);
+        return -1;
+    }
+    let Some(fd) = lookup_open_crt_fd_any(stream) else {
+        set_crt_errno(CRT_EBADF);
+        return -1;
+    };
+    // SAFETY: `pos_in` non-null dan readable 8 byte.
+    let target = unsafe { pos_in.read() };
+    if sys_lseek(fd, target, SEEK_SET).is_ok() {
+        0
+    } else {
+        -1
+    }
+}
+
+extern "win64" fn msvcrt_getc(stream: *mut CrtFile) -> i32 {
+    let pushed = with_active_runtime(|state| {
+        let entry = state.crt_files.iter_mut().find(|p| p.as_ptr() == stream)?;
+        // SAFETY: `entry` dimiliki oleh `state.crt_files`.
+        let file = unsafe { entry.as_mut() };
+        if file.pushback >= 0 {
+            let b = file.pushback;
+            file.pushback = -1;
+            Some(b)
+        } else {
+            None
+        }
+    })
+    .flatten();
+    if let Some(b) = pushed {
+        return b;
+    }
+    let Some(fd) = lookup_open_crt_fd_any(stream) else {
+        return -1;
+    };
+    let mut byte = [0u8; 1];
+    match sys_read(fd, &mut byte) {
+        Ok(1) => i32::from(byte[0]),
+        _ => -1,
+    }
+}
+
+extern "win64" fn msvcrt_getwc(stream: *mut CrtFile) -> i32 {
+    let pushed = with_active_runtime(|state| {
+        let entry = state.crt_files.iter_mut().find(|p| p.as_ptr() == stream)?;
+        // SAFETY: `entry` dimiliki oleh `state.crt_files`.
+        let file = unsafe { entry.as_mut() };
+        if file.pushback_w >= 0 {
+            let w = file.pushback_w;
+            file.pushback_w = -1;
+            Some(w)
+        } else {
+            None
+        }
+    })
+    .flatten();
+    if let Some(w) = pushed {
+        return w;
+    }
+    msvcrt_getc(stream)
+}
+
+extern "win64" fn msvcrt_ungetc(ch: i32, stream: *mut CrtFile) -> i32 {
+    if ch < 0 || stream.is_null() {
+        return -1;
+    }
+    let byte = ch & 0xFF;
+    let stored = with_active_runtime(|state| {
+        let entry = state.crt_files.iter_mut().find(|p| p.as_ptr() == stream)?;
+        // SAFETY: `entry` dimiliki oleh `state.crt_files`.
+        unsafe { entry.as_mut().pushback = byte };
+        Some(byte)
+    })
+    .flatten();
+    stored.unwrap_or(-1)
+}
+
+extern "win64" fn msvcrt_ungetwc(ch: i32, stream: *mut CrtFile) -> i32 {
+    if ch < 0 || stream.is_null() {
+        return -1;
+    }
+    let val = ch & 0xFFFF;
+    let stored = with_active_runtime(|state| {
+        let entry = state.crt_files.iter_mut().find(|p| p.as_ptr() == stream)?;
+        // SAFETY: `entry` dimiliki oleh `state.crt_files`.
+        unsafe { entry.as_mut().pushback_w = val };
+        Some(val)
+    })
+    .flatten();
+    stored.unwrap_or(-1)
+}
+
+extern "win64" fn msvcrt_setvbuf(
+    _stream: *mut CrtFile,
+    _buf: *mut u8,
+    _mode: i32,
+    _size: u64,
+) -> i32 {
+    0
+}
+
+extern "win64" fn msvcrt_vfprintf(
+    stream: *mut CrtFile,
+    format: *const u8,
+    _va_list: *const u64,
+) -> i32 {
+    let Some(bytes) = c_str_bytes(format) else {
+        return -1;
+    };
+    let Some(fd) = lookup_open_crt_fd_any(stream) else {
+        return -1;
+    };
+    let _ = sys_write(fd, bytes);
+    i32::try_from(bytes.len()).unwrap_or(0)
+}
+
+extern "win64" fn msvcrt_fwprintf(
+    stream: *mut CrtFile,
+    format: *const u16,
+    _a0: u64,
+    _a1: u64,
+) -> i32 {
+    let Some(bytes) = read_wide_c_str(format) else {
+        return -1;
+    };
+    let Some(fd) = lookup_open_crt_fd_any(stream) else {
+        return -1;
+    };
+    let _ = sys_write(fd, &bytes);
+    i32::try_from(bytes.len()).unwrap_or(0)
+}
+
+extern "win64" fn msvcrt_getenv(_name: *const u8) -> *const u8 {
+    trace_named_call("msvcrt.dll", "getenv", 0);
+    core::ptr::null()
+}
+
+extern "win64" fn msvcrt_iswctype(ch: u16, desc: u16) -> i32 {
+    i32::from(is_wctype_match(ch, desc))
+}
+
+extern "win64" fn msvcrt_ldexp(value: f64, exp: i32) -> f64 {
+    ldexp_f64(value, exp)
+}
+
+extern "win64" fn msvcrt_localeconv() -> *const CrtLconv {
+    core::ptr::addr_of!(C_LOCALE_LCONV)
+}
+
+extern "win64" fn msvcrt_setlocale(_category: i32, _locale: *const u8) -> *const u8 {
+    c"C".as_ptr().cast::<u8>()
+}
+
+extern "win64" fn msvcrt_memchr(ptr: *const u8, value: i32, num: u64) -> *const u8 {
+    if ptr.is_null() {
+        return core::ptr::null();
+    }
+    let target = u8::try_from(value & 0xFF).unwrap_or(0);
+    let len = usize::try_from(num).unwrap_or(0);
+    // SAFETY: Pemanggil menjamin `ptr` readable sepanjang `len` byte.
+    let slice = unsafe { core::slice::from_raw_parts(ptr, len) };
+    match slice.iter().position(|&b| b == target) {
+        // SAFETY: `pos < len` berada di dalam slice sumber.
+        Some(pos) => unsafe { ptr.add(pos) },
+        None => core::ptr::null(),
+    }
+}
+
+extern "win64" fn msvcrt_memcmp(left: *const u8, right: *const u8, num: u64) -> i32 {
+    if left.is_null() || right.is_null() || num == 0 {
+        return 0;
+    }
+    let len = usize::try_from(num).unwrap_or(0);
+    // SAFETY: Pemanggil menjamin kedua buffer readable sepanjang `len` byte.
+    let (a, b) = unsafe {
+        (
+            core::slice::from_raw_parts(left, len),
+            core::slice::from_raw_parts(right, len),
+        )
+    };
+    for idx in 0..len {
+        if a[idx] != b[idx] {
+            return i32::from(a[idx]) - i32::from(b[idx]);
+        }
+    }
+    0
+}
+
+extern "win64" fn msvcrt_memcpy(dst: *mut u8, src: *const u8, num: u64) -> *mut u8 {
+    if dst.is_null() || src.is_null() || num == 0 {
+        return dst;
+    }
+    let len = usize::try_from(num).unwrap_or(0);
+    // SAFETY: Kontrak `memcpy` menjamin sumber/tujuan tidak tumpang tindih sepanjang `len` byte.
+    unsafe { core::ptr::copy_nonoverlapping(src, dst, len) };
+    dst
+}
+
+extern "win64" fn msvcrt_memmove(dst: *mut u8, src: *const u8, num: u64) -> *mut u8 {
+    if dst.is_null() || src.is_null() || num == 0 {
+        return dst;
+    }
+    let len = usize::try_from(num).unwrap_or(0);
+    // SAFETY: `core::ptr::copy` aman untuk rentang sumber dan tujuan yang saling tumpang tindih.
+    unsafe { core::ptr::copy(src, dst, len) };
+    dst
+}
+
+extern "win64" fn msvcrt_memset(dst: *mut u8, value: i32, num: u64) -> *mut u8 {
+    if dst.is_null() || num == 0 {
+        return dst;
+    }
+    let byte = u8::try_from(value & 0xFF).unwrap_or(0);
+    let len = usize::try_from(num).unwrap_or(0);
+    // SAFETY: Pemanggil menjamin `dst` writable sepanjang `len` byte.
+    unsafe { core::ptr::write_bytes(dst, byte, len) };
+    dst
+}
+
+extern "win64" fn msvcrt_strchr(text: *const u8, ch: i32) -> *const u8 {
+    if text.is_null() {
+        return core::ptr::null();
+    }
+    let target = u8::try_from(ch & 0xFF).unwrap_or(0);
+    let mut idx = 0usize;
+    loop {
+        // SAFETY: String C berakhir nol.
+        let b = unsafe { text.add(idx).read() };
+        if b == target {
+            // SAFETY: `idx` masih berada di dalam string input.
+            return unsafe { text.add(idx) };
+        }
+        if b == 0 {
+            return core::ptr::null();
+        }
+        idx = idx.saturating_add(1);
+    }
+}
+
+extern "win64" fn msvcrt_strcmp(left: *const u8, right: *const u8) -> i32 {
+    if left.is_null() || right.is_null() {
+        return 0;
+    }
+    let mut idx = 0usize;
+    loop {
+        // SAFETY: Kedua string C berakhir nol.
+        let (a, b) = unsafe { (left.add(idx).read(), right.add(idx).read()) };
+        if a != b || a == 0 {
+            return i32::from(a) - i32::from(b);
+        }
+        idx = idx.saturating_add(1);
+    }
+}
+
+extern "win64" fn msvcrt_strcoll(left: *const u8, right: *const u8) -> i32 {
+    msvcrt_strcmp(left, right)
+}
+
+extern "win64" fn msvcrt_strerror(errnum: i32) -> *const u8 {
+    match errnum {
+        0 => c"No error".as_ptr().cast::<u8>(),
+        CRT_ENOENT => c"No such file or directory".as_ptr().cast::<u8>(),
+        CRT_EBADF => c"Bad file descriptor".as_ptr().cast::<u8>(),
+        CRT_ENOMEM => c"Not enough memory".as_ptr().cast::<u8>(),
+        CRT_EINVAL => c"Invalid argument".as_ptr().cast::<u8>(),
+        _ => c"Unknown error".as_ptr().cast::<u8>(),
+    }
+}
+
+extern "win64" fn msvcrt_strftime(
+    buf: *mut u8,
+    max_size: u64,
+    _fmt: *const u8,
+    _tm: *const u8,
+) -> u64 {
+    if !buf.is_null() && max_size > 0 {
+        // SAFETY: `buf` writable minimal 1 byte.
+        unsafe { buf.write(0) };
+    }
+    0
+}
+
+extern "win64" fn msvcrt_strlen(text: *const u8) -> u64 {
+    if text.is_null() {
+        return 0;
+    }
+    let mut len = 0usize;
+    // SAFETY: String C berakhir nol.
+    while unsafe { text.add(len).read() } != 0 {
+        len = len.saturating_add(1);
+    }
+    u64::try_from(len).unwrap_or(0)
+}
+
+extern "win64" fn msvcrt_strncmp(left: *const u8, right: *const u8, count: u64) -> i32 {
+    if left.is_null() || right.is_null() || count == 0 {
+        return 0;
+    }
+    let max_len = usize::try_from(count).unwrap_or(0);
+    for idx in 0..max_len {
+        // SAFETY: Kedua string valid hingga `max_len` atau byte nol pertama.
+        let (a, b) = unsafe { (left.add(idx).read(), right.add(idx).read()) };
+        if a != b || a == 0 {
+            return i32::from(a) - i32::from(b);
+        }
+    }
+    0
+}
+
+extern "win64" fn msvcrt_strncpy(dst: *mut u8, src: *const u8, count: u64) -> *mut u8 {
+    if dst.is_null() || src.is_null() || count == 0 {
+        return dst;
+    }
+    let max_len = usize::try_from(count).unwrap_or(0);
+    let mut ended = false;
+    for idx in 0..max_len {
+        let b = if ended {
+            0
+        } else {
+            // SAFETY: `src` valid hingga null terminator.
+            let ch = unsafe { src.add(idx).read() };
+            if ch == 0 {
+                ended = true;
+            }
+            ch
+        };
+        // SAFETY: `dst` writable sepanjang `max_len` byte.
+        unsafe { dst.add(idx).write(b) };
+    }
+    dst
+}
+
+extern "win64" fn msvcrt_strxfrm(dst: *mut u8, src: *const u8, count: u64) -> u64 {
+    let len = msvcrt_strlen(src);
+    if !dst.is_null() && count > 0 {
+        let copy = count.min(len.saturating_add(1));
+        msvcrt_strncpy(dst, src, copy);
+    }
+    len
+}
+
+extern "win64" fn msvcrt_towlower(ch: u16) -> u16 {
+    ascii_to_lower_u16(ch)
+}
+
+extern "win64" fn msvcrt_towupper(ch: u16) -> u16 {
+    ascii_to_upper_u16(ch)
+}
+
+extern "win64" fn msvcrt_wcscmp(left: *const u16, right: *const u16) -> i32 {
+    if left.is_null() || right.is_null() {
+        return 0;
+    }
+    let mut idx = 0usize;
+    loop {
+        // SAFETY: Kedua wide string berakhir `0u16`.
+        let (a, b) = unsafe { (left.add(idx).read(), right.add(idx).read()) };
+        if a != b || a == 0 {
+            return i32::from(a) - i32::from(b);
+        }
+        idx = idx.saturating_add(1);
+    }
+}
+
+extern "win64" fn msvcrt_wcscoll(left: *const u16, right: *const u16) -> i32 {
+    msvcrt_wcscmp(left, right)
+}
+
+extern "win64" fn msvcrt_wcsftime(
+    buf: *mut u16,
+    max_size: u64,
+    _fmt: *const u16,
+    _tm: *const u8,
+) -> u64 {
+    if !buf.is_null() && max_size > 0 {
+        // SAFETY: `buf` writable minimal 1 code unit.
+        unsafe { buf.write(0) };
+    }
+    0
+}
+
+extern "win64" fn msvcrt_wcslen(text: *const u16) -> u64 {
+    if text.is_null() {
+        return 0;
+    }
+    let mut len = 0usize;
+    // SAFETY: Wide string berakhir `0u16`.
+    while unsafe { text.add(len).read() } != 0 {
+        len = len.saturating_add(1);
+    }
+    u64::try_from(len).unwrap_or(0)
+}
+
+extern "win64" fn msvcrt_wcsxfrm(dst: *mut u16, src: *const u16, count: u64) -> u64 {
+    let len = msvcrt_wcslen(src);
+    if !dst.is_null() && count > 0 {
+        let max_len = usize::try_from(count).unwrap_or(0);
+        let mut ended = false;
+        for idx in 0..max_len {
+            let ch = if ended {
+                0
+            } else {
+                // SAFETY: `src` valid hingga `0u16`.
+                let c = unsafe { src.add(idx).read() };
+                if c == 0 {
+                    ended = true;
+                }
+                c
+            };
+            // SAFETY: `dst` writable sepanjang `max_len` code unit.
+            unsafe { dst.add(idx).write(ch) };
+        }
+    }
+    len
+}
+
 /// handler_address - Mengembalikan `VirtualAddress` handler `msvcrt.dll` untuk `id`.
 ///
 /// # Parameters
@@ -653,6 +1593,63 @@ pub fn handler_address(id: SymbolId) -> Option<VirtualAddress> {
         SymbolId::MsvcrtErrno => (msvcrt_errno as *const ()).addr(),
         SymbolId::MsvcrtWcsicmp => (msvcrt_wcsicmp as *const ()).addr(),
         SymbolId::MsvcrtAbort => (msvcrt_abort as *const ()).addr(),
+        SymbolId::MsvcrtLcCodepageFunc => (msvcrt_lc_codepage_func as *const ()).addr(),
+        SymbolId::MsvcrtMbCurMaxFunc => (msvcrt_mb_cur_max_func as *const ()).addr(),
+        SymbolId::MsvcrtIobFunc => (msvcrt_iob_func as *const ()).addr(),
+        SymbolId::MsvcrtSetusermatherr => (msvcrt_setusermatherr as *const ()).addr(),
+        SymbolId::MsvcrtAmsgExit => (msvcrt_amsg_exit as *const ()).addr(),
+        SymbolId::MsvcrtFdopen => (msvcrt_fdopen as *const ()).addr(),
+        SymbolId::MsvcrtFilelengthi64 => (msvcrt_filelengthi64 as *const ()).addr(),
+        SymbolId::MsvcrtFileno => (msvcrt_fileno as *const ()).addr(),
+        SymbolId::MsvcrtGetOsfhandle => (msvcrt_get_osfhandle as *const ()).addr(),
+        SymbolId::MsvcrtLseeki64 => (msvcrt_lseeki64 as *const ()).addr(),
+        SymbolId::MsvcrtRead => (msvcrt_read as *const ()).addr(),
+        SymbolId::MsvcrtStrtoui64 => (msvcrt_strtoui64 as *const ()).addr(),
+        SymbolId::MsvcrtWfopenS => (msvcrt_wfopen_s as *const ()).addr(),
+        SymbolId::MsvcrtWrite => (msvcrt_write as *const ()).addr(),
+        SymbolId::MsvcrtFgetpos => (msvcrt_fgetpos as *const ()).addr(),
+        SymbolId::MsvcrtFputc => (msvcrt_fputc as *const ()).addr(),
+        SymbolId::MsvcrtFputs => (msvcrt_fputs as *const ()).addr(),
+        SymbolId::MsvcrtFputwc => (msvcrt_fputwc as *const ()).addr(),
+        SymbolId::MsvcrtFseek => (msvcrt_fseek as *const ()).addr(),
+        SymbolId::MsvcrtFsetpos => (msvcrt_fsetpos as *const ()).addr(),
+        SymbolId::MsvcrtFtell => (msvcrt_ftell as *const ()).addr(),
+        SymbolId::MsvcrtFwprintf => (msvcrt_fwprintf as *const ()).addr(),
+        SymbolId::MsvcrtGetc => (msvcrt_getc as *const ()).addr(),
+        SymbolId::MsvcrtGetenv => (msvcrt_getenv as *const ()).addr(),
+        SymbolId::MsvcrtGetwc => (msvcrt_getwc as *const ()).addr(),
+        SymbolId::MsvcrtIswctype => (msvcrt_iswctype as *const ()).addr(),
+        SymbolId::MsvcrtLdexp => (msvcrt_ldexp as *const ()).addr(),
+        SymbolId::MsvcrtLocaleconv => (msvcrt_localeconv as *const ()).addr(),
+        SymbolId::MsvcrtMemchr => (msvcrt_memchr as *const ()).addr(),
+        SymbolId::MsvcrtMemcmp => (msvcrt_memcmp as *const ()).addr(),
+        SymbolId::MsvcrtMemcpy => (msvcrt_memcpy as *const ()).addr(),
+        SymbolId::MsvcrtMemmove => (msvcrt_memmove as *const ()).addr(),
+        SymbolId::MsvcrtMemset => (msvcrt_memset as *const ()).addr(),
+        SymbolId::MsvcrtPutc => (msvcrt_putc as *const ()).addr(),
+        SymbolId::MsvcrtPutwc => (msvcrt_putwc as *const ()).addr(),
+        SymbolId::MsvcrtSetlocale => (msvcrt_setlocale as *const ()).addr(),
+        SymbolId::MsvcrtSetvbuf => (msvcrt_setvbuf as *const ()).addr(),
+        SymbolId::MsvcrtStrchr => (msvcrt_strchr as *const ()).addr(),
+        SymbolId::MsvcrtStrcmp => (msvcrt_strcmp as *const ()).addr(),
+        SymbolId::MsvcrtStrcoll => (msvcrt_strcoll as *const ()).addr(),
+        SymbolId::MsvcrtStrerror => (msvcrt_strerror as *const ()).addr(),
+        SymbolId::MsvcrtStrftime => (msvcrt_strftime as *const ()).addr(),
+        SymbolId::MsvcrtStrlen => (msvcrt_strlen as *const ()).addr(),
+        SymbolId::MsvcrtStrncmp => (msvcrt_strncmp as *const ()).addr(),
+        SymbolId::MsvcrtStrncpy => (msvcrt_strncpy as *const ()).addr(),
+        SymbolId::MsvcrtStrtoul => (msvcrt_strtoul as *const ()).addr(),
+        SymbolId::MsvcrtStrxfrm => (msvcrt_strxfrm as *const ()).addr(),
+        SymbolId::MsvcrtTowlower => (msvcrt_towlower as *const ()).addr(),
+        SymbolId::MsvcrtTowupper => (msvcrt_towupper as *const ()).addr(),
+        SymbolId::MsvcrtUngetc => (msvcrt_ungetc as *const ()).addr(),
+        SymbolId::MsvcrtUngetwc => (msvcrt_ungetwc as *const ()).addr(),
+        SymbolId::MsvcrtVfprintf => (msvcrt_vfprintf as *const ()).addr(),
+        SymbolId::MsvcrtWcscmp => (msvcrt_wcscmp as *const ()).addr(),
+        SymbolId::MsvcrtWcscoll => (msvcrt_wcscoll as *const ()).addr(),
+        SymbolId::MsvcrtWcsftime => (msvcrt_wcsftime as *const ()).addr(),
+        SymbolId::MsvcrtWcslen => (msvcrt_wcslen as *const ()).addr(),
+        SymbolId::MsvcrtWcsxfrm => (msvcrt_wcsxfrm as *const ()).addr(),
         _ => return None,
     };
     u64::try_from(raw).ok().map(VirtualAddress::new)
@@ -672,7 +1669,7 @@ pub fn resolve_msvcrt_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress>
     let SymbolLookup::Name(name) = lookup else {
         return None;
     };
-    let id = SymbolRegistry::wave_one_a().resolve("msvcrt.dll", name)?;
+    let id = SymbolRegistry::wave_two_a().resolve("msvcrt.dll", name)?;
     handler_address(id)
 }
 
@@ -739,5 +1736,48 @@ mod tests {
         assert!(!ptr.is_null());
         assert_eq!(ptr.addr() % 64, 0);
         msvcrt_aligned_free(ptr);
+    }
+
+    #[test]
+    fn msvcrt_api_handler_address_covers_all_seventy_six_msvcrt_symbols_uniquely() {
+        extern crate alloc;
+        let mut seen = alloc::vec::Vec::new();
+        for entry in SymbolRegistry::wave_two_a().entries() {
+            if entry.library == "msvcrt.dll" {
+                let Some(addr) = handler_address(entry.id) else {
+                    panic!("missing msvcrt handler for {}", entry.name);
+                };
+                assert_ne!(addr.as_u64(), 0);
+                assert!(!seen.contains(&addr), "duplicate handler for {}", entry.name);
+                seen.push(addr);
+            }
+        }
+        assert_eq!(seen.len(), 76);
+    }
+
+    #[test]
+    fn msvcrt_api_memmove_handles_overlapping_buffers_and_strtoul_parses_hex_and_overflow() {
+        let mut buf = *b"abcdefg\0";
+        // SAFETY: Rentang sumber [0..5] dan tujuan [2..7] tumpang tindih di dalam `buf`.
+        unsafe {
+            msvcrt_memmove(buf.as_mut_ptr().add(2), buf.as_ptr(), 5);
+        }
+        assert_eq!(&buf[..7], b"ababcde");
+
+        let mut end = core::ptr::null::<u8>();
+        assert_eq!(
+            msvcrt_strtoul(c"0x2A!".as_ptr().cast::<u8>(), &mut end, 0),
+            42
+        );
+        // SAFETY: `end` menunjuk ke byte `'!'` di dalam string literal input.
+        assert_eq!(unsafe { *end }, b'!');
+        assert_eq!(
+            msvcrt_strtoui64(
+                c"999999999999999999999999".as_ptr().cast::<u8>(),
+                core::ptr::null_mut(),
+                10
+            ),
+            u64::MAX
+        );
     }
 }

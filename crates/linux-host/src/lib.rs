@@ -5,6 +5,7 @@
 
 pub mod allocator;
 pub mod crash_handler;
+pub mod dxvk_support_api;
 pub mod filesystem;
 pub mod image_loader;
 pub mod module_loader;

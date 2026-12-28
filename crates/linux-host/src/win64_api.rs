@@ -446,7 +446,7 @@ fn with_current_thread<R>(f: impl FnOnce(&mut ThreadContext) -> R) -> Option<R> 
     Some(f(ctx))
 }
 
-fn set_current_last_error(code: u32) {
+pub(crate) fn set_current_last_error(code: u32) {
     let _ = with_current_thread(|ctx| ctx.set_last_error(code));
 }
 
