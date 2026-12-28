@@ -1,0 +1,294 @@
+// Copyright (c) budicuy by dolphin developer 2026
+//! Tabel handle Win64 berbasis `SmallVec` dengan counter generasi anti-aliasing.
+
+use smallvec::SmallVec;
+
+use crate::nt_types::Handle;
+use crate::ntsync::NtSyncObjectId;
+
+/// ConsoleStreamKind - Jenis aliran standar konsol.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConsoleStreamKind {
+    /// Aliran input standar (`stdin`).
+    StandardInput,
+    /// Aliran output standar (`stdout`).
+    StandardOutput,
+    /// Aliran error standar (`stderr`).
+    StandardError,
+}
+
+/// HandleEntry - Objek kernel yang dimiliki satu entri `HandleTable`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HandleEntry {
+    /// Aliran konsol standar.
+    ConsoleStream(ConsoleStreamKind),
+    /// Event sinkronisasi berbasis `/dev/ntsync`.
+    NtSyncEvent(NtSyncObjectId),
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Slot {
+    generation: u16,
+    entry: Option<HandleEntry>,
+}
+
+/// HandleTable - Pemetaan aman handle Win64 ke objek kernel dengan pencegahan aliasing.
+#[derive(Clone, Debug, Default)]
+pub struct HandleTable {
+    slots: SmallVec<[Slot; 32]>,
+}
+
+const MAX_SLOT_COUNT: usize = 0x3FFF;
+const INDEX_BITS_MASK: u64 = 0xFFFF;
+
+/// encode_handle - Mengodekan indeks slot dan generasi ke `Handle` Win64 kelipatan 4.
+///
+/// Tata letak bit: bit `2..16` menyimpan `(index + 1)`, bit `16..32` menyimpan
+/// generasi slot. Nilai `0` tidak pernah dihasilkan dan dua bit terendah selalu `0`.
+///
+/// # Parameters
+/// - `index`: Indeks slot dalam `HandleTable::slots`.
+/// - `generation`: Counter generasi slot saat ini.
+///
+/// # Returns
+/// `Some(Handle)` bila indeks muat pada 14-bit (`< 0x3FFF`), atau `None` jika meluap.
+///
+/// # Context
+/// Fungsi `no_std` murni tanpa alokasi heap dan tanpa cast `as` pemotong bit.
+fn encode_handle(index: usize, generation: u16) -> Option<Handle> {
+    if index >= MAX_SLOT_COUNT {
+        return None;
+    }
+    let shifted_index = u64::try_from(index)
+        .ok()?
+        .checked_add(1)?
+        .checked_mul(4)?;
+    let shifted_generation = u64::from(generation) << 16;
+    Some(Handle(shifted_generation | shifted_index))
+}
+
+/// decode_handle - Memecah `Handle` Win64 menjadi pasangan `(index, generation)`.
+///
+/// # Parameters
+/// - `handle`: Nilai `Handle` Win64 yang akan diperiksa.
+///
+/// # Returns
+/// `Some((index, generation))` bila alignment kelipatan 4 valid dan bit atas nol.
+///
+/// # Context
+/// Fungsi `no_std` murni tanpa alokasi heap.
+fn decode_handle(handle: Handle) -> Option<(usize, u16)> {
+    if handle.0 == 0 || (handle.0 & 0b11) != 0 || (handle.0 >> 32) != 0 {
+        return None;
+    }
+    let index_plus_one = (handle.0 & INDEX_BITS_MASK) >> 2;
+    let index_u64 = index_plus_one.checked_sub(1)?;
+    let index = usize::try_from(index_u64).ok()?;
+    let generation = u16::try_from((handle.0 >> 16) & INDEX_BITS_MASK).ok()?;
+    Some((index, generation))
+}
+
+impl HandleTable {
+    /// new - Membuat `HandleTable` kosong (inline hingga 32 slot).
+    ///
+    /// # Returns
+    /// Instance `HandleTable` siap digunakan.
+    ///
+    /// # Context
+    /// Fungsi `no_std` tanpa alokasi heap hingga lebih dari 32 entri.
+    pub fn new() -> Self {
+        Self {
+            slots: SmallVec::new(),
+        }
+    }
+
+    /// insert - Menyimpan objek kernel baru dan mengembalikan handle Win64 unik.
+    ///
+    /// # Parameters
+    /// - `entry`: Objek kernel yang akan didaftarkan.
+    ///
+    /// # Returns
+    /// `Some(Handle)` bila kapasitas slot belum meluap, atau `None` jika indeks melampaui batas.
+    ///
+    /// # Context
+    /// Fungsi `no_std`; memakai ulang slot kosong sambil menaikkan generasi untuk anti-aliasing.
+    pub fn insert(&mut self, entry: HandleEntry) -> Option<Handle> {
+        for (index, slot) in self.slots.iter_mut().enumerate() {
+            if slot.entry.is_none() {
+                slot.entry = Some(entry);
+                return encode_handle(index, slot.generation);
+            }
+        }
+
+        let index = self.slots.len();
+        let handle = encode_handle(index, 0)?;
+        self.slots.push(Slot {
+            generation: 0,
+            entry: Some(entry),
+        });
+        Some(handle)
+    }
+
+    /// get - Mengambil objek kernel aktif berdasarkan `handle`.
+    ///
+    /// # Parameters
+    /// - `handle`: Handle Win64 hasil `insert`.
+    ///
+    /// # Returns
+    /// `Some(HandleEntry)` bila slot aktif dan generasi cocok, atau `None` jika invalid/stale.
+    ///
+    /// # Context
+    /// Fungsi `no_std` tanpa alokasi heap.
+    pub fn get(&self, handle: Handle) -> Option<HandleEntry> {
+        let (index, generation) = decode_handle(handle)?;
+        let slot = self.slots.get(index)?;
+        if slot.generation != generation {
+            return None;
+        }
+        slot.entry
+    }
+
+    /// remove - Menghapus objek kernel dari tabel dan menaikkan generasi slot.
+    ///
+    /// # Parameters
+    /// - `handle`: Handle Win64 yang akan ditutup.
+    ///
+    /// # Returns
+    /// `Some(HandleEntry)` jika berhasil dihapus, atau `None` untuk pseudo-handle/invalid/double-close.
+    ///
+    /// # Context
+    /// Fungsi `no_std` tanpa alokasi heap.
+    pub fn remove(&mut self, handle: Handle) -> Option<HandleEntry> {
+        if Self::is_pseudo_console_handle(handle).is_some() {
+            return None;
+        }
+        let (index, generation) = decode_handle(handle)?;
+        let slot = self.slots.get_mut(index)?;
+        if slot.generation != generation {
+            return None;
+        }
+        let removed = slot.entry.take()?;
+        slot.generation = slot.generation.wrapping_add(1);
+        Some(removed)
+    }
+
+    /// is_pseudo_console_handle - Mengecek apakah `handle` merupakan pseudo-handle konsol.
+    ///
+    /// # Parameters
+    /// - `handle`: Nilai `Handle` Win64 yang diperiksa.
+    ///
+    /// # Returns
+    /// `Some(ConsoleStreamKind)` untuk stdin/stdout/stderr, atau `None` selain itu.
+    ///
+    /// # Context
+    /// Fungsi `const` murni tanpa alokasi heap.
+    pub const fn is_pseudo_console_handle(handle: Handle) -> Option<ConsoleStreamKind> {
+        match handle.0 {
+            value if value == Handle::STD_INPUT_HANDLE.0 => Some(ConsoleStreamKind::StandardInput),
+            value if value == Handle::STD_OUTPUT_HANDLE.0 => {
+                Some(ConsoleStreamKind::StandardOutput)
+            }
+            value if value == Handle::STD_ERROR_HANDLE.0 => Some(ConsoleStreamKind::StandardError),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::vec::Vec;
+
+    extern crate alloc;
+
+    use super::*;
+
+    #[test]
+    fn handle_table_insert_lookup_remove_lifecycle_succeeds() {
+        let mut table = HandleTable::new();
+        let entry_a = HandleEntry::NtSyncEvent(NtSyncObjectId(1));
+        let entry_b = HandleEntry::ConsoleStream(ConsoleStreamKind::StandardOutput);
+
+        let handle_a = match table.insert(entry_a) {
+            Some(h) => h,
+            None => panic!("expected first handle allocation"),
+        };
+        let handle_b = match table.insert(entry_b) {
+            Some(h) => h,
+            None => panic!("expected second handle allocation"),
+        };
+
+        assert_eq!(handle_a.0 % 4, 0);
+        assert_eq!(handle_b.0 % 4, 0);
+        assert_ne!(handle_a, handle_b);
+        assert_eq!(table.get(handle_a), Some(entry_a));
+        assert_eq!(table.get(handle_b), Some(entry_b));
+        assert_eq!(table.remove(handle_a), Some(entry_a));
+        assert_eq!(table.get(handle_a), None);
+    }
+
+    #[test]
+    fn handle_table_double_remove_and_stale_handle_return_none() {
+        let mut table = HandleTable::new();
+        let handle_first = match table.insert(HandleEntry::NtSyncEvent(NtSyncObjectId(10))) {
+            Some(h) => h,
+            None => panic!("expected handle allocation"),
+        };
+        assert_eq!(
+            table.remove(handle_first),
+            Some(HandleEntry::NtSyncEvent(NtSyncObjectId(10)))
+        );
+        assert_eq!(table.remove(handle_first), None);
+
+        let handle_reused = match table.insert(HandleEntry::NtSyncEvent(NtSyncObjectId(20))) {
+            Some(h) => h,
+            None => panic!("expected reused handle allocation"),
+        };
+        assert_ne!(handle_first, handle_reused);
+        assert_eq!(table.get(handle_first), None);
+        assert_eq!(table.remove(handle_first), None);
+        assert_eq!(
+            table.get(handle_reused),
+            Some(HandleEntry::NtSyncEvent(NtSyncObjectId(20)))
+        );
+    }
+
+    #[test]
+    fn handle_table_pseudo_console_handles_recognized_and_not_in_table() {
+        let mut table = HandleTable::new();
+        assert_eq!(
+            HandleTable::is_pseudo_console_handle(Handle::STD_INPUT_HANDLE),
+            Some(ConsoleStreamKind::StandardInput)
+        );
+        assert_eq!(
+            HandleTable::is_pseudo_console_handle(Handle::STD_OUTPUT_HANDLE),
+            Some(ConsoleStreamKind::StandardOutput)
+        );
+        assert_eq!(
+            HandleTable::is_pseudo_console_handle(Handle::STD_ERROR_HANDLE),
+            Some(ConsoleStreamKind::StandardError)
+        );
+        assert_eq!(HandleTable::is_pseudo_console_handle(Handle(0x0004)), None);
+        assert_eq!(table.remove(Handle::STD_OUTPUT_HANDLE), None);
+    }
+
+    #[test]
+    fn handle_table_exceeding_inline_capacity_spills_smallvec() {
+        let mut table = HandleTable::new();
+        let mut handles = Vec::new();
+        for index in 0u32..40 {
+            let entry = HandleEntry::NtSyncEvent(NtSyncObjectId(index));
+            let handle = match table.insert(entry) {
+                Some(h) => h,
+                None => panic!("expected handle {index} to allocate"),
+            };
+            handles.push((handle, entry));
+        }
+
+        for (handle, expected) in &handles {
+            assert_eq!(table.get(*handle), Some(*expected));
+        }
+        for (handle, expected) in handles {
+            assert_eq!(table.remove(handle), Some(expected));
+        }
+    }
+}
