@@ -198,6 +198,46 @@ impl CriticalSectionLayout {
         cs.recursion_count.store(1, Ordering::Relaxed);
     }
 
+    /// try_enter - Mencoba memasuki `CRITICAL_SECTION` tanpa memblokir.
+    ///
+    /// # Parameters
+    /// - `ptr`: Pointer valid ke `CriticalSectionLayout` terinisialisasi.
+    ///
+    /// # Returns
+    /// `true` jika berhasil mengambil kunci (atau rekursif), `false` bila sedang dipegang thread lain.
+    ///
+    /// # Safety
+    /// Pemanggil menjamin `ptr` null atau menunjuk `CriticalSectionLayout` aktif.
+    pub unsafe fn try_enter(ptr: *mut Self) -> bool {
+        if ptr.is_null() {
+            return false;
+        }
+        let tid = u64::from(sys_gettid());
+        // SAFETY: Kontrak fungsi menjamin `ptr` menunjuk `CRITICAL_SECTION` aktif.
+        let cs = unsafe { &*ptr };
+        if cs.owning_thread.load(Ordering::Relaxed) == tid {
+            let next = cs.recursion_count.load(Ordering::Relaxed).saturating_add(1);
+            cs.recursion_count.store(next, Ordering::Relaxed);
+            return true;
+        }
+        if cs
+            .lock_count
+            .compare_exchange(
+                CS_UNLOCKED,
+                CS_LOCKED_UNCONTENDED,
+                Ordering::Acquire,
+                Ordering::Relaxed,
+            )
+            .is_ok()
+        {
+            cs.owning_thread.store(tid, Ordering::Relaxed);
+            cs.recursion_count.store(1, Ordering::Relaxed);
+            true
+        } else {
+            false
+        }
+    }
+
     /// leave - Keluar satu tingkat dari `CRITICAL_SECTION`.
     ///
     /// # Parameters
@@ -545,6 +585,69 @@ impl ConditionVariableLayout {
                 LockMode::Shared => SrwLockLayout::acquire_shared(srw),
             }
         }
+        woken
+    }
+
+    /// sleep_cs - Melepas `CRITICAL_SECTION`, menunggu wake atau timeout, lalu mengunci kembali.
+    ///
+    /// # Parameters
+    /// - `cv`: Pointer valid ke `ConditionVariableLayout`.
+    /// - `cs`: Pointer valid ke `CriticalSectionLayout` yang sedang dipegang.
+    /// - `timeout_ms`: Batas waktu milidetik (`INFINITE` untuk tak terhingga).
+    ///
+    /// # Returns
+    /// `true` jika dibangunkan sebelum timeout, `false` jika kehabisan waktu.
+    ///
+    /// # Safety
+    /// Pemanggil menjamin `cv` dan `cs` valid serta `cs` sedang dipegang thread aktif.
+    pub unsafe fn sleep_cs(
+        cv: *mut Self,
+        cs: *mut CriticalSectionLayout,
+        timeout_ms: u32,
+    ) -> bool {
+        if cv.is_null() || cs.is_null() {
+            return false;
+        }
+        // SAFETY: Kontrak fungsi menjamin `cv` valid sepanjang sleep.
+        let cond = unsafe { &*cv };
+        let seq = cond.sequence.load(Ordering::SeqCst);
+        cond.waiters.fetch_add(1, Ordering::SeqCst);
+        // SAFETY: `cs` sedang dipegang thread aktif sesuai kontrak.
+        unsafe { CriticalSectionLayout::leave(cs) };
+
+        let deadline_ns = if timeout_ms == INFINITE {
+            None
+        } else {
+            sys_clock_gettime_monotonic_ns()
+                .ok()
+                .map(|now| now.saturating_add(u64::from(timeout_ms).saturating_mul(1_000_000)))
+        };
+        let woken = if timeout_ms == 0 {
+            false
+        } else {
+            loop {
+                let remaining = match deadline_ns {
+                    None => None,
+                    Some(deadline) => {
+                        let Ok(now) = sys_clock_gettime_monotonic_ns() else {
+                            break false;
+                        };
+                        if now >= deadline {
+                            break false;
+                        }
+                        Some(deadline.saturating_sub(now))
+                    }
+                };
+                match sys_futex_wait(&cond.sequence, seq, remaining) {
+                    Ok(()) | Err(Errno::EAGAIN) => break true,
+                    Err(Errno::ETIMEDOUT) => break false,
+                    Err(_) => continue,
+                }
+            }
+        };
+        cond.waiters.fetch_sub(1, Ordering::Release);
+        // SAFETY: `cs` valid sesuai kontrak.
+        unsafe { CriticalSectionLayout::enter(cs) };
         woken
     }
 

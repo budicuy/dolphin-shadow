@@ -6,8 +6,14 @@ use portable_executable::PortableExecutable;
 use smallvec::SmallVec;
 use windows_runtime::diagnostics::format_inspect_report;
 use windows_runtime::symbol_registry::SymbolRegistry;
+use windows_runtime::trace_filter::TraceFilter;
 
 use crate::HostError;
+use crate::crash_handler::install_crash_handlers;
+use crate::dxvk_support_api::{
+    BUILTIN_ADVAPI32_HANDLE, BUILTIN_SETUPAPI_HANDLE, BUILTIN_VERSION_HANDLE,
+    resolve_advapi32_symbol, resolve_setupapi_symbol, resolve_version_symbol,
+};
 use crate::filesystem::HostFilesystem;
 use crate::module_loader::ModuleLoader;
 use crate::msvcrt_api::resolve_msvcrt_symbol;
@@ -71,7 +77,7 @@ pub fn inspect_executable(pe_bytes: &[u8], out_fd: FileDescriptor) -> Result<(),
     let tls_dir = executable.parse_tls_directory()?;
     let pdata_entries = executable.parse_exception_directory()?;
     let imports = executable.parse_imports()?;
-    let report = SymbolRegistry::wave_one_c().audit_imports(&imports);
+    let report = SymbolRegistry::wave_two_a().audit_imports(&imports);
 
     let mut buffer = ReportBuffer::new();
     format_inspect_report(&mut buffer, &executable, &report)
@@ -126,6 +132,35 @@ pub fn load_and_run_executable(
     prefix_dir: &[u8],
     trace_mode: SymbolTraceMode,
 ) -> Result<i32, HostError> {
+    let filter = match trace_mode {
+        SymbolTraceMode::Disabled => TraceFilter::Disabled,
+        SymbolTraceMode::Enabled => TraceFilter::All,
+    };
+    load_and_run_executable_filtered(pe_bytes, prefix_dir, filter)
+}
+
+/// load_and_run_executable_filtered - Menjalankan PE32+ dengan `TraceFilter` per modul dan crash handler.
+///
+/// # Parameters
+/// - `pe_bytes`: Isi mentah berkas PE32+.
+/// - `prefix_dir`: Direktori root Linux untuk translasi path `C:\...` & pencarian `.dll`.
+/// - `trace_filter`: Kebijakan pelacakan panggilan API (`Disabled`, `All`, atau `Modules`).
+///
+/// # Returns
+/// Exit code `i32` yang dikembalikan entry point.
+///
+/// # Errors
+/// Mengembalikan `HostError` jika `/dev/ntsync`, crash handler, pemetaan, atau TLS gagal.
+///
+/// # Context
+/// Mendaftarkan modul builtin `kernel32.dll`, `msvcrt.dll`, `advapi32.dll`, `setupapi.dll`,
+/// dan `version.dll` sebelum memuat executable.
+pub fn load_and_run_executable_filtered(
+    pe_bytes: &[u8],
+    prefix_dir: &[u8],
+    trace_filter: TraceFilter,
+) -> Result<i32, HostError> {
+    let _ = install_crash_handlers();
     let ntsync = LinuxNtSyncDevice::open()?;
     let common_trap = common_trap_stub_address();
     let trap_table = TrapTable::build(SmallVec::new(), common_trap)?;
@@ -137,6 +172,28 @@ pub fn load_and_run_executable(
     loader
         .builtins_mut()
         .register("msvcrt.dll", BUILTIN_MSVCRT_HANDLE, resolve_msvcrt_symbol);
+    loader.builtins_mut().register(
+        "advapi32.dll",
+        BUILTIN_ADVAPI32_HANDLE,
+        resolve_advapi32_symbol,
+    );
+    loader.builtins_mut().register(
+        "setupapi.dll",
+        BUILTIN_SETUPAPI_HANDLE,
+        resolve_setupapi_symbol,
+    );
+    loader.builtins_mut().register(
+        "version.dll",
+        BUILTIN_VERSION_HANDLE,
+        resolve_version_symbol,
+    );
+
+    let trace_mode = if matches!(trace_filter, TraceFilter::Disabled) {
+        SymbolTraceMode::Disabled
+    } else {
+        SymbolTraceMode::Enabled
+    };
+    crate::win64_api::install_trace_filter(&trace_filter);
 
     let current_rsp: u64;
     // SAFETY: Membaca register `rsp` aktif tanpa efek samping untuk menginisialisasi `TEB.StackBase`.

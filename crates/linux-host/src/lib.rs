@@ -23,7 +23,9 @@ use portable_executable::PortableExecutableError;
 
 pub use allocator::MmapAllocator;
 pub use filesystem::HostFilesystem;
-pub use image_loader::{SymbolTraceMode, inspect_executable, load_and_run_executable};
+pub use image_loader::{
+    SymbolTraceMode, inspect_executable, load_and_run_executable, load_and_run_executable_filtered,
+};
 pub use module_loader::{DllCallReason, ModuleLoader};
 pub use ntsync_device::LinuxNtSyncDevice;
 pub use seh_host::{

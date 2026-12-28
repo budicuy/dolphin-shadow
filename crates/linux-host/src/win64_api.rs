@@ -4,7 +4,7 @@
 use core::alloc::{GlobalAlloc, Layout};
 use core::num::NonZeroUsize;
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use portable_executable::{RuntimeFunction, SymbolLookup, VirtualAddress};
 use smallvec::SmallVec;
 use windows_runtime::diagnostics::{format_missing_symbol, format_symbol_call};
@@ -19,10 +19,10 @@ use windows_runtime::ntsync::{
     NtSyncWaitMultipleOutcome, NtSyncWaitOutcome,
 };
 use windows_runtime::symbol_registry::{SymbolId, SymbolRegistry};
+use windows_runtime::trace_filter::TraceFilter;
 use windows_runtime::unicode::{utf8_to_utf16le, utf16le_to_utf8};
 use windows_runtime::unwind::{
-    MAX_UNWIND_CHAIN_DEPTH, X64Context as X64ContextSubset, parse_unwind_header,
-    unwind_frame_at_offset,
+    CONTEXT_FULL, MAX_UNWIND_CHAIN_DEPTH, X64Context, parse_unwind_header, unwind_frame_at_offset,
 };
 use windows_runtime::virtual_memory::{MemoryBasicInformation, VirtualMemoryTracker};
 
@@ -41,9 +41,10 @@ use crate::sync_primitives::{
 };
 use crate::syscall::{
     Errno, FileDescriptor, MAP_ANONYMOUS, MAP_PRIVATE, PROT_EXEC, PROT_NONE, PROT_READ, PROT_WRITE,
-    SEEK_CUR, SEEK_END, SEEK_SET, sys_clock_gettime_monotonic_ns, sys_close, sys_dup,
-    sys_exit_group, sys_exit_thread, sys_fstat_size, sys_fsync, sys_getpid, sys_gettid, sys_lseek,
-    sys_mmap, sys_mprotect, sys_munmap, sys_nanosleep, sys_read, sys_write,
+    SEEK_CUR, SEEK_END, SEEK_SET, sys_clock_gettime_monotonic_ns, sys_clock_gettime_realtime_ns,
+    sys_close, sys_dup, sys_exit_group, sys_exit_thread, sys_fstat_size, sys_fsync, sys_getpid,
+    sys_gettid, sys_lseek, sys_mmap, sys_mprotect, sys_munmap, sys_nanosleep, sys_read,
+    sys_sched_yield, sys_unlinkat, sys_write,
 };
 use crate::thread_context::{FlsCallbackFn, ThreadContext};
 use crate::thread_manager::{
@@ -454,7 +455,69 @@ fn get_current_last_error() -> u32 {
     with_current_thread(|ctx| ctx.get_last_error()).unwrap_or(0)
 }
 
-/// trace_named_call - Mencetak baris `[CALL]` ke `stderr` bila `SymbolTraceMode::Enabled` (lock-free).
+static TRACE_ALL: AtomicBool = AtomicBool::new(false);
+static TRACE_MODULE_CSV_LEN: AtomicUsize = AtomicUsize::new(0);
+static TRACE_MODULE_CSV: [AtomicU8; 256] = [const { AtomicU8::new(0) }; 256];
+
+/// install_trace_filter - Mengonfigurasi kebijakan filter `[CALL]` lock-free sebelum eksekusi.
+///
+/// # Parameters
+/// - `filter`: Kebijakan `TraceFilter` (`Disabled`, `All`, atau `Modules`).
+///
+/// # Context
+/// Aman dipanggil sebelum thread sekunder aktif; tidak mengambil `FutexLock`.
+pub(crate) fn install_trace_filter(filter: &TraceFilter) {
+    match filter {
+        TraceFilter::Disabled => {
+            TRACE_ALL.store(false, Ordering::Release);
+            TRACE_MODULE_CSV_LEN.store(0, Ordering::Release);
+            TRACE_ENABLED.store(false, Ordering::Release);
+        }
+        TraceFilter::All => {
+            TRACE_ALL.store(true, Ordering::Release);
+            TRACE_MODULE_CSV_LEN.store(0, Ordering::Release);
+            TRACE_ENABLED.store(true, Ordering::Release);
+        }
+        TraceFilter::Modules(list) => {
+            let mut buf = [0u8; 256];
+            let mut pos = 0usize;
+            for (idx, item) in list.iter().enumerate() {
+                if idx > 0 && pos < buf.len() {
+                    buf[pos] = b',';
+                    pos += 1;
+                }
+                let count = buf.len().saturating_sub(pos).min(item.len());
+                buf[pos..pos + count].copy_from_slice(&item[..count]);
+                pos += count;
+            }
+            for (idx, dst) in TRACE_MODULE_CSV.iter().enumerate().take(pos) {
+                dst.store(buf[idx], Ordering::Relaxed);
+            }
+            TRACE_MODULE_CSV_LEN.store(pos, Ordering::Release);
+            TRACE_ALL.store(false, Ordering::Release);
+            TRACE_ENABLED.store(true, Ordering::Release);
+        }
+    }
+}
+
+fn trace_filter_matches_library(library: &str) -> bool {
+    if TRACE_ALL.load(Ordering::Relaxed) {
+        return true;
+    }
+    let csv_len = TRACE_MODULE_CSV_LEN.load(Ordering::Acquire).min(TRACE_MODULE_CSV.len());
+    if csv_len == 0 {
+        return false;
+    }
+    let mut csv_buf = [0u8; 256];
+    for (idx, dst) in csv_buf.iter_mut().enumerate().take(csv_len) {
+        *dst = TRACE_MODULE_CSV[idx].load(Ordering::Relaxed);
+    }
+    let target = windows_runtime::module_table::normalize_ascii_lower(library);
+    let stem = target.strip_suffix(b".dll").unwrap_or(&target);
+    csv_buf[..csv_len].split(|&b| b == b',').any(|entry| entry == stem)
+}
+
+/// trace_named_call - Mencetak baris `[CALL]` ke `stderr` bila `TraceFilter` mengizinkan (lock-free).
 ///
 /// # Parameters
 /// - `library`: Nama DLL kanonis.
@@ -465,6 +528,9 @@ fn get_current_last_error() -> u32 {
 /// Aman dipanggil dari thread mana pun tanpa memegang `FutexLock<RuntimeState>`.
 pub(crate) fn trace_named_call(library: &str, name: &str, result_hex: u64) {
     if !TRACE_ENABLED.load(Ordering::Relaxed) {
+        return;
+    }
+    if !trace_filter_matches_library(library) {
         return;
     }
     let mut writer = StackWriter::new();
@@ -2161,7 +2227,7 @@ pub fn resolve_kernel32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddres
     let SymbolLookup::Name(name) = lookup else {
         return None;
     };
-    let id = SymbolRegistry::wave_one_c().resolve("kernel32.dll", name)?;
+    let id = SymbolRegistry::wave_two_a().resolve("kernel32.dll", name)?;
     Some(handler_address(id))
 }
 
@@ -2177,6 +2243,9 @@ pub fn resolve_kernel32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddres
 /// Melayani seluruh simbol `kernel32.dll` dan `msvcrt.dll` yang terdaftar.
 pub fn handler_address(id: SymbolId) -> VirtualAddress {
     if let Some(addr) = crate::msvcrt_api::handler_address(id) {
+        return addr;
+    }
+    if let Some(addr) = crate::dxvk_support_api::handler_address(id) {
         return addr;
     }
     let raw = match id {
@@ -2279,6 +2348,29 @@ pub fn handler_address(id: SymbolId) -> VirtualAddress {
             (win64_remove_vectored_exception_handler as *const ()).addr()
         }
         SymbolId::RaiseException => (win64_raise_exception as *const ()).addr(),
+        SymbolId::DeleteFileW => (win64_delete_file_w as *const ()).addr(),
+        SymbolId::DeviceIoControl => (win64_device_io_control as *const ()).addr(),
+        SymbolId::FormatMessageA => (win64_format_message_a as *const ()).addr(),
+        SymbolId::GetModuleFileNameA => (win64_get_module_file_name_a as *const ()).addr(),
+        SymbolId::GetSystemDirectoryA => (win64_get_system_directory_a as *const ()).addr(),
+        SymbolId::GetSystemInfo => (win64_get_system_info as *const ()).addr(),
+        SymbolId::GetSystemTimeAsFileTime => (win64_get_system_time_as_file_time as *const ()).addr(),
+        SymbolId::GetTempFileNameW => (win64_get_temp_file_name_w as *const ()).addr(),
+        SymbolId::GetTempPathW => (win64_get_temp_path_w as *const ()).addr(),
+        SymbolId::GetTimeZoneInformation => (win64_get_time_zone_information as *const ()).addr(),
+        SymbolId::IsDBCSLeadByteEx => (win64_is_dbcs_lead_byte_ex as *const ()).addr(),
+        SymbolId::LocalFree => (win64_local_free as *const ()).addr(),
+        SymbolId::ProcessIdToSessionId => (win64_process_id_to_session_id as *const ()).addr(),
+        SymbolId::ResumeThread => (win64_resume_thread as *const ()).addr(),
+        SymbolId::RtlUnwindEx => (win64_rtl_unwind_ex as *const ()).addr(),
+        SymbolId::SetThreadPriority => (win64_set_thread_priority as *const ()).addr(),
+        SymbolId::SleepConditionVariableCS => {
+            (win64_sleep_condition_variable_cs as *const ()).addr()
+        }
+        SymbolId::SwitchToThread => (win64_switch_to_thread as *const ()).addr(),
+        SymbolId::TryEnterCriticalSection => (win64_try_enter_critical_section as *const ()).addr(),
+        SymbolId::WaitForSingleObjectEx => (win64_wait_for_single_object_ex as *const ()).addr(),
+        SymbolId::WideCharToMultiByte => (win64_wide_char_to_multi_byte as *const ()).addr(),
         _ => 0,
     };
     VirtualAddress::new(u64::try_from(raw).unwrap_or(0))
@@ -2979,7 +3071,7 @@ extern "win64" fn win64_rtl_virtual_unwind(
     image_base: u64,
     control_pc: u64,
     function_entry: *const RuntimeFunction,
-    context_record: *mut X64ContextSubset,
+    context_record: *mut X64Context,
     handler_data: *mut u64,
     establisher_frame: *mut u64,
     _context_pointers: *mut u8,
@@ -3057,36 +3149,138 @@ extern "win64" fn win64_rtl_virtual_unwind(
 }
 
 #[unsafe(naked)]
-extern "win64" fn win64_rtl_capture_context(context_record: *mut X64ContextSubset) {
+extern "win64" fn win64_rtl_capture_context(context_record: *mut X64Context) {
+    // Menyimpan register integer, kontrol, dan XMM0..XMM15 sesuai layout 1232B `X64Context`.
     core::arch::naked_asm!(
         "test rcx, rcx",
         "jz 2f",
-        "mov [rcx + 0], rax",
-        "mov [rcx + 8], rcx",
-        "mov [rcx + 16], rdx",
-        "mov [rcx + 24], rbx",
+        "mov dword ptr [rcx + 0x30], {ctx_full}",
+        "mov [rcx + 0x78], rax",
+        "mov [rcx + 0x80], rcx",
+        "mov [rcx + 0x88], rdx",
+        "mov [rcx + 0x90], rbx",
         "lea rax, [rsp + 8]",
-        "mov [rcx + 32], rax",
-        "mov [rcx + 40], rbp",
-        "mov [rcx + 48], rsi",
-        "mov [rcx + 56], rdi",
-        "mov [rcx + 64], r8",
-        "mov [rcx + 72], r9",
-        "mov [rcx + 80], r10",
-        "mov [rcx + 88], r11",
-        "mov [rcx + 96], r12",
-        "mov [rcx + 104], r13",
-        "mov [rcx + 112], r14",
-        "mov [rcx + 120], r15",
+        "mov [rcx + 0x98], rax",
+        "mov [rcx + 0xA0], rbp",
+        "mov [rcx + 0xA8], rsi",
+        "mov [rcx + 0xB0], rdi",
+        "mov [rcx + 0xB8], r8",
+        "mov [rcx + 0xC0], r9",
+        "mov [rcx + 0xC8], r10",
+        "mov [rcx + 0xD0], r11",
+        "mov [rcx + 0xD8], r12",
+        "mov [rcx + 0xE0], r13",
+        "mov [rcx + 0xE8], r14",
+        "mov [rcx + 0xF0], r15",
         "mov rax, [rsp]",
-        "mov [rcx + 128], rax",
+        "mov [rcx + 0xF8], rax",
         "pushfq",
         "pop rax",
-        "mov [rcx + 136], rax",
-        "mov rax, [rcx + 0]",
+        "mov dword ptr [rcx + 0x44], eax",
+        "movdqu [rcx + 0x1A0], xmm0",
+        "movdqu [rcx + 0x1B0], xmm1",
+        "movdqu [rcx + 0x1C0], xmm2",
+        "movdqu [rcx + 0x1D0], xmm3",
+        "movdqu [rcx + 0x1E0], xmm4",
+        "movdqu [rcx + 0x1F0], xmm5",
+        "movdqu [rcx + 0x200], xmm6",
+        "movdqu [rcx + 0x210], xmm7",
+        "movdqu [rcx + 0x220], xmm8",
+        "movdqu [rcx + 0x230], xmm9",
+        "movdqu [rcx + 0x240], xmm10",
+        "movdqu [rcx + 0x250], xmm11",
+        "movdqu [rcx + 0x260], xmm12",
+        "movdqu [rcx + 0x270], xmm13",
+        "movdqu [rcx + 0x280], xmm14",
+        "movdqu [rcx + 0x290], xmm15",
+        "mov rax, [rcx + 0x78]",
         "2:",
         "ret",
+        ctx_full = const CONTEXT_FULL,
     );
+}
+
+#[unsafe(naked)]
+unsafe extern "win64" fn restore_and_jump_x64_context(context_record: *const X64Context) -> ! {
+    // Memulihkan register non-volatil, rax, rsp, lalu melompat ke `rip` target.
+    core::arch::naked_asm!(
+        "mov rbx, [rcx + 0x90]",
+        "mov rbp, [rcx + 0xA0]",
+        "mov rsi, [rcx + 0xA8]",
+        "mov rdi, [rcx + 0xB0]",
+        "mov r12, [rcx + 0xD8]",
+        "mov r13, [rcx + 0xE0]",
+        "mov r14, [rcx + 0xE8]",
+        "mov r15, [rcx + 0xF0]",
+        "movdqu xmm6,  [rcx + 0x200]",
+        "movdqu xmm7,  [rcx + 0x210]",
+        "movdqu xmm8,  [rcx + 0x220]",
+        "movdqu xmm9,  [rcx + 0x230]",
+        "movdqu xmm10, [rcx + 0x240]",
+        "movdqu xmm11, [rcx + 0x250]",
+        "movdqu xmm12, [rcx + 0x260]",
+        "movdqu xmm13, [rcx + 0x270]",
+        "movdqu xmm14, [rcx + 0x280]",
+        "movdqu xmm15, [rcx + 0x290]",
+        "mov r11, [rcx + 0xF8]",
+        "mov rax, [rcx + 0x78]",
+        "mov rsp, [rcx + 0x98]",
+        "mov rcx, [rcx + 0x80]",
+        "jmp r11",
+    );
+}
+
+extern "win64" fn win64_rtl_unwind_ex(
+    target_frame: u64,
+    target_ip: u64,
+    _exception_record: *const ExceptionRecord,
+    return_value: u64,
+    original_context: *mut X64Context,
+    _history_table: *mut u8,
+) {
+    let mut local_ctx = X64Context::default();
+    let ctx = if original_context.is_null() {
+        win64_rtl_capture_context(core::ptr::from_mut(&mut local_ctx));
+        &mut local_ctx
+    } else {
+        // SAFETY: Pemanggil Win64 menjamin `original_context` valid 1232 byte.
+        unsafe { &mut *original_context }
+    };
+
+    for _ in 0..64usize {
+        let mut image_base = 0u64;
+        let fn_entry = win64_rtl_lookup_function_entry(
+            ctx.rip,
+            core::ptr::from_mut(&mut image_base),
+            core::ptr::null_mut(),
+        );
+        if fn_entry.is_null() {
+            break;
+        }
+        let mut handler_data = 0u64;
+        let mut establisher = 0u64;
+        let _ = win64_rtl_virtual_unwind(
+            0,
+            image_base,
+            ctx.rip,
+            fn_entry,
+            core::ptr::from_mut(ctx),
+            core::ptr::from_mut(&mut handler_data),
+            core::ptr::from_mut(&mut establisher),
+            core::ptr::null_mut(),
+        );
+        if target_frame != 0 && establisher >= target_frame {
+            break;
+        }
+    }
+
+    ctx.rax = return_value;
+    if target_ip != 0 {
+        ctx.rip = target_ip;
+    }
+    trace_named_call("kernel32.dll", "RtlUnwindEx", return_value);
+    // SAFETY: `ctx` memuat `rsp`, `rip`, dan register non-volatil hasil unwind yang valid.
+    unsafe { restore_and_jump_x64_context(core::ptr::from_ref(ctx)) };
 }
 
 extern "win64" fn win64_add_vectored_exception_handler(
@@ -3122,7 +3316,7 @@ extern "win64" fn raise_exception_impl(
     exception_flags: u32,
     num_args: u32,
     args: *const u64,
-    context_ptr: *mut X64ContextSubset,
+    context_ptr: *mut X64Context,
 ) {
     let mut info = [0u64; EXCEPTION_MAXIMUM_PARAMETERS];
     let count_usize = if args.is_null() {
@@ -3138,7 +3332,7 @@ extern "win64" fn raise_exception_impl(
         info[..count_usize].copy_from_slice(slice);
     }
 
-    // SAFETY: `context_ptr` selalu menunjuk `X64ContextSubset` yang disiapkan oleh stub naked di stack.
+    // SAFETY: `context_ptr` selalu menunjuk `X64Context` 1232B yang disiapkan stub naked di stack.
     let caller_rip = unsafe { (*context_ptr).rip };
 
     let mut record = ExceptionRecord {
@@ -3182,43 +3376,446 @@ extern "win64" fn win64_raise_exception(
     _num_args: u32,
     _args: *const u64,
 ) {
-    // Frame 0xC8 byte menyelaraskan rsp ke kelipatan 16 sebelum `call raise_exception_impl`:
+    // Frame 0x508 byte menyelaraskan rsp ke kelipatan 16 sebelum `call raise_exception_impl`:
     //   [rsp + 0x00..0x20] ruang cadangan 32-byte ABI Win64
-    //   [rsp + 0x20..0x28] argumen ke-5 (pointer ke X64ContextSubset)
-    //   [rsp + 0x28..0xB8] X64ContextSubset (144 byte) berisi konteks asli pemanggil guest
-    //   [rsp + 0xC8]       return address pemanggil guest (rip)
-    //   rsp + 0xD0         stack pointer pemanggil guest (rsp)
+    //   [rsp + 0x20..0x28] argumen ke-5 (pointer ke X64Context 1232B)
+    //   [rsp + 0x28..0x30] padding penyelarasan 16-byte
+    //   [rsp + 0x30..0x500] X64Context (1232 byte = 0x4D0)
+    //   [rsp + 0x508]       return address pemanggil guest (rip)
+    //   rsp + 0x510         stack pointer pemanggil guest (rsp)
     core::arch::naked_asm!(
-        "sub rsp, 0xC8",
-        "mov [rsp + 0x28 + 0], rax",
-        "mov [rsp + 0x28 + 8], rcx",
-        "mov [rsp + 0x28 + 16], rdx",
-        "mov [rsp + 0x28 + 24], rbx",
-        "lea rax, [rsp + 0xD0]",
-        "mov [rsp + 0x28 + 32], rax",
-        "mov [rsp + 0x28 + 40], rbp",
-        "mov [rsp + 0x28 + 48], rsi",
-        "mov [rsp + 0x28 + 56], rdi",
-        "mov [rsp + 0x28 + 64], r8",
-        "mov [rsp + 0x28 + 72], r9",
-        "mov [rsp + 0x28 + 80], r10",
-        "mov [rsp + 0x28 + 88], r11",
-        "mov [rsp + 0x28 + 96], r12",
-        "mov [rsp + 0x28 + 104], r13",
-        "mov [rsp + 0x28 + 112], r14",
-        "mov [rsp + 0x28 + 120], r15",
-        "mov rax, [rsp + 0xC8]",
-        "mov [rsp + 0x28 + 128], rax",
+        "sub rsp, 0x508",
+        "mov dword ptr [rsp + 0x30 + 0x30], {ctx_full}",
+        "mov [rsp + 0x30 + 0x78], rax",
+        "mov [rsp + 0x30 + 0x80], rcx",
+        "mov [rsp + 0x30 + 0x88], rdx",
+        "mov [rsp + 0x30 + 0x90], rbx",
+        "lea rax, [rsp + 0x510]",
+        "mov [rsp + 0x30 + 0x98], rax",
+        "mov [rsp + 0x30 + 0xA0], rbp",
+        "mov [rsp + 0x30 + 0xA8], rsi",
+        "mov [rsp + 0x30 + 0xB0], rdi",
+        "mov [rsp + 0x30 + 0xB8], r8",
+        "mov [rsp + 0x30 + 0xC0], r9",
+        "mov [rsp + 0x30 + 0xC8], r10",
+        "mov [rsp + 0x30 + 0xD0], r11",
+        "mov [rsp + 0x30 + 0xD8], r12",
+        "mov [rsp + 0x30 + 0xE0], r13",
+        "mov [rsp + 0x30 + 0xE8], r14",
+        "mov [rsp + 0x30 + 0xF0], r15",
+        "mov rax, [rsp + 0x508]",
+        "mov [rsp + 0x30 + 0xF8], rax",
         "pushfq",
         "pop rax",
-        "mov [rsp + 0x28 + 136], rax",
-        "lea rax, [rsp + 0x28]",
+        "mov dword ptr [rsp + 0x30 + 0x44], eax",
+        "lea rax, [rsp + 0x30]",
         "mov [rsp + 0x20], rax",
         "call {impl_fn}",
-        "add rsp, 0xC8",
+        "add rsp, 0x508",
         "ret",
+        ctx_full = const CONTEXT_FULL,
         impl_fn = sym raise_exception_impl,
     );
+}
+
+// --- Wave 2A Handlers: 20 Simbol KERNEL32.dll Baru untuk DXVK ---
+
+/// SystemInfoLayout - Layout ABI `SYSTEM_INFO` Windows x64 (`48` byte fixed-width).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SystemInfoLayout {
+    /// Arsitektur prosesor (`9` = AMD64).
+    pub processor_architecture: u16,
+    /// Field reserved.
+    pub reserved: u16,
+    /// Ukuran halaman memori (`4096`).
+    pub page_size: u32,
+    /// Alamat minimum ruang user.
+    pub minimum_application_address: u64,
+    /// Alamat maksimum ruang user.
+    pub maximum_application_address: u64,
+    /// Mask prosesor aktif.
+    pub active_processor_mask: u64,
+    /// Jumlah prosesor logis.
+    pub number_of_processors: u32,
+    /// Jenis prosesor (`8664`).
+    pub processor_type: u32,
+    /// Granularitas alokasi virtual (`65536`).
+    pub allocation_granularity: u32,
+    /// Level prosesor.
+    pub processor_level: u16,
+    /// Revisi prosesor.
+    pub processor_revision: u16,
+}
+
+const _: () = assert!(core::mem::size_of::<SystemInfoLayout>() == 48);
+
+/// FileTimeLayout - Layout ABI `FILETIME` Windows (8 byte, interval 100ns sejak 1601).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FileTimeLayout {
+    /// Bagian rendah 32-bit.
+    pub low_date_time: u32,
+    /// Bagian tinggi 32-bit.
+    pub high_date_time: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<FileTimeLayout>() == 8);
+
+/// TimeZoneInformationLayout - Layout ABI `TIME_ZONE_INFORMATION` Windows (`172` byte).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct TimeZoneInformationLayout {
+    /// Bias UTC dalam menit.
+    pub bias: i32,
+    /// Nama zona waktu standar UTF-16LE.
+    pub standard_name: [u16; 32],
+    /// Tanggal standar `SYSTEMTIME` (16 byte).
+    pub standard_date: [u16; 8],
+    /// Bias standar.
+    pub standard_bias: i32,
+    /// Nama daylight saving UTF-16LE.
+    pub daylight_name: [u16; 32],
+    /// Tanggal daylight `SYSTEMTIME` (16 byte).
+    pub daylight_date: [u16; 8],
+    /// Bias daylight.
+    pub daylight_bias: i32,
+}
+
+const _: () = assert!(core::mem::size_of::<TimeZoneInformationLayout>() == 172);
+
+extern "win64" fn win64_delete_file_w(path_ptr: *const u16) -> i32 {
+    let Some(utf8_bytes) = read_wide_c_str(path_ptr) else {
+        set_current_last_error(Win32Error::ERROR_INVALID_PARAMETER.0);
+        return 0;
+    };
+    let Ok(win_path) = core::str::from_utf8(&utf8_bytes) else {
+        set_current_last_error(Win32Error::ERROR_INVALID_PARAMETER.0);
+        return 0;
+    };
+    let resolved =
+        with_runtime(|state| state.module_loader.filesystem().resolve_existing_path(win_path));
+    let ok = match resolved {
+        Some(Ok(path_nul)) => {
+            i32::from(sys_unlinkat(FileDescriptor::AT_FDCWD, &path_nul, 0).is_ok())
+        }
+        _ => {
+            set_current_last_error(ERROR_FILE_NOT_FOUND);
+            0
+        }
+    };
+    trace_named_call("kernel32.dll", "DeleteFileW", u64::try_from(ok).unwrap_or(0));
+    ok
+}
+
+extern "win64" fn win64_device_io_control(
+    _device: u64,
+    _io_control_code: u32,
+    _in_buffer: *const u8,
+    _in_size: u32,
+    _out_buffer: *mut u8,
+    _out_size: u32,
+    bytes_returned: *mut u32,
+    _overlapped: *mut u8,
+) -> i32 {
+    if !bytes_returned.is_null() {
+        // SAFETY: Pemanggil Win64 menjamin `bytes_returned` writable bila non-null.
+        unsafe { bytes_returned.write(0) };
+    }
+    set_current_last_error(1); // ERROR_INVALID_FUNCTION
+    trace_named_call("kernel32.dll", "DeviceIoControl", 0);
+    0
+}
+
+extern "win64" fn win64_format_message_a(
+    _flags: u32,
+    _source: *const u8,
+    _message_id: u32,
+    _language_id: u32,
+    buffer: *mut u8,
+    size: u32,
+    _args: *const u8,
+) -> u32 {
+    if !buffer.is_null() && size > 0 {
+        // SAFETY: `buffer` writable minimal 1 byte.
+        unsafe { buffer.write(0) };
+    }
+    trace_named_call("kernel32.dll", "FormatMessageA", 0);
+    0
+}
+
+extern "win64" fn win64_get_module_file_name_a(
+    module: u64,
+    buffer: *mut u8,
+    buffer_len: u32,
+) -> u32 {
+    if buffer.is_null() || buffer_len == 0 {
+        return 0;
+    }
+    let target = if module == 0 {
+        with_runtime(|state| state.main_module).unwrap_or(ModuleHandle(0))
+    } else {
+        ModuleHandle(module)
+    };
+    let Some(wide_path) = with_runtime(|state| {
+        state
+            .module_loader
+            .get_module_file_name_w(target)
+            .map(|slice| {
+                let mut v = SmallVec::<[u16; 128]>::new();
+                v.extend_from_slice(slice);
+                v
+            })
+    })
+    .flatten() else {
+        set_current_last_error(ERROR_MOD_NOT_FOUND);
+        return 0;
+    };
+    let utf8 = utf16le_to_utf8(&wide_path);
+    let max_copy = usize::try_from(buffer_len.saturating_sub(1)).unwrap_or(0);
+    let copy_len = utf8.len().min(max_copy);
+    // SAFETY: `buffer` writable sepanjang `buffer_len` byte.
+    unsafe {
+        if copy_len > 0 {
+            core::ptr::copy_nonoverlapping(utf8.as_ptr(), buffer, copy_len);
+        }
+        buffer.add(copy_len).write(0);
+    }
+    let written = u32::try_from(copy_len).unwrap_or(0);
+    trace_named_call("kernel32.dll", "GetModuleFileNameA", u64::from(written));
+    written
+}
+
+extern "win64" fn win64_get_system_directory_a(buffer: *mut u8, size: u32) -> u32 {
+    const SYS_DIR: &[u8] = b"C:\\Windows\\System32";
+    if buffer.is_null() || usize::try_from(size).unwrap_or(0) <= SYS_DIR.len() {
+        return u32::try_from(SYS_DIR.len() + 1).unwrap_or(20);
+    }
+    // SAFETY: `buffer` writable minimal `SYS_DIR.len() + 1` byte.
+    unsafe {
+        core::ptr::copy_nonoverlapping(SYS_DIR.as_ptr(), buffer, SYS_DIR.len());
+        buffer.add(SYS_DIR.len()).write(0);
+    }
+    let len = u32::try_from(SYS_DIR.len()).unwrap_or(19);
+    trace_named_call("kernel32.dll", "GetSystemDirectoryA", u64::from(len));
+    len
+}
+
+extern "win64" fn win64_get_system_info(out: *mut SystemInfoLayout) {
+    if out.is_null() {
+        return;
+    }
+    // SAFETY: Pemanggil Win64 menjamin `out` valid 48 byte.
+    unsafe {
+        out.write(SystemInfoLayout {
+            processor_architecture: 9, // PROCESSOR_ARCHITECTURE_AMD64
+            reserved: 0,
+            page_size: 4096,
+            minimum_application_address: 0x0001_0000,
+            maximum_application_address: 0x0000_7FFF_FFFE_FFFF,
+            active_processor_mask: 1,
+            number_of_processors: 1,
+            processor_type: 8664,
+            allocation_granularity: 65536,
+            processor_level: 6,
+            processor_revision: 0,
+        });
+    }
+    trace_named_call("kernel32.dll", "GetSystemInfo", 0);
+}
+
+extern "win64" fn win64_get_system_time_as_file_time(out: *mut FileTimeLayout) {
+    if out.is_null() {
+        return;
+    }
+    const EPOCH_DIFF_100NS: u128 = 116_444_736_000_000_000;
+    let unix_ns = sys_clock_gettime_realtime_ns().unwrap_or(0);
+    let unix_100ns = u128::try_from(unix_ns.max(0)).unwrap_or(0) / 100;
+    let ticks = unix_100ns.saturating_add(EPOCH_DIFF_100NS);
+    let low = u32::try_from(ticks & 0xFFFF_FFFF).unwrap_or(0);
+    let high = u32::try_from((ticks >> 32) & 0xFFFF_FFFF).unwrap_or(0);
+    // SAFETY: Pemanggil Win64 menjamin `out` valid 8 byte.
+    unsafe {
+        out.write(FileTimeLayout {
+            low_date_time: low,
+            high_date_time: high,
+        });
+    }
+    trace_named_call("kernel32.dll", "GetSystemTimeAsFileTime", 0);
+}
+
+extern "win64" fn win64_get_temp_path_w(buffer_len: u32, buffer: *mut u16) -> u32 {
+    let temp = utf8_to_utf16le("C:\\Windows\\Temp\\");
+    if buffer.is_null() || usize::try_from(buffer_len).unwrap_or(0) <= temp.len() {
+        return u32::try_from(temp.len() + 1).unwrap_or(17);
+    }
+    // SAFETY: `buffer` writable minimal `temp.len() + 1` code unit.
+    unsafe {
+        core::ptr::copy_nonoverlapping(temp.as_ptr(), buffer, temp.len());
+        buffer.add(temp.len()).write(0);
+    }
+    let len = u32::try_from(temp.len()).unwrap_or(16);
+    trace_named_call("kernel32.dll", "GetTempPathW", u64::from(len));
+    len
+}
+
+extern "win64" fn win64_get_temp_file_name_w(
+    _path: *const u16,
+    _prefix: *const u16,
+    unique: u32,
+    out_buf: *mut u16,
+) -> u32 {
+    let id = if unique == 0 { 1 } else { unique };
+    if !out_buf.is_null() {
+        let name = utf8_to_utf16le("C:\\Windows\\Temp\\tmp1.tmp");
+        // SAFETY: Kontrak Win32 menjamin `out_buf` minimal `MAX_PATH` (260) code unit.
+        unsafe {
+            core::ptr::copy_nonoverlapping(name.as_ptr(), out_buf, name.len());
+            out_buf.add(name.len()).write(0);
+        }
+    }
+    trace_named_call("kernel32.dll", "GetTempFileNameW", u64::from(id));
+    id
+}
+
+extern "win64" fn win64_get_time_zone_information(out: *mut TimeZoneInformationLayout) -> u32 {
+    if out.is_null() {
+        return 0xFFFF_FFFF;
+    }
+    let mut name = [0u16; 32];
+    name[0] = u16::from(b'U');
+    name[1] = u16::from(b'T');
+    name[2] = u16::from(b'C');
+    // SAFETY: Pemanggil Win64 menjamin `out` valid 172 byte.
+    unsafe {
+        out.write(TimeZoneInformationLayout {
+            bias: 0,
+            standard_name: name,
+            standard_date: [0; 8],
+            standard_bias: 0,
+            daylight_name: name,
+            daylight_date: [0; 8],
+            daylight_bias: 0,
+        });
+    }
+    trace_named_call("kernel32.dll", "GetTimeZoneInformation", 0);
+    0 // TIME_ZONE_ID_UNKNOWN (UTC)
+}
+
+extern "win64" fn win64_is_dbcs_lead_byte_ex(_code_page: u32, _test_char: u8) -> i32 {
+    0
+}
+
+extern "win64" fn win64_local_free(ptr: *mut u8) -> *mut u8 {
+    if !ptr.is_null() {
+        let _ = win64_heap_free(0, 0, ptr);
+    }
+    trace_named_call("kernel32.dll", "LocalFree", 0);
+    core::ptr::null_mut()
+}
+
+extern "win64" fn win64_process_id_to_session_id(_pid: u32, session_id_out: *mut u32) -> i32 {
+    if session_id_out.is_null() {
+        return 0;
+    }
+    // SAFETY: `session_id_out` non-null dan writable 4 byte.
+    unsafe { session_id_out.write(1) };
+    trace_named_call("kernel32.dll", "ProcessIdToSessionId", 1);
+    1
+}
+
+extern "win64" fn win64_resume_thread(_thread: u64) -> u32 {
+    trace_named_call("kernel32.dll", "ResumeThread", 0);
+    0
+}
+
+extern "win64" fn win64_set_thread_priority(_thread: u64, _priority: i32) -> i32 {
+    trace_named_call("kernel32.dll", "SetThreadPriority", 1);
+    1
+}
+
+extern "win64" fn win64_sleep_condition_variable_cs(
+    cv: *mut ConditionVariableLayout,
+    cs: *mut CriticalSectionLayout,
+    timeout_ms: u32,
+) -> i32 {
+    // SAFETY: Pemanggil Win64 menjamin `cv` dan `cs` aktif serta `cs` sedang dipegang.
+    let woken = unsafe { ConditionVariableLayout::sleep_cs(cv, cs, timeout_ms) };
+    if !woken {
+        set_current_last_error(ERROR_TIMEOUT);
+    }
+    i32::from(woken)
+}
+
+extern "win64" fn win64_switch_to_thread() -> i32 {
+    let ok = i32::from(sys_sched_yield().is_ok());
+    trace_named_call("kernel32.dll", "SwitchToThread", u64::try_from(ok).unwrap_or(0));
+    ok
+}
+
+extern "win64" fn win64_try_enter_critical_section(cs: *mut CriticalSectionLayout) -> i32 {
+    // SAFETY: Pemanggil Win64 menjamin `cs` valid 40 byte.
+    let ok = i32::from(unsafe { CriticalSectionLayout::try_enter(cs) });
+    trace_named_call(
+        "kernel32.dll",
+        "TryEnterCriticalSection",
+        u64::try_from(ok).unwrap_or(0),
+    );
+    ok
+}
+
+extern "win64" fn win64_wait_for_single_object_ex(
+    handle: u64,
+    timeout_ms: u32,
+    _alertable: i32,
+) -> u32 {
+    win64_wait_for_single_object(handle, timeout_ms)
+}
+
+extern "win64" fn win64_wide_char_to_multi_byte(
+    _code_page: u32,
+    _flags: u32,
+    wide_ptr: *const u16,
+    wide_len: i32,
+    mb_ptr: *mut u8,
+    mb_len: i32,
+    _default_char: *const u8,
+    _used_default: *mut i32,
+) -> i32 {
+    if wide_ptr.is_null() {
+        set_current_last_error(Win32Error::ERROR_INVALID_PARAMETER.0);
+        return 0;
+    }
+    let src_len = if wide_len < 0 {
+        let mut n = 0usize;
+        // SAFETY: String UTF-16LE berakhir nol bila `wide_len == -1`.
+        while unsafe { wide_ptr.add(n).read() } != 0 {
+            n = n.saturating_add(1);
+        }
+        n.saturating_add(1)
+    } else {
+        usize::try_from(wide_len).unwrap_or(0)
+    };
+    // SAFETY: `wide_ptr` valid sepanjang `src_len` code unit.
+    let units = unsafe { core::slice::from_raw_parts(wide_ptr, src_len) };
+    let utf8 = utf16le_to_utf8(units);
+    if mb_ptr.is_null() || mb_len <= 0 {
+        return i32::try_from(utf8.len()).unwrap_or(0);
+    }
+    let cap = usize::try_from(mb_len).unwrap_or(0);
+    if utf8.len() > cap {
+        set_current_last_error(122); // ERROR_INSUFFICIENT_BUFFER
+        return 0;
+    }
+    // SAFETY: `mb_ptr` writable sepanjang `cap >= utf8.len()` byte.
+    unsafe { core::ptr::copy_nonoverlapping(utf8.as_ptr(), mb_ptr, utf8.len()) };
+    let written = i32::try_from(utf8.len()).unwrap_or(0);
+    trace_named_call(
+        "kernel32.dll",
+        "WideCharToMultiByte",
+        u64::from_ne_bytes(i64::from(written).to_ne_bytes()),
+    );
+    written
 }
 
 #[cfg(test)]
@@ -3465,5 +4062,72 @@ mod tests {
             None
         );
         assert_eq!(read_guest_stack_u64_in_bounds(addr + 4, addr, addr + 64), None);
+    }
+
+    #[test]
+    fn win64_api_handler_address_covers_all_one_hundred_ninety_five_wave_two_a_symbols_uniquely() {
+        extern crate alloc;
+        let mut seen = alloc::vec::Vec::new();
+        for entry in windows_runtime::symbol_registry::WAVE_TWO_A_SYMBOLS {
+            let addr = handler_address(entry.id);
+            assert_ne!(addr.as_u64(), 0, "zero handler for {}!{}", entry.library, entry.name);
+            assert!(
+                !seen.contains(&addr),
+                "duplicate handler for {}!{}",
+                entry.library,
+                entry.name
+            );
+            seen.push(addr);
+        }
+        assert_eq!(seen.len(), 195);
+    }
+
+    #[test]
+    fn win64_api_get_system_info_and_filetime_and_wide_to_multibyte_succeed() {
+        let mut info = SystemInfoLayout::default();
+        win64_get_system_info(&mut info);
+        assert_eq!(info.processor_architecture, 9);
+        assert_eq!(info.page_size, 4096);
+
+        let mut ft = FileTimeLayout::default();
+        win64_get_system_time_as_file_time(&mut ft);
+        let ticks = (u64::from(ft.high_date_time) << 32) | u64::from(ft.low_date_time);
+        assert!(ticks > 130_000_000_000_000_000);
+
+        let wide: [u16; 6] = [b'H'.into(), b'e'.into(), b'l'.into(), b'l'.into(), b'o'.into(), 0];
+        let mut out = [0u8; 16];
+        let n = win64_wide_char_to_multi_byte(
+            65001,
+            0,
+            wide.as_ptr(),
+            -1,
+            out.as_mut_ptr(),
+            16,
+            core::ptr::null(),
+            core::ptr::null_mut(),
+        );
+        assert_eq!(n, 6);
+        assert_eq!(&out[..6], b"Hello\0");
+    }
+
+    #[test]
+    fn win64_api_try_enter_critical_section_and_local_free_behave_safely() {
+        let mut cs = CriticalSectionLayout {
+            debug_info: 0,
+            lock_count: AtomicU32::new(0),
+            recursion_count: AtomicU32::new(0),
+            owning_thread: AtomicU64::new(0),
+            lock_semaphore: 0,
+            spin_count: 0,
+        };
+        // SAFETY: `cs` valid 40 byte di stack.
+        unsafe {
+            CriticalSectionLayout::initialize(&mut cs);
+            assert_eq!(win64_try_enter_critical_section(&mut cs), 1);
+            assert_eq!(win64_try_enter_critical_section(&mut cs), 1);
+            CriticalSectionLayout::leave(&mut cs);
+            CriticalSectionLayout::leave(&mut cs);
+        }
+        assert!(win64_local_free(core::ptr::null_mut()).is_null());
     }
 }
