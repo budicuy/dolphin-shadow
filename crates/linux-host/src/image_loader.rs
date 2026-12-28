@@ -75,8 +75,16 @@ pub struct RunnerOptions<'a> {
     pub trace_filter: TraceFilter,
     /// Spawner thread OS kustom (`None` memakai raw `clone()` default).
     pub thread_spawner: Option<&'static dyn crate::thread_manager::ThreadSpawner>,
-    /// Daftar modul builtin tambahan di luar `kernel32`/`msvcrt`/`advapi32`/`setupapi`/`version`.
+    /// Spawner proses anak kustom untuk `CreateProcessW` (`None` bila belum diaktifkan).
+    pub process_spawner: Option<&'static dyn crate::process_manager::ProcessSpawner>,
+    /// Daftar modul builtin tambahan di luar builtin inti host.
     pub extra_builtins: &'a [BuiltinRegistration],
+    /// Opsi kompatibilitas generik (mode prefix, parent opt-in, dll.).
+    pub compat_options: windows_runtime::compat_config::CompatOptions,
+    /// Peta drive DOS kustom (`None` = `FlatLegacy` di `prefix_dir`).
+    pub drive_map: Option<windows_runtime::path::DriveMap>,
+    /// Path host Linux executable utama (opsional, untuk path Windows asli `GetModuleFileNameW`).
+    pub main_exe_host_path: Option<&'a [u8]>,
 }
 
 impl Default for RunnerOptions<'_> {
@@ -84,7 +92,11 @@ impl Default for RunnerOptions<'_> {
         Self {
             trace_filter: TraceFilter::Disabled,
             thread_spawner: None,
+            process_spawner: None,
             extra_builtins: &[],
+            compat_options: windows_runtime::compat_config::CompatOptions::default(),
+            drive_map: None,
+            main_exe_host_path: None,
         }
     }
 }
@@ -219,8 +231,7 @@ pub fn load_and_run_executable_filtered(
         prefix_dir,
         RunnerOptions {
             trace_filter,
-            thread_spawner: None,
-            extra_builtins: &[],
+            ..RunnerOptions::default()
         },
     )
 }
@@ -247,7 +258,20 @@ pub fn load_and_run_executable_with_options(
     let common_trap = common_trap_stub_address();
     let trap_table = TrapTable::build(SmallVec::new(), common_trap)?;
 
-    let mut loader = ModuleLoader::new(HostFilesystem::new(prefix_dir), common_trap);
+    let filesystem = match options.drive_map.clone() {
+        Some(map) => HostFilesystem::new_with_drives(map, options.compat_options.prefix_mode),
+        None => HostFilesystem::new(prefix_dir),
+    };
+    let main_display_name = options
+        .main_exe_host_path
+        .and_then(|host_p| filesystem.host_path_to_windows_path(host_p))
+        .unwrap_or_else(|| {
+            let mut fallback = SmallVec::<[u8; 256]>::new();
+            fallback.extend_from_slice(b"app.exe");
+            fallback
+        });
+    let main_display_str = core::str::from_utf8(&main_display_name).unwrap_or("app.exe");
+    let mut loader = ModuleLoader::new(filesystem, common_trap);
     loader
         .builtins_mut()
         .register("kernel32.dll", BUILTIN_KERNEL32_HANDLE, resolve_kernel32_symbol);
@@ -299,15 +323,18 @@ pub fn load_and_run_executable_with_options(
 
     let mut state = RuntimeState::new(ntsync, trap_table, loader, trace_mode, 0);
     state.set_thread_spawner(options.thread_spawner);
+    state.process_manager = crate::process_manager::ProcessManager::new(options.compat_options);
+    state.process_manager.set_spawner(options.process_spawner);
     let runtime_lock = FutexLock::new(state);
     let _runtime_guard = ActiveRuntimeGuard::install(&runtime_lock);
 
     let (main_handle, entry_va, pending_callbacks) = {
         let mut guard = runtime_lock.lock();
-        let loaded =
-            guard
-                .module_loader
-                .load_executable_bytes(pe_bytes, "app.exe", &mut main_thread_context)?;
+        let loaded = guard.module_loader.load_executable_bytes(
+            pe_bytes,
+            main_display_str,
+            &mut main_thread_context,
+        )?;
         guard.set_main_module(loaded.0);
         guard.set_peb_image_base(loaded.0.0);
         loaded

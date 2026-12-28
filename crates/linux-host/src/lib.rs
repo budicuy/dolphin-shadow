@@ -11,6 +11,7 @@ pub mod image_loader;
 pub mod module_loader;
 pub mod msvcrt_api;
 pub mod ntsync_device;
+pub mod process_manager;
 pub mod seh_host;
 pub mod sync_primitives;
 pub mod syscall;
@@ -32,6 +33,12 @@ pub use image_loader::{
 };
 pub use module_loader::{DllCallReason, ModuleLoader};
 pub use ntsync_device::LinuxNtSyncDevice;
+pub use process_manager::{
+    ChildExitShared, ModuleEntry32WLayout, ProcessEntry32WLayout, ProcessInformationLayout,
+    ProcessManager, ProcessSnapshotItem, ProcessSpawnRequest, ProcessSpawner,
+    STILL_ACTIVE_EXIT_CODE, SYNTHETIC_PARENT_PID, SpawnedProcessInfo, StartupInfoWLayout,
+    SystemProcessInformationLayout, ThreadEntry32Layout, UnicodeStringLayout,
+};
 pub use seh_host::{
     EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH, EXCEPTION_MAXIMUM_PARAMETERS,
     ExceptionPointers, ExceptionRecord, VectoredExceptionHandlerFn, VectoredHandlerOrder,

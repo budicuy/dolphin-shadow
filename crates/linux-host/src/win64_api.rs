@@ -188,6 +188,7 @@ pub struct RuntimeState {
     peb_image_base: u64,
     trace_mode: SymbolTraceMode,
     thread_spawner: Option<&'static dyn crate::thread_manager::ThreadSpawner>,
+    pub(crate) process_manager: crate::process_manager::ProcessManager,
     heap_blocks: SmallVec<[HeapBlock; 32]>,
     pub(crate) virtual_memory: VirtualMemoryTracker,
     pub(crate) thread_manager: ThreadManager,
@@ -229,6 +230,9 @@ impl RuntimeState {
             peb_image_base,
             trace_mode,
             thread_spawner: None,
+            process_manager: crate::process_manager::ProcessManager::new(
+                windows_runtime::compat_config::CompatOptions::default(),
+            ),
             heap_blocks: SmallVec::new(),
             virtual_memory: VirtualMemoryTracker::new(),
             thread_manager: ThreadManager::new(),
@@ -318,9 +322,11 @@ impl RuntimeState {
                 Ok(()) => (1, None),
                 Err(_) => (0, None),
             },
-            HandleEntry::ChildProcess(_)
-            | HandleEntry::FindSearch(_)
-            | HandleEntry::FileMapping(_) => (1, None),
+            HandleEntry::ChildProcess(proc_id) => {
+                self.process_manager.release_handle(proc_id, &mut self.ntsync);
+                (1, None)
+            }
+            HandleEntry::FindSearch(_) | HandleEntry::FileMapping(_) => (1, None),
         }
     }
 }
@@ -343,8 +349,10 @@ impl Drop for RuntimeState {
                         thread_refs.push(cb);
                     }
                 }
+                HandleEntry::ChildProcess(proc_id) => {
+                    self.process_manager.release_handle(proc_id, &mut self.ntsync);
+                }
                 HandleEntry::ConsoleStream(_)
-                | HandleEntry::ChildProcess(_)
                 | HandleEntry::FindSearch(_)
                 | HandleEntry::FileMapping(_) => {}
             }
@@ -1444,9 +1452,9 @@ fn resolve_waitable_ntsync(state: &RuntimeState, handle: Handle) -> Option<NtSyn
             // SAFETY: `cb` hidup di bawah referensi `ThreadManager`.
             Some(unsafe { cb.as_ref().done_event() })
         }
+        HandleEntry::ChildProcess(proc_id) => state.process_manager.ntsync_event_for(proc_id),
         HandleEntry::ConsoleStream(_)
         | HandleEntry::File(_)
-        | HandleEntry::ChildProcess(_)
         | HandleEntry::FindSearch(_)
         | HandleEntry::FileMapping(_) => None,
     }

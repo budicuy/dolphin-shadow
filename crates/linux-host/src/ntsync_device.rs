@@ -110,12 +110,6 @@ impl LinuxNtSyncDevice {
     }
 
     /// device_fd - Mengembalikan file descriptor `/dev/ntsync` untuk operasi wait lock-free.
-    ///
-    /// # Returns
-    /// `FileDescriptor` perangkat aktif.
-    ///
-    /// # Context
-    /// Dipakai oleh `win64_api` agar `wait_single_raw`/`wait_multiple_raw` berjalan di luar `FutexLock`.
     pub fn device_fd(&self) -> FileDescriptor {
         self.device_fd
     }
@@ -150,6 +144,21 @@ impl LinuxNtSyncDevice {
     ///
     /// # Context
     /// Aman dipanggil di luar `FutexLock<SharedRuntimeState>` selama fd masih hidup.
+    pub fn set_event_raw_fd(event_fd: FileDescriptor) -> Result<EventSignalState, NtSyncError> {
+        let mut previous: u32 = 0;
+        sys_ioctl(
+            event_fd,
+            NTSYNC_IOC_EVENT_SET,
+            core::ptr::from_mut(&mut previous).cast::<u8>(),
+        )
+        .map_err(|err| NtSyncError::IoFailure(err.0))?;
+        Ok(if previous != 0 {
+            EventSignalState::Signaled
+        } else {
+            EventSignalState::Nonsignaled
+        })
+    }
+
     pub fn set_event_raw(id: NtSyncObjectId) -> Result<EventSignalState, NtSyncError> {
         let event_fd = Self::event_fd_from_id(id)?;
         let mut previous: u32 = 0;

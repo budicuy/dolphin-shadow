@@ -129,6 +129,7 @@ fn run_cli() -> Result<i32, String> {
                 trace_filter,
                 thread_spawner: Some(&posix_spawner::POSIX_THREAD_SPAWNER),
                 extra_builtins: &extras,
+                ..RunnerOptions::default()
             };
             load_and_run_executable_with_options(&bytes, prefix_dir.as_bytes(), options)
                 .map_err(|err| format!("execution failed: {err:?}"))
