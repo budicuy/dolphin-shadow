@@ -529,6 +529,10 @@ pub enum SymbolId {
     WaveThreeA(u16),
     /// Simbol ordinal tambahan Milestone 3 Wave 3A (berindeks ke `WAVE_THREE_A_ORDINALS`).
     WaveThreeAOrdinal(u16),
+    /// Simbol bernama tambahan Milestone 3 Wave 3B (berindeks ke `WAVE_THREE_B_EXTRA_SYMBOLS`).
+    WaveThreeB(u16),
+    /// Simbol ordinal tambahan Milestone 3 Wave 3B (berindeks ke `WAVE_THREE_B_ORDINALS`).
+    WaveThreeBOrdinal(u16),
 }
 
 /// OrdinalSymbolEntry - Satu entri tabel simbol yang diimpor berdasarkan ordinal 16-bit.
@@ -1205,6 +1209,67 @@ const fn build_wave_three_a_symbols() -> [SymbolEntry; WAVE_THREE_A_TOTAL_NAMED]
 pub static WAVE_THREE_A_SYMBOLS: [SymbolEntry; WAVE_THREE_A_TOTAL_NAMED] =
     build_wave_three_a_symbols();
 
+const WAVE_THREE_B_TOTAL_NAMED: usize =
+    WAVE_THREE_A_TOTAL_NAMED + crate::wave3b_symbols::WAVE_THREE_B_EXTRA_COUNT;
+const WAVE_THREE_B_TOTAL_ORDINALS: usize =
+    crate::wave3a_symbols::WAVE_THREE_A_ORDINAL_COUNT
+        + crate::wave3b_symbols::WAVE_THREE_B_ORDINAL_COUNT;
+
+const fn build_wave_three_b_symbols() -> [SymbolEntry; WAVE_THREE_B_TOTAL_NAMED] {
+    let mut out = [SymbolEntry {
+        id: SymbolId::GetStdHandle,
+        library: "kernel32.dll",
+        name: "GetStdHandle",
+    }; WAVE_THREE_B_TOTAL_NAMED];
+    let mut idx = 0usize;
+    while idx < WAVE_TWO_B_SYMBOLS.len() {
+        out[idx] = WAVE_TWO_B_SYMBOLS[idx];
+        idx += 1;
+    }
+    let mut extra_a = 0usize;
+    while extra_a < crate::wave3a_symbols::WAVE_THREE_A_EXTRA_SYMBOLS.len() {
+        out[WAVE_TWO_B_SYMBOLS.len() + extra_a] =
+            crate::wave3a_symbols::WAVE_THREE_A_EXTRA_SYMBOLS[extra_a];
+        extra_a += 1;
+    }
+    let base_b = WAVE_TWO_B_SYMBOLS.len() + crate::wave3a_symbols::WAVE_THREE_A_EXTRA_SYMBOLS.len();
+    let mut extra_b = 0usize;
+    while extra_b < crate::wave3b_symbols::WAVE_THREE_B_EXTRA_SYMBOLS.len() {
+        out[base_b + extra_b] = crate::wave3b_symbols::WAVE_THREE_B_EXTRA_SYMBOLS[extra_b];
+        extra_b += 1;
+    }
+    out
+}
+
+const fn build_wave_three_b_ordinals() -> [OrdinalSymbolEntry; WAVE_THREE_B_TOTAL_ORDINALS] {
+    let mut out = [OrdinalSymbolEntry {
+        id: SymbolId::WaveThreeAOrdinal(0),
+        library: "wldap32.dll",
+        ordinal: 0,
+        canonical_name: "",
+    }; WAVE_THREE_B_TOTAL_ORDINALS];
+    let mut i = 0usize;
+    while i < crate::wave3a_symbols::WAVE_THREE_A_ORDINALS.len() {
+        out[i] = crate::wave3a_symbols::WAVE_THREE_A_ORDINALS[i];
+        i += 1;
+    }
+    let base = crate::wave3a_symbols::WAVE_THREE_A_ORDINALS.len();
+    let mut j = 0usize;
+    while j < crate::wave3b_symbols::WAVE_THREE_B_ORDINALS.len() {
+        out[base + j] = crate::wave3b_symbols::WAVE_THREE_B_ORDINALS[j];
+        j += 1;
+    }
+    out
+}
+
+/// WAVE_THREE_B_SYMBOLS - Daftar statis seluruh 861 simbol bernama M0–M2 + Wave 3A + Wave 3B.
+pub static WAVE_THREE_B_SYMBOLS: [SymbolEntry; WAVE_THREE_B_TOTAL_NAMED] =
+    build_wave_three_b_symbols();
+
+/// WAVE_THREE_B_ALL_ORDINALS - Daftar statis seluruh 60 entri ordinal (`wldap32`, `ws2_32`, `oleaut32`).
+pub static WAVE_THREE_B_ALL_ORDINALS: [OrdinalSymbolEntry; WAVE_THREE_B_TOTAL_ORDINALS] =
+    build_wave_three_b_ordinals();
+
 /// SymbolRegistry - Tabel resolusi simbol host dan auditor impor PE32+.
 #[derive(Clone, Copy, Debug)]
 pub struct SymbolRegistry {
@@ -1308,6 +1373,14 @@ impl SymbolRegistry {
         Self {
             entries: &WAVE_THREE_A_SYMBOLS,
             ordinal_entries: &crate::wave3a_symbols::WAVE_THREE_A_ORDINALS,
+        }
+    }
+
+    /// wave_three_b - Membuat registri seluruh simbol M0–M2 + Wave 3A + Wave 3B (861 nama + 60 ordinal).
+    pub fn wave_three_b() -> Self {
+        Self {
+            entries: &WAVE_THREE_B_SYMBOLS,
+            ordinal_entries: &WAVE_THREE_B_ALL_ORDINALS,
         }
     }
 
@@ -1677,6 +1750,34 @@ mod tests {
         );
 
         // Pastikan tidak ada duplikat (library, name) maupun (library, ordinal).
+        let entries = registry.entries();
+        for i in 0..entries.len() {
+            for j in (i + 1)..entries.len() {
+                assert!(
+                    entries[i].library != entries[j].library || entries[i].name != entries[j].name,
+                    "duplicate named symbol {}!{}",
+                    entries[i].library,
+                    entries[i].name
+                );
+            }
+        }
+        let ords = registry.ordinal_entries();
+        assert_eq!(ords.len(), 16);
+    }
+
+    #[test]
+    fn symbol_registry_wave_three_b_resolves_all_named_and_ordinals_without_duplicates() {
+        let registry = SymbolRegistry::wave_three_b();
+        assert_eq!(registry.entries().len(), 861);
+        assert_eq!(registry.ordinal_entries().len(), 60);
+        assert!(registry.resolve_ordinal("ws2_32.dll", 16).is_some());
+        assert!(registry.resolve_ordinal("ws2_32.dll", 115).is_some());
+        assert!(registry.resolve_ordinal("oleaut32.dll", 2).is_some());
+        assert!(registry.resolve("winhttp.dll", "WinHttpSetStatusCallback").is_some());
+        assert!(registry.resolve("ole32.dll", "CoCreateInstance").is_some());
+        assert!(registry.resolve("wintrust.dll", "WinVerifyTrust").is_some());
+        assert!(registry.resolve("user32.dll", "CallWindowProcW").is_some());
+
         let entries = registry.entries();
         for i in 0..entries.len() {
             for j in (i + 1)..entries.len() {

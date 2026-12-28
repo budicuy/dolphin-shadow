@@ -3,11 +3,13 @@
 
 #![no_std]
 
+pub mod cert_pem;
 pub mod compat_config;
 pub mod crt_helpers;
 pub mod diagnostics;
 pub mod handle_table;
 pub mod module_table;
+pub mod net_types;
 pub mod nt_types;
 pub mod ntsync;
 pub mod path;
@@ -17,9 +19,15 @@ pub mod unicode;
 pub mod unwind;
 pub mod virtual_memory;
 pub mod wave3a_symbols;
+pub mod wave3b_symbols;
 pub mod window_types;
 
+pub use cert_pem::{PemError, parse_pem_certificates};
 pub use compat_config::{CompatConfigError, CompatOptions, PrefixMode, parse_drive_spec};
+pub use net_types::{
+    FirstRequestGate, IpKind, SOCKET_ERROR, SocketProtocol, WSAECONNREFUSED, WSAEINVAL,
+    WSAENOTSOCK, WSAEWOULDBLOCK, classify_sockaddr_ipv4, classify_sockaddr_ipv6,
+};
 
 pub use crt_helpers::{
     WCTYPE_ALPHA, WCTYPE_BLANK, WCTYPE_CONTROL, WCTYPE_DIGIT, WCTYPE_HEX, WCTYPE_LOWER,
@@ -64,7 +72,10 @@ pub use virtual_memory::{
     VirtualMemoryTracker,
 };
 pub use window_types::{
-    GWL_EXSTYLE, GWL_STYLE, GWLP_HINSTANCE, GWLP_ID, GWLP_USERDATA, GWLP_WNDPROC, RectLayout,
-    WS_BORDER, WS_CAPTION, WS_DLGFRAME, WS_POPUP, WS_THICKFRAME, WindowClassRecord, WindowHandle,
-    WindowRecord, WindowRegistry,
+    GWL_EXSTYLE, GWL_STYLE, GWLP_HINSTANCE, GWLP_ID, GWLP_USERDATA, GWLP_WNDPROC, KeyStateTable,
+    MessageQueue, MsgLayout, PM_NOREMOVE, PM_REMOVE, PointLayout, RectLayout, WM_CHAR, WM_CLOSE,
+    WM_DESTROY, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_NULL, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WS_BORDER, WS_CAPTION,
+    WS_DLGFRAME, WS_POPUP, WS_THICKFRAME, WindowClassRecord, WindowHandle, WindowRecord,
+    WindowRegistry,
 };

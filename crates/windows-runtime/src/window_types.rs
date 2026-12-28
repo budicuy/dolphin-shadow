@@ -27,6 +27,187 @@ pub const GWLP_ID: i32 = -12;
 /// Indeks `GetWindowLongPtr*` untuk `user_data`.
 pub const GWLP_USERDATA: i32 = -21;
 
+/// Flag `PeekMessage*`: biarkan pesan di antrean (`PM_NOREMOVE`).
+pub const PM_NOREMOVE: u32 = 0x0000;
+/// Flag `PeekMessage*`: keluarkan pesan dari antrean (`PM_REMOVE`).
+pub const PM_REMOVE: u32 = 0x0001;
+/// Pesan kosong (`WM_NULL`).
+pub const WM_NULL: u32 = 0x0000;
+/// Pesan penghancuran jendela (`WM_DESTROY`).
+pub const WM_DESTROY: u32 = 0x0002;
+/// Pesan permintaan tutup jendela (`WM_CLOSE`).
+pub const WM_CLOSE: u32 = 0x0010;
+/// Pesan keluar loop pesan (`WM_QUIT`).
+pub const WM_QUIT: u32 = 0x0012;
+/// Pesan penekanan tombol (`WM_KEYDOWN`).
+pub const WM_KEYDOWN: u32 = 0x0100;
+/// Pesan pelepasan tombol (`WM_KEYUP`).
+pub const WM_KEYUP: u32 = 0x0101;
+/// Pesan karakter teks (`WM_CHAR`).
+pub const WM_CHAR: u32 = 0x0102;
+/// Pesan gerakan mouse (`WM_MOUSEMOVE`).
+pub const WM_MOUSEMOVE: u32 = 0x0200;
+/// Pesan klik kiri tekan (`WM_LBUTTONDOWN`).
+pub const WM_LBUTTONDOWN: u32 = 0x0201;
+/// Pesan klik kiri lepas (`WM_LBUTTONUP`).
+pub const WM_LBUTTONUP: u32 = 0x0202;
+/// Pesan klik kanan tekan (`WM_RBUTTONDOWN`).
+pub const WM_RBUTTONDOWN: u32 = 0x0204;
+/// Pesan klik kanan lepas (`WM_RBUTTONUP`).
+pub const WM_RBUTTONUP: u32 = 0x0205;
+/// Pesan gulir roda mouse (`WM_MOUSEWHEEL`).
+pub const WM_MOUSEWHEEL: u32 = 0x020A;
+/// Pesan input mentah (`WM_INPUT`).
+pub const WM_INPUT: u32 = 0x00FF;
+
+/// PointLayout - Representasi ABI `POINT` Windows (8 byte fixed-width).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PointLayout {
+    /// Koordinat horizontal.
+    pub x: i32,
+    /// Koordinat vertikal.
+    pub y: i32,
+}
+
+const _: () = assert!(core::mem::size_of::<PointLayout>() == 8);
+
+/// MsgLayout - Representasi ABI `MSG` Windows x64 (48 byte fixed-width).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MsgLayout {
+    /// Handle jendela tujuan (`HWND`).
+    pub hwnd: u64,
+    /// Kode pesan Win32 (`WM_*`).
+    pub message: u32,
+    /// Padding penyelarasan 64-bit.
+    pub padding0: u32,
+    /// Parameter pertama (`WPARAM`).
+    pub w_param: u64,
+    /// Parameter kedua (`LPARAM`).
+    pub l_param: i64,
+    /// Timestamp event (ms).
+    pub time: u32,
+    /// Koordinat kursor saat pesan dihasilkan.
+    pub pt: PointLayout,
+    /// Padding akhir ABI Windows x64 (48 byte).
+    pub padding1: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<MsgLayout>() == 48);
+const _: () = assert!(core::mem::offset_of!(MsgLayout, message) == 8);
+const _: () = assert!(core::mem::offset_of!(MsgLayout, w_param) == 16);
+const _: () = assert!(core::mem::offset_of!(MsgLayout, l_param) == 24);
+const _: () = assert!(core::mem::offset_of!(MsgLayout, time) == 32);
+const _: () = assert!(core::mem::offset_of!(MsgLayout, pt) == 36);
+
+/// MessageQueue - Antrean pesan FIFO inline-first per thread (`SmallVec<[MsgLayout; 64]>`).
+#[derive(Clone, Debug, Default)]
+pub struct MessageQueue {
+    items: SmallVec<[MsgLayout; 64]>,
+}
+
+impl MessageQueue {
+    /// new - Membuat antrean pesan kosong (tanpa alokasi heap hingga 64 pesan).
+    pub fn new() -> Self {
+        Self {
+            items: SmallVec::new(),
+        }
+    }
+
+    /// push - Menambahkan satu pesan ke ekor antrean.
+    pub fn push(&mut self, msg: MsgLayout) {
+        self.items.push(msg);
+    }
+
+    /// len - Jumlah pesan yang sedang menunggu di antrean.
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    /// is_empty - `true` jika tidak ada pesan menunggu.
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    /// peek - Mencari pesan pertama yang cocok dengan filter `(hwnd, msg_min, msg_max)`.
+    pub fn peek(
+        &mut self,
+        hwnd_filter: u64,
+        msg_min: u32,
+        msg_max: u32,
+        remove_flags: u32,
+    ) -> Option<MsgLayout> {
+        let pos = self.items.iter().position(|msg| {
+            let hwnd_ok = hwnd_filter == 0 || msg.hwnd == hwnd_filter;
+            let range_ok = (msg_min == 0 && msg_max == 0)
+                || (msg.message >= msg_min && msg.message <= msg_max);
+            hwnd_ok && range_ok
+        })?;
+        if (remove_flags & PM_REMOVE) != 0 {
+            Some(self.items.remove(pos))
+        } else {
+            self.items.get(pos).copied()
+        }
+    }
+}
+
+/// KeyStateTable - Pelacak status tekan dan toggle 256 tombol virtual-key Win32.
+#[derive(Clone, Debug)]
+pub struct KeyStateTable {
+    down: [bool; 256],
+    toggled: [bool; 256],
+}
+
+impl Default for KeyStateTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl KeyStateTable {
+    /// new - Membuat tabel status tombol dengan seluruh tombol dilepas.
+    pub const fn new() -> Self {
+        Self {
+            down: [false; 256],
+            toggled: [false; 256],
+        }
+    }
+
+    /// set_key - Memperbarui status tekan untuk virtual-key `vk` (`0..256`).
+    pub fn set_key(&mut self, vk: u8, pressed: bool) {
+        let idx = usize::from(vk);
+        if pressed && !self.down[idx] {
+            self.toggled[idx] = !self.toggled[idx];
+        }
+        self.down[idx] = pressed;
+    }
+
+    /// async_key_state - Nilai kembalian `GetAsyncKeyState(vk)`.
+    pub fn async_key_state(&self, vk: u8) -> i16 {
+        let idx = usize::from(vk);
+        if self.down[idx] {
+            // Bit 15 = sedang ditekan, bit 0 = ditekan sejak query terakhir.
+            i16::from_ne_bytes(0x8001u16.to_ne_bytes())
+        } else {
+            0
+        }
+    }
+
+    /// key_state - Nilai kembalian `GetKeyState(vk)`.
+    pub fn key_state(&self, vk: u8) -> i16 {
+        let idx = usize::from(vk);
+        let mut bits = 0u16;
+        if self.down[idx] {
+            bits |= 0x8000;
+        }
+        if self.toggled[idx] {
+            bits |= 0x0001;
+        }
+        i16::from_ne_bytes(bits.to_ne_bytes())
+    }
+}
+
 /// WindowHandle - Newtype domain untuk `HWND` Windows 64-bit.
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -640,5 +821,46 @@ mod tests {
         );
         assert!(registry.find_class_by_atom(0).is_none());
         assert!(registry.find_class_by_atom(99).is_none());
+    }
+
+    #[test]
+    fn message_queue_fifo_peek_remove_quit_and_key_state_round_trip() {
+        assert_eq!(core::mem::size_of::<MsgLayout>(), 48);
+        assert_eq!(core::mem::offset_of!(MsgLayout, message), 8);
+        let mut q = MessageQueue::new();
+        assert!(q.peek(0, 0, 0, PM_NOREMOVE).is_none());
+        q.push(MsgLayout {
+            hwnd: 10,
+            message: WM_KEYDOWN,
+            w_param: 0x41,
+            ..MsgLayout::default()
+        });
+        q.push(MsgLayout {
+            hwnd: 10,
+            message: WM_QUIT,
+            w_param: 7,
+            ..MsgLayout::default()
+        });
+        assert_eq!(q.peek(0, 0, 0, PM_NOREMOVE).map(|m| m.message), Some(WM_KEYDOWN));
+        assert_eq!(q.peek(0, 0, 0, PM_REMOVE).map(|m| m.w_param), Some(0x41));
+        assert_eq!(q.peek(0, 0, 0, PM_REMOVE).map(|m| (m.message, m.w_param)), Some((WM_QUIT, 7)));
+        assert!(q.peek(0, 0, 0, PM_REMOVE).is_none());
+
+        for i in 0..80u64 {
+            q.push(MsgLayout {
+                hwnd: 1,
+                message: WM_KEYDOWN,
+                w_param: i,
+                ..MsgLayout::default()
+            });
+        }
+        assert_eq!(q.peek(0, 0, 0, PM_REMOVE).map(|m| m.w_param), Some(0));
+
+        let mut keys = KeyStateTable::new();
+        keys.set_key(0x41, true);
+        assert_eq!(keys.async_key_state(0x41), -32767);
+        keys.set_key(0x41, false);
+        assert_eq!(keys.async_key_state(0x41), 0);
+        assert_eq!(keys.key_state(0x41), 1);
     }
 }
