@@ -429,8 +429,10 @@ pub fn resolve_advapi32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddres
     let SymbolLookup::Name(name) = lookup else {
         return None;
     };
-    let id = SymbolRegistry::wave_two_a().resolve("advapi32.dll", name)?;
-    handler_address(id)
+    if let Some(id) = SymbolRegistry::wave_two_a().resolve("advapi32.dll", name) {
+        return handler_address(id);
+    }
+    crate::os_builtins_wave3a::resolve_advapi32_wave3a_symbol(name)
 }
 
 /// resolve_setupapi_symbol - Callback `BuiltinModuleRegistry` untuk `setupapi.dll`.
@@ -447,8 +449,10 @@ pub fn resolve_setupapi_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddres
     let SymbolLookup::Name(name) = lookup else {
         return None;
     };
-    let id = SymbolRegistry::wave_two_a().resolve("setupapi.dll", name)?;
-    handler_address(id)
+    if let Some(id) = SymbolRegistry::wave_two_a().resolve("setupapi.dll", name) {
+        return handler_address(id);
+    }
+    crate::os_builtins_wave3a::resolve_setupapi_wave3a_symbol(name)
 }
 
 /// resolve_version_symbol - Callback `BuiltinModuleRegistry` untuk `version.dll`.
@@ -465,8 +469,10 @@ pub fn resolve_version_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress
     let SymbolLookup::Name(name) = lookup else {
         return None;
     };
-    let id = SymbolRegistry::wave_two_a().resolve("version.dll", name)?;
-    handler_address(id)
+    if let Some(id) = SymbolRegistry::wave_two_a().resolve("version.dll", name) {
+        return handler_address(id);
+    }
+    crate::os_builtins_wave3a::resolve_version_wave3a_symbol(name)
 }
 
 #[cfg(test)]

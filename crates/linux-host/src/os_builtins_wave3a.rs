@@ -1,0 +1,1266 @@
+// Copyright (c) budicuy by dolphin developer 2026
+//! Modul builtin OS Wave 3A (`advapi32` +51, `shell32` 6, `shlwapi` 18, `bcrypt` 1,
+//! `version` +3, `setupapi` +6, `normaliz` 2, `wldap32` 16 ordinal, `dbghelp`, `powrprof`,
+//! `wlanapi`, `iphlpapi`).
+
+extern crate alloc;
+
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
+use portable_executable::{SymbolLookup, VirtualAddress};
+use smallvec::SmallVec;
+use windows_runtime::nt_types::ModuleHandle;
+use windows_runtime::unicode::{utf8_to_utf16le, utf16le_to_utf8};
+
+use crate::define_traced_stub;
+use crate::sync_primitives::FutexLock;
+use crate::syscall::sys_getrandom;
+use crate::traced_stub::StubReturnKind;
+use crate::win64_api::win64_heap_alloc;
+
+/// Handle sintetis modul builtin `shell32.dll`.
+pub const BUILTIN_SHELL32_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_000D);
+/// Handle sintetis modul builtin `shlwapi.dll`.
+pub const BUILTIN_SHLWAPI_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_000E);
+/// Handle sintetis modul builtin `bcrypt.dll`.
+pub const BUILTIN_BCRYPT_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_000F);
+/// Handle sintetis modul builtin `iphlpapi.dll`.
+pub const BUILTIN_IPHLPAPI_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0011);
+/// Handle sintetis modul builtin `wldap32.dll`.
+pub const BUILTIN_WLDAP32_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0012);
+/// Handle sintetis modul builtin `dbghelp.dll`.
+pub const BUILTIN_DBGHELP_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0013);
+/// Handle sintetis modul builtin `powrprof.dll`.
+pub const BUILTIN_POWRPROF_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0014);
+/// Handle sintetis modul builtin `normaliz.dll`.
+pub const BUILTIN_NORMALIZ_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0015);
+/// Handle sintetis modul builtin `wlanapi.dll`.
+pub const BUILTIN_WLANAPI_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0016);
+
+const ERROR_SUCCESS: u32 = 0;
+const ERROR_FILE_NOT_FOUND: u32 = 2;
+const ERROR_NO_MORE_ITEMS: u32 = 259;
+
+/// GUID `FOLDERID_LocalAppDataLow` (`{A520A1A4-1780-4FF6-BD18-167343C5AF16}`).
+pub const FOLDERID_LOCAL_APP_DATA_LOW: [u8; 16] = [
+    0xA4, 0xA1, 0x20, 0xA5, 0x80, 0x17, 0xF6, 0x4F, 0xBD, 0x18, 0x16, 0x73, 0x43, 0xC5, 0xAF, 0x16,
+];
+/// GUID `FOLDERID_LocalAppData` (`{F1B32785-6FBA-4FCF-9D55-7B8E7F157091}`).
+const FOLDERID_LOCAL_APP_DATA: [u8; 16] = [
+    0x85, 0x27, 0xB3, 0xF1, 0xBA, 0x6F, 0xCF, 0x4F, 0x9D, 0x55, 0x7B, 0x8E, 0x7F, 0x15, 0x70, 0x91,
+];
+/// GUID `FOLDERID_RoamingAppData` (`{3EB685DB-65F9-4CF6-A03A-E3EF65729F3D}`).
+const FOLDERID_ROAMING_APP_DATA: [u8; 16] = [
+    0xDB, 0x85, 0xB6, 0x3E, 0xF9, 0x65, 0xF6, 0x4C, 0xA0, 0x3A, 0xE3, 0xEF, 0x65, 0x72, 0x9F, 0x3D,
+];
+
+// --- Registry In-Memory Sederhana untuk `advapi32.dll` & `shlwapi.dll` ---
+
+struct RegValue {
+    name: Vec<u8>,
+    value_type: u32,
+    data: Vec<u8>,
+}
+
+struct RegKeyNode {
+    handle: u64,
+    path_lower: Vec<u8>,
+    values: Vec<RegValue>,
+}
+
+static NEXT_HKEY: AtomicU64 = AtomicU64::new(0x9000_0001);
+static REG_STORE: FutexLock<Vec<RegKeyNode>> = FutexLock::new(Vec::new());
+
+fn read_wide_bytes(ptr: *const u16) -> Option<SmallVec<[u8; 256]>> {
+    if ptr.is_null() {
+        return None;
+    }
+    let mut units = SmallVec::<[u16; 128]>::new();
+    for i in 0..2048usize {
+        // SAFETY: String UTF-16LE null-terminated.
+        let u = unsafe { ptr.add(i).read_unaligned() };
+        if u == 0 {
+            break;
+        }
+        units.push(u);
+    }
+    let utf8 = utf16le_to_utf8(&units);
+    let mut out = SmallVec::<[u8; 256]>::new();
+    out.extend_from_slice(&utf8);
+    Some(out)
+}
+
+fn read_ansi_bytes(ptr: *const u8) -> Option<SmallVec<[u8; 256]>> {
+    if ptr.is_null() {
+        return None;
+    }
+    let mut out = SmallVec::<[u8; 256]>::new();
+    for i in 0..2048usize {
+        // SAFETY: String C null-terminated.
+        let b = unsafe { ptr.add(i).read() };
+        if b == 0 {
+            break;
+        }
+        out.push(b);
+    }
+    Some(out)
+}
+
+fn write_wide_out(dst: *mut u16, cap: u32, text: &str) -> u32 {
+    if dst.is_null() || cap == 0 {
+        return 0;
+    }
+    let wide = utf8_to_utf16le(text);
+    let max_copy = usize::try_from(cap.saturating_sub(1)).unwrap_or(0);
+    let n = wide.len().min(max_copy);
+    for (i, &u) in wide.iter().take(n).enumerate() {
+        // SAFETY: `i < n < cap`.
+        unsafe { dst.add(i).write_unaligned(u) };
+    }
+    // SAFETY: `n < cap`.
+    unsafe { dst.add(n).write_unaligned(0) };
+    u32::try_from(n).unwrap_or(0)
+}
+
+fn write_ansi_out(dst: *mut u8, cap: u32, text: &str) -> u32 {
+    if dst.is_null() || cap == 0 {
+        return 0;
+    }
+    let bytes = text.as_bytes();
+    let max_copy = usize::try_from(cap.saturating_sub(1)).unwrap_or(0);
+    let n = bytes.len().min(max_copy);
+    // SAFETY: `n < cap`.
+    unsafe {
+        core::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, n);
+        dst.add(n).write(0);
+    }
+    u32::try_from(n).unwrap_or(0)
+}
+
+fn reg_key_path(parent: u64, subkey: &[u8]) -> Vec<u8> {
+    let mut path = Vec::new();
+    let store = REG_STORE.lock();
+    if let Some(node) = store.iter().find(|n| n.handle == parent) {
+        path.extend_from_slice(&node.path_lower);
+        path.push(b'\\');
+    } else {
+        let prefix = match parent {
+            0x8000_0000 => b"hkcr".as_slice(),
+            0x8000_0001 => b"hkcu".as_slice(),
+            0x8000_0002 => b"hklm".as_slice(),
+            _ => b"root".as_slice(),
+        };
+        path.extend_from_slice(prefix);
+        path.push(b'\\');
+    }
+    for &b in subkey {
+        path.push(b.to_ascii_lowercase());
+    }
+    path
+}
+
+fn reg_create_key_inner(parent: u64, subkey: &[u8]) -> u64 {
+    let path = reg_key_path(parent, subkey);
+    let mut store = REG_STORE.lock();
+    if let Some(existing) = store.iter().find(|n| n.path_lower == path) {
+        return existing.handle;
+    }
+    let handle = NEXT_HKEY.fetch_add(1, Ordering::Relaxed);
+    store.push(RegKeyNode {
+        handle,
+        path_lower: path,
+        values: Vec::new(),
+    });
+    handle
+}
+
+fn reg_open_key_inner(parent: u64, subkey: &[u8]) -> Option<u64> {
+    let path = reg_key_path(parent, subkey);
+    let store = REG_STORE.lock();
+    store
+        .iter()
+        .find(|n| n.path_lower == path)
+        .map(|n| n.handle)
+}
+
+extern "win64" fn advapi32_reg_create_key_ex_w(
+    hkey: u64,
+    sub_key: *const u16,
+    _res: u32,
+    _class: *mut u16,
+    _opts: u32,
+    _sam: u32,
+    _sec: u64,
+    out_hkey: *mut u64,
+    disp: *mut u32,
+) -> u32 {
+    let Some(sub) = read_wide_bytes(sub_key) else {
+        return ERROR_FILE_NOT_FOUND;
+    };
+    let h = reg_create_key_inner(hkey, &sub);
+    if !out_hkey.is_null() {
+        // SAFETY: writable 8 byte.
+        unsafe { out_hkey.write(h) };
+    }
+    if !disp.is_null() {
+        // SAFETY: writable 4 byte (`REG_CREATED_NEW_KEY = 1`).
+        unsafe { disp.write(1) };
+    }
+    ERROR_SUCCESS
+}
+
+extern "win64" fn advapi32_reg_create_key_w(
+    hkey: u64,
+    sub_key: *const u16,
+    out_hkey: *mut u64,
+) -> u32 {
+    advapi32_reg_create_key_ex_w(
+        hkey,
+        sub_key,
+        0,
+        core::ptr::null_mut(),
+        0,
+        0,
+        0,
+        out_hkey,
+        core::ptr::null_mut(),
+    )
+}
+
+extern "win64" fn advapi32_reg_open_key_ex_w(
+    hkey: u64,
+    sub_key: *const u16,
+    _opts: u32,
+    _sam: u32,
+    out_hkey: *mut u64,
+) -> u32 {
+    let Some(sub) = read_wide_bytes(sub_key) else {
+        return ERROR_FILE_NOT_FOUND;
+    };
+    match reg_open_key_inner(hkey, &sub) {
+        Some(h) => {
+            if !out_hkey.is_null() {
+                // SAFETY: writable 8 byte.
+                unsafe { out_hkey.write(h) };
+            }
+            ERROR_SUCCESS
+        }
+        None => {
+            if !out_hkey.is_null() {
+                // SAFETY: writable 8 byte.
+                unsafe { out_hkey.write(0) };
+            }
+            ERROR_FILE_NOT_FOUND
+        }
+    }
+}
+
+extern "win64" fn advapi32_reg_set_value_ex_w(
+    hkey: u64,
+    val_name: *const u16,
+    _res: u32,
+    val_type: u32,
+    data: *const u8,
+    cb_data: u32,
+) -> u32 {
+    let name = read_wide_bytes(val_name).unwrap_or_default();
+    let len = usize::try_from(cb_data).unwrap_or(0);
+    let mut payload = Vec::new();
+    if !data.is_null() && len > 0 {
+        // SAFETY: `data` readable sepanjang `len`.
+        let slice = unsafe { core::slice::from_raw_parts(data, len) };
+        payload.extend_from_slice(slice);
+    }
+    let mut store = REG_STORE.lock();
+    let Some(node) = store.iter_mut().find(|n| n.handle == hkey) else {
+        return ERROR_FILE_NOT_FOUND;
+    };
+    node.values.retain(|v| !v.name.eq_ignore_ascii_case(&name));
+    node.values.push(RegValue {
+        name: name.to_vec(),
+        value_type: val_type,
+        data: payload,
+    });
+    ERROR_SUCCESS
+}
+
+extern "win64" fn advapi32_reg_set_value_ex_a(
+    hkey: u64,
+    val_name: *const u8,
+    _res: u32,
+    val_type: u32,
+    data: *const u8,
+    cb_data: u32,
+) -> u32 {
+    let name = read_ansi_bytes(val_name).unwrap_or_default();
+    let len = usize::try_from(cb_data).unwrap_or(0);
+    let mut payload = Vec::new();
+    if !data.is_null() && len > 0 {
+        // SAFETY: `data` readable sepanjang `len`.
+        let slice = unsafe { core::slice::from_raw_parts(data, len) };
+        payload.extend_from_slice(slice);
+    }
+    let mut store = REG_STORE.lock();
+    let Some(node) = store.iter_mut().find(|n| n.handle == hkey) else {
+        return ERROR_FILE_NOT_FOUND;
+    };
+    node.values.retain(|v| !v.name.eq_ignore_ascii_case(&name));
+    node.values.push(RegValue {
+        name: name.to_vec(),
+        value_type: val_type,
+        data: payload,
+    });
+    ERROR_SUCCESS
+}
+
+extern "win64" fn advapi32_reg_get_value_w(
+    hkey: u64,
+    sub_key: *const u16,
+    val_name: *const u16,
+    _flags: u32,
+    type_out: *mut u32,
+    data_out: *mut u8,
+    cb_data: *mut u32,
+) -> u32 {
+    let target_handle = if !sub_key.is_null() {
+        let Some(sub) = read_wide_bytes(sub_key) else {
+            return ERROR_FILE_NOT_FOUND;
+        };
+        let Some(h) = reg_open_key_inner(hkey, &sub) else {
+            return ERROR_FILE_NOT_FOUND;
+        };
+        h
+    } else {
+        hkey
+    };
+    let name = read_wide_bytes(val_name).unwrap_or_default();
+    let store = REG_STORE.lock();
+    let Some(node) = store.iter().find(|n| n.handle == target_handle) else {
+        return ERROR_FILE_NOT_FOUND;
+    };
+    let Some(val) = node.values.iter().find(|v| v.name.eq_ignore_ascii_case(&name)) else {
+        return ERROR_FILE_NOT_FOUND;
+    };
+    if !type_out.is_null() {
+        // SAFETY: writable 4 byte.
+        unsafe { type_out.write(val.value_type) };
+    }
+    let needed = u32::try_from(val.data.len()).unwrap_or(0);
+    if !cb_data.is_null() {
+        // SAFETY: `cb_data` non-null readable/writable 4 byte.
+        let cap = unsafe { cb_data.read() };
+        // SAFETY: `cb_data` non-null writable 4 byte.
+        unsafe { cb_data.write(needed) };
+        if !data_out.is_null() && cap >= needed && !val.data.is_empty() {
+            // SAFETY: `val.data.len() <= cap`.
+            unsafe { core::ptr::copy_nonoverlapping(val.data.as_ptr(), data_out, val.data.len()) };
+        }
+    }
+    ERROR_SUCCESS
+}
+
+extern "win64" fn advapi32_reg_delete_value_a(hkey: u64, val_name: *const u8) -> u32 {
+    let name = read_ansi_bytes(val_name).unwrap_or_default();
+    let mut store = REG_STORE.lock();
+    let Some(node) = store.iter_mut().find(|n| n.handle == hkey) else {
+        return ERROR_FILE_NOT_FOUND;
+    };
+    let prev = node.values.len();
+    node.values.retain(|v| !v.name.eq_ignore_ascii_case(&name));
+    if node.values.len() < prev {
+        ERROR_SUCCESS
+    } else {
+        ERROR_FILE_NOT_FOUND
+    }
+}
+
+extern "win64" fn advapi32_reg_enum_no_more() -> u32 {
+    ERROR_NO_MORE_ITEMS
+}
+
+extern "win64" fn advapi32_reg_query_info_key_zero(
+    _hkey: u64,
+    _class: u64,
+    _class_len: u64,
+    _res: u64,
+    subkeys: *mut u32,
+    max_sub: *mut u32,
+    max_cls: *mut u32,
+    values: *mut u32,
+    max_val_name: *mut u32,
+    max_val: *mut u32,
+) -> u32 {
+    for ptr in [subkeys, max_sub, max_cls, values, max_val_name, max_val] {
+        if !ptr.is_null() {
+            // SAFETY: writable 4 byte.
+            unsafe { ptr.write(0) };
+        }
+    }
+    ERROR_SUCCESS
+}
+
+extern "win64" fn advapi32_get_user_name_w(buf: *mut u16, size_ptr: *mut u32) -> i32 {
+    if size_ptr.is_null() {
+        return 0;
+    }
+    // SAFETY: `size_ptr` readable/writable 4 byte.
+    let cap = unsafe { size_ptr.read() };
+    let n = write_wide_out(buf, cap, "player");
+    // SAFETY: `size_ptr` writable 4 byte.
+    unsafe { size_ptr.write(n.saturating_add(1)) };
+    1
+}
+
+extern "win64" fn advapi32_get_user_name_a(buf: *mut u8, size_ptr: *mut u32) -> i32 {
+    if size_ptr.is_null() {
+        return 0;
+    }
+    // SAFETY: `size_ptr` readable/writable 4 byte.
+    let cap = unsafe { size_ptr.read() };
+    let n = write_ansi_out(buf, cap, "player");
+    // SAFETY: `size_ptr` writable 4 byte.
+    unsafe { size_ptr.write(n.saturating_add(1)) };
+    1
+}
+
+extern "win64" fn advapi32_crypt_gen_random(_prov: u64, len: u32, buf: *mut u8) -> i32 {
+    if buf.is_null() || len == 0 {
+        return 0;
+    }
+    let n = usize::try_from(len).unwrap_or(0);
+    // SAFETY: `buf` writable sepanjang `n`.
+    let slice = unsafe { core::slice::from_raw_parts_mut(buf, n) };
+    i32::from(sys_getrandom(slice, 0).is_ok())
+}
+
+// Stubs dingin advapi32 (SCM, CryptoAPI legacy, Token/SID, EventLog)
+define_traced_stub!(adv_stub_adj_tok, "advapi32.dll", "AdjustTokenPrivileges", StubReturnKind::One);
+define_traced_stub!(adv_stub_chg_svc, "advapi32.dll", "ChangeServiceConfigW", StubReturnKind::Win32Error(120));
+define_traced_stub!(adv_stub_close_svc, "advapi32.dll", "CloseServiceHandle", StubReturnKind::One);
+define_traced_stub!(adv_stub_ctrl_svc, "advapi32.dll", "ControlService", StubReturnKind::Win32Error(120));
+define_traced_stub!(adv_stub_sid_str, "advapi32.dll", "ConvertSidToStringSidW", StubReturnKind::Win32Error(120));
+define_traced_stub!(adv_stub_create_svc, "advapi32.dll", "CreateServiceW", StubReturnKind::Win32Error(120));
+define_traced_stub!(adv_stub_crypt_acq_a, "advapi32.dll", "CryptAcquireContextA", StubReturnKind::Win32Error(120));
+define_traced_stub!(adv_stub_crypt_acq_w, "advapi32.dll", "CryptAcquireContextW", StubReturnKind::Win32Error(120));
+define_traced_stub!(adv_stub_crypt_ch, "advapi32.dll", "CryptCreateHash", StubReturnKind::Win32Error(120));
+define_traced_stub!(adv_stub_crypt_dec, "advapi32.dll", "CryptDecrypt", StubReturnKind::Win32Error(120));
+define_traced_stub!(adv_stub_crypt_der, "advapi32.dll", "CryptDeriveKey", StubReturnKind::Win32Error(120));
+define_traced_stub!(adv_stub_crypt_dh, "advapi32.dll", "CryptDestroyHash", StubReturnKind::One);
+define_traced_stub!(adv_stub_crypt_dk, "advapi32.dll", "CryptDestroyKey", StubReturnKind::One);
+define_traced_stub!(adv_stub_crypt_enc, "advapi32.dll", "CryptEncrypt", StubReturnKind::Win32Error(120));
+define_traced_stub!(adv_stub_crypt_ghp, "advapi32.dll", "CryptGetHashParam", StubReturnKind::Win32Error(120));
+define_traced_stub!(adv_stub_crypt_hd, "advapi32.dll", "CryptHashData", StubReturnKind::Win32Error(120));
+define_traced_stub!(adv_stub_crypt_rel, "advapi32.dll", "CryptReleaseContext", StubReturnKind::One);
+define_traced_stub!(adv_stub_crypt_skp, "advapi32.dll", "CryptSetKeyParam", StubReturnKind::Win32Error(120));
+define_traced_stub!(adv_stub_del_svc, "advapi32.dll", "DeleteService", StubReturnKind::Win32Error(120));
+define_traced_stub!(adv_stub_dereg_ev, "advapi32.dll", "DeregisterEventSource", StubReturnKind::One);
+define_traced_stub!(adv_stub_enum_svc, "advapi32.dll", "EnumServicesStatusExW", StubReturnKind::Win32Error(120));
+define_traced_stub!(adv_stub_hw_prof, "advapi32.dll", "GetCurrentHwProfileA", StubReturnKind::Win32Error(120));
+define_traced_stub!(adv_stub_sid_sub, "advapi32.dll", "GetSidSubAuthority", StubReturnKind::Zero);
+define_traced_stub!(adv_stub_tok_info, "advapi32.dll", "GetTokenInformation", StubReturnKind::Win32Error(120));
+define_traced_stub!(adv_stub_lk_acct_n, "advapi32.dll", "LookupAccountNameW", StubReturnKind::Win32Error(120));
+define_traced_stub!(adv_stub_lk_acct_s, "advapi32.dll", "LookupAccountSidW", StubReturnKind::Win32Error(120));
+define_traced_stub!(adv_stub_lk_priv, "advapi32.dll", "LookupPrivilegeValueW", StubReturnKind::One);
+define_traced_stub!(adv_stub_open_ptok, "advapi32.dll", "OpenProcessToken", StubReturnKind::Win32Error(120));
+define_traced_stub!(adv_stub_open_scm, "advapi32.dll", "OpenSCManagerW", StubReturnKind::Win32Error(5));
+define_traced_stub!(adv_stub_open_svc, "advapi32.dll", "OpenServiceW", StubReturnKind::Win32Error(1060));
+define_traced_stub!(adv_stub_open_ttok, "advapi32.dll", "OpenThreadToken", StubReturnKind::Win32Error(1008));
+define_traced_stub!(adv_stub_q_svc, "advapi32.dll", "QueryServiceStatus", StubReturnKind::Win32Error(120));
+define_traced_stub!(adv_stub_q_svcex, "advapi32.dll", "QueryServiceStatusEx", StubReturnKind::Win32Error(120));
+define_traced_stub!(adv_stub_reg_ev, "advapi32.dll", "RegisterEventSourceW", StubReturnKind::Zero);
+define_traced_stub!(adv_stub_rep_ev, "advapi32.dll", "ReportEventW", StubReturnKind::One);
+define_traced_stub!(adv_stub_start_svc, "advapi32.dll", "StartServiceW", StubReturnKind::Win32Error(120));
+
+/// resolve_advapi32_wave3a_symbol - Meresolusi 51 simbol tambahan `advapi32.dll` Wave 3A.
+pub fn resolve_advapi32_wave3a_symbol(name: &str) -> Option<VirtualAddress> {
+    let addr = match name {
+        "RegCreateKeyExW" => (advapi32_reg_create_key_ex_w as *const ()).addr(),
+        "RegCreateKeyW" => (advapi32_reg_create_key_w as *const ()).addr(),
+        "RegOpenKeyExW" => (advapi32_reg_open_key_ex_w as *const ()).addr(),
+        "RegSetValueExW" => (advapi32_reg_set_value_ex_w as *const ()).addr(),
+        "RegSetValueExA" => (advapi32_reg_set_value_ex_a as *const ()).addr(),
+        "RegGetValueW" => (advapi32_reg_get_value_w as *const ()).addr(),
+        "RegDeleteValueA" => (advapi32_reg_delete_value_a as *const ()).addr(),
+        "RegEnumKeyA" | "RegEnumKeyExW" | "RegEnumValueW" => (advapi32_reg_enum_no_more as *const ()).addr(),
+        "RegQueryInfoKeyA" | "RegQueryInfoKeyW" => (advapi32_reg_query_info_key_zero as *const ()).addr(),
+        "GetUserNameW" => (advapi32_get_user_name_w as *const ()).addr(),
+        "GetUserNameA" => (advapi32_get_user_name_a as *const ()).addr(),
+        "CryptGenRandom" => (advapi32_crypt_gen_random as *const ()).addr(),
+        "AdjustTokenPrivileges" => (adv_stub_adj_tok as *const ()).addr(),
+        "ChangeServiceConfigW" => (adv_stub_chg_svc as *const ()).addr(),
+        "CloseServiceHandle" => (adv_stub_close_svc as *const ()).addr(),
+        "ControlService" => (adv_stub_ctrl_svc as *const ()).addr(),
+        "ConvertSidToStringSidW" => (adv_stub_sid_str as *const ()).addr(),
+        "CreateServiceW" => (adv_stub_create_svc as *const ()).addr(),
+        "CryptAcquireContextA" => (adv_stub_crypt_acq_a as *const ()).addr(),
+        "CryptAcquireContextW" => (adv_stub_crypt_acq_w as *const ()).addr(),
+        "CryptCreateHash" => (adv_stub_crypt_ch as *const ()).addr(),
+        "CryptDecrypt" => (adv_stub_crypt_dec as *const ()).addr(),
+        "CryptDeriveKey" => (adv_stub_crypt_der as *const ()).addr(),
+        "CryptDestroyHash" => (adv_stub_crypt_dh as *const ()).addr(),
+        "CryptDestroyKey" => (adv_stub_crypt_dk as *const ()).addr(),
+        "CryptEncrypt" => (adv_stub_crypt_enc as *const ()).addr(),
+        "CryptGetHashParam" => (adv_stub_crypt_ghp as *const ()).addr(),
+        "CryptHashData" => (adv_stub_crypt_hd as *const ()).addr(),
+        "CryptReleaseContext" => (adv_stub_crypt_rel as *const ()).addr(),
+        "CryptSetKeyParam" => (adv_stub_crypt_skp as *const ()).addr(),
+        "DeleteService" => (adv_stub_del_svc as *const ()).addr(),
+        "DeregisterEventSource" => (adv_stub_dereg_ev as *const ()).addr(),
+        "EnumServicesStatusExW" => (adv_stub_enum_svc as *const ()).addr(),
+        "GetCurrentHwProfileA" => (adv_stub_hw_prof as *const ()).addr(),
+        "GetSidSubAuthority" => (adv_stub_sid_sub as *const ()).addr(),
+        "GetTokenInformation" => (adv_stub_tok_info as *const ()).addr(),
+        "LookupAccountNameW" => (adv_stub_lk_acct_n as *const ()).addr(),
+        "LookupAccountSidW" => (adv_stub_lk_acct_s as *const ()).addr(),
+        "LookupPrivilegeValueW" => (adv_stub_lk_priv as *const ()).addr(),
+        "OpenProcessToken" => (adv_stub_open_ptok as *const ()).addr(),
+        "OpenSCManagerW" => (adv_stub_open_scm as *const ()).addr(),
+        "OpenServiceW" => (adv_stub_open_svc as *const ()).addr(),
+        "OpenThreadToken" => (adv_stub_open_ttok as *const ()).addr(),
+        "QueryServiceStatus" => (adv_stub_q_svc as *const ()).addr(),
+        "QueryServiceStatusEx" => (adv_stub_q_svcex as *const ()).addr(),
+        "RegisterEventSourceW" => (adv_stub_reg_ev as *const ()).addr(),
+        "ReportEventW" => (adv_stub_rep_ev as *const ()).addr(),
+        "StartServiceW" => (adv_stub_start_svc as *const ()).addr(),
+        _ => return None,
+    };
+    Some(VirtualAddress::new(u64::try_from(addr).ok()?))
+}
+
+// --- `bcrypt.dll` ---
+
+extern "win64" fn bcrypt_gen_random(
+    _alg: u64,
+    buf: *mut u8,
+    len: u32,
+    _flags: u32,
+) -> u32 {
+    if buf.is_null() {
+        return 0xC000_000D; // STATUS_INVALID_PARAMETER
+    }
+    let n = usize::try_from(len).unwrap_or(0);
+    if n == 0 {
+        return 0;
+    }
+    // SAFETY: `buf` writable sepanjang `n`.
+    let slice = unsafe { core::slice::from_raw_parts_mut(buf, n) };
+    if sys_getrandom(slice, 0).is_ok() {
+        0
+    } else {
+        0xC000_0001
+    }
+}
+
+/// resolve_bcrypt_symbol - Resolver modul builtin `bcrypt.dll`.
+pub fn resolve_bcrypt_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> {
+    let SymbolLookup::Name("BCryptGenRandom") = lookup else {
+        return None;
+    };
+    let addr = (bcrypt_gen_random as *const ()).addr();
+    Some(VirtualAddress::new(u64::try_from(addr).ok()?))
+}
+
+// --- `shell32.dll` ---
+
+extern "win64" fn shell32_sh_get_known_folder_path(
+    rfid: *const [u8; 16],
+    _flags: u32,
+    _token: u64,
+    path_out: *mut *mut u16,
+) -> u32 {
+    if rfid.is_null() || path_out.is_null() {
+        return 0x8007_0057; // E_INVALIDARG
+    }
+    // SAFETY: `rfid` menunjuk GUID 16 byte.
+    let guid = unsafe { rfid.read() };
+    let path_str = if guid == FOLDERID_LOCAL_APP_DATA_LOW {
+        r"C:\users\player\AppData\LocalLow"
+    } else if guid == FOLDERID_LOCAL_APP_DATA {
+        r"C:\users\player\AppData\Local"
+    } else if guid == FOLDERID_ROAMING_APP_DATA {
+        r"C:\users\player\AppData\Roaming"
+    } else {
+        r"C:\users\player"
+    };
+    let wide = utf8_to_utf16le(path_str);
+    let byte_len = u64::try_from((wide.len() + 1) * 2).unwrap_or(64);
+    let buf = win64_heap_alloc(0, 8, byte_len).cast::<u16>();
+    if buf.is_null() {
+        return 0x8007_000E;
+    }
+    for (i, &u) in wide.iter().enumerate() {
+        // SAFETY: `buf` dialokasikan sepanjang `(wide.len() + 1) * 2` byte.
+        unsafe { buf.add(i).write_unaligned(u) };
+    }
+    // SAFETY: null terminator di akhir buffer.
+    unsafe { buf.add(wide.len()).write_unaligned(0) };
+    // SAFETY: `path_out` non-null writable 8 byte.
+    unsafe { path_out.write(buf) };
+    0
+}
+
+extern "win64" fn shell32_sh_get_folder_path_w(
+    _hwnd: u64,
+    csidl: i32,
+    _token: u64,
+    _flags: u32,
+    out: *mut u16,
+) -> u32 {
+    let base = csidl & 0xFF;
+    let path = match base {
+        0x1A => r"C:\users\player\AppData\Roaming",
+        0x1C => r"C:\users\player\AppData\Local",
+        _ => r"C:\users\player",
+    };
+    let _ = write_wide_out(out, 260, path);
+    0
+}
+
+extern "win64" fn shell32_sh_get_folder_path_a(
+    _hwnd: u64,
+    csidl: i32,
+    _token: u64,
+    _flags: u32,
+    out: *mut u8,
+) -> u32 {
+    let base = csidl & 0xFF;
+    let path = match base {
+        0x1A => r"C:\users\player\AppData\Roaming",
+        0x1C => r"C:\users\player\AppData\Local",
+        _ => r"C:\users\player",
+    };
+    let _ = write_ansi_out(out, 260, path);
+    0
+}
+
+extern "win64" fn shell32_command_line_to_argv_w(
+    cmd: *const u16,
+    argc_out: *mut i32,
+) -> *mut *mut u16 {
+    if argc_out.is_null() {
+        return core::ptr::null_mut();
+    }
+    let text = read_wide_bytes(cmd).unwrap_or_default();
+    let s = core::str::from_utf8(&text).unwrap_or("app.exe");
+    let mut parts: SmallVec<[&str; 8]> = SmallVec::new();
+    let mut in_quote = false;
+    let mut start: Option<usize> = None;
+    for (idx, ch) in s.char_indices() {
+        if ch == '"' {
+            in_quote = !in_quote;
+            if in_quote && start.is_none() {
+                start = Some(idx + 1);
+            } else if !in_quote
+                && let Some(st) = start.take()
+                && let Some(tok) = s.get(st..idx)
+            {
+                parts.push(tok);
+            }
+        } else if ch.is_whitespace() && !in_quote {
+            if let Some(st) = start.take()
+                && let Some(tok) = s.get(st..idx)
+            {
+                parts.push(tok);
+            }
+        } else if start.is_none() {
+            start = Some(idx);
+        }
+    }
+    if let Some(st) = start
+        && let Some(tok) = s.get(st..)
+    {
+        let trimmed = tok.trim_end_matches('"');
+        if !trimmed.is_empty() {
+            parts.push(trimmed);
+        }
+    }
+    if parts.is_empty() {
+        parts.push("app.exe");
+    }
+    let ptr_table_bytes = u64::try_from(parts.len() * 8).unwrap_or(8);
+    let table = win64_heap_alloc(0, 8, ptr_table_bytes).cast::<*mut u16>();
+    if table.is_null() {
+        return core::ptr::null_mut();
+    }
+    for (i, part) in parts.iter().enumerate() {
+        let wide = utf8_to_utf16le(part);
+        let buf = win64_heap_alloc(0, 8, u64::try_from((wide.len() + 1) * 2).unwrap_or(2)).cast::<u16>();
+        if !buf.is_null() {
+            for (j, &u) in wide.iter().enumerate() {
+                // SAFETY: `j < wide.len()`.
+                unsafe { buf.add(j).write_unaligned(u) };
+            }
+            // SAFETY: null terminator.
+            unsafe { buf.add(wide.len()).write_unaligned(0) };
+        }
+        // SAFETY: `i < parts.len()`.
+        unsafe { table.add(i).write(buf) };
+    }
+    // SAFETY: `argc_out` writable 4 byte.
+    unsafe { argc_out.write(i32::try_from(parts.len()).unwrap_or(1)) };
+    table
+}
+
+define_traced_stub!(sh32_stub_file_op, "shell32.dll", "SHFileOperationW", StubReturnKind::Zero);
+define_traced_stub!(sh32_stub_exec, "shell32.dll", "ShellExecuteW", StubReturnKind::Win32Error(120));
+
+/// resolve_shell32_symbol - Resolver modul builtin `shell32.dll`.
+pub fn resolve_shell32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> {
+    let SymbolLookup::Name(name) = lookup else {
+        return None;
+    };
+    let addr = match name {
+        "SHGetKnownFolderPath" => (shell32_sh_get_known_folder_path as *const ()).addr(),
+        "SHGetFolderPathW" => (shell32_sh_get_folder_path_w as *const ()).addr(),
+        "SHGetFolderPathA" => (shell32_sh_get_folder_path_a as *const ()).addr(),
+        "CommandLineToArgvW" => (shell32_command_line_to_argv_w as *const ()).addr(),
+        "SHFileOperationW" => (sh32_stub_file_op as *const ()).addr(),
+        "ShellExecuteW" => (sh32_stub_exec as *const ()).addr(),
+        _ => return None,
+    };
+    Some(VirtualAddress::new(u64::try_from(addr).ok()?))
+}
+
+// --- `shlwapi.dll` (18 simbol) ---
+
+extern "win64" fn shlwapi_path_find_file_name_w(path: *const u16) -> *const u16 {
+    if path.is_null() {
+        return core::ptr::null();
+    }
+    let mut last = path;
+    for i in 0..4096usize {
+        // SAFETY: String UTF-16LE null-terminated.
+        let u = unsafe { path.add(i).read_unaligned() };
+        if u == 0 {
+            break;
+        }
+        if u == u16::from(b'\\') || u == u16::from(b'/') {
+            // SAFETY: Posisi tepat setelah separator.
+            last = unsafe { path.add(i + 1) };
+        }
+    }
+    last
+}
+
+extern "win64" fn shlwapi_path_find_file_name_a(path: *const u8) -> *const u8 {
+    if path.is_null() {
+        return core::ptr::null();
+    }
+    let mut last = path;
+    for i in 0..4096usize {
+        // SAFETY: String C null-terminated.
+        let b = unsafe { path.add(i).read() };
+        if b == 0 {
+            break;
+        }
+        if b == b'\\' || b == b'/' {
+            // SAFETY: Posisi tepat setelah separator.
+            last = unsafe { path.add(i + 1) };
+        }
+    }
+    last
+}
+
+extern "win64" fn shlwapi_path_remove_file_spec_w(path: *mut u16) -> i32 {
+    if path.is_null() {
+        return 0;
+    }
+    let mut last_sep: Option<usize> = None;
+    for i in 0..4096usize {
+        // SAFETY: String UTF-16LE null-terminated.
+        let u = unsafe { path.add(i).read_unaligned() };
+        if u == 0 {
+            break;
+        }
+        if u == u16::from(b'\\') || u == u16::from(b'/') {
+            last_sep = Some(i);
+        }
+    }
+    if let Some(pos) = last_sep {
+        // SAFETY: `pos` berada dalam string `path`.
+        unsafe { path.add(pos).write_unaligned(0) };
+        return 1;
+    }
+    0
+}
+
+extern "win64" fn shlwapi_path_append_w(path: *mut u16, more: *const u16) -> i32 {
+    let Some(base) = read_wide_bytes(path.cast_const()) else {
+        return 0;
+    };
+    let Some(ext) = read_wide_bytes(more) else {
+        return 0;
+    };
+    let mut out = SmallVec::<[u8; 256]>::new();
+    out.extend_from_slice(&base);
+    if !out.is_empty() && !out.ends_with(b"\\") && !out.ends_with(b"/") {
+        out.push(b'\\');
+    }
+    out.extend_from_slice(ext.strip_prefix(b"\\").unwrap_or(&ext));
+    let text = core::str::from_utf8(&out).unwrap_or("");
+    let _ = write_wide_out(path, 260, text);
+    1
+}
+
+extern "win64" fn shlwapi_path_append_a(path: *mut u8, more: *const u8) -> i32 {
+    let Some(base) = read_ansi_bytes(path.cast_const()) else {
+        return 0;
+    };
+    let Some(ext) = read_ansi_bytes(more) else {
+        return 0;
+    };
+    let mut out = SmallVec::<[u8; 256]>::new();
+    out.extend_from_slice(&base);
+    if !out.is_empty() && !out.ends_with(b"\\") && !out.ends_with(b"/") {
+        out.push(b'\\');
+    }
+    out.extend_from_slice(ext.strip_prefix(b"\\").unwrap_or(&ext));
+    let text = core::str::from_utf8(&out).unwrap_or("");
+    let _ = write_ansi_out(path, 260, text);
+    1
+}
+
+extern "win64" fn shlwapi_path_combine_w(dst: *mut u16, dir: *const u16, file: *const u16) -> *mut u16 {
+    if dst.is_null() {
+        return core::ptr::null_mut();
+    }
+    let d = read_wide_bytes(dir).unwrap_or_default();
+    let f = read_wide_bytes(file).unwrap_or_default();
+    let mut out = SmallVec::<[u8; 256]>::new();
+    out.extend_from_slice(&d);
+    if !out.is_empty() && !out.ends_with(b"\\") && !out.ends_with(b"/") && !f.is_empty() {
+        out.push(b'\\');
+    }
+    out.extend_from_slice(f.strip_prefix(b"\\").unwrap_or(&f));
+    let text = core::str::from_utf8(&out).unwrap_or("");
+    let _ = write_wide_out(dst, 260, text);
+    dst
+}
+
+extern "win64" fn shlwapi_path_combine_a(dst: *mut u8, dir: *const u8, file: *const u8) -> *mut u8 {
+    if dst.is_null() {
+        return core::ptr::null_mut();
+    }
+    let d = read_ansi_bytes(dir).unwrap_or_default();
+    let f = read_ansi_bytes(file).unwrap_or_default();
+    let mut out = SmallVec::<[u8; 256]>::new();
+    out.extend_from_slice(&d);
+    if !out.is_empty() && !out.ends_with(b"\\") && !out.ends_with(b"/") && !f.is_empty() {
+        out.push(b'\\');
+    }
+    out.extend_from_slice(f.strip_prefix(b"\\").unwrap_or(&f));
+    let text = core::str::from_utf8(&out).unwrap_or("");
+    let _ = write_ansi_out(dst, 260, text);
+    dst
+}
+
+extern "win64" fn shlwapi_str_str_ia(haystack: *const u8, needle: *const u8) -> *const u8 {
+    let Some(h) = read_ansi_bytes(haystack) else {
+        return core::ptr::null();
+    };
+    let Some(n) = read_ansi_bytes(needle) else {
+        return core::ptr::null();
+    };
+    if n.is_empty() {
+        return haystack;
+    }
+    for i in 0..=h.len().saturating_sub(n.len()) {
+        if h[i..i + n.len()].eq_ignore_ascii_case(&n) {
+            // SAFETY: `i <= h.len()`.
+            return unsafe { haystack.add(i) };
+        }
+    }
+    core::ptr::null()
+}
+
+extern "win64" fn shlwapi_str_str_iw(haystack: *const u16, needle: *const u16) -> *const u16 {
+    let Some(h) = read_wide_bytes(haystack) else {
+        return core::ptr::null();
+    };
+    let Some(n) = read_wide_bytes(needle) else {
+        return core::ptr::null();
+    };
+    if n.is_empty() {
+        return haystack;
+    }
+    for i in 0..=h.len().saturating_sub(n.len()) {
+        if h[i..i + n.len()].eq_ignore_ascii_case(&n) {
+            // SAFETY: `i` sejajar karakter ASCII pada buffer UTF-16LE.
+            return unsafe { haystack.add(i) };
+        }
+    }
+    core::ptr::null()
+}
+
+define_traced_stub!(shlw_stub_canon, "shlwapi.dll", "PathCanonicalizeW", StubReturnKind::One);
+define_traced_stub!(shlw_stub_exists_a, "shlwapi.dll", "PathFileExistsA", StubReturnKind::Zero);
+define_traced_stub!(shlw_stub_isdir_w, "shlwapi.dll", "PathIsDirectoryW", StubReturnKind::Zero);
+define_traced_stub!(shlw_stub_same_root, "shlwapi.dll", "PathIsSameRootA", StubReturnKind::Zero);
+define_traced_stub!(shlw_stub_strip, "shlwapi.dll", "PathStripPathW", StubReturnKind::Zero);
+define_traced_stub!(shlw_stub_del_key, "shlwapi.dll", "SHDeleteKeyW", StubReturnKind::Win32Error(2));
+define_traced_stub!(shlw_stub_enum_key, "shlwapi.dll", "SHEnumKeyExW", StubReturnKind::Win32Error(259));
+define_traced_stub!(shlw_stub_get_val, "shlwapi.dll", "SHGetValueW", StubReturnKind::Win32Error(2));
+define_traced_stub!(shlw_stub_rstriw, "shlwapi.dll", "StrRStrIW", StubReturnKind::Zero);
+
+/// resolve_shlwapi_symbol - Resolver modul builtin `shlwapi.dll` (18 simbol).
+pub fn resolve_shlwapi_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> {
+    let SymbolLookup::Name(name) = lookup else {
+        return None;
+    };
+    let addr = match name {
+        "PathFindFileNameW" => (shlwapi_path_find_file_name_w as *const ()).addr(),
+        "PathFindFileNameA" => (shlwapi_path_find_file_name_a as *const ()).addr(),
+        "PathRemoveFileSpecW" => (shlwapi_path_remove_file_spec_w as *const ()).addr(),
+        "PathAppendW" => (shlwapi_path_append_w as *const ()).addr(),
+        "PathAppendA" => (shlwapi_path_append_a as *const ()).addr(),
+        "PathCombineW" => (shlwapi_path_combine_w as *const ()).addr(),
+        "PathCombineA" => (shlwapi_path_combine_a as *const ()).addr(),
+        "StrStrIA" => (shlwapi_str_str_ia as *const ()).addr(),
+        "StrStrIW" => (shlwapi_str_str_iw as *const ()).addr(),
+        "PathCanonicalizeW" => (shlw_stub_canon as *const ()).addr(),
+        "PathFileExistsA" => (shlw_stub_exists_a as *const ()).addr(),
+        "PathIsDirectoryW" => (shlw_stub_isdir_w as *const ()).addr(),
+        "PathIsSameRootA" => (shlw_stub_same_root as *const ()).addr(),
+        "PathStripPathW" => (shlw_stub_strip as *const ()).addr(),
+        "SHDeleteKeyW" => (shlw_stub_del_key as *const ()).addr(),
+        "SHEnumKeyExW" => (shlw_stub_enum_key as *const ()).addr(),
+        "SHGetValueW" => (shlw_stub_get_val as *const ()).addr(),
+        "StrRStrIW" => (shlw_stub_rstriw as *const ()).addr(),
+        _ => return None,
+    };
+    Some(VirtualAddress::new(u64::try_from(addr).ok()?))
+}
+
+// --- `version.dll` (+3) & `setupapi.dll` (+6) ---
+
+define_traced_stub!(ver_stub_size_w, "version.dll", "GetFileVersionInfoSizeW", StubReturnKind::Zero);
+define_traced_stub!(ver_stub_info_w, "version.dll", "GetFileVersionInfoW", StubReturnKind::Zero);
+define_traced_stub!(ver_stub_query_w, "version.dll", "VerQueryValueW", StubReturnKind::Zero);
+
+/// resolve_version_wave3a_symbol - Resolver tambahan `version.dll` Wave 3A.
+pub fn resolve_version_wave3a_symbol(name: &str) -> Option<VirtualAddress> {
+    let addr = match name {
+        "GetFileVersionInfoSizeW" => (ver_stub_size_w as *const ()).addr(),
+        "GetFileVersionInfoW" => (ver_stub_info_w as *const ()).addr(),
+        "VerQueryValueW" => (ver_stub_query_w as *const ()).addr(),
+        _ => return None,
+    };
+    Some(VirtualAddress::new(u64::try_from(addr).ok()?))
+}
+
+extern "win64" fn setupapi_destroy_list(_list: u64) -> i32 {
+    1
+}
+
+define_traced_stub!(setup_stub_enum_info, "setupapi.dll", "SetupDiEnumDeviceInfo", StubReturnKind::Win32Error(259));
+define_traced_stub!(setup_stub_class_a, "setupapi.dll", "SetupDiGetClassDevsA", StubReturnKind::Zero);
+define_traced_stub!(setup_stub_inst_id_a, "setupapi.dll", "SetupDiGetDeviceInstanceIdA", StubReturnKind::Win32Error(122));
+define_traced_stub!(setup_stub_prop_a, "setupapi.dll", "SetupDiGetDeviceRegistryPropertyA", StubReturnKind::Win32Error(13));
+define_traced_stub!(setup_stub_prop_w, "setupapi.dll", "SetupDiGetDeviceRegistryPropertyW", StubReturnKind::Win32Error(13));
+
+/// resolve_setupapi_wave3a_symbol - Resolver tambahan `setupapi.dll` Wave 3A.
+pub fn resolve_setupapi_wave3a_symbol(name: &str) -> Option<VirtualAddress> {
+    let addr = match name {
+        "SetupDiDestroyDeviceInfoList" => (setupapi_destroy_list as *const ()).addr(),
+        "SetupDiEnumDeviceInfo" => (setup_stub_enum_info as *const ()).addr(),
+        "SetupDiGetClassDevsA" => (setup_stub_class_a as *const ()).addr(),
+        "SetupDiGetDeviceInstanceIdA" => (setup_stub_inst_id_a as *const ()).addr(),
+        "SetupDiGetDeviceRegistryPropertyA" => (setup_stub_prop_a as *const ()).addr(),
+        "SetupDiGetDeviceRegistryPropertyW" => (setup_stub_prop_w as *const ()).addr(),
+        _ => return None,
+    };
+    Some(VirtualAddress::new(u64::try_from(addr).ok()?))
+}
+
+// --- `normaliz.dll` (2) ---
+
+extern "win64" fn normaliz_idn_copy(
+    _flags: u32,
+    src: *const u16,
+    cch_src: i32,
+    dst: *mut u16,
+    cch_dst: i32,
+) -> i32 {
+    if src.is_null() {
+        return 0;
+    }
+    let mut len = 0usize;
+    if cch_src < 0 {
+        while len < 512 {
+            // SAFETY: String UTF-16LE null-terminated.
+            if unsafe { src.add(len).read_unaligned() } == 0 {
+                break;
+            }
+            len += 1;
+        }
+        len += 1;
+    } else {
+        len = usize::try_from(cch_src).unwrap_or(0);
+    }
+    let needed = i32::try_from(len).unwrap_or(0);
+    if dst.is_null() || cch_dst == 0 {
+        return needed;
+    }
+    let n = len.min(usize::try_from(cch_dst.max(0)).unwrap_or(0));
+    for i in 0..n {
+        // SAFETY: `i < n <= cch_dst`.
+        unsafe { dst.add(i).write_unaligned(src.add(i).read_unaligned()) };
+    }
+    i32::try_from(n).unwrap_or(0)
+}
+
+/// resolve_normaliz_symbol - Resolver modul builtin `normaliz.dll`.
+pub fn resolve_normaliz_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> {
+    let SymbolLookup::Name("IdnToAscii" | "IdnToUnicode") = lookup else {
+        return None;
+    };
+    let addr = (normaliz_idn_copy as *const ()).addr();
+    Some(VirtualAddress::new(u64::try_from(addr).ok()?))
+}
+
+// --- Stub dingin terinstrumentasi: `dbghelp`, `powrprof`, `wlanapi`, `iphlpapi`, `wldap32` ---
+
+define_traced_stub!(dbg_stub_minidump, "dbghelp.dll", "MiniDumpWriteDump", StubReturnKind::Zero);
+/// resolve_dbghelp_symbol - Resolver modul builtin `dbghelp.dll`.
+pub fn resolve_dbghelp_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> {
+    let SymbolLookup::Name("MiniDumpWriteDump") = lookup else {
+        return None;
+    };
+    Some(VirtualAddress::new(u64::try_from((dbg_stub_minidump as *const ()).addr()).ok()?))
+}
+
+define_traced_stub!(pwr_stub_call, "powrprof.dll", "CallNtPowerInformation", StubReturnKind::NtStatus(0xC000_0002));
+/// resolve_powrprof_symbol - Resolver modul builtin `powrprof.dll`.
+pub fn resolve_powrprof_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> {
+    let SymbolLookup::Name("CallNtPowerInformation") = lookup else {
+        return None;
+    };
+    Some(VirtualAddress::new(u64::try_from((pwr_stub_call as *const ()).addr()).ok()?))
+}
+
+define_traced_stub!(wlan_stub_close, "wlanapi.dll", "WlanCloseHandle", StubReturnKind::Zero);
+define_traced_stub!(wlan_stub_enum, "wlanapi.dll", "WlanEnumInterfaces", StubReturnKind::Win32Error(120));
+define_traced_stub!(wlan_stub_free, "wlanapi.dll", "WlanFreeMemory", StubReturnKind::Zero);
+define_traced_stub!(wlan_stub_avail, "wlanapi.dll", "WlanGetAvailableNetworkList", StubReturnKind::Win32Error(120));
+define_traced_stub!(wlan_stub_bss, "wlanapi.dll", "WlanGetNetworkBssList", StubReturnKind::Win32Error(120));
+define_traced_stub!(wlan_stub_open, "wlanapi.dll", "WlanOpenHandle", StubReturnKind::Win32Error(120));
+
+/// resolve_wlanapi_symbol - Resolver modul builtin `wlanapi.dll`.
+pub fn resolve_wlanapi_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> {
+    let SymbolLookup::Name(name) = lookup else {
+        return None;
+    };
+    let addr = match name {
+        "WlanCloseHandle" => (wlan_stub_close as *const ()).addr(),
+        "WlanEnumInterfaces" => (wlan_stub_enum as *const ()).addr(),
+        "WlanFreeMemory" => (wlan_stub_free as *const ()).addr(),
+        "WlanGetAvailableNetworkList" => (wlan_stub_avail as *const ()).addr(),
+        "WlanGetNetworkBssList" => (wlan_stub_bss as *const ()).addr(),
+        "WlanOpenHandle" => (wlan_stub_open as *const ()).addr(),
+        _ => return None,
+    };
+    Some(VirtualAddress::new(u64::try_from(addr).ok()?))
+}
+
+define_traced_stub!(iphlp_stub_addrs, "iphlpapi.dll", "GetAdaptersAddresses", StubReturnKind::Win32Error(111));
+define_traced_stub!(iphlp_stub_info, "iphlpapi.dll", "GetAdaptersInfo", StubReturnKind::Win32Error(232));
+define_traced_stub!(iphlp_stub_tcp, "iphlpapi.dll", "GetExtendedTcpTable", StubReturnKind::Win32Error(120));
+define_traced_stub!(iphlp_stub_udp, "iphlpapi.dll", "GetExtendedUdpTable", StubReturnKind::Win32Error(120));
+define_traced_stub!(iphlp_stub_if_entry, "iphlpapi.dll", "GetIfEntry", StubReturnKind::Win32Error(120));
+define_traced_stub!(iphlp_stub_if_tbl, "iphlpapi.dll", "GetIfTable", StubReturnKind::Win32Error(232));
+define_traced_stub!(iphlp_stub_iface_info, "iphlpapi.dll", "GetInterfaceInfo", StubReturnKind::Win32Error(232));
+define_traced_stub!(iphlp_stub_ip_addr, "iphlpapi.dll", "GetIpAddrTable", StubReturnKind::Win32Error(232));
+define_traced_stub!(iphlp_stub_ip_fwd, "iphlpapi.dll", "GetIpForwardTable", StubReturnKind::Win32Error(232));
+define_traced_stub!(iphlp_stub_net_params, "iphlpapi.dll", "GetNetworkParams", StubReturnKind::Win32Error(232));
+define_traced_stub!(iphlp_stub_icmp_close, "iphlpapi.dll", "IcmpCloseHandle", StubReturnKind::One);
+define_traced_stub!(iphlp_stub_icmp_create, "iphlpapi.dll", "IcmpCreateFile", StubReturnKind::Zero);
+define_traced_stub!(iphlp_stub_icmp_send, "iphlpapi.dll", "IcmpSendEcho", StubReturnKind::Zero);
+define_traced_stub!(iphlp_stub_send_arp, "iphlpapi.dll", "SendARP", StubReturnKind::Win32Error(120));
+
+/// resolve_iphlpapi_symbol - Resolver modul builtin `iphlpapi.dll`.
+pub fn resolve_iphlpapi_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> {
+    let SymbolLookup::Name(name) = lookup else {
+        return None;
+    };
+    let addr = match name {
+        "GetAdaptersAddresses" => (iphlp_stub_addrs as *const ()).addr(),
+        "GetAdaptersInfo" => (iphlp_stub_info as *const ()).addr(),
+        "GetExtendedTcpTable" => (iphlp_stub_tcp as *const ()).addr(),
+        "GetExtendedUdpTable" => (iphlp_stub_udp as *const ()).addr(),
+        "GetIfEntry" => (iphlp_stub_if_entry as *const ()).addr(),
+        "GetIfTable" => (iphlp_stub_if_tbl as *const ()).addr(),
+        "GetInterfaceInfo" => (iphlp_stub_iface_info as *const ()).addr(),
+        "GetIpAddrTable" => (iphlp_stub_ip_addr as *const ()).addr(),
+        "GetIpForwardTable" => (iphlp_stub_ip_fwd as *const ()).addr(),
+        "GetNetworkParams" => (iphlp_stub_net_params as *const ()).addr(),
+        "IcmpCloseHandle" => (iphlp_stub_icmp_close as *const ()).addr(),
+        "IcmpCreateFile" => (iphlp_stub_icmp_create as *const ()).addr(),
+        "IcmpSendEcho" => (iphlp_stub_icmp_send as *const ()).addr(),
+        "SendARP" => (iphlp_stub_send_arp as *const ()).addr(),
+        _ => return None,
+    };
+    Some(VirtualAddress::new(u64::try_from(addr).ok()?))
+}
+
+define_traced_stub!(ldap_ord_14, "wldap32.dll", "#14", StubReturnKind::Zero);
+define_traced_stub!(ldap_ord_26, "wldap32.dll", "#26", StubReturnKind::Zero);
+define_traced_stub!(ldap_ord_27, "wldap32.dll", "#27", StubReturnKind::Zero);
+define_traced_stub!(ldap_ord_41, "wldap32.dll", "#41", StubReturnKind::Zero);
+define_traced_stub!(ldap_ord_46, "wldap32.dll", "#46", StubReturnKind::Zero);
+define_traced_stub!(ldap_ord_79, "wldap32.dll", "#79", StubReturnKind::Zero);
+define_traced_stub!(ldap_ord_117, "wldap32.dll", "#117", StubReturnKind::Zero);
+define_traced_stub!(ldap_ord_127, "wldap32.dll", "#127", StubReturnKind::Zero);
+define_traced_stub!(ldap_ord_133, "wldap32.dll", "#133", StubReturnKind::Zero);
+define_traced_stub!(ldap_ord_142, "wldap32.dll", "#142", StubReturnKind::Zero);
+define_traced_stub!(ldap_ord_145, "wldap32.dll", "#145", StubReturnKind::Zero);
+define_traced_stub!(ldap_ord_147, "wldap32.dll", "#147", StubReturnKind::Zero);
+define_traced_stub!(ldap_ord_167, "wldap32.dll", "#167", StubReturnKind::Zero);
+define_traced_stub!(ldap_ord_208, "wldap32.dll", "#208", StubReturnKind::Zero);
+define_traced_stub!(ldap_ord_216, "wldap32.dll", "#216", StubReturnKind::Zero);
+define_traced_stub!(ldap_ord_301, "wldap32.dll", "#301", StubReturnKind::Zero);
+
+/// resolve_wldap32_symbol - Resolver modul builtin `wldap32.dll` (16 ordinal terinstrumentasi).
+pub fn resolve_wldap32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> {
+    let SymbolLookup::Ordinal(ord) = lookup else {
+        return None;
+    };
+    let addr = match ord {
+        14 => (ldap_ord_14 as *const ()).addr(),
+        26 => (ldap_ord_26 as *const ()).addr(),
+        27 => (ldap_ord_27 as *const ()).addr(),
+        41 => (ldap_ord_41 as *const ()).addr(),
+        46 => (ldap_ord_46 as *const ()).addr(),
+        79 => (ldap_ord_79 as *const ()).addr(),
+        117 => (ldap_ord_117 as *const ()).addr(),
+        127 => (ldap_ord_127 as *const ()).addr(),
+        133 => (ldap_ord_133 as *const ()).addr(),
+        142 => (ldap_ord_142 as *const ()).addr(),
+        145 => (ldap_ord_145 as *const ()).addr(),
+        147 => (ldap_ord_147 as *const ()).addr(),
+        167 => (ldap_ord_167 as *const ()).addr(),
+        208 => (ldap_ord_208 as *const ()).addr(),
+        216 => (ldap_ord_216 as *const ()).addr(),
+        301 => (ldap_ord_301 as *const ()).addr(),
+        _ => return None,
+    };
+    Some(VirtualAddress::new(u64::try_from(addr).ok()?))
+}
+
+#[cfg(test)]
+mod tests {
+    use portable_executable::SymbolLookup;
+    use windows_runtime::symbol_registry::SymbolRegistry;
+
+    use super::*;
+
+    #[test]
+    fn os_builtins_wave3a_resolve_all_registered_names_and_wldap32_ordinals() {
+        let registry = SymbolRegistry::wave_three_a();
+        let resolve = |lib: &str, name: &str| match lib {
+            "advapi32.dll" => {
+                crate::dxvk_support_api::resolve_advapi32_symbol(SymbolLookup::Name(name))
+            }
+            "version.dll" => {
+                crate::dxvk_support_api::resolve_version_symbol(SymbolLookup::Name(name))
+            }
+            "setupapi.dll" => {
+                crate::dxvk_support_api::resolve_setupapi_symbol(SymbolLookup::Name(name))
+            }
+            "shell32.dll" => resolve_shell32_symbol(SymbolLookup::Name(name)),
+            "shlwapi.dll" => resolve_shlwapi_symbol(SymbolLookup::Name(name)),
+            "bcrypt.dll" => resolve_bcrypt_symbol(SymbolLookup::Name(name)),
+            "normaliz.dll" => resolve_normaliz_symbol(SymbolLookup::Name(name)),
+            "dbghelp.dll" => resolve_dbghelp_symbol(SymbolLookup::Name(name)),
+            "powrprof.dll" => resolve_powrprof_symbol(SymbolLookup::Name(name)),
+            "wlanapi.dll" => resolve_wlanapi_symbol(SymbolLookup::Name(name)),
+            "iphlpapi.dll" => resolve_iphlpapi_symbol(SymbolLookup::Name(name)),
+            _ => None,
+        };
+        let mut checked = 0usize;
+        for entry in registry.entries() {
+            if matches!(
+                entry.library,
+                "advapi32.dll"
+                    | "version.dll"
+                    | "setupapi.dll"
+                    | "shell32.dll"
+                    | "shlwapi.dll"
+                    | "bcrypt.dll"
+                    | "normaliz.dll"
+                    | "dbghelp.dll"
+                    | "powrprof.dll"
+                    | "wlanapi.dll"
+                    | "iphlpapi.dll"
+            ) {
+                let Some(found) = resolve(entry.library, entry.name) else {
+                    panic!("missing {}!{}", entry.library, entry.name);
+                };
+                assert_ne!(found.as_u64(), 0);
+                checked += 1;
+            }
+        }
+        assert!(checked >= 120);
+        for ord in registry.ordinal_entries() {
+            if ord.library == "wldap32.dll" {
+                assert!(
+                    resolve_wldap32_symbol(SymbolLookup::Ordinal(ord.ordinal)).is_some(),
+                    "missing wldap32.dll!#{}",
+                    ord.ordinal
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn os_builtins_wave3a_registry_bcrypt_shell32_and_shlwapi_behave_correctly() {
+        let mut rand_a = [0u8; 32];
+        let mut rand_b = [0u8; 32];
+        assert_eq!(bcrypt_gen_random(0, rand_a.as_mut_ptr(), 32, 2), 0);
+        assert_eq!(bcrypt_gen_random(0, rand_b.as_mut_ptr(), 32, 2), 0);
+        assert_ne!(rand_a, rand_b);
+
+        // In-memory registry roundtrip
+        let mut hkey = 0u64;
+        let sub_w = utf8_to_utf16le(r"Software\ProbeTest\0");
+        assert_eq!(
+            advapi32_reg_create_key_w(0x8000_0001, sub_w.as_ptr(), &mut hkey),
+            ERROR_SUCCESS
+        );
+        assert_ne!(hkey, 0);
+        let val_name = utf8_to_utf16le("Count\0");
+        let dword_val = 77u32.to_le_bytes();
+        assert_eq!(
+            advapi32_reg_set_value_ex_w(hkey, val_name.as_ptr(), 0, 4, dword_val.as_ptr(), 4),
+            ERROR_SUCCESS
+        );
+        let mut read_buf = [0u8; 4];
+        let mut cb = 4u32;
+        assert_eq!(
+            advapi32_reg_get_value_w(
+                hkey,
+                core::ptr::null(),
+                val_name.as_ptr(),
+                0,
+                core::ptr::null_mut(),
+                read_buf.as_mut_ptr(),
+                &mut cb,
+            ),
+            ERROR_SUCCESS
+        );
+        assert_eq!(u32::from_le_bytes(read_buf), 77);
+        assert_eq!(
+            advapi32_reg_delete_value_a(hkey, c"Count".as_ptr().cast::<u8>()),
+            ERROR_SUCCESS
+        );
+
+        // SHLWAPI path helpers
+        let mut combined = [0u16; 64];
+        let dir = utf8_to_utf16le("C:\\dir\0");
+        let file = utf8_to_utf16le("app.exe\0");
+        let _ = shlwapi_path_combine_w(combined.as_mut_ptr(), dir.as_ptr(), file.as_ptr());
+        assert_eq!(
+            utf16le_to_utf8(&combined[..14]).as_slice(),
+            b"C:\\dir\\app.exe".as_slice()
+        );
+    }
+}

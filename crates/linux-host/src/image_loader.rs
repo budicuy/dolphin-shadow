@@ -296,6 +296,51 @@ pub fn load_and_run_executable_with_options(
     loader
         .builtins_mut()
         .register("ntdll.dll", BUILTIN_NTDLL_HANDLE, resolve_ntdll_symbol);
+    loader.builtins_mut().register(
+        "shell32.dll",
+        crate::os_builtins_wave3a::BUILTIN_SHELL32_HANDLE,
+        crate::os_builtins_wave3a::resolve_shell32_symbol,
+    );
+    loader.builtins_mut().register(
+        "shlwapi.dll",
+        crate::os_builtins_wave3a::BUILTIN_SHLWAPI_HANDLE,
+        crate::os_builtins_wave3a::resolve_shlwapi_symbol,
+    );
+    loader.builtins_mut().register(
+        "bcrypt.dll",
+        crate::os_builtins_wave3a::BUILTIN_BCRYPT_HANDLE,
+        crate::os_builtins_wave3a::resolve_bcrypt_symbol,
+    );
+    loader.builtins_mut().register(
+        "normaliz.dll",
+        crate::os_builtins_wave3a::BUILTIN_NORMALIZ_HANDLE,
+        crate::os_builtins_wave3a::resolve_normaliz_symbol,
+    );
+    loader.builtins_mut().register(
+        "wldap32.dll",
+        crate::os_builtins_wave3a::BUILTIN_WLDAP32_HANDLE,
+        crate::os_builtins_wave3a::resolve_wldap32_symbol,
+    );
+    loader.builtins_mut().register(
+        "dbghelp.dll",
+        crate::os_builtins_wave3a::BUILTIN_DBGHELP_HANDLE,
+        crate::os_builtins_wave3a::resolve_dbghelp_symbol,
+    );
+    loader.builtins_mut().register(
+        "powrprof.dll",
+        crate::os_builtins_wave3a::BUILTIN_POWRPROF_HANDLE,
+        crate::os_builtins_wave3a::resolve_powrprof_symbol,
+    );
+    loader.builtins_mut().register(
+        "wlanapi.dll",
+        crate::os_builtins_wave3a::BUILTIN_WLANAPI_HANDLE,
+        crate::os_builtins_wave3a::resolve_wlanapi_symbol,
+    );
+    loader.builtins_mut().register(
+        "iphlpapi.dll",
+        crate::os_builtins_wave3a::BUILTIN_IPHLPAPI_HANDLE,
+        crate::os_builtins_wave3a::resolve_iphlpapi_symbol,
+    );
     set_process_shutdown_in_progress(false);
     for extra in options.extra_builtins {
         loader
