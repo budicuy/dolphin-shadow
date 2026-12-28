@@ -1116,6 +1116,7 @@ extern "win64" fn setup_stub_class_a(
     u64::MAX
 }
 define_traced_stub!(setup_stub_inst_id_a, "setupapi.dll", "SetupDiGetDeviceInstanceIdA", StubReturnKind::Win32Error(122));
+define_traced_stub!(setup_stub_inst_id_w, "setupapi.dll", "SetupDiGetDeviceInstanceIdW", StubReturnKind::Win32Error(122));
 define_traced_stub!(setup_stub_prop_a, "setupapi.dll", "SetupDiGetDeviceRegistryPropertyA", StubReturnKind::Win32Error(13));
 define_traced_stub!(setup_stub_prop_w, "setupapi.dll", "SetupDiGetDeviceRegistryPropertyW", StubReturnKind::Win32Error(13));
 
@@ -1126,6 +1127,7 @@ pub fn resolve_setupapi_wave3a_symbol(name: &str) -> Option<VirtualAddress> {
         "SetupDiEnumDeviceInfo" => (setup_stub_enum_info as *const ()).addr(),
         "SetupDiGetClassDevsA" => (setup_stub_class_a as *const ()).addr(),
         "SetupDiGetDeviceInstanceIdA" => (setup_stub_inst_id_a as *const ()).addr(),
+        "SetupDiGetDeviceInstanceIdW" => (setup_stub_inst_id_w as *const ()).addr(),
         "SetupDiGetDeviceRegistryPropertyA" => (setup_stub_prop_a as *const ()).addr(),
         "SetupDiGetDeviceRegistryPropertyW" => (setup_stub_prop_w as *const ()).addr(),
         _ => return None,

@@ -2505,6 +2505,46 @@ extern "win64" fn k32_flush_view_of_file(_addr: *const u8, _bytes: u64) -> i32 {
     1
 }
 
+/// k32_set_thread_affinity_mask - Mengembalikan affinity mask sebelumnya (`1`) bila mask non-nol.
+extern "win64" fn k32_set_thread_affinity_mask(_thread: u64, mask: u64) -> u64 {
+    if mask == 0 {
+        set_current_last_error(87); // ERROR_INVALID_PARAMETER
+        0
+    } else {
+        1
+    }
+}
+
+/// k32_set_handle_count - No-op Win32 modern yang mengembalikan jumlah handle permintaan.
+extern "win64" fn k32_set_handle_count(number: u32) -> u32 {
+    number
+}
+
+/// k32_heap_set_information - Menerima konfigurasi heap (LFH/termination) tanpa kegagalan.
+extern "win64" fn k32_heap_set_information(
+    _heap: u64,
+    _info_class: u32,
+    _info: *const u8,
+    _len: u64,
+) -> i32 {
+    1
+}
+
+/// k32_get_version - Mengembalikan versi Windows 10 build 19045 (`0x4A65_000A`).
+extern "win64" fn k32_get_version() -> u32 {
+    0x4A65_000A
+}
+
+/// k32_heap_destroy - Menolak penghancuran heap proses default, selain itu sukses.
+extern "win64" fn k32_heap_destroy(heap: u64) -> i32 {
+    if heap == 0 || heap == Handle::PROCESS_HEAP_HANDLE.0 {
+        set_current_last_error(87); // ERROR_INVALID_PARAMETER
+        0
+    } else {
+        1
+    }
+}
+
 /// resolve_kernel32_wave3a_symbol - Meresolusi 247 simbol tambahan `kernel32.dll` Wave 3A.
 pub fn resolve_kernel32_wave3a_symbol(name: &str) -> Option<VirtualAddress> {
     let addr = match name {
@@ -2650,6 +2690,11 @@ pub fn resolve_kernel32_wave3a_symbol(name: &str) -> Option<VirtualAddress> {
         "GetFullPathNameW" => (k32_get_full_path_name_w as *const ()).addr(),
         "GetLongPathNameW" => (k32_get_long_path_name_w as *const ()).addr(),
         "FlushViewOfFile" => (k32_flush_view_of_file as *const ()).addr(),
+        "SetThreadAffinityMask" => (k32_set_thread_affinity_mask as *const ()).addr(),
+        "SetHandleCount" => (k32_set_handle_count as *const ()).addr(),
+        "HeapSetInformation" => (k32_heap_set_information as *const ()).addr(),
+        "GetVersion" => (k32_get_version as *const ()).addr(),
+        "HeapDestroy" => (k32_heap_destroy as *const ()).addr(),
         _ => return crate::kernel32_wave3a_stubs::resolve_kernel32_wave3a_stub(name),
     };
     Some(VirtualAddress::new(u64::try_from(addr).ok()?))
@@ -2733,5 +2778,68 @@ mod tests {
             1
         );
         assert_eq!(pending, 0);
+    }
+
+    #[test]
+    fn wave3c_kernel32_and_setupapi_extras_resolve_and_behave_safely() {
+        let lookup_k32 = |name: &str| {
+            let Some(va) = crate::win64_api::resolve_kernel32_symbol(SymbolLookup::Name(name))
+            else {
+                panic!("missing kernel32.dll!{name}");
+            };
+            assert_ne!(va.as_u64(), 0);
+            va.as_u64()
+        };
+
+        let affinity_addr = lookup_k32("SetThreadAffinityMask");
+        let handle_cnt_addr = lookup_k32("SetHandleCount");
+        let heap_info_addr = lookup_k32("HeapSetInformation");
+        let get_ver_addr = lookup_k32("GetVersion");
+        let heap_destroy_addr = lookup_k32("HeapDestroy");
+
+        let setup_inst_w = match crate::dxvk_support_api::resolve_setupapi_symbol(
+            SymbolLookup::Name("SetupDiGetDeviceInstanceIdW"),
+        ) {
+            Some(va) => {
+                assert_ne!(va.as_u64(), 0);
+                va.as_u64()
+            }
+            None => panic!("missing setupapi.dll!SetupDiGetDeviceInstanceIdW"),
+        };
+
+        let to_ptr = |addr: u64| {
+            core::ptr::with_exposed_provenance::<()>(usize::try_from(addr).unwrap_or(0))
+        };
+
+        // SAFETY: Signature cocok dengan fungsi `extern "win64"` Win32.
+        unsafe {
+            let set_affinity: extern "win64" fn(u64, u64) -> u64 =
+                core::mem::transmute(to_ptr(affinity_addr));
+            assert_eq!(set_affinity(0, 0x3), 1);
+            assert_eq!(set_affinity(0, 0), 0);
+
+            let set_handle_count: extern "win64" fn(u32) -> u32 =
+                core::mem::transmute(to_ptr(handle_cnt_addr));
+            assert_eq!(set_handle_count(512), 512);
+
+            let heap_set_info: extern "win64" fn(u64, u32, *const u8, u64) -> i32 =
+                core::mem::transmute(to_ptr(heap_info_addr));
+            assert_eq!(heap_set_info(0, 0, core::ptr::null(), 0), 1);
+
+            let get_version: extern "win64" fn() -> u32 =
+                core::mem::transmute(to_ptr(get_ver_addr));
+            let ver = get_version();
+            assert_eq!(ver & 0xFF, 10);
+            assert_eq!(ver, 0x4A65_000A);
+
+            let heap_destroy: extern "win64" fn(u64) -> i32 =
+                core::mem::transmute(to_ptr(heap_destroy_addr));
+            assert_eq!(heap_destroy(Handle::PROCESS_HEAP_HANDLE.0), 0);
+            assert_eq!(heap_destroy(0x9000_0000), 1);
+
+            let setup_id_w: extern "win64" fn(u64, u64, *mut u16, u32, *mut u32) -> i32 =
+                core::mem::transmute(to_ptr(setup_inst_w));
+            assert_eq!(setup_id_w(0, 0, core::ptr::null_mut(), 0, core::ptr::null_mut()), 0);
+        }
     }
 }
