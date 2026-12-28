@@ -1,10 +1,13 @@
 // Copyright (c) budicuy by dolphin developer 2026
 //! Thread Environment Block (TEB), Process Environment Block (PEB), `ARCH_SET_GS`, dan TLS 64-slot.
 
+use core::alloc::{GlobalAlloc, Layout};
 use core::num::NonZeroUsize;
 use core::ptr::NonNull;
+use windows_runtime::MAX_STATIC_TLS_SLOTS;
 
 use crate::HostError;
+use crate::allocator::MmapAllocator;
 use crate::syscall::{
     ARCH_SET_GS, MAP_ANONYMOUS, MAP_PRIVATE, PROT_READ, PROT_WRITE, sys_arch_prctl, sys_getpid,
     sys_gettid, sys_mmap, sys_munmap,
@@ -13,6 +16,32 @@ use crate::syscall::{
 const TEB_PAGE_SIZE: usize = 0x2000;
 const PEB_PAGE_SIZE: usize = 0x1000;
 const TLS_SLOT_COUNT: usize = 64;
+const FLS_SLOT_COUNT: usize = 64;
+
+/// Callback destructor FLS Win64 (`PFLS_CALLBACK_FUNCTION`).
+pub type FlsCallbackFn = Option<extern "win64" fn(*mut u8)>;
+
+#[derive(Clone, Copy)]
+struct FlsSlot {
+    allocated: bool,
+    value: *mut u8,
+    callback: FlsCallbackFn,
+}
+
+impl Default for FlsSlot {
+    fn default() -> Self {
+        Self {
+            allocated: false,
+            value: core::ptr::null_mut(),
+            callback: None,
+        }
+    }
+}
+
+struct StaticTlsBlock {
+    ptr: NonNull<u8>,
+    size: usize,
+}
 
 /// ProcessEnvironmentBlock - Layout minimal PEB Windows x64 fixed-width.
 #[repr(C)]
@@ -80,12 +109,15 @@ const _: () = assert!(core::mem::offset_of!(ThreadEnvironmentBlock, last_error_v
 const _: () = assert!(core::mem::offset_of!(ThreadEnvironmentBlock, tls_slots) == 0x1480);
 const _: () = assert!(core::mem::size_of::<ThreadEnvironmentBlock>() == 0x1680);
 
-/// ThreadContext - Kepemilikan memori `TEB`/`PEB`, status `GS`, dan bitmap TLS 64-slot.
+/// ThreadContext - Kepemilikan memori `TEB`/`PEB`, status `GS`, Static TLS `gs:[0x58]`, TLS, dan FLS.
 pub struct ThreadContext {
     teb_mapping: NonNull<u8>,
     peb_mapping: NonNull<u8>,
+    static_tls_array_mapping: NonNull<u8>,
+    static_tls_blocks: [Option<StaticTlsBlock>; MAX_STATIC_TLS_SLOTS],
     tls_allocated_mask: u64,
     tls_ptrs: [*mut u8; TLS_SLOT_COUNT],
+    fls_slots: [FlsSlot; FLS_SLOT_COUNT],
     gs_installed: bool,
 }
 
@@ -142,10 +174,35 @@ impl ThreadContext {
             }
         };
 
+        let Some(tls_array_len) =
+            NonZeroUsize::new(MAX_STATIC_TLS_SLOTS * core::mem::size_of::<u64>())
+        else {
+            let _ = sys_munmap(teb_mapping, teb_len);
+            let _ = sys_munmap(peb_mapping, peb_len);
+            return Err(HostError::IoError("invalid static TLS array size"));
+        };
+        let static_tls_array_mapping = match sys_mmap(
+            None,
+            tls_array_len,
+            PROT_READ | PROT_WRITE,
+            MAP_PRIVATE | MAP_ANONYMOUS,
+            None,
+            0,
+        ) {
+            Ok(ptr) => ptr,
+            Err(err) => {
+                let _ = sys_munmap(teb_mapping, teb_len);
+                let _ = sys_munmap(peb_mapping, peb_len);
+                return Err(HostError::SyscallFailed(err));
+            }
+        };
+
         let teb_addr = u64::try_from(teb_mapping.as_ptr().addr())
             .map_err(|_| HostError::IoError("TEB address exceeds 64-bit"))?;
         let peb_addr = u64::try_from(peb_mapping.as_ptr().addr())
             .map_err(|_| HostError::IoError("PEB address exceeds 64-bit"))?;
+        let tls_array_addr = u64::try_from(static_tls_array_mapping.as_ptr().addr())
+            .map_err(|_| HostError::IoError("static TLS array address exceeds 64-bit"))?;
 
         // SAFETY: `peb_mapping` berukuran 4096 byte dan unik, cukup untuk `ProcessEnvironmentBlock`.
         unsafe {
@@ -161,14 +218,22 @@ impl ThreadContext {
             (*teb_ptr).self_pointer = teb_addr;
             (*teb_ptr).process_id = u64::from(sys_getpid());
             (*teb_ptr).thread_id = u64::from(sys_gettid());
+            (*teb_ptr).thread_local_storage_pointer = tls_array_addr;
             (*teb_ptr).process_environment_block = peb_addr;
         }
 
         Ok(Self {
             teb_mapping,
             peb_mapping,
+            static_tls_array_mapping,
+            static_tls_blocks: [const { None }; MAX_STATIC_TLS_SLOTS],
             tls_allocated_mask: 0,
             tls_ptrs: [core::ptr::null_mut(); TLS_SLOT_COUNT],
+            fls_slots: [FlsSlot {
+                allocated: false,
+                value: core::ptr::null_mut(),
+                callback: None,
+            }; FLS_SLOT_COUNT],
             gs_installed: false,
         })
     }
@@ -377,6 +442,198 @@ impl ThreadContext {
         }
     }
 
+    /// allocate_static_tls_block - Mematerialisasi blok `.tls` modul ke slot `gs:[0x58][slot]`.
+    ///
+    /// # Parameters
+    /// - `slot`: Indeks slot Static TLS (`0..MAX_STATIC_TLS_SLOTS`).
+    /// - `template`: Byte raw data template `.tls` dari modul.
+    /// - `zero_fill`: Jumlah byte nol tambahan setelah `template`.
+    ///
+    /// # Returns
+    /// Pointer `NonNull<u8>` blok Static TLS milik thread ini.
+    ///
+    /// # Errors
+    /// Mengembalikan `HostError::IoError` bila slot penuh atau ukuran overflow.
+    ///
+    /// # Context
+    /// Pointer blok disimpan ke tabel `static_tls_array_mapping` yang ditunjuk `gs:[0x58]`.
+    pub fn allocate_static_tls_block(
+        &mut self,
+        slot: u32,
+        template: &[u8],
+        zero_fill: usize,
+    ) -> Result<NonNull<u8>, HostError> {
+        let index = usize::try_from(slot).map_err(|_| HostError::IoError("TLS slot overflow"))?;
+        if index >= MAX_STATIC_TLS_SLOTS {
+            return Err(HostError::IoError("static TLS slot capacity exhausted"));
+        }
+        let total = template
+            .len()
+            .checked_add(zero_fill)
+            .ok_or(HostError::IoError("static TLS size overflow"))?
+            .max(1);
+        let layout = Layout::from_size_align(total, 16)
+            .map_err(|_| HostError::IoError("invalid static TLS layout"))?;
+        let allocator = MmapAllocator::new();
+        // SAFETY: `layout` valid dan non-nol.
+        let raw = unsafe { allocator.alloc(layout) };
+        let ptr = NonNull::new(raw).ok_or(HostError::IoError("failed to allocate static TLS block"))?;
+
+        // SAFETY: `ptr` valid dan writable sepanjang `total >= template.len() + zero_fill`.
+        unsafe {
+            core::ptr::write_bytes(ptr.as_ptr(), 0, total);
+            if !template.is_empty() {
+                core::ptr::copy_nonoverlapping(template.as_ptr(), ptr.as_ptr(), template.len());
+            }
+        }
+
+        if let Some(old_block) = self.static_tls_blocks[index].replace(StaticTlsBlock {
+            ptr,
+            size: total,
+        }) && let Ok(old_layout) = Layout::from_size_align(old_block.size, 16)
+        {
+            // SAFETY: Blok lama dimiliki eksklusif oleh slot ini dan dilepas tepat sekali.
+            unsafe { allocator.dealloc(old_block.ptr.as_ptr(), old_layout) };
+        }
+
+        let ptr_addr = u64::try_from(ptr.as_ptr().addr())
+            .map_err(|_| HostError::IoError("static TLS pointer exceeds 64-bit"))?;
+        // SAFETY: `static_tls_array_mapping` memiliki `MAX_STATIC_TLS_SLOTS` elemen `u64`.
+        unsafe {
+            let table = self.static_tls_array_mapping.cast::<u64>().as_ptr();
+            table.add(index).write(ptr_addr);
+        }
+
+        Ok(ptr)
+    }
+
+    /// fls_alloc - Mengalokasikan satu slot Fiber-Local Storage (FLS) dengan destructor opsional.
+    ///
+    /// # Parameters
+    /// - `callback`: Fungsi `extern "win64" fn(*mut u8)` yang dipanggil saat `FlsFree` atau exit.
+    ///
+    /// # Returns
+    /// `Some(index)` pada rentang `0..64`, atau `None` jika slot penuh.
+    ///
+    /// # Context
+    /// Fungsi `no_std` tanpa alokasi heap.
+    pub fn fls_alloc(&mut self, callback: FlsCallbackFn) -> Option<u32> {
+        for (index, slot) in self.fls_slots.iter_mut().enumerate() {
+            if !slot.allocated {
+                slot.allocated = true;
+                slot.value = core::ptr::null_mut();
+                slot.callback = callback;
+                return u32::try_from(index).ok();
+            }
+        }
+        None
+    }
+
+    /// fls_get_value - Membaca nilai pointer FLS pada `index`.
+    ///
+    /// # Parameters
+    /// - `index`: Indeks FLS hasil `fls_alloc`.
+    ///
+    /// # Returns
+    /// `Some(*mut u8)` bila slot valid dan teralokasi.
+    ///
+    /// # Context
+    /// Menjaga strict provenance pointer asli.
+    pub fn fls_get_value(&self, index: u32) -> Option<*mut u8> {
+        let idx = usize::try_from(index).ok()?;
+        let slot = self.fls_slots.get(idx)?;
+        if !slot.allocated {
+            return None;
+        }
+        Some(slot.value)
+    }
+
+    /// fls_set_value - Menyimpan nilai pointer FLS pada `index`.
+    ///
+    /// # Parameters
+    /// - `index`: Indeks FLS hasil `fls_alloc`.
+    /// - `value`: Pointer nilai yang akan disimpan.
+    ///
+    /// # Returns
+    /// `true` jika slot valid dan diperbarui.
+    ///
+    /// # Context
+    /// Menjaga strict provenance pointer asli.
+    pub fn fls_set_value(&mut self, index: u32, value: *mut u8) -> bool {
+        let Ok(idx) = usize::try_from(index) else {
+            return false;
+        };
+        let Some(slot) = self.fls_slots.get_mut(idx) else {
+            return false;
+        };
+        if !slot.allocated {
+            return false;
+        }
+        slot.value = value;
+        true
+    }
+
+    /// fls_free - Membebaskan slot FLS dan memanggil destructor jika terpasang serta nilai non-null.
+    ///
+    /// # Parameters
+    /// - `index`: Indeks FLS yang akan dilepas.
+    ///
+    /// # Returns
+    /// `true` jika slot valid dan berhasil dibebaskan.
+    ///
+    /// # Context
+    /// Destructor dipanggil di luar borrow `self.fls_slots` agar aman terhadap reentransi.
+    pub fn fls_free(&mut self, index: u32) -> bool {
+        let Ok(idx) = usize::try_from(index) else {
+            return false;
+        };
+        let (callback, value) = {
+            let Some(slot) = self.fls_slots.get_mut(idx) else {
+                return false;
+            };
+            if !slot.allocated {
+                return false;
+            }
+            let cb = slot.callback.take();
+            let val = slot.value;
+            slot.value = core::ptr::null_mut();
+            slot.allocated = false;
+            (cb, val)
+        };
+        if let Some(func) = callback
+            && !value.is_null()
+        {
+            func(value);
+        }
+        true
+    }
+
+    /// run_fls_destructors - Menjalankan seluruh destructor FLS aktif sebelum proses/thread berakhir.
+    ///
+    /// # Context
+    /// Setiap slot dikosongkan sebelum callback dipanggil agar tidak pernah terpanggil dua kali.
+    pub fn run_fls_destructors(&mut self) {
+        let mut pending = [(None, core::ptr::null_mut()); FLS_SLOT_COUNT];
+        let mut count = 0usize;
+        for slot in &mut self.fls_slots {
+            if slot.allocated {
+                let cb = slot.callback.take();
+                let val = slot.value;
+                slot.value = core::ptr::null_mut();
+                slot.allocated = false;
+                if cb.is_some() && !val.is_null() {
+                    pending[count] = (cb, val);
+                    count = count.saturating_add(1);
+                }
+            }
+        }
+        for (callback, value) in pending.into_iter().take(count) {
+            if let Some(func) = callback {
+                func(value);
+            }
+        }
+    }
+
     /// tls_free - Membebaskan slot TLS pada `index`.
     ///
     /// # Parameters
@@ -408,6 +665,20 @@ impl ThreadContext {
 impl Drop for ThreadContext {
     fn drop(&mut self) {
         self.reset_gs();
+        let allocator = MmapAllocator::new();
+        for slot in &mut self.static_tls_blocks {
+            if let Some(block) = slot.take()
+                && let Ok(layout) = Layout::from_size_align(block.size, 16)
+            {
+                // SAFETY: Setiap blok dialokasikan lewat `MmapAllocator` dengan alignment 16.
+                unsafe { allocator.dealloc(block.ptr.as_ptr(), layout) };
+            }
+        }
+        if let Some(tls_array_len) =
+            NonZeroUsize::new(MAX_STATIC_TLS_SLOTS * core::mem::size_of::<u64>())
+        {
+            let _ = sys_munmap(self.static_tls_array_mapping, tls_array_len);
+        }
         if let Some(teb_len) = NonZeroUsize::new(TEB_PAGE_SIZE) {
             let _ = sys_munmap(self.teb_mapping, teb_len);
         }
@@ -490,5 +761,53 @@ mod tests {
         assert!(ctx.is_gs_installed());
         ctx.reset_gs();
         assert!(!ctx.is_gs_installed());
+    }
+
+    #[test]
+    fn thread_context_static_tls_materializes_template_and_zero_fill_at_gs_58() {
+        let mut ctx = match ThreadContext::allocate(0x1_4000_0000, 0x7FFF_1000, 0x7FFF_0000) {
+            Ok(context) => context,
+            Err(err) => panic!("expected TEB/PEB allocation: {err:?}"),
+        };
+        let template = [0x11u8, 0x22, 0x33, 0x44];
+        let block = match ctx.allocate_static_tls_block(0, &template, 8) {
+            Ok(ptr) => ptr,
+            Err(err) => panic!("expected static TLS block: {err:?}"),
+        };
+        assert_ne!(ctx.teb().thread_local_storage_pointer, 0);
+        // SAFETY: `block` valid sepanjang `4 + 8 = 12` byte.
+        unsafe {
+            assert_eq!(core::slice::from_raw_parts(block.as_ptr(), 4), &template);
+            assert_eq!(
+                core::slice::from_raw_parts(block.byte_add(4).as_ptr(), 8),
+                &[0u8; 8]
+            );
+        }
+    }
+
+    #[test]
+    fn thread_context_fls_alloc_set_get_and_free_invokes_destructor() {
+        use core::sync::atomic::{AtomicU32, Ordering};
+        static DESTRUCTOR_HIT: AtomicU32 = AtomicU32::new(0);
+        extern "win64" fn on_destroy(ptr: *mut u8) {
+            if !ptr.is_null() {
+                DESTRUCTOR_HIT.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let mut ctx = match ThreadContext::allocate(0x1_4000_0000, 0x7FFF_1000, 0x7FFF_0000) {
+            Ok(context) => context,
+            Err(err) => panic!("expected TEB/PEB allocation: {err:?}"),
+        };
+        let Some(index) = ctx.fls_alloc(Some(on_destroy)) else {
+            panic!("expected FLS slot");
+        };
+        let mut sentinel: u32 = 77;
+        let ptr = core::ptr::from_mut(&mut sentinel).cast::<u8>();
+        assert!(ctx.fls_set_value(index, ptr));
+        assert_eq!(ctx.fls_get_value(index), Some(ptr));
+        assert!(ctx.fls_free(index));
+        assert_eq!(DESTRUCTOR_HIT.load(Ordering::SeqCst), 1);
+        assert_eq!(ctx.fls_get_value(index), None);
     }
 }

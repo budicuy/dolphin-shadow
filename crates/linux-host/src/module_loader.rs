@@ -1,0 +1,1050 @@
+// Copyright (c) budicuy by dolphin developer 2026
+//! Multi-DLL loader PE32+ dengan `BuiltinModuleRegistry`, forwarder berantai, Static TLS, dan `DllMain`.
+
+extern crate alloc;
+
+use alloc::vec;
+use alloc::vec::Vec;
+use core::num::NonZeroUsize;
+use core::ptr::NonNull;
+use portable_executable::{
+    BASE_RELOCATION_DIRECTORY_INDEX, ExportTarget, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ,
+    IMAGE_SCN_MEM_WRITE, PortableExecutable, RelativeVirtualAddress, SymbolLookup, TlsDirectory64,
+    VirtualAddress, apply_relocations,
+};
+use smallvec::SmallVec;
+use windows_runtime::MAX_STATIC_TLS_SLOTS;
+use windows_runtime::module_table::{
+    BuiltinModuleRegistry, ModuleEntry, ModuleInitState, ModuleOrigin, ModuleTable,
+    normalize_ascii_lower,
+};
+use windows_runtime::nt_types::ModuleHandle;
+use windows_runtime::symbol_registry::SymbolRegistry;
+use windows_runtime::unicode::utf8_to_utf16le;
+
+use crate::HostError;
+use crate::filesystem::HostFilesystem;
+use crate::syscall::{
+    MAP_ANONYMOUS, MAP_PRIVATE, O_CLOEXEC, O_RDONLY, PROT_EXEC, PROT_NONE, PROT_READ, PROT_WRITE,
+    sys_close, sys_fstat_size, sys_mmap, sys_mprotect, sys_munmap, sys_openat, sys_read,
+};
+use crate::thread_context::ThreadContext;
+use crate::trap_thunk::{MissingSymbolDescriptor, TrapTable};
+
+const PAGE_SIZE: usize = 4096;
+const MAX_FORWARD_DEPTH: usize = 16;
+
+/// DllCallReason - Alasan pemanggilan `DllMain` / TLS callback sesuai ABI Windows.
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DllCallReason {
+    /// Proses atau DLL sedang dilepas (`DLL_PROCESS_DETACH`).
+    ProcessDetach = 0,
+    /// Proses atau DLL baru selesai dimuat (`DLL_PROCESS_ATTACH`).
+    ProcessAttach = 1,
+    /// Thread sekunder baru berjalan (`DLL_THREAD_ATTACH`).
+    ThreadAttach = 2,
+    /// Thread sekunder akan berakhir (`DLL_THREAD_DETACH`).
+    ThreadDetach = 3,
+}
+
+#[derive(Clone, Debug)]
+struct CachedExport {
+    ordinal: u32,
+    name: Option<SmallVec<[u8; 64]>>,
+    rva: Option<RelativeVirtualAddress>,
+    forwarder: Option<SmallVec<[u8; 96]>>,
+}
+
+struct LoadedImageData {
+    handle: ModuleHandle,
+    base: NonNull<u8>,
+    mapped_len: NonZeroUsize,
+    image_size: usize,
+    entry_point_rva: RelativeVirtualAddress,
+    is_dll: bool,
+    exports: SmallVec<[CachedExport; 32]>,
+    tls_callbacks: SmallVec<[VirtualAddress; 8]>,
+}
+
+impl Drop for LoadedImageData {
+    fn drop(&mut self) {
+        let _ = sys_munmap(self.base, self.mapped_len);
+    }
+}
+
+fn align_up_page(value: usize) -> Option<NonZeroUsize> {
+    let mask = PAGE_SIZE.checked_sub(1)?;
+    let rounded = value.checked_add(mask)? & !mask;
+    NonZeroUsize::new(rounded)
+}
+
+fn align_down_page(value: usize) -> usize {
+    value & !(PAGE_SIZE - 1)
+}
+
+fn section_characteristics_to_prot(characteristics: u32) -> i32 {
+    let mut prot = PROT_NONE;
+    if (characteristics & IMAGE_SCN_MEM_READ) != 0 {
+        prot |= PROT_READ;
+    }
+    if (characteristics & IMAGE_SCN_MEM_WRITE) != 0 {
+        prot |= PROT_WRITE;
+    }
+    if (characteristics & IMAGE_SCN_MEM_EXECUTE) != 0 {
+        prot |= PROT_EXEC;
+    }
+    prot
+}
+
+fn signed_delta(actual: VirtualAddress, preferred: VirtualAddress) -> i64 {
+    let diff = actual.as_u64().wrapping_sub(preferred.as_u64());
+    i64::from_ne_bytes(diff.to_ne_bytes())
+}
+
+fn read_file_bytes(path_nul: &[u8]) -> Result<Vec<u8>, HostError> {
+    let fd = sys_openat(
+        crate::syscall::FileDescriptor::AT_FDCWD,
+        path_nul,
+        O_RDONLY | O_CLOEXEC,
+        0,
+    )
+    .map_err(HostError::SyscallFailed)?;
+    let size_u64 = match sys_fstat_size(fd) {
+        Ok(size) => size,
+        Err(err) => {
+            let _ = sys_close(fd);
+            return Err(HostError::SyscallFailed(err));
+        }
+    };
+    let size = match usize::try_from(size_u64) {
+        Ok(len) => len,
+        Err(_) => {
+            let _ = sys_close(fd);
+            return Err(HostError::IoError("DLL size exceeds address space"));
+        }
+    };
+    let mut contents = vec![0u8; size];
+    let mut offset = 0usize;
+    while offset < size {
+        let Some(slice) = contents.get_mut(offset..) else {
+            let _ = sys_close(fd);
+            return Err(HostError::IoError("DLL read slice out of bounds"));
+        };
+        match sys_read(fd, slice) {
+            Ok(0) => {
+                contents.truncate(offset);
+                break;
+            }
+            Ok(read_bytes) => {
+                offset = offset.saturating_add(read_bytes);
+            }
+            Err(err) => {
+                let _ = sys_close(fd);
+                return Err(HostError::SyscallFailed(err));
+            }
+        }
+    }
+    let _ = sys_close(fd);
+    Ok(contents)
+}
+
+fn copy_and_relocate(
+    executable: &PortableExecutable<'_>,
+    base: NonNull<u8>,
+    mapped_len: NonZeroUsize,
+) -> Result<VirtualAddress, HostError> {
+    let image_size = usize::try_from(executable.size_of_image())
+        .map_err(|_| HostError::IoError("image size overflow"))?;
+    let header_size = usize::try_from(executable.size_of_headers())
+        .map_err(|_| HostError::IoError("header size overflow"))?;
+    let raw = executable.raw_bytes();
+    if header_size > raw.len() || header_size > mapped_len.get() {
+        return Err(HostError::IoError("PE header size exceeds buffer"));
+    }
+
+    // SAFETY: `base` baru dipetakan `PROT_READ | PROT_WRITE` sepanjang `mapped_len`.
+    unsafe {
+        core::ptr::copy_nonoverlapping(raw.as_ptr(), base.as_ptr(), header_size);
+    }
+
+    for section in executable.sections() {
+        if section.size_of_raw_data == 0 {
+            continue;
+        }
+        let src_start = usize::try_from(section.pointer_to_raw_data)
+            .map_err(|_| HostError::IoError("section raw offset overflow"))?;
+        let copy_len = usize::try_from(section.size_of_raw_data)
+            .map_err(|_| HostError::IoError("section raw size overflow"))?;
+        let dst_start = usize::try_from(section.virtual_address.as_u32())
+            .map_err(|_| HostError::IoError("section virtual offset overflow"))?;
+        let src_end = src_start
+            .checked_add(copy_len)
+            .ok_or(HostError::IoError("section source overflow"))?;
+        let dst_end = dst_start
+            .checked_add(copy_len)
+            .ok_or(HostError::IoError("section destination overflow"))?;
+        if src_end > raw.len() || dst_end > image_size {
+            return Err(HostError::IoError("section exceeds image bounds"));
+        }
+        // SAFETY: Rentang sumber dan tujuan sudah divalidasi.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                raw.as_ptr().add(src_start),
+                base.byte_add(dst_start).as_ptr(),
+                copy_len,
+            );
+        }
+    }
+
+    let actual_base = VirtualAddress::new(
+        u64::try_from(base.as_ptr().addr())
+            .map_err(|_| HostError::IoError("mapped base exceeds 64-bit"))?,
+    );
+    if actual_base != executable.image_base()
+        && let Some(reloc_dir) = executable.data_directory(BASE_RELOCATION_DIRECTORY_INDEX)
+    {
+        let delta = signed_delta(actual_base, executable.image_base());
+        // SAFETY: `base` unik, writable, dan berukuran minimal `image_size` byte.
+        let image_slice = unsafe { core::slice::from_raw_parts_mut(base.as_ptr(), image_size) };
+        let _ = apply_relocations(image_slice, reloc_dir, delta)?;
+    }
+
+    Ok(actual_base)
+}
+
+fn apply_section_protections(
+    executable: &PortableExecutable<'_>,
+    base: NonNull<u8>,
+    mapped_len: NonZeroUsize,
+) -> Result<(), HostError> {
+    let header_len = usize::try_from(executable.size_of_headers())
+        .ok()
+        .and_then(align_up_page)
+        .unwrap_or(mapped_len);
+    sys_mprotect(base, header_len.min(mapped_len), PROT_READ).map_err(HostError::SyscallFailed)?;
+
+    for section in executable.sections() {
+        let span = section.virtual_size.max(section.size_of_raw_data);
+        if span == 0 {
+            continue;
+        }
+        let raw_start = usize::try_from(section.virtual_address.as_u32())
+            .map_err(|_| HostError::IoError("section VA overflow"))?;
+        let raw_span =
+            usize::try_from(span).map_err(|_| HostError::IoError("section span overflow"))?;
+        let page_start = align_down_page(raw_start);
+        let page_end = raw_start
+            .checked_add(raw_span)
+            .and_then(align_up_page)
+            .map(NonZeroUsize::get)
+            .ok_or(HostError::IoError("section page end overflow"))?;
+        let page_len = page_end
+            .checked_sub(page_start)
+            .and_then(NonZeroUsize::new)
+            .ok_or(HostError::IoError("empty section page span"))?;
+
+        let mut prot = section_characteristics_to_prot(section.characteristics);
+        if (prot & PROT_EXEC) != 0 && (prot & PROT_WRITE) != 0 {
+            prot &= !PROT_WRITE;
+        }
+
+        // SAFETY: Rentang halaman berada di dalam `mapped_len`.
+        let section_ptr = unsafe { base.byte_add(page_start) };
+        sys_mprotect(section_ptr, page_len, prot).map_err(HostError::SyscallFailed)?;
+    }
+
+    Ok(())
+}
+
+fn cache_exports(executable: &PortableExecutable<'_>) -> Result<SmallVec<[CachedExport; 32]>, HostError> {
+    let export_table = executable.parse_exports()?;
+    let mut cached = SmallVec::new();
+    for symbol in export_table.symbols {
+        let name = symbol.name.map(|text| {
+            let mut buf = SmallVec::<[u8; 64]>::new();
+            buf.extend_from_slice(text.as_bytes());
+            buf
+        });
+        let (rva, forwarder) = match symbol.target {
+            ExportTarget::Rva(addr) => (Some(addr), None),
+            ExportTarget::Forwarder(text) => {
+                let mut fwd = SmallVec::<[u8; 96]>::new();
+                fwd.extend_from_slice(text.as_bytes());
+                (None, Some(fwd))
+            }
+        };
+        cached.push(CachedExport {
+            ordinal: symbol.ordinal,
+            name,
+            rva,
+            forwarder,
+        });
+    }
+    Ok(cached)
+}
+
+fn setup_static_tls(
+    tls_dir: &TlsDirectory64,
+    actual_base: VirtualAddress,
+    preferred_base: VirtualAddress,
+    base: NonNull<u8>,
+    image_size: usize,
+    next_tls_slot: &mut u32,
+    thread_context: &mut ThreadContext,
+) -> Result<(u32, SmallVec<[VirtualAddress; 8]>), HostError> {
+    let slot = *next_tls_slot;
+    if usize::try_from(slot).unwrap_or(MAX_STATIC_TLS_SLOTS) >= MAX_STATIC_TLS_SLOTS {
+        return Err(HostError::IoError("static TLS slots exhausted"));
+    }
+    *next_tls_slot = slot.saturating_add(1);
+
+    let delta = signed_delta(actual_base, preferred_base);
+    let raw_start_va = tls_dir.start_address_of_raw_data.as_u64();
+    let raw_end_va = tls_dir.end_address_of_raw_data.as_u64();
+    let raw_len = raw_end_va
+        .checked_sub(raw_start_va)
+        .ok_or(HostError::IoError("invalid TLS raw range"))?;
+    let template_len = usize::try_from(raw_len).map_err(|_| HostError::IoError("TLS template overflow"))?;
+    let zero_fill = usize::try_from(tls_dir.size_of_zero_fill)
+        .map_err(|_| HostError::IoError("TLS zero fill overflow"))?;
+
+    let mut template_buf = vec![0u8; template_len];
+    if template_len > 0 {
+        // Setelah relokasi DIR64, `raw_start_va` mungkin masih di preferensi atau sudah tergeser;
+        // hitung offset terhadap `preferred_base` untuk membaca dari image terpetakan.
+        let rva_start = raw_start_va
+            .checked_sub(preferred_base.as_u64())
+            .or_else(|| raw_start_va.checked_sub(actual_base.as_u64()))
+            .ok_or(HostError::IoError("TLS start VA out of image"))?;
+        let offset = usize::try_from(rva_start).map_err(|_| HostError::IoError("TLS start overflow"))?;
+        if offset.saturating_add(template_len) > image_size {
+            return Err(HostError::IoError("TLS template out of bounds"));
+        }
+        // SAFETY: Rentang template telah divalidasi dalam batas image.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                base.byte_add(offset).as_ptr(),
+                template_buf.as_mut_ptr(),
+                template_len,
+            );
+        }
+    }
+
+    let _ = thread_context.allocate_static_tls_block(slot, &template_buf, zero_fill)?;
+
+    // Tulis indeks slot ke `*address_of_index` (selalu gunakan offset terhadap basis preferensi).
+    if tls_dir.address_of_index.as_u64() != 0 {
+        let index_rva = tls_dir
+            .address_of_index
+            .as_u64()
+            .checked_sub(preferred_base.as_u64())
+            .or_else(|| tls_dir.address_of_index.as_u64().checked_sub(actual_base.as_u64()))
+            .ok_or(HostError::IoError("TLS index VA out of image"))?;
+        let index_off = usize::try_from(index_rva).map_err(|_| HostError::IoError("TLS index overflow"))?;
+        if index_off.saturating_add(4) <= image_size {
+            // SAFETY: Slot indeks 4-byte berada dalam batas image writable.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    slot.to_le_bytes().as_ptr(),
+                    base.byte_add(index_off).as_ptr(),
+                    4,
+                );
+            }
+        }
+    }
+
+    let mut callbacks = SmallVec::new();
+    if tls_dir.address_of_callbacks.as_u64() != 0 {
+        let cb_rva = tls_dir
+            .address_of_callbacks
+            .as_u64()
+            .checked_sub(preferred_base.as_u64())
+            .or_else(|| {
+                tls_dir
+                    .address_of_callbacks
+                    .as_u64()
+                    .checked_sub(actual_base.as_u64())
+            })
+            .ok_or(HostError::IoError("TLS callbacks VA out of image"))?;
+        let mut cursor = usize::try_from(cb_rva).map_err(|_| HostError::IoError("TLS callbacks overflow"))?;
+        while cursor.saturating_add(8) <= image_size {
+            let mut raw = [0u8; 8];
+            // SAFETY: Rentang 8-byte berada dalam batas image.
+            unsafe {
+                core::ptr::copy_nonoverlapping(base.byte_add(cursor).as_ptr(), raw.as_mut_ptr(), 8);
+            }
+            let cb_va = u64::from_le_bytes(raw);
+            if cb_va == 0 {
+                break;
+            }
+            let relocated = if cb_va >= actual_base.as_u64()
+                && cb_va < actual_base.as_u64().saturating_add(u64::try_from(image_size).unwrap_or(0))
+            {
+                cb_va
+            } else {
+                cb_va.wrapping_add_signed(delta)
+            };
+            callbacks.push(VirtualAddress::new(relocated));
+            cursor = cursor.saturating_add(8);
+        }
+    }
+
+    Ok((slot, callbacks))
+}
+
+fn invoke_tls_callbacks(handle: ModuleHandle, callbacks: &[VirtualAddress], reason: DllCallReason) {
+    for callback in callbacks {
+        let addr = usize::try_from(callback.as_u64()).unwrap_or(0);
+        if addr == 0 {
+            continue;
+        }
+        let ptr = core::ptr::with_exposed_provenance::<()>(addr);
+        // SAFETY: Callback berasal dari `IMAGE_TLS_DIRECTORY64` modul yang sudah terpetakan `RX`.
+        let func: extern "win64" fn(u64, u32, *mut u8) = unsafe { core::mem::transmute(ptr) };
+        func(handle.0, reason as u32, core::ptr::null_mut());
+    }
+}
+
+fn invoke_dll_main(handle: ModuleHandle, entry_rva: RelativeVirtualAddress, reason: DllCallReason) -> i32 {
+    if entry_rva.as_u32() == 0 {
+        return 1;
+    }
+    let addr_u64 = handle.0.saturating_add(u64::from(entry_rva.as_u32()));
+    let addr = usize::try_from(addr_u64).unwrap_or(0);
+    let ptr = core::ptr::with_exposed_provenance::<()>(addr);
+    // SAFETY: Alamat entry point `DllMain` berada di dalam `.text` berizin `PROT_EXEC`.
+    let func: extern "win64" fn(u64, u32, *mut u8) -> i32 = unsafe { core::mem::transmute(ptr) };
+    func(handle.0, reason as u32, core::ptr::null_mut())
+}
+
+fn split_forwarder(text: &str) -> Option<(&str, SymbolLookup<'_>)> {
+    let dot_pos = text.rfind('.')?;
+    let dll_stem = text.get(..dot_pos)?;
+    let target = text.get(dot_pos + 1..)?;
+    if let Some(ord_str) = target.strip_prefix('#') {
+        let ordinal = ord_str.parse::<u16>().ok()?;
+        Some((dll_stem, SymbolLookup::Ordinal(ordinal)))
+    } else {
+        Some((dll_stem, SymbolLookup::Name(target)))
+    }
+}
+
+fn ensure_dll_extension(stem: &str) -> SmallVec<[u8; 64]> {
+    let mut name = normalize_ascii_lower(stem);
+    if !name.ends_with(b".dll") {
+        name.extend_from_slice(b".dll");
+    }
+    name
+}
+
+/// ModuleLoader - Pengelola multi-DLL, builtin host hooks, ekspor/forwarder, Static TLS, dan `DllMain`.
+pub struct ModuleLoader {
+    builtins: BuiltinModuleRegistry,
+    modules: ModuleTable,
+    images: SmallVec<[LoadedImageData; 16]>,
+    trap_tables: SmallVec<[TrapTable; 16]>,
+    next_trap_index: u32,
+    filesystem: HostFilesystem,
+    common_trap_handler: VirtualAddress,
+    next_tls_slot: u32,
+}
+
+impl ModuleLoader {
+    /// new - Membuat `ModuleLoader` baru terikat ke `HostFilesystem`.
+    ///
+    /// # Parameters
+    /// - `filesystem`: Resolver prefix Linux case-insensitive.
+    /// - `common_trap_handler`: Alamat `common_trap_stub` untuk simbol hilang.
+    ///
+    /// # Returns
+    /// Instance `ModuleLoader` kosong siap diregistrasi modul builtin.
+    ///
+    /// # Context
+    /// Tidak memuat DLL atau menyentuh disk hingga `load_library` dipanggil.
+    pub fn new(filesystem: HostFilesystem, common_trap_handler: VirtualAddress) -> Self {
+        Self {
+            builtins: BuiltinModuleRegistry::new(),
+            modules: ModuleTable::new(),
+            images: SmallVec::new(),
+            trap_tables: SmallVec::new(),
+            next_trap_index: 0,
+            filesystem,
+            common_trap_handler,
+            next_tls_slot: 0,
+        }
+    }
+
+    /// find_missing_descriptor - Mencari deskriptor simbol hilang lintas seluruh `TrapTable` modul.
+    ///
+    /// # Parameters
+    /// - `global_index`: Indeks global yang diterima `common_trap_stub` melalui register `eax`.
+    ///
+    /// # Returns
+    /// `Some(&MissingSymbolDescriptor)` bila ditemukan.
+    ///
+    /// # Context
+    /// Fungsi `no_std` tanpa alokasi heap.
+    pub fn find_missing_descriptor(
+        &self,
+        global_index: usize,
+    ) -> Option<&MissingSymbolDescriptor> {
+        for table in &self.trap_tables {
+            if let Some(desc) = table.descriptor(global_index) {
+                return Some(desc);
+            }
+        }
+        None
+    }
+
+    /// builtins_mut - Mengakses `BuiltinModuleRegistry` untuk mendaftarkan modul virtual host.
+    ///
+    /// # Returns
+    /// Referensi mutable ke `BuiltinModuleRegistry`.
+    ///
+    /// # Context
+    /// Jalur resmi yang dipakai `kernel32.dll`, `msvcrt.dll`, dan nantinya `vulkan-1.dll` (M2).
+    pub fn builtins_mut(&mut self) -> &mut BuiltinModuleRegistry {
+        &mut self.builtins
+    }
+
+    /// modules - Mengembalikan referensi immutable ke `ModuleTable`.
+    ///
+    /// # Returns
+    /// Referensi `&ModuleTable`.
+    ///
+    /// # Context
+    /// Fungsi `no_std` murni tanpa alokasi heap.
+    pub fn modules(&self) -> &ModuleTable {
+        &self.modules
+    }
+
+    /// filesystem - Mengembalikan referensi ke `HostFilesystem`.
+    ///
+    /// # Returns
+    /// Referensi `&HostFilesystem`.
+    ///
+    /// # Context
+    /// Fungsi `no_std` murni tanpa alokasi heap.
+    pub fn filesystem(&self) -> &HostFilesystem {
+        &self.filesystem
+    }
+
+    /// get_module_handle_by_name - Mencari `HMODULE` berdasarkan nama modul (case-insensitive).
+    ///
+    /// # Parameters
+    /// - `name`: Nama DLL atau modul.
+    ///
+    /// # Returns
+    /// `Some(ModuleHandle)` bila sudah termuat atau terdaftar sebagai builtin.
+    ///
+    /// # Context
+    /// Fungsi `no_std` tanpa alokasi heap.
+    pub fn get_module_handle_by_name(&self, name: &str) -> Option<ModuleHandle> {
+        if let Some(builtin) = self.builtins.find(name) {
+            return Some(builtin.handle);
+        }
+        let with_ext = ensure_dll_extension(name);
+        if let Ok(ext_str) = core::str::from_utf8(&with_ext)
+            && let Some(builtin) = self.builtins.find(ext_str)
+        {
+            return Some(builtin.handle);
+        }
+        self.modules
+            .find_by_name(name)
+            .or_else(|| {
+                core::str::from_utf8(&with_ext)
+                    .ok()
+                    .and_then(|s| self.modules.find_by_name(s))
+            })
+            .map(|entry| entry.handle)
+    }
+
+    /// get_module_handle_by_address - Mencari `HMODULE` yang mencakup `address`.
+    ///
+    /// # Parameters
+    /// - `address`: Alamat virtual (`GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS`).
+    ///
+    /// # Returns
+    /// `Some(ModuleHandle)` jika ada modul terpetakan mencakup alamat tersebut.
+    ///
+    /// # Context
+    /// Fungsi `no_std` tanpa alokasi heap.
+    pub fn get_module_handle_by_address(&self, address: VirtualAddress) -> Option<ModuleHandle> {
+        self.modules.find_by_address(address).map(|e| e.handle)
+    }
+
+    /// get_module_file_name_w - Mengambil path UTF-16LE modul berdasarkan `handle`.
+    ///
+    /// # Parameters
+    /// - `handle`: `HMODULE` target.
+    ///
+    /// # Returns
+    /// `Some(&[u16])` bila modul ditemukan.
+    ///
+    /// # Context
+    /// Fungsi `no_std` tanpa alokasi heap.
+    pub fn get_module_file_name_w(&self, handle: ModuleHandle) -> Option<&[u16]> {
+        let entry = self.modules.find_by_handle(handle)?;
+        Some(&entry.full_path_utf16)
+    }
+
+    /// load_executable_bytes - Memetakan berkas `.exe` utama beserta seluruh dependensi DLL-nya.
+    ///
+    /// # Parameters
+    /// - `pe_bytes`: Isi mentah berkas executable utama.
+    /// - `display_name`: Nama/path logis executable (`"C:\\app.exe"`).
+    /// - `thread_context`: `ThreadContext` utama untuk materialisasi Static TLS.
+    ///
+    /// # Returns
+    /// Pasangan `(ModuleHandle, VirtualAddress entry_point)`.
+    ///
+    /// # Errors
+    /// Mengembalikan `HostError` bila parsing, pemetaan, relokasi, atau TLS gagal.
+    ///
+    /// # Context
+    /// Dependensi DLL dimuat dan diinisialisasi sebelum entry point `.exe` dikembalikan.
+    pub fn load_executable_bytes(
+        &mut self,
+        pe_bytes: &[u8],
+        display_name: &str,
+        thread_context: &mut ThreadContext,
+    ) -> Result<(ModuleHandle, VirtualAddress), HostError> {
+        let (handle, entry_rva, callbacks) =
+            self.map_and_init_pe(pe_bytes, display_name, false, thread_context)?;
+        invoke_tls_callbacks(handle, &callbacks, DllCallReason::ProcessAttach);
+        let entry_va = VirtualAddress::new(handle.0.saturating_add(u64::from(entry_rva.as_u32())));
+        Ok((handle, entry_va))
+    }
+
+    /// load_library - Memuat modul builtin atau berkas `.dll` dari prefix secara case-insensitive.
+    ///
+    /// # Parameters
+    /// - `name`: Nama DLL (mis. `"plugin_core.dll"` atau `"HOST_VIRTUAL_PROBE.DLL"`).
+    /// - `thread_context`: `ThreadContext` aktif untuk materialisasi Static TLS.
+    ///
+    /// # Returns
+    /// `ModuleHandle` modul yang siap dipakai `GetProcAddress`.
+    ///
+    /// # Errors
+    /// Mengembalikan `HostError` bila DLL tidak ditemukan atau gagal dimuat.
+    ///
+    /// # Context
+    /// Mengecek `BuiltinModuleRegistry` terlebih dahulu sebelum mencari di disk.
+    pub fn load_library(
+        &mut self,
+        name: &str,
+        thread_context: &mut ThreadContext,
+    ) -> Result<ModuleHandle, HostError> {
+        let normalized_bytes = ensure_dll_extension(name);
+        let normalized_name = core::str::from_utf8(&normalized_bytes)
+            .map_err(|_| HostError::IoError("invalid DLL name encoding"))?;
+
+        if let Some(builtin) = self.builtins.find(normalized_name) {
+            return Ok(builtin.handle);
+        }
+        if let Some(existing) = self.modules.find_by_name_mut(normalized_name) {
+            existing.ref_count = existing.ref_count.saturating_add(1);
+            return Ok(existing.handle);
+        }
+
+        let path_nul = self.filesystem.resolve_existing_path(normalized_name)?;
+        let bytes = read_file_bytes(&path_nul)?;
+        let (handle, entry_rva, callbacks) =
+            self.map_and_init_pe(&bytes, normalized_name, true, thread_context)?;
+        invoke_tls_callbacks(handle, &callbacks, DllCallReason::ProcessAttach);
+        let _ = invoke_dll_main(handle, entry_rva, DllCallReason::ProcessAttach);
+        if let Some(entry) = self.modules.find_by_handle_mut(handle) {
+            entry.state = ModuleInitState::Attached;
+        }
+        Ok(handle)
+    }
+
+    fn map_and_init_pe(
+        &mut self,
+        pe_bytes: &[u8],
+        display_name: &str,
+        is_dll: bool,
+        thread_context: &mut ThreadContext,
+    ) -> Result<(ModuleHandle, RelativeVirtualAddress, SmallVec<[VirtualAddress; 8]>), HostError> {
+        let executable = PortableExecutable::parse(pe_bytes)?;
+        executable.validate_image_layout()?;
+        let imports = executable.parse_imports()?;
+        let cached_exports = cache_exports(&executable)?;
+        let tls_dir = executable.parse_tls_directory()?;
+
+        let image_size = usize::try_from(executable.size_of_image())
+            .map_err(|_| HostError::IoError("image size overflow"))?;
+        let mapped_len = align_up_page(image_size).ok_or(HostError::IoError("invalid image size"))?;
+        let base = sys_mmap(
+            Some(executable.image_base()),
+            mapped_len,
+            PROT_READ | PROT_WRITE,
+            MAP_PRIVATE | MAP_ANONYMOUS,
+            None,
+            0,
+        )
+        .map_err(HostError::SyscallFailed)?;
+
+        let actual_base = match copy_and_relocate(&executable, base, mapped_len) {
+            Ok(va) => va,
+            Err(err) => {
+                let _ = sys_munmap(base, mapped_len);
+                return Err(err);
+            }
+        };
+        let handle = ModuleHandle(actual_base.as_u64());
+
+        let (tls_slot_index, tls_callbacks) = match tls_dir {
+            Some(ref dir) => {
+                let (slot, cbs) = setup_static_tls(
+                    dir,
+                    actual_base,
+                    executable.image_base(),
+                    base,
+                    image_size,
+                    &mut self.next_tls_slot,
+                    thread_context,
+                )?;
+                (Some(slot), cbs)
+            }
+            None => (None, SmallVec::new()),
+        };
+
+        let mut win_path = SmallVec::<[u8; 64]>::new();
+        win_path.extend_from_slice(b"C:\\");
+        win_path.extend_from_slice(display_name.as_bytes());
+        let win_path_str = core::str::from_utf8(&win_path).unwrap_or(display_name);
+
+        // Daftarkan berstatus Loading sebelum memuat dependensi agar siklus impor tidak rekursi tanpa batas.
+        self.modules.insert(ModuleEntry {
+            handle,
+            canonical_name: normalize_ascii_lower(display_name),
+            full_path_utf16: utf8_to_utf16le(win_path_str),
+            image_size: executable.size_of_image(),
+            ref_count: 1,
+            tls_slot_index,
+            origin: ModuleOrigin::MappedImage,
+            state: ModuleInitState::Loading,
+        });
+
+        let mut missing_descriptors = SmallVec::<[MissingSymbolDescriptor; 16]>::new();
+        let mut patches = SmallVec::<[(RelativeVirtualAddress, Option<VirtualAddress>, Option<usize>); 64]>::new();
+
+        for imported in &imports.symbols {
+            let Some(lib) = imports.libraries.get(imported.library_index) else {
+                continue;
+            };
+            let canonical_dll = SymbolRegistry::canonicalize_library_name(lib.canonical_str());
+            let resolved_addr = if let Some(builtin) = self.builtins.find(canonical_dll) {
+                self.builtins.resolve_symbol(builtin.handle, imported.lookup)
+            } else if let Ok(dep_handle) = self.load_library(lib.canonical_str(), thread_context) {
+                self.get_proc_address_inner(dep_handle, imported.lookup, 0)
+            } else {
+                None
+            };
+
+            if let Some(addr) = resolved_addr {
+                patches.push((imported.iat_slot_rva, Some(addr), None));
+            } else {
+                let miss_index = missing_descriptors.len();
+                let mut library = SmallVec::<[u8; 32]>::new();
+                library.extend_from_slice(lib.original_name.as_bytes());
+                let (name, ordinal) = match imported.lookup {
+                    SymbolLookup::Name(text) => {
+                        let mut sym = SmallVec::<[u8; 64]>::new();
+                        sym.extend_from_slice(text.as_bytes());
+                        (Some(sym), None)
+                    }
+                    SymbolLookup::Ordinal(ord) => (None, Some(ord)),
+                };
+                missing_descriptors.push(MissingSymbolDescriptor {
+                    library,
+                    name,
+                    ordinal,
+                });
+                patches.push((imported.iat_slot_rva, None, Some(miss_index)));
+            }
+        }
+
+        let missing_count_u32 = u32::try_from(missing_descriptors.len())
+            .map_err(|_| HostError::TrapTableOverflow)?;
+        let trap_base = self.next_trap_index;
+        let trap_table = TrapTable::build_with_base(
+            missing_descriptors,
+            self.common_trap_handler,
+            trap_base,
+        )?;
+        self.next_trap_index = trap_base
+            .checked_add(missing_count_u32)
+            .ok_or(HostError::TrapTableOverflow)?;
+        for (slot_rva, resolved, missing_idx) in patches {
+            let target = match (resolved, missing_idx) {
+                (Some(addr), _) => addr,
+                (None, Some(idx)) => trap_table
+                    .entry_address(idx)
+                    .ok_or(HostError::TrapTableOverflow)?,
+                (None, None) => continue,
+            };
+            let slot_offset =
+                usize::try_from(slot_rva.as_u32()).map_err(|_| HostError::IoError("IAT RVA overflow"))?;
+            if slot_offset.saturating_add(8) > image_size {
+                return Err(HostError::IoError("IAT slot out of bounds"));
+            }
+            // SAFETY: Slot IAT berada dalam image writable sebelum `apply_section_protections`.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    target.to_le_bytes().as_ptr(),
+                    base.byte_add(slot_offset).as_ptr(),
+                    8,
+                );
+            }
+        }
+
+        apply_section_protections(&executable, base, mapped_len)?;
+
+        self.trap_tables.push(trap_table);
+        self.images.push(LoadedImageData {
+            handle,
+            base,
+            mapped_len,
+            image_size,
+            entry_point_rva: executable.entry_point_rva(),
+            is_dll,
+            exports: cached_exports,
+            tls_callbacks: tls_callbacks.clone(),
+        });
+
+        if !is_dll && let Some(entry) = self.modules.find_by_handle_mut(handle) {
+            entry.state = ModuleInitState::Attached;
+        }
+
+        Ok((handle, executable.entry_point_rva(), tls_callbacks))
+    }
+
+    /// get_proc_address - Mencari alamat fungsi ekspor atau forwarder berantai dari `handle`.
+    ///
+    /// # Parameters
+    /// - `handle`: `HMODULE` modul target.
+    /// - `lookup`: Nama atau ordinal simbol.
+    ///
+    /// # Returns
+    /// `Some(VirtualAddress)` bila ditemukan dan bebas siklus forwarder.
+    ///
+    /// # Context
+    /// Mendukung forwarder berantai hingga kedalaman `MAX_FORWARD_DEPTH = 16`.
+    pub fn get_proc_address(
+        &self,
+        handle: ModuleHandle,
+        lookup: SymbolLookup<'_>,
+    ) -> Option<VirtualAddress> {
+        self.get_proc_address_inner(handle, lookup, 0)
+    }
+
+    fn get_proc_address_inner(
+        &self,
+        handle: ModuleHandle,
+        lookup: SymbolLookup<'_>,
+        depth: usize,
+    ) -> Option<VirtualAddress> {
+        if depth > MAX_FORWARD_DEPTH {
+            return None;
+        }
+        if self.builtins.find_by_handle(handle).is_some() {
+            return self.builtins.resolve_symbol(handle, lookup);
+        }
+        let image = self.images.iter().find(|img| img.handle == handle)?;
+        let export = match lookup {
+            SymbolLookup::Name(target_name) => image.exports.iter().find(|item| {
+                item.name
+                    .as_ref()
+                    .and_then(|bytes| core::str::from_utf8(bytes).ok())
+                    == Some(target_name)
+            }),
+            SymbolLookup::Ordinal(ord) => image
+                .exports
+                .iter()
+                .find(|item| item.ordinal == u32::from(ord)),
+        }?;
+
+        if let Some(rva) = export.rva {
+            let offset = usize::try_from(rva.as_u32()).ok()?;
+            if offset >= image.image_size {
+                return None;
+            }
+            return Some(VirtualAddress::new(
+                handle.0.saturating_add(u64::from(rva.as_u32())),
+            ));
+        }
+        if let Some(forwarder_bytes) = &export.forwarder {
+            let text = core::str::from_utf8(forwarder_bytes).ok()?;
+            let (target_dll, target_lookup) = split_forwarder(text)?;
+            let target_handle = self.get_module_handle_by_name(target_dll)?;
+            return self.get_proc_address_inner(target_handle, target_lookup, depth + 1);
+        }
+        None
+    }
+
+    /// free_library - Mengurangi refcount modul dan memanggil `DLL_PROCESS_DETACH` saat mencapai 0.
+    ///
+    /// # Parameters
+    /// - `handle`: `HMODULE` yang akan dilepas.
+    ///
+    /// # Returns
+    /// `true` jika modul valid dan ditemukan.
+    ///
+    /// # Context
+    /// Modul builtin host selalu tetap terpasang (no-op sukses).
+    pub fn free_library(&mut self, handle: ModuleHandle) -> bool {
+        if self.builtins.find_by_handle(handle).is_some() {
+            return true;
+        }
+        let should_detach = match self.modules.find_by_handle_mut(handle) {
+            Some(entry) => {
+                if entry.ref_count > 1 {
+                    entry.ref_count -= 1;
+                    false
+                } else {
+                    entry.ref_count = 0;
+                    let was_attached = entry.state == ModuleInitState::Attached;
+                    entry.state = ModuleInitState::Detached;
+                    was_attached
+                }
+            }
+            None => return false,
+        };
+        if should_detach
+            && let Some(image) = self.images.iter().find(|img| img.handle == handle)
+            && image.is_dll
+        {
+            let entry_rva = image.entry_point_rva;
+            let callbacks = image.tls_callbacks.clone();
+            let _ = invoke_dll_main(handle, entry_rva, DllCallReason::ProcessDetach);
+            invoke_tls_callbacks(handle, &callbacks, DllCallReason::ProcessDetach);
+        }
+        true
+    }
+
+    /// detach_all_modules - Menjalankan `DLL_PROCESS_DETACH` pada semua modul aktif secara LIFO.
+    ///
+    /// # Context
+    /// Dipanggil saat `ExitProcess` atau ketika entry point `.exe` kembali normal.
+    pub fn detach_all_modules(&mut self) {
+        let order = self.modules.detach_order_reversed();
+        for handle in order {
+            let should_call = match self.modules.find_by_handle_mut(handle) {
+                Some(entry) if entry.state == ModuleInitState::Attached => {
+                    entry.state = ModuleInitState::Detached;
+                    true
+                }
+                _ => false,
+            };
+            if should_call
+                && let Some(image) = self.images.iter().find(|img| img.handle == handle)
+            {
+                let is_dll = image.is_dll;
+                let entry_rva = image.entry_point_rva;
+                let callbacks = image.tls_callbacks.clone();
+                if is_dll {
+                    let _ = invoke_dll_main(handle, entry_rva, DllCallReason::ProcessDetach);
+                }
+                invoke_tls_callbacks(handle, &callbacks, DllCallReason::ProcessDetach);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn probe_resolver(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> {
+        match lookup {
+            SymbolLookup::Name("ProbePing") => Some(VirtualAddress::new(0x0000_7777_0000_0042)),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn module_loader_resolves_builtin_virtual_module_without_disk_file() {
+        let fs = HostFilesystem::new(b"/tmp");
+        let mut loader = ModuleLoader::new(fs, VirtualAddress::new(0x1000));
+        let handle = ModuleHandle(0xFFFF_0000_0000_00AA);
+        loader
+            .builtins_mut()
+            .register("host_virtual_probe.dll", handle, probe_resolver);
+
+        let mut ctx = match ThreadContext::allocate(0x1_4000_0000, 0x7FFF_1000, 0x7FFF_0000) {
+            Ok(c) => c,
+            Err(err) => panic!("expected ThreadContext: {err:?}"),
+        };
+        let loaded = loader.load_library("HOST_VIRTUAL_PROBE.DLL", &mut ctx);
+        assert_eq!(loaded, Ok(handle));
+        assert_eq!(
+            loader.get_proc_address(handle, SymbolLookup::Name("ProbePing")),
+            Some(VirtualAddress::new(0x0000_7777_0000_0042))
+        );
+        assert_eq!(
+            loader.get_proc_address(handle, SymbolLookup::Name("MissingFn")),
+            None
+        );
+    }
+
+    #[test]
+    fn module_loader_rejects_forwarder_cycle_without_infinite_recursion() {
+        let fs = HostFilesystem::new(b"/tmp");
+        let mut loader = ModuleLoader::new(fs, VirtualAddress::new(0x1000));
+        let page_len = match NonZeroUsize::new(4096) {
+            Some(len) => len,
+            None => panic!("constant page size"),
+        };
+        let dummy_base = match sys_mmap(
+            None,
+            page_len,
+            PROT_READ | PROT_WRITE,
+            MAP_PRIVATE | MAP_ANONYMOUS,
+            None,
+            0,
+        ) {
+            Ok(ptr) => ptr,
+            Err(err) => panic!("expected mmap: {err:?}"),
+        };
+        let handle = ModuleHandle(u64::try_from(dummy_base.as_ptr().addr()).unwrap_or(0));
+        let mut sym_name = SmallVec::<[u8; 64]>::new();
+        sym_name.extend_from_slice(b"Loop");
+        let mut fwd = SmallVec::<[u8; 96]>::new();
+        fwd.extend_from_slice(b"cycle.Loop");
+        let mut exports = SmallVec::new();
+        exports.push(CachedExport {
+            ordinal: 1,
+            name: Some(sym_name),
+            rva: None,
+            forwarder: Some(fwd),
+        });
+        loader.images.push(LoadedImageData {
+            handle,
+            base: dummy_base,
+            mapped_len: page_len,
+            image_size: 4096,
+            entry_point_rva: RelativeVirtualAddress::new(0),
+            is_dll: true,
+            exports,
+            tls_callbacks: SmallVec::new(),
+        });
+        loader.modules.insert(ModuleEntry {
+            handle,
+            canonical_name: normalize_ascii_lower("cycle.dll"),
+            full_path_utf16: SmallVec::new(),
+            image_size: 4096,
+            ref_count: 1,
+            tls_slot_index: None,
+            origin: ModuleOrigin::MappedImage,
+            state: ModuleInitState::Attached,
+        });
+
+        assert_eq!(
+            loader.get_proc_address(handle, SymbolLookup::Name("Loop")),
+            None
+        );
+    }
+}

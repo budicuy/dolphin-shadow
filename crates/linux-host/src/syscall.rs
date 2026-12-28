@@ -61,6 +61,8 @@ impl Errno {
     pub const ENOENT: Self = Self(2);
     /// Izin ditolak (`EACCES`).
     pub const EACCES: Self = Self(13);
+    /// Direktori/berkas sudah ada (`EEXIST`).
+    pub const EEXIST: Self = Self(17);
     /// Argumen tidak valid (`EINVAL`).
     pub const EINVAL: Self = Self(22);
     /// Operasi tunggu kehabisan waktu (`ETIMEDOUT`).
@@ -83,14 +85,31 @@ pub const MAP_ANONYMOUS: i32 = 0x20;
 /// Flag `mmap`: tempatkan tepat di hint tanpa menimpa pemetaan lama (`MAP_FIXED_NOREPLACE`).
 pub const MAP_FIXED_NOREPLACE: i32 = 0x10_0000;
 
+/// Flag `openat`: buat berkas jika belum ada (`O_CREAT`).
+pub const O_CREAT: i32 = 0x40;
+/// Flag `openat`: gagal jika berkas sudah ada saat `O_CREAT` (`O_EXCL`).
+pub const O_EXCL: i32 = 0x80;
+/// Flag `openat`: pangkas ukuran berkas ke nol (`O_TRUNC`).
+pub const O_TRUNC: i32 = 0x200;
+/// Flag `openat`: wajib direktori (`O_DIRECTORY`).
+pub const O_DIRECTORY: i32 = 0x1_0000;
 /// Flag `openat`: hanya baca (`O_RDONLY`).
 pub const O_RDONLY: i32 = 0;
+/// Flag `openat`: hanya tulis (`O_WRONLY`).
+pub const O_WRONLY: i32 = 1;
 /// Flag `openat`: baca dan tulis (`O_RDWR`).
 pub const O_RDWR: i32 = 2;
 /// Flag `openat`: non-blocking (`O_NONBLOCK`).
 pub const O_NONBLOCK: i32 = 0x800;
 /// Flag `openat`: tutup otomatis saat `execve` (`O_CLOEXEC`).
 pub const O_CLOEXEC: i32 = 0x8_0000;
+
+/// Konstanta `lseek`: relatif terhadap awal berkas (`SEEK_SET`).
+pub const SEEK_SET: i32 = 0;
+/// Konstanta `lseek`: relatif terhadap posisi saat ini (`SEEK_CUR`).
+pub const SEEK_CUR: i32 = 1;
+/// Konstanta `lseek`: relatif terhadap akhir berkas (`SEEK_END`).
+pub const SEEK_END: i32 = 2;
 
 /// Kode `arch_prctl`: menetapkan basis register segmen `GS` thread aktif.
 pub const ARCH_SET_GS: i32 = 0x1001;
@@ -99,16 +118,22 @@ const SYS_READ: usize = 0;
 const SYS_WRITE: usize = 1;
 const SYS_CLOSE: usize = 3;
 const SYS_FSTAT: usize = 5;
+const SYS_LSEEK: usize = 8;
 const SYS_MMAP: usize = 9;
 const SYS_MPROTECT: usize = 10;
 const SYS_MUNMAP: usize = 11;
 const SYS_IOCTL: usize = 16;
+const SYS_NANOSLEEP: usize = 35;
 const SYS_GETPID: usize = 39;
+const SYS_FSYNC: usize = 74;
+const SYS_FTRUNCATE: usize = 77;
 const SYS_ARCH_PRCTL: usize = 158;
 const SYS_GETTID: usize = 186;
+const SYS_GETDENTS64: usize = 217;
 const SYS_CLOCK_GETTIME: usize = 228;
 const SYS_EXIT_GROUP: usize = 231;
 const SYS_OPENAT: usize = 257;
+const SYS_MKDIRAT: usize = 258;
 const CLOCK_MONOTONIC: i32 = 1;
 
 /// LinuxStat - Layout ABI `struct stat` Linux x86-64 (144 byte, `st_size` di offset `0x30`).
@@ -624,6 +649,168 @@ pub fn sys_gettid() -> u32 {
     // SAFETY: `gettid` tidak mengambil pointer dan selalu berhasil di Linux.
     let raw = unsafe { syscall1(SYS_GETTID, 0) };
     u32::try_from(raw).unwrap_or(0)
+}
+
+/// sys_lseek - Menggeser offset baca/tulis berkas terbuka.
+///
+/// # Parameters
+/// - `fd`: File descriptor berkas reguler.
+/// - `offset`: Pergeseran byte bertanda.
+/// - `whence`: Titik acuan (`SEEK_SET`, `SEEK_CUR`, `SEEK_END`).
+///
+/// # Returns
+/// Posisi byte baru dari awal berkas sebagai `u64`.
+///
+/// # Errors
+/// Mengembalikan `Errno` jika `fd` bukan seekable atau offset invalid.
+///
+/// # Context
+/// Syscall Linux x86-64 `lseek` (`SYS_LSEEK`).
+pub fn sys_lseek(fd: FileDescriptor, offset: i64, whence: i32) -> Result<u64, Errno> {
+    // SAFETY: `lseek` hanya mengoper nilai skalar ke kernel.
+    let raw = unsafe {
+        syscall3(
+            SYS_LSEEK,
+            usize::from_ne_bytes(i64::from(fd.as_raw()).to_ne_bytes()),
+            usize::from_ne_bytes(offset.to_ne_bytes()),
+            usize::from_ne_bytes(i64::from(whence).to_ne_bytes()),
+        )
+    };
+    let pos = decode_result(raw)?;
+    u64::try_from(pos).map_err(|_| Errno::EINVAL)
+}
+
+/// sys_ftruncate - Memangkas atau memperluas ukuran berkas terbuka.
+///
+/// # Parameters
+/// - `fd`: File descriptor berkas writable.
+/// - `length`: Ukuran target dalam byte (`>= 0`).
+///
+/// # Returns
+/// `Ok(())` bila berhasil.
+///
+/// # Errors
+/// Mengembalikan `Errno` bila kernel menolak pemangkasan.
+///
+/// # Context
+/// Syscall Linux x86-64 `ftruncate` (`SYS_FTRUNCATE`).
+pub fn sys_ftruncate(fd: FileDescriptor, length: i64) -> Result<(), Errno> {
+    // SAFETY: `ftruncate` hanya mengoper skalar ke kernel.
+    let raw = unsafe {
+        syscall2(
+            SYS_FTRUNCATE,
+            usize::from_ne_bytes(i64::from(fd.as_raw()).to_ne_bytes()),
+            usize::from_ne_bytes(length.to_ne_bytes()),
+        )
+    };
+    decode_result(raw).map(|_| ())
+}
+
+/// sys_fsync - Memaksa penulisan buffer berkas ke penyimpanan.
+///
+/// # Parameters
+/// - `fd`: File descriptor berkas terbuka.
+///
+/// # Returns
+/// `Ok(())` bila berhasil.
+///
+/// # Errors
+/// Mengembalikan `Errno` bila `fsync` gagal.
+///
+/// # Context
+/// Syscall Linux x86-64 `fsync` (`SYS_FSYNC`).
+pub fn sys_fsync(fd: FileDescriptor) -> Result<(), Errno> {
+    // SAFETY: `fsync` hanya mengoper integer file descriptor.
+    let raw = unsafe {
+        syscall1(
+            SYS_FSYNC,
+            usize::from_ne_bytes(i64::from(fd.as_raw()).to_ne_bytes()),
+        )
+    };
+    decode_result(raw).map(|_| ())
+}
+
+/// sys_mkdirat - Membuat direktori baru berdasarkan path null-terminated.
+///
+/// # Parameters
+/// - `dirfd`: Direktori basis (`FileDescriptor::AT_FDCWD`).
+/// - `path_nul`: Path direktori diakhiri `\0`.
+/// - `mode`: Permission bit POSIX (mis. `0o755`).
+///
+/// # Returns
+/// `Ok(())` bila berhasil dibuat.
+///
+/// # Errors
+/// Mengembalikan `Errno::EINVAL` bila tidak null-terminated atau `Errno` kernel.
+///
+/// # Context
+/// Syscall Linux x86-64 `mkdirat` (`SYS_MKDIRAT`).
+pub fn sys_mkdirat(dirfd: FileDescriptor, path_nul: &[u8], mode: u32) -> Result<(), Errno> {
+    if path_nul.last() != Some(&0) {
+        return Err(Errno::EINVAL);
+    }
+    // SAFETY: `path_nul` dijamin non-kosong dan berakhir `\0`.
+    let raw = unsafe {
+        syscall3(
+            SYS_MKDIRAT,
+            usize::from_ne_bytes(i64::from(dirfd.as_raw()).to_ne_bytes()),
+            path_nul.as_ptr().addr(),
+            usize::try_from(mode).unwrap_or(0),
+        )
+    };
+    decode_result(raw).map(|_| ())
+}
+
+/// sys_nanosleep - Menidurkan thread aktif selama `duration_ns` nanodetik.
+///
+/// # Parameters
+/// - `duration_ns`: Durasi tidur dalam nanodetik.
+///
+/// # Returns
+/// `Ok(())` bila selesai tidur.
+///
+/// # Errors
+/// Mengembalikan `Errno` bila terinterupsi atau nilai tidak valid.
+///
+/// # Context
+/// Syscall Linux x86-64 `nanosleep` (`SYS_NANOSLEEP`).
+pub fn sys_nanosleep(duration_ns: u64) -> Result<(), Errno> {
+    let secs = i64::try_from(duration_ns / 1_000_000_000).map_err(|_| Errno::EINVAL)?;
+    let nsecs = i64::try_from(duration_ns % 1_000_000_000).map_err(|_| Errno::EINVAL)?;
+    let req = LinuxTimespec {
+        tv_sec: secs,
+        tv_nsec: nsecs,
+    };
+    // SAFETY: `req` valid di stack sepanjang 16 byte dan argumen `rem` adalah null.
+    let raw = unsafe { syscall2(SYS_NANOSLEEP, core::ptr::from_ref(&req).addr(), 0) };
+    decode_result(raw).map(|_| ())
+}
+
+/// sys_getdents64 - Membaca entri direktori mentah `linux_dirent64` ke dalam `buf`.
+///
+/// # Parameters
+/// - `fd`: File descriptor direktori terbuka (`O_DIRECTORY`).
+/// - `buf`: Buffer tujuan byte mentah.
+///
+/// # Returns
+/// Jumlah byte yang ditulis kernel (`0` berarti akhir direktori).
+///
+/// # Errors
+/// Mengembalikan `Errno` bila `fd` bukan direktori atau pembacaan gagal.
+///
+/// # Context
+/// Syscall Linux x86-64 `getdents64` (`SYS_GETDENTS64`).
+pub fn sys_getdents64(fd: FileDescriptor, buf: &mut [u8]) -> Result<usize, Errno> {
+    // SAFETY: `buf` valid dan writable sepanjang `buf.len()` byte.
+    let raw = unsafe {
+        syscall3(
+            SYS_GETDENTS64,
+            usize::from_ne_bytes(i64::from(fd.as_raw()).to_ne_bytes()),
+            buf.as_mut_ptr().addr(),
+            buf.len(),
+        )
+    };
+    decode_result(raw)
 }
 
 /// sys_exit_group - Mengakhiri seluruh thread proses dengan exit code `code`.

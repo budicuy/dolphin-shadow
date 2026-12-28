@@ -38,6 +38,7 @@ pub struct MissingSymbolDescriptor {
 pub struct TrapTable {
     mapping: Option<(NonNull<u8>, NonZeroUsize)>,
     descriptors: SmallVec<[MissingSymbolDescriptor; 16]>,
+    base_index: u32,
 }
 
 fn align_up_page(size: usize) -> Option<NonZeroUsize> {
@@ -66,10 +67,34 @@ impl TrapTable {
         descriptors: SmallVec<[MissingSymbolDescriptor; 16]>,
         common_handler: VirtualAddress,
     ) -> Result<Self, HostError> {
+        Self::build_with_base(descriptors, common_handler, 0)
+    }
+
+    /// build_with_base - Memetakan halaman trap dengan basis indeks global tertentu.
+    ///
+    /// # Parameters
+    /// - `descriptors`: Daftar deskriptor simbol hilang milik satu modul.
+    /// - `common_handler`: Alamat trampoline bersama (`common_trap_stub`).
+    /// - `base_index`: Offset indeks global agar lookup lintas banyak modul tidak bertabrakan.
+    ///
+    /// # Returns
+    /// `TrapTable` siap dipakai menambal slot IAT.
+    ///
+    /// # Errors
+    /// Mengembalikan `HostError::TrapTableOverflow` atau `HostError::SyscallFailed`.
+    ///
+    /// # Context
+    /// Halaman dipetakan `RW`, diisi stub 16-byte, lalu dikunci menjadi `RX`.
+    pub fn build_with_base(
+        descriptors: SmallVec<[MissingSymbolDescriptor; 16]>,
+        common_handler: VirtualAddress,
+        base_index: u32,
+    ) -> Result<Self, HostError> {
         if descriptors.is_empty() {
             return Ok(Self {
                 mapping: None,
                 descriptors,
+                base_index,
             });
         }
 
@@ -114,11 +139,14 @@ impl TrapTable {
             let rel32 = rel_positive
                 .checked_neg()
                 .ok_or(HostError::TrapTableOverflow)?;
-            let index_u32 = u32::try_from(index).map_err(|_| HostError::TrapTableOverflow)?;
+            let local_u32 = u32::try_from(index).map_err(|_| HostError::TrapTableOverflow)?;
+            let global_u32 = base_index
+                .checked_add(local_u32)
+                .ok_or(HostError::TrapTableOverflow)?;
 
             let mut stub = [0x90u8; STUB_STRIDE];
             stub[0] = 0xB8;
-            stub[1..5].copy_from_slice(&index_u32.to_le_bytes());
+            stub[1..5].copy_from_slice(&global_u32.to_le_bytes());
             stub[5] = 0xFF;
             stub[6] = 0x25;
             stub[7..11].copy_from_slice(&rel32.to_le_bytes());
@@ -140,6 +168,7 @@ impl TrapTable {
         Ok(Self {
             mapping: Some((base, mapped_len)),
             descriptors,
+            base_index,
         })
     }
 
@@ -173,8 +202,10 @@ impl TrapTable {
     ///
     /// # Context
     /// Fungsi `no_std` tanpa alokasi heap.
-    pub fn descriptor(&self, index: usize) -> Option<&MissingSymbolDescriptor> {
-        self.descriptors.get(index)
+    pub fn descriptor(&self, global_index: usize) -> Option<&MissingSymbolDescriptor> {
+        let base = usize::try_from(self.base_index).ok()?;
+        let local = global_index.checked_sub(base)?;
+        self.descriptors.get(local)
     }
 
     /// len - Mengembalikan jumlah simbol hilang yang memiliki stub trap.
