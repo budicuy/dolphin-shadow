@@ -4,6 +4,7 @@
 use core::arch::asm;
 use core::num::NonZeroUsize;
 use core::ptr::NonNull;
+use core::sync::atomic::AtomicU32;
 use portable_executable::VirtualAddress;
 
 /// FileDescriptor - Newtype `#[repr(transparent)]` untuk file descriptor Linux.
@@ -57,14 +58,20 @@ pub struct Errno(pub i32);
 const _: () = assert!(core::mem::size_of::<Errno>() == 4);
 
 impl Errno {
+    /// Operasi tidak diizinkan (`EPERM`).
+    pub const EPERM: Self = Self(1);
     /// Berkas atau perangkat tidak ditemukan (`ENOENT`).
     pub const ENOENT: Self = Self(2);
+    /// Nilai tidak cocok atau resource sibuk sementara (`EAGAIN`).
+    pub const EAGAIN: Self = Self(11);
     /// Izin ditolak (`EACCES`).
     pub const EACCES: Self = Self(13);
     /// Direktori/berkas sudah ada (`EEXIST`).
     pub const EEXIST: Self = Self(17);
     /// Argumen tidak valid (`EINVAL`).
     pub const EINVAL: Self = Self(22);
+    /// Nilai hasil meluap (`EOVERFLOW`).
+    pub const EOVERFLOW: Self = Self(75);
     /// Operasi tunggu kehabisan waktu (`ETIMEDOUT`).
     pub const ETIMEDOUT: Self = Self(110);
 }
@@ -116,6 +123,23 @@ pub const SEEK_END: i32 = 2;
 /// Kode `arch_prctl`: menetapkan basis register segmen `GS` thread aktif.
 pub const ARCH_SET_GS: i32 = 0x1001;
 
+/// Flag `clone`: berbagi ruang alamat virtual (`CLONE_VM`).
+pub const CLONE_VM: u64 = 0x0000_0100;
+/// Flag `clone`: berbagi info filesystem (`CLONE_FS`).
+pub const CLONE_FS: u64 = 0x0000_0200;
+/// Flag `clone`: berbagi tabel file descriptor (`CLONE_FILES`).
+pub const CLONE_FILES: u64 = 0x0000_0400;
+/// Flag `clone`: berbagi signal handler (`CLONE_SIGHAND`).
+pub const CLONE_SIGHAND: u64 = 0x0000_0800;
+/// Flag `clone`: menempatkan thread baru dalam thread group yang sama (`CLONE_THREAD`).
+pub const CLONE_THREAD: u64 = 0x0001_0000;
+/// Flag `clone`: berbagi nilai sem undo SysV (`CLONE_SYSVSEM`).
+pub const CLONE_SYSVSEM: u64 = 0x0004_0000;
+/// Flag `clone`: menulis TID child ke `parent_tid` (`CLONE_PARENT_SETTID`).
+pub const CLONE_PARENT_SETTID: u64 = 0x0010_0000;
+/// Flag `clone`: men-nol-kan `child_tid` dan wake futex saat thread keluar (`CLONE_CHILD_CLEARTID`).
+pub const CLONE_CHILD_CLEARTID: u64 = 0x0020_0000;
+
 const SYS_READ: usize = 0;
 const SYS_WRITE: usize = 1;
 const SYS_CLOSE: usize = 3;
@@ -125,18 +149,24 @@ const SYS_MMAP: usize = 9;
 const SYS_MPROTECT: usize = 10;
 const SYS_MUNMAP: usize = 11;
 const SYS_IOCTL: usize = 16;
+const SYS_DUP: usize = 32;
 const SYS_NANOSLEEP: usize = 35;
 const SYS_GETPID: usize = 39;
+const SYS_CLONE: usize = 56;
+const SYS_EXIT: usize = 60;
 const SYS_FSYNC: usize = 74;
 const SYS_FTRUNCATE: usize = 77;
 const SYS_ARCH_PRCTL: usize = 158;
 const SYS_GETTID: usize = 186;
+const SYS_FUTEX: usize = 202;
 const SYS_GETDENTS64: usize = 217;
 const SYS_CLOCK_GETTIME: usize = 228;
 const SYS_EXIT_GROUP: usize = 231;
 const SYS_OPENAT: usize = 257;
 const SYS_MKDIRAT: usize = 258;
 const CLOCK_MONOTONIC: i32 = 1;
+const FUTEX_WAIT_PRIVATE: i32 = 128;
+const FUTEX_WAKE_PRIVATE: i32 = 129;
 
 /// LinuxStat - Layout ABI `struct stat` Linux x86-64 (144 byte, `st_size` di offset `0x30`).
 #[repr(C)]
@@ -815,6 +845,192 @@ pub fn sys_getdents64(fd: FileDescriptor, buf: &mut [u8]) -> Result<usize, Errno
     decode_result(raw)
 }
 
+/// sys_dup - Menduplikasi file descriptor menjadi descriptor independen baru.
+///
+/// # Parameters
+/// - `fd`: File descriptor sumber.
+///
+/// # Returns
+/// `FileDescriptor` baru yang menunjuk objek kernel sama dengan masa hidup independen.
+///
+/// # Errors
+/// Mengembalikan `Errno` jika `fd` tidak valid atau batas fd proses tercapai.
+///
+/// # Context
+/// Syscall Linux x86-64 `dup` (`SYS_DUP`).
+pub fn sys_dup(fd: FileDescriptor) -> Result<FileDescriptor, Errno> {
+    // SAFETY: `dup` hanya menerima integer file descriptor.
+    let raw = unsafe {
+        syscall1(
+            SYS_DUP,
+            usize::from_ne_bytes(i64::from(fd.as_raw()).to_ne_bytes()),
+        )
+    };
+    let fd_usize = decode_result(raw)?;
+    let fd_i32 = i32::try_from(fd_usize).map_err(|_| Errno::EINVAL)?;
+    Ok(FileDescriptor::from_raw(fd_i32))
+}
+
+/// sys_futex_wait - Tidur sampai nilai `*addr` berubah dari `expected` atau timeout habis.
+///
+/// # Parameters
+/// - `addr`: Alamat word atomik 32-bit ter-align 4 byte.
+/// - `expected`: Nilai yang dibandingkan secara atomik oleh kernel.
+/// - `timeout_ns`: Batas waktu relatif dalam nanodetik (`None` = tak terhingga).
+///
+/// # Returns
+/// `Ok(())` bila dibangunkan oleh `futex_wake`.
+///
+/// # Errors
+/// Mengembalikan `Errno::EAGAIN` bila nilai tidak sama, `Errno::ETIMEDOUT` bila timeout, atau `Errno`.
+///
+/// # Context
+/// Syscall Linux x86-64 `futex(FUTEX_WAIT_PRIVATE)`.
+pub fn sys_futex_wait(
+    addr: *const AtomicU32,
+    expected: u32,
+    timeout_ns: Option<u64>,
+) -> Result<(), Errno> {
+    let ts_storage;
+    let ts_addr = match timeout_ns {
+        Some(ns) => {
+            let secs = i64::try_from(ns / 1_000_000_000).map_err(|_| Errno::EINVAL)?;
+            let nsecs = i64::try_from(ns % 1_000_000_000).map_err(|_| Errno::EINVAL)?;
+            ts_storage = LinuxTimespec {
+                tv_sec: secs,
+                tv_nsec: nsecs,
+            };
+            core::ptr::from_ref(&ts_storage).addr()
+        }
+        None => 0,
+    };
+    // SAFETY: `addr` valid & ter-align 4 byte; `ts_storage` hidup selama syscall berlangsung.
+    let raw = unsafe {
+        syscall4(
+            SYS_FUTEX,
+            addr.addr(),
+            usize::from_ne_bytes(i64::from(FUTEX_WAIT_PRIVATE).to_ne_bytes()),
+            usize::try_from(expected).unwrap_or(0),
+            ts_addr,
+        )
+    };
+    decode_result(raw).map(|_| ())
+}
+
+/// sys_futex_wake - Membangunkan hingga `count` thread yang menunggu pada `addr`.
+///
+/// # Parameters
+/// - `addr`: Alamat word atomik 32-bit yang sama dengan pemanggil `sys_futex_wait`.
+/// - `count`: Jumlah maksimum waiter yang dibangunkan (`i32::MAX` untuk semua).
+///
+/// # Returns
+/// Jumlah thread yang berhasil dibangunkan kernel.
+///
+/// # Errors
+/// Mengembalikan `Errno` bila kernel menolak alamat.
+///
+/// # Context
+/// Syscall Linux x86-64 `futex(FUTEX_WAKE_PRIVATE)`.
+pub fn sys_futex_wake(addr: *const AtomicU32, count: i32) -> Result<usize, Errno> {
+    // SAFETY: `addr` valid & ter-align 4 byte; `FUTEX_WAKE_PRIVATE` tidak mendereferensi pointer lain.
+    let raw = unsafe {
+        syscall3(
+            SYS_FUTEX,
+            addr.addr(),
+            usize::from_ne_bytes(i64::from(FUTEX_WAKE_PRIVATE).to_ne_bytes()),
+            usize::from_ne_bytes(i64::from(count).to_ne_bytes()),
+        )
+    };
+    decode_result(raw)
+}
+
+/// sys_clone_thread - Membuat thread OS baru menggunakan stack privat yang sudah dipetakan.
+///
+/// # Parameters
+/// - `flags`: Bitmask `CLONE_*`.
+/// - `stack_top`: Batas atas stack child (wajib ter-align 16 byte dan writable).
+/// - `parent_tid`: Pointer penerima TID pada parent bila `CLONE_PARENT_SETTID`.
+/// - `child_tid`: Pointer futex cleartid bila `CLONE_CHILD_CLEARTID`.
+/// - `entry`: Titik masuk thread child yang tidak pernah kembali.
+/// - `arg`: Argumen pointer mentah yang diteruskan ke `entry`.
+///
+/// # Returns
+/// TID child pada proses pemanggil.
+///
+/// # Errors
+/// Mengembalikan `Errno` bila alignment invalid atau `clone` ditolak kernel.
+///
+/// # Safety
+/// Pemanggil menjamin `stack_top` valid/writable minimal 16 byte ke bawah, pointer TID valid selama
+/// thread aktif, serta `entry` aman dijalankan pada thread baru dengan argumen `arg`.
+pub unsafe fn sys_clone_thread(
+    flags: u64,
+    stack_top: *mut u8,
+    parent_tid: *mut u32,
+    child_tid: *mut u32,
+    entry: extern "C" fn(*mut u8) -> !,
+    arg: *mut u8,
+) -> Result<u32, Errno> {
+    if stack_top.is_null() || (stack_top.addr() & 0xF) != 0 {
+        return Err(Errno::EINVAL);
+    }
+    let flags_usize = usize::try_from(flags).map_err(|_| Errno::EINVAL)?;
+    let entry_addr = (entry as *const ()).addr();
+    let arg_addr = arg.addr();
+    // SAFETY: Pemanggil menjamin minimal 16 byte writable di bawah `stack_top`.
+    // Menyimpan `(arg, entry)` di stack child menghindari pembacaan frame stack parent oleh child.
+    let child_sp = unsafe {
+        let slot_entry = stack_top.byte_sub(8).cast::<usize>();
+        let slot_arg = stack_top.byte_sub(16).cast::<usize>();
+        slot_entry.write(entry_addr);
+        slot_arg.write(arg_addr);
+        slot_arg.cast::<u8>()
+    };
+    let ret: isize;
+    // SAFETY: ABI `SYS_CLONE` Linux x86-64: `rdi=flags`, `rsi=child_sp`, `rdx=parent_tid`,
+    // `r10=child_tid`, `r8=tls(0)`. Pada branch child (`rax == 0`), `pop rdi; pop rax; call rax`
+    // langsung masuk ke `entry(arg)` pada stack child ter-align 16 byte tanpa kembali.
+    unsafe {
+        asm!(
+            "syscall",
+            "test rax, rax",
+            "jnz 2f",
+            "pop rdi",
+            "pop rax",
+            "and rsp, -16",
+            "call rax",
+            "ud2",
+            "2:",
+            inlateout("rax") SYS_CLONE => ret,
+            in("rdi") flags_usize,
+            in("rsi") child_sp.addr(),
+            in("rdx") parent_tid.addr(),
+            in("r10") child_tid.addr(),
+            in("r8") 0usize,
+            out("rcx") _,
+            out("r11") _,
+            options(nostack),
+        );
+    }
+    let tid_usize = decode_result(ret)?;
+    u32::try_from(tid_usize).map_err(|_| Errno::EINVAL)
+}
+
+/// sys_exit_thread - Mengakhiri hanya thread aktif saat ini (bukan seluruh proses).
+///
+/// # Parameters
+/// - `code`: Exit code thread Linux.
+///
+/// # Context
+/// Syscall Linux x86-64 `exit` (`SYS_EXIT`); tidak pernah kembali.
+pub fn sys_exit_thread(code: i32) -> ! {
+    // SAFETY: `exit` segera mengakhiri thread saat ini dan tidak pernah kembali.
+    let _ = unsafe { syscall1(SYS_EXIT, usize::from_ne_bytes(i64::from(code).to_ne_bytes())) };
+    loop {
+        core::hint::spin_loop();
+    }
+}
+
 /// sys_exit_group - Mengakhiri seluruh thread proses dengan exit code `code`.
 ///
 /// # Parameters
@@ -889,5 +1105,25 @@ mod tests {
             ),
             Err(Errno::ENOENT)
         );
+    }
+
+    #[test]
+    fn syscall_dup_creates_independent_descriptor() {
+        let Ok(dup_fd) = sys_dup(FileDescriptor::STANDARD_OUTPUT) else {
+            panic!("expected dup(stdout) success");
+        };
+        assert_ne!(dup_fd.as_raw(), FileDescriptor::STANDARD_OUTPUT.as_raw());
+        assert_eq!(sys_close(dup_fd), Ok(()));
+    }
+
+    #[test]
+    fn syscall_futex_wait_returns_eagain_on_mismatch_and_times_out() {
+        let word = AtomicU32::new(7);
+        assert_eq!(sys_futex_wait(&word, 99, None), Err(Errno::EAGAIN));
+        assert_eq!(
+            sys_futex_wait(&word, 7, Some(2_000_000)),
+            Err(Errno::ETIMEDOUT)
+        );
+        assert_eq!(sys_futex_wake(&word, 1), Ok(0));
     }
 }

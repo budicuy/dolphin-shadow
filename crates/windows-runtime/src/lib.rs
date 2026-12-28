@@ -26,7 +26,7 @@ pub use nt_types::{
 };
 pub use ntsync::{
     EventResetMode, EventSignalState, InitialEventState, NtSyncBackend, NtSyncError,
-    NtSyncObjectId, NtSyncWaitOutcome,
+    NtSyncObjectId, NtSyncWaitMultipleOutcome, NtSyncWaitOutcome,
 };
 pub use path::{PathError, RelativePathSegments, translate_windows_path};
 pub use symbol_registry::{
