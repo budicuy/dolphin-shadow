@@ -3,7 +3,7 @@
 
 use smallvec::SmallVec;
 
-use crate::nt_types::{FileDescriptorRaw, Handle};
+use crate::nt_types::{FileDescriptorRaw, Handle, ThreadObjectId};
 use crate::ntsync::NtSyncObjectId;
 
 /// ConsoleStreamKind - Jenis aliran standar konsol.
@@ -24,6 +24,12 @@ pub enum HandleEntry {
     ConsoleStream(ConsoleStreamKind),
     /// Event sinkronisasi berbasis `/dev/ntsync`.
     NtSyncEvent(NtSyncObjectId),
+    /// Mutex sinkronisasi berbasis `/dev/ntsync`.
+    NtSyncMutex(NtSyncObjectId),
+    /// Semaphore sinkronisasi berbasis `/dev/ntsync`.
+    NtSyncSemaphore(NtSyncObjectId),
+    /// Thread guest yang dikelola oleh `ThreadManager`.
+    Thread(ThreadObjectId),
     /// Berkas reguler yang dibuka lewat `CreateFileA/W`.
     File(FileDescriptorRaw),
 }
@@ -310,5 +316,30 @@ mod tests {
         for (handle, expected) in handles {
             assert_eq!(table.remove(handle), Some(expected));
         }
+    }
+
+    #[test]
+    fn handle_table_stores_mutex_semaphore_and_thread_entries() {
+        let mut table = HandleTable::new();
+        let mutex_entry = HandleEntry::NtSyncMutex(NtSyncObjectId(3));
+        let sem_entry = HandleEntry::NtSyncSemaphore(NtSyncObjectId(4));
+        let thread_entry = HandleEntry::Thread(ThreadObjectId(5));
+
+        let Some(h_mutex) = table.insert(mutex_entry) else {
+            panic!("expected mutex handle");
+        };
+        let Some(h_sem) = table.insert(sem_entry) else {
+            panic!("expected semaphore handle");
+        };
+        let Some(h_thread) = table.insert(thread_entry) else {
+            panic!("expected thread handle");
+        };
+
+        assert_eq!(table.get(h_mutex), Some(mutex_entry));
+        assert_eq!(table.get(h_sem), Some(sem_entry));
+        assert_eq!(table.get(h_thread), Some(thread_entry));
+        assert_eq!(table.remove(h_mutex), Some(mutex_entry));
+        assert_eq!(table.remove(h_sem), Some(sem_entry));
+        assert_eq!(table.remove(h_thread), Some(thread_entry));
     }
 }

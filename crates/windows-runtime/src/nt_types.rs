@@ -111,3 +111,140 @@ pub enum FileCreationDisposition {
     /// Membuka file yang sudah ada lalu memangkas ke 0 byte (`TRUNCATE_EXISTING = 5`).
     TruncateExisting,
 }
+
+/// ThreadId - Newtype `#[repr(transparent)]` untuk identifikator thread Linux/Win32 (`DWORD`).
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ThreadId(pub u32);
+
+const _: () = assert!(core::mem::size_of::<ThreadId>() == 4);
+
+/// ProcessId - Newtype `#[repr(transparent)]` untuk identifikator proses Linux/Win32 (`DWORD`).
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ProcessId(pub u32);
+
+const _: () = assert!(core::mem::size_of::<ProcessId>() == 4);
+
+/// ThreadObjectId - Identifikator slot objek thread internal pada `ThreadManager`.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ThreadObjectId(pub u32);
+
+const _: () = assert!(core::mem::size_of::<ThreadObjectId>() == 4);
+
+/// WaitMode - Mode tunggu untuk `WaitForMultipleObjects` (pengganti parameter `bool`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaitMode {
+    /// Kembali begitu salah satu objek signaled (`bWaitAll == FALSE`).
+    Any,
+    /// Kembali hanya ketika seluruh objek signaled (`bWaitAll == TRUE`).
+    All,
+}
+
+impl WaitMode {
+    /// from_win32_flag - Mengonversi flag `bWaitAll` Win32 menjadi enum `WaitMode`.
+    ///
+    /// # Parameters
+    /// - `value`: Nilai integer Win32 (`0` = `Any`, non-nol = `All`).
+    ///
+    /// # Returns
+    /// `WaitMode::All` bila non-nol, selain itu `WaitMode::Any`.
+    ///
+    /// # Context
+    /// Fungsi `const` murni tanpa alokasi heap.
+    pub const fn from_win32_flag(value: i32) -> Self {
+        if value != 0 {
+            Self::All
+        } else {
+            Self::Any
+        }
+    }
+}
+
+/// MemoryState - Status pemetaan halaman memori virtual Win32.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemoryState {
+    /// Belum di-reserve maupun di-commit (`MEM_FREE = 0x10000`).
+    Free,
+    /// Ruang alamat sudah di-reserve namun belum dapat diakses (`MEM_RESERVE = 0x2000`).
+    Reserve,
+    /// Halaman sudah di-commit dan memiliki backing memori (`MEM_COMMIT = 0x1000`).
+    Commit,
+}
+
+impl MemoryState {
+    /// to_win32_flags - Mengonversi status ke konstanta bitmask Win32.
+    ///
+    /// # Returns
+    /// Nilai `MEM_FREE`, `MEM_RESERVE`, atau `MEM_COMMIT`.
+    ///
+    /// # Context
+    /// Fungsi `const` murni tanpa alokasi heap.
+    pub const fn to_win32_flags(self) -> u32 {
+        match self {
+            Self::Free => 0x0001_0000,
+            Self::Reserve => 0x0000_2000,
+            Self::Commit => 0x0000_1000,
+        }
+    }
+}
+
+/// MemoryProtection - Proteksi halaman memori virtual Win32 yang bertipe kuat.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemoryProtection {
+    /// Tanpa izin akses (`PAGE_NOACCESS = 0x01`).
+    NoAccess,
+    /// Hanya baca (`PAGE_READONLY = 0x02`).
+    ReadOnly,
+    /// Baca dan tulis (`PAGE_READWRITE = 0x04`).
+    ReadWrite,
+    /// Hanya eksekusi (`PAGE_EXECUTE = 0x10`).
+    Execute,
+    /// Eksekusi dan baca (`PAGE_EXECUTE_READ = 0x20`).
+    ExecuteRead,
+    /// Eksekusi, baca, dan tulis (`PAGE_EXECUTE_READWRITE = 0x40`).
+    ExecuteReadWrite,
+}
+
+impl MemoryProtection {
+    /// from_win32_flags - Memetakan flag `flProtect` Win32 ke enum `MemoryProtection`.
+    ///
+    /// # Parameters
+    /// - `flags`: Nilai proteksi halaman Win32 (bit modifier seperti `PAGE_GUARD` diabaikan pada pemeriksaan dasar bila tidak diset).
+    ///
+    /// # Returns
+    /// `Some(MemoryProtection)` bila dikenal, atau `None` bila nilai tidak didukung.
+    ///
+    /// # Context
+    /// Fungsi `const` murni tanpa alokasi heap.
+    pub const fn from_win32_flags(flags: u32) -> Option<Self> {
+        match flags {
+            0x01 => Some(Self::NoAccess),
+            0x02 => Some(Self::ReadOnly),
+            0x04 => Some(Self::ReadWrite),
+            0x10 => Some(Self::Execute),
+            0x20 => Some(Self::ExecuteRead),
+            0x40 => Some(Self::ExecuteReadWrite),
+            _ => None,
+        }
+    }
+
+    /// to_win32_flags - Mengonversi `MemoryProtection` kembali ke konstanta Win32.
+    ///
+    /// # Returns
+    /// Konstanta `PAGE_*` sesuai ABI Windows.
+    ///
+    /// # Context
+    /// Fungsi `const` murni tanpa alokasi heap.
+    pub const fn to_win32_flags(self) -> u32 {
+        match self {
+            Self::NoAccess => 0x01,
+            Self::ReadOnly => 0x02,
+            Self::ReadWrite => 0x04,
+            Self::Execute => 0x10,
+            Self::ExecuteRead => 0x20,
+            Self::ExecuteReadWrite => 0x40,
+        }
+    }
+}

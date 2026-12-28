@@ -202,7 +202,9 @@ impl RuntimeState {
         };
         match entry {
             HandleEntry::ConsoleStream(_) => 1,
-            HandleEntry::NtSyncEvent(id) => match self.ntsync.close_object(id) {
+            HandleEntry::NtSyncEvent(id)
+            | HandleEntry::NtSyncMutex(id)
+            | HandleEntry::NtSyncSemaphore(id) => match self.ntsync.close_object(id) {
                 Ok(()) => 1,
                 Err(_) => {
                     self.thread_context
@@ -210,6 +212,7 @@ impl RuntimeState {
                     0
                 }
             },
+            HandleEntry::Thread(_) => 1,
             HandleEntry::File(raw_fd) => match sys_close(FileDescriptor::from_raw(raw_fd.0)) {
                 Ok(()) => 1,
                 Err(_) => {
@@ -226,13 +229,15 @@ impl Drop for RuntimeState {
     fn drop(&mut self) {
         for entry in self.handles.take_all_entries() {
             match entry {
-                HandleEntry::NtSyncEvent(id) => {
+                HandleEntry::NtSyncEvent(id)
+                | HandleEntry::NtSyncMutex(id)
+                | HandleEntry::NtSyncSemaphore(id) => {
                     let _ = self.ntsync.close_object(id);
                 }
                 HandleEntry::File(raw_fd) => {
                     let _ = sys_close(FileDescriptor::from_raw(raw_fd.0));
                 }
-                HandleEntry::ConsoleStream(_) => {}
+                HandleEntry::ConsoleStream(_) | HandleEntry::Thread(_) => {}
             }
         }
         let allocator = self.allocator;

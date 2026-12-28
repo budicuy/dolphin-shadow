@@ -155,6 +155,72 @@ pub enum SymbolId {
     MsvcrtWcsicmp,
     /// Mengakhiri proses secara paksa (`msvcrt.dll!abort`).
     MsvcrtAbort,
+
+    // --- Wave 1B: Threading & Process ---
+    /// Membuat thread Windows baru berbasis `clone`.
+    CreateThread,
+    /// Mengakhiri thread aktif dengan exit code.
+    ExitThread,
+    /// Membaca exit code thread (atau `STILL_ACTIVE`).
+    GetExitCodeThread,
+    /// Mengembalikan thread ID dari handle thread.
+    GetThreadId,
+    /// Mengembalikan pseudo-handle thread aktif.
+    GetCurrentThread,
+    /// Mengembalikan pseudo-handle proses aktif.
+    GetCurrentProcess,
+    /// Menduplikasi handle OS/thread secara independen.
+    DuplicateHandle,
+
+    // --- Wave 1B: NTSync Lengkap & ANSI ---
+    /// Membuat event NTSync (nama ANSI).
+    CreateEventA,
+    /// Membuat mutex NTSync.
+    CreateMutexW,
+    /// Melepaskan kepemilikan mutex NTSync.
+    ReleaseMutex,
+    /// Membuat semaphore NTSync (nama ANSI).
+    CreateSemaphoreA,
+    /// Membuat semaphore NTSync (nama UTF-16LE).
+    CreateSemaphoreW,
+    /// Menaikkan count semaphore NTSync.
+    ReleaseSemaphore,
+    /// Menunggu beberapa objek sinkronisasi (`WAIT_ANY`/`WAIT_ALL`).
+    WaitForMultipleObjects,
+
+    // --- Wave 1B: User-Space Futex Primitives ---
+    /// Menginisialisasi `CRITICAL_SECTION`.
+    InitializeCriticalSection,
+    /// Memasuki `CRITICAL_SECTION` (rekursif per thread).
+    EnterCriticalSection,
+    /// Keluar dari `CRITICAL_SECTION`.
+    LeaveCriticalSection,
+    /// Membersihkan `CRITICAL_SECTION`.
+    DeleteCriticalSection,
+    /// Menginisialisasi `SRWLOCK`.
+    InitializeSRWLock,
+    /// Mengunci `SRWLOCK` secara eksklusif.
+    AcquireSRWLockExclusive,
+    /// Membuka kunci eksklusif `SRWLOCK`.
+    ReleaseSRWLockExclusive,
+    /// Mengunci `SRWLOCK` secara bersama (reader).
+    AcquireSRWLockShared,
+    /// Membuka kunci bersama `SRWLOCK`.
+    ReleaseSRWLockShared,
+    /// Menginisialisasi `CONDITION_VARIABLE`.
+    InitializeConditionVariable,
+    /// Menunggu `CONDITION_VARIABLE` dengan melepas `SRWLOCK`.
+    SleepConditionVariableSRW,
+    /// Membangunkan satu waiter `CONDITION_VARIABLE`.
+    WakeConditionVariable,
+    /// Membangunkan seluruh waiter `CONDITION_VARIABLE`.
+    WakeAllConditionVariable,
+
+    // --- Wave 1B: Virtual Memory ---
+    /// Mengubah proteksi halaman memori virtual.
+    VirtualProtect,
+    /// Mengambil `MEMORY_BASIC_INFORMATION` untuk satu alamat virtual.
+    VirtualQuery,
 }
 
 /// SymbolEntry - Satu entri tabel simbol yang sudah tersedia pada runtime host.
@@ -304,6 +370,108 @@ pub const WAVE_ONE_A_SYMBOLS: [SymbolEntry; 69] = [
     SymbolEntry { id: SymbolId::MsvcrtAbort, library: "msvcrt.dll", name: "abort" },
 ];
 
+/// WAVE_ONE_B_SYMBOLS - Daftar statis seluruh 98 simbol Milestone 0 + Wave 1A + Wave 1B.
+pub const WAVE_ONE_B_SYMBOLS: [SymbolEntry; 98] = [
+    SymbolEntry { id: SymbolId::GetStdHandle, library: "kernel32.dll", name: "GetStdHandle" },
+    SymbolEntry { id: SymbolId::WriteFile, library: "kernel32.dll", name: "WriteFile" },
+    SymbolEntry { id: SymbolId::WriteConsoleW, library: "kernel32.dll", name: "WriteConsoleW" },
+    SymbolEntry { id: SymbolId::GetFileType, library: "kernel32.dll", name: "GetFileType" },
+    SymbolEntry { id: SymbolId::ExitProcess, library: "kernel32.dll", name: "ExitProcess" },
+    SymbolEntry { id: SymbolId::GetCurrentProcessId, library: "kernel32.dll", name: "GetCurrentProcessId" },
+    SymbolEntry { id: SymbolId::GetCurrentThreadId, library: "kernel32.dll", name: "GetCurrentThreadId" },
+    SymbolEntry { id: SymbolId::GetLastError, library: "kernel32.dll", name: "GetLastError" },
+    SymbolEntry { id: SymbolId::SetLastError, library: "kernel32.dll", name: "SetLastError" },
+    SymbolEntry { id: SymbolId::GetProcessHeap, library: "kernel32.dll", name: "GetProcessHeap" },
+    SymbolEntry { id: SymbolId::HeapAlloc, library: "kernel32.dll", name: "HeapAlloc" },
+    SymbolEntry { id: SymbolId::HeapReAlloc, library: "kernel32.dll", name: "HeapReAlloc" },
+    SymbolEntry { id: SymbolId::HeapFree, library: "kernel32.dll", name: "HeapFree" },
+    SymbolEntry { id: SymbolId::VirtualAlloc, library: "kernel32.dll", name: "VirtualAlloc" },
+    SymbolEntry { id: SymbolId::VirtualFree, library: "kernel32.dll", name: "VirtualFree" },
+    SymbolEntry { id: SymbolId::TlsAlloc, library: "kernel32.dll", name: "TlsAlloc" },
+    SymbolEntry { id: SymbolId::TlsGetValue, library: "kernel32.dll", name: "TlsGetValue" },
+    SymbolEntry { id: SymbolId::TlsSetValue, library: "kernel32.dll", name: "TlsSetValue" },
+    SymbolEntry { id: SymbolId::TlsFree, library: "kernel32.dll", name: "TlsFree" },
+    SymbolEntry { id: SymbolId::CreateEventW, library: "kernel32.dll", name: "CreateEventW" },
+    SymbolEntry { id: SymbolId::SetEvent, library: "kernel32.dll", name: "SetEvent" },
+    SymbolEntry { id: SymbolId::ResetEvent, library: "kernel32.dll", name: "ResetEvent" },
+    SymbolEntry { id: SymbolId::WaitForSingleObject, library: "kernel32.dll", name: "WaitForSingleObject" },
+    SymbolEntry { id: SymbolId::CloseHandle, library: "kernel32.dll", name: "CloseHandle" },
+    SymbolEntry { id: SymbolId::LoadLibraryA, library: "kernel32.dll", name: "LoadLibraryA" },
+    SymbolEntry { id: SymbolId::LoadLibraryW, library: "kernel32.dll", name: "LoadLibraryW" },
+    SymbolEntry { id: SymbolId::FreeLibrary, library: "kernel32.dll", name: "FreeLibrary" },
+    SymbolEntry { id: SymbolId::GetModuleHandleA, library: "kernel32.dll", name: "GetModuleHandleA" },
+    SymbolEntry { id: SymbolId::GetModuleHandleW, library: "kernel32.dll", name: "GetModuleHandleW" },
+    SymbolEntry { id: SymbolId::GetModuleHandleExA, library: "kernel32.dll", name: "GetModuleHandleExA" },
+    SymbolEntry { id: SymbolId::GetModuleHandleExW, library: "kernel32.dll", name: "GetModuleHandleExW" },
+    SymbolEntry { id: SymbolId::GetProcAddress, library: "kernel32.dll", name: "GetProcAddress" },
+    SymbolEntry { id: SymbolId::GetModuleFileNameW, library: "kernel32.dll", name: "GetModuleFileNameW" },
+    SymbolEntry { id: SymbolId::FlsAlloc, library: "kernel32.dll", name: "FlsAlloc" },
+    SymbolEntry { id: SymbolId::FlsGetValue, library: "kernel32.dll", name: "FlsGetValue" },
+    SymbolEntry { id: SymbolId::FlsSetValue, library: "kernel32.dll", name: "FlsSetValue" },
+    SymbolEntry { id: SymbolId::FlsFree, library: "kernel32.dll", name: "FlsFree" },
+    SymbolEntry { id: SymbolId::QueryPerformanceCounter, library: "kernel32.dll", name: "QueryPerformanceCounter" },
+    SymbolEntry { id: SymbolId::QueryPerformanceFrequency, library: "kernel32.dll", name: "QueryPerformanceFrequency" },
+    SymbolEntry { id: SymbolId::Sleep, library: "kernel32.dll", name: "Sleep" },
+    SymbolEntry { id: SymbolId::GetTickCount64, library: "kernel32.dll", name: "GetTickCount64" },
+    SymbolEntry { id: SymbolId::GetEnvironmentVariableW, library: "kernel32.dll", name: "GetEnvironmentVariableW" },
+    SymbolEntry { id: SymbolId::MultiByteToWideChar, library: "kernel32.dll", name: "MultiByteToWideChar" },
+    SymbolEntry { id: SymbolId::CreateFileA, library: "kernel32.dll", name: "CreateFileA" },
+    SymbolEntry { id: SymbolId::CreateFileW, library: "kernel32.dll", name: "CreateFileW" },
+    SymbolEntry { id: SymbolId::ReadFile, library: "kernel32.dll", name: "ReadFile" },
+    SymbolEntry { id: SymbolId::SetFilePointerEx, library: "kernel32.dll", name: "SetFilePointerEx" },
+    SymbolEntry { id: SymbolId::GetFileSizeEx, library: "kernel32.dll", name: "GetFileSizeEx" },
+    SymbolEntry { id: SymbolId::CreateDirectoryW, library: "kernel32.dll", name: "CreateDirectoryW" },
+    SymbolEntry { id: SymbolId::FlushFileBuffers, library: "kernel32.dll", name: "FlushFileBuffers" },
+    SymbolEntry { id: SymbolId::MsvcrtMalloc, library: "msvcrt.dll", name: "malloc" },
+    SymbolEntry { id: SymbolId::MsvcrtCalloc, library: "msvcrt.dll", name: "calloc" },
+    SymbolEntry { id: SymbolId::MsvcrtRealloc, library: "msvcrt.dll", name: "realloc" },
+    SymbolEntry { id: SymbolId::MsvcrtFree, library: "msvcrt.dll", name: "free" },
+    SymbolEntry { id: SymbolId::MsvcrtAlignedMalloc, library: "msvcrt.dll", name: "_aligned_malloc" },
+    SymbolEntry { id: SymbolId::MsvcrtAlignedFree, library: "msvcrt.dll", name: "_aligned_free" },
+    SymbolEntry { id: SymbolId::MsvcrtFopen, library: "msvcrt.dll", name: "fopen" },
+    SymbolEntry { id: SymbolId::MsvcrtWfopen, library: "msvcrt.dll", name: "_wfopen" },
+    SymbolEntry { id: SymbolId::MsvcrtFread, library: "msvcrt.dll", name: "fread" },
+    SymbolEntry { id: SymbolId::MsvcrtFwrite, library: "msvcrt.dll", name: "fwrite" },
+    SymbolEntry { id: SymbolId::MsvcrtFflush, library: "msvcrt.dll", name: "fflush" },
+    SymbolEntry { id: SymbolId::MsvcrtFclose, library: "msvcrt.dll", name: "fclose" },
+    SymbolEntry { id: SymbolId::MsvcrtFstat64, library: "msvcrt.dll", name: "_fstat64" },
+    SymbolEntry { id: SymbolId::MsvcrtInitterm, library: "msvcrt.dll", name: "_initterm" },
+    SymbolEntry { id: SymbolId::MsvcrtLock, library: "msvcrt.dll", name: "_lock" },
+    SymbolEntry { id: SymbolId::MsvcrtUnlock, library: "msvcrt.dll", name: "_unlock" },
+    SymbolEntry { id: SymbolId::MsvcrtErrno, library: "msvcrt.dll", name: "_errno" },
+    SymbolEntry { id: SymbolId::MsvcrtWcsicmp, library: "msvcrt.dll", name: "_wcsicmp" },
+    SymbolEntry { id: SymbolId::MsvcrtAbort, library: "msvcrt.dll", name: "abort" },
+    SymbolEntry { id: SymbolId::CreateThread, library: "kernel32.dll", name: "CreateThread" },
+    SymbolEntry { id: SymbolId::ExitThread, library: "kernel32.dll", name: "ExitThread" },
+    SymbolEntry { id: SymbolId::GetExitCodeThread, library: "kernel32.dll", name: "GetExitCodeThread" },
+    SymbolEntry { id: SymbolId::GetThreadId, library: "kernel32.dll", name: "GetThreadId" },
+    SymbolEntry { id: SymbolId::GetCurrentThread, library: "kernel32.dll", name: "GetCurrentThread" },
+    SymbolEntry { id: SymbolId::GetCurrentProcess, library: "kernel32.dll", name: "GetCurrentProcess" },
+    SymbolEntry { id: SymbolId::DuplicateHandle, library: "kernel32.dll", name: "DuplicateHandle" },
+    SymbolEntry { id: SymbolId::CreateEventA, library: "kernel32.dll", name: "CreateEventA" },
+    SymbolEntry { id: SymbolId::CreateMutexW, library: "kernel32.dll", name: "CreateMutexW" },
+    SymbolEntry { id: SymbolId::ReleaseMutex, library: "kernel32.dll", name: "ReleaseMutex" },
+    SymbolEntry { id: SymbolId::CreateSemaphoreA, library: "kernel32.dll", name: "CreateSemaphoreA" },
+    SymbolEntry { id: SymbolId::CreateSemaphoreW, library: "kernel32.dll", name: "CreateSemaphoreW" },
+    SymbolEntry { id: SymbolId::ReleaseSemaphore, library: "kernel32.dll", name: "ReleaseSemaphore" },
+    SymbolEntry { id: SymbolId::WaitForMultipleObjects, library: "kernel32.dll", name: "WaitForMultipleObjects" },
+    SymbolEntry { id: SymbolId::InitializeCriticalSection, library: "kernel32.dll", name: "InitializeCriticalSection" },
+    SymbolEntry { id: SymbolId::EnterCriticalSection, library: "kernel32.dll", name: "EnterCriticalSection" },
+    SymbolEntry { id: SymbolId::LeaveCriticalSection, library: "kernel32.dll", name: "LeaveCriticalSection" },
+    SymbolEntry { id: SymbolId::DeleteCriticalSection, library: "kernel32.dll", name: "DeleteCriticalSection" },
+    SymbolEntry { id: SymbolId::InitializeSRWLock, library: "kernel32.dll", name: "InitializeSRWLock" },
+    SymbolEntry { id: SymbolId::AcquireSRWLockExclusive, library: "kernel32.dll", name: "AcquireSRWLockExclusive" },
+    SymbolEntry { id: SymbolId::ReleaseSRWLockExclusive, library: "kernel32.dll", name: "ReleaseSRWLockExclusive" },
+    SymbolEntry { id: SymbolId::AcquireSRWLockShared, library: "kernel32.dll", name: "AcquireSRWLockShared" },
+    SymbolEntry { id: SymbolId::ReleaseSRWLockShared, library: "kernel32.dll", name: "ReleaseSRWLockShared" },
+    SymbolEntry { id: SymbolId::InitializeConditionVariable, library: "kernel32.dll", name: "InitializeConditionVariable" },
+    SymbolEntry { id: SymbolId::SleepConditionVariableSRW, library: "kernel32.dll", name: "SleepConditionVariableSRW" },
+    SymbolEntry { id: SymbolId::WakeConditionVariable, library: "kernel32.dll", name: "WakeConditionVariable" },
+    SymbolEntry { id: SymbolId::WakeAllConditionVariable, library: "kernel32.dll", name: "WakeAllConditionVariable" },
+    SymbolEntry { id: SymbolId::VirtualProtect, library: "kernel32.dll", name: "VirtualProtect" },
+    SymbolEntry { id: SymbolId::VirtualQuery, library: "kernel32.dll", name: "VirtualQuery" },
+];
+
 /// SymbolRegistry - Tabel resolusi simbol host dan auditor impor PE32+.
 #[derive(Clone, Copy, Debug)]
 pub struct SymbolRegistry {
@@ -334,6 +502,19 @@ impl SymbolRegistry {
     pub const fn wave_one_a() -> Self {
         Self {
             entries: &WAVE_ONE_A_SYMBOLS,
+        }
+    }
+
+    /// wave_one_b - Membuat registri berisi seluruh 98 simbol Milestone 0 + Wave 1A + Wave 1B.
+    ///
+    /// # Returns
+    /// `SymbolRegistry` yang merujuk pada `WAVE_ONE_B_SYMBOLS`.
+    ///
+    /// # Context
+    /// Fungsi `const` murni tanpa alokasi heap.
+    pub const fn wave_one_b() -> Self {
+        Self {
+            entries: &WAVE_ONE_B_SYMBOLS,
         }
     }
 
@@ -462,6 +643,15 @@ mod tests {
     fn symbol_registry_resolves_wave_one_a_kernel32_and_msvcrt_symbols() {
         let registry = SymbolRegistry::wave_one_a();
         assert_eq!(registry.entries().len(), 69);
+        for entry in registry.entries() {
+            assert_eq!(registry.resolve(entry.library, entry.name), Some(entry.id));
+        }
+    }
+
+    #[test]
+    fn symbol_registry_resolves_all_ninety_eight_wave_one_b_symbols() {
+        let registry = SymbolRegistry::wave_one_b();
+        assert_eq!(registry.entries().len(), 98);
         for entry in registry.entries() {
             assert_eq!(registry.resolve(entry.library, entry.name), Some(entry.id));
         }
