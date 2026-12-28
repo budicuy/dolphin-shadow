@@ -5,6 +5,8 @@ mod ffi;
 mod gdi32_api;
 mod posix_spawner;
 mod user32_api;
+mod vulkan_bridge;
+mod vulkan_thunks;
 mod wayland_client;
 mod wayland_protocol;
 
@@ -116,6 +118,11 @@ fn run_cli() -> Result<i32, String> {
                     name: "gdi32.dll",
                     handle: gdi32_api::BUILTIN_GDI32_HANDLE,
                     resolver: gdi32_api::resolve_gdi32_symbol,
+                },
+                BuiltinRegistration {
+                    name: "vulkan-1.dll",
+                    handle: vulkan_bridge::BUILTIN_VULKAN1_HANDLE,
+                    resolver: vulkan_bridge::resolve_vulkan1_symbol,
                 },
             ];
             let options = RunnerOptions {

@@ -227,7 +227,15 @@ impl XdgShellInterfaces {
         wl_seat_iface: *const WlInterface,
         wl_output_iface: *const WlInterface,
     ) -> Self {
-        *XDG_INTERFACES.get_or_init(|| {
+        *XDG_INTERFACES.get_or_init(|| Self::build(wl_surface_iface, wl_seat_iface, wl_output_iface))
+    }
+
+    fn build(
+        wl_surface_iface: *const WlInterface,
+        wl_seat_iface: *const WlInterface,
+        wl_output_iface: *const WlInterface,
+    ) -> Self {
+        {
             let null_types = leak_types(vec![core::ptr::null(); 4]);
 
             let positioner = leak_interface(WlInterface {
@@ -459,7 +467,7 @@ impl XdgShellInterfaces {
                 surface: surface_ptr,
                 toplevel: toplevel_ptr,
             }
-        })
+        }
     }
 }
 
@@ -473,7 +481,7 @@ mod tests {
         assert_eq!(core::mem::size_of::<WlInterface>(), 40);
         assert_eq!(core::mem::size_of::<WlArgument>(), 8);
         let null_iface = core::ptr::null::<WlInterface>();
-        let xdg = XdgShellInterfaces::init(null_iface, null_iface, null_iface);
+        let xdg = XdgShellInterfaces::build(null_iface, null_iface, null_iface);
         // SAFETY: `XdgShellInterfaces::init` mengembalikan pointer statis hidup selamanya.
         unsafe {
             assert_eq!((*xdg.wm_base).version, 7);

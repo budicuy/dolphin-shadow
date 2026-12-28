@@ -201,6 +201,16 @@ pub fn lookup_wayland_window_ptrs(hwnd: u64) -> Option<(*mut u8, *mut u8)> {
     Some((wl_win.display, wl_win.surface))
 }
 
+/// active_wayland_display_ptr - Mengembalikan `wl_display*` aktif bila koneksi Wayland sudah terbuka.
+pub fn active_wayland_display_ptr() -> Option<*mut u8> {
+    let mut guard = state_lock().lock().unwrap_or_else(|e| e.into_inner());
+    if guard.wayland.is_none() {
+        let conn = WaylandConnection::connect().ok()?;
+        guard.wayland = Some(conn);
+    }
+    guard.wayland.as_ref().map(WaylandConnection::display_ptr)
+}
+
 /// pump_wayland_events - Memproses event Wayland tertunda (`ping`/`pong`, `configure`).
 pub fn pump_wayland_events() {
     let guard = state_lock().lock().unwrap_or_else(|e| e.into_inner());
@@ -358,7 +368,6 @@ extern "win64" fn user32_create_window_ex_w(
     let hwnd = hwnd_opt.unwrap_or(0);
     if hwnd != 0 {
         pump_wayland_events();
-        let _ = lookup_wayland_window_ptrs(hwnd);
     }
     linux_host::trace_named_call("user32.dll", "CreateWindowExW", hwnd);
     hwnd
@@ -776,6 +785,47 @@ pub fn resolve_user32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress>
         _ => return None,
     };
     Some(VirtualAddress::new(u64::try_from(raw).ok()?))
+}
+
+#[cfg(test)]
+pub(crate) fn create_and_destroy_test_window<F: FnOnce(u64)>(run: F) {
+    let class_name: [u16; 11] = [
+        b'V' as u16, b'k' as u16, b'S' as u16, b'u' as u16, b'r' as u16, b'f' as u16,
+        b'T' as u16, b'e' as u16, b's' as u16, b't' as u16, 0,
+    ];
+    let wc = WndClassExWLayout {
+        cb_size: 80,
+        style: 0,
+        wnd_proc: 0,
+        cls_extra: 0,
+        wnd_extra: 0,
+        instance: 0,
+        icon: 0,
+        cursor: 0,
+        background: 0,
+        menu_name: core::ptr::null(),
+        class_name: class_name.as_ptr(),
+        icon_sm: 0,
+    };
+    let atom = user32_register_class_ex_w(&wc);
+    assert_ne!(atom, 0);
+    let hwnd = user32_create_window_ex_w(
+        0,
+        class_name.as_ptr(),
+        class_name.as_ptr(),
+        0,
+        0,
+        0,
+        128,
+        128,
+        0,
+        0,
+        0,
+        core::ptr::null_mut(),
+    );
+    assert_ne!(hwnd, 0);
+    run(hwnd);
+    assert_eq!(user32_destroy_window(hwnd), 1);
 }
 
 #[cfg(test)]
