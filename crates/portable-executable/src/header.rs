@@ -26,6 +26,8 @@ const MAX_DATA_DIRECTORIES: usize = 16;
 pub const EXPORT_DIRECTORY_INDEX: usize = 0;
 /// Indeks direktori Import Table pada Optional Header PE32+.
 pub const IMPORT_DIRECTORY_INDEX: usize = 1;
+/// Indeks direktori Exception Table (`.pdata`) pada Optional Header PE32+.
+pub const EXCEPTION_DIRECTORY_INDEX: usize = 3;
 /// Indeks direktori Base Relocation Table pada Optional Header PE32+.
 pub const BASE_RELOCATION_DIRECTORY_INDEX: usize = 5;
 /// Indeks direktori TLS Table (`IMAGE_TLS_DIRECTORY64`) pada Optional Header PE32+.

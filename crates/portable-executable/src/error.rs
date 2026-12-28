@@ -32,4 +32,6 @@ pub enum PortableExecutableError {
     InvalidExportDirectory,
     /// Struktur `IMAGE_TLS_DIRECTORY64` terpotong atau memiliki rentang `end < start`.
     InvalidTlsDirectory,
+    /// Struktur direktori exception `.pdata` tidak valid atau terpotong.
+    InvalidExceptionDirectory,
 }
