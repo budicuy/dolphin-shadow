@@ -724,14 +724,15 @@ mod tests {
             crate::filesystem::HostFilesystem::new(b"/tmp"),
             crate::win64_api::common_trap_stub_address(),
         );
-        let mut state = crate::win64_api::RuntimeState::new(
+        let state = crate::win64_api::RuntimeState::new(
             ntsync,
             ctx,
             trap,
             loader,
             crate::image_loader::SymbolTraceMode::Disabled,
         );
-        let _guard = crate::win64_api::ActiveRuntimeGuard::install(&mut state);
+        let lock = crate::sync_primitives::FutexLock::new(state);
+        let _guard = crate::win64_api::ActiveRuntimeGuard::install(&lock);
 
         let ptr = msvcrt_aligned_malloc(128, 64);
         assert!(!ptr.is_null());

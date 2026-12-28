@@ -122,6 +122,8 @@ pub const SEEK_END: i32 = 2;
 
 /// Kode `arch_prctl`: menetapkan basis register segmen `GS` thread aktif.
 pub const ARCH_SET_GS: i32 = 0x1001;
+/// Kode `arch_prctl`: membaca basis register segmen `GS` thread aktif.
+pub const ARCH_GET_GS: i32 = 0x1004;
 
 /// Flag `clone`: berbagi ruang alamat virtual (`CLONE_VM`).
 pub const CLONE_VM: u64 = 0x0000_0100;
@@ -625,6 +627,30 @@ pub fn sys_arch_prctl(code: i32, addr: u64) -> Result<(), Errno> {
         )
     };
     decode_result(raw).map(|_| ())
+}
+
+/// sys_arch_prctl_get_gs - Membaca basis register segmen `GS` thread aktif.
+///
+/// # Returns
+/// Alamat basis `GS` 64-bit (`0` bila belum terpasang).
+///
+/// # Errors
+/// Mengembalikan `Errno` bila kernel menolak pembacaan.
+///
+/// # Context
+/// Syscall Linux x86-64 `arch_prctl(ARCH_GET_GS, &out)`.
+pub fn sys_arch_prctl_get_gs() -> Result<u64, Errno> {
+    let mut addr: u64 = 0;
+    // SAFETY: `addr` valid di stack sepanjang 8 byte dan writable oleh kernel.
+    let raw = unsafe {
+        syscall2(
+            SYS_ARCH_PRCTL,
+            usize::from_ne_bytes(i64::from(ARCH_GET_GS).to_ne_bytes()),
+            core::ptr::from_mut(&mut addr).addr(),
+        )
+    };
+    decode_result(raw)?;
+    Ok(addr)
 }
 
 /// sys_clock_gettime_monotonic_ns - Membaca waktu monotonik kernel dalam nanodetik.

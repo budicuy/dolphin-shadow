@@ -10,8 +10,8 @@ use windows_runtime::MAX_STATIC_TLS_SLOTS;
 use crate::HostError;
 use crate::allocator::MmapAllocator;
 use crate::syscall::{
-    ARCH_SET_GS, MAP_ANONYMOUS, MAP_PRIVATE, PROT_READ, PROT_WRITE, sys_arch_prctl, sys_getpid,
-    sys_gettid, sys_mmap, sys_munmap,
+    ARCH_SET_GS, MAP_ANONYMOUS, MAP_PRIVATE, PROT_READ, PROT_WRITE, sys_arch_prctl,
+    sys_arch_prctl_get_gs, sys_getpid, sys_gettid, sys_mmap, sys_munmap,
 };
 
 const TEB_PAGE_SIZE: usize = 0x2000;
@@ -293,8 +293,14 @@ impl ThreadContext {
     /// # Context
     /// Operasi lock-free murni; dipakai agar `Tls*`, `Fls*`, dan `GetLastError` terisolasi per thread.
     pub unsafe fn current_thread_context() -> Option<*mut Self> {
+        let Ok(gs_base) = sys_arch_prctl_get_gs() else {
+            return None;
+        };
+        if gs_base == 0 {
+            return None;
+        }
         let teb_addr: usize;
-        // SAFETY: Kontrak fungsi menjamin `GS` menunjuk `HostTebPage` valid; offset `0x30` adalah `self_pointer`.
+        // SAFETY: `ARCH_GET_GS` baru memastikan basis `GS` non-nol dan menunjuk `HostTebPage` aktif.
         unsafe {
             asm!(
                 "mov {}, gs:[0x30]",

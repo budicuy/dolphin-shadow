@@ -4,47 +4,68 @@
 use core::alloc::{GlobalAlloc, Layout};
 use core::num::NonZeroUsize;
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicPtr, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 use portable_executable::{SymbolLookup, VirtualAddress};
 use smallvec::SmallVec;
 use windows_runtime::diagnostics::{format_missing_symbol, format_symbol_call};
 use windows_runtime::handle_table::{ConsoleStreamKind, HandleEntry, HandleTable};
 use windows_runtime::nt_types::{
-    FileAccessMode, FileCreationDisposition, FileDescriptorRaw, Handle, ModuleHandle,
-    WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT, Win32Error,
+    FileAccessMode, FileCreationDisposition, FileDescriptorRaw, Handle, MemoryProtection,
+    ModuleHandle, ProcessId, ThreadId, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT, WaitMode,
+    Win32Error,
 };
 use windows_runtime::ntsync::{
-    EventResetMode, InitialEventState, NtSyncBackend, NtSyncWaitOutcome,
+    EventResetMode, InitialEventState, NtSyncBackend, NtSyncError, NtSyncObjectId,
+    NtSyncWaitMultipleOutcome, NtSyncWaitOutcome,
 };
 use windows_runtime::symbol_registry::{SymbolId, SymbolRegistry};
 use windows_runtime::unicode::{utf8_to_utf16le, utf16le_to_utf8};
+use windows_runtime::virtual_memory::{MemoryBasicInformation, VirtualMemoryTracker};
 
 use crate::allocator::MmapAllocator;
 use crate::image_loader::SymbolTraceMode;
-use crate::module_loader::ModuleLoader;
+use crate::module_loader::{DllCallReason, ModuleLoader, PendingModuleCallback};
 use crate::msvcrt_api::{CrtAllocation, CrtFile};
 use crate::ntsync_device::LinuxNtSyncDevice;
+use crate::sync_primitives::{
+    ConditionVariableLayout, CriticalSectionLayout, FutexLock, LockMode, SrwLockLayout,
+};
 use crate::syscall::{
     Errno, FileDescriptor, MAP_ANONYMOUS, MAP_PRIVATE, PROT_EXEC, PROT_NONE, PROT_READ, PROT_WRITE,
-    SEEK_CUR, SEEK_END, SEEK_SET, sys_clock_gettime_monotonic_ns, sys_close, sys_exit_group,
-    sys_fstat_size, sys_fsync, sys_getpid, sys_gettid, sys_lseek, sys_mmap, sys_munmap,
-    sys_nanosleep, sys_read, sys_write,
+    SEEK_CUR, SEEK_END, SEEK_SET, sys_clock_gettime_monotonic_ns, sys_close, sys_dup,
+    sys_exit_group, sys_exit_thread, sys_fstat_size, sys_fsync, sys_getpid, sys_gettid, sys_lseek,
+    sys_mmap, sys_mprotect, sys_munmap, sys_nanosleep, sys_read, sys_write,
 };
 use crate::thread_context::{FlsCallbackFn, ThreadContext};
+use crate::thread_manager::{
+    GuestThreadStart, ThreadControlBlock, ThreadManager, spawn_guest_thread,
+};
 use crate::trap_thunk::TrapTable;
 
 const FILE_TYPE_UNKNOWN: u32 = 0x0000;
 const FILE_TYPE_DISK: u32 = 0x0001;
 const FILE_TYPE_CHAR: u32 = 0x0002;
 const HEAP_ZERO_MEMORY: u32 = 0x0000_0008;
+const MEM_COMMIT: u32 = 0x0000_1000;
+const MEM_RESERVE: u32 = 0x0000_2000;
+const MEM_DECOMMIT: u32 = 0x0000_4000;
+const MEM_RELEASE: u32 = 0x0000_8000;
 const PAGE_NOACCESS: u32 = 0x01;
 const PAGE_READONLY: u32 = 0x02;
 const PAGE_READWRITE: u32 = 0x04;
+const PAGE_EXECUTE: u32 = 0x10;
 const PAGE_EXECUTE_READ: u32 = 0x20;
+const PAGE_EXECUTE_READWRITE: u32 = 0x40;
 const TLS_OUT_OF_INDEXES: u32 = 0xFFFF_FFFF;
 const FLS_OUT_OF_INDEXES: u32 = 0xFFFF_FFFF;
 const PAGE_SIZE: usize = 4096;
 const EXIT_CODE_MISSING_SYMBOL: i32 = 127;
+const CURRENT_THREAD_PSEUDO_HANDLE: u64 = 0xFFFF_FFFF_FFFF_FFFE;
+const CONDITION_VARIABLE_LOCKMODE_SHARED: u32 = 0x0000_0001;
+const ERROR_NOT_OWNER: u32 = 288;
+const ERROR_TOO_MANY_POSTS: u32 = 298;
+const ERROR_TIMEOUT: u32 = 1460;
+const MAXIMUM_WAIT_OBJECTS: usize = 64;
 
 const GENERIC_WRITE: u32 = 0x4000_0000;
 const GENERIC_READ: u32 = 0x8000_0000;
@@ -88,12 +109,7 @@ struct HeapBlock {
     size: usize,
 }
 
-struct VirtualMapping {
-    base: NonNull<u8>,
-    len: NonZeroUsize,
-}
-
-/// RuntimeState - State global proses yang diakses oleh seluruh handler `extern "win64"`.
+/// RuntimeState - State global proses yang dilindungi `FutexLock` lintas seluruh thread Win64.
 pub struct RuntimeState {
     ntsync: LinuxNtSyncDevice,
     handles: HandleTable,
@@ -103,7 +119,8 @@ pub struct RuntimeState {
     main_module: ModuleHandle,
     trace_mode: SymbolTraceMode,
     heap_blocks: SmallVec<[HeapBlock; 32]>,
-    virtual_mappings: SmallVec<[VirtualMapping; 16]>,
+    pub(crate) virtual_memory: VirtualMemoryTracker,
+    pub(crate) thread_manager: ThreadManager,
     pub(crate) crt_allocs: SmallVec<[CrtAllocation; 32]>,
     pub(crate) crt_files: SmallVec<[NonNull<CrtFile>; 16]>,
     pub(crate) allocator: MmapAllocator,
@@ -120,7 +137,7 @@ impl RuntimeState {
     /// - `trace_mode`: Pilihan pencatatan `[CALL]` pada `stderr`.
     ///
     /// # Returns
-    /// Instance `RuntimeState` siap dipasang sebagai runtime aktif.
+    /// Instance `RuntimeState` siap dibungkus `FutexLock` dan dipasang sebagai runtime aktif.
     ///
     /// # Context
     /// Tidak melakukan alokasi heap sebelum runtime berjalan.
@@ -140,11 +157,21 @@ impl RuntimeState {
             main_module: ModuleHandle(0),
             trace_mode,
             heap_blocks: SmallVec::new(),
-            virtual_mappings: SmallVec::new(),
+            virtual_memory: VirtualMemoryTracker::new(),
+            thread_manager: ThreadManager::new(),
             crt_allocs: SmallVec::new(),
             crt_files: SmallVec::new(),
             allocator: MmapAllocator::new(),
         }
+    }
+
+    /// install_main_host_context_ptr - Mengaitkan `HostTebPage` main thread ke `self.thread_context`.
+    ///
+    /// # Context
+    /// Wajib dipanggil setelah `RuntimeState` berada pada alamat final di dalam `FutexLock`.
+    pub fn install_main_host_context_ptr(&mut self) {
+        let ptr = core::ptr::from_mut(&mut self.thread_context);
+        self.thread_context.set_host_context_ptr(ptr);
     }
 
     /// set_main_module - Menyimpan handle executable utama untuk `GetModuleHandle(NULL)`.
@@ -212,7 +239,14 @@ impl RuntimeState {
                     0
                 }
             },
-            HandleEntry::Thread(_) => 1,
+            HandleEntry::Thread(thread_obj_id) => {
+                if let Some(cb) = self.thread_manager.get(thread_obj_id) {
+                    // Wait: melepas handle thread dari tabel hanya menurunkan ref ekstra bila ada.
+                    // Referensi utama tetap dipegang `ThreadManager` sampai `reap_all()`.
+                    let _ = cb;
+                }
+                1
+            }
             HandleEntry::File(raw_fd) => match sys_close(FileDescriptor::from_raw(raw_fd.0)) {
                 Ok(()) => 1,
                 Err(_) => {
@@ -265,41 +299,56 @@ impl Drop for RuntimeState {
                 unsafe { allocator.dealloc(block.ptr.as_ptr(), layout) };
             }
         }
-        for mapping in self.virtual_mappings.drain(..) {
-            let _ = sys_munmap(mapping.base, mapping.len);
+        for (base_u64, total_u64) in self.virtual_memory.allocations_bases() {
+            if let (Ok(base_usize), Ok(len_usize)) =
+                (usize::try_from(base_u64), usize::try_from(total_u64))
+                && let Some(base_ptr) =
+                    NonNull::new(core::ptr::with_exposed_provenance_mut::<u8>(base_usize))
+                && let Some(len) = NonZeroUsize::new(len_usize)
+            {
+                let _ = sys_munmap(base_ptr, len);
+            }
         }
+        self.thread_manager.reap_all();
     }
 }
 
-static ACTIVE_RUNTIME: AtomicPtr<RuntimeState> = AtomicPtr::new(core::ptr::null_mut());
+static ACTIVE_RUNTIME: AtomicPtr<FutexLock<RuntimeState>> = AtomicPtr::new(core::ptr::null_mut());
+static TRACE_ENABLED: AtomicBool = AtomicBool::new(false);
 
 /// ActiveRuntimeGuard - Guard RAII yang menjaga `ACTIVE_RUNTIME` selalu bersih saat keluar.
 pub struct ActiveRuntimeGuard;
 
 impl ActiveRuntimeGuard {
-    /// install - Memasang pointer `state` sebagai runtime aktif proses saat ini.
+    /// install - Memasang pointer `FutexLock<RuntimeState>` sebagai runtime aktif proses.
     ///
     /// # Parameters
-    /// - `state`: Referensi mutable ke `RuntimeState`.
+    /// - `state`: Referensi ke `FutexLock<RuntimeState>` yang hidup selama eksekusi PE64.
     ///
     /// # Returns
     /// Guard RAII yang mereset `ACTIVE_RUNTIME` ke null saat di-drop.
     ///
     /// # Context
-    /// Dipanggil pada jalur eksekusi single-threaded tepat sebelum melompat ke kode PE64.
-    pub fn install(state: &mut RuntimeState) -> Self {
-        ACTIVE_RUNTIME.store(core::ptr::from_mut(state), Ordering::Release);
+    /// Aman digunakan oleh multi-thread karena seluruh akses disinkronkan melalui `FutexLock`.
+    pub fn install(state: &FutexLock<RuntimeState>) -> Self {
+        let trace = state.lock().trace_mode == SymbolTraceMode::Enabled;
+        TRACE_ENABLED.store(trace, Ordering::Release);
+        ACTIVE_RUNTIME.store(
+            core::ptr::from_ref(state).cast_mut(),
+            Ordering::Release,
+        );
         Self
     }
 }
 
 impl Drop for ActiveRuntimeGuard {
     fn drop(&mut self) {
+        TRACE_ENABLED.store(false, Ordering::Release);
         ACTIVE_RUNTIME.store(core::ptr::null_mut(), Ordering::Release);
     }
 }
 
-/// with_active_runtime - Mengeksekusi closure dengan akses mutable ke `RuntimeState` aktif.
+/// with_active_runtime - Mengunci `FutexLock<RuntimeState>` singkat untuk menjalankan `f`.
 ///
 /// # Parameters
 /// - `f`: Closure yang menerima `&mut RuntimeState`.
@@ -308,22 +357,37 @@ impl Drop for ActiveRuntimeGuard {
 /// `Some(R)` bila runtime terpasang, atau `None` selain itu.
 ///
 /// # Context
-/// Dipakai oleh handler `win64_api` dan `msvcrt_api`.
+/// Jangan panggil syscall blocking panjang atau kode guest di dalam closure `f`.
 pub(crate) fn with_active_runtime<R>(f: impl FnOnce(&mut RuntimeState) -> R) -> Option<R> {
     let ptr = ACTIVE_RUNTIME.load(Ordering::Acquire);
     if ptr.is_null() {
         return None;
     }
-    // SAFETY: `ACTIVE_RUNTIME` hanya dipasang oleh `ActiveRuntimeGuard` pada thread tunggal ini.
-    let state = unsafe { &mut *ptr };
-    Some(f(state))
+    // SAFETY: `ACTIVE_RUNTIME` menunjuk `FutexLock<RuntimeState>` hidup selama `ActiveRuntimeGuard` aktif.
+    let lock = unsafe { &*ptr };
+    let mut guard = lock.lock();
+    Some(f(&mut guard))
 }
 
 fn with_runtime<R>(f: impl FnOnce(&mut RuntimeState) -> R) -> Option<R> {
     with_active_runtime(f)
 }
 
-/// trace_named_call - Mencetak baris `[CALL]` ke `stderr` bila `SymbolTraceMode::Enabled`.
+fn with_current_thread<R>(f: impl FnOnce(&mut ThreadContext) -> R) -> Option<R> {
+    // SAFETY: Handler `extern "win64"` hanya dipanggil ketika `GS` thread aktif sudah dipasang.
+    let ctx_ptr = unsafe { ThreadContext::current_thread_context() }?;
+    // SAFETY: `ctx_ptr` unik dan eksklusif dimiliki oleh thread aktif ini.
+    let ctx = unsafe { &mut *ctx_ptr };
+    Some(f(ctx))
+}
+
+fn set_current_last_error(code: u32) {
+    if with_current_thread(|ctx| ctx.set_last_error(code)).is_none() {
+        let _ = with_active_runtime(|state| state.thread_context.set_last_error(code));
+    }
+}
+
+/// trace_named_call - Mencetak baris `[CALL]` ke `stderr` bila `SymbolTraceMode::Enabled` (lock-free).
 ///
 /// # Parameters
 /// - `library`: Nama DLL kanonis.
@@ -331,27 +395,19 @@ fn with_runtime<R>(f: impl FnOnce(&mut RuntimeState) -> R) -> Option<R> {
 /// - `result_hex`: Nilai kembalian mentah 64-bit.
 ///
 /// # Context
-/// Dipakai bersama oleh `win64_api` dan `msvcrt_api`.
+/// Aman dipanggil dari thread mana pun tanpa memegang `FutexLock<RuntimeState>`.
 pub(crate) fn trace_named_call(library: &str, name: &str, result_hex: u64) {
-    let _ = with_active_runtime(|state| {
-        if state.trace_mode != SymbolTraceMode::Enabled {
-            return;
-        }
-        let mut writer = StackWriter::new();
-        if format_symbol_call(&mut writer, library, name, result_hex).is_ok() {
-            let _ = sys_write(FileDescriptor::STANDARD_ERROR, writer.as_bytes());
-        }
-    });
-}
-
-fn trace_call(state: &RuntimeState, name: &str, result_hex: u64) {
-    if state.trace_mode != SymbolTraceMode::Enabled {
+    if !TRACE_ENABLED.load(Ordering::Relaxed) {
         return;
     }
     let mut writer = StackWriter::new();
-    if format_symbol_call(&mut writer, "kernel32.dll", name, result_hex).is_ok() {
+    if format_symbol_call(&mut writer, library, name, result_hex).is_ok() {
         let _ = sys_write(FileDescriptor::STANDARD_ERROR, writer.as_bytes());
     }
+}
+
+fn trace_call(_state: &RuntimeState, name: &str, result_hex: u64) {
+    trace_named_call("kernel32.dll", name, result_hex);
 }
 
 fn console_output_fd(handle: Handle) -> Option<FileDescriptor> {
@@ -440,7 +496,9 @@ fn win32_protect_to_linux(protect: u32) -> i32 {
         PAGE_NOACCESS => PROT_NONE,
         PAGE_READONLY => PROT_READ,
         PAGE_READWRITE => PROT_READ | PROT_WRITE,
+        PAGE_EXECUTE => PROT_EXEC,
         PAGE_EXECUTE_READ => PROT_READ | PROT_EXEC,
+        PAGE_EXECUTE_READWRITE => PROT_READ | PROT_WRITE | PROT_EXEC,
         _ => PROT_READ | PROT_WRITE,
     }
 }
@@ -660,15 +718,14 @@ extern "win64" fn win64_get_file_type(handle: u64) -> u32 {
 
 extern "win64" fn win64_exit_process(exit_code: u32) -> ! {
     // Kumpulkan callback di dalam borrow singkat, lalu eksekusi DI LUAR `with_runtime`
-    // agar `DllMain(DLL_PROCESS_DETACH)` / destructor FLS tidak memicu aliasing `&mut RuntimeState`.
-    let pending = with_runtime(|state| {
-        let detach = state.module_loader.take_detach_callbacks();
-        let fls = state.thread_context.take_all_fls_destructors();
-        trace_call(state, "ExitProcess", u64::from(exit_code));
-        (detach, fls)
-    });
-    if let Some((detach_callbacks, (fls_callbacks, fls_count))) = pending {
-        crate::module_loader::execute_pending_callbacks(&detach_callbacks);
+    // agar `DllMain(DLL_PROCESS_DETACH)` / destructor FLS tidak memicu deadlock maupun aliasing.
+    let detach_callbacks = with_runtime(|state| state.module_loader.take_detach_callbacks());
+    let fls = with_current_thread(|ctx| ctx.take_all_fls_destructors());
+    trace_named_call("kernel32.dll", "ExitProcess", u64::from(exit_code));
+    if let Some(cbs) = detach_callbacks {
+        crate::module_loader::execute_pending_callbacks(&cbs);
+    }
+    if let Some((fls_callbacks, fls_count)) = fls {
         for (callback, value) in fls_callbacks.into_iter().take(fls_count) {
             if let Some(func) = callback {
                 func(value);
@@ -679,31 +736,28 @@ extern "win64" fn win64_exit_process(exit_code: u32) -> ! {
 }
 
 extern "win64" fn win64_get_current_process_id() -> u32 {
-    let pid = sys_getpid();
-    let _ = with_runtime(|state| trace_call(state, "GetCurrentProcessId", u64::from(pid)));
-    pid
+    let pid = ProcessId(sys_getpid());
+    trace_named_call("kernel32.dll", "GetCurrentProcessId", u64::from(pid.0));
+    pid.0
 }
 
 extern "win64" fn win64_get_current_thread_id() -> u32 {
-    let tid = sys_gettid();
-    let _ = with_runtime(|state| trace_call(state, "GetCurrentThreadId", u64::from(tid)));
-    tid
+    let tid = ThreadId(sys_gettid());
+    trace_named_call("kernel32.dll", "GetCurrentThreadId", u64::from(tid.0));
+    tid.0
 }
 
 extern "win64" fn win64_get_last_error() -> u32 {
-    with_runtime(|state| {
-        let err = state.thread_context.get_last_error();
-        trace_call(state, "GetLastError", u64::from(err));
-        err
-    })
-    .unwrap_or(0)
+    let err = with_current_thread(|ctx| ctx.get_last_error())
+        .or_else(|| with_runtime(|state| state.thread_context.get_last_error()))
+        .unwrap_or(0);
+    trace_named_call("kernel32.dll", "GetLastError", u64::from(err));
+    err
 }
 
 extern "win64" fn win64_set_last_error(code: u32) {
-    let _ = with_runtime(|state| {
-        state.thread_context.set_last_error(code);
-        trace_call(state, "SetLastError", u64::from(code));
-    });
+    set_current_last_error(code);
+    trace_named_call("kernel32.dll", "SetLastError", u64::from(code));
 }
 
 extern "win64" fn win64_get_process_heap() -> u64 {
@@ -862,135 +916,299 @@ extern "win64" fn win64_heap_free(heap: u64, _flags: u32, mem: *mut u8) -> i32 {
     .unwrap_or(0)
 }
 
+fn virtual_alloc_inner(
+    state: &mut RuntimeState,
+    address: *mut u8,
+    size: u64,
+    alloc_type: u32,
+    protect: u32,
+) -> *mut u8 {
+    let Some(prot_enum) = MemoryProtection::from_win32_flags(protect) else {
+        set_current_last_error(Win32Error::ERROR_INVALID_PARAMETER.0);
+        return core::ptr::null_mut();
+    };
+    let Ok(raw_size) = usize::try_from(size) else {
+        set_current_last_error(Win32Error::ERROR_NOT_ENOUGH_MEMORY.0);
+        return core::ptr::null_mut();
+    };
+    let Some(len) = align_up_page(raw_size.max(1)) else {
+        set_current_last_error(Win32Error::ERROR_INVALID_PARAMETER.0);
+        return core::ptr::null_mut();
+    };
+    let len_u64 = u64::try_from(len.get()).unwrap_or(0);
+    let wants_reserve = (alloc_type & MEM_RESERVE) != 0;
+    let wants_commit = (alloc_type & MEM_COMMIT) != 0;
+    if !wants_reserve && !wants_commit {
+        set_current_last_error(Win32Error::ERROR_INVALID_PARAMETER.0);
+        return core::ptr::null_mut();
+    }
+
+    if !address.is_null() && wants_commit && !wants_reserve {
+        let addr_u64 = u64::try_from(address.addr()).unwrap_or(0);
+        let Ok((aligned_base, aligned_size)) = state.virtual_memory.commit(addr_u64, len_u64, prot_enum)
+        else {
+            set_current_last_error(Win32Error::ERROR_INVALID_PARAMETER.0);
+            return core::ptr::null_mut();
+        };
+        let Ok(base_usize) = usize::try_from(aligned_base) else {
+            return core::ptr::null_mut();
+        };
+        let Ok(prot_len_usize) = usize::try_from(aligned_size) else {
+            return core::ptr::null_mut();
+        };
+        let Some(base_ptr) = NonNull::new(core::ptr::with_exposed_provenance_mut::<u8>(base_usize))
+        else {
+            return core::ptr::null_mut();
+        };
+        let Some(prot_len) = NonZeroUsize::new(prot_len_usize) else {
+            return core::ptr::null_mut();
+        };
+        if sys_mprotect(base_ptr, prot_len, win32_protect_to_linux(protect)).is_err() {
+            set_current_last_error(Win32Error::ERROR_INVALID_PARAMETER.0);
+            return core::ptr::null_mut();
+        }
+        return base_ptr.as_ptr();
+    }
+
+    let hint = if address.is_null() {
+        None
+    } else {
+        u64::try_from(address.addr()).ok().map(VirtualAddress::new)
+    };
+    let linux_prot = if wants_commit {
+        win32_protect_to_linux(protect)
+    } else {
+        PROT_NONE
+    };
+    let Ok(base) = sys_mmap(hint, len, linux_prot, MAP_PRIVATE | MAP_ANONYMOUS, None, 0) else {
+        set_current_last_error(Win32Error::ERROR_NOT_ENOUGH_MEMORY.0);
+        return core::ptr::null_mut();
+    };
+    let base_u64 = u64::try_from(base.as_ptr().addr()).unwrap_or(0);
+    if state.virtual_memory.reserve(base_u64, len_u64, prot_enum).is_err() {
+        let _ = sys_munmap(base, len);
+        set_current_last_error(Win32Error::ERROR_INVALID_PARAMETER.0);
+        return core::ptr::null_mut();
+    }
+    if wants_commit && state.virtual_memory.commit(base_u64, len_u64, prot_enum).is_err() {
+        let _ = state.virtual_memory.release(base_u64);
+        let _ = sys_munmap(base, len);
+        set_current_last_error(Win32Error::ERROR_INVALID_PARAMETER.0);
+        return core::ptr::null_mut();
+    }
+    base.as_ptr()
+}
+
+fn virtual_free_inner(state: &mut RuntimeState, address: *mut u8, size: u64, free_type: u32) -> i32 {
+    if address.is_null() {
+        set_current_last_error(Win32Error::ERROR_INVALID_PARAMETER.0);
+        return 0;
+    }
+    let addr_u64 = u64::try_from(address.addr()).unwrap_or(0);
+    if (free_type & MEM_DECOMMIT) != 0 {
+        let Ok((aligned_base, aligned_size)) = state.virtual_memory.decommit(addr_u64, size) else {
+            set_current_last_error(Win32Error::ERROR_INVALID_PARAMETER.0);
+            return 0;
+        };
+        let (Ok(base_usize), Ok(len_usize)) =
+            (usize::try_from(aligned_base), usize::try_from(aligned_size))
+        else {
+            return 0;
+        };
+        let (Some(ptr), Some(len)) = (
+            NonNull::new(core::ptr::with_exposed_provenance_mut::<u8>(base_usize)),
+            NonZeroUsize::new(len_usize),
+        ) else {
+            return 0;
+        };
+        return if sys_mprotect(ptr, len, PROT_NONE).is_ok() {
+            1
+        } else {
+            0
+        };
+    }
+    if (free_type & MEM_RELEASE) != 0 {
+        if size != 0 {
+            set_current_last_error(Win32Error::ERROR_INVALID_PARAMETER.0);
+            return 0;
+        }
+        let Ok(total_u64) = state.virtual_memory.release(addr_u64) else {
+            set_current_last_error(Win32Error::ERROR_INVALID_PARAMETER.0);
+            return 0;
+        };
+        let Ok(len_usize) = usize::try_from(total_u64) else {
+            return 0;
+        };
+        let (Some(ptr), Some(len)) = (NonNull::new(address), NonZeroUsize::new(len_usize)) else {
+            return 0;
+        };
+        return if sys_munmap(ptr, len).is_ok() { 1 } else { 0 };
+    }
+    set_current_last_error(Win32Error::ERROR_INVALID_PARAMETER.0);
+    0
+}
+
+fn virtual_protect_inner(
+    state: &mut RuntimeState,
+    address: *mut u8,
+    size: u64,
+    new_protect: u32,
+    old_protect_out: *mut u32,
+) -> i32 {
+    let Some(prot_enum) = MemoryProtection::from_win32_flags(new_protect) else {
+        set_current_last_error(Win32Error::ERROR_INVALID_PARAMETER.0);
+        return 0;
+    };
+    let addr_u64 = u64::try_from(address.addr()).unwrap_or(0);
+    let Ok((aligned_base, aligned_size, old_prot)) =
+        state.virtual_memory.protect(addr_u64, size, prot_enum)
+    else {
+        set_current_last_error(Win32Error::ERROR_INVALID_PARAMETER.0);
+        return 0;
+    };
+    let (Ok(base_usize), Ok(len_usize)) =
+        (usize::try_from(aligned_base), usize::try_from(aligned_size))
+    else {
+        return 0;
+    };
+    let (Some(ptr), Some(len)) = (
+        NonNull::new(core::ptr::with_exposed_provenance_mut::<u8>(base_usize)),
+        NonZeroUsize::new(len_usize),
+    ) else {
+        return 0;
+    };
+    if sys_mprotect(ptr, len, win32_protect_to_linux(new_protect)).is_err() {
+        set_current_last_error(Win32Error::ERROR_INVALID_PARAMETER.0);
+        return 0;
+    }
+    if !old_protect_out.is_null() {
+        // SAFETY: Pemanggil Win64 menjamin `old_protect_out` writable bila non-null.
+        unsafe { old_protect_out.write(old_prot.to_win32_flags()) };
+    }
+    1
+}
+
 extern "win64" fn win64_virtual_alloc(
     address: *mut u8,
     size: u64,
-    _alloc_type: u32,
+    alloc_type: u32,
     protect: u32,
 ) -> *mut u8 {
-    with_runtime(|state| {
-        let Ok(raw_size) = usize::try_from(size) else {
-            trace_call(state, "VirtualAlloc", 0);
-            return core::ptr::null_mut();
-        };
-        let Some(len) = align_up_page(raw_size.max(1)) else {
-            trace_call(state, "VirtualAlloc", 0);
-            return core::ptr::null_mut();
-        };
-        let hint = if address.is_null() {
-            None
-        } else {
-            u64::try_from(address.addr()).ok().map(VirtualAddress::new)
-        };
-        let prot = win32_protect_to_linux(protect);
-        let Ok(base) = sys_mmap(hint, len, prot, MAP_PRIVATE | MAP_ANONYMOUS, None, 0) else {
-            state
-                .thread_context
-                .set_last_error(Win32Error::ERROR_NOT_ENOUGH_MEMORY.0);
-            trace_call(state, "VirtualAlloc", 0);
-            return core::ptr::null_mut();
-        };
-        state.virtual_mappings.push(VirtualMapping { base, len });
-        trace_call(
-            state,
-            "VirtualAlloc",
-            u64::try_from(base.as_ptr().addr()).unwrap_or(0),
-        );
-        base.as_ptr()
-    })
-    .unwrap_or(core::ptr::null_mut())
+    let ptr = with_runtime(|state| virtual_alloc_inner(state, address, size, alloc_type, protect))
+        .unwrap_or(core::ptr::null_mut());
+    trace_named_call(
+        "kernel32.dll",
+        "VirtualAlloc",
+        u64::try_from(ptr.addr()).unwrap_or(0),
+    );
+    ptr
 }
 
-extern "win64" fn win64_virtual_free(address: *mut u8, _size: u64, _free_type: u32) -> i32 {
-    with_runtime(|state| {
-        let Some(pos) = state
-            .virtual_mappings
-            .iter()
-            .position(|mapping| mapping.base.as_ptr() == address)
-        else {
-            state
-                .thread_context
-                .set_last_error(Win32Error::ERROR_INVALID_PARAMETER.0);
-            trace_call(state, "VirtualFree", 0);
-            return 0;
-        };
-        let mapping = state.virtual_mappings.swap_remove(pos);
-        let ok = if sys_munmap(mapping.base, mapping.len).is_ok() {
-            1
-        } else {
-            0
-        };
-        trace_call(state, "VirtualFree", u64::try_from(ok).unwrap_or(0));
-        ok
+extern "win64" fn win64_virtual_free(address: *mut u8, size: u64, free_type: u32) -> i32 {
+    let ok = with_runtime(|state| virtual_free_inner(state, address, size, free_type)).unwrap_or(0);
+    trace_named_call("kernel32.dll", "VirtualFree", u64::try_from(ok).unwrap_or(0));
+    ok
+}
+
+extern "win64" fn win64_virtual_protect(
+    address: *mut u8,
+    size: u64,
+    new_protect: u32,
+    old_protect_out: *mut u32,
+) -> i32 {
+    let ok = with_runtime(|state| {
+        virtual_protect_inner(state, address, size, new_protect, old_protect_out)
     })
-    .unwrap_or(0)
+    .unwrap_or(0);
+    trace_named_call(
+        "kernel32.dll",
+        "VirtualProtect",
+        u64::try_from(ok).unwrap_or(0),
+    );
+    ok
+}
+
+extern "win64" fn win64_virtual_query(
+    address: *const u8,
+    buffer: *mut MemoryBasicInformation,
+    length: u64,
+) -> u64 {
+    let required = u64::try_from(core::mem::size_of::<MemoryBasicInformation>()).unwrap_or(48);
+    if buffer.is_null() || length < required {
+        set_current_last_error(Win32Error::ERROR_INVALID_PARAMETER.0);
+        trace_named_call("kernel32.dll", "VirtualQuery", 0);
+        return 0;
+    }
+    let addr_u64 = u64::try_from(address.addr()).unwrap_or(0);
+    let Some(info) = with_runtime(|state| state.virtual_memory.query(addr_u64)) else {
+        trace_named_call("kernel32.dll", "VirtualQuery", 0);
+        return 0;
+    };
+    // SAFETY: `buffer` sudah dicek non-null dan `length >= size_of::<MemoryBasicInformation>()`.
+    unsafe { buffer.write(info) };
+    trace_named_call("kernel32.dll", "VirtualQuery", required);
+    required
 }
 
 extern "win64" fn win64_tls_alloc() -> u32 {
-    with_runtime(|state| {
-        let index = match state.thread_context.tls_alloc() {
-            Some(idx) => idx,
-            None => {
-                state
-                    .thread_context
-                    .set_last_error(Win32Error::ERROR_NOT_ENOUGH_MEMORY.0);
-                TLS_OUT_OF_INDEXES
-            }
-        };
-        trace_call(state, "TlsAlloc", u64::from(index));
-        index
+    let index = with_current_thread(|ctx| match ctx.tls_alloc() {
+        Some(idx) => idx,
+        None => {
+            ctx.set_last_error(Win32Error::ERROR_NOT_ENOUGH_MEMORY.0);
+            TLS_OUT_OF_INDEXES
+        }
     })
-    .unwrap_or(TLS_OUT_OF_INDEXES)
+    .unwrap_or(TLS_OUT_OF_INDEXES);
+    trace_named_call("kernel32.dll", "TlsAlloc", u64::from(index));
+    index
 }
 
 extern "win64" fn win64_tls_get_value(index: u32) -> *mut u8 {
-    with_runtime(|state| {
-        let Some(ptr) = state.thread_context.tls_get_ptr(index) else {
-            state
-                .thread_context
-                .set_last_error(Win32Error::ERROR_INVALID_PARAMETER.0);
-            trace_call(state, "TlsGetValue", 0);
-            return core::ptr::null_mut();
-        };
-        state
-            .thread_context
-            .set_last_error(Win32Error::ERROR_SUCCESS.0);
-        trace_call(state, "TlsGetValue", u64::try_from(ptr.addr()).unwrap_or(0));
-        ptr
+    let ptr = with_current_thread(|ctx| match ctx.tls_get_ptr(index) {
+        Some(p) => {
+            ctx.set_last_error(Win32Error::ERROR_SUCCESS.0);
+            p
+        }
+        None => {
+            ctx.set_last_error(Win32Error::ERROR_INVALID_PARAMETER.0);
+            core::ptr::null_mut()
+        }
     })
-    .unwrap_or(core::ptr::null_mut())
+    .unwrap_or(core::ptr::null_mut());
+    trace_named_call(
+        "kernel32.dll",
+        "TlsGetValue",
+        u64::try_from(ptr.addr()).unwrap_or(0),
+    );
+    ptr
 }
 
 extern "win64" fn win64_tls_set_value(index: u32, value: *mut u8) -> i32 {
-    with_runtime(|state| {
-        let ok = if state.thread_context.tls_set_ptr(index, value) {
+    let ok = with_current_thread(|ctx| {
+        if ctx.tls_set_ptr(index, value) {
             1
         } else {
-            state
-                .thread_context
-                .set_last_error(Win32Error::ERROR_INVALID_PARAMETER.0);
+            ctx.set_last_error(Win32Error::ERROR_INVALID_PARAMETER.0);
             0
-        };
-        trace_call(state, "TlsSetValue", u64::try_from(ok).unwrap_or(0));
-        ok
+        }
     })
-    .unwrap_or(0)
+    .unwrap_or(0);
+    trace_named_call("kernel32.dll", "TlsSetValue", u64::try_from(ok).unwrap_or(0));
+    ok
 }
 
 extern "win64" fn win64_tls_free(index: u32) -> i32 {
-    with_runtime(|state| {
-        let ok = if state.thread_context.tls_free(index) {
+    let ok = with_current_thread(|ctx| {
+        if ctx.tls_free(index) {
             1
         } else {
-            state
-                .thread_context
-                .set_last_error(Win32Error::ERROR_INVALID_PARAMETER.0);
+            ctx.set_last_error(Win32Error::ERROR_INVALID_PARAMETER.0);
             0
-        };
-        trace_call(state, "TlsFree", u64::try_from(ok).unwrap_or(0));
-        ok
+        }
     })
-    .unwrap_or(0)
+    .unwrap_or(0);
+    trace_named_call("kernel32.dll", "TlsFree", u64::try_from(ok).unwrap_or(0));
+    ok
 }
 
 extern "win64" fn win64_create_event_w(
@@ -1023,75 +1241,85 @@ extern "win64" fn win64_create_event_w(
     .unwrap_or(0)
 }
 
+fn resolve_waitable_ntsync(state: &RuntimeState, handle: Handle) -> Option<NtSyncObjectId> {
+    match state.handles.get(handle)? {
+        HandleEntry::NtSyncEvent(id)
+        | HandleEntry::NtSyncMutex(id)
+        | HandleEntry::NtSyncSemaphore(id) => Some(id),
+        HandleEntry::Thread(thread_obj_id) => {
+            let cb = state.thread_manager.get(thread_obj_id)?;
+            // SAFETY: `cb` hidup di bawah referensi `ThreadManager`.
+            Some(unsafe { cb.as_ref().done_event() })
+        }
+        HandleEntry::ConsoleStream(_) | HandleEntry::File(_) => None,
+    }
+}
+
 extern "win64" fn win64_set_event(handle: u64) -> i32 {
-    with_runtime(|state| {
-        let Some(HandleEntry::NtSyncEvent(object_id)) = state.handles.get(Handle(handle)) else {
-            state
-                .thread_context
-                .set_last_error(Win32Error::ERROR_INVALID_HANDLE.0);
-            trace_call(state, "SetEvent", 0);
-            return 0;
-        };
-        let ok = if state.ntsync.set_event(object_id).is_ok() {
-            1
-        } else {
-            state
-                .thread_context
-                .set_last_error(Win32Error::ERROR_INVALID_HANDLE.0);
-            0
-        };
-        trace_call(state, "SetEvent", u64::try_from(ok).unwrap_or(0));
-        ok
+    let Some(object_id) = with_runtime(|state| match state.handles.get(Handle(handle)) {
+        Some(HandleEntry::NtSyncEvent(id)) => Some(id),
+        _ => None,
     })
-    .unwrap_or(0)
+    .flatten() else {
+        set_current_last_error(Win32Error::ERROR_INVALID_HANDLE.0);
+        trace_named_call("kernel32.dll", "SetEvent", 0);
+        return 0;
+    };
+    let ok = if LinuxNtSyncDevice::set_event_raw(object_id).is_ok() {
+        1
+    } else {
+        set_current_last_error(Win32Error::ERROR_INVALID_HANDLE.0);
+        0
+    };
+    trace_named_call("kernel32.dll", "SetEvent", u64::try_from(ok).unwrap_or(0));
+    ok
 }
 
 extern "win64" fn win64_reset_event(handle: u64) -> i32 {
-    with_runtime(|state| {
-        let Some(HandleEntry::NtSyncEvent(object_id)) = state.handles.get(Handle(handle)) else {
-            state
-                .thread_context
-                .set_last_error(Win32Error::ERROR_INVALID_HANDLE.0);
-            trace_call(state, "ResetEvent", 0);
-            return 0;
-        };
-        let ok = if state.ntsync.reset_event(object_id).is_ok() {
-            1
-        } else {
-            state
-                .thread_context
-                .set_last_error(Win32Error::ERROR_INVALID_HANDLE.0);
-            0
-        };
-        trace_call(state, "ResetEvent", u64::try_from(ok).unwrap_or(0));
-        ok
+    let Some(object_id) = with_runtime(|state| match state.handles.get(Handle(handle)) {
+        Some(HandleEntry::NtSyncEvent(id)) => Some(id),
+        _ => None,
     })
-    .unwrap_or(0)
+    .flatten() else {
+        set_current_last_error(Win32Error::ERROR_INVALID_HANDLE.0);
+        trace_named_call("kernel32.dll", "ResetEvent", 0);
+        return 0;
+    };
+    let ok = if LinuxNtSyncDevice::reset_event_raw(object_id).is_ok() {
+        1
+    } else {
+        set_current_last_error(Win32Error::ERROR_INVALID_HANDLE.0);
+        0
+    };
+    trace_named_call("kernel32.dll", "ResetEvent", u64::try_from(ok).unwrap_or(0));
+    ok
 }
 
 extern "win64" fn win64_wait_for_single_object(handle: u64, timeout_ms: u32) -> u32 {
-    with_runtime(|state| {
-        let Some(HandleEntry::NtSyncEvent(object_id)) = state.handles.get(Handle(handle)) else {
-            state
-                .thread_context
-                .set_last_error(Win32Error::ERROR_INVALID_HANDLE.0);
-            trace_call(state, "WaitForSingleObject", u64::from(WAIT_FAILED));
-            return WAIT_FAILED;
-        };
-        let outcome = match state.ntsync.wait_single(object_id, timeout_ms) {
-            Ok(NtSyncWaitOutcome::Signaled) => WAIT_OBJECT_0,
-            Ok(NtSyncWaitOutcome::TimedOut) => WAIT_TIMEOUT,
-            Err(_) => {
-                state
-                    .thread_context
-                    .set_last_error(Win32Error::ERROR_INVALID_HANDLE.0);
-                WAIT_FAILED
-            }
-        };
-        trace_call(state, "WaitForSingleObject", u64::from(outcome));
-        outcome
+    let Some((device_fd, object_id)) = with_runtime(|state| {
+        let obj = resolve_waitable_ntsync(state, Handle(handle))?;
+        Some((state.ntsync.device_fd(), obj))
     })
-    .unwrap_or(WAIT_FAILED)
+    .flatten() else {
+        set_current_last_error(Win32Error::ERROR_INVALID_HANDLE.0);
+        trace_named_call(
+            "kernel32.dll",
+            "WaitForSingleObject",
+            u64::from(WAIT_FAILED),
+        );
+        return WAIT_FAILED;
+    };
+    // Lock dilepas sebelum masuk blocking wait `/dev/ntsync` agar worker thread bebas memanggil `SetEvent`/`Release*`.
+    let outcome = match LinuxNtSyncDevice::wait_single_raw(device_fd, object_id, timeout_ms) {
+        Ok(NtSyncWaitOutcome::Signaled) => WAIT_OBJECT_0,
+        Ok(NtSyncWaitOutcome::TimedOut) => WAIT_TIMEOUT,
+        Err(_) => {
+            set_current_last_error(Win32Error::ERROR_INVALID_HANDLE.0);
+            WAIT_FAILED
+        }
+    };
+    trace_named_call("kernel32.dll", "WaitForSingleObject", u64::from(outcome));
+    outcome
 }
 
 extern "win64" fn win64_close_handle(handle: u64) -> i32 {
@@ -1368,72 +1596,62 @@ extern "win64" fn win64_get_module_file_name_w(
 // --- Wave 1A Handlers: FLS ---
 
 extern "win64" fn win64_fls_alloc(callback: FlsCallbackFn) -> u32 {
-    with_runtime(|state| {
-        let index = match state.thread_context.fls_alloc(callback) {
-            Some(idx) => idx,
-            None => {
-                state
-                    .thread_context
-                    .set_last_error(Win32Error::ERROR_NOT_ENOUGH_MEMORY.0);
-                FLS_OUT_OF_INDEXES
-            }
-        };
-        trace_call(state, "FlsAlloc", u64::from(index));
-        index
+    let index = with_current_thread(|ctx| match ctx.fls_alloc(callback) {
+        Some(idx) => idx,
+        None => {
+            ctx.set_last_error(Win32Error::ERROR_NOT_ENOUGH_MEMORY.0);
+            FLS_OUT_OF_INDEXES
+        }
     })
-    .unwrap_or(FLS_OUT_OF_INDEXES)
+    .unwrap_or(FLS_OUT_OF_INDEXES);
+    trace_named_call("kernel32.dll", "FlsAlloc", u64::from(index));
+    index
 }
 
 extern "win64" fn win64_fls_get_value(index: u32) -> *mut u8 {
-    with_runtime(|state| {
-        let Some(ptr) = state.thread_context.fls_get_value(index) else {
-            state
-                .thread_context
-                .set_last_error(Win32Error::ERROR_INVALID_PARAMETER.0);
-            trace_call(state, "FlsGetValue", 0);
-            return core::ptr::null_mut();
-        };
-        state
-            .thread_context
-            .set_last_error(Win32Error::ERROR_SUCCESS.0);
-        trace_call(state, "FlsGetValue", u64::try_from(ptr.addr()).unwrap_or(0));
-        ptr
+    let ptr = with_current_thread(|ctx| match ctx.fls_get_value(index) {
+        Some(p) => {
+            ctx.set_last_error(Win32Error::ERROR_SUCCESS.0);
+            p
+        }
+        None => {
+            ctx.set_last_error(Win32Error::ERROR_INVALID_PARAMETER.0);
+            core::ptr::null_mut()
+        }
     })
-    .unwrap_or(core::ptr::null_mut())
+    .unwrap_or(core::ptr::null_mut());
+    trace_named_call(
+        "kernel32.dll",
+        "FlsGetValue",
+        u64::try_from(ptr.addr()).unwrap_or(0),
+    );
+    ptr
 }
 
 extern "win64" fn win64_fls_set_value(index: u32, value: *mut u8) -> i32 {
-    with_runtime(|state| {
-        let ok = if state.thread_context.fls_set_value(index, value) {
+    let ok = with_current_thread(|ctx| {
+        if ctx.fls_set_value(index, value) {
             1
         } else {
-            state
-                .thread_context
-                .set_last_error(Win32Error::ERROR_INVALID_PARAMETER.0);
+            ctx.set_last_error(Win32Error::ERROR_INVALID_PARAMETER.0);
             0
-        };
-        trace_call(state, "FlsSetValue", u64::try_from(ok).unwrap_or(0));
-        ok
+        }
     })
-    .unwrap_or(0)
+    .unwrap_or(0);
+    trace_named_call("kernel32.dll", "FlsSetValue", u64::try_from(ok).unwrap_or(0));
+    ok
 }
 
 extern "win64" fn win64_fls_free(index: u32) -> i32 {
-    let taken = with_runtime(|state| match state.thread_context.take_fls_entry(index) {
-        Some(pair) => {
-            trace_call(state, "FlsFree", 1);
-            Some(pair)
-        }
+    let taken = with_current_thread(|ctx| match ctx.take_fls_entry(index) {
+        Some(pair) => Some(pair),
         None => {
-            state
-                .thread_context
-                .set_last_error(Win32Error::ERROR_INVALID_PARAMETER.0);
-            trace_call(state, "FlsFree", 0);
+            ctx.set_last_error(Win32Error::ERROR_INVALID_PARAMETER.0);
             None
         }
     })
     .flatten();
-    match taken {
+    let ok = match taken {
         Some((Some(func), value)) => {
             if !value.is_null() {
                 func(value);
@@ -1442,7 +1660,9 @@ extern "win64" fn win64_fls_free(index: u32) -> i32 {
         }
         Some((None, _)) => 1,
         None => 0,
-    }
+    };
+    trace_named_call("kernel32.dll", "FlsFree", u64::try_from(ok).unwrap_or(0));
+    ok
 }
 
 // --- Wave 1A Handlers: Waktu, ANSI & Env ---
@@ -1881,9 +2101,648 @@ pub fn handler_address(id: SymbolId) -> VirtualAddress {
         SymbolId::GetFileSizeEx => (win64_get_file_size_ex as *const ()).addr(),
         SymbolId::CreateDirectoryW => (win64_create_directory_w as *const ()).addr(),
         SymbolId::FlushFileBuffers => (win64_flush_file_buffers as *const ()).addr(),
+        SymbolId::CreateThread => (win64_create_thread as *const ()).addr(),
+        SymbolId::ExitThread => (win64_exit_thread as *const ()).addr(),
+        SymbolId::GetExitCodeThread => (win64_get_exit_code_thread as *const ()).addr(),
+        SymbolId::GetThreadId => (win64_get_thread_id as *const ()).addr(),
+        SymbolId::GetCurrentThread => (win64_get_current_thread as *const ()).addr(),
+        SymbolId::GetCurrentProcess => (win64_get_current_process as *const ()).addr(),
+        SymbolId::DuplicateHandle => (win64_duplicate_handle as *const ()).addr(),
+        SymbolId::CreateEventA => (win64_create_event_a as *const ()).addr(),
+        SymbolId::CreateMutexW => (win64_create_mutex_w as *const ()).addr(),
+        SymbolId::ReleaseMutex => (win64_release_mutex as *const ()).addr(),
+        SymbolId::CreateSemaphoreA => (win64_create_semaphore_a as *const ()).addr(),
+        SymbolId::CreateSemaphoreW => (win64_create_semaphore_w as *const ()).addr(),
+        SymbolId::ReleaseSemaphore => (win64_release_semaphore as *const ()).addr(),
+        SymbolId::WaitForMultipleObjects => (win64_wait_for_multiple_objects as *const ()).addr(),
+        SymbolId::InitializeCriticalSection => {
+            (win64_initialize_critical_section as *const ()).addr()
+        }
+        SymbolId::EnterCriticalSection => (win64_enter_critical_section as *const ()).addr(),
+        SymbolId::LeaveCriticalSection => (win64_leave_critical_section as *const ()).addr(),
+        SymbolId::DeleteCriticalSection => (win64_delete_critical_section as *const ()).addr(),
+        SymbolId::InitializeSRWLock => (win64_initialize_srw_lock as *const ()).addr(),
+        SymbolId::AcquireSRWLockExclusive => (win64_acquire_srw_lock_exclusive as *const ()).addr(),
+        SymbolId::ReleaseSRWLockExclusive => (win64_release_srw_lock_exclusive as *const ()).addr(),
+        SymbolId::AcquireSRWLockShared => (win64_acquire_srw_lock_shared as *const ()).addr(),
+        SymbolId::ReleaseSRWLockShared => (win64_release_srw_lock_shared as *const ()).addr(),
+        SymbolId::InitializeConditionVariable => {
+            (win64_initialize_condition_variable as *const ()).addr()
+        }
+        SymbolId::SleepConditionVariableSRW => {
+            (win64_sleep_condition_variable_srw as *const ()).addr()
+        }
+        SymbolId::WakeConditionVariable => (win64_wake_condition_variable as *const ()).addr(),
+        SymbolId::WakeAllConditionVariable => {
+            (win64_wake_all_condition_variable as *const ()).addr()
+        }
+        SymbolId::VirtualProtect => (win64_virtual_protect as *const ()).addr(),
+        SymbolId::VirtualQuery => (win64_virtual_query as *const ()).addr(),
         _ => 0,
     };
     VirtualAddress::new(u64::try_from(raw).unwrap_or(0))
+}
+
+// --- Wave 1B Handlers: Threading & Process ---
+
+fn snapshot_thread_callbacks(reason: DllCallReason) -> SmallVec<[PendingModuleCallback; 16]> {
+    with_runtime(|state| state.module_loader.take_thread_callbacks(reason)).unwrap_or_default()
+}
+
+extern "C" fn guest_thread_exit_hook(exit_code: u32) -> ! {
+    let detach_cbs = snapshot_thread_callbacks(DllCallReason::ThreadDetach);
+    crate::module_loader::execute_pending_callbacks(&detach_cbs);
+    let fls = with_current_thread(|ctx| ctx.take_all_fls_destructors());
+    if let Some((callbacks, count)) = fls {
+        for (cb, val) in callbacks.into_iter().take(count) {
+            if let Some(func) = cb {
+                func(val);
+            }
+        }
+    }
+    // SAFETY: `GS` menunjuk `HostTebPage` milik thread aktif bila ada.
+    let ctx_ptr_opt = unsafe { ThreadContext::current_thread_context() };
+    let cb_raw = ctx_ptr_opt
+        .map(|ctx_ptr| {
+            // SAFETY: `ctx_ptr` eksklusif dimiliki thread aktif ini.
+            unsafe { (*ctx_ptr).control_block_ptr() }
+        })
+        .unwrap_or(core::ptr::null_mut());
+
+    if let Some(cb) = NonNull::new(cb_raw.cast::<ThreadControlBlock>()) {
+        // SAFETY: `cb` tetap hidup di bawah referensi thread + `ThreadManager`.
+        let done_event = unsafe {
+            cb.as_ref().mark_exited(exit_code);
+            cb.as_ref().done_event()
+        };
+        let _ = LinuxNtSyncDevice::set_event_raw(done_event);
+        // SAFETY: Melepas referensi milik thread tanpa me-`munmap` stack yang masih dipakai.
+        unsafe { ThreadControlBlock::release_raw(cb, false) };
+        if let Some(ctx_ptr) = ctx_ptr_opt {
+            // SAFETY: Child `ThreadContext` dialokasikan via `MmapAllocator` di `spawn_guest_thread`.
+            unsafe {
+                (*ctx_ptr).clear_host_context_ptr();
+                (*ctx_ptr).reset_gs();
+                core::ptr::drop_in_place(ctx_ptr);
+                let allocator = MmapAllocator::new();
+                if let Ok(layout) = Layout::new::<ThreadContext>().align_to(16) {
+                    allocator.dealloc(ctx_ptr.cast::<u8>(), layout);
+                }
+            }
+        }
+        sys_exit_thread(0);
+    }
+
+    // Jika main thread memanggil `ExitThread`, akhiri proses dengan rapi.
+    win64_exit_process(exit_code);
+}
+
+extern "win64" fn win64_create_thread(
+    _attrs: *mut u8,
+    stack_size: u64,
+    start_address: Option<GuestThreadStart>,
+    parameter: *mut u8,
+    _creation_flags: u32,
+    thread_id_out: *mut u32,
+) -> u64 {
+    let Some(start_routine) = start_address else {
+        set_current_last_error(Win32Error::ERROR_INVALID_PARAMETER.0);
+        trace_named_call("kernel32.dll", "CreateThread", 0);
+        return 0;
+    };
+    let setup = with_runtime(|state| {
+        let peb_base = state.thread_context.peb_image_base();
+        let tls_templates = state.module_loader.snapshot_tls_templates();
+        let obj_id = state.thread_manager.allocate_id();
+        let done_event = state
+            .ntsync
+            .create_event(EventResetMode::Manual, InitialEventState::Nonsignaled)
+            .ok()?;
+        Some((peb_base, tls_templates, obj_id, done_event))
+    })
+    .flatten();
+    let Some((peb_base, tls_templates, obj_id, done_event)) = setup else {
+        set_current_last_error(Win32Error::ERROR_NOT_ENOUGH_MEMORY.0);
+        trace_named_call("kernel32.dll", "CreateThread", 0);
+        return 0;
+    };
+
+    let req_stack = usize::try_from(stack_size).unwrap_or(0);
+    let spawned = spawn_guest_thread(
+        obj_id,
+        done_event,
+        peb_base,
+        tls_templates,
+        req_stack,
+        start_routine,
+        parameter,
+        snapshot_thread_callbacks,
+        guest_thread_exit_hook,
+    );
+    let (cb, tid) = match spawned {
+        Ok(pair) => pair,
+        Err(_) => {
+            let _ = with_runtime(|state| state.ntsync.close_object(done_event));
+            set_current_last_error(Win32Error::ERROR_NOT_ENOUGH_MEMORY.0);
+            trace_named_call("kernel32.dll", "CreateThread", 0);
+            return 0;
+        }
+    };
+    let handle = with_runtime(|state| {
+        state.thread_manager.register(cb);
+        state.handles.insert(HandleEntry::Thread(obj_id))
+    })
+    .flatten();
+    let Some(handle) = handle else {
+        set_current_last_error(Win32Error::ERROR_NOT_ENOUGH_MEMORY.0);
+        trace_named_call("kernel32.dll", "CreateThread", 0);
+        return 0;
+    };
+    if !thread_id_out.is_null() {
+        // SAFETY: Pemanggil Win64 menjamin `thread_id_out` writable bila non-null.
+        unsafe { thread_id_out.write(tid.0) };
+    }
+    trace_named_call("kernel32.dll", "CreateThread", handle.0);
+    handle.0
+}
+
+extern "win64" fn win64_exit_thread(exit_code: u32) -> ! {
+    trace_named_call("kernel32.dll", "ExitThread", u64::from(exit_code));
+    guest_thread_exit_hook(exit_code);
+}
+
+extern "win64" fn win64_get_exit_code_thread(handle: u64, out_code: *mut u32) -> i32 {
+    if out_code.is_null() {
+        set_current_last_error(Win32Error::ERROR_INVALID_PARAMETER.0);
+        return 0;
+    }
+    let code = with_runtime(|state| {
+        let Some(HandleEntry::Thread(obj_id)) = state.handles.get(Handle(handle)) else {
+            return None;
+        };
+        let cb = state.thread_manager.get(obj_id)?;
+        // SAFETY: `cb` hidup di bawah referensi `ThreadManager`.
+        Some(unsafe { cb.as_ref().exit_code() })
+    })
+    .flatten();
+    let Some(code) = code else {
+        set_current_last_error(Win32Error::ERROR_INVALID_HANDLE.0);
+        trace_named_call("kernel32.dll", "GetExitCodeThread", 0);
+        return 0;
+    };
+    // SAFETY: `out_code` sudah dicek non-null.
+    unsafe { out_code.write(code) };
+    trace_named_call("kernel32.dll", "GetExitCodeThread", u64::from(code));
+    1
+}
+
+extern "win64" fn win64_get_thread_id(handle: u64) -> u32 {
+    if handle == CURRENT_THREAD_PSEUDO_HANDLE {
+        let tid = sys_gettid();
+        trace_named_call("kernel32.dll", "GetThreadId", u64::from(tid));
+        return tid;
+    }
+    let tid = with_runtime(|state| {
+        let Some(HandleEntry::Thread(obj_id)) = state.handles.get(Handle(handle)) else {
+            return None;
+        };
+        let cb = state.thread_manager.get(obj_id)?;
+        // SAFETY: `cb` hidup di bawah referensi `ThreadManager`.
+        Some(unsafe { cb.as_ref().thread_id().0 })
+    })
+    .flatten()
+    .unwrap_or(0);
+    if tid == 0 {
+        set_current_last_error(Win32Error::ERROR_INVALID_HANDLE.0);
+    }
+    trace_named_call("kernel32.dll", "GetThreadId", u64::from(tid));
+    tid
+}
+
+extern "win64" fn win64_get_current_thread() -> u64 {
+    trace_named_call(
+        "kernel32.dll",
+        "GetCurrentThread",
+        CURRENT_THREAD_PSEUDO_HANDLE,
+    );
+    CURRENT_THREAD_PSEUDO_HANDLE
+}
+
+extern "win64" fn win64_get_current_process() -> u64 {
+    trace_named_call("kernel32.dll", "GetCurrentProcess", Handle::CURRENT_PROCESS.0);
+    Handle::CURRENT_PROCESS.0
+}
+
+fn duplicate_handle_inner(state: &mut RuntimeState, source: Handle) -> Option<Handle> {
+    if source == Handle::CURRENT_PROCESS
+        || source.0 == CURRENT_THREAD_PSEUDO_HANDLE
+        || HandleTable::is_pseudo_console_handle(source).is_some()
+    {
+        return Some(source);
+    }
+    let entry = state.handles.get(source)?;
+    let duplicated = match entry {
+        HandleEntry::ConsoleStream(kind) => HandleEntry::ConsoleStream(kind),
+        HandleEntry::NtSyncEvent(id) => {
+            let new_fd = sys_dup(FileDescriptor::from_raw(i32::try_from(id.0).ok()?)).ok()?;
+            HandleEntry::NtSyncEvent(NtSyncObjectId(u32::try_from(new_fd.as_raw()).ok()?))
+        }
+        HandleEntry::NtSyncMutex(id) => {
+            let new_fd = sys_dup(FileDescriptor::from_raw(i32::try_from(id.0).ok()?)).ok()?;
+            HandleEntry::NtSyncMutex(NtSyncObjectId(u32::try_from(new_fd.as_raw()).ok()?))
+        }
+        HandleEntry::NtSyncSemaphore(id) => {
+            let new_fd = sys_dup(FileDescriptor::from_raw(i32::try_from(id.0).ok()?)).ok()?;
+            HandleEntry::NtSyncSemaphore(NtSyncObjectId(u32::try_from(new_fd.as_raw()).ok()?))
+        }
+        HandleEntry::File(raw_fd) => {
+            let new_fd = sys_dup(FileDescriptor::from_raw(raw_fd.0)).ok()?;
+            HandleEntry::File(FileDescriptorRaw(new_fd.as_raw()))
+        }
+        HandleEntry::Thread(obj_id) => {
+            let cb = state.thread_manager.get(obj_id)?;
+            // SAFETY: `cb` hidup di bawah referensi `ThreadManager`.
+            unsafe { cb.as_ref().retain() };
+            HandleEntry::Thread(obj_id)
+        }
+    };
+    state.handles.insert(duplicated)
+}
+
+extern "win64" fn win64_duplicate_handle(
+    _source_process: u64,
+    source_handle: u64,
+    _target_process: u64,
+    target_handle_out: *mut u64,
+    _desired_access: u32,
+    _inherit_handle: i32,
+    _options: u32,
+) -> i32 {
+    if target_handle_out.is_null() {
+        set_current_last_error(Win32Error::ERROR_INVALID_PARAMETER.0);
+        trace_named_call("kernel32.dll", "DuplicateHandle", 0);
+        return 0;
+    }
+    let Some(new_handle) =
+        with_runtime(|state| duplicate_handle_inner(state, Handle(source_handle))).flatten()
+    else {
+        set_current_last_error(Win32Error::ERROR_INVALID_HANDLE.0);
+        trace_named_call("kernel32.dll", "DuplicateHandle", 0);
+        return 0;
+    };
+    // SAFETY: `target_handle_out` sudah dicek non-null.
+    unsafe { target_handle_out.write(new_handle.0) };
+    trace_named_call("kernel32.dll", "DuplicateHandle", new_handle.0);
+    1
+}
+
+// --- Wave 1B Handlers: NTSync Lengkap & ANSI ---
+
+extern "win64" fn win64_create_event_a(
+    _attrs: *mut u8,
+    manual_reset: i32,
+    initial_state: i32,
+    _name: *const u8,
+) -> u64 {
+    let reset_mode = EventResetMode::from_win32_flag(manual_reset);
+    let init_state = InitialEventState::from_win32_flag(initial_state);
+    let handle = with_runtime(|state| {
+        let object_id = state.ntsync.create_event(reset_mode, init_state).ok()?;
+        match state.handles.insert(HandleEntry::NtSyncEvent(object_id)) {
+            Some(h) => Some(h),
+            None => {
+                let _ = state.ntsync.close_object(object_id);
+                None
+            }
+        }
+    })
+    .flatten();
+    let raw = match handle {
+        Some(h) => h.0,
+        None => {
+            set_current_last_error(Win32Error::ERROR_NOT_ENOUGH_MEMORY.0);
+            0
+        }
+    };
+    trace_named_call("kernel32.dll", "CreateEventA", raw);
+    raw
+}
+
+extern "win64" fn win64_create_mutex_w(
+    _attrs: *mut u8,
+    initial_owner: i32,
+    _name: *const u16,
+) -> u64 {
+    let owner = if initial_owner != 0 {
+        Some(ThreadId(sys_gettid()))
+    } else {
+        None
+    };
+    let handle = with_runtime(|state| {
+        let object_id = state.ntsync.create_mutex(owner).ok()?;
+        match state.handles.insert(HandleEntry::NtSyncMutex(object_id)) {
+            Some(h) => Some(h),
+            None => {
+                let _ = state.ntsync.close_object(object_id);
+                None
+            }
+        }
+    })
+    .flatten();
+    let raw = match handle {
+        Some(h) => h.0,
+        None => {
+            set_current_last_error(Win32Error::ERROR_NOT_ENOUGH_MEMORY.0);
+            0
+        }
+    };
+    trace_named_call("kernel32.dll", "CreateMutexW", raw);
+    raw
+}
+
+extern "win64" fn win64_release_mutex(handle: u64) -> i32 {
+    let Some(object_id) = with_runtime(|state| match state.handles.get(Handle(handle)) {
+        Some(HandleEntry::NtSyncMutex(id)) => Some(id),
+        _ => None,
+    })
+    .flatten() else {
+        set_current_last_error(Win32Error::ERROR_INVALID_HANDLE.0);
+        trace_named_call("kernel32.dll", "ReleaseMutex", 0);
+        return 0;
+    };
+    let ok = match LinuxNtSyncDevice::release_mutex_raw(object_id, ThreadId(sys_gettid())) {
+        Ok(_) => 1,
+        Err(NtSyncError::NotOwner) => {
+            set_current_last_error(ERROR_NOT_OWNER);
+            0
+        }
+        Err(_) => {
+            set_current_last_error(Win32Error::ERROR_INVALID_HANDLE.0);
+            0
+        }
+    };
+    trace_named_call("kernel32.dll", "ReleaseMutex", u64::try_from(ok).unwrap_or(0));
+    ok
+}
+
+fn create_semaphore_common(initial_count: i32, max_count: i32, api_name: &str) -> u64 {
+    if initial_count < 0 || max_count <= 0 || initial_count > max_count {
+        set_current_last_error(Win32Error::ERROR_INVALID_PARAMETER.0);
+        trace_named_call("kernel32.dll", api_name, 0);
+        return 0;
+    }
+    let (Ok(init_u32), Ok(max_u32)) = (u32::try_from(initial_count), u32::try_from(max_count))
+    else {
+        set_current_last_error(Win32Error::ERROR_INVALID_PARAMETER.0);
+        trace_named_call("kernel32.dll", api_name, 0);
+        return 0;
+    };
+    let handle = with_runtime(|state| {
+        let object_id = state.ntsync.create_semaphore(init_u32, max_u32).ok()?;
+        match state
+            .handles
+            .insert(HandleEntry::NtSyncSemaphore(object_id))
+        {
+            Some(h) => Some(h),
+            None => {
+                let _ = state.ntsync.close_object(object_id);
+                None
+            }
+        }
+    })
+    .flatten();
+    let raw = match handle {
+        Some(h) => h.0,
+        None => {
+            set_current_last_error(Win32Error::ERROR_NOT_ENOUGH_MEMORY.0);
+            0
+        }
+    };
+    trace_named_call("kernel32.dll", api_name, raw);
+    raw
+}
+
+extern "win64" fn win64_create_semaphore_a(
+    _attrs: *mut u8,
+    initial_count: i32,
+    max_count: i32,
+    _name: *const u8,
+) -> u64 {
+    create_semaphore_common(initial_count, max_count, "CreateSemaphoreA")
+}
+
+extern "win64" fn win64_create_semaphore_w(
+    _attrs: *mut u8,
+    initial_count: i32,
+    max_count: i32,
+    _name: *const u16,
+) -> u64 {
+    create_semaphore_common(initial_count, max_count, "CreateSemaphoreW")
+}
+
+extern "win64" fn win64_release_semaphore(
+    handle: u64,
+    release_count: i32,
+    previous_count_out: *mut i32,
+) -> i32 {
+    if release_count <= 0 {
+        set_current_last_error(Win32Error::ERROR_INVALID_PARAMETER.0);
+        trace_named_call("kernel32.dll", "ReleaseSemaphore", 0);
+        return 0;
+    }
+    let Ok(rel_u32) = u32::try_from(release_count) else {
+        set_current_last_error(Win32Error::ERROR_INVALID_PARAMETER.0);
+        trace_named_call("kernel32.dll", "ReleaseSemaphore", 0);
+        return 0;
+    };
+    let Some(object_id) = with_runtime(|state| match state.handles.get(Handle(handle)) {
+        Some(HandleEntry::NtSyncSemaphore(id)) => Some(id),
+        _ => None,
+    })
+    .flatten() else {
+        set_current_last_error(Win32Error::ERROR_INVALID_HANDLE.0);
+        trace_named_call("kernel32.dll", "ReleaseSemaphore", 0);
+        return 0;
+    };
+    let ok = match LinuxNtSyncDevice::release_semaphore_raw(object_id, rel_u32) {
+        Ok(prev) => {
+            if !previous_count_out.is_null() {
+                // SAFETY: Pemanggil Win64 menjamin `previous_count_out` writable bila non-null.
+                unsafe { previous_count_out.write(i32::try_from(prev).unwrap_or(i32::MAX)) };
+            }
+            1
+        }
+        Err(NtSyncError::MaxCountExceeded) => {
+            set_current_last_error(ERROR_TOO_MANY_POSTS);
+            0
+        }
+        Err(_) => {
+            set_current_last_error(Win32Error::ERROR_INVALID_HANDLE.0);
+            0
+        }
+    };
+    trace_named_call(
+        "kernel32.dll",
+        "ReleaseSemaphore",
+        u64::try_from(ok).unwrap_or(0),
+    );
+    ok
+}
+
+extern "win64" fn win64_wait_for_multiple_objects(
+    count: u32,
+    handles_ptr: *const u64,
+    wait_all: i32,
+    timeout_ms: u32,
+) -> u32 {
+    let Ok(count_usize) = usize::try_from(count) else {
+        set_current_last_error(Win32Error::ERROR_INVALID_PARAMETER.0);
+        return WAIT_FAILED;
+    };
+    if count_usize == 0 || count_usize > MAXIMUM_WAIT_OBJECTS || handles_ptr.is_null() {
+        set_current_last_error(Win32Error::ERROR_INVALID_PARAMETER.0);
+        trace_named_call(
+            "kernel32.dll",
+            "WaitForMultipleObjects",
+            u64::from(WAIT_FAILED),
+        );
+        return WAIT_FAILED;
+    }
+    // SAFETY: Pemanggil Win64 menjamin `handles_ptr` memuat `count` elemen `HANDLE` valid.
+    let raw_handles = unsafe { core::slice::from_raw_parts(handles_ptr, count_usize) };
+    let mode = WaitMode::from_win32_flag(wait_all);
+    let extracted = with_runtime(|state| {
+        let mut ids: SmallVec<[NtSyncObjectId; 64]> = SmallVec::new();
+        for &raw in raw_handles {
+            let obj_id = resolve_waitable_ntsync(state, Handle(raw))?;
+            ids.push(obj_id);
+        }
+        Some((state.ntsync.device_fd(), ids))
+    })
+    .flatten();
+    let Some((device_fd, ids)) = extracted else {
+        set_current_last_error(Win32Error::ERROR_INVALID_HANDLE.0);
+        trace_named_call(
+            "kernel32.dll",
+            "WaitForMultipleObjects",
+            u64::from(WAIT_FAILED),
+        );
+        return WAIT_FAILED;
+    };
+    // Lock sudah dilepas sebelum masuk blocking wait `/dev/ntsync`.
+    let outcome = match LinuxNtSyncDevice::wait_multiple_raw(device_fd, &ids, mode, timeout_ms) {
+        Ok(NtSyncWaitMultipleOutcome::Signaled(idx)) => WAIT_OBJECT_0.saturating_add(idx),
+        Ok(NtSyncWaitMultipleOutcome::TimedOut) => WAIT_TIMEOUT,
+        Err(_) => {
+            set_current_last_error(Win32Error::ERROR_INVALID_HANDLE.0);
+            WAIT_FAILED
+        }
+    };
+    trace_named_call(
+        "kernel32.dll",
+        "WaitForMultipleObjects",
+        u64::from(outcome),
+    );
+    outcome
+}
+
+// --- Wave 1B Handlers: Primitif Futex (`CriticalSection`, `SRWLock`, `ConditionVariable`) ---
+
+extern "win64" fn win64_initialize_critical_section(cs: *mut CriticalSectionLayout) {
+    // SAFETY: Pemanggil Win64 menjamin `cs` valid 40 byte.
+    unsafe { CriticalSectionLayout::initialize(cs) };
+    trace_named_call("kernel32.dll", "InitializeCriticalSection", 0);
+}
+
+extern "win64" fn win64_enter_critical_section(cs: *mut CriticalSectionLayout) {
+    // SAFETY: Pemanggil Win64 menjamin `cs` menunjuk `CRITICAL_SECTION` aktif.
+    unsafe { CriticalSectionLayout::enter(cs) };
+    trace_named_call("kernel32.dll", "EnterCriticalSection", 0);
+}
+
+extern "win64" fn win64_leave_critical_section(cs: *mut CriticalSectionLayout) {
+    // SAFETY: Pemanggil Win64 menjamin `cs` menunjuk `CRITICAL_SECTION` aktif.
+    unsafe { CriticalSectionLayout::leave(cs) };
+    trace_named_call("kernel32.dll", "LeaveCriticalSection", 0);
+}
+
+extern "win64" fn win64_delete_critical_section(cs: *mut CriticalSectionLayout) {
+    // SAFETY: Pemanggil Win64 menjamin tidak ada thread lain mengakses `cs`.
+    unsafe { CriticalSectionLayout::delete(cs) };
+    trace_named_call("kernel32.dll", "DeleteCriticalSection", 0);
+}
+
+extern "win64" fn win64_initialize_srw_lock(srw: *mut SrwLockLayout) {
+    // SAFETY: Pemanggil Win64 menjamin `srw` valid 8 byte.
+    unsafe { SrwLockLayout::initialize(srw) };
+    trace_named_call("kernel32.dll", "InitializeSRWLock", 0);
+}
+
+extern "win64" fn win64_acquire_srw_lock_exclusive(srw: *mut SrwLockLayout) {
+    // SAFETY: Pemanggil Win64 menjamin `srw` menunjuk `SRWLOCK` aktif.
+    unsafe { SrwLockLayout::acquire_exclusive(srw) };
+    trace_named_call("kernel32.dll", "AcquireSRWLockExclusive", 0);
+}
+
+extern "win64" fn win64_release_srw_lock_exclusive(srw: *mut SrwLockLayout) {
+    // SAFETY: Pemanggil Win64 menjamin `srw` sedang dikunci eksklusif.
+    unsafe { SrwLockLayout::release_exclusive(srw) };
+    trace_named_call("kernel32.dll", "ReleaseSRWLockExclusive", 0);
+}
+
+extern "win64" fn win64_acquire_srw_lock_shared(srw: *mut SrwLockLayout) {
+    // SAFETY: Pemanggil Win64 menjamin `srw` menunjuk `SRWLOCK` aktif.
+    unsafe { SrwLockLayout::acquire_shared(srw) };
+    trace_named_call("kernel32.dll", "AcquireSRWLockShared", 0);
+}
+
+extern "win64" fn win64_release_srw_lock_shared(srw: *mut SrwLockLayout) {
+    // SAFETY: Pemanggil Win64 menjamin `srw` sedang dikunci shared.
+    unsafe { SrwLockLayout::release_shared(srw) };
+    trace_named_call("kernel32.dll", "ReleaseSRWLockShared", 0);
+}
+
+extern "win64" fn win64_initialize_condition_variable(cv: *mut ConditionVariableLayout) {
+    // SAFETY: Pemanggil Win64 menjamin `cv` valid 8 byte.
+    unsafe { ConditionVariableLayout::initialize(cv) };
+    trace_named_call("kernel32.dll", "InitializeConditionVariable", 0);
+}
+
+extern "win64" fn win64_sleep_condition_variable_srw(
+    cv: *mut ConditionVariableLayout,
+    srw: *mut SrwLockLayout,
+    timeout_ms: u32,
+    flags: u32,
+) -> i32 {
+    let mode = if (flags & CONDITION_VARIABLE_LOCKMODE_SHARED) != 0 {
+        LockMode::Shared
+    } else {
+        LockMode::Exclusive
+    };
+    // SAFETY: Pemanggil Win64 menjamin `cv` dan `srw` aktif serta `srw` sedang dipegang sesuai `mode`.
+    let woken = unsafe { ConditionVariableLayout::sleep_srw(cv, srw, timeout_ms, mode) };
+    if !woken {
+        set_current_last_error(ERROR_TIMEOUT);
+    }
+    let ok = i32::from(woken);
+    trace_named_call(
+        "kernel32.dll",
+        "SleepConditionVariableSRW",
+        u64::try_from(ok).unwrap_or(0),
+    );
+    ok
+}
+
+extern "win64" fn win64_wake_condition_variable(cv: *mut ConditionVariableLayout) {
+    // SAFETY: Pemanggil Win64 menjamin `cv` menunjuk `CONDITION_VARIABLE` aktif.
+    unsafe { ConditionVariableLayout::wake_one(cv) };
+    trace_named_call("kernel32.dll", "WakeConditionVariable", 0);
+}
+
+extern "win64" fn win64_wake_all_condition_variable(cv: *mut ConditionVariableLayout) {
+    // SAFETY: Pemanggil Win64 menjamin `cv` menunjuk `CONDITION_VARIABLE` aktif.
+    unsafe { ConditionVariableLayout::wake_all(cv) };
+    trace_named_call("kernel32.dll", "WakeAllConditionVariable", 0);
 }
 
 #[cfg(test)]
@@ -2002,5 +2861,122 @@ mod tests {
             )),
             Err(Errno(9))
         );
+    }
+
+    #[test]
+    fn win64_api_handler_address_covers_all_ninety_eight_wave_one_b_symbols_uniquely() {
+        extern crate alloc;
+        let mut seen = alloc::vec::Vec::new();
+        for entry in windows_runtime::symbol_registry::WAVE_ONE_B_SYMBOLS {
+            let addr = handler_address(entry.id);
+            assert_ne!(addr.as_u64(), 0, "zero handler for {}", entry.name);
+            assert!(!seen.contains(&addr), "duplicate handler for {}", entry.name);
+            seen.push(addr);
+        }
+        assert_eq!(seen.len(), 98);
+    }
+
+    #[test]
+    fn win64_api_virtual_alloc_protect_query_decommit_release_round_trip() {
+        let ntsync = match LinuxNtSyncDevice::open() {
+            Ok(dev) => dev,
+            Err(err) => panic!("expected /dev/ntsync: {err:?}"),
+        };
+        let thread_context =
+            match ThreadContext::allocate(0x1_4000_0000, 0x7FFF_1000, 0x7FFF_0000) {
+                Ok(ctx) => ctx,
+                Err(err) => panic!("expected thread context: {err:?}"),
+            };
+        let trap_table = match TrapTable::build(SmallVec::new(), common_trap_stub_address()) {
+            Ok(table) => table,
+            Err(err) => panic!("expected empty trap table: {err:?}"),
+        };
+        let loader = ModuleLoader::new(HostFilesystem::new(b"/tmp"), common_trap_stub_address());
+        let mut state = RuntimeState::new(
+            ntsync,
+            thread_context,
+            trap_table,
+            loader,
+            SymbolTraceMode::Disabled,
+        );
+
+        let base = virtual_alloc_inner(
+            &mut state,
+            core::ptr::null_mut(),
+            0x4000,
+            MEM_RESERVE,
+            PAGE_READWRITE,
+        );
+        assert!(!base.is_null());
+        let base_u64 = u64::try_from(base.addr()).unwrap_or(0);
+        assert_eq!(state.virtual_memory.query(base_u64).state, MEM_RESERVE);
+
+        let committed = virtual_alloc_inner(&mut state, base, 0x1000, MEM_COMMIT, PAGE_READWRITE);
+        assert_eq!(committed, base);
+        let mut old_prot = 0u32;
+        assert_eq!(
+            virtual_protect_inner(
+                &mut state,
+                base,
+                0x1000,
+                PAGE_READONLY,
+                core::ptr::from_mut(&mut old_prot)
+            ),
+            1
+        );
+        assert_eq!(old_prot, PAGE_READWRITE);
+        assert_eq!(state.virtual_memory.query(base_u64).protect, PAGE_READONLY);
+        assert_eq!(virtual_free_inner(&mut state, base, 0x1000, MEM_DECOMMIT), 1);
+        assert_eq!(state.virtual_memory.query(base_u64).state, MEM_RESERVE);
+        assert_eq!(virtual_free_inner(&mut state, base, 0x1000, MEM_RELEASE), 0);
+        assert_eq!(virtual_free_inner(&mut state, base, 0, MEM_RELEASE), 1);
+    }
+
+    #[test]
+    fn win64_api_duplicate_handle_for_event_has_independent_lifetime() {
+        let ntsync = match LinuxNtSyncDevice::open() {
+            Ok(dev) => dev,
+            Err(err) => panic!("expected /dev/ntsync: {err:?}"),
+        };
+        let thread_context =
+            match ThreadContext::allocate(0x1_4000_0000, 0x7FFF_1000, 0x7FFF_0000) {
+                Ok(ctx) => ctx,
+                Err(err) => panic!("expected thread context: {err:?}"),
+            };
+        let trap_table = match TrapTable::build(SmallVec::new(), common_trap_stub_address()) {
+            Ok(table) => table,
+            Err(err) => panic!("expected empty trap table: {err:?}"),
+        };
+        let loader = ModuleLoader::new(HostFilesystem::new(b"/tmp"), common_trap_stub_address());
+        let mut state = RuntimeState::new(
+            ntsync,
+            thread_context,
+            trap_table,
+            loader,
+            SymbolTraceMode::Disabled,
+        );
+
+        let Ok(ev_id) = state
+            .ntsync
+            .create_event(EventResetMode::Manual, InitialEventState::Signaled)
+        else {
+            panic!("expected event");
+        };
+        let Some(h1) = state.handles.insert(HandleEntry::NtSyncEvent(ev_id)) else {
+            panic!("expected handle");
+        };
+        let Some(h2) = duplicate_handle_inner(&mut state, h1) else {
+            panic!("expected duplicated handle");
+        };
+        assert_ne!(h1, h2);
+        assert_eq!(state.close_handle_inner(h1), 1);
+        let Some(HandleEntry::NtSyncEvent(dup_id)) = state.handles.get(h2) else {
+            panic!("expected dup event still live");
+        };
+        assert_eq!(
+            LinuxNtSyncDevice::wait_single_raw(state.ntsync.device_fd(), dup_id, 0),
+            Ok(NtSyncWaitOutcome::Signaled)
+        );
+        assert_eq!(state.close_handle_inner(h2), 1);
     }
 }
