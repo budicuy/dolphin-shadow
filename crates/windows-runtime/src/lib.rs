@@ -3,6 +3,7 @@
 
 #![no_std]
 
+pub mod crt_helpers;
 pub mod diagnostics;
 pub mod handle_table;
 pub mod module_table;
@@ -10,10 +11,16 @@ pub mod nt_types;
 pub mod ntsync;
 pub mod path;
 pub mod symbol_registry;
+pub mod trace_filter;
 pub mod unicode;
 pub mod unwind;
 pub mod virtual_memory;
 
+pub use crt_helpers::{
+    WCTYPE_ALPHA, WCTYPE_BLANK, WCTYPE_CONTROL, WCTYPE_DIGIT, WCTYPE_HEX, WCTYPE_LOWER,
+    WCTYPE_PUNCT, WCTYPE_SPACE, WCTYPE_UPPER, ascii_to_lower_u16, ascii_to_upper_u16,
+    is_wctype_match, ldexp_f64, parse_u64_base,
+};
 pub use diagnostics::{format_inspect_report, format_missing_symbol, format_symbol_call};
 pub use handle_table::{ConsoleStreamKind, HandleEntry, HandleTable};
 pub use module_table::{
@@ -32,12 +39,14 @@ pub use ntsync::{
 pub use path::{PathError, RelativePathSegments, translate_windows_path};
 pub use symbol_registry::{
     AuditedSymbol, ImportAuditReport, SymbolEntry, SymbolId, SymbolRegistry, SymbolStatus,
-    WAVE_ONE_A_SYMBOLS, WAVE_ONE_B_SYMBOLS, WAVE_ONE_C_SYMBOLS,
+    WAVE_ONE_A_SYMBOLS, WAVE_ONE_B_SYMBOLS, WAVE_ONE_C_SYMBOLS, WAVE_TWO_A_SYMBOLS,
 };
+pub use trace_filter::TraceFilter;
 pub use unicode::{utf8_to_utf16le, utf16le_to_utf8};
 pub use unwind::{
-    MAX_UNWIND_CHAIN_DEPTH, UNW_FLAG_CHAININFO, UnwindCode, UnwindError, UnwindInfoHeader,
-    UnwindOp, X64ContextSubset, parse_unwind_header, unwind_frame, unwind_frame_at_offset,
+    CONTEXT_FULL, MAX_UNWIND_CHAIN_DEPTH, UNW_FLAG_CHAININFO, UnwindCode, UnwindError,
+    UnwindInfoHeader, UnwindOp, X64Context, parse_unwind_header, unwind_frame,
+    unwind_frame_at_offset,
 };
 pub use virtual_memory::{
     MEM_PRIVATE, MemoryBasicInformation, RegionEntry, VIRTUAL_PAGE_SIZE, VirtualMemoryError,

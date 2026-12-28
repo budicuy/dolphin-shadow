@@ -143,52 +143,198 @@ pub enum UnwindOp {
     Unknown(u8),
 }
 
-/// X64ContextSubset - Snapshot register integer x64 ramping untuk unwind & VEH Wave 1C (144 byte).
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct X64ContextSubset {
-    /// Register `rax` (indeks 0).
+/// Flag `ContextFlags`: seluruh register integer, kontrol, dan floating-point XMM (`CONTEXT_FULL`).
+pub const CONTEXT_FULL: u32 = 0x0010_000B;
+
+/// X64Context - Layout penuh Windows x64 `CONTEXT` (1232 byte, alignment 16 byte).
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct X64Context {
+    /// Home parameter `P1Home..P6Home` (`0x000..0x030`).
+    pub p_home: [u64; 6],
+    /// Bitmask validitas register (`0x030`).
+    pub context_flags: u32,
+    /// Register kontrol SSE `MxCsr` (`0x034`).
+    pub mx_csr: u32,
+    /// Segmen `CS` (`0x038`).
+    pub seg_cs: u16,
+    /// Segmen `DS` (`0x03A`).
+    pub seg_ds: u16,
+    /// Segmen `ES` (`0x03C`).
+    pub seg_es: u16,
+    /// Segmen `FS` (`0x03E`).
+    pub seg_fs: u16,
+    /// Segmen `GS` (`0x040`).
+    pub seg_gs: u16,
+    /// Segmen `SS` (`0x042`).
+    pub seg_ss: u16,
+    /// Register flag `EFlags` (`0x044`).
+    pub eflags: u32,
+    /// Register debug `Dr0..Dr3`, `Dr6`, `Dr7` (`0x048..0x078`).
+    pub dr: [u64; 6],
+    /// Register `rax` (`0x078`, indeks 0).
     pub rax: u64,
-    /// Register `rcx` (indeks 1).
+    /// Register `rcx` (`0x080`, indeks 1).
     pub rcx: u64,
-    /// Register `rdx` (indeks 2).
+    /// Register `rdx` (`0x088`, indeks 2).
     pub rdx: u64,
-    /// Register `rbx` (indeks 3).
+    /// Register `rbx` (`0x090`, indeks 3).
     pub rbx: u64,
-    /// Register `rsp` (indeks 4).
+    /// Register `rsp` (`0x098`, indeks 4).
     pub rsp: u64,
-    /// Register `rbp` (indeks 5).
+    /// Register `rbp` (`0x0A0`, indeks 5).
     pub rbp: u64,
-    /// Register `rsi` (indeks 6).
+    /// Register `rsi` (`0x0A8`, indeks 6).
     pub rsi: u64,
-    /// Register `rdi` (indeks 7).
+    /// Register `rdi` (`0x0B0`, indeks 7).
     pub rdi: u64,
-    /// Register `r8` (indeks 8).
+    /// Register `r8` (`0x0B8`, indeks 8).
     pub r8: u64,
-    /// Register `r9` (indeks 9).
+    /// Register `r9` (`0x0C0`, indeks 9).
     pub r9: u64,
-    /// Register `r10` (indeks 10).
+    /// Register `r10` (`0x0C8`, indeks 10).
     pub r10: u64,
-    /// Register `r11` (indeks 11).
+    /// Register `r11` (`0x0D0`, indeks 11).
     pub r11: u64,
-    /// Register `r12` (indeks 12).
+    /// Register `r12` (`0x0D8`, indeks 12).
     pub r12: u64,
-    /// Register `r13` (indeks 13).
+    /// Register `r13` (`0x0E0`, indeks 13).
     pub r13: u64,
-    /// Register `r14` (indeks 14).
+    /// Register `r14` (`0x0E8`, indeks 14).
     pub r14: u64,
-    /// Register `r15` (indeks 15).
+    /// Register `r15` (`0x0F0`, indeks 15).
     pub r15: u64,
-    /// Instruction pointer `rip`.
+    /// Instruction pointer `rip` (`0x0F8`).
     pub rip: u64,
-    /// Register flag `eflags`.
-    pub eflags: u64,
+    /// Header area FXSAVE sebelum XMM (`0x100..0x1A0`).
+    pub flt_save_header: [u8; 160],
+    /// Register `xmm0` (`0x1A0`).
+    pub xmm0: [u8; 16],
+    /// Register `xmm1` (`0x1B0`).
+    pub xmm1: [u8; 16],
+    /// Register `xmm2` (`0x1C0`).
+    pub xmm2: [u8; 16],
+    /// Register `xmm3` (`0x1D0`).
+    pub xmm3: [u8; 16],
+    /// Register `xmm4` (`0x1E0`).
+    pub xmm4: [u8; 16],
+    /// Register `xmm5` (`0x1F0`).
+    pub xmm5: [u8; 16],
+    /// Register `xmm6` (`0x200`).
+    pub xmm6: [u8; 16],
+    /// Register `xmm7` (`0x210`).
+    pub xmm7: [u8; 16],
+    /// Register `xmm8` (`0x220`).
+    pub xmm8: [u8; 16],
+    /// Register `xmm9` (`0x230`).
+    pub xmm9: [u8; 16],
+    /// Register `xmm10` (`0x240`).
+    pub xmm10: [u8; 16],
+    /// Register `xmm11` (`0x250`).
+    pub xmm11: [u8; 16],
+    /// Register `xmm12` (`0x260`).
+    pub xmm12: [u8; 16],
+    /// Register `xmm13` (`0x270`).
+    pub xmm13: [u8; 16],
+    /// Register `xmm14` (`0x280`).
+    pub xmm14: [u8; 16],
+    /// Register `xmm15` (`0x290`).
+    pub xmm15: [u8; 16],
+    /// Sisa area FXSAVE (`0x2A0..0x300`).
+    pub flt_save_tail: [u8; 96],
+    /// Register vektor tambahan (`0x300..0x4A0`).
+    pub vector_register: [[u8; 16]; 26],
+    /// Kontrol vektor (`0x4A0`).
+    pub vector_control: u64,
+    /// Kontrol debug (`0x4A8`).
+    pub debug_control: u64,
+    /// Last branch to RIP (`0x4B0`).
+    pub last_branch_to_rip: u64,
+    /// Last branch from RIP (`0x4B8`).
+    pub last_branch_from_rip: u64,
+    /// Last exception to RIP (`0x4C0`).
+    pub last_exception_to_rip: u64,
+    /// Last exception from RIP (`0x4C8`).
+    pub last_exception_from_rip: u64,
 }
 
-const _: () = assert!(core::mem::size_of::<X64ContextSubset>() == 144);
-const _: () = assert!(core::mem::offset_of!(X64ContextSubset, rsp) == 32);
-const _: () = assert!(core::mem::offset_of!(X64ContextSubset, rbp) == 40);
-const _: () = assert!(core::mem::offset_of!(X64ContextSubset, rip) == 128);
+impl Default for X64Context {
+    fn default() -> Self {
+        Self {
+            p_home: [0; 6],
+            context_flags: 0,
+            mx_csr: 0,
+            seg_cs: 0,
+            seg_ds: 0,
+            seg_es: 0,
+            seg_fs: 0,
+            seg_gs: 0,
+            seg_ss: 0,
+            eflags: 0,
+            dr: [0; 6],
+            rax: 0,
+            rcx: 0,
+            rdx: 0,
+            rbx: 0,
+            rsp: 0,
+            rbp: 0,
+            rsi: 0,
+            rdi: 0,
+            r8: 0,
+            r9: 0,
+            r10: 0,
+            r11: 0,
+            r12: 0,
+            r13: 0,
+            r14: 0,
+            r15: 0,
+            rip: 0,
+            flt_save_header: [0; 160],
+            xmm0: [0; 16],
+            xmm1: [0; 16],
+            xmm2: [0; 16],
+            xmm3: [0; 16],
+            xmm4: [0; 16],
+            xmm5: [0; 16],
+            xmm6: [0; 16],
+            xmm7: [0; 16],
+            xmm8: [0; 16],
+            xmm9: [0; 16],
+            xmm10: [0; 16],
+            xmm11: [0; 16],
+            xmm12: [0; 16],
+            xmm13: [0; 16],
+            xmm14: [0; 16],
+            xmm15: [0; 16],
+            flt_save_tail: [0; 96],
+            vector_register: [[0; 16]; 26],
+            vector_control: 0,
+            debug_control: 0,
+            last_branch_to_rip: 0,
+            last_branch_from_rip: 0,
+            last_exception_to_rip: 0,
+            last_exception_from_rip: 0,
+        }
+    }
+}
+
+const _: () = assert!(core::mem::size_of::<X64Context>() == 1232);
+const _: () = assert!(core::mem::align_of::<X64Context>() == 16);
+const _: () = assert!(core::mem::offset_of!(X64Context, context_flags) == 0x30);
+const _: () = assert!(core::mem::offset_of!(X64Context, eflags) == 0x44);
+const _: () = assert!(core::mem::offset_of!(X64Context, rax) == 0x78);
+const _: () = assert!(core::mem::offset_of!(X64Context, rcx) == 0x80);
+const _: () = assert!(core::mem::offset_of!(X64Context, rdx) == 0x88);
+const _: () = assert!(core::mem::offset_of!(X64Context, rbx) == 0x90);
+const _: () = assert!(core::mem::offset_of!(X64Context, rsp) == 0x98);
+const _: () = assert!(core::mem::offset_of!(X64Context, rbp) == 0xA0);
+const _: () = assert!(core::mem::offset_of!(X64Context, rsi) == 0xA8);
+const _: () = assert!(core::mem::offset_of!(X64Context, rdi) == 0xB0);
+const _: () = assert!(core::mem::offset_of!(X64Context, r8) == 0xB8);
+const _: () = assert!(core::mem::offset_of!(X64Context, r15) == 0xF0);
+const _: () = assert!(core::mem::offset_of!(X64Context, rip) == 0xF8);
+const _: () = assert!(core::mem::offset_of!(X64Context, xmm0) == 0x1A0);
+const _: () = assert!(core::mem::offset_of!(X64Context, xmm15) == 0x290);
 
 /// UnwindError - Kesalahan saat mem-parse atau mengeksekusi `UNWIND_INFO`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -224,7 +370,7 @@ fn read_u32_le_at(bytes: &[u8], offset: usize) -> Result<u32, UnwindError> {
     Ok(u32::from_le_bytes(arr))
 }
 
-fn read_register(context: &X64ContextSubset, reg_index: u8) -> Result<u64, UnwindError> {
+fn read_register(context: &X64Context, reg_index: u8) -> Result<u64, UnwindError> {
     match reg_index {
         0 => Ok(context.rax),
         1 => Ok(context.rcx),
@@ -247,7 +393,7 @@ fn read_register(context: &X64ContextSubset, reg_index: u8) -> Result<u64, Unwin
 }
 
 fn write_register(
-    context: &mut X64ContextSubset,
+    context: &mut X64Context,
     reg_index: u8,
     value: u64,
 ) -> Result<(), UnwindError> {
@@ -325,7 +471,7 @@ pub fn parse_unwind_header(bytes: &[u8]) -> Result<UnwindInfoHeader, UnwindError
 pub fn unwind_frame(
     unwind_bytes: &[u8],
     stack_reader: impl Fn(u64) -> Option<u64>,
-    context: &mut X64ContextSubset,
+    context: &mut X64Context,
 ) -> Result<(VirtualAddress, Option<RuntimeFunction>), UnwindError> {
     unwind_frame_at_offset(unwind_bytes, None, stack_reader, context)
 }
@@ -383,7 +529,7 @@ pub fn unwind_frame_at_offset(
     unwind_bytes: &[u8],
     prolog_offset: Option<u8>,
     stack_reader: impl Fn(u64) -> Option<u64>,
-    context: &mut X64ContextSubset,
+    context: &mut X64Context,
 ) -> Result<(VirtualAddress, Option<RuntimeFunction>), UnwindError> {
     let header = parse_unwind_header(unwind_bytes)?;
     let code_count = usize::from(header.count_of_codes);
@@ -654,10 +800,10 @@ mod tests {
         let base = 0x1000u64;
         // Stack slots (8 bytes each): [0..3]=locals(0x20), [4]=saved rbx, [5]=saved rbp, [6]=ret_addr
         let stack: [u64; 7] = [0, 0, 0, 0, 0xBBBB_1111, 0xCCCC_2222, 0x1_4000_2050];
-        let mut ctx = X64ContextSubset {
+        let mut ctx = X64Context {
             rsp: base,
             rip: 0x1_4000_1020,
-            ..X64ContextSubset::default()
+            ..X64Context::default()
         };
 
         let result = unwind_frame(
@@ -693,9 +839,9 @@ mod tests {
         let mut stack_a = [0u64; 34];
         stack_a[1] = 0x5566_7788; // saved rsi at base_a + 8
         stack_a[32] = 0x1_4000_9999; // ret_addr at base_a + 0x100
-        let mut ctx_a = X64ContextSubset {
+        let mut ctx_a = X64Context {
             rsp: base_a,
-            ..X64ContextSubset::default()
+            ..X64Context::default()
         };
         let (_, chained_a) = match unwind_frame(
             &bytes_a,
@@ -719,10 +865,10 @@ mod tests {
         let base_b = 0x3000u64;
         let mut stack_b = [0u64; 37];
         stack_b[36] = 0x1_4000_AAAA; // ret_addr at base_b + 0x120
-        let mut ctx_b = X64ContextSubset {
+        let mut ctx_b = X64Context {
             rsp: 0x2800, // simulasikan dynamic alloca
             rbp: base_b + 16,
-            ..X64ContextSubset::default()
+            ..X64Context::default()
         };
         let (_, chained_b) = match unwind_frame(
             &bytes_b,
@@ -754,10 +900,10 @@ mod tests {
         bytes[12..16].copy_from_slice(&0x1080u32.to_le_bytes());
         bytes[16..20].copy_from_slice(&0x2040u32.to_le_bytes());
 
-        let mut ctx = X64ContextSubset {
+        let mut ctx = X64Context {
             rsp: 0x4000,
             rip: 0x1_4000_1050,
-            ..X64ContextSubset::default()
+            ..X64Context::default()
         };
         let (establisher, chained) = match unwind_frame(&bytes, |_| None, &mut ctx) {
             Ok(pair) => pair,
@@ -779,9 +925,9 @@ mod tests {
 
     #[test]
     fn unwind_frame_rejects_truncated_info_bad_version_and_failed_stack_read() {
-        let mut ctx = X64ContextSubset {
+        let mut ctx = X64Context {
             rsp: 0x5000,
-            ..X64ContextSubset::default()
+            ..X64Context::default()
         };
         assert_eq!(parse_unwind_header(&[0x01, 0x00]), Err(UnwindError::TruncatedInfo));
         assert_eq!(
@@ -817,10 +963,10 @@ mod tests {
         let base = 0x6000u64;
         // Berhenti di offset 2: `sub rsp, 0x20` belum berjalan, jadi stack hanya punya rbx, rbp, ret_addr.
         let stack: [u64; 3] = [0x1111_AAAA, 0x2222_BBBB, 0x1_4000_7777];
-        let mut ctx = X64ContextSubset {
+        let mut ctx = X64Context {
             rsp: base,
             rip: 0x1_4000_1002,
-            ..X64ContextSubset::default()
+            ..X64Context::default()
         };
         let (_, chained) = match unwind_frame_at_offset(
             &unwind_bytes,
