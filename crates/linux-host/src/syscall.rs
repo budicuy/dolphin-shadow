@@ -85,6 +85,8 @@ pub const MAP_ANONYMOUS: i32 = 0x20;
 /// Flag `mmap`: tempatkan tepat di hint tanpa menimpa pemetaan lama (`MAP_FIXED_NOREPLACE`).
 pub const MAP_FIXED_NOREPLACE: i32 = 0x10_0000;
 
+/// Flag `openat`: selalu tambah ke akhir berkas saat menulis (`O_APPEND`).
+pub const O_APPEND: i32 = 0x400;
 /// Flag `openat`: buat berkas jika belum ada (`O_CREAT`).
 pub const O_CREAT: i32 = 0x40;
 /// Flag `openat`: gagal jika berkas sudah ada saat `O_CREAT` (`O_EXCL`).

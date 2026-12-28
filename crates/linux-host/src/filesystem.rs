@@ -7,8 +7,8 @@ use windows_runtime::path::translate_windows_path;
 
 use crate::HostError;
 use crate::syscall::{
-    Errno, FileDescriptor, O_CLOEXEC, O_CREAT, O_DIRECTORY, O_EXCL, O_RDONLY, O_RDWR, O_TRUNC,
-    O_WRONLY, sys_close, sys_getdents64, sys_mkdirat, sys_openat,
+    Errno, FileDescriptor, O_APPEND, O_CLOEXEC, O_CREAT, O_DIRECTORY, O_EXCL, O_RDONLY, O_RDWR,
+    O_TRUNC, O_WRONLY, sys_close, sys_getdents64, sys_mkdirat, sys_openat,
 };
 
 const DIRENT_HEADER_MIN_SIZE: usize = 19;
@@ -224,6 +224,40 @@ impl HostFilesystem {
         access: FileAccessMode,
         disposition: FileCreationDisposition,
     ) -> Result<FileDescriptor, HostError> {
+        self.open_file_internal(windows_path, access, disposition, 0)
+    }
+
+    /// open_file_append - Membuka atau membuat berkas dengan flag `O_APPEND`.
+    ///
+    /// # Parameters
+    /// - `windows_path`: Path Windows target.
+    /// - `access`: Mode akses (`WriteOnly` atau `ReadWrite`).
+    /// - `disposition`: Disposisi pembukaan/pembuatan Win32.
+    ///
+    /// # Returns
+    /// `FileDescriptor` terbuka dengan mode append.
+    ///
+    /// # Errors
+    /// Mengembalikan `HostError::SyscallFailed` bila resolusi atau `openat` gagal.
+    ///
+    /// # Context
+    /// Dipakai oleh `msvcrt.dll!fopen`/`_wfopen` mode `"a"` / `"a+"`.
+    pub fn open_file_append(
+        &self,
+        windows_path: &str,
+        access: FileAccessMode,
+        disposition: FileCreationDisposition,
+    ) -> Result<FileDescriptor, HostError> {
+        self.open_file_internal(windows_path, access, disposition, O_APPEND)
+    }
+
+    fn open_file_internal(
+        &self,
+        windows_path: &str,
+        access: FileAccessMode,
+        disposition: FileCreationDisposition,
+        extra_flags: i32,
+    ) -> Result<FileDescriptor, HostError> {
         let access_flag = match access {
             FileAccessMode::ReadOnly => O_RDONLY,
             FileAccessMode::WriteOnly => O_WRONLY,
@@ -251,7 +285,7 @@ impl HostFilesystem {
         sys_openat(
             FileDescriptor::AT_FDCWD,
             &path_nul,
-            access_flag | disp_flags | O_CLOEXEC,
+            access_flag | disp_flags | extra_flags | O_CLOEXEC,
             0o644,
         )
         .map_err(HostError::SyscallFailed)

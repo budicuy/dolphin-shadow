@@ -3,6 +3,7 @@
 
 use core::alloc::{GlobalAlloc, Layout};
 use core::ptr::NonNull;
+use core::sync::atomic::{AtomicI32, Ordering};
 use portable_executable::{SymbolLookup, VirtualAddress};
 use smallvec::SmallVec;
 use windows_runtime::nt_types::{FileAccessMode, FileCreationDisposition};
@@ -13,8 +14,17 @@ use crate::syscall::{FileDescriptor, sys_close, sys_fstat_size, sys_fsync, sys_r
 use crate::win64_api::{trace_named_call, with_active_runtime};
 
 const CRT_ENOENT: i32 = 2;
-const CRT_EINVAL: i32 = 22;
+const CRT_EBADF: i32 = 9;
 const CRT_ENOMEM: i32 = 12;
+const CRT_EINVAL: i32 = 22;
+const S_IFREG: u16 = 0x8000;
+
+/// Storage statis `errno` CRT agar pointer dari `_errno()` tidak pernah alias dengan `&mut RuntimeState`.
+static CRT_ERRNO: AtomicI32 = AtomicI32::new(0);
+
+fn set_crt_errno(code: i32) {
+    CRT_ERRNO.store(code, Ordering::Relaxed);
+}
 
 /// MsvcrtStat64 - Layout ABI `struct _stat64` Windows x64 (`56` byte, `st_size` di offset `24`).
 #[repr(C)]
@@ -24,7 +34,7 @@ pub struct MsvcrtStat64 {
     pub st_dev: u32,
     /// Inode (`0x04`).
     pub st_ino: u16,
-    /// Mode bit (`0x06`).
+    /// Mode bit (`0x06`, mis. `0x8000` untuk berkas reguler `_S_IFREG`).
     pub st_mode: u16,
     /// Hard link count (`0x08`).
     pub st_nlink: i16,
@@ -97,7 +107,7 @@ fn read_wide_c_str(ptr: *const u16) -> Option<SmallVec<[u8; 256]>> {
     Some(utf16le_to_utf8(units))
 }
 
-fn parse_fopen_mode(mode: &str) -> (FileAccessMode, FileCreationDisposition) {
+fn parse_fopen_mode(mode: &str) -> (FileAccessMode, FileCreationDisposition, bool) {
     let has_plus = mode.contains('+');
     if mode.starts_with('w') {
         let access = if has_plus {
@@ -105,39 +115,40 @@ fn parse_fopen_mode(mode: &str) -> (FileAccessMode, FileCreationDisposition) {
         } else {
             FileAccessMode::WriteOnly
         };
-        (access, FileCreationDisposition::CreateAlways)
+        (access, FileCreationDisposition::CreateAlways, false)
     } else if mode.starts_with('a') {
         let access = if has_plus {
             FileAccessMode::ReadWrite
         } else {
             FileAccessMode::WriteOnly
         };
-        (access, FileCreationDisposition::OpenAlways)
+        (access, FileCreationDisposition::OpenAlways, true)
     } else {
         let access = if has_plus {
             FileAccessMode::ReadWrite
         } else {
             FileAccessMode::ReadOnly
         };
-        (access, FileCreationDisposition::OpenExisting)
+        (access, FileCreationDisposition::OpenExisting, false)
     }
 }
 
 fn alloc_crt_bytes(size: usize, align: usize, zeroed: bool) -> *mut u8 {
-    let actual_size = size.max(1);
-    let actual_align = align.max(16);
-    if !actual_align.is_power_of_two() {
+    if align == 0 || !align.is_power_of_two() {
+        set_crt_errno(CRT_EINVAL);
         return core::ptr::null_mut();
     }
+    let actual_size = size.max(1);
+    let actual_align = align.max(16);
     with_active_runtime(|state| {
         let Ok(layout) = Layout::from_size_align(actual_size, actual_align) else {
-            state.crt_errno = CRT_EINVAL;
+            set_crt_errno(CRT_EINVAL);
             return core::ptr::null_mut();
         };
         // SAFETY: `layout` valid dan non-nol.
         let raw = unsafe { state.allocator.alloc(layout) };
         let Some(ptr) = NonNull::new(raw) else {
-            state.crt_errno = CRT_ENOMEM;
+            set_crt_errno(CRT_ENOMEM);
             return core::ptr::null_mut();
         };
         if zeroed {
@@ -175,25 +186,28 @@ fn free_crt_bytes(mem: *mut u8) {
 }
 
 fn open_crt_stream(path: &str, mode: &str) -> *mut CrtFile {
-    let (access, disposition) = parse_fopen_mode(mode);
+    let (access, disposition, append) = parse_fopen_mode(mode);
     with_active_runtime(|state| {
-        let Ok(fd) = state
-            .module_loader
-            .filesystem()
-            .open_file(path, access, disposition)
-        else {
-            state.crt_errno = CRT_ENOENT;
+        let fs = state.module_loader.filesystem();
+        let opened = if append {
+            fs.open_file_append(path, access, disposition)
+        } else {
+            fs.open_file(path, access, disposition)
+        };
+        let Ok(fd) = opened else {
+            set_crt_errno(CRT_ENOENT);
             return core::ptr::null_mut();
         };
         let Ok(layout) = Layout::new::<CrtFile>().align_to(16) else {
             let _ = sys_close(fd);
+            set_crt_errno(CRT_ENOMEM);
             return core::ptr::null_mut();
         };
         // SAFETY: `layout` valid dan non-nol untuk satu `CrtFile`.
         let raw = unsafe { state.allocator.alloc(layout) };
         let Some(ptr) = NonNull::new(raw) else {
             let _ = sys_close(fd);
-            state.crt_errno = CRT_ENOMEM;
+            set_crt_errno(CRT_ENOMEM);
             return core::ptr::null_mut();
         };
         let typed = ptr.cast::<CrtFile>();
@@ -207,34 +221,66 @@ fn open_crt_stream(path: &str, mode: &str) -> *mut CrtFile {
     .unwrap_or(core::ptr::null_mut())
 }
 
+fn lookup_open_crt_fd(stream: *mut CrtFile) -> Option<FileDescriptor> {
+    if stream.is_null() {
+        return None;
+    }
+    with_active_runtime(|state| {
+        let entry = state
+            .crt_files
+            .iter()
+            .find(|ptr| ptr.as_ptr() == stream)?;
+        // SAFETY: `entry` dimiliki dan dikelola oleh `state.crt_files`.
+        let file = unsafe { entry.as_ref() };
+        if file.open { Some(file.fd) } else { None }
+    })
+    .flatten()
+}
+
 extern "win64" fn msvcrt_malloc(size: u64) -> *mut u8 {
     let Ok(bytes) = usize::try_from(size) else {
+        set_crt_errno(CRT_ENOMEM);
         return core::ptr::null_mut();
     };
     let ptr = alloc_crt_bytes(bytes, 16, false);
-    trace_named_call("msvcrt.dll", "malloc", u64::try_from(ptr.addr()).unwrap_or(0));
+    trace_named_call(
+        "msvcrt.dll",
+        "malloc",
+        u64::try_from(ptr.addr()).unwrap_or(0),
+    );
     ptr
 }
 
 extern "win64" fn msvcrt_calloc(count: u64, size: u64) -> *mut u8 {
     let Some(total_u64) = count.checked_mul(size) else {
+        set_crt_errno(CRT_ENOMEM);
         return core::ptr::null_mut();
     };
     let Ok(total) = usize::try_from(total_u64) else {
+        set_crt_errno(CRT_ENOMEM);
         return core::ptr::null_mut();
     };
     let ptr = alloc_crt_bytes(total, 16, true);
-    trace_named_call("msvcrt.dll", "calloc", u64::try_from(ptr.addr()).unwrap_or(0));
+    trace_named_call(
+        "msvcrt.dll",
+        "calloc",
+        u64::try_from(ptr.addr()).unwrap_or(0),
+    );
     ptr
 }
 
 extern "win64" fn msvcrt_realloc(mem: *mut u8, size: u64) -> *mut u8 {
     let Ok(new_size) = usize::try_from(size) else {
+        set_crt_errno(CRT_ENOMEM);
         return core::ptr::null_mut();
     };
     if mem.is_null() {
         let ptr = alloc_crt_bytes(new_size, 16, false);
-        trace_named_call("msvcrt.dll", "realloc", u64::try_from(ptr.addr()).unwrap_or(0));
+        trace_named_call(
+            "msvcrt.dll",
+            "realloc",
+            u64::try_from(ptr.addr()).unwrap_or(0),
+        );
         return ptr;
     }
     if new_size == 0 {
@@ -248,18 +294,19 @@ extern "win64" fn msvcrt_realloc(mem: *mut u8, size: u64) -> *mut u8 {
             .iter()
             .position(|entry| entry.ptr.as_ptr() == mem)
         else {
-            state.crt_errno = CRT_EINVAL;
+            set_crt_errno(CRT_EINVAL);
             return core::ptr::null_mut();
         };
         let old_size = state.crt_allocs[pos].size;
         let align = state.crt_allocs[pos].align;
         let Ok(old_layout) = Layout::from_size_align(old_size, align) else {
+            set_crt_errno(CRT_EINVAL);
             return core::ptr::null_mut();
         };
         // SAFETY: `mem` berasal dari `state.allocator` dengan `old_layout`.
         let raw = unsafe { state.allocator.realloc(mem, old_layout, new_size) };
         let Some(new_ptr) = NonNull::new(raw) else {
-            state.crt_errno = CRT_ENOMEM;
+            set_crt_errno(CRT_ENOMEM);
             return core::ptr::null_mut();
         };
         state.crt_allocs[pos] = CrtAllocation {
@@ -270,7 +317,11 @@ extern "win64" fn msvcrt_realloc(mem: *mut u8, size: u64) -> *mut u8 {
         new_ptr.as_ptr()
     })
     .unwrap_or(core::ptr::null_mut());
-    trace_named_call("msvcrt.dll", "realloc", u64::try_from(ptr.addr()).unwrap_or(0));
+    trace_named_call(
+        "msvcrt.dll",
+        "realloc",
+        u64::try_from(ptr.addr()).unwrap_or(0),
+    );
     ptr
 }
 
@@ -281,6 +332,7 @@ extern "win64" fn msvcrt_free(mem: *mut u8) {
 
 extern "win64" fn msvcrt_aligned_malloc(size: u64, alignment: u64) -> *mut u8 {
     let (Ok(bytes), Ok(align)) = (usize::try_from(size), usize::try_from(alignment)) else {
+        set_crt_errno(CRT_EINVAL);
         return core::ptr::null_mut();
     };
     let ptr = alloc_crt_bytes(bytes, align, false);
@@ -299,6 +351,7 @@ extern "win64" fn msvcrt_aligned_free(mem: *mut u8) {
 
 extern "win64" fn msvcrt_fopen(path: *const u8, mode: *const u8) -> *mut CrtFile {
     let (Some(path_str), Some(mode_str)) = (read_c_str(path), read_c_str(mode)) else {
+        set_crt_errno(CRT_EINVAL);
         return core::ptr::null_mut();
     };
     let stream = open_crt_stream(path_str, mode_str);
@@ -312,12 +365,14 @@ extern "win64" fn msvcrt_fopen(path: *const u8, mode: *const u8) -> *mut CrtFile
 
 extern "win64" fn msvcrt_wfopen(path: *const u16, mode: *const u16) -> *mut CrtFile {
     let (Some(path_bytes), Some(mode_bytes)) = (read_wide_c_str(path), read_wide_c_str(mode)) else {
+        set_crt_errno(CRT_EINVAL);
         return core::ptr::null_mut();
     };
     let (Ok(path_str), Ok(mode_str)) = (
         core::str::from_utf8(&path_bytes),
         core::str::from_utf8(&mode_bytes),
     ) else {
+        set_crt_errno(CRT_EINVAL);
         return core::ptr::null_mut();
     };
     let stream = open_crt_stream(path_str, mode_str);
@@ -335,27 +390,35 @@ extern "win64" fn msvcrt_fread(
     elem_count: u64,
     stream: *mut CrtFile,
 ) -> u64 {
-    if buffer.is_null() || stream.is_null() || elem_size == 0 || elem_count == 0 {
+    if buffer.is_null() || elem_size == 0 || elem_count == 0 {
         return 0;
     }
+    let Some(fd) = lookup_open_crt_fd(stream) else {
+        set_crt_errno(CRT_EBADF);
+        return 0;
+    };
     let Some(total_u64) = elem_size.checked_mul(elem_count) else {
+        set_crt_errno(CRT_EINVAL);
         return 0;
     };
     let Ok(total) = usize::try_from(total_u64) else {
+        set_crt_errno(CRT_EINVAL);
         return 0;
     };
-    // SAFETY: `stream` valid selama belum di-`fclose`.
-    let file = unsafe { &*stream };
-    if !file.open {
-        return 0;
-    }
     // SAFETY: Pemanggil Win64 menjamin `buffer` writable sepanjang `total` byte.
     let slice = unsafe { core::slice::from_raw_parts_mut(buffer, total) };
-    let read_total = match sys_read(file.fd, slice) {
-        Ok(n) => u64::try_from(n).unwrap_or(0),
-        Err(_) => 0,
-    };
-    let items = read_total / elem_size;
+    let mut read_total = 0usize;
+    while read_total < total {
+        match sys_read(fd, &mut slice[read_total..]) {
+            Ok(0) => break,
+            Ok(n) => read_total = read_total.saturating_add(n),
+            Err(err) => {
+                set_crt_errno(err.0);
+                break;
+            }
+        }
+    }
+    let items = u64::try_from(read_total).unwrap_or(0) / elem_size;
     trace_named_call("msvcrt.dll", "fread", items);
     items
 }
@@ -366,27 +429,35 @@ extern "win64" fn msvcrt_fwrite(
     elem_count: u64,
     stream: *mut CrtFile,
 ) -> u64 {
-    if buffer.is_null() || stream.is_null() || elem_size == 0 || elem_count == 0 {
+    if buffer.is_null() || elem_size == 0 || elem_count == 0 {
         return 0;
     }
+    let Some(fd) = lookup_open_crt_fd(stream) else {
+        set_crt_errno(CRT_EBADF);
+        return 0;
+    };
     let Some(total_u64) = elem_size.checked_mul(elem_count) else {
+        set_crt_errno(CRT_EINVAL);
         return 0;
     };
     let Ok(total) = usize::try_from(total_u64) else {
+        set_crt_errno(CRT_EINVAL);
         return 0;
     };
-    // SAFETY: `stream` valid selama belum di-`fclose`.
-    let file = unsafe { &*stream };
-    if !file.open {
-        return 0;
-    }
     // SAFETY: Pemanggil Win64 menjamin `buffer` readable sepanjang `total` byte.
     let slice = unsafe { core::slice::from_raw_parts(buffer, total) };
-    let written_total = match sys_write(file.fd, slice) {
-        Ok(n) => u64::try_from(n).unwrap_or(0),
-        Err(_) => 0,
-    };
-    let items = written_total / elem_size;
+    let mut written_total = 0usize;
+    while written_total < total {
+        match sys_write(fd, &slice[written_total..]) {
+            Ok(0) => break,
+            Ok(n) => written_total = written_total.saturating_add(n),
+            Err(err) => {
+                set_crt_errno(err.0);
+                break;
+            }
+        }
+    }
+    let items = u64::try_from(written_total).unwrap_or(0) / elem_size;
     trace_named_call("msvcrt.dll", "fwrite", items);
     items
 }
@@ -396,45 +467,77 @@ extern "win64" fn msvcrt_fflush(stream: *mut CrtFile) -> i32 {
         trace_named_call("msvcrt.dll", "fflush", 0);
         return 0;
     }
-    // SAFETY: `stream` valid selama belum di-`fclose`.
-    let file = unsafe { &*stream };
-    let rc = if file.open && sys_fsync(file.fd).is_ok() {
+    let Some(fd) = lookup_open_crt_fd(stream) else {
+        set_crt_errno(CRT_EBADF);
+        return -1;
+    };
+    let rc = if sys_fsync(fd).is_ok() {
         0
     } else {
+        set_crt_errno(CRT_EINVAL);
         -1
     };
-    trace_named_call("msvcrt.dll", "fflush", u64::from_ne_bytes(i64::from(rc).to_ne_bytes()));
+    trace_named_call(
+        "msvcrt.dll",
+        "fflush",
+        u64::from_ne_bytes(i64::from(rc).to_ne_bytes()),
+    );
     rc
 }
 
 extern "win64" fn msvcrt_fclose(stream: *mut CrtFile) -> i32 {
     if stream.is_null() {
+        set_crt_errno(CRT_EBADF);
         return -1;
     }
-    // SAFETY: Pemanggil menyerahkan stream untuk ditutup sekali.
-    let file = unsafe { &mut *stream };
-    if !file.open {
+    let closed_fd = with_active_runtime(|state| {
+        let entry = state
+            .crt_files
+            .iter_mut()
+            .find(|ptr| ptr.as_ptr() == stream)?;
+        // SAFETY: `entry` dimiliki dan dikelola oleh `state.crt_files`.
+        let file = unsafe { entry.as_mut() };
+        if !file.open {
+            return None;
+        }
+        file.open = false;
+        Some(file.fd)
+    })
+    .flatten();
+    let Some(fd) = closed_fd else {
+        set_crt_errno(CRT_EBADF);
         return -1;
-    }
-    file.open = false;
-    let rc = if sys_close(file.fd).is_ok() { 0 } else { -1 };
-    trace_named_call("msvcrt.dll", "fclose", u64::from_ne_bytes(i64::from(rc).to_ne_bytes()));
+    };
+    let rc = if sys_close(fd).is_ok() { 0 } else { -1 };
+    trace_named_call(
+        "msvcrt.dll",
+        "fclose",
+        u64::from_ne_bytes(i64::from(rc).to_ne_bytes()),
+    );
     rc
 }
 
 extern "win64" fn msvcrt_fstat64(fd_raw: i32, out: *mut MsvcrtStat64) -> i32 {
     if out.is_null() || fd_raw < 0 {
+        set_crt_errno(CRT_EBADF);
         return -1;
     }
-    let Ok(size_u64) = sys_fstat_size(FileDescriptor::from_raw(fd_raw)) else {
-        return -1;
+    let fd = FileDescriptor::from_raw(fd_raw);
+    let size_u64 = match sys_fstat_size(fd) {
+        Ok(sz) => sz,
+        Err(err) => {
+            set_crt_errno(err.0);
+            return -1;
+        }
     };
     let Ok(size_i64) = i64::try_from(size_u64) else {
+        set_crt_errno(CRT_EINVAL);
         return -1;
     };
     // SAFETY: Pemanggil menjamin `out` valid dan writable sepanjang 56 byte.
     unsafe {
         out.write(MsvcrtStat64 {
+            st_mode: S_IFREG,
             st_size: size_i64,
             ..MsvcrtStat64::default()
         });
@@ -476,8 +579,7 @@ extern "win64" fn msvcrt_unlock(_lock_id: i32) {
 }
 
 extern "win64" fn msvcrt_errno() -> *mut i32 {
-    with_active_runtime(|state| core::ptr::from_mut(&mut state.crt_errno))
-        .unwrap_or(core::ptr::null_mut())
+    CRT_ERRNO.as_ptr()
 }
 
 fn compare_wcsicmp(left: *const u16, right: *const u16) -> i32 {
@@ -585,6 +687,16 @@ mod tests {
         let c: [u16; 6] = [b'w'.into(), b'o'.into(), b'r'.into(), b'l'.into(), b'd'.into(), 0];
         assert_eq!(compare_wcsicmp(a.as_ptr(), b.as_ptr()), 0);
         assert!(compare_wcsicmp(a.as_ptr(), c.as_ptr()) < 0);
+    }
+
+    #[test]
+    fn msvcrt_aligned_malloc_rejects_zero_and_non_power_of_two_alignment() {
+        set_crt_errno(0);
+        assert!(msvcrt_aligned_malloc(64, 0).is_null());
+        assert_eq!(CRT_ERRNO.load(Ordering::Relaxed), CRT_EINVAL);
+        set_crt_errno(0);
+        assert!(msvcrt_aligned_malloc(64, 48).is_null());
+        assert_eq!(CRT_ERRNO.load(Ordering::Relaxed), CRT_EINVAL);
     }
 
     #[test]

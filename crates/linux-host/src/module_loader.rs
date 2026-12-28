@@ -285,6 +285,7 @@ fn cache_exports(executable: &PortableExecutable<'_>) -> Result<SmallVec<[Cached
 }
 
 fn setup_static_tls(
+    executable: &PortableExecutable<'_>,
     tls_dir: &TlsDirectory64,
     actual_base: VirtualAddress,
     preferred_base: VirtualAddress,
@@ -305,92 +306,127 @@ fn setup_static_tls(
     let raw_len = raw_end_va
         .checked_sub(raw_start_va)
         .ok_or(HostError::IoError("invalid TLS raw range"))?;
-    let template_len = usize::try_from(raw_len).map_err(|_| HostError::IoError("TLS template overflow"))?;
+    let template_len =
+        usize::try_from(raw_len).map_err(|_| HostError::IoError("TLS template overflow"))?;
     let zero_fill = usize::try_from(tls_dir.size_of_zero_fill)
         .map_err(|_| HostError::IoError("TLS zero fill overflow"))?;
 
     let mut template_buf = vec![0u8; template_len];
     if template_len > 0 {
-        // Setelah relokasi DIR64, `raw_start_va` mungkin masih di preferensi atau sudah tergeser;
-        // hitung offset terhadap `preferred_base` untuk membaca dari image terpetakan.
         let rva_start = raw_start_va
             .checked_sub(preferred_base.as_u64())
-            .or_else(|| raw_start_va.checked_sub(actual_base.as_u64()))
             .ok_or(HostError::IoError("TLS start VA out of image"))?;
-        let offset = usize::try_from(rva_start).map_err(|_| HostError::IoError("TLS start overflow"))?;
-        if offset.saturating_add(template_len) > image_size {
+        let rva = u32::try_from(rva_start).map_err(|_| HostError::IoError("TLS start overflow"))?;
+        let file_off = executable
+            .rva_to_file_offset(RelativeVirtualAddress::new(rva))?
+            .as_usize();
+        if file_off.saturating_add(template_len) > executable.raw_bytes().len() {
             return Err(HostError::IoError("TLS template out of bounds"));
         }
-        // SAFETY: Rentang template telah divalidasi dalam batas image.
-        unsafe {
-            core::ptr::copy_nonoverlapping(
-                base.byte_add(offset).as_ptr(),
-                template_buf.as_mut_ptr(),
-                template_len,
-            );
-        }
+        template_buf.copy_from_slice(&executable.raw_bytes()[file_off..file_off + template_len]);
     }
 
     let _ = thread_context.allocate_static_tls_block(slot, &template_buf, zero_fill)?;
 
-    // Tulis indeks slot ke `*address_of_index` (selalu gunakan offset terhadap basis preferensi).
+    // Tulis indeks slot ke `*address_of_index` (gagal tegas bila melampaui batas image).
     if tls_dir.address_of_index.as_u64() != 0 {
         let index_rva = tls_dir
             .address_of_index
             .as_u64()
             .checked_sub(preferred_base.as_u64())
-            .or_else(|| tls_dir.address_of_index.as_u64().checked_sub(actual_base.as_u64()))
             .ok_or(HostError::IoError("TLS index VA out of image"))?;
-        let index_off = usize::try_from(index_rva).map_err(|_| HostError::IoError("TLS index overflow"))?;
-        if index_off.saturating_add(4) <= image_size {
-            // SAFETY: Slot indeks 4-byte berada dalam batas image writable.
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    slot.to_le_bytes().as_ptr(),
-                    base.byte_add(index_off).as_ptr(),
-                    4,
-                );
-            }
+        let index_off =
+            usize::try_from(index_rva).map_err(|_| HostError::IoError("TLS index overflow"))?;
+        if index_off.saturating_add(4) > image_size {
+            return Err(HostError::IoError("TLS index slot out of bounds"));
+        }
+        // SAFETY: Slot indeks 4-byte berada dalam batas image writable.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                slot.to_le_bytes().as_ptr(),
+                base.byte_add(index_off).as_ptr(),
+                4,
+            );
         }
     }
 
     let mut callbacks = SmallVec::new();
     if tls_dir.address_of_callbacks.as_u64() != 0 {
-        let cb_rva = tls_dir
+        let cb_rva_u64 = tls_dir
             .address_of_callbacks
             .as_u64()
             .checked_sub(preferred_base.as_u64())
-            .or_else(|| {
-                tls_dir
-                    .address_of_callbacks
-                    .as_u64()
-                    .checked_sub(actual_base.as_u64())
-            })
             .ok_or(HostError::IoError("TLS callbacks VA out of image"))?;
-        let mut cursor = usize::try_from(cb_rva).map_err(|_| HostError::IoError("TLS callbacks overflow"))?;
-        while cursor.saturating_add(8) <= image_size {
+        let cb_rva =
+            u32::try_from(cb_rva_u64).map_err(|_| HostError::IoError("TLS callbacks overflow"))?;
+        let mut cursor = executable
+            .rva_to_file_offset(RelativeVirtualAddress::new(cb_rva))?
+            .as_usize();
+        let raw_bytes = executable.raw_bytes();
+        while cursor.saturating_add(8) <= raw_bytes.len() {
             let mut raw = [0u8; 8];
-            // SAFETY: Rentang 8-byte berada dalam batas image.
-            unsafe {
-                core::ptr::copy_nonoverlapping(base.byte_add(cursor).as_ptr(), raw.as_mut_ptr(), 8);
-            }
+            raw.copy_from_slice(&raw_bytes[cursor..cursor + 8]);
             let cb_va = u64::from_le_bytes(raw);
             if cb_va == 0 {
                 break;
             }
-            let relocated = if cb_va >= actual_base.as_u64()
-                && cb_va < actual_base.as_u64().saturating_add(u64::try_from(image_size).unwrap_or(0))
-            {
-                cb_va
-            } else {
-                cb_va.wrapping_add_signed(delta)
-            };
-            callbacks.push(VirtualAddress::new(relocated));
+            callbacks.push(VirtualAddress::new(cb_va.wrapping_add_signed(delta)));
             cursor = cursor.saturating_add(8);
         }
     }
 
     Ok((slot, callbacks))
+}
+
+/// PendingModuleCallback - Aksi TLS callback / `DllMain` yang wajib dieksekusi di luar borrow `RuntimeState`.
+#[derive(Clone, Debug)]
+pub struct PendingModuleCallback {
+    /// Handle modul target.
+    pub handle: ModuleHandle,
+    /// RVA entry point `DllMain`.
+    pub entry_rva: RelativeVirtualAddress,
+    /// Daftar callback TLS yang sudah direlokasi.
+    pub tls_callbacks: SmallVec<[VirtualAddress; 8]>,
+    /// Alasan pemanggilan (`ProcessAttach` / `ProcessDetach`).
+    pub reason: DllCallReason,
+    /// `true` bila `DllMain` harus dipanggil (bukan executable utama).
+    pub invoke_dll_main: bool,
+}
+
+impl PendingModuleCallback {
+    /// execute - Menjalankan TLS callback dan (bila `invoke_dll_main`) `DllMain`.
+    ///
+    /// # Context
+    /// Aman dipanggil tanpa memegang borrow `&mut RuntimeState` sehingga bebas aliasing UB.
+    pub fn execute(&self) {
+        match self.reason {
+            DllCallReason::ProcessAttach | DllCallReason::ThreadAttach => {
+                invoke_tls_callbacks(self.handle, &self.tls_callbacks, self.reason);
+                if self.invoke_dll_main {
+                    let _ = invoke_dll_main(self.handle, self.entry_rva, self.reason);
+                }
+            }
+            DllCallReason::ProcessDetach | DllCallReason::ThreadDetach => {
+                if self.invoke_dll_main {
+                    let _ = invoke_dll_main(self.handle, self.entry_rva, self.reason);
+                }
+                invoke_tls_callbacks(self.handle, &self.tls_callbacks, self.reason);
+            }
+        }
+    }
+}
+
+/// execute_pending_callbacks - Menjalankan sekumpulan callback modul secara berurutan.
+///
+/// # Parameters
+/// - `callbacks`: Irisan callback yang dikumpulkan sebelum borrow `RuntimeState` dilepas.
+///
+/// # Context
+/// Dipanggil di luar `with_active_runtime` untuk mencegah reentransi `&mut RuntimeState`.
+pub fn execute_pending_callbacks(callbacks: &[PendingModuleCallback]) {
+    for item in callbacks {
+        item.execute();
+    }
 }
 
 fn invoke_tls_callbacks(handle: ModuleHandle, callbacks: &[VirtualAddress], reason: DllCallReason) {
@@ -589,52 +625,94 @@ impl ModuleLoader {
         Some(&entry.full_path_utf16)
     }
 
-    /// load_executable_bytes - Memetakan berkas `.exe` utama beserta seluruh dependensi DLL-nya.
+    /// load_executable_bytes - Memetakan `.exe` utama beserta dependensinya dan mengembalikan callback pending.
     ///
     /// # Parameters
     /// - `pe_bytes`: Isi mentah berkas executable utama.
-    /// - `display_name`: Nama/path logis executable (`"C:\\app.exe"`).
+    /// - `display_name`: Nama/path logis executable.
     /// - `thread_context`: `ThreadContext` utama untuk materialisasi Static TLS.
     ///
     /// # Returns
-    /// Pasangan `(ModuleHandle, VirtualAddress entry_point)`.
+    /// Tuple `(ModuleHandle, VirtualAddress entry_point, PendingCallbacks)`.
     ///
     /// # Errors
     /// Mengembalikan `HostError` bila parsing, pemetaan, relokasi, atau TLS gagal.
     ///
     /// # Context
-    /// Dependensi DLL dimuat dan diinisialisasi sebelum entry point `.exe` dikembalikan.
+    /// Pemanggil wajib mengeksekusi callback pending di luar borrow `&mut RuntimeState`.
     pub fn load_executable_bytes(
         &mut self,
         pe_bytes: &[u8],
         display_name: &str,
         thread_context: &mut ThreadContext,
-    ) -> Result<(ModuleHandle, VirtualAddress), HostError> {
+    ) -> Result<(ModuleHandle, VirtualAddress, SmallVec<[PendingModuleCallback; 8]>), HostError> {
+        let mut pending = SmallVec::new();
         let (handle, entry_rva, callbacks) =
-            self.map_and_init_pe(pe_bytes, display_name, false, thread_context)?;
-        invoke_tls_callbacks(handle, &callbacks, DllCallReason::ProcessAttach);
+            self.map_and_init_pe(pe_bytes, display_name, false, thread_context, &mut pending)?;
+        pending.push(PendingModuleCallback {
+            handle,
+            entry_rva,
+            tls_callbacks: callbacks,
+            reason: DllCallReason::ProcessAttach,
+            invoke_dll_main: false,
+        });
         let entry_va = VirtualAddress::new(handle.0.saturating_add(u64::from(entry_rva.as_u32())));
-        Ok((handle, entry_va))
+        Ok((handle, entry_va, pending))
     }
 
-    /// load_library - Memuat modul builtin atau berkas `.dll` dari prefix secara case-insensitive.
+    /// load_library_deferred - Memuat modul builtin/DLL dan mengembalikan callback pending.
     ///
     /// # Parameters
-    /// - `name`: Nama DLL (mis. `"plugin_core.dll"` atau `"HOST_VIRTUAL_PROBE.DLL"`).
+    /// - `name`: Nama DLL target.
     /// - `thread_context`: `ThreadContext` aktif untuk materialisasi Static TLS.
     ///
     /// # Returns
-    /// `ModuleHandle` modul yang siap dipakai `GetProcAddress`.
+    /// Pasangan `(ModuleHandle, SmallVec<[PendingModuleCallback; 8]>)`.
     ///
     /// # Errors
     /// Mengembalikan `HostError` bila DLL tidak ditemukan atau gagal dimuat.
     ///
     /// # Context
-    /// Mengecek `BuiltinModuleRegistry` terlebih dahulu sebelum mencari di disk.
+    /// Dipakai oleh `win64_api` agar `DllMain`/TLS callback dijalankan setelah borrow dilepas.
+    pub fn load_library_deferred(
+        &mut self,
+        name: &str,
+        thread_context: &mut ThreadContext,
+    ) -> Result<(ModuleHandle, SmallVec<[PendingModuleCallback; 8]>), HostError> {
+        let mut pending = SmallVec::new();
+        let handle = self.load_library_inner(name, thread_context, &mut pending)?;
+        Ok((handle, pending))
+    }
+
+    /// load_library - Memuat modul builtin atau berkas `.dll` lalu langsung menjalankan callback-nya.
+    ///
+    /// # Parameters
+    /// - `name`: Nama DLL.
+    /// - `thread_context`: `ThreadContext` aktif.
+    ///
+    /// # Returns
+    /// `ModuleHandle` modul.
+    ///
+    /// # Errors
+    /// Mengembalikan `HostError` bila DLL tidak ditemukan atau gagal dimuat.
+    ///
+    /// # Context
+    /// Dipakai oleh unit test `linux-host` di luar `ACTIVE_RUNTIME`.
     pub fn load_library(
         &mut self,
         name: &str,
         thread_context: &mut ThreadContext,
+    ) -> Result<ModuleHandle, HostError> {
+        let (handle, pending) = self.load_library_deferred(name, thread_context)?;
+        execute_pending_callbacks(&pending);
+        Ok(handle)
+    }
+
+    fn load_library_inner(
+        &mut self,
+        name: &str,
+        thread_context: &mut ThreadContext,
+        pending: &mut SmallVec<[PendingModuleCallback; 8]>,
     ) -> Result<ModuleHandle, HostError> {
         let normalized_bytes = ensure_dll_extension(name);
         let normalized_name = core::str::from_utf8(&normalized_bytes)
@@ -651,13 +729,25 @@ impl ModuleLoader {
         let path_nul = self.filesystem.resolve_existing_path(normalized_name)?;
         let bytes = read_file_bytes(&path_nul)?;
         let (handle, entry_rva, callbacks) =
-            self.map_and_init_pe(&bytes, normalized_name, true, thread_context)?;
-        invoke_tls_callbacks(handle, &callbacks, DllCallReason::ProcessAttach);
-        let _ = invoke_dll_main(handle, entry_rva, DllCallReason::ProcessAttach);
+            self.map_and_init_pe(&bytes, normalized_name, true, thread_context, pending)?;
         if let Some(entry) = self.modules.find_by_handle_mut(handle) {
             entry.state = ModuleInitState::Attached;
         }
+        pending.push(PendingModuleCallback {
+            handle,
+            entry_rva,
+            tls_callbacks: callbacks,
+            reason: DllCallReason::ProcessAttach,
+            invoke_dll_main: true,
+        });
         Ok(handle)
+    }
+
+    fn rollback_failed_module(&mut self, handle: ModuleHandle) {
+        let _ = self.modules.remove_by_handle(handle);
+        if let Some(pos) = self.images.iter().position(|img| img.handle == handle) {
+            let _ = self.images.remove(pos);
+        }
     }
 
     fn map_and_init_pe(
@@ -666,6 +756,7 @@ impl ModuleLoader {
         display_name: &str,
         is_dll: bool,
         thread_context: &mut ThreadContext,
+        pending: &mut SmallVec<[PendingModuleCallback; 8]>,
     ) -> Result<(ModuleHandle, RelativeVirtualAddress, SmallVec<[VirtualAddress; 8]>), HostError> {
         let executable = PortableExecutable::parse(pe_bytes)?;
         executable.validate_image_layout()?;
@@ -696,18 +787,22 @@ impl ModuleLoader {
         let handle = ModuleHandle(actual_base.as_u64());
 
         let (tls_slot_index, tls_callbacks) = match tls_dir {
-            Some(ref dir) => {
-                let (slot, cbs) = setup_static_tls(
-                    dir,
-                    actual_base,
-                    executable.image_base(),
-                    base,
-                    image_size,
-                    &mut self.next_tls_slot,
-                    thread_context,
-                )?;
-                (Some(slot), cbs)
-            }
+            Some(ref dir) => match setup_static_tls(
+                &executable,
+                dir,
+                actual_base,
+                executable.image_base(),
+                base,
+                image_size,
+                &mut self.next_tls_slot,
+                thread_context,
+            ) {
+                Ok((slot, cbs)) => (Some(slot), cbs),
+                Err(err) => {
+                    let _ = sys_munmap(base, mapped_len);
+                    return Err(err);
+                }
+            },
             None => (None, SmallVec::new()),
         };
 
@@ -716,7 +811,8 @@ impl ModuleLoader {
         win_path.extend_from_slice(display_name.as_bytes());
         let win_path_str = core::str::from_utf8(&win_path).unwrap_or(display_name);
 
-        // Daftarkan berstatus Loading sebelum memuat dependensi agar siklus impor tidak rekursi tanpa batas.
+        // Daftarkan modul & image ekspor SEBELUM rekursi dependensi agar siklus impor A <-> B
+        // tetap dapat meresolusi ekspor A melalui `get_proc_address_inner`.
         self.modules.insert(ModuleEntry {
             handle,
             canonical_name: normalize_ascii_lower(display_name),
@@ -727,22 +823,43 @@ impl ModuleLoader {
             origin: ModuleOrigin::MappedImage,
             state: ModuleInitState::Loading,
         });
+        self.images.push(LoadedImageData {
+            handle,
+            base,
+            mapped_len,
+            image_size,
+            entry_point_rva: executable.entry_point_rva(),
+            is_dll,
+            exports: cached_exports,
+            tls_callbacks: tls_callbacks.clone(),
+        });
+
+        // Muat setiap DLL unik tepat SEKALI agar `ref_count` tidak membengkak per simbol.
+        let mut resolved_libs = SmallVec::<[Option<ModuleHandle>; 8]>::new();
+        for lib in &imports.libraries {
+            let canonical_dll = SymbolRegistry::canonicalize_library_name(lib.canonical_str());
+            if let Some(builtin) = self.builtins.find(canonical_dll) {
+                resolved_libs.push(Some(builtin.handle));
+            } else if let Ok(dep_handle) =
+                self.load_library_inner(lib.canonical_str(), thread_context, pending)
+            {
+                resolved_libs.push(Some(dep_handle));
+            } else {
+                resolved_libs.push(None);
+            }
+        }
 
         let mut missing_descriptors = SmallVec::<[MissingSymbolDescriptor; 16]>::new();
-        let mut patches = SmallVec::<[(RelativeVirtualAddress, Option<VirtualAddress>, Option<usize>); 64]>::new();
+        let mut patches =
+            SmallVec::<[(RelativeVirtualAddress, Option<VirtualAddress>, Option<usize>); 64]>::new();
 
         for imported in &imports.symbols {
             let Some(lib) = imports.libraries.get(imported.library_index) else {
                 continue;
             };
-            let canonical_dll = SymbolRegistry::canonicalize_library_name(lib.canonical_str());
-            let resolved_addr = if let Some(builtin) = self.builtins.find(canonical_dll) {
-                self.builtins.resolve_symbol(builtin.handle, imported.lookup)
-            } else if let Ok(dep_handle) = self.load_library(lib.canonical_str(), thread_context) {
-                self.get_proc_address_inner(dep_handle, imported.lookup, 0)
-            } else {
-                None
-            };
+            let dep_handle_opt = resolved_libs.get(imported.library_index).copied().flatten();
+            let resolved_addr = dep_handle_opt
+                .and_then(|dep_handle| self.get_proc_address_inner(dep_handle, imported.lookup, 0));
 
             if let Some(addr) = resolved_addr {
                 patches.push((imported.iat_slot_rva, Some(addr), None));
@@ -767,28 +884,49 @@ impl ModuleLoader {
             }
         }
 
-        let missing_count_u32 = u32::try_from(missing_descriptors.len())
-            .map_err(|_| HostError::TrapTableOverflow)?;
+        let missing_count_u32 = match u32::try_from(missing_descriptors.len()) {
+            Ok(c) => c,
+            Err(_) => {
+                self.rollback_failed_module(handle);
+                return Err(HostError::TrapTableOverflow);
+            }
+        };
         let trap_base = self.next_trap_index;
-        let trap_table = TrapTable::build_with_base(
+        let trap_table = match TrapTable::build_with_base(
             missing_descriptors,
             self.common_trap_handler,
             trap_base,
-        )?;
-        self.next_trap_index = trap_base
-            .checked_add(missing_count_u32)
-            .ok_or(HostError::TrapTableOverflow)?;
+        ) {
+            Ok(table) => table,
+            Err(err) => {
+                self.rollback_failed_module(handle);
+                return Err(err);
+            }
+        };
+        let Some(next_index) = trap_base.checked_add(missing_count_u32) else {
+            self.rollback_failed_module(handle);
+            return Err(HostError::TrapTableOverflow);
+        };
+        self.next_trap_index = next_index;
+
         for (slot_rva, resolved, missing_idx) in patches {
             let target = match (resolved, missing_idx) {
                 (Some(addr), _) => addr,
-                (None, Some(idx)) => trap_table
-                    .entry_address(idx)
-                    .ok_or(HostError::TrapTableOverflow)?,
+                (None, Some(idx)) => match trap_table.entry_address(idx) {
+                    Some(addr) => addr,
+                    None => {
+                        self.rollback_failed_module(handle);
+                        return Err(HostError::TrapTableOverflow);
+                    }
+                },
                 (None, None) => continue,
             };
-            let slot_offset =
-                usize::try_from(slot_rva.as_u32()).map_err(|_| HostError::IoError("IAT RVA overflow"))?;
+            let Ok(slot_offset) = usize::try_from(slot_rva.as_u32()) else {
+                self.rollback_failed_module(handle);
+                return Err(HostError::IoError("IAT RVA overflow"));
+            };
             if slot_offset.saturating_add(8) > image_size {
+                self.rollback_failed_module(handle);
                 return Err(HostError::IoError("IAT slot out of bounds"));
             }
             // SAFETY: Slot IAT berada dalam image writable sebelum `apply_section_protections`.
@@ -801,19 +939,12 @@ impl ModuleLoader {
             }
         }
 
-        apply_section_protections(&executable, base, mapped_len)?;
+        if let Err(err) = apply_section_protections(&executable, base, mapped_len) {
+            self.rollback_failed_module(handle);
+            return Err(err);
+        }
 
         self.trap_tables.push(trap_table);
-        self.images.push(LoadedImageData {
-            handle,
-            base,
-            mapped_len,
-            image_size,
-            entry_point_rva: executable.entry_point_rva(),
-            is_dll,
-            exports: cached_exports,
-            tls_callbacks: tls_callbacks.clone(),
-        });
 
         if !is_dll && let Some(entry) = self.modules.find_by_handle_mut(handle) {
             entry.state = ModuleInitState::Attached;
@@ -885,7 +1016,51 @@ impl ModuleLoader {
         None
     }
 
-    /// free_library - Mengurangi refcount modul dan memanggil `DLL_PROCESS_DETACH` saat mencapai 0.
+    /// free_library_deferred - Mengurangi refcount modul dan mengembalikan callback detach bila mencapai 0.
+    ///
+    /// # Parameters
+    /// - `handle`: `HMODULE` yang akan dilepas.
+    ///
+    /// # Returns
+    /// `Some(Option<PendingModuleCallback>)` bila modul ditemukan (`None` bila handle invalid).
+    ///
+    /// # Context
+    /// Pemanggil menjalankan callback di luar borrow `&mut RuntimeState`.
+    pub fn free_library_deferred(
+        &mut self,
+        handle: ModuleHandle,
+    ) -> Option<Option<PendingModuleCallback>> {
+        if self.builtins.find_by_handle(handle).is_some() {
+            return Some(None);
+        }
+        let should_detach = {
+            let entry = self.modules.find_by_handle_mut(handle)?;
+            if entry.ref_count > 1 {
+                entry.ref_count -= 1;
+                false
+            } else {
+                entry.ref_count = 0;
+                let was_attached = entry.state == ModuleInitState::Attached;
+                entry.state = ModuleInitState::Detached;
+                was_attached
+            }
+        };
+        if should_detach
+            && let Some(image) = self.images.iter().find(|img| img.handle == handle)
+            && image.is_dll
+        {
+            return Some(Some(PendingModuleCallback {
+                handle,
+                entry_rva: image.entry_point_rva,
+                tls_callbacks: image.tls_callbacks.clone(),
+                reason: DllCallReason::ProcessDetach,
+                invoke_dll_main: true,
+            }));
+        }
+        Some(None)
+    }
+
+    /// free_library - Mengurangi refcount modul dan langsung menjalankan `DLL_PROCESS_DETACH` bila 0.
     ///
     /// # Parameters
     /// - `handle`: `HMODULE` yang akan dilepas.
@@ -896,40 +1071,25 @@ impl ModuleLoader {
     /// # Context
     /// Modul builtin host selalu tetap terpasang (no-op sukses).
     pub fn free_library(&mut self, handle: ModuleHandle) -> bool {
-        if self.builtins.find_by_handle(handle).is_some() {
-            return true;
-        }
-        let should_detach = match self.modules.find_by_handle_mut(handle) {
-            Some(entry) => {
-                if entry.ref_count > 1 {
-                    entry.ref_count -= 1;
-                    false
-                } else {
-                    entry.ref_count = 0;
-                    let was_attached = entry.state == ModuleInitState::Attached;
-                    entry.state = ModuleInitState::Detached;
-                    was_attached
-                }
+        match self.free_library_deferred(handle) {
+            Some(Some(cb)) => {
+                cb.execute();
+                true
             }
-            None => return false,
-        };
-        if should_detach
-            && let Some(image) = self.images.iter().find(|img| img.handle == handle)
-            && image.is_dll
-        {
-            let entry_rva = image.entry_point_rva;
-            let callbacks = image.tls_callbacks.clone();
-            let _ = invoke_dll_main(handle, entry_rva, DllCallReason::ProcessDetach);
-            invoke_tls_callbacks(handle, &callbacks, DllCallReason::ProcessDetach);
+            Some(None) => true,
+            None => false,
         }
-        true
     }
 
-    /// detach_all_modules - Menjalankan `DLL_PROCESS_DETACH` pada semua modul aktif secara LIFO.
+    /// take_detach_callbacks - Mengumpulkan seluruh callback `DLL_PROCESS_DETACH` LIFO.
+    ///
+    /// # Returns
+    /// Daftar callback yang wajib dieksekusi di luar borrow `&mut RuntimeState`.
     ///
     /// # Context
-    /// Dipanggil saat `ExitProcess` atau ketika entry point `.exe` kembali normal.
-    pub fn detach_all_modules(&mut self) {
+    /// Menandai modul sebagai `Detached` sebelum dikembalikan sehingga tidak pernah terpanggil dua kali.
+    pub fn take_detach_callbacks(&mut self) -> SmallVec<[PendingModuleCallback; 16]> {
+        let mut pending = SmallVec::new();
         let order = self.modules.detach_order_reversed();
         for handle in order {
             let should_call = match self.modules.find_by_handle_mut(handle) {
@@ -942,15 +1102,25 @@ impl ModuleLoader {
             if should_call
                 && let Some(image) = self.images.iter().find(|img| img.handle == handle)
             {
-                let is_dll = image.is_dll;
-                let entry_rva = image.entry_point_rva;
-                let callbacks = image.tls_callbacks.clone();
-                if is_dll {
-                    let _ = invoke_dll_main(handle, entry_rva, DllCallReason::ProcessDetach);
-                }
-                invoke_tls_callbacks(handle, &callbacks, DllCallReason::ProcessDetach);
+                pending.push(PendingModuleCallback {
+                    handle,
+                    entry_rva: image.entry_point_rva,
+                    tls_callbacks: image.tls_callbacks.clone(),
+                    reason: DllCallReason::ProcessDetach,
+                    invoke_dll_main: image.is_dll,
+                });
             }
         }
+        pending
+    }
+
+    /// detach_all_modules - Menjalankan `DLL_PROCESS_DETACH` pada semua modul aktif secara LIFO.
+    ///
+    /// # Context
+    /// Dipanggil di luar `ACTIVE_RUNTIME` atau pada unit test.
+    pub fn detach_all_modules(&mut self) {
+        let pending = self.take_detach_callbacks();
+        execute_pending_callbacks(&pending);
     }
 }
 

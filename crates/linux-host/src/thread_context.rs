@@ -573,46 +573,37 @@ impl ThreadContext {
         true
     }
 
-    /// fls_free - Membebaskan slot FLS dan memanggil destructor jika terpasang serta nilai non-null.
+    /// take_fls_entry - Mengosongkan slot FLS dan mengembalikan `(callback, value)` untuk dipanggil di luar borrow.
     ///
     /// # Parameters
     /// - `index`: Indeks FLS yang akan dilepas.
     ///
     /// # Returns
-    /// `true` jika slot valid dan berhasil dibebaskan.
+    /// `Some((callback, value))` jika slot valid dan berhasil dibebaskan.
     ///
     /// # Context
-    /// Destructor dipanggil di luar borrow `self.fls_slots` agar aman terhadap reentransi.
-    pub fn fls_free(&mut self, index: u32) -> bool {
-        let Ok(idx) = usize::try_from(index) else {
-            return false;
-        };
-        let (callback, value) = {
-            let Some(slot) = self.fls_slots.get_mut(idx) else {
-                return false;
-            };
-            if !slot.allocated {
-                return false;
-            }
-            let cb = slot.callback.take();
-            let val = slot.value;
-            slot.value = core::ptr::null_mut();
-            slot.allocated = false;
-            (cb, val)
-        };
-        if let Some(func) = callback
-            && !value.is_null()
-        {
-            func(value);
+    /// Memungkinkan pemanggil melepas borrow `&mut RuntimeState` sebelum memanggil callback Win64.
+    pub fn take_fls_entry(&mut self, index: u32) -> Option<(FlsCallbackFn, *mut u8)> {
+        let idx = usize::try_from(index).ok()?;
+        let slot = self.fls_slots.get_mut(idx)?;
+        if !slot.allocated {
+            return None;
         }
-        true
+        let cb = slot.callback.take();
+        let val = slot.value;
+        slot.value = core::ptr::null_mut();
+        slot.allocated = false;
+        Some((cb, val))
     }
 
-    /// run_fls_destructors - Menjalankan seluruh destructor FLS aktif sebelum proses/thread berakhir.
+    /// take_all_fls_destructors - Mengosongkan seluruh slot FLS aktif dan mengembalikan callback pending.
+    ///
+    /// # Returns
+    /// Array callback dan jumlah elemen aktif yang siap dieksekusi di luar borrow.
     ///
     /// # Context
-    /// Setiap slot dikosongkan sebelum callback dipanggil agar tidak pernah terpanggil dua kali.
-    pub fn run_fls_destructors(&mut self) {
+    /// Mencegah reentransi `&mut RuntimeState` saat destructor FLS memanggil API Win64.
+    pub fn take_all_fls_destructors(&mut self) -> ([(FlsCallbackFn, *mut u8); FLS_SLOT_COUNT], usize) {
         let mut pending = [(None, core::ptr::null_mut()); FLS_SLOT_COUNT];
         let mut count = 0usize;
         for slot in &mut self.fls_slots {
@@ -627,6 +618,37 @@ impl ThreadContext {
                 }
             }
         }
+        (pending, count)
+    }
+
+    /// fls_free - Membebaskan slot FLS dan memanggil destructor jika terpasang serta nilai non-null.
+    ///
+    /// # Parameters
+    /// - `index`: Indeks FLS yang akan dilepas.
+    ///
+    /// # Returns
+    /// `true` jika slot valid dan berhasil dibebaskan.
+    ///
+    /// # Context
+    /// Destructor dipanggil di luar borrow `self.fls_slots` agar aman terhadap reentransi.
+    pub fn fls_free(&mut self, index: u32) -> bool {
+        let Some((callback, value)) = self.take_fls_entry(index) else {
+            return false;
+        };
+        if let Some(func) = callback
+            && !value.is_null()
+        {
+            func(value);
+        }
+        true
+    }
+
+    /// run_fls_destructors - Menjalankan seluruh destructor FLS aktif sebelum proses/thread berakhir.
+    ///
+    /// # Context
+    /// Setiap slot dikosongkan sebelum callback dipanggil agar tidak pernah terpanggil dua kali.
+    pub fn run_fls_destructors(&mut self) {
+        let (pending, count) = self.take_all_fls_destructors();
         for (callback, value) in pending.into_iter().take(count) {
             if let Some(func) = callback {
                 func(value);

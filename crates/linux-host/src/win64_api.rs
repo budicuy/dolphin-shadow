@@ -106,7 +106,6 @@ pub struct RuntimeState {
     virtual_mappings: SmallVec<[VirtualMapping; 16]>,
     pub(crate) crt_allocs: SmallVec<[CrtAllocation; 32]>,
     pub(crate) crt_files: SmallVec<[NonNull<CrtFile>; 16]>,
-    pub(crate) crt_errno: i32,
     pub(crate) allocator: MmapAllocator,
 }
 
@@ -144,7 +143,6 @@ impl RuntimeState {
             virtual_mappings: SmallVec::new(),
             crt_allocs: SmallVec::new(),
             crt_files: SmallVec::new(),
-            crt_errno: 0,
             allocator: MmapAllocator::new(),
         }
     }
@@ -185,7 +183,7 @@ impl RuntimeState {
     /// shutdown_gracefully - Menjalankan `DLL_PROCESS_DETACH` LIFO dan seluruh destructor FLS.
     ///
     /// # Context
-    /// Dipanggil oleh `ExitProcess` maupun saat entry point `.exe` kembali normal.
+    /// Dipanggil di luar borrow `ACTIVE_RUNTIME` atau pada unit test.
     pub fn shutdown_gracefully(&mut self) {
         self.module_loader.detach_all_modules();
         self.thread_context.run_fls_destructors();
@@ -656,10 +654,22 @@ extern "win64" fn win64_get_file_type(handle: u64) -> u32 {
 }
 
 extern "win64" fn win64_exit_process(exit_code: u32) -> ! {
-    let _ = with_runtime(|state| {
-        state.shutdown_gracefully();
+    // Kumpulkan callback di dalam borrow singkat, lalu eksekusi DI LUAR `with_runtime`
+    // agar `DllMain(DLL_PROCESS_DETACH)` / destructor FLS tidak memicu aliasing `&mut RuntimeState`.
+    let pending = with_runtime(|state| {
+        let detach = state.module_loader.take_detach_callbacks();
+        let fls = state.thread_context.take_all_fls_destructors();
         trace_call(state, "ExitProcess", u64::from(exit_code));
+        (detach, fls)
     });
+    if let Some((detach_callbacks, (fls_callbacks, fls_count))) = pending {
+        crate::module_loader::execute_pending_callbacks(&detach_callbacks);
+        for (callback, value) in fls_callbacks.into_iter().take(fls_count) {
+            if let Some(func) = callback {
+                func(value);
+            }
+        }
+    }
     sys_exit_group(i32::from_ne_bytes(exit_code.to_ne_bytes()));
 }
 
@@ -1091,25 +1101,31 @@ extern "win64" fn win64_close_handle(handle: u64) -> i32 {
 // --- Wave 1A Handlers: Modul & DLL ---
 
 fn load_library_by_str(name: &str, api_name: &str) -> u64 {
-    with_runtime(|state| {
-        let mut ctx_ptr = core::ptr::from_mut(&mut state.thread_context);
-        let loader_ptr = core::ptr::from_mut(&mut state.module_loader);
-        // SAFETY: `thread_context` dan `module_loader` adalah field terpisah dari `RuntimeState`.
-        let res = unsafe { (*loader_ptr).load_library(name, &mut *ctx_ptr) };
-        let _ = &mut ctx_ptr;
-        match res {
-            Ok(handle) => {
+    let outcome = with_runtime(|state| {
+        let RuntimeState {
+            module_loader,
+            thread_context,
+            ..
+        } = state;
+        match module_loader.load_library_deferred(name, thread_context) {
+            Ok((handle, pending)) => {
                 trace_call(state, api_name, handle.0);
-                handle.0
+                Ok((handle, pending))
             }
             Err(_) => {
-                state.thread_context.set_last_error(ERROR_MOD_NOT_FOUND);
+                thread_context.set_last_error(ERROR_MOD_NOT_FOUND);
                 trace_call(state, api_name, 0);
-                0
+                Err(())
             }
         }
-    })
-    .unwrap_or(0)
+    });
+    match outcome {
+        Some(Ok((handle, pending))) => {
+            crate::module_loader::execute_pending_callbacks(&pending);
+            handle.0
+        }
+        _ => 0,
+    }
 }
 
 extern "win64" fn win64_load_library_a(name_ptr: *const u8) -> u64 {
@@ -1130,19 +1146,31 @@ extern "win64" fn win64_load_library_w(name_ptr: *const u16) -> u64 {
 }
 
 extern "win64" fn win64_free_library(module: u64) -> i32 {
-    with_runtime(|state| {
-        let ok = if state.module_loader.free_library(ModuleHandle(module)) {
-            1
-        } else {
+    let outcome = with_runtime(|state| match state
+        .module_loader
+        .free_library_deferred(ModuleHandle(module))
+    {
+        Some(pending) => {
+            trace_call(state, "FreeLibrary", 1);
+            Some(pending)
+        }
+        None => {
             state
                 .thread_context
                 .set_last_error(Win32Error::ERROR_INVALID_HANDLE.0);
-            0
-        };
-        trace_call(state, "FreeLibrary", u64::try_from(ok).unwrap_or(0));
-        ok
+            trace_call(state, "FreeLibrary", 0);
+            None
+        }
     })
-    .unwrap_or(0)
+    .flatten();
+    match outcome {
+        Some(Some(cb)) => {
+            cb.execute();
+            1
+        }
+        Some(None) => 1,
+        None => 0,
+    }
 }
 
 fn get_module_handle_by_opt_str(name: Option<&str>, api_name: &str) -> u64 {
@@ -1386,19 +1414,30 @@ extern "win64" fn win64_fls_set_value(index: u32, value: *mut u8) -> i32 {
 }
 
 extern "win64" fn win64_fls_free(index: u32) -> i32 {
-    with_runtime(|state| {
-        let ok = if state.thread_context.fls_free(index) {
-            1
-        } else {
+    let taken = with_runtime(|state| match state.thread_context.take_fls_entry(index) {
+        Some(pair) => {
+            trace_call(state, "FlsFree", 1);
+            Some(pair)
+        }
+        None => {
             state
                 .thread_context
                 .set_last_error(Win32Error::ERROR_INVALID_PARAMETER.0);
-            0
-        };
-        trace_call(state, "FlsFree", u64::try_from(ok).unwrap_or(0));
-        ok
+            trace_call(state, "FlsFree", 0);
+            None
+        }
     })
-    .unwrap_or(0)
+    .flatten();
+    match taken {
+        Some((Some(func), value)) => {
+            if !value.is_null() {
+                func(value);
+            }
+            1
+        }
+        Some((None, _)) => 1,
+        None => 0,
+    }
 }
 
 // --- Wave 1A Handlers: Waktu, ANSI & Env ---

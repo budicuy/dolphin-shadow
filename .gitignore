@@ -1,6 +1,8 @@
 /target
 /fixtures/windows-hello/build/
+/fixtures/windows-m1/build/
 *.exe
+*.dll
 *.lib
 *.obj
 /.superpowers/

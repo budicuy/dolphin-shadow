@@ -136,14 +136,16 @@ pub fn load_and_run_executable(
         RuntimeState::new(ntsync, thread_context, trap_table, loader, trace_mode);
     let _runtime_guard = ActiveRuntimeGuard::install(&mut runtime_state);
 
-    // SAFETY: `thread_context` dan `module_loader` adalah dua field terpisah di `runtime_state`.
-    let (main_handle, entry_va) = unsafe {
-        let state_ptr = core::ptr::from_mut(&mut runtime_state);
-        let loader_ptr = core::ptr::addr_of_mut!((*state_ptr).module_loader);
-        let ctx_ptr = core::ptr::addr_of_mut!((*state_ptr).thread_context);
-        (*loader_ptr).load_executable_bytes(pe_bytes, "app.exe", &mut *ctx_ptr)?
+    let (main_handle, entry_va, pending_callbacks) = {
+        let RuntimeState {
+            module_loader,
+            thread_context,
+            ..
+        } = &mut runtime_state;
+        module_loader.load_executable_bytes(pe_bytes, "app.exe", thread_context)?
     };
     runtime_state.set_main_module(main_handle);
+    crate::module_loader::execute_pending_callbacks(&pending_callbacks);
 
     let entry_addr = usize::try_from(entry_va.as_u64())
         .map_err(|_| HostError::IoError("entry point exceeds address space"))?;
@@ -153,6 +155,15 @@ pub fn load_and_run_executable(
     let entry_fn: extern "win64" fn() -> u32 = unsafe { core::mem::transmute(entry_ptr) };
     let exit_code = entry_fn();
 
-    runtime_state.shutdown_gracefully();
+    let (detach_callbacks, (fls_callbacks, fls_count)) = (
+        runtime_state.module_loader.take_detach_callbacks(),
+        runtime_state.thread_context.take_all_fls_destructors(),
+    );
+    crate::module_loader::execute_pending_callbacks(&detach_callbacks);
+    for (callback, value) in fls_callbacks.into_iter().take(fls_count) {
+        if let Some(func) = callback {
+            func(value);
+        }
+    }
     Ok(i32::from_ne_bytes(exit_code.to_ne_bytes()))
 }
