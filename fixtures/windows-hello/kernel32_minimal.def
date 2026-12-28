@@ -1,0 +1,27 @@
+LIBRARY KERNEL32.dll
+EXPORTS
+    GetStdHandle
+    WriteFile
+    WriteConsoleW
+    GetFileType
+    ExitProcess
+    GetCurrentProcessId
+    GetCurrentThreadId
+    GetLastError
+    SetLastError
+    GetProcessHeap
+    HeapAlloc
+    HeapReAlloc
+    HeapFree
+    VirtualAlloc
+    VirtualFree
+    TlsAlloc
+    TlsGetValue
+    TlsSetValue
+    TlsFree
+    CreateEventW
+    SetEvent
+    ResetEvent
+    WaitForSingleObject
+    CloseHandle
+    GetVolumeInformationW
