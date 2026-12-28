@@ -3,6 +3,7 @@
 
 extern crate alloc;
 
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use portable_executable::{SymbolLookup, VirtualAddress};
@@ -49,6 +50,7 @@ const _: () = assert!(core::mem::size_of::<CatalogInfoLayout>() == 524);
 
 static STUB_WINTRUST_ENABLED: AtomicBool = AtomicBool::new(false);
 static CRYPTO_VERIFIER: FutexLock<Option<&'static dyn CryptoVerifier>> = FutexLock::new(None);
+static CACHED_CA_CERTS: FutexLock<Option<Vec<Arc<[u8]>>>> = FutexLock::new(None);
 static NEXT_STORE_HANDLE: AtomicU64 = AtomicU64::new(0xA000_0001);
 
 /// set_stub_wintrust_enabled - Mengaktifkan/menonaktifkan flag opt-in `STUB_WINTRUST=1`.
@@ -107,16 +109,29 @@ pub fn load_system_ca_der_certs() -> Vec<Vec<u8>> {
 
 // --- `crypt32.dll` (24 simbol) ---
 
+fn cached_system_ca_arcs() -> Vec<Arc<[u8]>> {
+    let mut cache = CACHED_CA_CERTS.lock();
+    if let Some(existing) = cache.as_ref() {
+        return existing.clone();
+    }
+    let loaded: Vec<Arc<[u8]>> = load_system_ca_der_certs()
+        .into_iter()
+        .map(Arc::<[u8]>::from)
+        .collect();
+    *cache = Some(loaded.clone());
+    loaded
+}
+
 struct CertStoreState {
     handle: u64,
-    certs: Vec<Vec<u8>>,
+    certs: Vec<Arc<[u8]>>,
 }
 
 static CERT_STORES: FutexLock<Vec<CertStoreState>> = FutexLock::new(Vec::new());
 
 extern "win64" fn crypt32_open_system_store_w(_prov: u64, _name: *const u16) -> u64 {
     let handle = NEXT_STORE_HANDLE.fetch_add(1, Ordering::Relaxed);
-    let certs = load_system_ca_der_certs();
+    let certs = cached_system_ca_arcs();
     CERT_STORES.lock().push(CertStoreState { handle, certs });
     handle
 }
@@ -163,7 +178,7 @@ extern "win64" fn crypt32_add_encoded_cert(
     let Some(st) = stores.iter_mut().find(|s| s.handle == store) else {
         return 0;
     };
-    st.certs.push(slice.to_vec());
+    st.certs.push(Arc::<[u8]>::from(slice));
     1
 }
 
@@ -193,12 +208,13 @@ const _: () = assert!(core::mem::offset_of!(CertContextLayout, h_cert_store) == 
 
 struct CertContextAlloc {
     ctx: CertContextLayout,
+    _der_owner: Arc<[u8]>,
     index: usize,
     refs: u32,
 }
 
 // SAFETY: Akses `CertContextAlloc` selalu diserialisasi oleh `CERT_CONTEXTS` (`FutexLock`),
-// dan `pb_cert_encoded` menunjuk buffer DER immutable yang disimpan hingga `CertCloseStore`.
+// dan `_der_owner: Arc<[u8]>` menjaga buffer `pb_cert_encoded` tetap valid bahkan setelah `CertCloseStore`.
 unsafe impl Send for CertContextAlloc {}
 
 struct CertContextPtr(core::ptr::NonNull<CertContextAlloc>);
@@ -208,6 +224,23 @@ unsafe impl Send for CertContextPtr {}
 
 static CERT_CONTEXTS: FutexLock<Vec<CertContextPtr>> = FutexLock::new(Vec::new());
 
+#[repr(C)]
+struct MinimalCertChainContext {
+    cb_size: u32,
+    dw_error_status: u32,
+    dw_info_status: u32,
+    c_chain: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<MinimalCertChainContext>() == 16);
+
+struct ChainContextPtr(core::ptr::NonNull<MinimalCertChainContext>);
+
+// SAFETY: Dimiliki eksklusif oleh `CERT_CHAINS` (`FutexLock`) dan dibebaskan via `Box::from_raw`.
+unsafe impl Send for ChainContextPtr {}
+
+static CERT_CHAINS: FutexLock<Vec<ChainContextPtr>> = FutexLock::new(Vec::new());
+
 extern "win64" fn crypt32_enum_certs_in_store(
     store: u64,
     prev: *const CertContextLayout,
@@ -215,18 +248,29 @@ extern "win64" fn crypt32_enum_certs_in_store(
     let next_idx = if prev.is_null() {
         0usize
     } else {
-        let ctxs = CERT_CONTEXTS.lock();
-        let found_idx = ctxs.iter().find_map(|p| {
+        let mut ctxs = CERT_CONTEXTS.lock();
+        let found_pos = ctxs.iter().position(|p| {
             // SAFETY: `p.0` valid selama tersimpan di `CERT_CONTEXTS`.
             let entry = unsafe { p.0.as_ref() };
-            core::ptr::addr_eq(&entry.ctx, prev).then_some(entry.index)
+            core::ptr::addr_eq(&entry.ctx, prev)
         });
-        let Some(idx) = found_idx else {
+        let Some(pos) = found_pos else {
             return core::ptr::null();
         };
-        idx.saturating_add(1)
+        // SAFETY: `ctxs[pos].0` valid di bawah lock.
+        let entry = unsafe { ctxs[pos].0.as_mut() };
+        let next = entry.index.saturating_add(1);
+        // Kontrak Win32: `CertEnumCertificatesInStore` membebaskan `pPrevCertContext`.
+        if entry.refs <= 1 {
+            let removed = ctxs.swap_remove(pos);
+            // SAFETY: `removed.0` berasal dari `Box::into_raw` dan refcount mencapai 0.
+            unsafe { drop(alloc::boxed::Box::from_raw(removed.0.as_ptr())) };
+        } else {
+            entry.refs -= 1;
+        }
+        next
     };
-    let (der_ptr, der_len) = {
+    let cert_arc = {
         let stores = CERT_STORES.lock();
         let Some(st) = stores.iter().find(|s| s.handle == store) else {
             return core::ptr::null();
@@ -234,8 +278,10 @@ extern "win64" fn crypt32_enum_certs_in_store(
         let Some(cert) = st.certs.get(next_idx) else {
             return core::ptr::null();
         };
-        (cert.as_ptr(), u32::try_from(cert.len()).unwrap_or(0))
+        Arc::clone(cert)
     };
+    let der_ptr = cert_arc.as_ptr();
+    let der_len = u32::try_from(cert_arc.len()).unwrap_or(0);
     let raw = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(CertContextAlloc {
         ctx: CertContextLayout {
             dw_cert_encoding_type: 1, // X509_ASN_ENCODING
@@ -246,6 +292,7 @@ extern "win64" fn crypt32_enum_certs_in_store(
             p_cert_info: core::ptr::null_mut(),
             h_cert_store: store,
         },
+        _der_owner: cert_arc,
         index: next_idx,
         refs: 1,
     }));
@@ -317,7 +364,10 @@ extern "win64" fn crypt32_get_cert_chain(
             let leaf = unsafe { core::slice::from_raw_parts(pb, len) };
             let verifier = *CRYPTO_VERIFIER.lock();
             if let Some(v) = verifier {
-                let roots = load_system_ca_der_certs();
+                let roots: Vec<Vec<u8>> = cached_system_ca_arcs()
+                    .into_iter()
+                    .map(|arc| arc.to_vec())
+                    .collect();
                 v.verify_der_chain(leaf, &roots)
             } else {
                 false
@@ -329,10 +379,34 @@ extern "win64" fn crypt32_get_cert_chain(
         false
     };
     if !chain_out.is_null() {
-        // SAFETY: `chain_out` non-null writable 8 byte.
-        unsafe { chain_out.write(u64::from(verified)) };
+        let chain_ptr = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(MinimalCertChainContext {
+            cb_size: 16,
+            dw_error_status: if verified { 0 } else { 0x0000_0020 }, // CERT_TRUST_IS_UNTRUSTED_ROOT
+            dw_info_status: 0,
+            c_chain: 0,
+        }));
+        if let Some(nn) = core::ptr::NonNull::new(chain_ptr) {
+            CERT_CHAINS.lock().push(ChainContextPtr(nn));
+            // SAFETY: `chain_out` non-null writable 8 byte.
+            unsafe { chain_out.write(u64::try_from(chain_ptr.addr()).unwrap_or(0)) };
+        }
     }
     i32::from(verified)
+}
+
+extern "win64" fn crypt32_free_cert_chain(chain_ctx: u64) {
+    if chain_ctx == 0 {
+        return;
+    }
+    let Ok(addr) = usize::try_from(chain_ctx) else {
+        return;
+    };
+    let mut chains = CERT_CHAINS.lock();
+    if let Some(pos) = chains.iter().position(|c| c.0.as_ptr().addr() == addr) {
+        let removed = chains.swap_remove(pos);
+        // SAFETY: `removed.0` berasal dari `Box::into_raw` dan dimiliki eksklusif.
+        unsafe { drop(alloc::boxed::Box::from_raw(removed.0.as_ptr())) };
+    }
 }
 
 extern "win64" fn crypt32_verify_chain_policy(
@@ -341,19 +415,34 @@ extern "win64" fn crypt32_verify_chain_policy(
     _para: u64,
     status_out: *mut u8,
 ) -> i32 {
-    let ok = chain_ctx != 0;
+    let ok = if chain_ctx == 0 {
+        false
+    } else if let Ok(addr) = usize::try_from(chain_ctx) {
+        let chains = CERT_CHAINS.lock();
+        chains.iter().find_map(|c| {
+            if c.0.as_ptr().addr() == addr {
+                // SAFETY: `c.0` valid selama tersimpan di `CERT_CHAINS`.
+                Some(unsafe { c.0.as_ref().dw_error_status == 0 })
+            } else {
+                None
+            }
+        }).unwrap_or(false)
+    } else {
+        false
+    };
     if !status_out.is_null() {
-        // SAFETY: `CERT_CHAIN_POLICY_STATUS` berukuran minimal 16 byte (`cbSize`, `dwError`).
-        unsafe {
+        // SAFETY: Baca `cbSize` 4 byte pertama terlebih dahulu sebelum menulis `dwError`.
+        let cb_size = unsafe { status_out.cast::<u32>().read_unaligned() };
+        if cb_size >= 8 {
             let err_code: u32 = if ok { 0 } else { 0x800B_0109 }; // CERT_E_UNTRUSTEDROOT
-            status_out.add(4).cast::<u32>().write_unaligned(err_code);
+            // SAFETY: `cb_size >= 8` menjamin offset `+4..+8` writable.
+            unsafe { status_out.add(4).cast::<u32>().write_unaligned(err_code) };
         }
     }
     1
 }
 
 define_traced_stub!(c32_stub_find, "crypt32.dll", "CertFindCertificateInStore", StubReturnKind::Zero);
-define_traced_stub!(c32_stub_free_chain, "crypt32.dll", "CertFreeCertificateChain", StubReturnKind::Zero);
 define_traced_stub!(c32_stub_prop, "crypt32.dll", "CertGetCertificateContextProperty", StubReturnKind::Zero);
 define_traced_stub!(c32_stub_eku, "crypt32.dll", "CertGetEnhancedKeyUsage", StubReturnKind::Zero);
 define_traced_stub!(c32_stub_iku, "crypt32.dll", "CertGetIntendedKeyUsage", StubReturnKind::Zero);
@@ -382,7 +471,7 @@ pub fn resolve_crypt32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress
         "CertDuplicateCertificateContext" => (crypt32_dup_cert_ctx as *const ()).addr(),
         "CertEnumCertificatesInStore" => (crypt32_enum_certs_in_store as *const ()).addr(),
         "CertFindCertificateInStore" => (c32_stub_find as *const ()).addr(),
-        "CertFreeCertificateChain" => (c32_stub_free_chain as *const ()).addr(),
+        "CertFreeCertificateChain" => (crypt32_free_cert_chain as *const ()).addr(),
         "CertFreeCertificateContext" => (crypt32_free_cert_ctx as *const ()).addr(),
         "CertGetCertificateContextProperty" => (c32_stub_prop as *const ()).addr(),
         "CertGetEnhancedKeyUsage" => (c32_stub_eku as *const ()).addr(),
@@ -474,7 +563,10 @@ extern "win64" fn wintrust_calc_hash(
         let cap = unsafe { hash_len.read() };
         // SAFETY: `hash_len` sudah dicek non-null dan valid ditulis 4 byte oleh ABI Win64.
         unsafe { hash_len.write(20) };
-        if !hash_out.is_null() && cap >= 20 {
+        if !hash_out.is_null() {
+            if cap < 20 {
+                return 0;
+            }
             // SAFETY: `hash_out` writable 20 byte.
             unsafe { core::ptr::write_bytes(hash_out, 0xAA, 20) };
         }
@@ -548,6 +640,44 @@ mod tests {
         assert_eq!(wintrust_catalog_info_from_context(1, &mut info, 0), 1);
         assert_ne!(info.wsz_catalog_file[0], 0);
         assert_eq!(wintrust_release_catalog_context(0, 1, 0), 1);
+        set_stub_wintrust_enabled(false);
+    }
+
+    #[test]
+    fn crypt32_cert_context_survives_cert_close_store_and_chain_policy_checks_size() {
+        let store = crypt32_open_store(0, 0, 0, 0, 0);
+        assert_ne!(store, 0);
+        let dummy_der = [0x30u8, 0x03, 0x02, 0x01, 0x05];
+        assert_eq!(
+            crypt32_add_encoded_cert(store, 1, dummy_der.as_ptr(), 5, 0, core::ptr::null_mut()),
+            1
+        );
+        let ctx = crypt32_enum_certs_in_store(store, core::ptr::null());
+        assert!(!ctx.is_null());
+        // Tutup store terlebih dahulu — `ctx->pb_cert_encoded` WAJIB tetap valid!
+        assert_eq!(crypt32_close_store(store, 0), 1);
+        // SAFETY: `ctx` masih dimiliki pemanggil sampai `CertFreeCertificateContext`.
+        let slice = unsafe {
+            core::slice::from_raw_parts((*ctx).pb_cert_encoded, (*ctx).cb_cert_encoded as usize)
+        };
+        assert_eq!(slice, &dummy_der);
+
+        let mut chain_ptr = 0u64;
+        let _ = crypt32_get_cert_chain(0, ctx, 0, 0, 0, 0, 0, &mut chain_ptr);
+        assert_ne!(chain_ptr, 0);
+        // cbSize = 4 (< 8) tidak boleh menulis ke offset +4
+        let mut tiny = [0xFFu8; 8];
+        tiny[0..4].copy_from_slice(&4u32.to_le_bytes());
+        assert_eq!(crypt32_verify_chain_policy(0, chain_ptr, 0, tiny.as_mut_ptr()), 1);
+        assert_eq!(&tiny[4..8], &[0xFF; 4]);
+        crypt32_free_cert_chain(chain_ptr);
+        assert_eq!(crypt32_free_cert_ctx(ctx), 1);
+
+        // wintrust_calc_hash harus gagal jika hash_out non-null dan cap < 20
+        set_stub_wintrust_enabled(true);
+        let mut len = 8u32;
+        let mut small_buf = [0u8; 8];
+        assert_eq!(wintrust_calc_hash(0, &mut len, small_buf.as_mut_ptr(), 0), 0);
         set_stub_wintrust_enabled(false);
     }
 }

@@ -2,7 +2,7 @@
 //! Sink audio PipeWire (`libpipewire-0.3.so.0` + `SpscAudioRing` lock-free) dengan fallback `SilentTimer`.
 
 use core::ffi::{c_char, c_int, c_void};
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::ffi::CString;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
@@ -249,8 +249,8 @@ pub enum AudioBackendMode {
 pub struct SpscAudioRing {
     buffer: Box<[AtomicU32]>,
     capacity: usize,
-    read_pos: AtomicUsize,
-    write_pos: AtomicUsize,
+    read_pos: AtomicU64,
+    write_pos: AtomicU64,
 }
 
 impl SpscAudioRing {
@@ -264,66 +264,55 @@ impl SpscAudioRing {
         Self {
             buffer: storage.into_boxed_slice(),
             capacity: cap,
-            read_pos: AtomicUsize::new(0),
-            write_pos: AtomicUsize::new(0),
+            read_pos: AtomicU64::new(0),
+            write_pos: AtomicU64::new(0),
         }
     }
 
     /// push - Menulis sampel ke ring buffer (mengembalikan jumlah sampel tertulis tanpa lock).
     pub fn push(&self, samples: &[f32]) -> usize {
+        let cap_u64 = u64::try_from(self.capacity).unwrap_or(2);
+        let usable = cap_u64.saturating_sub(1);
         let read = self.read_pos.load(Ordering::Acquire);
         let write = self.write_pos.load(Ordering::Relaxed);
-        let used = if write >= read {
-            write - read
-        } else {
-            self.capacity - read + write
-        };
-        let free = self.capacity.saturating_sub(1).saturating_sub(used);
+        let used = write.saturating_sub(read).min(usable);
+        let free = usize::try_from(usable.saturating_sub(used)).unwrap_or(0);
         let count = samples.len().min(free);
-        let mut idx = write;
-        for &sample in &samples[..count] {
-            self.buffer[idx].store(sample.to_bits(), Ordering::Relaxed);
-            idx += 1;
-            if idx == self.capacity {
-                idx = 0;
-            }
+        for (offset, &sample) in samples[..count].iter().enumerate() {
+            let slot = usize::try_from(write.wrapping_add(u64::try_from(offset).unwrap_or(0)) % cap_u64)
+                .unwrap_or(0);
+            self.buffer[slot].store(sample.to_bits(), Ordering::Relaxed);
         }
-        self.write_pos.store(idx, Ordering::Release);
+        self.write_pos
+            .store(write.wrapping_add(u64::try_from(count).unwrap_or(0)), Ordering::Release);
         count
     }
 
     /// pop - Membaca sampel ke `out` dan mengisi sisa ruang dengan nol jika ring kosong.
     pub fn pop(&self, out: &mut [f32]) -> usize {
+        let cap_u64 = u64::try_from(self.capacity).unwrap_or(2);
         let write = self.write_pos.load(Ordering::Acquire);
         let read = self.read_pos.load(Ordering::Relaxed);
-        let avail = if write >= read {
-            write - read
-        } else {
-            self.capacity - read + write
-        };
+        let avail = usize::try_from(write.saturating_sub(read)).unwrap_or(0);
         let count = out.len().min(avail);
-        let mut idx = read;
-        for slot in &mut out[..count] {
-            *slot = f32::from_bits(self.buffer[idx].load(Ordering::Relaxed));
-            idx += 1;
-            if idx == self.capacity {
-                idx = 0;
-            }
+        for (offset, slot_out) in out[..count].iter_mut().enumerate() {
+            let slot = usize::try_from(read.wrapping_add(u64::try_from(offset).unwrap_or(0)) % cap_u64)
+                .unwrap_or(0);
+            *slot_out = f32::from_bits(self.buffer[slot].load(Ordering::Relaxed));
         }
         out[count..].fill(0.0);
-        self.read_pos.store(idx, Ordering::Release);
+        self.read_pos
+            .store(read.wrapping_add(u64::try_from(count).unwrap_or(0)), Ordering::Release);
         count
     }
 
-    /// available - Jumlah sampel yang belum dikonsumsi.
+    /// available - Jumlah sampel yang belum dikonsumsi (indeks monotonik bebas torn-wrap).
     pub fn available(&self) -> usize {
-        let write = self.write_pos.load(Ordering::Acquire);
+        let cap_u64 = u64::try_from(self.capacity).unwrap_or(2);
+        let usable = cap_u64.saturating_sub(1);
         let read = self.read_pos.load(Ordering::Acquire);
-        if write >= read {
-            write - read
-        } else {
-            self.capacity - read + write
-        }
+        let write = self.write_pos.load(Ordering::Acquire);
+        usize::try_from(write.saturating_sub(read).min(usable)).unwrap_or(0)
     }
 }
 

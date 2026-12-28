@@ -162,12 +162,47 @@ fn update_socket_peer(fd: i32, ip: IpKind) {
     }
 }
 
-fn lookup_socket_meta(fd: i32) -> (SocketProtocol, IpKind) {
+fn lookup_socket_meta(fd: i32) -> Option<(SocketProtocol, IpKind)> {
     let tbl = SOCKET_TABLE.lock();
     tbl.iter()
         .find(|m| m.fd == fd)
         .map(|m| (m.proto, m.peer_ip))
-        .unwrap_or((SocketProtocol::StreamTcp, IpKind::NonLoopback))
+}
+
+fn translate_win_sockaddr_to_linux(addr: *const u8, addr_len: i32, out: &mut [u8; 28]) -> (*const u8, u32) {
+    let len_u32 = u32::try_from(addr_len.max(0)).unwrap_or(0);
+    if addr.is_null() || addr_len < 2 {
+        return (addr, len_u32);
+    }
+    // SAFETY: `addr_len >= 2` sudah dicek.
+    let family = u16::from_le_bytes(unsafe { [addr.read(), addr.add(1).read()] });
+    if family == 23 && addr_len >= 28 {
+        // SAFETY: `addr` readable 28 byte (`sockaddr_in6`).
+        unsafe { core::ptr::copy_nonoverlapping(addr, out.as_mut_ptr(), 28) };
+        out[0..2].copy_from_slice(&AF_INET6.to_le_bytes());
+        return (out.as_ptr(), 28);
+    }
+    (addr, len_u32)
+}
+
+fn map_sockopt_to_linux(level: i32, optname: i32) -> (i32, i32) {
+    if level == 0xFFFF {
+        let mapped = match optname {
+            0x0004 => 2,  // SO_REUSEADDR
+            0x0008 => 9,  // SO_KEEPALIVE
+            0x0020 => 6,  // SO_BROADCAST
+            0x1001 => 7,  // SO_SNDBUF
+            0x1002 => 8,  // SO_RCVBUF
+            0x1005 => 21, // SO_SNDTIMEO
+            0x1006 => 20, // SO_RCVTIMEO
+            0x1007 => 4,  // SO_ERROR
+            0x1008 => 3,  // SO_TYPE
+            other => other,
+        };
+        (1, mapped) // SOL_SOCKET = 1 di Linux
+    } else {
+        (level, optname)
+    }
 }
 
 extern "win64" fn ws2_startup(_version: u16, data: *mut u8) -> i32 {
@@ -288,6 +323,15 @@ extern "win64" fn ws2_accept(sock: u64, addr: *mut u8, addr_len: *mut i32) -> u6
                 unsafe { addr_len.write(i32::try_from(len_u32).unwrap_or(0)) };
             }
             record_socket(new_fd.as_raw(), SOCK_STREAM);
+            let mut peer_buf = [0u8; 28];
+            let mut peer_len = 28u32;
+            // SAFETY: `peer_buf` writable sepanjang 28 byte.
+            let peer_ip = if unsafe { sys_getpeername(new_fd, peer_buf.as_mut_ptr(), &mut peer_len) }.is_ok() {
+                classify_raw_sockaddr(peer_buf.as_ptr(), i32::try_from(peer_len).unwrap_or(0))
+            } else {
+                IpKind::NonLoopback
+            };
+            update_socket_peer(new_fd.as_raw(), peer_ip);
             u64::try_from(new_fd.as_raw()).unwrap_or(INVALID_SOCKET)
         }
         Err(err) => {
@@ -312,8 +356,11 @@ extern "win64" fn ws2_connect(sock: u64, addr: *const u8, addr_len: i32) -> i32 
         ws2_set_last_error(WSAENOTSOCK);
         return SOCKET_ERROR;
     };
+    let Some((proto, _)) = lookup_socket_meta(fd_i32) else {
+        ws2_set_last_error(WSAENOTSOCK);
+        return SOCKET_ERROR;
+    };
     let ip_kind = classify_raw_sockaddr(addr, addr_len);
-    let (proto, _) = lookup_socket_meta(fd_i32);
     update_socket_peer(fd_i32, ip_kind);
     if FIRST_REQUEST_GATE.should_block_connect(
         BLOCK_FIRST_REQ_ENABLED.load(Ordering::Acquire),
@@ -323,9 +370,10 @@ extern "win64" fn ws2_connect(sock: u64, addr: *const u8, addr_len: i32) -> i32 
         ws2_set_last_error(WSAECONNREFUSED);
         return SOCKET_ERROR;
     }
-    let len_u32 = u32::try_from(addr_len.max(0)).unwrap_or(0);
-    // SAFETY: `addr` valid sepanjang `len_u32` byte.
-    match unsafe { sys_connect(FileDescriptor::from_raw(fd_i32), addr, len_u32) } {
+    let mut sa_buf = [0u8; 28];
+    let (linux_addr, len_u32) = translate_win_sockaddr_to_linux(addr, addr_len, &mut sa_buf);
+    // SAFETY: `linux_addr` valid sepanjang `len_u32` byte.
+    match unsafe { sys_connect(FileDescriptor::from_raw(fd_i32), linux_addr, len_u32) } {
         Ok(()) => 0,
         Err(err) => {
             ws2_set_last_error(errno_to_wsa(err));
@@ -339,7 +387,10 @@ extern "win64" fn ws2_send(sock: u64, buf: *const u8, len: i32, flags: i32) -> i
         ws2_set_last_error(WSAENOTSOCK);
         return SOCKET_ERROR;
     };
-    let (proto, peer_ip) = lookup_socket_meta(fd_i32);
+    let Some((proto, peer_ip)) = lookup_socket_meta(fd_i32) else {
+        ws2_set_last_error(WSAENOTSOCK);
+        return SOCKET_ERROR;
+    };
     if FIRST_REQUEST_GATE.should_block_send(
         BLOCK_FIRST_REQ_ENABLED.load(Ordering::Acquire),
         proto,
@@ -372,10 +423,28 @@ extern "win64" fn ws2_sendto(
         ws2_set_last_error(WSAENOTSOCK);
         return SOCKET_ERROR;
     };
+    let Some((proto, peer_ip)) = lookup_socket_meta(fd_i32) else {
+        ws2_set_last_error(WSAENOTSOCK);
+        return SOCKET_ERROR;
+    };
+    let target_ip = if !to.is_null() && to_len >= 2 {
+        classify_raw_sockaddr(to, to_len)
+    } else {
+        peer_ip
+    };
+    if FIRST_REQUEST_GATE.should_block_send(
+        BLOCK_FIRST_REQ_ENABLED.load(Ordering::Acquire),
+        proto,
+        target_ip,
+    ) {
+        ws2_set_last_error(WSAECONNREFUSED);
+        return SOCKET_ERROR;
+    }
     let n = usize::try_from(len.max(0)).unwrap_or(0);
-    let alen = u32::try_from(to_len.max(0)).unwrap_or(0);
-    // SAFETY: Pemanggil Win64 menjamin validitas `buf` dan `to`.
-    match unsafe { sys_sendto(FileDescriptor::from_raw(fd_i32), buf, n, flags, to, alen) } {
+    let mut sa_buf = [0u8; 28];
+    let (linux_to, alen) = translate_win_sockaddr_to_linux(to, to_len, &mut sa_buf);
+    // SAFETY: Pemanggil Win64 menjamin validitas `buf` dan `linux_to`.
+    match unsafe { sys_sendto(FileDescriptor::from_raw(fd_i32), buf, n, flags, linux_to, alen) } {
         Ok(sent) => i32::try_from(sent).unwrap_or(0),
         Err(err) => {
             ws2_set_last_error(errno_to_wsa(err));
@@ -583,13 +652,16 @@ extern "win64" fn ws2_setsockopt(
     let Ok(fd_i32) = i32::try_from(sock) else {
         return SOCKET_ERROR;
     };
-    let linux_level = if level == 0xFFFF { 1 } else { level };
+    let (linux_level, linux_opt) = map_sockopt_to_linux(level, optname);
     let len_u32 = u32::try_from(optlen.max(0)).unwrap_or(0);
     // SAFETY: `optval` valid sepanjang `len_u32`.
-    match unsafe { sys_setsockopt(FileDescriptor::from_raw(fd_i32), linux_level, optname, optval, len_u32) }
+    match unsafe { sys_setsockopt(FileDescriptor::from_raw(fd_i32), linux_level, linux_opt, optval, len_u32) }
     {
         Ok(()) => 0,
-        Err(_) => 0,
+        Err(err) => {
+            ws2_set_last_error(errno_to_wsa(err));
+            SOCKET_ERROR
+        }
     }
 }
 
@@ -606,7 +678,7 @@ extern "win64" fn ws2_getsockopt(
     if optlen.is_null() {
         return SOCKET_ERROR;
     }
-    let linux_level = if level == 0xFFFF { 1 } else { level };
+    let (linux_level, linux_opt) = map_sockopt_to_linux(level, optname);
     // SAFETY: `optlen` readable/writable 4 byte.
     let mut len_u32 = u32::try_from(unsafe { optlen.read() }.max(0)).unwrap_or(0);
     // SAFETY: `optval` valid.
@@ -614,7 +686,7 @@ extern "win64" fn ws2_getsockopt(
         sys_getsockopt(
             FileDescriptor::from_raw(fd_i32),
             linux_level,
-            optname,
+            linux_opt,
             optval,
             &mut len_u32,
         )
@@ -882,7 +954,7 @@ define_traced_stub!(ws2_stub_gethostbyaddr, "ws2_32.dll", "gethostbyaddr", StubR
 define_traced_stub!(ws2_stub_gethostbyname, "ws2_32.dll", "gethostbyname", StubReturnKind::Zero);
 define_traced_stub!(ws2_stub_getservbyname, "ws2_32.dll", "getservbyname", StubReturnKind::Zero);
 define_traced_stub!(ws2_stub_getservbyport, "ws2_32.dll", "getservbyport", StubReturnKind::Zero);
-define_traced_stub!(ws2_stub_async_select, "ws2_32.dll", "WSAAsyncSelect", StubReturnKind::Zero);
+define_traced_stub!(ws2_stub_async_host, "ws2_32.dll", "WSAAsyncGetHostByName", StubReturnKind::Zero);
 define_traced_stub!(ws2_stub_cancel_async, "ws2_32.dll", "WSACancelAsyncRequest", StubReturnKind::Zero);
 define_traced_stub!(ws2_stub_fd_isset, "ws2_32.dll", "__WSAFDIsSet", StubReturnKind::Zero);
 
@@ -939,7 +1011,7 @@ pub fn resolve_ws2_32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress>
             55 => (ws2_stub_getservbyname as *const ()).addr(),
             56 => (ws2_stub_getservbyport as *const ()).addr(),
             57 => (ws2_gethostname as *const ()).addr(),
-            103 => (ws2_stub_async_select as *const ()).addr(),
+            103 => (ws2_stub_async_host as *const ()).addr(),
             108 => (ws2_stub_cancel_async as *const ()).addr(),
             111 => (ws2_get_last_error as *const ()).addr(),
             112 => (ws2_set_last_error as *const ()).addr(),
@@ -1045,6 +1117,53 @@ mod tests {
         );
         assert_eq!(ws2_get_last_error(), 10061);
         assert_eq!(ws2_send(ext, b"x".as_ptr(), 1, 0), -1);
+        assert_eq!(ws2_get_last_error(), 10061);
+        let _ = ws2_closesocket(ext);
+        set_block_first_req_enabled(false);
+        reset_first_request_gate_for_test();
+    }
+
+    #[test]
+    fn ws2_32_accepted_loopback_send_and_invalid_fd_preserve_first_req_gate() {
+        set_block_first_req_enabled(true);
+        reset_first_request_gate_for_test();
+
+        // send() pada fd tidak valid harus gagal WSAENOTSOCK tanpa menghabiskan gate.
+        assert_eq!(ws2_send(999_999, b"x".as_ptr(), 1, 0), -1);
+        assert_eq!(ws2_get_last_error(), WSAENOTSOCK);
+
+        let listener = ws2_socket(2, 1, 6);
+        let mut bind_addr = SockAddrIn {
+            sin_family: 2,
+            sin_port: 0,
+            sin_addr: [127, 0, 0, 1],
+            sin_zero: [0; 8],
+        };
+        assert_eq!(ws2_bind(listener, core::ptr::from_ref(&bind_addr).cast(), 16), 0);
+        let mut name_len = 16i32;
+        assert_eq!(ws2_getsockname(listener, core::ptr::from_mut(&mut bind_addr).cast(), &mut name_len), 0);
+        assert_eq!(ws2_listen(listener, 4), 0);
+        let client = ws2_socket(2, 1, 6);
+        assert_eq!(ws2_connect(client, core::ptr::from_ref(&bind_addr).cast(), 16), 0);
+        let accepted = ws2_accept(listener, core::ptr::null_mut(), core::ptr::null_mut());
+        // send() dari sisi accepted loopback tidak boleh mengonsumsi gate!
+        assert_eq!(ws2_send(accepted, b"ok".as_ptr(), 2, 0), 2);
+        let mut rbuf = [0u8; 4];
+        assert_eq!(ws2_recv(client, rbuf.as_mut_ptr(), 4, 0), 2);
+        assert_eq!(&rbuf[..2], b"ok");
+        let _ = ws2_closesocket(accepted);
+        let _ = ws2_closesocket(client);
+        let _ = ws2_closesocket(listener);
+
+        // Pastikan gate TCP non-loopback masih utuh!
+        let ext = ws2_socket(2, 1, 6);
+        let ext_addr = SockAddrIn {
+            sin_family: 2,
+            sin_port: 443u16.to_be(),
+            sin_addr: [192, 0, 2, 1],
+            sin_zero: [0; 8],
+        };
+        assert_eq!(ws2_connect(ext, core::ptr::from_ref(&ext_addr).cast(), 16), -1);
         assert_eq!(ws2_get_last_error(), 10061);
         let _ = ws2_closesocket(ext);
         set_block_first_req_enabled(false);

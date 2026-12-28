@@ -413,6 +413,15 @@ extern "win64" fn user32_destroy_window(hwnd: u64) -> i32 {
             conn.destroy_window(wl_win);
         }
     }
+    if guard.active_hwnd == hwnd {
+        guard.active_hwnd = 0;
+    }
+    if guard.focus_hwnd == hwnd {
+        guard.focus_hwnd = 0;
+    }
+    if guard.capture_hwnd == hwnd {
+        guard.capture_hwnd = 0;
+    }
     linux_host::trace_named_call("user32.dll", "DestroyWindow", 1);
     1
 }
@@ -865,15 +874,22 @@ fn evdev_to_vk(key: u32) -> (u8, Option<u32>) {
     }
 }
 
+fn pick_primary_hwnd(state: &User32State) -> u64 {
+    if state.focus_hwnd != 0 {
+        state.focus_hwnd
+    } else if state.active_hwnd != 0 {
+        state.active_hwnd
+    } else {
+        state.registry.foreground_window().map(|h| h.0).unwrap_or(0)
+    }
+}
+
 fn pump_wayland_into_state(state: &mut User32State) {
     let events = match state.wayland.as_mut() {
         Some(conn) => conn.pump_events(0),
         None => return,
     };
-    let target_hwnd = state
-        .focus_hwnd
-        .max(state.active_hwnd)
-        .max(state.registry.foreground_window().map(|h| h.0).unwrap_or(0));
+    let target_hwnd = pick_primary_hwnd(state);
     for ev in events {
         match ev {
             WaylandInputEvent::Key {
@@ -1026,17 +1042,26 @@ extern "win64" fn user32_get_message_w(
     min: u32,
     max: u32,
 ) -> i32 {
-    let got = peek_message_inner(msg_out, hwnd, min, max, 1);
-    if got == 0 {
-        return 0;
-    }
-    if !msg_out.is_null() {
-        // SAFETY: `msg_out` baru ditulis oleh `peek_message_inner`.
-        if unsafe { (*msg_out).message } == WM_QUIT {
-            return 0;
+    loop {
+        if peek_message_inner(msg_out, hwnd, min, max, 1) != 0 {
+            if !msg_out.is_null() {
+                // SAFETY: `msg_out` baru ditulis oleh `peek_message_inner`.
+                if unsafe { (*msg_out).message } == WM_QUIT {
+                    return 0;
+                }
+            }
+            return 1;
         }
+        let has_wayland = state_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .wayland
+            .is_some();
+        if !has_wayland {
+            return -1;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(4));
     }
-    1
 }
 extern "win64" fn user32_translate_message(_msg: *const MsgLayout) -> i32 {
     1
@@ -1203,11 +1228,15 @@ extern "win64" fn user32_is_iconic(_hwnd: u64) -> i32 {
 }
 extern "win64" fn user32_get_active_window() -> u64 {
     let g = state_lock().lock().unwrap_or_else(|e| e.into_inner());
-    g.active_hwnd.max(g.registry.foreground_window().map(|h| h.0).unwrap_or(0))
+    if g.active_hwnd != 0 {
+        g.active_hwnd
+    } else {
+        g.registry.foreground_window().map(|h| h.0).unwrap_or(0)
+    }
 }
 extern "win64" fn user32_get_focus() -> u64 {
     let g = state_lock().lock().unwrap_or_else(|e| e.into_inner());
-    g.focus_hwnd.max(g.registry.foreground_window().map(|h| h.0).unwrap_or(0))
+    pick_primary_hwnd(&g)
 }
 extern "win64" fn user32_set_focus(hwnd: u64) -> u64 {
     let mut g = state_lock().lock().unwrap_or_else(|e| e.into_inner());
@@ -1274,21 +1303,46 @@ extern "win64" fn user32_get_monitor_info_a(_monitor: u64, info: *mut MonitorInf
     }
     1
 }
-extern "win64" fn user32_register_class_w(wc: *const WndClassExWLayout) -> u16 {
+/// WndClassWLayout - Layout ABI `WNDCLASSW` Windows x64 (72 byte fixed-width).
+#[repr(C)]
+struct WndClassWLayout {
+    style: u32,
+    padding0: u32,
+    wnd_proc: u64,
+    cls_extra: i32,
+    wnd_extra: i32,
+    instance: u64,
+    icon: u64,
+    cursor: u64,
+    background: u64,
+    menu_name: *const u16,
+    class_name: *const u16,
+}
+
+const _: () = assert!(core::mem::size_of::<WndClassWLayout>() == 72);
+const _: () = assert!(core::mem::offset_of!(WndClassWLayout, class_name) == 64);
+
+extern "win64" fn user32_register_class_w(wc: *const WndClassWLayout) -> u16 {
     if wc.is_null() {
         return 0;
     }
-    // WNDCLASSW memiliki offset class_name berbeda, sehingga gunakan registrasi kelas aman.
-    let mut name = SmallVec::<[u16; 64]>::new();
-    name.extend_from_slice(&[b'W' as u16, b'3' as u16, b'B' as u16]);
+    // SAFETY: `wc` non-null readable 72 byte sesuai ABI `WNDCLASSW`.
+    let cls = unsafe { &*wc };
+    if cls.class_name.is_null() {
+        return 0;
+    }
+    let class_name = read_wide_cstr(cls.class_name, 256);
+    if class_name.is_empty() {
+        return 0;
+    }
     let mut g = state_lock().lock().unwrap_or_else(|e| e.into_inner());
     g.registry.register_class(WindowClassRecord {
-        class_name: name,
-        window_proc: 0,
-        instance: 0,
-        style: 0,
-        cls_extra: 0,
-        wnd_extra: 0,
+        class_name,
+        window_proc: cls.wnd_proc,
+        instance: cls.instance,
+        style: cls.style,
+        cls_extra: cls.cls_extra,
+        wnd_extra: cls.wnd_extra,
     })
 }
 extern "win64" fn user32_unregister_class_w(_name: *const u16, _inst: u64) -> i32 {
@@ -1796,5 +1850,39 @@ mod tests {
         assert_eq!(user32_peek_message_a(&mut m3, 0, 0, 0, 1), 1);
         assert_eq!(m3.message, WM_QUIT);
         assert_eq!(m3.w_param, 9);
+    }
+
+    #[test]
+    fn user32_register_class_w_and_destroy_window_clear_stale_focus() {
+        let cls_name: [u16; 7] = [b'W' as u16, b'C' as u16, b'l' as u16, b's' as u16, b'1' as u16, b'W' as u16, 0];
+        let wc = WndClassWLayout {
+            style: 0,
+            padding0: 0,
+            wnd_proc: u64::try_from((reentrant_test_wndproc as *const ()).addr()).unwrap_or(0),
+            cls_extra: 0,
+            wnd_extra: 0,
+            instance: 0,
+            icon: 0,
+            cursor: 0,
+            background: 0,
+            menu_name: core::ptr::null(),
+            class_name: cls_name.as_ptr(),
+        };
+        assert_ne!(user32_register_class_w(&wc), 0);
+        let hwnd = {
+            let mut g = state_lock().lock().unwrap_or_else(|e| e.into_inner());
+            let mut nv = SmallVec::<[u16; 64]>::new();
+            nv.extend_from_slice(&cls_name[..6]);
+            assert!(g.registry.find_class(&nv).is_some());
+            let r = RectLayout { left: 0, top: 0, right: 32, bottom: 32 };
+            g.registry.create_window(&nv, &nv, 0, 0, r, r, 0, 0).map(|h| h.0).unwrap_or(0)
+        };
+        assert_ne!(hwnd, 0);
+        let _ = user32_set_focus(hwnd);
+        let _ = user32_set_foreground_window(hwnd);
+        assert_eq!(user32_get_focus(), hwnd);
+        assert_eq!(user32_destroy_window(hwnd), 1);
+        assert_ne!(user32_get_focus(), hwnd);
+        assert_ne!(user32_get_active_window(), hwnd);
     }
 }

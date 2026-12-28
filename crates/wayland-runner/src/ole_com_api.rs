@@ -2,7 +2,7 @@
 //! Builtin `ole32.dll` (14 simbol) dan `oleaut32.dll` (9 ordinal) dengan COM WASAPI vtable.
 
 use core::alloc::Layout;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
@@ -18,10 +18,32 @@ pub const BUILTIN_OLE32_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_001
 pub const BUILTIN_OLEAUT32_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_001B);
 
 const S_OK: u32 = 0;
+const E_NOTIMPL: u32 = 0x8000_4001;
 const E_NOINTERFACE: u32 = 0x8000_4002;
 const E_POINTER: u32 = 0x8000_4003;
 const E_INVALIDARG: u32 = 0x8007_0057;
 const CLASS_E_CLASSNOTAVAILABLE: u32 = 0x8004_0111;
+const AUDCLNT_E_BUFFER_TOO_LARGE: u32 = 0x8889_0006;
+const AUDCLNT_E_OUTOFORDER: u32 = 0x8889_0008;
+
+const IID_IUNKNOWN: GuidLayout = GuidLayout {
+    data1: 0x0000_0000,
+    data2: 0x0000,
+    data3: 0x0000,
+    data4: [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
+};
+const IID_IMMDEVICE_ENUMERATOR: GuidLayout = GuidLayout {
+    data1: 0xA956_64D2,
+    data2: 0x9614,
+    data3: 0x4F35,
+    data4: [0xA7, 0x46, 0xDE, 0x8D, 0xB6, 0x36, 0x17, 0xE6],
+};
+const IID_IMMDEVICE: GuidLayout = GuidLayout {
+    data1: 0xD666_063F,
+    data2: 0x1587,
+    data3: 0x4E43,
+    data4: [0x81, 0xF1, 0xB9, 0x48, 0xE8, 0x07, 0x36, 0x3F],
+};
 
 const SAMPLE_RATE: u32 = 48_000;
 const CHANNELS: u32 = 2;
@@ -188,6 +210,7 @@ struct AudioClientObj {
     refs: AtomicU32,
     sink: PipeWireSink,
     staging: Mutex<Vec<f32>>,
+    in_flight: AtomicBool,
 }
 
 #[repr(C)]
@@ -207,9 +230,16 @@ struct AudioRenderClientObj {
 }
 
 // Enumerator impl
-extern "win64" fn enum_qi(this: *mut MmDeviceEnumeratorObj, _iid: *const GuidLayout, out: *mut *mut u8) -> u32 {
-    if out.is_null() {
+extern "win64" fn enum_qi(this: *mut MmDeviceEnumeratorObj, iid: *const GuidLayout, out: *mut *mut u8) -> u32 {
+    if out.is_null() || iid.is_null() {
         return E_POINTER;
+    }
+    // SAFETY: `iid` valid 16 byte.
+    let req = unsafe { *iid };
+    if req != IID_IUNKNOWN && req != IID_IMMDEVICE_ENUMERATOR {
+        // SAFETY: `out` writable 8 byte.
+        unsafe { out.write(core::ptr::null_mut()) };
+        return E_NOINTERFACE;
     }
     let _ = enum_add_ref(this);
     // SAFETY: `out` valid writable 8 byte.
@@ -278,9 +308,16 @@ static MM_DEVICE_ENUM_VTBL: MmDeviceEnumeratorVtbl = MmDeviceEnumeratorVtbl {
 };
 
 // Device impl
-extern "win64" fn dev_qi(this: *mut MmDeviceObj, _iid: *const GuidLayout, out: *mut *mut u8) -> u32 {
-    if out.is_null() {
+extern "win64" fn dev_qi(this: *mut MmDeviceObj, iid: *const GuidLayout, out: *mut *mut u8) -> u32 {
+    if out.is_null() || iid.is_null() {
         return E_POINTER;
+    }
+    // SAFETY: `iid` valid 16 byte.
+    let req = unsafe { *iid };
+    if req != IID_IUNKNOWN && req != IID_IMMDEVICE {
+        // SAFETY: `out` writable 8 byte.
+        unsafe { out.write(core::ptr::null_mut()) };
+        return E_NOINTERFACE;
     }
     let _ = dev_add_ref(this);
     // SAFETY: `out` writable 8 byte.
@@ -317,12 +354,16 @@ extern "win64" fn dev_activate(_this: *mut MmDeviceObj, iid: *const GuidLayout, 
         return E_NOINTERFACE;
     }
     let sink = PipeWireSink::open(SAMPLE_RATE, CHANNELS);
+    let cap_samples = usize::try_from(sink.buffer_capacity_frames())
+        .unwrap_or(4096)
+        .saturating_mul(usize::try_from(CHANNELS).unwrap_or(2));
     eprintln!("[AUDIO] WASAPI backend={:?}", sink.mode());
     let client = Box::into_raw(Box::new(AudioClientObj {
         vtbl: &AUDIO_CLIENT_VTBL,
         refs: AtomicU32::new(1),
         sink,
-        staging: Mutex::new(vec![0.0; 4096 * usize::try_from(CHANNELS).unwrap_or(2)]),
+        staging: Mutex::new(vec![0.0; cap_samples]),
+        in_flight: AtomicBool::new(false),
     }));
     // SAFETY: `out` writable 8 byte.
     unsafe { out.write(client.cast::<u8>()) };
@@ -369,9 +410,16 @@ static MM_DEVICE_VTBL: MmDeviceVtbl = MmDeviceVtbl {
 };
 
 // AudioClient impl
-extern "win64" fn ac_qi(this: *mut AudioClientObj, _iid: *const GuidLayout, out: *mut *mut u8) -> u32 {
-    if out.is_null() {
+extern "win64" fn ac_qi(this: *mut AudioClientObj, iid: *const GuidLayout, out: *mut *mut u8) -> u32 {
+    if out.is_null() || iid.is_null() {
         return E_POINTER;
+    }
+    // SAFETY: `iid` valid 16 byte.
+    let req = unsafe { *iid };
+    if req != IID_IUNKNOWN && req != IID_IAUDIO_CLIENT {
+        // SAFETY: `out` writable 8 byte.
+        unsafe { out.write(core::ptr::null_mut()) };
+        return E_NOINTERFACE;
     }
     let _ = ac_add_ref(this);
     // SAFETY: `out` writable 8 byte.
@@ -534,9 +582,16 @@ static AUDIO_CLIENT_VTBL: AudioClientVtbl = AudioClientVtbl {
 };
 
 // AudioRenderClient impl
-extern "win64" fn arc_qi(this: *mut AudioRenderClientObj, _iid: *const GuidLayout, out: *mut *mut u8) -> u32 {
-    if out.is_null() {
+extern "win64" fn arc_qi(this: *mut AudioRenderClientObj, iid: *const GuidLayout, out: *mut *mut u8) -> u32 {
+    if out.is_null() || iid.is_null() {
         return E_POINTER;
+    }
+    // SAFETY: `iid` valid 16 byte.
+    let req = unsafe { *iid };
+    if req != IID_IUNKNOWN && req != IID_IAUDIO_RENDER_CLIENT {
+        // SAFETY: `out` writable 8 byte.
+        unsafe { out.write(core::ptr::null_mut()) };
+        return E_NOINTERFACE;
     }
     let _ = arc_add_ref(this);
     // SAFETY: `out` writable 8 byte.
@@ -571,17 +626,36 @@ extern "win64" fn arc_get_buffer(this: *mut AudioRenderClientObj, num_frames: u3
     if this.is_null() || out.is_null() {
         return E_POINTER;
     }
+    // SAFETY: `parent` dijaga tetap hidup oleh refcount `AudioRenderClientObj`.
+    let parent = unsafe { &*(*this).parent };
+    if num_frames > parent.sink.buffer_capacity_frames() {
+        // SAFETY: `out` writable 8 byte.
+        unsafe { out.write(core::ptr::null_mut()) };
+        return AUDCLNT_E_BUFFER_TOO_LARGE;
+    }
+    if parent
+        .in_flight
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        // SAFETY: `out` writable 8 byte.
+        unsafe { out.write(core::ptr::null_mut()) };
+        return AUDCLNT_E_OUTOFORDER;
+    }
+    let Ok(mut staging) = parent.staging.lock() else {
+        parent.in_flight.store(false, Ordering::Release);
+        return E_POINTER;
+    };
     let need_samples = usize::try_from(num_frames)
         .unwrap_or(0)
         .saturating_mul(usize::try_from(CHANNELS).unwrap_or(2));
-    // SAFETY: `parent` dijaga tetap hidup oleh refcount `AudioRenderClientObj`.
-    let parent = unsafe { &*(*this).parent };
-    let Ok(mut staging) = parent.staging.lock() else {
-        return E_POINTER;
-    };
-    if staging.len() < need_samples {
-        staging.resize(need_samples, 0.0);
+    if need_samples > staging.len() {
+        parent.in_flight.store(false, Ordering::Release);
+        // SAFETY: `out` writable 8 byte.
+        unsafe { out.write(core::ptr::null_mut()) };
+        return AUDCLNT_E_BUFFER_TOO_LARGE;
     }
+    // Buffer tidak pernah di-resize setelah alokasi awal sehingga pointer stabil hingga `ReleaseBuffer`.
     let ptr = staging.as_mut_ptr().cast::<u8>();
     // SAFETY: `out` writable 8 byte.
     unsafe { out.write(ptr) };
@@ -591,11 +665,14 @@ extern "win64" fn arc_release_buffer(this: *mut AudioRenderClientObj, num_frames
     if this.is_null() {
         return E_POINTER;
     }
+    // SAFETY: `parent` dijaga tetap hidup oleh refcount `AudioRenderClientObj`.
+    let parent = unsafe { &*(*this).parent };
+    if !parent.in_flight.swap(false, Ordering::AcqRel) {
+        return AUDCLNT_E_OUTOFORDER;
+    }
     let need_samples = usize::try_from(num_frames)
         .unwrap_or(0)
         .saturating_mul(usize::try_from(CHANNELS).unwrap_or(2));
-    // SAFETY: `parent` dijaga tetap hidup oleh refcount `AudioRenderClientObj`.
-    let parent = unsafe { &*(*this).parent };
     if let Ok(mut staging) = parent.staging.lock() {
         let len = need_samples.min(staging.len());
         if (flags & 0x2) != 0 {
@@ -683,7 +760,7 @@ extern "win64" fn ole_co_create_instance(
     clsid: *const GuidLayout,
     _outer: *mut u8,
     _clsctx: u32,
-    _iid: *const GuidLayout,
+    iid: *const GuidLayout,
     out: *mut *mut u8,
 ) -> u32 {
     if clsid.is_null() || out.is_null() {
@@ -691,6 +768,15 @@ extern "win64" fn ole_co_create_instance(
     }
     // SAFETY: `clsid` non-null 16 byte.
     if unsafe { *clsid } == CLSID_MMDEVICE_ENUMERATOR {
+        if !iid.is_null() {
+            // SAFETY: `iid` valid 16 byte.
+            let req = unsafe { *iid };
+            if req != IID_IUNKNOWN && req != IID_IMMDEVICE_ENUMERATOR && req != CLSID_MMDEVICE_ENUMERATOR {
+                // SAFETY: `out` writable 8 byte.
+                unsafe { out.write(core::ptr::null_mut()) };
+                return E_NOINTERFACE;
+            }
+        }
         let obj = Box::into_raw(Box::new(MmDeviceEnumeratorObj {
             vtbl: &MM_DEVICE_ENUM_VTBL,
             refs: AtomicU32::new(1),
@@ -723,8 +809,10 @@ extern "win64" fn ole_prop_variant_copy(dst: *mut u8, src: *const u8) -> u32 {
     if dst.is_null() || src.is_null() {
         return E_INVALIDARG;
     }
-    // SAFETY: `PROPVARIANT` Win64 berukuran 24 byte.
-    unsafe { core::ptr::copy_nonoverlapping(src, dst, 24) };
+    if dst.cast_const() != src {
+        // SAFETY: `PROPVARIANT` Win64 berukuran 24 byte; gunakan `copy` untuk keamanan overlap.
+        unsafe { core::ptr::copy(src, dst, 24) };
+    }
     S_OK
 }
 
@@ -788,8 +876,22 @@ extern "win64" fn oa_variant_init(var: *mut u8) {
 extern "win64" fn oa_variant_clear(var: *mut u8) -> u32 {
     ole_prop_variant_clear(var)
 }
-extern "win64" fn oa_variant_copy(dst: *mut u8, src: *const u8) -> u32 {
-    ole_prop_variant_copy(dst, src)
+/// oa_variant_change_type - Handler ordinal `#12` (`VariantChangeType`).
+extern "win64" fn oa_variant_change_type(
+    dst: *mut u8,
+    src: *const u8,
+    _flags: u16,
+    vt: u16,
+) -> u32 {
+    if dst.is_null() || src.is_null() {
+        return E_INVALIDARG;
+    }
+    // SAFETY: `vt` disimpan di offset 0 pada `VARIANT` Win64 (24 byte).
+    let src_vt = unsafe { src.cast::<u16>().read_unaligned() };
+    if src_vt == vt {
+        return ole_prop_variant_copy(dst, src);
+    }
+    E_NOTIMPL
 }
 extern "win64" fn oa_safearray_access_data(_psa: *mut u8, out: *mut *mut u8) -> u32 {
     if !out.is_null() {
@@ -839,7 +941,7 @@ pub fn resolve_oleaut32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddres
         7 => (oa_sys_string_len as *const ()).addr(),
         8 => (oa_variant_init as *const ()).addr(),
         9 => (oa_variant_clear as *const ()).addr(),
-        12 => (oa_variant_copy as *const ()).addr(),
+        12 => (oa_variant_change_type as *const ()).addr(),
         23 => (oa_safearray_access_data as *const ()).addr(),
         24 => (oa_safearray_unaccess_data as *const ()).addr(),
         _ => return None,
@@ -941,5 +1043,65 @@ mod tests {
             assert_eq!(((*(*enumerator).vtbl).release)(enumerator), 0);
         }
         ole_co_uninit();
+    }
+
+    #[test]
+    fn ole_com_rejects_oversized_or_overlapping_get_buffer_wrong_iid_and_variant_change_type() {
+        let mut enum_raw: *mut u8 = core::ptr::null_mut();
+        assert_eq!(
+            ole_co_create_instance(
+                &CLSID_MMDEVICE_ENUMERATOR,
+                core::ptr::null_mut(),
+                1,
+                &IID_IAUDIO_RENDER_CLIENT,
+                &mut enum_raw,
+            ),
+            E_NOINTERFACE
+        );
+        assert!(enum_raw.is_null());
+
+        assert_eq!(
+            ole_co_create_instance(
+                &CLSID_MMDEVICE_ENUMERATOR,
+                core::ptr::null_mut(),
+                1,
+                &IID_IMMDEVICE_ENUMERATOR,
+                &mut enum_raw,
+            ),
+            S_OK
+        );
+        let enumerator = enum_raw.cast::<MmDeviceEnumeratorObj>();
+        let mut dev: *mut MmDeviceObj = core::ptr::null_mut();
+        // SAFETY: Vtable COM valid.
+        unsafe {
+            assert_eq!(((*(*enumerator).vtbl).get_default_audio_endpoint)(enumerator, 0, 0, &mut dev), S_OK);
+            let mut bogus: *mut u8 = core::ptr::null_mut();
+            assert_eq!(((*(*dev).vtbl).query_interface)(dev, &IID_IAUDIO_RENDER_CLIENT, &mut bogus), E_NOINTERFACE);
+            assert!(bogus.is_null());
+            let mut client_raw: *mut u8 = core::ptr::null_mut();
+            assert_eq!(((*(*dev).vtbl).activate)(dev, &IID_IAUDIO_CLIENT, 1, core::ptr::null(), &mut client_raw), S_OK);
+            let client = client_raw.cast::<AudioClientObj>();
+            let mut rc_raw: *mut u8 = core::ptr::null_mut();
+            assert_eq!(((*(*client).vtbl).get_service)(client, &IID_IAUDIO_RENDER_CLIENT, &mut rc_raw), S_OK);
+            let rc = rc_raw.cast::<AudioRenderClientObj>();
+            let mut p1: *mut u8 = core::ptr::null_mut();
+            assert_eq!(((*(*rc).vtbl).get_buffer)(rc, u32::MAX, &mut p1), AUDCLNT_E_BUFFER_TOO_LARGE);
+            assert!(p1.is_null());
+            assert_eq!(((*(*rc).vtbl).get_buffer)(rc, 64, &mut p1), S_OK);
+            let mut p2: *mut u8 = core::ptr::null_mut();
+            assert_eq!(((*(*rc).vtbl).get_buffer)(rc, 64, &mut p2), AUDCLNT_E_OUTOFORDER);
+            assert_eq!(((*(*rc).vtbl).release_buffer)(rc, 64, 0), S_OK);
+            assert_eq!(((*(*rc).vtbl).release)(rc), 0);
+            assert_eq!(((*(*client).vtbl).release)(client), 0);
+            assert_eq!(((*(*dev).vtbl).release)(dev), 0);
+            assert_eq!(((*(*enumerator).vtbl).release)(enumerator), 0);
+        }
+
+        // Ordinal #12 adalah VariantChangeType: konversi vt berbeda mengembalikan E_NOTIMPL.
+        let mut src = [0u8; 24];
+        src[0..2].copy_from_slice(&3u16.to_le_bytes()); // VT_I4
+        let mut dst = [0u8; 24];
+        assert_eq!(oa_variant_change_type(dst.as_mut_ptr(), src.as_ptr(), 0, 8), E_NOTIMPL);
+        assert_eq!(oa_variant_change_type(src.as_mut_ptr(), src.as_ptr(), 0, 3), S_OK);
     }
 }

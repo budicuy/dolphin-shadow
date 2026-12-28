@@ -1232,6 +1232,10 @@ impl WaylandConnection {
                     revents: 0,
                 };
                 let ready = poll(&mut pfd, 1, timeout_ms.max(0));
+                if ready > 0 && (pfd.revents & (0x0008 | 0x0010)) != 0 {
+                    // Compositor menutup socket (POLLERR | POLLHUP); hentikan dispatch.
+                    return core::mem::take(&mut self.globals.input_events);
+                }
                 if ready > 0 && (pfd.revents & 1) != 0 {
                     let _ = (self.lib.display_dispatch)(self.display);
                 }

@@ -11,14 +11,15 @@ Seluruh 6 task Wave 3B selesai dan terverifikasi pada branch `main` (dari `760ef
 6. **Task 6 — Fixture E2E & Audit HSR:** Registrasi `SymbolRegistry::wave_three_b()` di kedua runner, perbaikan `ws2_getaddrinfo` (preferensi IPv4 + dukungan IPv6 28B) dan implementasi `CertContextLayout`/`CertEnumCertificatesInStore`/`CertFreeCertificateContext`/`CertDuplicateCertificateContext`/`CertGetCertificateChain`/`CertVerifyCertificateChainPolicy`, serta fixture freestanding `fixtures/windows-m3/wave3b_net_win_audio_test.exe` (8.0K).
 
 ## Hasil Pengujian & Audit
-- **Unit & E2E Workspace (`cargo test --workspace`):** **203/203 PASS** (`executable-runner` E2E 23, `linux-host` 77, `portable-executable` 21, `wayland-runner` 26, `windows-runtime` 56).
-- **Miri (`cargo +nightly miri test -p portable-executable -p windows-runtime`):** **77/77 PASS** (`portable-executable` 21, `windows-runtime` 56).
+- **Unit & E2E Workspace (`cargo test --workspace`):** **208/208 PASS** (`executable-runner` E2E 23, `linux-host` 79, `portable-executable` 21, `wayland-runner` 29, `windows-runtime` 56).
+- **Miri (`cargo +nightly miri test -p portable-executable -p windows-runtime`):** **77/77 PASS** (full run pra-fix-pass) + **5/5 PASS** re-check `windows-runtime` (`net_types`/`window_types`).
 - **Clippy (`cargo clippy --workspace --all-targets -- -D warnings`):** **0 warning**.
+- **Final Review (`pro`, `760ef2e..b83c1a3`):** Seluruh **5 temuan Critical** dan **6 temuan Important** diperbaiki dalam satu fix pass (UAF `crypt32` dengan `Arc<[u8]>` + `MinimalCertChainContext`, `IAudioRenderClient::GetBuffer` prealloc + `in_flight`, TLS `SSL_set1_host` + tolak silent `SSL_VERIFY_NONE` + port `0` → `443` + `WinHttpAsyncResultLayout` 16B + `Condvar` + `closed`, `oleaut32!#12` `VariantChangeType` + IID validation, `ws2_32` accepted-loopback `peer_ip` + `WSAENOTSOCK` + `sendto` gate + translasi `AF_INET6`/`SO_*` + ordinal `#103`, `winhttp` redirect header strip & `QueryHeaders`, `SpscAudioRing` indeks monotonik `AtomicU64`, `user32` blocking `GetMessageW`/`WNDCLASSW`/focus cleanup, `wayland_client` `POLLERR`/`POLLHUP`).
 - **Fixture Wave 3B:**
   - `wave_three_b_net_wintrust_msgloop_and_wasapi_fixture_passes_e2e`: **PASS** (`NET_GATE_BLOCKED=1`, `PASS: wave3b-complete`, exit `0`).
   - `wave_three_b_wintrust_disabled_rejects_catalog_stub`: **PASS** (`WINTRUST_DISABLED`, exit `30`).
 - **Ukuran Binary & Statik:**
-  - `target/release/win64-runner`: **`903K`**, tanpa dynamic section (`readelf -d`).
+  - `target/release/win64-runner`: **`911K`**, tanpa dynamic section (`readelf -d`).
   - `target/release/win64-wayland-runner`: **`2.1M`**.
 - **Audit Statis `AGENTS.md`:** 0 `#[allow]`, 0 `#![allow]`, 0 `.unwrap()`/`.expect()` pada 4 crate inti, 0 kebocoran `dolphin`/`shadow` di luar header baris 1 dan test negatif, 0 dependensi `libc`/`libwayland`/`libvulkan`/`libpipewire`/`libssl`/`libcrypto` pada 4 crate inti.
 

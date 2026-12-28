@@ -7,7 +7,7 @@ use std::ffi::CString;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::os::unix::io::AsRawFd;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
 use linux_host::set_last_error_code;
@@ -45,6 +45,20 @@ const TLSEXT_NAMETYPE_HOST_NAME: c_long = 0;
 const SSL_VERIFY_PEER: c_int = 1;
 const SSL_VERIFY_NONE: c_int = 0;
 const MAX_REDIRECTS: usize = 5;
+const WINHTTP_QUERY_CONTENT_LENGTH: u32 = 5;
+const WINHTTP_QUERY_CONTENT_TYPE: u32 = 1;
+
+/// WinHttpAsyncResultLayout - Layout ABI `WINHTTP_ASYNC_RESULT` Win64 (16 byte fixed-width).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct WinHttpAsyncResultLayout {
+    dw_result: u64,
+    dw_error: u32,
+    padding0: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<WinHttpAsyncResultLayout>() == 16);
+const _: () = assert!(core::mem::offset_of!(WinHttpAsyncResultLayout, dw_error) == 8);
 
 const SYSTEM_CA_PATHS: &[&str] = &[
     "/etc/ssl/certs/ca-certificates.crt",
@@ -62,6 +76,7 @@ type SslCtxSetVerifyFn = unsafe extern "C" fn(*mut c_void, c_int, *const c_void)
 type SslNewFn = unsafe extern "C" fn(*mut c_void) -> *mut c_void;
 type SslFreeFn = unsafe extern "C" fn(*mut c_void);
 type SslSetFdFn = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
+type SslSet1HostFn = unsafe extern "C" fn(*mut c_void, *const c_char) -> c_int;
 type SslCtrlFn = unsafe extern "C" fn(*mut c_void, c_int, c_long, *mut c_void) -> c_long;
 type SslConnectFn = unsafe extern "C" fn(*mut c_void) -> c_int;
 type SslReadFn = unsafe extern "C" fn(*mut c_void, *mut c_void, c_int) -> c_int;
@@ -79,6 +94,7 @@ struct OpenSslTlsApi {
     ssl_new: SslNewFn,
     ssl_free: SslFreeFn,
     ssl_set_fd: SslSetFdFn,
+    ssl_set1_host: SslSet1HostFn,
     ssl_ctrl: SslCtrlFn,
     ssl_connect: SslConnectFn,
     ssl_read: SslReadFn,
@@ -108,6 +124,7 @@ fn load_tls_api() -> Result<&'static OpenSslTlsApi, &'static str> {
         let ssl_new_p = leaked.symbol("SSL_new")?;
         let ssl_free_p = leaked.symbol("SSL_free")?;
         let ssl_set_fd_p = leaked.symbol("SSL_set_fd")?;
+        let ssl_set1_host_p = leaked.symbol("SSL_set1_host")?;
         let ssl_ctrl_p = leaked.symbol("SSL_ctrl")?;
         let ssl_connect_p = leaked.symbol("SSL_connect")?;
         let ssl_read_p = leaked.symbol("SSL_read")?;
@@ -126,6 +143,7 @@ fn load_tls_api() -> Result<&'static OpenSslTlsApi, &'static str> {
                 ssl_new: core::mem::transmute::<*mut c_void, SslNewFn>(ssl_new_p.as_ptr()),
                 ssl_free: core::mem::transmute::<*mut c_void, SslFreeFn>(ssl_free_p.as_ptr()),
                 ssl_set_fd: core::mem::transmute::<*mut c_void, SslSetFdFn>(ssl_set_fd_p.as_ptr()),
+                ssl_set1_host: core::mem::transmute::<*mut c_void, SslSet1HostFn>(ssl_set1_host_p.as_ptr()),
                 ssl_ctrl: core::mem::transmute::<*mut c_void, SslCtrlFn>(ssl_ctrl_p.as_ptr()),
                 ssl_connect: core::mem::transmute::<*mut c_void, SslConnectFn>(ssl_connect_p.as_ptr()),
                 ssl_read: core::mem::transmute::<*mut c_void, SslReadFn>(ssl_read_p.as_ptr()),
@@ -150,7 +168,6 @@ struct CallbackBinding {
 
 #[derive(Clone)]
 struct SessionState {
-    user_agent: String,
     async_mode: bool,
     timeout_ms: u64,
     callback: Option<CallbackBinding>,
@@ -189,12 +206,16 @@ struct RequestInner {
     callback: Option<CallbackBinding>,
     response: Option<ResponseData>,
     last_error: Option<u32>,
+    closed: bool,
+    completed: bool,
 }
+
+type RequestShared = Arc<(Mutex<RequestInner>, Condvar)>;
 
 enum WinHttpObject {
     Session(SessionState),
     Connection(ConnectionState),
-    Request(Arc<Mutex<RequestInner>>),
+    Request(RequestShared),
 }
 
 struct HandleStore {
@@ -491,7 +512,12 @@ fn perform_tls_exchange(
             }
         }
     }
-    let verify_mode = if verify_tls && ca_ok {
+    if verify_tls && !ca_ok {
+        // SAFETY: `ctx` valid non-null dan dibersihkan saat gagal memuat CA sistem.
+        unsafe { (api.ctx_free)(ctx) };
+        return Err(ERROR_WINHTTP_CANNOT_CONNECT);
+    }
+    let verify_mode = if verify_tls {
         SSL_VERIFY_PEER
     } else {
         SSL_VERIFY_NONE
@@ -507,7 +533,14 @@ fn perform_tls_exchange(
         return Err(ERROR_WINHTTP_CANNOT_CONNECT);
     }
     // SAFETY: `ssl` valid dan fd hidup selama `stream` masih hidup.
-    let _ = unsafe { (api.ssl_set_fd)(ssl, stream.as_raw_fd()) };
+    if unsafe { (api.ssl_set_fd)(ssl, stream.as_raw_fd()) } != 1 {
+        // SAFETY: `ssl` dan `ctx` valid dan dibersihkan.
+        unsafe {
+            (api.ssl_free)(ssl);
+            (api.ctx_free)(ctx);
+        }
+        return Err(ERROR_WINHTTP_CANNOT_CONNECT);
+    }
     if let Ok(c_host) = CString::new(host) {
         // SAFETY: `c_host` null-terminated dan dipakai sinkron saat `SSL_ctrl` SNI.
         let _ = unsafe {
@@ -518,6 +551,17 @@ fn perform_tls_exchange(
                 c_host.as_ptr().cast_mut().cast::<c_void>(),
             )
         };
+        if verify_tls {
+            // SAFETY: `ssl` valid dan `c_host` null-terminated untuk validasi hostname X.509.
+            if unsafe { (api.ssl_set1_host)(ssl, c_host.as_ptr()) } != 1 {
+                // SAFETY: `ssl` dan `ctx` valid dan dibersihkan.
+                unsafe {
+                    (api.ssl_free)(ssl);
+                    (api.ctx_free)(ctx);
+                }
+                return Err(ERROR_WINHTTP_CANNOT_CONNECT);
+            }
+        }
     }
     // SAFETY: `ssl` valid dengan fd terbuka.
     let conn_ok = unsafe { (api.ssl_connect)(ssl) };
@@ -577,6 +621,7 @@ fn execute_http_with_redirects(req: &RequestInner) -> Result<ResponseData, u32> 
     let mut secure = req.secure;
     let mut verb = req.verb.clone();
     let mut body = req.body_to_send.clone();
+    let mut headers = req.headers.clone();
 
     for _ in 0..=MAX_REDIRECTS {
         let raw_req = build_http_request_bytes(
@@ -585,7 +630,7 @@ fn execute_http_with_redirects(req: &RequestInner) -> Result<ResponseData, u32> 
             &host,
             port,
             secure,
-            &req.headers,
+            &headers,
             &body,
         );
         let raw_resp = if secure {
@@ -608,6 +653,17 @@ fn execute_http_with_redirects(req: &RequestInner) -> Result<ResponseData, u32> 
         let Some((nh, np, npth, ns)) = parse_redirect_url(loc, &host, port, secure) else {
             return Err(ERROR_WINHTTP_INVALID_URL);
         };
+        // Tolak downgrade HTTPS -> HTTP dan buang header sensitif lintas origin.
+        if secure && !ns {
+            return Err(ERROR_WINHTTP_INVALID_URL);
+        }
+        let cross_origin = !nh.eq_ignore_ascii_case(&host) || np != port || ns != secure;
+        headers.retain(|(k, _)| {
+            !k.eq_ignore_ascii_case("host")
+                && !(cross_origin
+                    && (k.eq_ignore_ascii_case("authorization")
+                        || k.eq_ignore_ascii_case("cookie")))
+        });
         host = nh;
         port = np;
         path = npth;
@@ -641,7 +697,7 @@ fn invoke_callback_with_guest_teb(
     }
 }
 
-fn get_request_arc(handle: u64) -> Option<Arc<Mutex<RequestInner>>> {
+fn get_request_shared(handle: u64) -> Option<RequestShared> {
     let guard = STORE.lock().ok()?;
     match guard.entries.get(&handle) {
         Some(WinHttpObject::Request(arc)) => Some(Arc::clone(arc)),
@@ -657,12 +713,11 @@ extern "win64" fn wh_open(
     flags: u32,
 ) -> u64 {
     // SAFETY: `user_agent` null atau UTF-16LE null-terminated.
-    let ua = unsafe { read_utf16_cstr(user_agent) }.unwrap_or_else(|| "WinHTTP/1.0".to_string());
+    let _ua = unsafe { read_utf16_cstr(user_agent) };
     let Ok(mut store) = STORE.lock() else {
         return 0;
     };
     store.insert(WinHttpObject::Session(SessionState {
-        user_agent: ua,
         async_mode: (flags & WINHTTP_FLAG_ASYNC) != 0,
         timeout_ms: 30_000,
         callback: None,
@@ -689,12 +744,11 @@ extern "win64" fn wh_connect(
     };
     let conn = ConnectionState {
         host,
-        port: if server_port == 0 { 80 } else { server_port },
+        port: server_port,
         async_mode: sess.async_mode,
         timeout_ms: sess.timeout_ms,
         callback: sess.callback,
     };
-    let _ = sess.user_agent.len();
     store.insert(WinHttpObject::Connection(conn))
 }
 
@@ -719,9 +773,14 @@ extern "win64" fn wh_open_request(
         return 0;
     };
     let secure = (flags & WINHTTP_FLAG_SECURE) != 0;
+    let resolved_port = if conn.port == 0 {
+        if secure { 443 } else { 80 }
+    } else {
+        conn.port
+    };
     let req = RequestInner {
         host: conn.host.clone(),
-        port: conn.port,
+        port: resolved_port,
         verb,
         object_path: obj_path,
         secure,
@@ -734,8 +793,10 @@ extern "win64" fn wh_open_request(
         callback: conn.callback,
         response: None,
         last_error: None,
+        closed: false,
+        completed: false,
     };
-    store.insert(WinHttpObject::Request(Arc::new(Mutex::new(req))))
+    store.insert(WinHttpObject::Request(Arc::new((Mutex::new(req), Condvar::new()))))
 }
 
 extern "win64" fn wh_add_request_headers(
@@ -744,10 +805,11 @@ extern "win64" fn wh_add_request_headers(
     headers_len: u32,
     _modifiers: u32,
 ) -> i32 {
-    let Some(arc) = get_request_arc(req_h) else {
+    let Some(shared) = get_request_shared(req_h) else {
         set_last_error_code(ERROR_INVALID_HANDLE);
         return 0;
     };
+    let arc = &shared.0;
     let text = if headers_len == u32::MAX {
         // SAFETY: `headers_ptr` null atau UTF-16LE null-terminated.
         unsafe { read_utf16_cstr(headers_ptr) }.unwrap_or_default()
@@ -776,10 +838,11 @@ extern "win64" fn wh_send_request(
     _total_len: u32,
     context: u64,
 ) -> i32 {
-    let Some(arc) = get_request_arc(req_h) else {
+    let Some(shared) = get_request_shared(req_h) else {
         set_last_error_code(ERROR_INVALID_HANDLE);
         return 0;
     };
+    let arc = &shared.0;
     let (async_mode, cb, snapshot) = {
         let Ok(mut req) = arc.lock() else {
             return 0;
@@ -813,11 +876,11 @@ extern "win64" fn wh_send_request(
         (req.async_mode, req.callback, req.clone())
     };
     if async_mode {
-        let arc_bg = Arc::clone(&arc);
+        let shared_bg = Arc::clone(&shared);
         let _ = std::thread::spawn(move || {
             let res = execute_http_with_redirects(&snapshot);
             let err_opt = res.as_ref().err().copied();
-            if let Ok(mut guard) = arc_bg.lock() {
+            let active_cb = if let Ok(mut guard) = shared_bg.0.lock() {
                 match res {
                     Ok(resp) => {
                         guard.response = Some(resp);
@@ -827,16 +890,25 @@ extern "win64" fn wh_send_request(
                         guard.last_error = Some(code);
                     }
                 }
-            }
-            if let Some(binding) = cb {
+                guard.completed = true;
+                shared_bg.1.notify_all();
+                if guard.closed { None } else { guard.callback }
+            } else {
+                None
+            };
+            if let Some(binding) = active_cb.or(cb.filter(|_| false)) {
                 if let Some(code) = err_opt {
-                    let info = code.to_ne_bytes();
+                    let async_res = WinHttpAsyncResultLayout {
+                        dw_result: 1, // API_SEND_REQUEST
+                        dw_error: code,
+                        padding0: 0,
+                    };
                     invoke_callback_with_guest_teb(
                         binding,
                         req_h,
                         WINHTTP_CALLBACK_STATUS_REQUEST_ERROR,
-                        info.as_ptr(),
-                        4,
+                        core::ptr::from_ref(&async_res).cast::<u8>(),
+                        16,
                     );
                 } else {
                     invoke_callback_with_guest_teb(
@@ -876,10 +948,11 @@ extern "win64" fn wh_write_data(
     bytes_to_write: u32,
     bytes_written: *mut u32,
 ) -> i32 {
-    let Some(arc) = get_request_arc(req_h) else {
+    let Some(shared) = get_request_shared(req_h) else {
         set_last_error_code(ERROR_INVALID_HANDLE);
         return 0;
     };
+    let arc = &shared.0;
     let n = usize::try_from(bytes_to_write).unwrap_or(0);
     let cb = if let Ok(mut req) = arc.lock() {
         if !buffer.is_null() && n > 0 {
@@ -909,10 +982,11 @@ extern "win64" fn wh_write_data(
 }
 
 extern "win64" fn wh_receive_response(req_h: u64, _reserved: u64) -> i32 {
-    let Some(arc) = get_request_arc(req_h) else {
+    let Some(shared) = get_request_shared(req_h) else {
         set_last_error_code(ERROR_INVALID_HANDLE);
         return 0;
     };
+    let arc = &shared.0;
     let (async_mode, cb, has_resp, err) = {
         let Ok(guard) = arc.lock() else {
             return 0;
@@ -925,26 +999,49 @@ extern "win64" fn wh_receive_response(req_h: u64, _reserved: u64) -> i32 {
         )
     };
     if async_mode {
-        if let Some(binding) = cb {
-            let arc_bg = Arc::clone(&arc);
+        if cb.is_some() {
+            let shared_bg = Arc::clone(&shared);
             let _ = std::thread::spawn(move || {
-                for _ in 0..200 {
-                    let ready = arc_bg
-                        .lock()
-                        .map(|g| g.response.is_some() || g.last_error.is_some())
-                        .unwrap_or(true);
-                    if ready {
-                        break;
+                let outcome = match shared_bg.0.lock() {
+                    Ok(guard) => {
+                        let wait_dur = Duration::from_millis(guard.timeout_ms.max(1000));
+                        let (g, _) = shared_bg
+                            .1
+                            .wait_timeout_while(guard, wait_dur, |st| !st.completed && !st.closed)
+                            .unwrap_or_else(|e| e.into_inner());
+                        if g.closed {
+                            None
+                        } else {
+                            g.callback
+                                .map(|binding| (binding, g.response.is_some(), g.last_error))
+                        }
                     }
-                    std::thread::sleep(Duration::from_millis(5));
+                    Err(_) => None,
+                };
+                if let Some((binding, has_ok, err_opt)) = outcome {
+                    if has_ok && err_opt.is_none() {
+                        invoke_callback_with_guest_teb(
+                            binding,
+                            req_h,
+                            WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE,
+                            core::ptr::null(),
+                            0,
+                        );
+                    } else {
+                        let async_res = WinHttpAsyncResultLayout {
+                            dw_result: 2, // API_RECEIVE_RESPONSE
+                            dw_error: err_opt.unwrap_or(ERROR_WINHTTP_TIMEOUT),
+                            padding0: 0,
+                        };
+                        invoke_callback_with_guest_teb(
+                            binding,
+                            req_h,
+                            WINHTTP_CALLBACK_STATUS_REQUEST_ERROR,
+                            core::ptr::from_ref(&async_res).cast::<u8>(),
+                            16,
+                        );
+                    }
                 }
-                invoke_callback_with_guest_teb(
-                    binding,
-                    req_h,
-                    WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE,
-                    core::ptr::null(),
-                    0,
-                );
             });
         }
         1
@@ -957,10 +1054,11 @@ extern "win64" fn wh_receive_response(req_h: u64, _reserved: u64) -> i32 {
 }
 
 extern "win64" fn wh_query_data_available(req_h: u64, avail_out: *mut u32) -> i32 {
-    let Some(arc) = get_request_arc(req_h) else {
+    let Some(shared) = get_request_shared(req_h) else {
         set_last_error_code(ERROR_INVALID_HANDLE);
         return 0;
     };
+    let arc = &shared.0;
     let (avail, async_mode, cb) = {
         let Ok(guard) = arc.lock() else {
             return 0;
@@ -999,10 +1097,11 @@ extern "win64" fn wh_read_data(
     bytes_to_read: u32,
     bytes_read_out: *mut u32,
 ) -> i32 {
-    let Some(arc) = get_request_arc(req_h) else {
+    let Some(shared) = get_request_shared(req_h) else {
         set_last_error_code(ERROR_INVALID_HANDLE);
         return 0;
     };
+    let arc = &shared.0;
     let (copied, async_mode, cb) = {
         let Ok(mut guard) = arc.lock() else {
             return 0;
@@ -1051,10 +1150,11 @@ extern "win64" fn wh_query_headers(
     buffer_len: *mut u32,
     _index: *mut u32,
 ) -> i32 {
-    let Some(arc) = get_request_arc(req_h) else {
+    let Some(shared) = get_request_shared(req_h) else {
         set_last_error_code(ERROR_INVALID_HANDLE);
         return 0;
     };
+    let arc = &shared.0;
     let Ok(guard) = arc.lock() else {
         return 0;
     };
@@ -1080,13 +1180,30 @@ extern "win64" fn wh_query_headers(
     }
     let text = if level == WINHTTP_QUERY_STATUS_CODE {
         resp.status_code.to_string()
-    } else if level == WINHTTP_QUERY_RAW_HEADERS_CRLF || name_ptr.addr() == WINHTTP_HEADER_NAME_BY_INDEX {
+    } else if level == WINHTTP_QUERY_RAW_HEADERS_CRLF {
         let mut s = format!("HTTP/1.1 {}\r\n", resp.status_code);
         for (k, v) in &resp.raw_headers {
             s.push_str(&format!("{k}: {v}\r\n"));
         }
         s.push_str("\r\n");
         s
+    } else if level == WINHTTP_QUERY_CONTENT_LENGTH {
+        resp.raw_headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+            .map(|(_, v)| v.clone())
+            .unwrap_or_else(|| resp.body.len().to_string())
+    } else if level == WINHTTP_QUERY_CONTENT_TYPE {
+        let Some((_, val)) = resp
+            .raw_headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+        else {
+            return 0;
+        };
+        val.clone()
+    } else if name_ptr.addr() == WINHTTP_HEADER_NAME_BY_INDEX {
+        return 0;
     } else {
         // SAFETY: `name_ptr` null atau UTF-16LE null-terminated.
         let wanted = unsafe { read_utf16_cstr(name_ptr) }.unwrap_or_default();
@@ -1142,8 +1259,8 @@ extern "win64" fn wh_set_status_callback(
                 c.callback = callback.map(|func| CallbackBinding { func, context: 0 });
                 old
             }
-            Some(WinHttpObject::Request(arc)) => {
-                if let Ok(mut r) = arc.lock() {
+            Some(WinHttpObject::Request(shared)) => {
+                if let Ok(mut r) = shared.0.lock() {
                     let old = cb_addr(r.callback);
                     let ctx = r.context;
                     r.callback = callback.map(|func| CallbackBinding { func, context: ctx });
@@ -1171,8 +1288,8 @@ extern "win64" fn wh_set_timeouts(
         match store.entries.get_mut(&handle) {
             Some(WinHttpObject::Session(s)) => s.timeout_ms = timeout,
             Some(WinHttpObject::Connection(c)) => c.timeout_ms = timeout,
-            Some(WinHttpObject::Request(arc)) => {
-                if let Ok(mut r) = arc.lock() {
+            Some(WinHttpObject::Request(shared)) => {
+                if let Ok(mut r) = shared.0.lock() {
                     r.timeout_ms = timeout;
                 }
             }
@@ -1190,8 +1307,8 @@ extern "win64" fn wh_set_option(
 ) -> i32 {
     const WINHTTP_OPTION_SECURITY_FLAGS: u32 = 31;
     const WINHTTP_OPTION_CONTEXT_VALUE: u32 = 45;
-    if let Some(arc) = get_request_arc(handle)
-        && let Ok(mut r) = arc.lock()
+    if let Some(shared) = get_request_shared(handle)
+        && let Ok(mut r) = shared.0.lock()
     {
         if option == WINHTTP_OPTION_SECURITY_FLAGS && !buffer.is_null() && len >= 4 {
             // SAFETY: `buffer` valid dibaca 4 byte.
@@ -1257,10 +1374,22 @@ extern "win64" fn wh_set_credentials(
 }
 
 extern "win64" fn wh_close_handle(handle: u64) -> i32 {
-    let Ok(mut store) = STORE.lock() else {
-        return 0;
+    let removed = {
+        let Ok(mut store) = STORE.lock() else {
+            return 0;
+        };
+        store.entries.remove(&handle)
     };
-    i32::from(store.entries.remove(&handle).is_some())
+    if let Some(WinHttpObject::Request(shared)) = removed {
+        if let Ok(mut r) = shared.0.lock() {
+            r.closed = true;
+            r.callback = None;
+        }
+        shared.1.notify_all();
+        1
+    } else {
+        i32::from(removed.is_some())
+    }
 }
 
 extern "win64" fn wh_get_default_proxy_config(info: *mut WinHttpProxyInfoLayout) -> i32 {
@@ -1536,5 +1665,31 @@ mod tests {
         assert_eq!(wh_close_handle(a_conn), 1);
         assert_eq!(wh_close_handle(a_sess), 1);
         let _ = server.join();
+    }
+
+    #[test]
+    fn winhttp_connect_port_zero_uses_443_for_secure_request_and_async_result_is_16b() {
+        assert_eq!(core::mem::size_of::<WinHttpAsyncResultLayout>(), 16);
+        let ua = encode_utf16_nul("PortTest/1.0");
+        let host = encode_utf16_nul("example.invalid");
+        let verb = encode_utf16_nul("GET");
+        let path = encode_utf16_nul("/");
+        let sess = wh_open(ua.as_ptr(), 1, core::ptr::null(), core::ptr::null(), 0);
+        let conn = wh_connect(sess, host.as_ptr(), 0, 0);
+        let req_tls = wh_open_request(
+            conn,
+            verb.as_ptr(),
+            path.as_ptr(),
+            core::ptr::null(),
+            core::ptr::null(),
+            core::ptr::null(),
+            WINHTTP_FLAG_SECURE,
+        );
+        let shared = get_request_shared(req_tls).unwrap_or_else(|| panic!("missing req"));
+        let port = shared.0.lock().map(|r| r.port).unwrap_or(0);
+        assert_eq!(port, 443);
+        assert_eq!(wh_close_handle(req_tls), 1);
+        assert_eq!(wh_close_handle(conn), 1);
+        assert_eq!(wh_close_handle(sess), 1);
     }
 }
