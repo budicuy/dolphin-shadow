@@ -4,6 +4,8 @@
 mod ffi;
 mod gdi32_api;
 mod net_crypto_hooks;
+mod ole_com_api;
+mod pipewire_audio;
 mod posix_spawner;
 mod user32_api;
 mod vulkan_bridge;
@@ -245,6 +247,16 @@ fn run_cli() -> Result<i32, String> {
                     name: "winhttp.dll",
                     handle: winhttp_api::BUILTIN_WINHTTP_HANDLE,
                     resolver: winhttp_api::resolve_winhttp_symbol,
+                },
+                BuiltinRegistration {
+                    name: "ole32.dll",
+                    handle: ole_com_api::BUILTIN_OLE32_HANDLE,
+                    resolver: ole_com_api::resolve_ole32_symbol,
+                },
+                BuiltinRegistration {
+                    name: "oleaut32.dll",
+                    handle: ole_com_api::BUILTIN_OLEAUT32_HANDLE,
+                    resolver: ole_com_api::resolve_oleaut32_symbol,
                 },
             ];
             let options = RunnerOptions {
