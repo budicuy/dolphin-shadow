@@ -14,12 +14,14 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use linux_host::{
-    BuiltinRegistration, FileDescriptor, RunnerOptions, TraceFilter,
+    BuiltinRegistration, FileDescriptor, HostFilesystem, RunnerOptions, TraceFilter,
     inspect_executable_with_registry, load_and_run_executable_with_options,
 };
+use windows_runtime::compat_config::{CompatOptions, PrefixMode, parse_drive_spec};
+use windows_runtime::path::{DriveLetter, DriveMap};
 use windows_runtime::symbol_registry::SymbolRegistry;
 
-const USAGE: &str = "usage: win64-wayland-runner <inspect <file> | run [--prefix=<dir>] [--trace-symbols | --trace-module=<csv>] <exe> | --wayland-check>\n";
+const USAGE: &str = "usage: win64-wayland-runner <inspect <file> | run [--prefix=<dir>] [--drive=<L>=<path>] [--emulate-parent-process=<name>] [--block-first-net-req] [--stub-wintrust] [--trace-symbols | --trace-module=<csv>] <exe> | --wayland-check>\n";
 
 fn run_cli() -> Result<i32, String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -54,23 +56,57 @@ fn run_cli() -> Result<i32, String> {
             inspect_executable_with_registry(
                 &bytes,
                 FileDescriptor::STANDARD_OUTPUT,
-                &SymbolRegistry::wave_two_b(),
+                &SymbolRegistry::wave_three_a(),
             )
             .map_err(|err| format!("inspect failed: {err:?}"))?;
             Ok(0)
         }
         "run" => {
             let mut prefix_override: Option<String> = None;
+            let mut drive_specs: Vec<(DriveLetter, String)> = Vec::new();
+            let mut parent_proc: Option<String> = None;
+            let mut block_first_net = false;
+            let mut stub_wintrust = false;
             let mut trace_symbols = false;
             let mut trace_module: Option<String> = None;
             let mut exe_path: Option<String> = None;
+            let mut forwarded_flags: Vec<String> = Vec::new();
 
-            for arg in &args[1..] {
+            let mut idx = 1usize;
+            while idx < args.len() {
+                let arg = &args[idx];
                 if let Some(prefix) = arg.strip_prefix("--prefix=") {
                     if prefix.is_empty() || prefix_override.is_some() {
                         return Err(USAGE.to_string());
                     }
                     prefix_override = Some(prefix.to_string());
+                    forwarded_flags.push(arg.clone());
+                } else if arg == "--prefix" && idx + 1 < args.len() {
+                    if prefix_override.is_some() {
+                        return Err(USAGE.to_string());
+                    }
+                    idx += 1;
+                    prefix_override = Some(args[idx].clone());
+                    forwarded_flags.push(format!("--prefix={}", args[idx]));
+                } else if let Some(spec) = arg.strip_prefix("--drive=") {
+                    let (letter, host_p) = parse_drive_spec(spec)
+                        .map_err(|err| format!("invalid --drive={spec}: {err:?}"))?;
+                    let host_s = core::str::from_utf8(host_p)
+                        .map_err(|_| "invalid UTF-8 in --drive path".to_string())?;
+                    drive_specs.push((letter, host_s.to_string()));
+                    forwarded_flags.push(arg.clone());
+                } else if let Some(parent) = arg.strip_prefix("--emulate-parent-process=") {
+                    if parent.is_empty() {
+                        return Err(USAGE.to_string());
+                    }
+                    parent_proc = Some(parent.to_string());
+                    forwarded_flags.push(arg.clone());
+                } else if arg == "--block-first-net-req" {
+                    block_first_net = true;
+                    forwarded_flags.push(arg.clone());
+                } else if arg == "--stub-wintrust" {
+                    stub_wintrust = true;
+                    forwarded_flags.push(arg.clone());
                 } else if arg == "--trace-symbols" {
                     if trace_symbols || trace_module.is_some() {
                         return Err(USAGE.to_string());
@@ -86,11 +122,36 @@ fn run_cli() -> Result<i32, String> {
                 } else {
                     exe_path = Some(arg.clone());
                 }
+                idx += 1;
             }
 
             let Some(path) = exe_path else {
                 return Err(USAGE.to_string());
             };
+            // Fallback env opt-in generik (nol hardcode nama game).
+            if prefix_override.is_none()
+                && let Ok(env_pfx) = std::env::var("WIN64_PREFIX")
+                && !env_pfx.is_empty()
+            {
+                forwarded_flags.push(format!("--prefix={env_pfx}"));
+                prefix_override = Some(env_pfx);
+            }
+            if parent_proc.is_none()
+                && let Ok(env_parent) = std::env::var("WIN64_PARENT_PROCESS")
+                && !env_parent.is_empty()
+            {
+                forwarded_flags.push(format!("--emulate-parent-process={env_parent}"));
+                parent_proc = Some(env_parent);
+            }
+            if !block_first_net && std::env::var("BLOCK_FIRST_REQ").as_deref() == Ok("1") {
+                block_first_net = true;
+                forwarded_flags.push("--block-first-net-req".to_string());
+            }
+            if !stub_wintrust && std::env::var("STUB_WINTRUST").as_deref() == Ok("1") {
+                stub_wintrust = true;
+                forwarded_flags.push("--stub-wintrust".to_string());
+            }
+
             let trace_filter = if trace_symbols {
                 TraceFilter::All
             } else if let Some(csv) = trace_module {
@@ -98,14 +159,66 @@ fn run_cli() -> Result<i32, String> {
             } else {
                 TraceFilter::Disabled
             };
-            let prefix_dir = prefix_override.unwrap_or_else(|| {
-                Path::new(&path)
-                    .parent()
-                    .and_then(|p| p.to_str())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(".")
-                    .to_string()
-            });
+            let exe_parent = Path::new(&path)
+                .parent()
+                .and_then(|p| p.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(".")
+                .to_string();
+            let exe_abs = std::fs::canonicalize(&path)
+                .unwrap_or_else(|_| std::path::PathBuf::from(&path));
+            let exe_abs_str = exe_abs.to_string_lossy().to_string();
+
+            let (prefix_dir, prefix_mode, drive_map_opt) = if let Some(pfx) = prefix_override {
+                let pfx_abs = std::fs::canonicalize(&pfx)
+                    .unwrap_or_else(|_| std::path::PathBuf::from(&pfx));
+                let pfx_str = pfx_abs.to_string_lossy().to_string();
+                let mut map = DriveMap::thin_prefix(pfx_str.as_bytes());
+                let mut has_d = false;
+                for (letter, host_p) in &drive_specs {
+                    if *letter == DriveLetter::D {
+                        has_d = true;
+                    }
+                    let abs = std::fs::canonicalize(host_p)
+                        .unwrap_or_else(|_| std::path::PathBuf::from(host_p));
+                    map.add_drive(*letter, abs.to_string_lossy().as_bytes())
+                        .map_err(|err| format!("drive mapping failed: {err:?}"))?;
+                }
+                if !has_d {
+                    let parent_abs = exe_abs
+                        .parent()
+                        .map(|p| p.to_string_lossy().to_string())
+                        .unwrap_or_else(|| exe_parent.clone());
+                    let drive_c_prefix = format!("{pfx_str}/drive_c");
+                    if !parent_abs.starts_with(&drive_c_prefix) {
+                        let _ = map.add_drive(DriveLetter::D, parent_abs.as_bytes());
+                    }
+                }
+                let fs_init = HostFilesystem::new_with_drives(map.clone(), PrefixMode::ThinPrefix);
+                let _ = fs_init.initialize_thin_prefix();
+                let _ = fs_init.sync_system_fonts();
+                if std::env::var_os("DXVK_STATE_CACHE_PATH").is_none() {
+                    let cache_dir = format!("{pfx_str}/dxvk_cache");
+                    // SAFETY: Dieksekusi sebelum thread guest atau Vulkan/Wayland dibuat.
+                    unsafe { std::env::set_var("DXVK_STATE_CACHE_PATH", cache_dir) };
+                }
+                (pfx_str, PrefixMode::ThinPrefix, Some(map))
+            } else {
+                (exe_parent, PrefixMode::FlatLegacy, None)
+            };
+
+            let compat_options = CompatOptions {
+                prefix_mode,
+                parent_process_name: parent_proc.map(|s| {
+                    let mut buf = smallvec::SmallVec::<[u8; 64]>::new();
+                    buf.extend_from_slice(s.as_bytes());
+                    buf
+                }),
+                block_first_net_req: block_first_net,
+                stub_wintrust,
+            };
+            posix_spawner::set_forwarded_runner_args(forwarded_flags);
+
             let bytes =
                 std::fs::read(&path).map_err(|err| format!("failed to read {path}: {err}"))?;
             let extras = [
@@ -128,8 +241,11 @@ fn run_cli() -> Result<i32, String> {
             let options = RunnerOptions {
                 trace_filter,
                 thread_spawner: Some(&posix_spawner::POSIX_THREAD_SPAWNER),
+                process_spawner: Some(&posix_spawner::POSIX_PROCESS_SPAWNER),
                 extra_builtins: &extras,
-                ..RunnerOptions::default()
+                compat_options,
+                drive_map: drive_map_opt,
+                main_exe_host_path: Some(exe_abs_str.as_bytes()),
             };
             load_and_run_executable_with_options(&bytes, prefix_dir.as_bytes(), options)
                 .map_err(|err| format!("execution failed: {err:?}"))

@@ -1,0 +1,22 @@
+LIBRARY KERNEL32.dll
+EXPORTS
+    ExitProcess
+    GetStdHandle
+    WriteFile
+    GetModuleFileNameW
+    GetLogicalDrives
+    LoadLibraryA
+    LoadLibraryW
+    GetProcAddress
+    CreateToolhelp32Snapshot
+    Process32FirstW
+    Process32NextW
+    FindClose
+    FindFirstFileExW
+    CreateProcessW
+    WaitForSingleObject
+    GetExitCodeProcess
+    CloseHandle
+    CreateFileMappingW
+    MapViewOfFile
+    UnmapViewOfFile

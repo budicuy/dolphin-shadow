@@ -16,7 +16,9 @@ use linux_host::syscall::{
     sys_read, sys_write,
 };
 use linux_host::{
-    HostError, MmapAllocator, inspect_executable, load_and_run_executable_filtered,
+    CompatOptions, DriveLetter, DriveMap, HostError, HostFilesystem, MmapAllocator, PrefixMode,
+    RunnerOptions, SymbolRegistry, inspect_executable_with_registry,
+    load_and_run_executable_with_options,
 };
 use smallvec::SmallVec;
 
@@ -174,19 +176,67 @@ extern "C" fn runner_main(argc: usize, argv: *const *const u8) -> ! {
 
     let result = match command {
         cli::Command::Inspect { path_nul } => read_entire_file(path_nul)
-            .and_then(|bytes| inspect_executable(&bytes, FileDescriptor::STANDARD_OUTPUT))
+            .and_then(|bytes| {
+                inspect_executable_with_registry(
+                    &bytes,
+                    FileDescriptor::STANDARD_OUTPUT,
+                    &SymbolRegistry::wave_three_a(),
+                )
+            })
             .map(|()| 0),
         cli::Command::Run {
             path_nul,
             prefix_nul,
+            drives,
+            parent_process,
+            block_first_net_req,
+            stub_wintrust,
             trace_filter,
         } => {
-            let prefix = match prefix_nul {
-                Some(p) => p.strip_suffix(&[0]).unwrap_or(p),
-                None => parent_dir_of(path_nul),
+            let exe_parent = parent_dir_of(path_nul);
+            let exe_trimmed = path_nul.strip_suffix(&[0]).unwrap_or(path_nul);
+            let (prefix, prefix_mode, drive_map_opt) = match prefix_nul {
+                Some(p) => {
+                    let pfx = p.strip_suffix(&[0]).unwrap_or(p);
+                    let mut map = DriveMap::thin_prefix(pfx);
+                    let mut has_d = false;
+                    for (letter, host_p) in &drives {
+                        if *letter == DriveLetter::D {
+                            has_d = true;
+                        }
+                        let _ = map.add_drive(*letter, host_p);
+                    }
+                    if !has_d {
+                        let _ = map.add_drive(DriveLetter::D, exe_parent);
+                    }
+                    let fs_init =
+                        HostFilesystem::new_with_drives(map.clone(), PrefixMode::ThinPrefix);
+                    let _ = fs_init.initialize_thin_prefix();
+                    let _ = fs_init.sync_system_fonts();
+                    (pfx, PrefixMode::ThinPrefix, Some(map))
+                }
+                None => (exe_parent, PrefixMode::FlatLegacy, None),
+            };
+            let parent_buf = parent_process.map(|bytes| {
+                let mut buf = SmallVec::<[u8; 64]>::new();
+                buf.extend_from_slice(bytes);
+                buf
+            });
+            let compat_options = CompatOptions {
+                prefix_mode,
+                parent_process_name: parent_buf,
+                block_first_net_req,
+                stub_wintrust,
+            };
+            let options = RunnerOptions {
+                trace_filter,
+                compat_options,
+                drive_map: drive_map_opt,
+                main_exe_host_path: Some(exe_trimmed),
+                ..RunnerOptions::default()
             };
             read_entire_file(path_nul)
-                .and_then(|bytes| load_and_run_executable_filtered(&bytes, prefix, trace_filter))
+                .and_then(|bytes| load_and_run_executable_with_options(&bytes, prefix, options))
         }
     };
 

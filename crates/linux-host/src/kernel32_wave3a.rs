@@ -613,7 +613,7 @@ extern "win64" fn k32_get_startup_info_a(info: *mut StartupInfoWLayout) {
 }
 
 extern "win64" fn k32_get_environment_strings_w() -> *mut u16 {
-    let raw = win64_heap_alloc(0, 8, 4).cast::<u16>();
+    let raw = win64_heap_alloc(Handle::PROCESS_HEAP_HANDLE.0, 8, 4).cast::<u16>();
     if !raw.is_null() {
         // SAFETY: Dialokasikan 4 byte nol (`\0\0`).
         unsafe {
@@ -626,7 +626,7 @@ extern "win64" fn k32_get_environment_strings_w() -> *mut u16 {
 
 extern "win64" fn k32_free_environment_strings_w(ptr: *mut u16) -> i32 {
     if !ptr.is_null() {
-        let _ = win64_heap_free(0, 0, ptr.cast::<u8>());
+        let _ = win64_heap_free(Handle::PROCESS_HEAP_HANDLE.0, 0, ptr.cast::<u8>());
     }
     1
 }
@@ -1808,11 +1808,11 @@ extern "win64" fn k32_get_version_ex_a(info: *mut u32) -> i32 {
 }
 
 extern "win64" fn k32_global_alloc(_flags: u32, bytes: u64) -> *mut u8 {
-    win64_heap_alloc(0, 8, bytes.max(1))
+    win64_heap_alloc(Handle::PROCESS_HEAP_HANDLE.0, 8, bytes.max(1))
 }
 
 extern "win64" fn k32_global_free(mem: *mut u8) -> *mut u8 {
-    let _ = win64_heap_free(0, 0, mem);
+    let _ = win64_heap_free(Handle::PROCESS_HEAP_HANDLE.0, 0, mem);
     core::ptr::null_mut()
 }
 
@@ -1825,7 +1825,7 @@ extern "win64" fn k32_global_unlock(_mem: *mut u8) -> i32 {
 }
 
 extern "win64" fn k32_local_alloc(_flags: u32, bytes: u64) -> *mut u8 {
-    win64_heap_alloc(0, 8, bytes.max(1))
+    win64_heap_alloc(Handle::PROCESS_HEAP_HANDLE.0, 8, bytes.max(1))
 }
 
 extern "win64" fn k32_heap_create(_opts: u32, _init: u64, _max: u64) -> u64 {

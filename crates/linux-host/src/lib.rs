@@ -59,6 +59,9 @@ pub use thread_manager::{
     run_child_bootstrap_and_return,
 };
 pub use win64_api::{finalize_thread_exit_without_os_exit, set_last_error_code, trace_named_call};
+pub use windows_runtime::compat_config::{CompatOptions, PrefixMode, parse_drive_spec};
+pub use windows_runtime::path::{DriveLetter, DriveMap};
+pub use windows_runtime::symbol_registry::SymbolRegistry;
 pub use windows_runtime::trace_filter::TraceFilter;
 
 /// HostError - Kesalahan pada lapisan host Linux x86-64.

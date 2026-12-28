@@ -12,7 +12,11 @@ use linux_host::thread_manager::{
     BootstrapExit, ThreadControlBlock, ThreadLaunchRequest, ThreadSpawner,
     destroy_unused_child_bootstrap, prepare_child_bootstrap, run_child_bootstrap_and_return,
 };
-use linux_host::finalize_thread_exit_without_os_exit;
+use linux_host::{
+    ChildExitShared, ProcessSpawnRequest, ProcessSpawner, SpawnedProcessInfo,
+    finalize_thread_exit_without_os_exit,
+};
+use std::sync::Mutex;
 use windows_runtime::nt_types::ThreadId;
 
 use crate::ffi::{
@@ -22,6 +26,93 @@ use crate::ffi::{
 
 thread_local! {
     static ACTIVE_EXIT_JMP: Cell<*mut SigJmpBuf> = const { Cell::new(core::ptr::null_mut()) };
+}
+
+/// PosixProcessSpawner - Peluncur proses anak aman multi-thread (`posix_spawn` via `std::process::Command`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PosixProcessSpawner;
+
+/// Instance statis `PosixProcessSpawner` untuk `win64-wayland-runner`.
+pub static POSIX_PROCESS_SPAWNER: PosixProcessSpawner = PosixProcessSpawner;
+
+static FORWARDED_CHILD_ARGS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// set_forwarded_runner_args - Menyimpan flag runner (`--prefix`, `--drive`, opt-in) untuk child `.exe`.
+pub fn set_forwarded_runner_args(args: Vec<String>) {
+    if let Ok(mut guard) = FORWARDED_CHILD_ARGS.lock() {
+        *guard = args;
+    }
+}
+
+fn split_cmd_tokens(cmd: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_quote = false;
+    for ch in cmd.chars() {
+        if ch == '"' {
+            in_quote = !in_quote;
+        } else if ch.is_whitespace() && !in_quote {
+            if !cur.is_empty() {
+                out.push(core::mem::take(&mut cur));
+            }
+        } else {
+            cur.push(ch);
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+impl ProcessSpawner for PosixProcessSpawner {
+    fn spawn_child(
+        &self,
+        request: &ProcessSpawnRequest<'_>,
+        shared: Arc<ChildExitShared>,
+    ) -> Result<SpawnedProcessInfo, HostError> {
+        let exe_str = core::str::from_utf8(request.executable_host_path)
+            .map_err(|_| HostError::IoError("invalid child executable UTF-8"))?;
+        let is_pe_exe = exe_str.to_ascii_lowercase().ends_with(".exe");
+        let mut command = if is_pe_exe {
+            let mut cmd = std::process::Command::new("/proc/self/exe");
+            cmd.arg("run");
+            if let Ok(guard) = FORWARDED_CHILD_ARGS.lock() {
+                for flag in guard.iter() {
+                    cmd.arg(flag);
+                }
+            }
+            cmd.arg(exe_str);
+            cmd
+        } else {
+            let mut cmd = std::process::Command::new(exe_str);
+            let tokens = split_cmd_tokens(request.command_line_utf8);
+            for arg in tokens.into_iter().skip(1) {
+                cmd.arg(arg);
+            }
+            cmd
+        };
+        if let Some(dir_bytes) = request.current_dir_host_path
+            && let Ok(dir_str) = core::str::from_utf8(dir_bytes)
+        {
+            command.current_dir(dir_str);
+        }
+        let mut child = command
+            .spawn()
+            .map_err(|_| HostError::IoError("failed to spawn child process"))?;
+        let child_pid = child.id();
+        std::thread::spawn(move || {
+            let code = match child.wait() {
+                Ok(status) => status.code().unwrap_or(1),
+                Err(_) => 1,
+            };
+            shared.exit_code.store(code, Ordering::Release);
+            let _ = linux_host::ntsync_device::LinuxNtSyncDevice::set_event_raw_fd(
+                shared.done_event_fd,
+            );
+        });
+        Ok(SpawnedProcessInfo { child_pid })
+    }
 }
 
 /// PosixThreadSpawner - Spawner thread guest berbasis `pthread_create`/`pthread_join`.
@@ -340,5 +431,33 @@ mod tests {
         assert_ne!(spawned_tid.0, 0);
         assert_eq!(spawned_tid.0, CHILD_REAL_TID.load(Ordering::Acquire));
         assert_eq!(CHILD_STACK_OK.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn posix_process_spawner_runs_child_signals_ntsync_and_reports_exit_code() {
+        let Ok(mut ntsync) = LinuxNtSyncDevice::open() else {
+            panic!("expected /dev/ntsync");
+        };
+        let mut mgr = linux_host::ProcessManager::new(windows_runtime::compat_config::CompatOptions::default());
+        mgr.set_spawner(Some(&POSIX_PROCESS_SPAWNER));
+        let req = linux_host::ProcessSpawnRequest {
+            executable_host_path: b"/bin/sh",
+            command_line_utf8: "/bin/sh -c \"exit 7\"",
+            current_dir_host_path: None,
+        };
+        let (proc_id, pid) = match mgr.spawn_child(&mut ntsync, &req) {
+            Ok(pair) => pair,
+            Err(err) => panic!("expected spawn success: {err:?}"),
+        };
+        assert!(pid > 0);
+        let Some(ev) = mgr.ntsync_event_for(proc_id) else {
+            panic!("expected NTSync event");
+        };
+        assert_eq!(
+            LinuxNtSyncDevice::wait_multiple_raw(ntsync.device_fd(), &[ev], WaitMode::Any, 3000),
+            Ok(NtSyncWaitMultipleOutcome::Signaled(0))
+        );
+        assert_eq!(mgr.get_exit_code(proc_id), Some(7));
+        mgr.release_handle(proc_id, &mut ntsync);
     }
 }

@@ -584,7 +584,8 @@ extern "win64" fn shell32_sh_get_known_folder_path(
     };
     let wide = utf8_to_utf16le(path_str);
     let byte_len = u64::try_from((wide.len() + 1) * 2).unwrap_or(64);
-    let buf = win64_heap_alloc(0, 8, byte_len).cast::<u16>();
+    let buf = win64_heap_alloc(windows_runtime::nt_types::Handle::PROCESS_HEAP_HANDLE.0, 8, byte_len)
+        .cast::<u16>();
     if buf.is_null() {
         return 0x8007_000E;
     }
@@ -678,13 +679,23 @@ extern "win64" fn shell32_command_line_to_argv_w(
         parts.push("app.exe");
     }
     let ptr_table_bytes = u64::try_from(parts.len() * 8).unwrap_or(8);
-    let table = win64_heap_alloc(0, 8, ptr_table_bytes).cast::<*mut u16>();
+    let table = win64_heap_alloc(
+        windows_runtime::nt_types::Handle::PROCESS_HEAP_HANDLE.0,
+        8,
+        ptr_table_bytes,
+    )
+    .cast::<*mut u16>();
     if table.is_null() {
         return core::ptr::null_mut();
     }
     for (i, part) in parts.iter().enumerate() {
         let wide = utf8_to_utf16le(part);
-        let buf = win64_heap_alloc(0, 8, u64::try_from((wide.len() + 1) * 2).unwrap_or(2)).cast::<u16>();
+        let buf = win64_heap_alloc(
+            windows_runtime::nt_types::Handle::PROCESS_HEAP_HANDLE.0,
+            8,
+            u64::try_from((wide.len() + 1) * 2).unwrap_or(2),
+        )
+        .cast::<u16>();
         if !buf.is_null() {
             for (j, &u) in wide.iter().enumerate() {
                 // SAFETY: `j < wide.len()`.

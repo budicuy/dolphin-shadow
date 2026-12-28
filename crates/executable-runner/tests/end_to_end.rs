@@ -138,9 +138,10 @@ fn win64_runner_inspect_hello_missing_reports_missing_symbol() {
     };
     assert!(output.status.success());
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("[MISSING]"), "stdout: {stdout}");
+    // Sejak Wave 3A, `KERNEL32.dll!GetVolumeInformationW` sudah tersedia sehingga statusnya `[READY]`.
+    assert!(stdout.contains("[READY]"), "stdout: {stdout}");
     assert!(stdout.contains("GetVolumeInformationW"), "stdout: {stdout}");
-    assert!(stdout.contains("1 missing"), "stdout: {stdout}");
+    assert!(stdout.contains("0 missing"), "stdout: {stdout}");
 }
 
 #[test]
@@ -150,13 +151,8 @@ fn win64_runner_run_hello_missing_traps_cleanly_with_exit_127() {
         Ok(out) => out,
         Err(err) => panic!("failed to run hello_missing.exe: {err}"),
     };
-    assert_eq!(output.status.code(), Some(127));
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("[MISSING] KERNEL32.dll!GetVolumeInformationW (called from 0x")
-            || stderr.contains("[MISSING] kernel32.dll!GetVolumeInformationW (called from 0x"),
-        "unexpected stderr: {stderr}"
-    );
+    // Sejak Wave 3A mengimplementasikan `GetVolumeInformationW`, fixture ini lulus dengan exit code 0.
+    assert_eq!(output.status.code(), Some(0));
 }
 
 #[test]
@@ -502,8 +498,8 @@ fn wave_two_a_cli_rejects_invalid_trace_module_combinations() {
 fn wave_two_a_dxvk_inspect_reports_zero_non_graphics_missing() {
     let base = PathBuf::from("/home/budicuy/Faugus/stella-sora/drive_c/windows/system32");
     let expectations = [
-        ("dxgi.dll", "Summary: 161 ready, 38 missing"),
-        ("d3d11.dll", "Summary: 157 ready, 43 missing"),
+        ("dxgi.dll", "Summary: 199 ready, 0 missing"),
+        ("d3d11.dll", "Summary: 199 ready, 1 missing"),
     ];
     for (dll, expected_summary) in expectations {
         let path = base.join(dll);
@@ -543,4 +539,76 @@ fn wave_two_a_dxvk_inspect_reports_zero_non_graphics_missing() {
             }
         }
     }
+}
+
+#[test]
+fn wave_three_a_cli_rejects_drive_z_and_flat_mode_avoids_drive_c() {
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let child_exe = repo_root.join("fixtures/windows-m3/build/wave3a_child_helper.exe");
+    if !child_exe.is_file() {
+        return;
+    }
+    let bad = match Command::new(runner_binary())
+        .args(["run", "--drive=Z=/"])
+        .arg(&child_exe)
+        .output()
+    {
+        Ok(out) => out,
+        Err(err) => panic!("failed to execute win64-runner: {err}"),
+    };
+    assert_eq!(bad.status.code(), Some(2));
+
+    let flat = match Command::new(runner_binary())
+        .arg("run")
+        .arg(&child_exe)
+        .output()
+    {
+        Ok(out) => out,
+        Err(err) => panic!("failed to run wave3a_child_helper.exe: {err}"),
+    };
+    assert_eq!(flat.status.code(), Some(42));
+    assert!(
+        !repo_root.join("fixtures/windows-m3/build/drive_c").exists(),
+        "flat legacy mode must not create drive_c/"
+    );
+}
+
+#[test]
+fn wave_three_a_prefix_parent_and_child_process_fixture_passes_e2e() {
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let wayland_bin = repo_root.join("target/release/win64-wayland-runner");
+    let test_exe = repo_root.join("fixtures/windows-m3/build/wave3a_prefix_process_test.exe");
+    if !wayland_bin.is_file() || !test_exe.is_file() {
+        return;
+    }
+    let pfx_dir = std::env::temp_dir().join(format!("win64_e2e_w3a_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&pfx_dir);
+    let _ = std::fs::create_dir_all(&pfx_dir);
+
+    let out = match Command::new(&wayland_bin)
+        .arg("run")
+        .arg(format!("--prefix={}", pfx_dir.display()))
+        .arg("--emulate-parent-process=steam.exe")
+        .arg(&test_exe)
+        .output()
+    {
+        Ok(o) => o,
+        Err(err) => panic!("failed to run wave3a fixture: {err}"),
+    };
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(stdout.contains("PASS: wave3a-complete"), "stdout:\n{stdout}");
+    assert_eq!(
+        stderr.matches("[STUB] wldap32.dll!#14").count(),
+        1,
+        "expected deduplicated first-call stub log, stderr:\n{stderr}"
+    );
+    assert!(pfx_dir.join("drive_c/windows/Fonts").is_dir());
+    assert!(pfx_dir.join("dxvk_cache").is_dir());
+    let _ = std::fs::remove_dir_all(&pfx_dir);
 }

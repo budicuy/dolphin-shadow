@@ -1,11 +1,12 @@
 // Copyright (c) budicuy by dolphin developer 2026
 //! Parser argumen CLI bebas `std` untuk binary `win64-runner`.
 
-use linux_host::TraceFilter;
+use linux_host::{DriveLetter, TraceFilter, parse_drive_spec};
+use smallvec::SmallVec;
 
 /// Pesan penggunaan ringkas CLI `win64-runner`.
 pub const USAGE_TEXT: &str =
-    "Usage:\n  win64-runner inspect <path.exe>\n  win64-runner run [--trace-symbols | --trace-module=<list>] [--prefix <dir>] <path.exe>\n";
+    "Usage:\n  win64-runner inspect <path.exe>\n  win64-runner run [--trace-symbols | --trace-module=<list>] [--prefix <dir> | --prefix=<dir>] [--drive=<L>=<path>] [--emulate-parent-process=<name>] [--block-first-net-req] [--stub-wintrust] <path.exe>\n";
 
 /// Command - Perintah CLI yang sudah tervalidasi.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -19,8 +20,16 @@ pub enum Command<'a> {
     Run {
         /// Path berkas null-terminated untuk `openat`.
         path_nul: &'a [u8],
-        /// Direktori prefix opsional (`None` = direktori induk `path_nul`).
+        /// Direktori prefix opsional (`None` = mode flat legacy di direktori induk `path_nul`).
         prefix_nul: Option<&'a [u8]>,
+        /// Daftar pemetaan drive tambahan non-`Z:`.
+        drives: SmallVec<[(DriveLetter, &'a [u8]); 4]>,
+        /// Nama proses induk sintetis opsional (`--emulate-parent-process`).
+        parent_process: Option<&'a [u8]>,
+        /// Flag opt-in `BLOCK_FIRST_REQ`.
+        block_first_net_req: bool,
+        /// Flag opt-in `STUB_WINTRUST`.
+        stub_wintrust: bool,
         /// Kebijakan pelacakan panggilan API Win64 pada `stderr`.
         trace_filter: TraceFilter,
     },
@@ -34,18 +43,6 @@ fn strip_nul(arg: &[u8]) -> &[u8] {
 }
 
 /// parse_args - Mem-parse slice argumen `argv[1..]` null-terminated menjadi `Command`.
-///
-/// # Parameters
-/// - `args`: Daftar argumen CLI setelah nama program.
-///
-/// # Returns
-/// `Ok(Command)` bila kombinasi subcommand dan flag valid.
-///
-/// # Errors
-/// Mengembalikan `Err(USAGE_TEXT)` bila argumen kurang, berlebih, duplikat, atau tidak dikenal.
-///
-/// # Context
-/// Fungsi `no_std` murni tanpa alokasi heap untuk `Disabled`/`All`.
 pub fn parse_args<'a>(args: &[&'a [u8]]) -> Result<Command<'a>, &'static str> {
     let Some((cmd, rest)) = args.split_first() else {
         return Err(USAGE_TEXT);
@@ -59,6 +56,10 @@ pub fn parse_args<'a>(args: &[&'a [u8]]) -> Result<Command<'a>, &'static str> {
             let mut trace_filter = TraceFilter::Disabled;
             let mut saw_trace = false;
             let mut prefix_nul: Option<&'a [u8]> = None;
+            let mut drives: SmallVec<[(DriveLetter, &'a [u8]); 4]> = SmallVec::new();
+            let mut parent_process: Option<&'a [u8]> = None;
+            let mut block_first_net_req = false;
+            let mut stub_wintrust = false;
             let mut target_path: Option<&'a [u8]> = None;
             let mut index = 0usize;
             while index < rest.len() {
@@ -90,6 +91,33 @@ pub fn parse_args<'a>(args: &[&'a [u8]]) -> Result<Command<'a>, &'static str> {
                     }
                     prefix_nul = Some(rest[index + 1]);
                     index += 2;
+                } else if let Some(pfx_bytes) = token.strip_prefix(b"--prefix=") {
+                    if prefix_nul.is_some() || pfx_bytes.is_empty() {
+                        return Err(USAGE_TEXT);
+                    }
+                    prefix_nul = Some(pfx_bytes);
+                    index += 1;
+                } else if let Some(spec_bytes) = token.strip_prefix(b"--drive=") {
+                    let Ok(spec_str) = core::str::from_utf8(spec_bytes) else {
+                        return Err(USAGE_TEXT);
+                    };
+                    let Ok((letter, host_path)) = parse_drive_spec(spec_str) else {
+                        return Err(USAGE_TEXT);
+                    };
+                    drives.push((letter, host_path));
+                    index += 1;
+                } else if let Some(parent_bytes) = token.strip_prefix(b"--emulate-parent-process=") {
+                    if parent_bytes.is_empty() {
+                        return Err(USAGE_TEXT);
+                    }
+                    parent_process = Some(parent_bytes);
+                    index += 1;
+                } else if token == b"--block-first-net-req" {
+                    block_first_net_req = true;
+                    index += 1;
+                } else if token == b"--stub-wintrust" {
+                    stub_wintrust = true;
+                    index += 1;
                 } else if token.starts_with(b"--") || target_path.is_some() {
                     return Err(USAGE_TEXT);
                 } else {
@@ -103,6 +131,10 @@ pub fn parse_args<'a>(args: &[&'a [u8]]) -> Result<Command<'a>, &'static str> {
             Ok(Command::Run {
                 path_nul,
                 prefix_nul,
+                drives,
+                parent_process,
+                block_first_net_req,
+                stub_wintrust,
                 trace_filter,
             })
         }
