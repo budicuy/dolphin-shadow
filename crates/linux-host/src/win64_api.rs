@@ -2203,10 +2203,53 @@ extern "win64" fn win64_fls_free(index: u32) -> i32 {
 
 // --- Wave 1A Handlers: Waktu, ANSI & Env ---
 
+static KUSER_MAPPED: AtomicBool = AtomicBool::new(false);
+
+/// mark_kuser_shared_data_mapped - Menandai halaman `0x7FFE_0000` aman diperbarui berkala.
+///
+/// # Context
+/// Dipanggil oleh `map_kuser_shared_data` segera setelah `mmap(MAP_FIXED_NOREPLACE)` berhasil.
+pub fn mark_kuser_shared_data_mapped() {
+    KUSER_MAPPED.store(true, Ordering::Release);
+}
+
+/// refresh_kuser_shared_data - Memperbarui field waktu `KUSER_SHARED_DATA` secara langsung.
+///
+/// # Context
+/// Menulis `InterruptTime` (`+0x008`), `SystemTime` (`+0x014`), dan `TickCountQuad` (`+0x320`)
+/// dengan urutan `High2Time -> LowPart -> High1Time` agar pembaca lock-free Windows konsisten.
+pub fn refresh_kuser_shared_data() {
+    if !KUSER_MAPPED.load(Ordering::Acquire) {
+        return;
+    }
+    const EPOCH_DIFF_100NS: u128 = 116_444_736_000_000_000;
+    let mono_100ns = sys_clock_gettime_monotonic_ns().unwrap_or(0) / 100;
+    let real_ns = sys_clock_gettime_realtime_ns().unwrap_or(0);
+    let sys_100ns = (u128::try_from(real_ns.max(0)).unwrap_or(0) / 100)
+        .saturating_add(EPOCH_DIFF_100NS);
+    let m_lo = u32::try_from(mono_100ns & 0xFFFF_FFFF).unwrap_or(0);
+    let m_hi = u32::try_from((mono_100ns >> 32) & 0xFFFF_FFFF).unwrap_or(0);
+    let s_lo = u32::try_from(sys_100ns & 0xFFFF_FFFF).unwrap_or(0);
+    let s_hi = u32::try_from((sys_100ns >> 32) & 0xFFFF_FFFF).unwrap_or(0);
+    let tick_ms = mono_100ns / 10_000;
+    let base = core::ptr::with_exposed_provenance_mut::<u8>(0x7FFE_0000);
+    // SAFETY: `KUSER_MAPPED` menjamin halaman `0x7FFE_0000` dipetakan RW 4096 byte.
+    unsafe {
+        base.add(0x010).cast::<u32>().write_volatile(m_hi);
+        base.add(0x008).cast::<u32>().write_volatile(m_lo);
+        base.add(0x00C).cast::<u32>().write_volatile(m_hi);
+        base.add(0x01C).cast::<u32>().write_volatile(s_hi);
+        base.add(0x014).cast::<u32>().write_volatile(s_lo);
+        base.add(0x018).cast::<u32>().write_volatile(s_hi);
+        base.add(0x320).cast::<u64>().write_volatile(tick_ms);
+    }
+}
+
 extern "win64" fn win64_query_performance_counter(out: *mut i64) -> i32 {
     if out.is_null() {
         return 0;
     }
+    refresh_kuser_shared_data();
     let Ok(ns) = sys_clock_gettime_monotonic_ns() else {
         return 0;
     };
@@ -2234,16 +2277,44 @@ pub(crate) extern "win64" fn win64_sleep(milliseconds: u32) {
 }
 
 extern "win64" fn win64_get_tick_count_64() -> u64 {
+    refresh_kuser_shared_data();
     let ms = sys_clock_gettime_monotonic_ns().unwrap_or(0) / 1_000_000;
     trace_named_call("kernel32.dll", "GetTickCount64", ms);
     ms
 }
 
 extern "win64" fn win64_get_environment_variable_w(
-    _name: *const u16,
-    _buffer: *mut u16,
-    _size: u32,
+    name: *const u16,
+    buffer: *mut u16,
+    size: u32,
 ) -> u32 {
+    let Some(key) = read_wide_c_str(name) else {
+        set_current_last_error(ERROR_ENVVAR_NOT_FOUND);
+        trace_named_call("kernel32.dll", "GetEnvironmentVariableW", 0);
+        return 0;
+    };
+    if let Some(val) = crate::kernel32_wave3a::lookup_env_value(&key)
+        && let Ok(val_str) = core::str::from_utf8(&val)
+    {
+        let units = utf8_to_utf16le(val_str);
+        let needed = u32::try_from(units.len().saturating_add(1)).unwrap_or(0);
+        if buffer.is_null() || size < needed {
+            set_current_last_error(Win32Error::ERROR_SUCCESS.0);
+            trace_named_call("kernel32.dll", "GetEnvironmentVariableW", u64::from(needed));
+            return needed;
+        }
+        // SAFETY: `buffer` writable sepanjang `size >= units.len() + 1` unit UTF-16LE.
+        unsafe {
+            if !units.is_empty() {
+                core::ptr::copy_nonoverlapping(units.as_ptr(), buffer, units.len());
+            }
+            buffer.add(units.len()).write(0);
+        }
+        let written = u32::try_from(units.len()).unwrap_or(0);
+        set_current_last_error(Win32Error::ERROR_SUCCESS.0);
+        trace_named_call("kernel32.dll", "GetEnvironmentVariableW", u64::from(written));
+        return written;
+    }
     set_current_last_error(ERROR_ENVVAR_NOT_FOUND);
     trace_named_call("kernel32.dll", "GetEnvironmentVariableW", 0);
     0
@@ -4305,8 +4376,8 @@ extern "win64" fn win64_get_system_info(out: *mut SystemInfoLayout) {
             page_size: 4096,
             minimum_application_address: 0x0001_0000,
             maximum_application_address: 0x0000_7FFF_FFFE_FFFF,
-            active_processor_mask: 1,
-            number_of_processors: 1,
+            active_processor_mask: 0xFF,
+            number_of_processors: 8,
             processor_type: 8664,
             allocation_granularity: 65536,
             processor_level: 6,
@@ -5273,5 +5344,27 @@ pub(crate) mod tests {
         assert!(!exit_stack_slot_in_bounds(0x0FF8, 0x1000, 0x2000));
         assert!(!exit_stack_slot_in_bounds(0x1000, 0, 0));
         assert!(!exit_stack_slot_in_bounds(u64::MAX - 2, 0x1000, u64::MAX));
+    }
+
+    #[test]
+    fn win64_api_system_info_reports_eight_cores_and_kuser_shared_data_updates() {
+        let mut info = SystemInfoLayout::default();
+        win64_get_system_info(core::ptr::from_mut(&mut info));
+        assert_eq!(info.number_of_processors, 8);
+        assert_eq!(info.active_processor_mask, 0xFF);
+
+        // Pemetaan KUSER_SHARED_DATA di 0x7FFE_0000 dan refresh clock live.
+        assert!(crate::image_loader::map_kuser_shared_data().is_ok());
+        refresh_kuser_shared_data();
+        let base = core::ptr::with_exposed_provenance::<u8>(0x7FFE_0000);
+        // SAFETY: `map_kuser_shared_data` memetakan 4096 byte RW pada `0x7FFE_0000`.
+        unsafe {
+            assert_eq!(base.add(0x26C).cast::<u32>().read_unaligned(), 10);
+            assert_eq!(base.add(0x3C0).cast::<u32>().read_unaligned(), 8);
+            let tick_quad = base.add(0x320).cast::<u64>().read_volatile();
+            assert!(tick_quad > 0, "expected live monotonic TickCountQuad > 0");
+            let sys_hi = base.add(0x018).cast::<u32>().read_volatile();
+            assert!(sys_hi > 0, "expected live SystemTime high part > 0");
+        }
     }
 }

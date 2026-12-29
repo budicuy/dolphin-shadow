@@ -710,6 +710,17 @@ impl ModuleLoader {
         &self.modules
     }
 
+    /// builtins - Mengembalikan referensi immutable ke `BuiltinModuleRegistry`.
+    ///
+    /// # Returns
+    /// Referensi `&BuiltinModuleRegistry`.
+    ///
+    /// # Context
+    /// Dipakai oleh `K32EnumProcessModules*` untuk mencacah modul builtin host.
+    pub fn builtins(&self) -> &BuiltinModuleRegistry {
+        &self.builtins
+    }
+
     /// filesystem - Mengembalikan referensi ke `HostFilesystem`.
     ///
     /// # Returns
@@ -1244,8 +1255,14 @@ impl ModuleLoader {
             }
         };
         let bytes = read_file_bytes(&path_nul)?;
+        let path_trimmed = path_nul.strip_suffix(&[0]).unwrap_or(&path_nul);
+        let full_win_path = self.filesystem.host_path_to_windows_path(path_trimmed);
+        let display_full = full_win_path
+            .as_deref()
+            .and_then(|b| core::str::from_utf8(b).ok())
+            .unwrap_or(normalized_name);
         let (handle, entry_rva, callbacks) =
-            self.map_and_init_pe(&bytes, normalized_name, true, thread_context, pending)?;
+            self.map_and_init_pe(&bytes, display_full, true, thread_context, pending)?;
         if let Some(entry) = self.modules.find_by_handle_mut(handle) {
             entry.state = ModuleInitState::Attached;
         }

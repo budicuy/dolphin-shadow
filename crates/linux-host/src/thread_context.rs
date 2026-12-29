@@ -45,8 +45,62 @@ struct StaticTlsBlock {
     size: usize,
 }
 
-const PEB_PROCESS_PARAMETERS_OFFSET: usize = 0x100;
+const PEB_NUMBER_OF_PROCESSORS_OFFSET: usize = 0xB8;
+const PEB_OS_MAJOR_VERSION_OFFSET: usize = 0x118;
+const PEB_OS_MINOR_VERSION_OFFSET: usize = 0x11C;
+const PEB_OS_BUILD_NUMBER_OFFSET: usize = 0x120;
+const PEB_OS_PLATFORM_ID_OFFSET: usize = 0x124;
+const PEB_LDR_DATA_OFFSET: usize = 0x700;
+const PEB_PROCESS_PARAMETERS_OFFSET: usize = 0x800;
 const PEB_PROCESS_PARAMETERS_BLOCK_SIZE: u32 = 0x400;
+
+/// ListEntry64 - Node linked list ganda Windows x64 (`LIST_ENTRY`, 16 byte fixed-width).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ListEntry64 {
+    /// Pointer ke entri berikutnya (`Flink`).
+    pub flink: u64,
+    /// Pointer ke entri sebelumnya (`Blink`).
+    pub blink: u64,
+}
+
+const _: () = assert!(core::mem::size_of::<ListEntry64>() == 16);
+
+/// PebLdrData - Struktur `PEB_LDR_DATA` Windows x64 (`0x58` byte fixed-width).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PebLdrData {
+    /// Ukuran struktur (`0x58`, `+0x00`).
+    pub length: u32,
+    /// Penanda loader telah diinisialisasi (`1`, `+0x04`).
+    pub initialized: u8,
+    /// Padding penyelarasan 3 byte (`+0x05`).
+    pub padding0: [u8; 3],
+    /// Handle subsistem (`+0x08`).
+    pub ss_handle: u64,
+    /// Kepala daftar modul urutan pemuatan (`+0x10`).
+    pub in_load_order_module_list: ListEntry64,
+    /// Kepala daftar modul urutan memori (`+0x20`).
+    pub in_memory_order_module_list: ListEntry64,
+    /// Kepala daftar modul urutan inisialisasi (`+0x30`).
+    pub in_initialization_order_module_list: ListEntry64,
+    /// Entri modul yang sedang diproses loader (`+0x40`, `0` saat idle).
+    pub entry_in_progress: u64,
+    /// Penanda proses shutdown aktif (`+0x48`).
+    pub shutdown_in_progress: u8,
+    /// Padding penyelarasan 7 byte (`+0x49`).
+    pub padding1: [u8; 7],
+    /// Handle thread shutdown (`+0x50`).
+    pub shutdown_thread_id: u64,
+}
+
+const _: () = assert!(core::mem::size_of::<PebLdrData>() == 0x58);
+const _: () = assert!(core::mem::offset_of!(PebLdrData, in_load_order_module_list) == 0x10);
+const _: () = assert!(core::mem::offset_of!(PebLdrData, in_memory_order_module_list) == 0x20);
+const _: () =
+    assert!(core::mem::offset_of!(PebLdrData, in_initialization_order_module_list) == 0x30);
+const _: () = assert!(core::mem::offset_of!(PebLdrData, entry_in_progress) == 0x40);
+const _: () = assert!(PEB_LDR_DATA_OFFSET + core::mem::size_of::<PebLdrData>() <= PEB_PROCESS_PARAMETERS_OFFSET);
 
 /// RtlUserProcessParameters - Header minimal `RTL_USER_PROCESS_PARAMETERS` Windows x64 fixed-width.
 #[repr(C)]
@@ -250,17 +304,71 @@ impl ThreadContext {
         let tls_array_addr = u64::try_from(static_tls_array_mapping.as_ptr().addr())
             .map_err(|_| HostError::IoError("static TLS array address exceeds 64-bit"))?;
 
+        let ldr_offset_u64 = u64::try_from(PEB_LDR_DATA_OFFSET)
+            .map_err(|_| HostError::IoError("PEB LDR offset overflow"))?;
+        let ldr_addr = peb_addr
+            .checked_add(ldr_offset_u64)
+            .ok_or(HostError::IoError("PEB LDR address overflow"))?;
         let params_offset_u64 = u64::try_from(PEB_PROCESS_PARAMETERS_OFFSET)
             .map_err(|_| HostError::IoError("PEB process parameters offset overflow"))?;
         let params_addr = peb_addr
             .checked_add(params_offset_u64)
             .ok_or(HostError::IoError("PEB process parameters address overflow"))?;
 
-        // SAFETY: `peb_mapping` berukuran 4096 byte dan unik, cukup untuk `ProcessEnvironmentBlock`
-        // di offset `0x00` dan `RtlUserProcessParameters` di offset `0x100` (telah dijaga const assert).
+        // SAFETY: `peb_mapping` berukuran 4096 byte dan unik; seluruh offset PEB/LDR/Parameters
+        // berada di dalam rentang `0x000..0xC00 <= PEB_PAGE_SIZE` yang telah dijaga const assert.
         unsafe {
-            let params_ptr = peb_mapping
-                .as_ptr()
+            let peb_raw = peb_mapping.as_ptr();
+            // Field OS versi Windows 10 x64 (10.0.19045, platform VER_PLATFORM_WIN32_NT=2, 8 CPU).
+            peb_raw
+                .add(PEB_NUMBER_OF_PROCESSORS_OFFSET)
+                .cast::<u32>()
+                .write_unaligned(8);
+            peb_raw
+                .add(PEB_OS_MAJOR_VERSION_OFFSET)
+                .cast::<u32>()
+                .write_unaligned(10);
+            peb_raw
+                .add(PEB_OS_MINOR_VERSION_OFFSET)
+                .cast::<u32>()
+                .write_unaligned(0);
+            peb_raw
+                .add(PEB_OS_BUILD_NUMBER_OFFSET)
+                .cast::<u16>()
+                .write_unaligned(19045);
+            peb_raw
+                .add(PEB_OS_PLATFORM_ID_OFFSET)
+                .cast::<u32>()
+                .write_unaligned(2);
+
+            let load_head = ldr_addr.wrapping_add(0x10);
+            let mem_head = ldr_addr.wrapping_add(0x20);
+            let init_head = ldr_addr.wrapping_add(0x30);
+            let ldr_ptr = peb_raw.add(PEB_LDR_DATA_OFFSET).cast::<PebLdrData>();
+            ldr_ptr.write(PebLdrData {
+                length: u32::try_from(core::mem::size_of::<PebLdrData>()).unwrap_or(0x58),
+                initialized: 1,
+                padding0: [0; 3],
+                ss_handle: 0,
+                in_load_order_module_list: ListEntry64 {
+                    flink: load_head,
+                    blink: load_head,
+                },
+                in_memory_order_module_list: ListEntry64 {
+                    flink: mem_head,
+                    blink: mem_head,
+                },
+                in_initialization_order_module_list: ListEntry64 {
+                    flink: init_head,
+                    blink: init_head,
+                },
+                entry_in_progress: 0,
+                shutdown_in_progress: 0,
+                padding1: [0; 7],
+                shutdown_thread_id: 0,
+            });
+
+            let params_ptr = peb_raw
                 .add(PEB_PROCESS_PARAMETERS_OFFSET)
                 .cast::<RtlUserProcessParameters>();
             (*params_ptr).maximum_length = PEB_PROCESS_PARAMETERS_BLOCK_SIZE;
@@ -270,6 +378,7 @@ impl ThreadContext {
 
             let peb_ptr = peb_mapping.cast::<ProcessEnvironmentBlock>().as_ptr();
             (*peb_ptr).image_base_address = image_base_address;
+            (*peb_ptr).loader_data = ldr_addr;
             (*peb_ptr).process_parameters = params_addr;
         }
 
@@ -445,6 +554,23 @@ impl ThreadContext {
                 .cast::<ProcessEnvironmentBlock>()
                 .as_ref()
                 .image_base_address
+        }
+    }
+
+    /// set_peb_image_base - Memperbarui `PEB.ImageBaseAddress` setelah executable utama dipetakan.
+    ///
+    /// # Parameters
+    /// - `image_base_address`: Alamat basis image executable utama (`HMODULE`).
+    ///
+    /// # Context
+    /// Diperlukan karena `ThreadContext` utama dialokasikan sebelum `load_executable_bytes`.
+    pub fn set_peb_image_base(&mut self, image_base_address: u64) {
+        // SAFETY: `peb_mapping` berukuran 4096 byte dan valid selama `self` hidup.
+        unsafe {
+            self.peb_mapping
+                .cast::<ProcessEnvironmentBlock>()
+                .as_mut()
+                .image_base_address = image_base_address;
         }
     }
 
@@ -1391,6 +1517,39 @@ mod tests {
                 )
                 .is_err()
             );
+        }
+    }
+
+    #[test]
+    fn peb_exposes_valid_ldr_data_os_version_and_updates_image_base() {
+        let mut ctx = match ThreadContext::allocate(0, 0x7FFF_1000, 0x7FFF_0000) {
+            Ok(context) => context,
+            Err(err) => panic!("expected TEB/PEB allocation: {err:?}"),
+        };
+        ctx.set_peb_image_base(0x1_8000_0000);
+        assert_eq!(ctx.peb_image_base(), 0x1_8000_0000);
+        // SAFETY: `peb_mapping` berukuran 4096 byte dan valid selama `ctx` hidup.
+        unsafe {
+            let peb_ptr = ctx.peb_mapping.as_ptr();
+            let ldr_addr = peb_ptr.add(0x18).cast::<u64>().read_unaligned();
+            assert_ne!(ldr_addr, 0, "PEB->Ldr (+0x18) must be non-null");
+            let ldr_ptr =
+                core::ptr::with_exposed_provenance::<u8>(usize::try_from(ldr_addr).unwrap_or(0));
+            assert_eq!(ldr_ptr.cast::<u32>().read_unaligned(), 0x58);
+            assert_eq!(ldr_ptr.add(0x04).read(), 1);
+            // Ketiga list head harus menunjuk diri sendiri (kosong & valid) dan EntryInProgress == 0.
+            for list_off in [0x10usize, 0x20, 0x30] {
+                let expected = ldr_addr + u64::try_from(list_off).unwrap_or(0);
+                assert_eq!(ldr_ptr.add(list_off).cast::<u64>().read_unaligned(), expected);
+                assert_eq!(ldr_ptr.add(list_off + 8).cast::<u64>().read_unaligned(), expected);
+            }
+            assert_eq!(ldr_ptr.add(0x40).cast::<u64>().read_unaligned(), 0);
+            // Field OS Windows 10 x64 dan jumlah prosesor pada PEB.
+            assert_eq!(peb_ptr.add(0xB8).cast::<u32>().read_unaligned(), 8);
+            assert_eq!(peb_ptr.add(0x118).cast::<u32>().read_unaligned(), 10);
+            assert_eq!(peb_ptr.add(0x11C).cast::<u32>().read_unaligned(), 0);
+            assert_eq!(peb_ptr.add(0x120).cast::<u16>().read_unaligned(), 19045);
+            assert_eq!(peb_ptr.add(0x124).cast::<u32>().read_unaligned(), 2);
         }
     }
 }

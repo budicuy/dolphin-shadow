@@ -114,6 +114,10 @@ static ENV_STORE: crate::sync_primitives::FutexLock<
 > = crate::sync_primitives::FutexLock::new(alloc::vec::Vec::new());
 static CURRENT_DIR: crate::sync_primitives::FutexLock<alloc::vec::Vec<u8>> =
     crate::sync_primitives::FutexLock::new(alloc::vec::Vec::new());
+static CMD_LINE_UTF8: crate::sync_primitives::FutexLock<alloc::vec::Vec<u8>> =
+    crate::sync_primitives::FutexLock::new(alloc::vec::Vec::new());
+static CMD_LINE_WIDE: crate::sync_primitives::FutexLock<alloc::vec::Vec<u16>> =
+    crate::sync_primitives::FutexLock::new(alloc::vec::Vec::new());
 
 /// SListEntryLayout - Node singly linked list Win64 (`SLIST_ENTRY`, 16 byte).
 #[repr(C, align(16))]
@@ -617,14 +621,65 @@ extern "win64" fn k32_terminate_process(_process: u64, exit_code: u32) -> i32 {
     sys_exit_group(i32::from_ne_bytes(exit_code.to_ne_bytes()));
 }
 
+/// set_initial_command_line - Menetapkan command line proses awal dari path executable Windows.
+///
+/// # Parameters
+/// - `exe_windows_path`: Path Windows executable utama (mis. `D:\App\app.exe`).
+///
+/// # Context
+/// Menyimpan salinan ANSI dan UTF-16LE dengan tanda kutip ganda agar `GetCommandLineA/W`
+/// selalu mengembalikan pointer stabil selama proses hidup.
+pub(crate) fn set_initial_command_line(exe_windows_path: &str) {
+    let mut ansi = alloc::vec::Vec::with_capacity(exe_windows_path.len().saturating_add(4));
+    ansi.push(b'"');
+    ansi.extend_from_slice(exe_windows_path.as_bytes());
+    ansi.push(b'"');
+    let text = core::str::from_utf8(&ansi).unwrap_or("\"app.exe\"");
+    let mut wide = utf8_to_utf16le(text);
+    wide.push(0);
+    ansi.push(0);
+    *CMD_LINE_UTF8.lock() = ansi;
+    *CMD_LINE_WIDE.lock() = wide.into_vec();
+}
+
+/// set_initial_current_dir - Menetapkan direktori kerja awal proses saat executable dimuat.
+///
+/// # Parameters
+/// - `dir`: Path direktori Windows awal.
+pub(crate) fn set_initial_current_dir(dir: &str) {
+    let mut guard = CURRENT_DIR.lock();
+    guard.clear();
+    guard.extend_from_slice(dir.as_bytes());
+}
+
 extern "win64" fn k32_get_command_line_w() -> *const u16 {
-    static CMD_LINE: [u16; 9] = [b'a' as u16, b'p' as u16, b'p' as u16, b'.' as u16, b'e' as u16, b'x' as u16, b'e' as u16, 0, 0];
-    CMD_LINE.as_ptr()
+    static FALLBACK_W: [u16; 9] = [
+        b'a' as u16,
+        b'p' as u16,
+        b'p' as u16,
+        b'.' as u16,
+        b'e' as u16,
+        b'x' as u16,
+        b'e' as u16,
+        0,
+        0,
+    ];
+    let guard = CMD_LINE_WIDE.lock();
+    if guard.is_empty() {
+        FALLBACK_W.as_ptr()
+    } else {
+        guard.as_ptr()
+    }
 }
 
 extern "win64" fn k32_get_command_line_a() -> *const u8 {
-    static CMD_LINE: &[u8] = b"app.exe\0";
-    CMD_LINE.as_ptr()
+    static FALLBACK_A: &[u8] = b"app.exe\0";
+    let guard = CMD_LINE_UTF8.lock();
+    if guard.is_empty() {
+        FALLBACK_A.as_ptr()
+    } else {
+        guard.as_ptr()
+    }
 }
 
 extern "win64" fn k32_get_startup_info_w(info: *mut StartupInfoWLayout) {
@@ -687,14 +742,68 @@ extern "win64" fn k32_set_env_w(name: *const u16, value: *const u16) -> i32 {
     1
 }
 
+/// lookup_env_value - Membaca variabel lingkungan dari `ENV_STORE` lalu `/proc/self/environ`.
+///
+/// # Parameters
+/// - `key`: Nama variabel ASCII (perbandingan tidak sensitif huruf besar/kecil).
+///
+/// # Returns
+/// `Some(Vec<u8>)` nilai variabel jika ditemukan.
+///
+/// # Context
+/// Memungkinkan DLL guest (seperti DXVK) membaca variabel lingkungan host tanpa `libc`.
+pub(crate) fn lookup_env_value(key: &[u8]) -> Option<alloc::vec::Vec<u8>> {
+    if key.is_empty() {
+        return None;
+    }
+    {
+        let store = ENV_STORE.lock();
+        if let Some((_, val)) = store
+            .iter()
+            .find(|(existing, _)| existing.eq_ignore_ascii_case(key))
+        {
+            return Some(val.clone());
+        }
+    }
+    let fd = crate::syscall::sys_openat(
+        FileDescriptor::AT_FDCWD,
+        b"/proc/self/environ\0",
+        crate::syscall::O_RDONLY | O_CLOEXEC,
+        0,
+    )
+    .ok()?;
+    let mut raw = alloc::vec::Vec::new();
+    let mut chunk = [0u8; 4096];
+    while let Ok(n) = crate::syscall::sys_read(fd, &mut chunk) {
+        if n == 0 {
+            break;
+        }
+        raw.extend_from_slice(&chunk[..n]);
+        if raw.len() > 256 * 1024 {
+            break;
+        }
+    }
+    let _ = sys_close(fd);
+    for entry in raw.split(|&b| b == 0) {
+        if let Some(eq_pos) = entry.iter().position(|&b| b == b'=') {
+            let (k, rest) = entry.split_at(eq_pos);
+            if k.eq_ignore_ascii_case(key)
+                && let Some(val) = rest.get(1..)
+            {
+                return Some(val.to_vec());
+            }
+        }
+    }
+    None
+}
+
 extern "win64" fn k32_get_env_a(name: *const u8, buf: *mut u8, size: u32) -> u32 {
     let Some(k) = read_ansi_string(name) else {
         set_current_last_error(ERROR_ENVVAR_NOT_FOUND);
         return 0;
     };
-    let store = ENV_STORE.lock();
-    if let Some((_, val)) = store.iter().find(|(existing, _)| existing.eq_ignore_ascii_case(&k))
-        && let Ok(val_str) = core::str::from_utf8(val)
+    if let Some(val) = lookup_env_value(&k)
+        && let Ok(val_str) = core::str::from_utf8(&val)
     {
         let needed = u32::try_from(val_str.len().saturating_add(1)).unwrap_or(0);
         if buf.is_null() || size < needed {
@@ -3225,5 +3334,76 @@ mod tests {
             assert_eq!(get_mod_info(Handle::CURRENT_PROCESS.0, 0xDEAD, minfo.as_mut_ptr(), 24), 0);
         }
         let _ = crate::syscall::sys_unlinkat(FileDescriptor::AT_FDCWD, path_nul, 0);
+    }
+
+    #[test]
+    fn kernel32_wave3a_env_cwd_cmdline_and_k32_enum_process_modules_work() {
+        // Environment lookup membaca variabel host dari `/proc/self/environ` (`PATH` selalu ada).
+        let path_env = lookup_env_value(b"PATH");
+        assert!(path_env.is_some_and(|v| !v.is_empty()));
+
+        // CWD & CommandLine awal terpropagasi ke GetCurrentDirectoryW & GetCommandLineW/A.
+        set_initial_current_dir(r"D:\SampleApp");
+        let mut cwd_buf = [0u16; 64];
+        let cwd_len = k32_get_current_dir_w(64, cwd_buf.as_mut_ptr());
+        let cwd_utf8 = windows_runtime::unicode::utf16le_to_utf8(&cwd_buf[..usize::try_from(cwd_len).unwrap_or(0)]);
+        assert_eq!(core::str::from_utf8(&cwd_utf8).ok(), Some(r"D:\SampleApp"));
+
+        set_initial_command_line(r"D:\SampleApp\sample.exe");
+        let cmd_a = k32_get_command_line_a();
+        let cmd_a_bytes = read_ansi_string(cmd_a).unwrap_or_default();
+        assert_eq!(
+            core::str::from_utf8(&cmd_a_bytes).ok(),
+            Some("\"D:\\SampleApp\\sample.exe\"")
+        );
+
+        // K32EnumProcessModules & K32EnumProcessModulesEx mencacah modul & builtin aktif.
+        let Some(enum_va) = resolve_kernel32_wave3a_symbol("K32EnumProcessModules") else {
+            panic!("missing K32EnumProcessModules");
+        };
+        let Some(enum_ex_va) = resolve_kernel32_wave3a_symbol("K32EnumProcessModulesEx") else {
+            panic!("missing K32EnumProcessModulesEx");
+        };
+        let Ok(ntsync) = crate::ntsync_device::LinuxNtSyncDevice::open() else {
+            return;
+        };
+        let common_trap = crate::win64_api::common_trap_stub_address();
+        let Ok(trap_table) = crate::trap_thunk::TrapTable::build(smallvec::SmallVec::new(), common_trap) else {
+            panic!("trap table failed");
+        };
+        let fs = crate::filesystem::HostFilesystem::new(b"/tmp");
+        let mut loader = crate::module_loader::ModuleLoader::new(fs, common_trap);
+        loader.builtins_mut().register(
+            "kernel32.dll",
+            crate::win64_api::BUILTIN_KERNEL32_HANDLE,
+            crate::win64_api::resolve_kernel32_symbol,
+        );
+        let state = crate::win64_api::RuntimeState::new(
+            ntsync,
+            trap_table,
+            loader,
+            crate::SymbolTraceMode::Disabled,
+            0,
+        );
+        let _serial = crate::win64_api::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
+        let lock = crate::sync_primitives::FutexLock::new(state);
+        let _guard = crate::win64_api::ActiveRuntimeGuard::install(&lock);
+        let to_ptr = |va: VirtualAddress| {
+            core::ptr::with_exposed_provenance::<()>(usize::try_from(va.as_u64()).unwrap_or(0))
+        };
+        // SAFETY: Signature cocok dengan `K32EnumProcessModules` / `K32EnumProcessModulesEx`.
+        unsafe {
+            let enum_fn: extern "win64" fn(u64, *mut u64, u32, *mut u32) -> i32 =
+                core::mem::transmute(to_ptr(enum_va));
+            let enum_ex_fn: extern "win64" fn(u64, *mut u64, u32, *mut u32, u32) -> i32 =
+                core::mem::transmute(to_ptr(enum_ex_va));
+            let mut needed = 0u32;
+            let mut out = [0u64; 4];
+            assert_eq!(enum_fn(u64::MAX, out.as_mut_ptr(), 32, &mut needed), 1);
+            assert!(needed >= 8);
+            assert_eq!(out[0], crate::win64_api::BUILTIN_KERNEL32_HANDLE.0);
+            assert_eq!(enum_ex_fn(u64::MAX, out.as_mut_ptr(), 32, &mut needed, 3), 1);
+            assert_eq!(enum_fn(u64::MAX, out.as_mut_ptr(), 32, core::ptr::null_mut()), 0);
+        }
     }
 }

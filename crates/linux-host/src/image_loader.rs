@@ -288,7 +288,14 @@ pub fn load_and_run_executable_with_options(
         && let Some(dir) = main_display_str.get(..=pos)
     {
         loader.set_exe_directory(Some(dir));
+        let cwd_trimmed = if dir.len() > 3 {
+            dir.trim_end_matches(['\\', '/'])
+        } else {
+            dir
+        };
+        crate::kernel32_wave3a::set_initial_current_dir(cwd_trimmed);
     }
+    crate::kernel32_wave3a::set_initial_command_line(main_display_str);
     loader
         .builtins_mut()
         .register("kernel32.dll", BUILTIN_KERNEL32_HANDLE, resolve_kernel32_symbol);
@@ -581,6 +588,7 @@ pub fn load_and_run_executable_with_options(
     crate::win64_api::install_trace_filter(&options.trace_filter);
     crate::win64_api::install_loader_trace_mode(options.loader_trace);
 
+    let _ = map_kuser_shared_data();
     let current_rsp: u64;
     // SAFETY: Membaca register `rsp` aktif tanpa efek samping untuk menginisialisasi `TEB.StackBase`.
     unsafe {
@@ -610,6 +618,7 @@ pub fn load_and_run_executable_with_options(
         )?;
         guard.set_main_module(loaded.0);
         guard.set_peb_image_base(loaded.0.0);
+        main_thread_context.set_peb_image_base(loaded.0.0);
         loaded
     };
     let _ = main_handle;
@@ -630,4 +639,60 @@ pub fn load_and_run_executable_with_options(
     main_thread_context.clear_host_context_ptr();
     main_thread_context.reset_gs();
     Ok(i32::from_ne_bytes(exit_code.to_ne_bytes()))
+}
+
+/// map_kuser_shared_data - Memetakan halaman `KUSER_SHARED_DATA` Windows x64 di `0x7FFE_0000`.
+///
+/// # Returns
+/// `Ok(())` bila halaman sudah dipetakan dan diinisialisasi.
+///
+/// # Errors
+/// Mengembalikan `HostError::SyscallFailed` bila `mmap` gagal selain `EEXIST`.
+///
+/// # Context
+/// Kode guest (seperti runtime anti-tamper / CRT) membaca field waktu, versi OS, dan fitur CPU
+/// langsung dari alamat tetap `0x7FFE_0000`.
+pub fn map_kuser_shared_data() -> Result<(), HostError> {
+    const KUSER_ADDR: u64 = 0x7FFE_0000;
+    const KUSER_SIZE: usize = 4096;
+    let Some(len) = core::num::NonZeroUsize::new(KUSER_SIZE) else {
+        return Err(HostError::IoError("invalid KUSER_SHARED_DATA size"));
+    };
+    let res = crate::syscall::sys_mmap(
+        Some(portable_executable::VirtualAddress::new(KUSER_ADDR)),
+        len,
+        crate::syscall::PROT_READ | crate::syscall::PROT_WRITE,
+        crate::syscall::MAP_PRIVATE
+            | crate::syscall::MAP_ANONYMOUS
+            | crate::syscall::MAP_FIXED_NOREPLACE,
+        None,
+        0,
+    );
+    let freshly_mapped = match res {
+        Ok(ptr) => ptr.as_ptr().addr() == usize::try_from(KUSER_ADDR).unwrap_or(0),
+        Err(crate::syscall::Errno::EEXIST) => false,
+        Err(err) => return Err(HostError::SyscallFailed(err)),
+    };
+    if freshly_mapped {
+        let base = core::ptr::with_exposed_provenance_mut::<u8>(
+            usize::try_from(KUSER_ADDR).unwrap_or(0),
+        );
+        // SAFETY: `sys_mmap(MAP_FIXED_NOREPLACE)` baru memetakan 4096 byte RW di `0x7FFE_0000`.
+        unsafe {
+            base.add(0x004).cast::<u32>().write_unaligned(0x0FA0_0000); // TickCountMultiplier
+            base.add(0x264).cast::<u32>().write_unaligned(1); // NtProductWinNt
+            base.add(0x268).write(1); // ProductTypeIsValid
+            base.add(0x26C).cast::<u32>().write_unaligned(10); // NtMajorVersion
+            base.add(0x270).cast::<u32>().write_unaligned(0); // NtMinorVersion
+            // ProcessorFeatures: SSE(6), SSE2(10), NX(12), SSE3(13), CMPXCHG16B(14), FASTFAIL(23).
+            for feat in [6usize, 10, 12, 13, 14, 23] {
+                base.add(0x274 + feat).write(1);
+            }
+            base.add(0x300).cast::<u64>().write_unaligned(1_000_000_000); // QpcFrequency
+            base.add(0x3C0).cast::<u32>().write_unaligned(8); // ActiveProcessorCount
+        }
+    }
+    crate::win64_api::mark_kuser_shared_data_mapped();
+    crate::win64_api::refresh_kuser_shared_data();
+    Ok(())
 }

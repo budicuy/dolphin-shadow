@@ -52,8 +52,52 @@ define_traced_stub!(stub_get_system_times, "kernel32.dll", "GetSystemTimes", Stu
 define_traced_stub!(stub_get_time_format_w, "kernel32.dll", "GetTimeFormatW", StubReturnKind::Win32Error(120));
 define_traced_stub!(stub_global_memory_status, "kernel32.dll", "GlobalMemoryStatus", StubReturnKind::Win32Error(120));
 define_traced_stub!(stub_heap_query_information, "kernel32.dll", "HeapQueryInformation", StubReturnKind::Win32Error(120));
-define_traced_stub!(stub_k32_enum_process_modules, "kernel32.dll", "K32EnumProcessModules", StubReturnKind::Win32Error(120));
-define_traced_stub!(stub_k32_enum_process_modules_ex, "kernel32.dll", "K32EnumProcessModulesEx", StubReturnKind::Win32Error(120));
+extern "win64" fn k32_enum_process_modules(
+    _process: u64,
+    lph_module: *mut u64,
+    cb: u32,
+    lpcb_needed: *mut u32,
+) -> i32 {
+    if lpcb_needed.is_null() {
+        return 0;
+    }
+    let handles = crate::win64_api::with_active_runtime(|state| {
+        let mut out = smallvec::SmallVec::<[u64; 64]>::new();
+        for m in state.module_loader.modules().entries() {
+            if !out.contains(&m.handle.0) {
+                out.push(m.handle.0);
+            }
+        }
+        for b in state.module_loader.builtins().entries() {
+            if !out.contains(&b.handle.0) {
+                out.push(b.handle.0);
+            }
+        }
+        out
+    })
+    .unwrap_or_default();
+    let total_bytes = u32::try_from(handles.len().saturating_mul(8)).unwrap_or(u32::MAX);
+    // SAFETY: `lpcb_needed` diverifikasi non-null dan writable 4 byte.
+    unsafe { lpcb_needed.write_unaligned(total_bytes) };
+    if !lph_module.is_null() && cb >= 8 {
+        let max_slots = usize::try_from(cb / 8).unwrap_or(0);
+        for (idx, &h) in handles.iter().take(max_slots).enumerate() {
+            // SAFETY: `idx < max_slots <= cb / 8` berada di dalam buffer `lph_module`.
+            unsafe { lph_module.add(idx).write_unaligned(h) };
+        }
+    }
+    1
+}
+
+extern "win64" fn k32_enum_process_modules_ex(
+    process: u64,
+    lph_module: *mut u64,
+    cb: u32,
+    lpcb_needed: *mut u32,
+    _filter_flag: u32,
+) -> i32 {
+    k32_enum_process_modules(process, lph_module, cb, lpcb_needed)
+}
 define_traced_stub!(stub_k32_get_mapped_file_name_w, "kernel32.dll", "K32GetMappedFileNameW", StubReturnKind::Win32Error(120));
 define_traced_stub!(stub_k32_get_process_image_file_name_w, "kernel32.dll", "K32GetProcessImageFileNameW", StubReturnKind::Win32Error(120));
 define_traced_stub!(stub_k32_query_working_set, "kernel32.dll", "K32QueryWorkingSet", StubReturnKind::Win32Error(120));
@@ -152,8 +196,8 @@ pub fn resolve_kernel32_wave3a_stub(name: &str) -> Option<VirtualAddress> {
         "GetTimeFormatW" => (stub_get_time_format_w as *const ()).addr(),
         "GlobalMemoryStatus" => (stub_global_memory_status as *const ()).addr(),
         "HeapQueryInformation" => (stub_heap_query_information as *const ()).addr(),
-        "K32EnumProcessModules" => (stub_k32_enum_process_modules as *const ()).addr(),
-        "K32EnumProcessModulesEx" => (stub_k32_enum_process_modules_ex as *const ()).addr(),
+        "K32EnumProcessModules" => (k32_enum_process_modules as *const ()).addr(),
+        "K32EnumProcessModulesEx" => (k32_enum_process_modules_ex as *const ()).addr(),
         "K32GetMappedFileNameW" => (stub_k32_get_mapped_file_name_w as *const ()).addr(),
         "K32GetProcessImageFileNameW" => (stub_k32_get_process_image_file_name_w as *const ()).addr(),
         "K32QueryWorkingSet" => (stub_k32_query_working_set as *const ()).addr(),
