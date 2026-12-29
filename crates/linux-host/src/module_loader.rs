@@ -718,25 +718,30 @@ impl ModuleLoader {
         let canonical_base = core::str::from_utf8(&lowered_base)
             .map(SymbolRegistry::canonicalize_library_name)
             .unwrap_or(basename);
+        let with_ext = ensure_dll_extension(basename);
+        // Prioritas `OverrideDisk`: langsung kembalikan builtin di atas modul disk.
         if let Some(builtin) = self
             .builtins
             .find(canonical_base)
             .or_else(|| self.builtins.find(basename))
+            && builtin.priority == windows_runtime::module_table::BuiltinPriority::OverrideDisk
         {
             return Some(builtin.handle);
         }
-        let with_ext = ensure_dll_extension(basename);
         if let Ok(ext_str) = core::str::from_utf8(&with_ext) {
             let canonical_ext = SymbolRegistry::canonicalize_library_name(ext_str);
             if let Some(builtin) = self
                 .builtins
                 .find(canonical_ext)
                 .or_else(|| self.builtins.find(ext_str))
+                && builtin.priority == windows_runtime::module_table::BuiltinPriority::OverrideDisk
             {
                 return Some(builtin.handle);
             }
         }
-        self.modules
+        // Cek modul disk yang sudah termuat sebelum fallback ke `FallbackAfterDisk`.
+        if let Some(entry) = self
+            .modules
             .find_by_name(canonical_base)
             .or_else(|| self.modules.find_by_name(basename))
             .or_else(|| {
@@ -747,7 +752,27 @@ impl ModuleLoader {
                         .or_else(|| self.modules.find_by_name(s))
                 })
             })
-            .map(|entry| entry.handle)
+        {
+            return Some(entry.handle);
+        }
+        if let Some(builtin) = self
+            .builtins
+            .find(canonical_base)
+            .or_else(|| self.builtins.find(basename))
+        {
+            return Some(builtin.handle);
+        }
+        if let Ok(ext_str) = core::str::from_utf8(&with_ext) {
+            let canonical_ext = SymbolRegistry::canonicalize_library_name(ext_str);
+            if let Some(builtin) = self
+                .builtins
+                .find(canonical_ext)
+                .or_else(|| self.builtins.find(ext_str))
+            {
+                return Some(builtin.handle);
+            }
+        }
+        None
     }
 
     /// module_name_for_handle - Mengembalikan nama kanonis modul untuk log diagnostik loader.
@@ -1153,14 +1178,16 @@ impl ModuleLoader {
             .map_err(|_| HostError::IoError("invalid DLL name encoding"))?;
         let canonical_name = SymbolRegistry::canonicalize_library_name(normalized_name);
 
-        // Prioritas mutlak: modul builtin selalu mengungguli berkas `.dll` di disk,
-        // termasuk ketika pemanggil melewati path penuh (`D:\...\vulkan-1.dll`) atau API-set.
-        if let Some(builtin) = self
+        // Modul `OverrideDisk` selalu mengungguli berkas `.dll` di disk, termasuk path penuh atau API-set.
+        let matched_builtin = self
             .builtins
             .find(canonical_name)
             .or_else(|| self.builtins.find(normalized_name))
+            .map(|entry| (entry.handle, entry.priority));
+        if let Some((handle, windows_runtime::module_table::BuiltinPriority::OverrideDisk)) =
+            matched_builtin
         {
-            return Ok(builtin.handle);
+            return Ok(handle);
         }
         if let Some(existing) = self.modules.find_by_name_mut(canonical_name) {
             existing.ref_count = existing.ref_count.saturating_add(1);
@@ -1173,7 +1200,19 @@ impl ModuleLoader {
             return Ok(existing.handle);
         }
 
-        let path_nul = self.resolve_dll_path_with_fallbacks(name, normalized_name)?;
+        let path_nul = match self.resolve_dll_path_with_fallbacks(name, normalized_name) {
+            Ok(path) => path,
+            Err(err) => {
+                if let Some((
+                    handle,
+                    windows_runtime::module_table::BuiltinPriority::FallbackAfterDisk,
+                )) = matched_builtin
+                {
+                    return Ok(handle);
+                }
+                return Err(err);
+            }
+        };
         let bytes = read_file_bytes(&path_nul)?;
         let (handle, entry_rva, callbacks) =
             self.map_and_init_pe(&bytes, normalized_name, true, thread_context, pending)?;
@@ -1329,7 +1368,9 @@ impl ModuleLoader {
         let mut resolved_libs = SmallVec::<[Option<ModuleHandle>; 8]>::new();
         for lib in &imports.libraries {
             let canonical_dll = SymbolRegistry::canonicalize_library_name(lib.canonical_str());
-            if let Some(builtin) = self.builtins.find(canonical_dll) {
+            if let Some(builtin) = self.builtins.find(canonical_dll)
+                && builtin.priority == windows_runtime::module_table::BuiltinPriority::OverrideDisk
+            {
                 resolved_libs.push(Some(builtin.handle));
             } else if let Ok(dep_handle) =
                 self.load_library_inner(lib.canonical_str(), thread_context, pending)
@@ -1999,6 +2040,163 @@ mod tests {
         assert_eq!(
             loader.lookup_runtime_function_ptr(VirtualAddress::new(handle.0 + 0x150)),
             None
+        );
+    }
+
+    fn build_minimal_pe64_dll_bytes() -> SmallVec<[u8; 1024]> {
+        let mut img = SmallVec::<[u8; 1024]>::new();
+        img.resize(1024, 0);
+        // DOS header: MZ + e_lfanew = 0x80
+        img[0] = b'M';
+        img[1] = b'Z';
+        img[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        // PE signature
+        img[0x80..0x84].copy_from_slice(b"PE\0\0");
+        // COFF FileHeader (20 bytes @ 0x84)
+        img[0x84..0x86].copy_from_slice(&0x8664u16.to_le_bytes()); // Machine = AMD64
+        img[0x86..0x88].copy_from_slice(&1u16.to_le_bytes()); // NumberOfSections = 1
+        img[0x94..0x96].copy_from_slice(&0xF0u16.to_le_bytes()); // SizeOfOptionalHeader = 240
+        img[0x96..0x98].copy_from_slice(&0x2022u16.to_le_bytes()); // EXECUTABLE | LARGE_ADDR | DLL
+        // OptionalHeader PE32+ (240 bytes @ 0x98)
+        let opt = 0x98;
+        img[opt..opt + 2].copy_from_slice(&0x020Bu16.to_le_bytes()); // Magic = PE32+
+        img[opt + 16..opt + 20].copy_from_slice(&0x1000u32.to_le_bytes()); // AddressOfEntryPoint
+        img[opt + 24..opt + 32].copy_from_slice(&0x0000_0001_8000_0000u64.to_le_bytes()); // ImageBase
+        img[opt + 32..opt + 36].copy_from_slice(&0x1000u32.to_le_bytes()); // SectionAlignment
+        img[opt + 36..opt + 40].copy_from_slice(&0x200u32.to_le_bytes()); // FileAlignment
+        img[opt + 56..opt + 60].copy_from_slice(&0x2000u32.to_le_bytes()); // SizeOfImage
+        img[opt + 60..opt + 64].copy_from_slice(&0x200u32.to_le_bytes()); // SizeOfHeaders
+        img[opt + 108..opt + 112].copy_from_slice(&16u32.to_le_bytes()); // NumberOfRvaAndSizes
+        // Section header `.text` (40 bytes @ 0x188)
+        let sec = 0x188;
+        img[sec..sec + 5].copy_from_slice(b".text");
+        img[sec + 8..sec + 12].copy_from_slice(&0x100u32.to_le_bytes()); // VirtualSize
+        img[sec + 12..sec + 16].copy_from_slice(&0x1000u32.to_le_bytes()); // VirtualAddress
+        img[sec + 16..sec + 20].copy_from_slice(&0x200u32.to_le_bytes()); // SizeOfRawData
+        img[sec + 20..sec + 24].copy_from_slice(&0x200u32.to_le_bytes()); // PointerToRawData
+        img[sec + 36..sec + 40].copy_from_slice(&0x6000_0020u32.to_le_bytes()); // CODE|EXEC|READ
+        // Entry point @ raw 0x200: `mov eax, 1; ret`
+        img[0x200..0x206].copy_from_slice(&[0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3]);
+        img
+    }
+
+    #[test]
+    fn module_loader_fallback_after_disk_loads_disk_dll_when_present_and_builtin_when_absent() {
+        let mut dir = SmallVec::<[u8; 256]>::new();
+        dir.extend_from_slice(b"/tmp/win64_fb_disk_");
+        let mut pid = crate::syscall::sys_getpid();
+        let mut digits = [0u8; 16];
+        let mut dlen = 0usize;
+        if pid == 0 {
+            digits[0] = b'0';
+            dlen = 1;
+        } else {
+            while pid > 0 && dlen < digits.len() {
+                digits[dlen] = b'0' + u8::try_from(pid % 10).unwrap_or(0);
+                pid /= 10;
+                dlen += 1;
+            }
+        }
+        for i in (0..dlen).rev() {
+            dir.push(digits[i]);
+        }
+        let mut dir_nul = dir.clone();
+        dir_nul.push(0);
+        let _ = crate::syscall::sys_mkdirat(
+            crate::syscall::FileDescriptor::AT_FDCWD,
+            &dir_nul,
+            0o755,
+        );
+
+        let pe_bytes = build_minimal_pe64_dll_bytes();
+        let mut fb_dll_nul = dir.clone();
+        fb_dll_nul.extend_from_slice(b"/vcruntime140.dll\0");
+        let mut ov_dll_nul = dir.clone();
+        ov_dll_nul.extend_from_slice(b"/dinput8.dll\0");
+        for path in [&fb_dll_nul, &ov_dll_nul] {
+            if let Ok(fd) = sys_openat(
+                crate::syscall::FileDescriptor::AT_FDCWD,
+                path,
+                O_CLOEXEC | crate::syscall::O_WRONLY | crate::syscall::O_CREAT | crate::syscall::O_TRUNC,
+                0o644,
+            ) {
+                let _ = crate::syscall::sys_write(fd, &pe_bytes);
+                let _ = sys_close(fd);
+            }
+        }
+
+        let fb_builtin = ModuleHandle(0xFFFF_0000_0000_0027);
+        let ov_builtin = ModuleHandle(0xFFFF_0000_0000_0023);
+        let crt_builtin = ModuleHandle(0xFFFF_0000_0000_0002);
+
+        // Kasus 1: File disk ada -> FallbackAfterDisk memuat PE disk, OverrideDisk tetap builtin.
+        let fs_with = HostFilesystem::new(&dir);
+        let mut loader_with = ModuleLoader::new(fs_with, VirtualAddress::new(0x1000));
+        loader_with.set_exe_directory(Some(r"C:\"));
+        loader_with.builtins_mut().register_with_priority(
+            "vcruntime140.dll",
+            fb_builtin,
+            probe_ordinal_builtin_resolver,
+            windows_runtime::module_table::BuiltinPriority::FallbackAfterDisk,
+        );
+        loader_with.builtins_mut().register_with_priority(
+            "dinput8.dll",
+            ov_builtin,
+            probe_ordinal_builtin_resolver,
+            windows_runtime::module_table::BuiltinPriority::OverrideDisk,
+        );
+        loader_with
+            .builtins_mut()
+            .register("msvcrt.dll", crt_builtin, probe_ordinal_builtin_resolver);
+        let mut ctx = match ThreadContext::allocate(3, 0x7FFF_0000, 0x7FFE_0000) {
+            Ok(c) => c,
+            Err(err) => panic!("thread ctx failed: {err:?}"),
+        };
+        let loaded_fb = loader_with.load_library("vcruntime140.dll", &mut ctx);
+        let Ok(disk_handle) = loaded_fb else {
+            panic!("expected disk vcruntime140.dll loaded: {loaded_fb:?}");
+        };
+        assert_ne!(disk_handle, fb_builtin);
+        assert_eq!(
+            loader_with.get_module_handle_by_name("vcruntime140.dll"),
+            Some(disk_handle)
+        );
+        assert_eq!(loader_with.load_library("dinput8.dll", &mut ctx), Ok(ov_builtin));
+        assert_eq!(
+            loader_with.load_library("api-ms-win-crt-runtime-l1-1-0.dll", &mut ctx),
+            Ok(crt_builtin)
+        );
+
+        // Bersihkan file disk sementara.
+        let _ = crate::syscall::sys_unlinkat(
+            crate::syscall::FileDescriptor::AT_FDCWD,
+            &fb_dll_nul,
+            0,
+        );
+        let _ = crate::syscall::sys_unlinkat(
+            crate::syscall::FileDescriptor::AT_FDCWD,
+            &ov_dll_nul,
+            0,
+        );
+
+        // Kasus 2: File disk tidak ada -> FallbackAfterDisk jatuh ke builtin.
+        let fs_without = HostFilesystem::new(&dir);
+        let mut loader_without = ModuleLoader::new(fs_without, VirtualAddress::new(0x1000));
+        loader_without.set_exe_directory(Some(r"C:\"));
+        loader_without.builtins_mut().register_with_priority(
+            "vcruntime140.dll",
+            fb_builtin,
+            probe_ordinal_builtin_resolver,
+            windows_runtime::module_table::BuiltinPriority::FallbackAfterDisk,
+        );
+        assert_eq!(
+            loader_without.load_library("vcruntime140.dll", &mut ctx),
+            Ok(fb_builtin)
+        );
+        let _ = crate::syscall::sys_unlinkat(
+            crate::syscall::FileDescriptor::AT_FDCWD,
+            &dir_nul,
+            0x200, // AT_REMOVEDIR
         );
     }
 }

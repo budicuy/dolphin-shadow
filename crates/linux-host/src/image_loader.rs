@@ -418,6 +418,24 @@ pub fn load_and_run_executable_with_options(
         crate::thin_modules_wave4c::BUILTIN_MFPLAT_HANDLE,
         crate::thin_modules_wave4c::resolve_mfplat_symbol,
     );
+    loader.builtins_mut().register_with_priority(
+        "vcruntime140.dll",
+        crate::crt_wave5a::BUILTIN_VCRUNTIME140_HANDLE,
+        crate::crt_wave5a::resolve_vcruntime140_symbol,
+        windows_runtime::module_table::BuiltinPriority::FallbackAfterDisk,
+    );
+    loader.builtins_mut().register_with_priority(
+        "msvcp140.dll",
+        crate::crt_wave5a::BUILTIN_MSVCP140_HANDLE,
+        crate::crt_wave5a::resolve_msvcp140_symbol,
+        windows_runtime::module_table::BuiltinPriority::FallbackAfterDisk,
+    );
+    loader.builtins_mut().register_with_priority(
+        "concrt140.dll",
+        crate::crt_wave5a::BUILTIN_CONCRT140_HANDLE,
+        crate::crt_wave5a::resolve_concrt140_symbol,
+        windows_runtime::module_table::BuiltinPriority::FallbackAfterDisk,
+    );
     crate::ws2_32_api::set_dns_resolver(options.dns_resolver);
     crate::ws2_32_api::set_block_first_req_enabled(options.compat_options.block_first_net_req);
     crate::crypto_wintrust_api::set_crypto_verifier(options.crypto_verifier);

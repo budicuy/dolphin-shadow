@@ -28,7 +28,7 @@ const S_IFREG: u16 = 0x8000;
 /// Storage statis `errno` CRT agar pointer dari `_errno()` tidak pernah alias dengan `&mut RuntimeState`.
 static CRT_ERRNO: AtomicI32 = AtomicI32::new(0);
 
-fn set_crt_errno(code: i32) {
+pub(crate) fn set_crt_errno(code: i32) {
     CRT_ERRNO.store(code, Ordering::Relaxed);
 }
 
@@ -780,7 +780,7 @@ extern "win64" fn msvcrt_wcsicmp(left: *const u16, right: *const u16) -> i32 {
     result
 }
 
-extern "win64" fn msvcrt_abort() -> ! {
+pub(crate) extern "win64" fn msvcrt_abort() -> ! {
     trace_named_call("msvcrt.dll", "abort", 134);
     crate::syscall::sys_exit_group(134)
 }
@@ -825,7 +825,7 @@ fn alloc_crt_file_for_fd(fd: FileDescriptor) -> *mut CrtFile {
     .unwrap_or(core::ptr::null_mut())
 }
 
-fn lookup_open_crt_fd_any(stream: *mut CrtFile) -> Option<FileDescriptor> {
+pub(crate) fn lookup_open_crt_fd_any(stream: *mut CrtFile) -> Option<FileDescriptor> {
     if let Some(idx) = is_standard_iob(stream) {
         return match idx {
             0 => Some(FileDescriptor::STANDARD_INPUT),
@@ -846,7 +846,7 @@ extern "win64" fn msvcrt_mb_cur_max_func() -> i32 {
     1
 }
 
-extern "win64" fn msvcrt_iob_func() -> *mut CrtFile {
+pub(crate) extern "win64" fn msvcrt_iob_func() -> *mut CrtFile {
     let ptr = core::ptr::addr_of_mut!(STANDARD_IOB).cast::<CrtFile>();
     trace_named_call(
         "msvcrt.dll",
@@ -1037,7 +1037,7 @@ extern "win64" fn msvcrt_wfopen_s(
     if opened.is_null() { CRT_ENOENT } else { 0 }
 }
 
-fn c_str_bytes<'a>(ptr: *const u8) -> Option<&'a [u8]> {
+pub(crate) fn c_str_bytes<'a>(ptr: *const u8) -> Option<&'a [u8]> {
     if ptr.is_null() {
         return None;
     }
@@ -1285,7 +1285,7 @@ extern "win64" fn msvcrt_fsetpos(stream: *mut CrtFile, pos_in: *const i64) -> i3
     }
 }
 
-extern "win64" fn msvcrt_getc(stream: *mut CrtFile) -> i32 {
+pub(crate) extern "win64" fn msvcrt_getc(stream: *mut CrtFile) -> i32 {
     let pushed = with_active_runtime(|state| {
         let entry = state.crt_files.iter_mut().find(|p| p.as_ptr() == stream)?;
         // SAFETY: `entry` dimiliki oleh `state.crt_files`.
@@ -1391,7 +1391,7 @@ impl core::fmt::Write for FmtBytes {
     }
 }
 
-fn format_minimal_bytes(fmt: &[u8], args: &[u64]) -> SmallVec<[u8; 256]> {
+pub(crate) fn format_minimal_bytes(fmt: &[u8], args: &[u64]) -> SmallVec<[u8; 256]> {
     let mut out = FmtBytes(SmallVec::<[u8; 256]>::new());
     let mut i = 0usize;
     let mut arg_idx = 0usize;
@@ -1494,7 +1494,7 @@ fn format_minimal_bytes(fmt: &[u8], args: &[u64]) -> SmallVec<[u8; 256]> {
     out.0
 }
 
-extern "win64" fn msvcrt_vfprintf(
+pub(crate) extern "win64" fn msvcrt_vfprintf(
     stream: *mut CrtFile,
     format: *const u8,
     va_list: *const u64,
@@ -1561,7 +1561,7 @@ extern "win64" fn msvcrt_setlocale(_category: i32, _locale: *const u8) -> *const
     c"C".as_ptr().cast::<u8>()
 }
 
-extern "win64" fn msvcrt_memchr(ptr: *const u8, value: i32, num: u64) -> *const u8 {
+pub(crate) extern "win64" fn msvcrt_memchr(ptr: *const u8, value: i32, num: u64) -> *const u8 {
     if ptr.is_null() {
         return core::ptr::null();
     }
@@ -1576,7 +1576,7 @@ extern "win64" fn msvcrt_memchr(ptr: *const u8, value: i32, num: u64) -> *const 
     }
 }
 
-extern "win64" fn msvcrt_memcmp(left: *const u8, right: *const u8, num: u64) -> i32 {
+pub(crate) extern "win64" fn msvcrt_memcmp(left: *const u8, right: *const u8, num: u64) -> i32 {
     if left.is_null() || right.is_null() || num == 0 {
         return 0;
     }
@@ -1596,7 +1596,7 @@ extern "win64" fn msvcrt_memcmp(left: *const u8, right: *const u8, num: u64) -> 
     0
 }
 
-extern "win64" fn msvcrt_memcpy(dst: *mut u8, src: *const u8, num: u64) -> *mut u8 {
+pub(crate) extern "win64" fn msvcrt_memcpy(dst: *mut u8, src: *const u8, num: u64) -> *mut u8 {
     if dst.is_null() || src.is_null() || num == 0 {
         return dst;
     }
@@ -1606,7 +1606,7 @@ extern "win64" fn msvcrt_memcpy(dst: *mut u8, src: *const u8, num: u64) -> *mut 
     dst
 }
 
-extern "win64" fn msvcrt_memmove(dst: *mut u8, src: *const u8, num: u64) -> *mut u8 {
+pub(crate) extern "win64" fn msvcrt_memmove(dst: *mut u8, src: *const u8, num: u64) -> *mut u8 {
     if dst.is_null() || src.is_null() || num == 0 {
         return dst;
     }
@@ -1616,7 +1616,7 @@ extern "win64" fn msvcrt_memmove(dst: *mut u8, src: *const u8, num: u64) -> *mut
     dst
 }
 
-extern "win64" fn msvcrt_memset(dst: *mut u8, value: i32, num: u64) -> *mut u8 {
+pub(crate) extern "win64" fn msvcrt_memset(dst: *mut u8, value: i32, num: u64) -> *mut u8 {
     if dst.is_null() || num == 0 {
         return dst;
     }
@@ -1931,8 +1931,10 @@ pub fn resolve_msvcrt_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress>
     let SymbolLookup::Name(name) = lookup else {
         return None;
     };
-    let id = SymbolRegistry::wave_two_a().resolve("msvcrt.dll", name)?;
-    handler_address(id)
+    if let Some(id) = SymbolRegistry::wave_two_a().resolve("msvcrt.dll", name) {
+        return handler_address(id);
+    }
+    crate::crt_wave5a::resolve_ucrt_wave5a_symbol(name)
 }
 
 #[cfg(test)]

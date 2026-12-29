@@ -5,6 +5,7 @@
 
 pub mod allocator;
 pub mod crash_handler;
+pub mod crt_wave5a;
 pub mod crypto_provider;
 pub mod crypto_wintrust_api;
 pub mod dxvk_support_api;
