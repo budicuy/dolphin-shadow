@@ -18,6 +18,11 @@ pub(crate) const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x2000;
 /// Kelas informasi Win32 `JobObjectExtendedLimitInformation`.
 pub(crate) const JOB_OBJECT_EXTENDED_LIMIT_INFO_CLASS: u32 = 9;
 const JOB_OBJECT_BASIC_LIMIT_INFO_CLASS: u32 = 2;
+const JOB_OBJECT_BASIC_UI_RESTRICTIONS_CLASS: u32 = 4;
+const JOB_OBJECT_SECURITY_LIMIT_INFO_CLASS: u32 = 5;
+const JOB_OBJECT_ASSOCIATE_COMPLETION_PORT_INFO_CLASS: u32 = 7;
+const JOB_OBJECT_NOTIFICATION_LIMIT_INFO_CLASS: u32 = 12;
+const JOB_OBJECT_CPU_RATE_CONTROL_INFO_CLASS: u32 = 15;
 
 /// JobObjectBasicLimitInfoLayout - Layout ABI `JOBOBJECT_BASIC_LIMIT_INFORMATION` Win64 (64 byte).
 #[repr(C)]
@@ -75,6 +80,7 @@ const _: () =
 struct JobObjectRecord {
     id: JobObjectId,
     limit_flags: u32,
+    ui_restrictions: u32,
     assigned_pids: SmallVec<[u32; 8]>,
 }
 
@@ -128,6 +134,7 @@ pub(crate) extern "win64" fn k32_create_job_object_w(
     JOB_OBJECTS.lock().push(JobObjectRecord {
         id,
         limit_flags: 0,
+        ui_restrictions: 0,
         assigned_pids: SmallVec::new(),
     });
     let inserted = with_runtime(|s| s.handles.insert_with_inherit(HandleEntry::JobObject(id), inheritable))
@@ -165,32 +172,57 @@ pub(crate) extern "win64" fn k32_set_information_job_object(
         set_last_error_code(Win32Error::ERROR_INVALID_HANDLE.0);
         return 0;
     };
-    let flags_opt = match info_class {
+    enum JobInfoUpdate {
+        LimitFlags(u32),
+        UiRestrictions(u32),
+        NoOp,
+    }
+    let update = match info_class {
         JOB_OBJECT_BASIC_LIMIT_INFO_CLASS if info_len >= 64 => {
             // SAFETY: `info_ptr` non-null dan `info_len >= 64`.
-            Some(unsafe {
+            Some(JobInfoUpdate::LimitFlags(unsafe {
                 info_ptr
                     .cast::<JobObjectBasicLimitInfoLayout>()
                     .read_unaligned()
                     .limit_flags
-            })
+            }))
         }
         JOB_OBJECT_EXTENDED_LIMIT_INFO_CLASS if info_len >= 144 => {
             // SAFETY: `info_ptr` non-null dan `info_len >= 144`.
-            Some(unsafe {
+            Some(JobInfoUpdate::LimitFlags(unsafe {
                 info_ptr
                     .cast::<JobObjectExtendedLimitInfoLayout>()
                     .read_unaligned()
                     .basic_limit_info
                     .limit_flags
-            })
+            }))
+        }
+        JOB_OBJECT_BASIC_UI_RESTRICTIONS_CLASS if info_len >= 4 => {
+            // SAFETY: `info_ptr` non-null dan `info_len >= 4` (`JOBOBJECT_BASIC_UI_RESTRICTIONS`).
+            Some(JobInfoUpdate::UiRestrictions(unsafe {
+                info_ptr.cast::<u32>().read_unaligned()
+            }))
+        }
+        JOB_OBJECT_ASSOCIATE_COMPLETION_PORT_INFO_CLASS if info_len >= 16 => {
+            Some(JobInfoUpdate::NoOp)
+        }
+        JOB_OBJECT_SECURITY_LIMIT_INFO_CLASS
+        | JOB_OBJECT_NOTIFICATION_LIMIT_INFO_CLASS
+        | JOB_OBJECT_CPU_RATE_CONTROL_INFO_CLASS
+            if info_len >= 4 =>
+        {
+            Some(JobInfoUpdate::NoOp)
         }
         _ => None,
     };
-    if let Some(new_flags) = flags_opt {
+    if let Some(upd) = update {
         let mut guard = JOB_OBJECTS.lock();
         if let Some(rec) = guard.iter_mut().find(|j| j.id == id) {
-            rec.limit_flags = new_flags;
+            match upd {
+                JobInfoUpdate::LimitFlags(new_flags) => rec.limit_flags = new_flags,
+                JobInfoUpdate::UiRestrictions(ui) => rec.ui_restrictions = ui,
+                JobInfoUpdate::NoOp => {}
+            }
             set_last_error_code(0);
             return 1;
         }
@@ -219,15 +251,26 @@ pub(crate) extern "win64" fn k32_query_information_job_object(
         set_last_error_code(Win32Error::ERROR_INVALID_HANDLE.0);
         return 0;
     };
-    let flags = {
+    let (flags, ui_restrictions) = {
         let guard = JOB_OBJECTS.lock();
         let Some(rec) = guard.iter().find(|j| j.id == id) else {
             set_last_error_code(Win32Error::ERROR_INVALID_HANDLE.0);
             return 0;
         };
-        rec.limit_flags
+        (rec.limit_flags, rec.ui_restrictions)
     };
     match info_class {
+        JOB_OBJECT_BASIC_UI_RESTRICTIONS_CLASS if info_len >= 4 => {
+            // SAFETY: `info_ptr` non-null dan writable minimal 4 byte.
+            unsafe {
+                info_ptr.cast::<u32>().write_unaligned(ui_restrictions);
+            }
+            if !return_len.is_null() {
+                // SAFETY: `return_len` writable 4 byte.
+                unsafe { return_len.write(4) };
+            }
+            1
+        }
         JOB_OBJECT_BASIC_LIMIT_INFO_CLASS if info_len >= 64 => {
             let out = JobObjectBasicLimitInfoLayout {
                 limit_flags: flags,
@@ -389,8 +432,8 @@ mod tests {
     use super::{
         JOB_OBJECT_EXTENDED_LIMIT_INFO_CLASS, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
         JobObjectExtendedLimitInfoLayout, k32_assign_process_to_job_object,
-        k32_create_job_object_w, k32_is_process_in_job, k32_set_information_job_object,
-        k32_terminate_job_object,
+        k32_create_job_object_w, k32_is_process_in_job, k32_query_information_job_object,
+        k32_set_information_job_object, k32_terminate_job_object,
     };
     use crate::syscall::{SIGKILL, sys_execve, sys_fork, sys_kill, sys_wait4};
 
@@ -482,5 +525,54 @@ mod tests {
         assert!(wait_pid_dead(child3, 2000), "child3 must be killed by TerminateJobObject");
         let _ = crate::win64_api::win64_close_handle(h_proc3);
         let _ = crate::win64_api::win64_close_handle(h_job3);
+    }
+
+    #[test]
+    fn job_object_supports_basic_ui_restrictions_and_completion_port() {
+        let _serial = crate::win64_api::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
+        let state = crate::win64_api::tests::make_test_state_for_sibling();
+        let lock = crate::sync_primitives::FutexLock::new(state);
+        let _guard = crate::win64_api::ActiveRuntimeGuard::install(&lock);
+        let h_job = k32_create_job_object_w(core::ptr::null(), core::ptr::null());
+        assert_ne!(h_job, 0);
+
+        // JobObjectBasicUIRestrictions (class 4, 4 bytes) dipakai Chromium sandbox::Job::Init.
+        let ui_flags: u32 = 0x0000_00FF;
+        assert_eq!(
+            k32_set_information_job_object(
+                h_job,
+                4,
+                core::ptr::addr_of!(ui_flags).cast::<u8>(),
+                4,
+            ),
+            1
+        );
+        let mut queried_ui: u32 = 0;
+        let mut ret_len: u32 = 0;
+        assert_eq!(
+            k32_query_information_job_object(
+                h_job,
+                4,
+                core::ptr::addr_of_mut!(queried_ui).cast::<u8>(),
+                4,
+                &mut ret_len,
+            ),
+            1
+        );
+        assert_eq!(queried_ui, ui_flags);
+        assert_eq!(ret_len, 4);
+
+        // JobObjectAssociateCompletionPortInformation (class 7, 16 bytes).
+        let assoc_port = [0u64; 2];
+        assert_eq!(
+            k32_set_information_job_object(
+                h_job,
+                7,
+                assoc_port.as_ptr().cast::<u8>(),
+                16,
+            ),
+            1
+        );
+        assert_eq!(crate::win64_api::win64_close_handle(h_job), 1);
     }
 }
