@@ -3601,13 +3601,24 @@ pub(crate) extern "win64" fn win64_open_thread(
     raw
 }
 
+fn resolve_process_target_pid(handle: u64) -> Option<Option<u32>> {
+    if handle == Handle::CURRENT_PROCESS.0 {
+        return Some(None);
+    }
+    with_runtime(|state| match state.handles.get(Handle(handle)) {
+        Some(HandleEntry::RemoteProcess(pid)) => Some(Some(pid.0)),
+        _ => None,
+    })
+    .flatten()
+}
+
 extern "win64" fn win64_duplicate_handle(
-    _source_process: u64,
+    source_process: u64,
     source_handle: u64,
-    _target_process: u64,
+    target_process: u64,
     target_handle_out: *mut u64,
     _desired_access: u32,
-    _inherit_handle: i32,
+    inherit_handle: i32,
     options: u32,
 ) -> i32 {
     if target_handle_out.is_null() {
@@ -3615,28 +3626,95 @@ extern "win64" fn win64_duplicate_handle(
         trace_named_call("kernel32.dll", "DuplicateHandle", 0);
         return 0;
     }
-    let result = with_runtime(|state| {
-        let new_h = duplicate_handle_inner(state, Handle(source_handle))?;
-        let close_ref = if (options & DUPLICATE_CLOSE_SOURCE) != 0 {
-            state.close_handle_inner(Handle(source_handle)).1
-        } else {
-            None
-        };
-        Some((new_h, close_ref))
-    })
-    .flatten();
-    let Some((new_handle, close_ref)) = result else {
+    let inheritable = inherit_handle != 0;
+    let close_source = (options & DUPLICATE_CLOSE_SOURCE) != 0;
+    let Some(src_kind) = resolve_process_target_pid(source_process) else {
         set_current_last_error(Win32Error::ERROR_INVALID_HANDLE.0);
         trace_named_call("kernel32.dll", "DuplicateHandle", 0);
         return 0;
     };
-    if let Some(cb) = close_ref {
-        // SAFETY: Lepas referensi `DUPLICATE_CLOSE_SOURCE` di luar `FutexLock`.
-        unsafe { ThreadControlBlock::release_raw(cb, true) };
-    }
+    let Some(dst_kind) = resolve_process_target_pid(target_process) else {
+        set_current_last_error(Win32Error::ERROR_INVALID_HANDLE.0);
+        trace_named_call("kernel32.dll", "DuplicateHandle", 0);
+        return 0;
+    };
+
+    let new_handle_opt: Option<u64> = match (src_kind, dst_kind) {
+        (None, None) => {
+            let result = with_runtime(|state| {
+                let new_h = duplicate_handle_inner(state, Handle(source_handle))?;
+                let _ = state.handles.set_inheritable(new_h, inheritable);
+                let (close_ref, pipe_ref) = if close_source {
+                    let (_, cb, pid) = state.close_handle_inner(Handle(source_handle));
+                    (cb, pid)
+                } else {
+                    (None, None)
+                };
+                Some((new_h, close_ref, pipe_ref))
+            })
+            .flatten();
+            result.map(|(new_h, close_ref, pipe_ref)| {
+                if let Some(pipe_id) = pipe_ref {
+                    crate::cef_os_wave5b::release_named_pipe(pipe_id);
+                }
+                if let Some(cb) = close_ref {
+                    // SAFETY: Lepas referensi `DUPLICATE_CLOSE_SOURCE` di luar `FutexLock`.
+                    unsafe { ThreadControlBlock::release_raw(cb, true) };
+                }
+                new_h.0
+            })
+        }
+        (None, Some(dst_pid)) => {
+            let exported = crate::ipc_handle_passing::export_handle_fd(source_handle);
+            exported.and_then(|(kind, dup_fd, meta)| {
+                let res = crate::ipc_handle_passing::push_handle_to_remote(
+                    dst_pid,
+                    kind,
+                    dup_fd,
+                    meta,
+                    inheritable,
+                )
+                .ok();
+                let _ = sys_close(dup_fd);
+                if res.is_some() && close_source {
+                    let _ = win64_close_handle(source_handle);
+                }
+                res
+            })
+        }
+        (Some(src_pid), None) => {
+            crate::ipc_handle_passing::pull_handle_from_remote(src_pid, source_handle, close_source)
+                .ok()
+                .and_then(|(kind, fd, meta)| {
+                    crate::ipc_handle_passing::import_handle_fd(kind, fd, meta, inheritable)
+                })
+        }
+        (Some(src_pid), Some(dst_pid)) => {
+            crate::ipc_handle_passing::pull_handle_from_remote(src_pid, source_handle, close_source)
+                .ok()
+                .and_then(|(kind, fd, meta)| {
+                    let res = crate::ipc_handle_passing::push_handle_to_remote(
+                        dst_pid,
+                        kind,
+                        fd,
+                        meta,
+                        inheritable,
+                    )
+                    .ok();
+                    let _ = sys_close(fd);
+                    res
+                })
+        }
+    };
+
+    let Some(new_handle) = new_handle_opt else {
+        set_current_last_error(Win32Error::ERROR_INVALID_HANDLE.0);
+        trace_named_call("kernel32.dll", "DuplicateHandle", 0);
+        return 0;
+    };
     // SAFETY: `target_handle_out` sudah dicek non-null.
-    unsafe { target_handle_out.write(new_handle.0) };
-    trace_named_call("kernel32.dll", "DuplicateHandle", new_handle.0);
+    unsafe { target_handle_out.write(new_handle) };
+    trace_named_call("kernel32.dll", "DuplicateHandle", new_handle);
     1
 }
 
@@ -6345,5 +6423,44 @@ pub(crate) mod tests {
         assert_eq!(landed_rax, 0x1234_5678);
         assert_eq!(landed_rbx, 0x1122_3344_5566_7788);
         assert_eq!(landed_rsp, expected_rsp);
+    }
+
+    #[test]
+    fn win64_duplicate_handle_preserves_inherit_flag_and_supports_remote_process_handle() {
+        let _serial = ACTIVE_RUNTIME_TEST_LOCK.lock();
+        let state = make_test_state_for_sibling();
+        let lock = crate::sync_primitives::FutexLock::new(state);
+        let _guard = ActiveRuntimeGuard::install(&lock);
+
+        let cur_pid = crate::syscall::sys_getpid();
+        let h_self = crate::kernel32_wave3a::k32_open_process(0, 0, cur_pid);
+        assert_ne!(h_self, 0);
+        let h_ev = win64_create_event_w(core::ptr::null_mut(), 1, 0, core::ptr::null());
+        assert_ne!(h_ev, 0);
+        let mut h_dup = 0u64;
+        assert_eq!(win64_duplicate_handle(h_self, h_ev, h_self, &mut h_dup, 0, 1, 0), 1);
+        assert_ne!(h_dup, 0);
+        assert_eq!(
+            with_runtime(|s| s.handles.is_inheritable(Handle(h_dup))).flatten(),
+            Some(true)
+        );
+        let _ = win64_close_handle(h_dup);
+        let _ = win64_close_handle(h_ev);
+
+        let h_remote = with_runtime(|s| {
+            s.handles
+                .insert(HandleEntry::RemoteProcess(windows_runtime::nt_types::ProcessId(999_998)))
+                .map(|h| h.0)
+        })
+        .flatten()
+        .unwrap_or(0);
+        assert_ne!(h_remote, 0);
+        let h_ev2 = win64_create_event_w(core::ptr::null_mut(), 1, 0, core::ptr::null());
+        assert_eq!(win64_duplicate_handle(h_self, h_ev2, h_remote, &mut h_dup, 0, 0, 0), 0);
+        let _ = win64_close_handle(h_ev2);
+        let _ = win64_close_handle(h_remote);
+        if h_self != Handle::CURRENT_PROCESS.0 {
+            let _ = win64_close_handle(h_self);
+        }
     }
 }

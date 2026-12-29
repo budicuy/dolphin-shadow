@@ -2960,8 +2960,30 @@ extern "win64" fn k32_get_process_id(_h: u64) -> u32 {
     crate::syscall::sys_getpid()
 }
 
-extern "win64" fn k32_open_process(_access: u32, _inherit: i32, _pid: u32) -> u64 {
-    Handle::CURRENT_PROCESS.0
+pub(crate) extern "win64" fn k32_open_process(_access: u32, inherit: i32, pid: u32) -> u64 {
+    if pid == 0 || pid == sys_getpid() {
+        return Handle::CURRENT_PROCESS.0;
+    }
+    let inserted = with_active_runtime(|state| {
+        state.handles.insert_with_inherit(
+            windows_runtime::handle_table::HandleEntry::RemoteProcess(
+                windows_runtime::nt_types::ProcessId(pid),
+            ),
+            inherit != 0,
+        )
+    })
+    .flatten()
+    .map(|h| h.0);
+    match inserted {
+        Some(h) => {
+            set_current_last_error(0);
+            h
+        }
+        None => {
+            set_current_last_error(ERROR_INVALID_PARAMETER);
+            0
+        }
+    }
 }
 
 extern "win64" fn k32_output_debug_string_a(msg: *const u8) {

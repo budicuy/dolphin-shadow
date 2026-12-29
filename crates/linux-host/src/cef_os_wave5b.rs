@@ -22,9 +22,9 @@ use crate::syscall::{
     AF_UNIX, EFD_CLOEXEC, EFD_NONBLOCK, Errno, FileDescriptor, MSG_DONTWAIT, MSG_NOSIGNAL,
     MSG_PEEK, MSG_TRUNC, O_CLOEXEC, O_DIRECTORY, O_PATH, POLLERR, POLLHUP, POLLIN, PollFdLayout,
     SHUT_RDWR, SOCK_CLOEXEC, SOCK_NONBLOCK, SOCK_SEQPACKET, SOCK_STREAM, sys_accept4,
-    sys_clock_gettime_monotonic_ns, sys_close, sys_eventfd2, sys_fstat_info, sys_getpid,
-    sys_ioctl_fionread, sys_listen, sys_openat, sys_poll, sys_read, sys_recvfrom, sys_sendto,
-    sys_shutdown, sys_socket, sys_write,
+    sys_clock_gettime_monotonic_ns, sys_close, sys_eventfd2, sys_getpid, sys_ioctl_fionread,
+    sys_listen, sys_openat, sys_poll, sys_read, sys_recvfrom, sys_sendto, sys_shutdown, sys_socket,
+    sys_write,
 };
 use crate::traced_stub::{StubReturnKind, log_traced_stub_once};
 use crate::win64_api::{
@@ -760,7 +760,7 @@ fn create_named_pipe_inner(
         trace_named_call("kernel32.dll", api_name, INVALID_HANDLE_VALUE);
         return INVALID_HANDLE_VALUE;
     }
-    let listener_ino = sys_fstat_info(listener_fd).ok().map(|st| st.st_ino);
+    let listener_ino = crate::ipc_namespace::stat_inode_in_dir(&pipes_dir, &pipe_file);
     let Ok(cancel_eventfd) = sys_eventfd2(0, EFD_NONBLOCK | EFD_CLOEXEC) else {
         let _ = sys_close(listener_fd);
         if let Some(ino) = listener_ino {

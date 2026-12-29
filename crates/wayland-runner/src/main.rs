@@ -4,6 +4,7 @@
 mod ffi;
 mod gdi32_api;
 mod gdi32_wave5b;
+mod ipc_peer_server;
 mod net_crypto_hooks;
 mod ole_com_api;
 mod pipewire_audio;
@@ -450,6 +451,8 @@ fn run_cli() -> Result<i32, String> {
                 path: should_cleanup_ipc.then(|| ipc_root.clone()),
             };
             let _ = linux_host::ipc_namespace::ensure_ipc_subdirs(ipc_root.as_bytes());
+            let _peer_server_guard =
+                ipc_peer_server::PeerServerGuard::start(&ipc_root, std::process::id()).ok();
             posix_spawner::set_ipc_root(ipc_root.clone());
 
             let env_guest_cmdline = std::env::var("WIN64_GUEST_CMDLINE_UTF8")

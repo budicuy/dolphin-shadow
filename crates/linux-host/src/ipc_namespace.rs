@@ -384,6 +384,29 @@ pub fn unlink_in_dir(dir_nul: &[u8], file_nul: &[u8]) -> Result<(), Errno> {
     res
 }
 
+/// stat_inode_in_dir - Membaca `st_ino` filesystem dari `file_nul` di dalam `dir_nul` via `O_PATH`.
+///
+/// Wajib dipakai untuk socket `AF_UNIX` karena `fstat(listener_fd)` mengembalikan inode `sockfs`,
+/// bukan inode entri direktori pada filesystem host.
+pub fn stat_inode_in_dir(dir_nul: &[u8], file_nul: &[u8]) -> Option<u64> {
+    let dir_fd = sys_openat(
+        FileDescriptor::AT_FDCWD,
+        dir_nul,
+        O_DIRECTORY | O_PATH | O_CLOEXEC,
+        0,
+    )
+    .ok()?;
+    let ino = sys_openat(dir_fd, file_nul, O_PATH | O_CLOEXEC, 0)
+        .ok()
+        .and_then(|entry_fd| {
+            let st = sys_fstat_info(entry_fd).ok();
+            let _ = sys_close(entry_fd);
+            st.map(|s| s.st_ino)
+        });
+    let _ = sys_close(dir_fd);
+    ino
+}
+
 /// unlink_if_inode_matches - Menghapus `file_nul` di `dir_nul` hanya jika inode cocok dengan `expected_ino`.
 ///
 /// # Parameters

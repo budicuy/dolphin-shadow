@@ -7,7 +7,11 @@ use alloc::string::String;
 use core::fmt::Write as _;
 use smallvec::SmallVec;
 
-use crate::syscall::FileDescriptor;
+use crate::syscall::{
+    AF_UNIX, CMsgHdrLayout, Errno, FileDescriptor, IoVecLayout, MSG_NOSIGNAL, MsgHdrLayout,
+    SCM_RIGHTS, SOCK_CLOEXEC, SOCK_SEQPACKET, SOL_SOCKET, sys_close, sys_getsockopt_peercred,
+    sys_recvmsg, sys_sendmsg, sys_socket,
+};
 
 /// InheritedHandleKind - Jenis objek kernel yang dapat diwariskan lintas `exec` atau `SCM_RIGHTS`.
 #[repr(u32)]
@@ -173,11 +177,497 @@ pub fn plan_pre_exec_fd_remap(
     (target_ntsync, remapped)
 }
 
+/// IpcDupOpcode - Kode operasi protokol kontrol peer-to-peer `DuplicateHandle`.
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IpcDupOpcode {
+    /// Kirim satu fd dari proses pemanggil ke proses target, kembalikan `HANDLE` baru.
+    PushHandle = 1,
+    /// Minta satu fd dari proses sumber berdasarkan `HANDLE` sumber.
+    PullHandle = 2,
+}
+
+/// Flag internal pada `IpcDupRequest.flags`: tandai handle baru inheritable (untuk `PushHandle`).
+const DUP_FLAG_INHERITABLE: u32 = 0x1;
+/// Flag internal pada `IpcDupRequest.flags`: tutup handle sumber (untuk `PullHandle`).
+const DUP_FLAG_CLOSE_SOURCE: u32 = 0x2;
+
+/// IpcDupRequest - Paket permintaan peer-to-peer fixed-width 32 byte.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct IpcDupRequest {
+    /// Kode operasi (`IpcDupOpcode`).
+    pub opcode: u32,
+    /// Bitmask `DUP_FLAG_*`.
+    pub flags: u32,
+    /// Handle Win64 sumber (untuk `PullHandle`).
+    pub win32_handle: u64,
+    /// Tag `InheritedHandleKind` (untuk `PushHandle`).
+    pub kind: u32,
+    /// Padding penyelarasan 64-bit.
+    pub pad: u32,
+    /// Metadata spesifik jenis (ukuran mapping / mode pipe).
+    pub meta: u64,
+}
+
+const _: () = assert!(core::mem::size_of::<IpcDupRequest>() == 32);
+
+/// IpcDupResponse - Paket balasan peer-to-peer fixed-width 32 byte.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct IpcDupResponse {
+    /// `0` bila sukses, kode error negatif Linux bila gagal.
+    pub status: i32,
+    /// Tag `InheritedHandleKind` (untuk `PullHandle`).
+    pub kind: u32,
+    /// Handle Win64 baru (untuk `PushHandle`).
+    pub win32_handle: u64,
+    /// Metadata spesifik jenis.
+    pub meta: u64,
+    /// Padding penyelarasan 64-bit.
+    pub pad: u64,
+}
+
+const _: () = assert!(core::mem::size_of::<IpcDupResponse>() == 32);
+
+#[repr(C, align(8))]
+struct ScmRightsControl {
+    hdr: CMsgHdrLayout,
+    fds: [i32; 4],
+}
+
+/// format_proc_socket_filename - Menghasilkan nama berkas `<pid>.sock\0` untuk kontrol peer.
+pub fn format_proc_socket_filename(pid: u32) -> SmallVec<[u8; 32]> {
+    let mut out = SmallVec::new();
+    let mut digits = [0u8; 10];
+    let mut n = pid;
+    let mut count = 0usize;
+    if n == 0 {
+        out.push(b'0');
+    } else {
+        while n > 0 {
+            digits[count] = b'0'.saturating_add((n % 10) as u8);
+            n /= 10;
+            count += 1;
+        }
+        while count > 0 {
+            count -= 1;
+            out.push(digits[count]);
+        }
+    }
+    out.extend_from_slice(b".sock\0");
+    out
+}
+
+fn send_packet_with_optional_fd(
+    sock: FileDescriptor,
+    bytes: &[u8],
+    fd_opt: Option<FileDescriptor>,
+) -> Result<(), Errno> {
+    let mut iov = IoVecLayout {
+        iov_base: u64::try_from(bytes.as_ptr().addr()).unwrap_or(0),
+        iov_len: u64::try_from(bytes.len()).unwrap_or(0),
+    };
+    let mut cmsg = ScmRightsControl {
+        hdr: CMsgHdrLayout {
+            cmsg_len: 20, // sizeof(cmsghdr)=16 + sizeof(i32)=4
+            cmsg_level: SOL_SOCKET,
+            cmsg_type: SCM_RIGHTS,
+        },
+        fds: [-1; 4],
+    };
+    let (ctrl_ptr, ctrl_len) = if let Some(fd) = fd_opt {
+        cmsg.fds[0] = fd.as_raw();
+        (
+            u64::try_from(core::ptr::from_mut(&mut cmsg).addr()).unwrap_or(0),
+            24u64,
+        )
+    } else {
+        (0u64, 0u64)
+    };
+    let msg = MsgHdrLayout {
+        msg_name: 0,
+        msg_namelen: 0,
+        padding0: 0,
+        msg_iov: u64::try_from(core::ptr::from_mut(&mut iov).addr()).unwrap_or(0),
+        msg_iovlen: 1,
+        msg_control: ctrl_ptr,
+        msg_controllen: ctrl_len,
+        msg_flags: 0,
+        padding1: 0,
+    };
+    // SAFETY: Buffer stack `iov`, `cmsg`, dan `bytes` hidup sepanjang `sys_sendmsg`.
+    let sent = unsafe { sys_sendmsg(sock, &msg, MSG_NOSIGNAL)? };
+    if sent != bytes.len() {
+        return Err(Errno::EPIPE);
+    }
+    Ok(())
+}
+
+fn recv_packet_with_optional_fd(
+    sock: FileDescriptor,
+    out_buf: &mut [u8],
+) -> Result<(usize, Option<FileDescriptor>), Errno> {
+    let mut iov = IoVecLayout {
+        iov_base: u64::try_from(out_buf.as_mut_ptr().addr()).unwrap_or(0),
+        iov_len: u64::try_from(out_buf.len()).unwrap_or(0),
+    };
+    let mut cmsg = ScmRightsControl {
+        hdr: CMsgHdrLayout {
+            cmsg_len: 0,
+            cmsg_level: 0,
+            cmsg_type: 0,
+        },
+        fds: [-1; 4],
+    };
+    let mut msg = MsgHdrLayout {
+        msg_name: 0,
+        msg_namelen: 0,
+        padding0: 0,
+        msg_iov: u64::try_from(core::ptr::from_mut(&mut iov).addr()).unwrap_or(0),
+        msg_iovlen: 1,
+        msg_control: u64::try_from(core::ptr::from_mut(&mut cmsg).addr()).unwrap_or(0),
+        msg_controllen: u64::try_from(core::mem::size_of::<ScmRightsControl>()).unwrap_or(32),
+        msg_flags: 0,
+        padding1: 0,
+    };
+    // SAFETY: Buffer stack `iov`, `cmsg`, dan `out_buf` writable sepanjang `sys_recvmsg`.
+    let n = unsafe { sys_recvmsg(sock, &mut msg, 0)? };
+    let mut accepted_fd: Option<FileDescriptor> = None;
+    if msg.msg_controllen >= 20
+        && cmsg.hdr.cmsg_level == SOL_SOCKET
+        && cmsg.hdr.cmsg_type == SCM_RIGHTS
+        && cmsg.hdr.cmsg_len >= 20
+    {
+        let fd_bytes = cmsg.hdr.cmsg_len.saturating_sub(16);
+        let fd_count = usize::try_from(fd_bytes / 4).unwrap_or(0).min(cmsg.fds.len());
+        for (idx, &raw) in cmsg.fds[..fd_count].iter().enumerate() {
+            if raw < 0 {
+                continue;
+            }
+            let fd = FileDescriptor::from_raw(raw);
+            if idx == 0 {
+                accepted_fd = Some(fd);
+            } else {
+                // Tutup fd ekstra agar nol kebocoran.
+                let _ = sys_close(fd);
+            }
+        }
+    }
+    Ok((n, accepted_fd))
+}
+
+fn connect_peer_proc_socket(target_pid: u32) -> Result<FileDescriptor, Errno> {
+    let mut proc_dir = crate::ipc_namespace::active_ipc_root();
+    if proc_dir.is_empty() {
+        return Err(Errno::ENOENT);
+    }
+    proc_dir.extend_from_slice(b"/proc\0");
+    let sock_file = format_proc_socket_filename(target_pid);
+    let cli_fd = sys_socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0)?;
+    if let Err(err) = crate::ipc_namespace::connect_unix_socket_in_dir(&proc_dir, &sock_file, cli_fd)
+    {
+        let _ = sys_close(cli_fd);
+        return Err(err);
+    }
+    Ok(cli_fd)
+}
+
+/// import_handle_fd - Mendaftarkan fd hasil pewarisan / `SCM_RIGHTS` ke `HandleTable` lokal.
+pub(crate) fn import_handle_fd(
+    kind: InheritedHandleKind,
+    fd: FileDescriptor,
+    meta: u64,
+    inheritable: bool,
+) -> Option<u64> {
+    use windows_runtime::handle_table::HandleEntry;
+    use windows_runtime::nt_types::{FileDescriptorRaw, FileMappingId};
+    use windows_runtime::ntsync::NtSyncObjectId;
+    let entry = match kind {
+        InheritedHandleKind::File => HandleEntry::File(FileDescriptorRaw(fd.as_raw())),
+        InheritedHandleKind::FileMapping => {
+            let sz = usize::try_from(meta).unwrap_or(0);
+            let mid = crate::kernel32_wave3a::register_inherited_file_mapping(fd, sz);
+            HandleEntry::FileMapping(FileMappingId(mid))
+        }
+        InheritedHandleKind::NamedPipe => {
+            let dev_fd = crate::win64_api::with_runtime(|s| s.ntsync.device_fd().as_raw())?;
+            let pid = crate::cef_os_wave5b::register_inherited_named_pipe(fd, meta != 0, dev_fd)?;
+            HandleEntry::NamedPipe(pid)
+        }
+        InheritedHandleKind::NtSyncEvent => {
+            HandleEntry::NtSyncEvent(NtSyncObjectId(u32::try_from(fd.as_raw()).ok()?))
+        }
+        InheritedHandleKind::NtSyncMutex => {
+            HandleEntry::NtSyncMutex(NtSyncObjectId(u32::try_from(fd.as_raw()).ok()?))
+        }
+        InheritedHandleKind::NtSyncSemaphore => {
+            HandleEntry::NtSyncSemaphore(NtSyncObjectId(u32::try_from(fd.as_raw()).ok()?))
+        }
+    };
+    let inserted = crate::win64_api::with_runtime(|s| s.handles.insert_with_inherit(entry, inheritable))
+        .flatten();
+    match inserted {
+        Some(h) => Some(h.0),
+        None => {
+            match entry {
+                HandleEntry::FileMapping(mid) => crate::kernel32_wave3a::release_file_mapping(mid.0),
+                HandleEntry::NamedPipe(pid) => crate::cef_os_wave5b::release_named_pipe(pid),
+                _ => {
+                    let _ = sys_close(fd);
+                }
+            }
+            None
+        }
+    }
+}
+
+/// export_handle_fd - Menggandakan fd dari `HANDLE` lokal untuk dikirim melalui `SCM_RIGHTS`.
+pub(crate) fn export_handle_fd(handle: u64) -> Option<(InheritedHandleKind, FileDescriptor, u64)> {
+    use windows_runtime::handle_table::HandleEntry;
+    use windows_runtime::nt_types::Handle;
+    let entry = crate::win64_api::with_runtime(|s| s.handles.get(Handle(handle))).flatten()?;
+    match entry {
+        HandleEntry::File(raw_fd) => {
+            let dup = crate::syscall::sys_dup(FileDescriptor::from_raw(raw_fd.0)).ok()?;
+            Some((InheritedHandleKind::File, dup, 0))
+        }
+        HandleEntry::FileMapping(mid) => {
+            let (dup, sz) = crate::kernel32_wave3a::file_mapping_export_info(mid.0)?;
+            Some((
+                InheritedHandleKind::FileMapping,
+                dup,
+                u64::try_from(sz).unwrap_or(0),
+            ))
+        }
+        HandleEntry::NamedPipe(pid) => {
+            let (dup, is_msg) = crate::cef_os_wave5b::named_pipe_export_info(pid)?;
+            Some((InheritedHandleKind::NamedPipe, dup, u64::from(is_msg)))
+        }
+        HandleEntry::NtSyncEvent(id) => {
+            let dup = crate::syscall::sys_dup(FileDescriptor::from_raw(i32::try_from(id.0).ok()?)).ok()?;
+            Some((InheritedHandleKind::NtSyncEvent, dup, 0))
+        }
+        HandleEntry::NtSyncMutex(id) => {
+            let dup = crate::syscall::sys_dup(FileDescriptor::from_raw(i32::try_from(id.0).ok()?)).ok()?;
+            Some((InheritedHandleKind::NtSyncMutex, dup, 0))
+        }
+        HandleEntry::NtSyncSemaphore(id) => {
+            let dup = crate::syscall::sys_dup(FileDescriptor::from_raw(i32::try_from(id.0).ok()?)).ok()?;
+            Some((InheritedHandleKind::NtSyncSemaphore, dup, 0))
+        }
+        _ => None,
+    }
+}
+
+/// push_handle_to_remote - Mengirim fd ke proses peer `target_pid` lewat `SCM_RIGHTS`.
+pub fn push_handle_to_remote(
+    target_pid: u32,
+    kind: InheritedHandleKind,
+    fd: FileDescriptor,
+    meta: u64,
+    inheritable: bool,
+) -> Result<u64, Errno> {
+    let sock = connect_peer_proc_socket(target_pid)?;
+    let req = IpcDupRequest {
+        opcode: IpcDupOpcode::PushHandle as u32,
+        flags: if inheritable { DUP_FLAG_INHERITABLE } else { 0 },
+        win32_handle: 0,
+        kind: kind as u32,
+        pad: 0,
+        meta,
+    };
+    // SAFETY: `req` adalah struct POD `#[repr(C)]` 32 byte terinisialisasi penuh.
+    let req_bytes = unsafe {
+        core::slice::from_raw_parts(core::ptr::from_ref(&req).cast::<u8>(), core::mem::size_of::<IpcDupRequest>())
+    };
+    let send_res = send_packet_with_optional_fd(sock, req_bytes, Some(fd));
+    if let Err(err) = send_res {
+        let _ = sys_close(sock);
+        return Err(err);
+    }
+    let mut rx = [0u8; 32];
+    let recv_res = recv_packet_with_optional_fd(sock, &mut rx);
+    let _ = sys_close(sock);
+    let (n, extra_fd) = recv_res?;
+    if let Some(efd) = extra_fd {
+        let _ = sys_close(efd);
+    }
+    if n != 32 {
+        return Err(Errno::EINVAL);
+    }
+    // SAFETY: `rx` berukuran tepat 32 byte dan `IpcDupResponse` berukuran 32 byte `#[repr(C)]`.
+    let resp = unsafe { rx.as_ptr().cast::<IpcDupResponse>().read_unaligned() };
+    if resp.status != 0 {
+        return Err(Errno(resp.status.abs().max(1)));
+    }
+    Ok(resp.win32_handle)
+}
+
+/// pull_handle_from_remote - Meminta satu fd dari proses peer `source_pid` lewat `SCM_RIGHTS`.
+pub fn pull_handle_from_remote(
+    source_pid: u32,
+    source_handle: u64,
+    close_source: bool,
+) -> Result<(InheritedHandleKind, FileDescriptor, u64), Errno> {
+    let sock = connect_peer_proc_socket(source_pid)?;
+    let req = IpcDupRequest {
+        opcode: IpcDupOpcode::PullHandle as u32,
+        flags: if close_source { DUP_FLAG_CLOSE_SOURCE } else { 0 },
+        win32_handle: source_handle,
+        kind: 0,
+        pad: 0,
+        meta: 0,
+    };
+    // SAFETY: `req` adalah struct POD `#[repr(C)]` 32 byte terinisialisasi penuh.
+    let req_bytes = unsafe {
+        core::slice::from_raw_parts(core::ptr::from_ref(&req).cast::<u8>(), core::mem::size_of::<IpcDupRequest>())
+    };
+    if let Err(err) = send_packet_with_optional_fd(sock, req_bytes, None) {
+        let _ = sys_close(sock);
+        return Err(err);
+    }
+    let mut rx = [0u8; 32];
+    let recv_res = recv_packet_with_optional_fd(sock, &mut rx);
+    let _ = sys_close(sock);
+    let (n, fd_opt) = recv_res?;
+    if n != 32 {
+        if let Some(fd) = fd_opt {
+            let _ = sys_close(fd);
+        }
+        return Err(Errno::EINVAL);
+    }
+    // SAFETY: `rx` berukuran tepat 32 byte dan `IpcDupResponse` berukuran 32 byte `#[repr(C)]`.
+    let resp = unsafe { rx.as_ptr().cast::<IpcDupResponse>().read_unaligned() };
+    if resp.status != 0 {
+        if let Some(fd) = fd_opt {
+            let _ = sys_close(fd);
+        }
+        return Err(Errno(resp.status.abs().max(1)));
+    }
+    let Some(fd) = fd_opt else {
+        return Err(Errno::EINVAL);
+    };
+    let Some(kind) = InheritedHandleKind::from_u32(resp.kind) else {
+        let _ = sys_close(fd);
+        return Err(Errno::EINVAL);
+    };
+    Ok((kind, fd, resp.meta))
+}
+
+fn send_dup_response(sock: FileDescriptor, resp: &IpcDupResponse, fd_opt: Option<FileDescriptor>) {
+    // SAFETY: `resp` adalah struct POD `#[repr(C)]` 32 byte terinisialisasi penuh.
+    let bytes = unsafe {
+        core::slice::from_raw_parts(core::ptr::from_ref(resp).cast::<u8>(), core::mem::size_of::<IpcDupResponse>())
+    };
+    let _ = send_packet_with_optional_fd(sock, bytes, fd_opt);
+}
+
+/// handle_peer_dup_connection - Melayani satu permintaan `DuplicateHandle` peer pada `conn_fd`.
+///
+/// Memverifikasi `SO_PEERCRED.uid == expected_uid`, menolak payload salah ukuran atau opcode
+/// tidak dikenal, dan selalu menutup fd `SCM_RIGHTS` tak terpakai agar nol kebocoran.
+pub fn handle_peer_dup_connection(conn_fd: FileDescriptor, expected_uid: u32) {
+    let Ok(cred) = sys_getsockopt_peercred(conn_fd) else {
+        return;
+    };
+    if cred.uid != expected_uid {
+        return;
+    }
+    let mut rx = [0u8; 32];
+    let Ok((n, fd_opt)) = recv_packet_with_optional_fd(conn_fd, &mut rx) else {
+        return;
+    };
+    if n != 32 {
+        if let Some(fd) = fd_opt {
+            let _ = sys_close(fd);
+        }
+        return;
+    }
+    // SAFETY: `rx` berukuran tepat 32 byte dan `IpcDupRequest` berukuran 32 byte `#[repr(C)]`.
+    let req = unsafe { rx.as_ptr().cast::<IpcDupRequest>().read_unaligned() };
+    if req.opcode == IpcDupOpcode::PushHandle as u32 {
+        let Some(fd) = fd_opt else {
+            send_dup_response(
+                conn_fd,
+                &IpcDupResponse { status: -22, ..IpcDupResponse::default() },
+                None,
+            );
+            return;
+        };
+        let Some(kind) = InheritedHandleKind::from_u32(req.kind) else {
+            let _ = sys_close(fd);
+            send_dup_response(
+                conn_fd,
+                &IpcDupResponse { status: -22, ..IpcDupResponse::default() },
+                None,
+            );
+            return;
+        };
+        let inheritable = (req.flags & DUP_FLAG_INHERITABLE) != 0;
+        match import_handle_fd(kind, fd, req.meta, inheritable) {
+            Some(h) => send_dup_response(
+                conn_fd,
+                &IpcDupResponse {
+                    status: 0,
+                    kind: req.kind,
+                    win32_handle: h,
+                    meta: req.meta,
+                    pad: 0,
+                },
+                None,
+            ),
+            None => send_dup_response(
+                conn_fd,
+                &IpcDupResponse { status: -12, ..IpcDupResponse::default() },
+                None,
+            ),
+        }
+    } else if req.opcode == IpcDupOpcode::PullHandle as u32 {
+        if let Some(extra) = fd_opt {
+            let _ = sys_close(extra);
+        }
+        let Some((kind, dup_fd, meta)) = export_handle_fd(req.win32_handle) else {
+            send_dup_response(
+                conn_fd,
+                &IpcDupResponse { status: -9, ..IpcDupResponse::default() },
+                None,
+            );
+            return;
+        };
+        if (req.flags & DUP_FLAG_CLOSE_SOURCE) != 0 {
+            let _ = crate::win64_api::win64_close_handle(req.win32_handle);
+        }
+        send_dup_response(
+            conn_fd,
+            &IpcDupResponse {
+                status: 0,
+                kind: kind as u32,
+                win32_handle: req.win32_handle,
+                meta,
+                pad: 0,
+            },
+            Some(dup_fd),
+        );
+        let _ = sys_close(dup_fd);
+    } else {
+        if let Some(extra) = fd_opt {
+            let _ = sys_close(extra);
+        }
+        send_dup_response(
+            conn_fd,
+            &IpcDupResponse { status: -22, ..IpcDupResponse::default() },
+            None,
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        InheritedHandleKind, InheritedHandleSpec, parse_inherited_handles,
-        plan_pre_exec_fd_remap, serialize_inherited_handles,
+        InheritedHandleKind, InheritedHandleSpec, format_proc_socket_filename,
+        handle_peer_dup_connection, parse_inherited_handles, plan_pre_exec_fd_remap,
+        pull_handle_from_remote, push_handle_to_remote, serialize_inherited_handles,
     };
     use crate::syscall::FileDescriptor;
 
@@ -228,5 +718,179 @@ mod tests {
             assert!(!seen.contains(&item.fd.as_raw()));
             seen.push(item.fd.as_raw());
         }
+    }
+
+    #[test]
+    fn ipc_peer_dup_pushes_pulls_closes_source_and_rejects_bad_uid_or_payload() {
+        let _serial = crate::win64_api::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
+        let state = crate::win64_api::tests::make_test_state_for_sibling();
+        let lock = crate::sync_primitives::FutexLock::new(state);
+        let _guard = crate::win64_api::ActiveRuntimeGuard::install(&lock);
+
+        let pid = crate::syscall::sys_getpid();
+        let mut root = smallvec::SmallVec::<[u8; 128]>::new();
+        root.extend_from_slice(b"/tmp/win64_pdup_");
+        let mut d = [0u8; 12];
+        let mut n = pid;
+        let mut p = 0usize;
+        if n == 0 {
+            d[0] = b'0';
+            p = 1;
+        } else {
+            while n > 0 {
+                d[p] = b'0'.saturating_add((n % 10) as u8);
+                n /= 10;
+                p += 1;
+            }
+        }
+        while p > 0 {
+            p -= 1;
+            root.push(d[p]);
+        }
+        let prev_root = crate::ipc_namespace::active_ipc_root();
+        crate::ipc_namespace::set_active_ipc_root(&root);
+        if let Err(err) = crate::ipc_namespace::ensure_ipc_subdirs(&root) {
+            panic!("ensure_ipc_subdirs failed: {err:?}");
+        }
+        let mut proc_dir = root.clone();
+        proc_dir.extend_from_slice(b"/proc\0");
+        let sock_file = format_proc_socket_filename(pid);
+        let _ = crate::ipc_namespace::unlink_in_dir(&proc_dir, &sock_file);
+
+        let Ok(srv_fd) = crate::syscall::sys_socket(
+            crate::syscall::AF_UNIX,
+            crate::syscall::SOCK_SEQPACKET | crate::syscall::SOCK_CLOEXEC,
+            0,
+        ) else {
+            panic!("socket failed");
+        };
+        assert_eq!(
+            crate::ipc_namespace::bind_unix_socket_in_dir(&proc_dir, &sock_file, srv_fd),
+            Ok(())
+        );
+        assert_eq!(crate::syscall::sys_listen(srv_fd, 4), Ok(()));
+
+        // Uji push_handle_to_remote ke PID tidak ada -> Err tanpa crash/SIGPIPE.
+        let Ok(dummy_mem) = crate::syscall::sys_memfd_create(b"pdup-dummy\0", crate::syscall::MFD_CLOEXEC) else {
+            panic!("memfd failed");
+        };
+        assert_eq!(crate::syscall::sys_ftruncate(dummy_mem, 64), Ok(()));
+        assert_eq!(crate::syscall::sys_write(dummy_mem, b"peer-data"), Ok(9));
+        assert!(push_handle_to_remote(999_999, InheritedHandleKind::FileMapping, dummy_mem, 64, false).is_err());
+
+        static SRV_FD_RAW: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(-1);
+        static EXPECT_UID: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+        SRV_FD_RAW.store(srv_fd.as_raw(), core::sync::atomic::Ordering::Release);
+        let my_uid = crate::syscall::sys_socket(
+            crate::syscall::AF_UNIX,
+            crate::syscall::SOCK_SEQPACKET | crate::syscall::SOCK_CLOEXEC,
+            0,
+        )
+        .ok()
+        .and_then(|tmp| {
+            let ok = crate::ipc_namespace::connect_unix_socket_in_dir(&proc_dir, &sock_file, tmp).ok()?;
+            let _ = ok;
+            let c = crate::syscall::sys_getsockopt_peercred(tmp).ok().map(|u| u.uid);
+            let _ = crate::syscall::sys_close(tmp);
+            c
+        })
+        .unwrap_or(0);
+        // Drain probe connection.
+        // SAFETY: Argumen null valid untuk `accept4`.
+        if let Ok(probe_acc) = unsafe {
+            crate::syscall::sys_accept4(srv_fd, core::ptr::null_mut(), core::ptr::null_mut(), crate::syscall::SOCK_CLOEXEC)
+        } {
+            let _ = crate::syscall::sys_close(probe_acc);
+        }
+        EXPECT_UID.store(my_uid, core::sync::atomic::Ordering::Release);
+
+        extern "win64" fn server_worker(_arg: *mut u8) -> u32 {
+            let sfd = FileDescriptor::from_raw(SRV_FD_RAW.load(core::sync::atomic::Ordering::Acquire));
+            for _ in 0..3 {
+                // SAFETY: Argumen null valid untuk `accept4`.
+                let Ok(conn) = (unsafe {
+                    crate::syscall::sys_accept4(
+                        sfd,
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        crate::syscall::SOCK_CLOEXEC,
+                    )
+                }) else {
+                    break;
+                };
+                handle_peer_dup_connection(conn, EXPECT_UID.load(core::sync::atomic::Ordering::Acquire));
+                let _ = crate::syscall::sys_close(conn);
+            }
+            0
+        }
+        let th = crate::win64_api::win64_create_thread(
+            core::ptr::null_mut(),
+            0,
+            Some(server_worker),
+            core::ptr::null_mut(),
+            0,
+            core::ptr::null_mut(),
+        );
+        assert_ne!(th, 0);
+
+        let pushed = match push_handle_to_remote(pid, InheritedHandleKind::FileMapping, dummy_mem, 64, true) {
+            Ok(h) => h,
+            Err(err) => panic!("push_handle_to_remote failed: {err:?}"),
+        };
+        assert_ne!(pushed, 0);
+
+        let (kind, pulled_fd, meta) = match pull_handle_from_remote(pid, pushed, true) {
+            Ok(v) => v,
+            Err(err) => panic!("pull_handle_from_remote failed: {err:?}"),
+        };
+        assert_eq!(kind, InheritedHandleKind::FileMapping);
+        assert_eq!(meta, 64);
+        let mut readback = [0u8; 9];
+        assert_eq!(crate::syscall::sys_pread64(pulled_fd, &mut readback, 0), Ok(9));
+        assert_eq!(&readback, b"peer-data");
+        let _ = crate::syscall::sys_close(pulled_fd);
+
+        // Pull kedua pada handle yang sama setelah close_source=true wajib gagal.
+        assert!(pull_handle_from_remote(pid, pushed, false).is_err());
+
+        let _ = crate::win64_api::win64_wait_for_single_object(th, 2000);
+        let _ = crate::win64_api::win64_close_handle(th);
+
+        // Uji penolakan UID berbeda tanpa panic/leak.
+        if let Ok(bad_cli) = crate::syscall::sys_socket(
+            crate::syscall::AF_UNIX,
+            crate::syscall::SOCK_SEQPACKET | crate::syscall::SOCK_CLOEXEC,
+            0,
+        ) && crate::ipc_namespace::connect_unix_socket_in_dir(&proc_dir, &sock_file, bad_cli).is_ok()
+            && let Ok(bad_acc) =
+                // SAFETY: Argumen null valid untuk `accept4`.
+                (unsafe {
+                    crate::syscall::sys_accept4(
+                        srv_fd,
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        crate::syscall::SOCK_CLOEXEC,
+                    )
+                })
+        {
+            handle_peer_dup_connection(bad_acc, u32::MAX);
+            let _ = crate::syscall::sys_close(bad_acc);
+            let _ = crate::syscall::sys_close(bad_cli);
+        }
+
+        let _ = crate::syscall::sys_close(dummy_mem);
+        let _ = crate::syscall::sys_close(srv_fd);
+        let _ = crate::ipc_namespace::unlink_in_dir(&proc_dir, &sock_file);
+        let mut pipes_dir = root.clone();
+        pipes_dir.extend_from_slice(b"/pipes\0");
+        let mut shm_dir = root.clone();
+        shm_dir.extend_from_slice(b"/shm\0");
+        let mut root_nul = root.clone();
+        root_nul.push(0);
+        let _ = crate::syscall::sys_unlinkat(FileDescriptor::AT_FDCWD, &pipes_dir, crate::syscall::AT_REMOVEDIR);
+        let _ = crate::syscall::sys_unlinkat(FileDescriptor::AT_FDCWD, &shm_dir, crate::syscall::AT_REMOVEDIR);
+        let _ = crate::syscall::sys_unlinkat(FileDescriptor::AT_FDCWD, &proc_dir, crate::syscall::AT_REMOVEDIR);
+        let _ = crate::syscall::sys_unlinkat(FileDescriptor::AT_FDCWD, &root_nul, crate::syscall::AT_REMOVEDIR);
+        crate::ipc_namespace::set_active_ipc_root(&prev_root);
     }
 }
