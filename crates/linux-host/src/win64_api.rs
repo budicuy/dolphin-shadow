@@ -3610,14 +3610,26 @@ fn duplicate_handle_inner(state: &mut RuntimeState, source: Handle) -> Option<Ha
             HandleEntry::FileMapping(windows_runtime::nt_types::FileMappingId(new_mid))
         }
         HandleEntry::RemoteProcess(pid) => HandleEntry::RemoteProcess(pid),
-        HandleEntry::ChildProcess(_)
-        | HandleEntry::FindSearch(_)
+        HandleEntry::ChildProcess(proc_id) => {
+            if !state.process_manager.retain_handle(proc_id) {
+                return None;
+            }
+            HandleEntry::ChildProcess(proc_id)
+        }
+        HandleEntry::FindSearch(_)
         | HandleEntry::VirtualDevice(_)
         | HandleEntry::IoCompletionPort(_)
         | HandleEntry::NamedPipe(_)
         | HandleEntry::JobObject(_) => return None,
     };
-    let inserted = state.handles.insert(duplicated)?;
+    let Some(inserted) = state.handles.insert(duplicated) else {
+        if let HandleEntry::ChildProcess(proc_id) = duplicated {
+            state
+                .process_manager
+                .release_handle(proc_id, &mut state.ntsync);
+        }
+        return None;
+    };
     if let Some(tid) = duplicated_thread_tid {
         crate::thread_suspend::cache_handle_tid(inserted.0, tid);
     }
@@ -6863,5 +6875,71 @@ pub(crate) mod tests {
         let bad = win64_virtual_alloc(core::ptr::null_mut(), 4096, MEM_RESET, PAGE_READWRITE);
         assert!(bad.is_null());
         assert_eq!(win64_virtual_free(base, 0, MEM_RELEASE), 1);
+    }
+
+    #[test]
+    fn duplicate_child_process_handle_retains_and_closes_safely() {
+        extern crate alloc;
+        struct StubChildSpawner;
+        impl crate::process_manager::ProcessSpawner for StubChildSpawner {
+            fn spawn_child(
+                &self,
+                _request: &crate::process_manager::ProcessSpawnRequest<'_>,
+                shared: alloc::sync::Arc<crate::process_manager::ChildExitShared>,
+            ) -> Result<crate::process_manager::SpawnedProcessInfo, crate::HostError> {
+                shared.exit_code.store(7, Ordering::Release);
+                let _ = LinuxNtSyncDevice::set_event_raw_fd(shared.done_event_fd);
+                Ok(crate::process_manager::SpawnedProcessInfo { child_pid: 42424 })
+            }
+        }
+
+        static SPAWNER: StubChildSpawner = StubChildSpawner;
+        let _serial = ACTIVE_RUNTIME_TEST_LOCK.lock();
+        let mut state = make_test_state_for_sibling();
+        state.process_manager.set_spawner(Some(&SPAWNER));
+        let req = crate::process_manager::ProcessSpawnRequest {
+            executable_host_path: b"/bin/true",
+            command_line_utf8: "true",
+            current_dir_host_path: None,
+            ntsync_device_fd: None,
+            inherited_handles: &[],
+        };
+        let Ok((proc_id, pid)) = state.process_manager.spawn_child_with_refs(&mut state.ntsync, &req, 1)
+        else {
+            panic!("spawn_child_with_refs failed");
+        };
+        assert_eq!(pid, 42424);
+        let Some(h_proc) = state.handles.insert(HandleEntry::ChildProcess(proc_id)) else {
+            panic!("handle insert failed");
+        };
+        let lock = crate::sync_primitives::FutexLock::new(state);
+        let _guard = ActiveRuntimeGuard::install(&lock);
+
+        let mut h_dup = 0u64;
+        assert_eq!(
+            win64_duplicate_handle(
+                Handle::CURRENT_PROCESS.0,
+                h_proc.0,
+                Handle::CURRENT_PROCESS.0,
+                &mut h_dup,
+                0,
+                0,
+                2, // DUPLICATE_SAME_ACCESS
+            ),
+            1,
+            "DuplicateHandle must succeed for ChildProcess handles (needed by MojoSendInvitation)"
+        );
+        assert_ne!(h_dup, 0);
+        assert_ne!(h_dup, h_proc.0);
+
+        // Tutup handle asli; handle duplikat wajib tetap menunjuk ke PID yang sama.
+        assert_eq!(win64_close_handle(h_proc.0), 1);
+        let dup_pid = with_runtime(|st| match st.handles.get(Handle(h_dup)) {
+            Some(HandleEntry::ChildProcess(id)) => st.process_manager.pid_for(id),
+            _ => None,
+        })
+        .flatten();
+        assert_eq!(dup_pid, Some(42424));
+        assert_eq!(win64_close_handle(h_dup), 1);
     }
 }

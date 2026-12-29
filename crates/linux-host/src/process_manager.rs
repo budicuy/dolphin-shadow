@@ -488,6 +488,24 @@ impl ProcessManager {
         Some(STILL_ACTIVE_EXIT_CODE)
     }
 
+    /// retain_handle - Menambah refcount record proses anak untuk duplikasi handle.
+    ///
+    /// # Parameters
+    /// - `id`: Identifier objek proses anak.
+    ///
+    /// # Returns
+    /// `true` bila record ditemukan dan refcount bertambah tanpa overflow.
+    pub fn retain_handle(&mut self, id: ProcessObjectId) -> bool {
+        let Some(rec) = self.children.iter_mut().find(|rec| rec.id == id) else {
+            return false;
+        };
+        let Some(next) = rec.ref_count.checked_add(1) else {
+            return false;
+        };
+        rec.ref_count = next;
+        true
+    }
+
     /// release_handle - Mengurangi refcount dan melepas record proses anak saat mencapai `0`.
     pub fn release_handle(&mut self, id: ProcessObjectId, _ntsync: &mut LinuxNtSyncDevice) {
         if let Some(pos) = self.children.iter().position(|rec| rec.id == id) {
