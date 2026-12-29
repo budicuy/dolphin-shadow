@@ -92,18 +92,18 @@ pub const BUILTIN_KERNEL32_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_
 /// Handle sintetis modul builtin `msvcrt.dll`.
 pub const BUILTIN_MSVCRT_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0002);
 
-struct StackWriter {
+pub(crate) struct StackWriter {
     buffer: SmallVec<[u8; 256]>,
 }
 
 impl StackWriter {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             buffer: SmallVec::new(),
         }
     }
 
-    fn as_bytes(&self) -> &[u8] {
+    pub(crate) fn as_bytes(&self) -> &[u8] {
         &self.buffer
     }
 }
@@ -127,7 +127,7 @@ struct ProcessFlsTable {
 }
 
 impl ProcessFlsTable {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             entries: [ProcessFlsEntry {
                 allocated: false,
@@ -185,6 +185,9 @@ pub struct RuntimeState {
     peb_image_base: u64,
     trace_mode: SymbolTraceMode,
     thread_spawner: Option<&'static dyn crate::thread_manager::ThreadSpawner>,
+    pub(crate) service_table: windows_runtime::service_table::ServiceTable,
+    pub(crate) device_namespace: windows_runtime::device_namespace::DeviceNamespace,
+    pub(crate) driver_mode: windows_runtime::compat_config::DriverMode,
     pub(crate) process_manager: crate::process_manager::ProcessManager,
     process_heap: crate::process_heap::ProcessHeapPool,
     pub(crate) virtual_memory: VirtualMemoryTracker,
@@ -227,6 +230,9 @@ impl RuntimeState {
             peb_image_base,
             trace_mode,
             thread_spawner: None,
+            service_table: windows_runtime::service_table::ServiceTable::new(),
+            device_namespace: windows_runtime::device_namespace::DeviceNamespace::new(),
+            driver_mode: windows_runtime::compat_config::DriverMode::Safe,
             process_manager: crate::process_manager::ProcessManager::new(
                 windows_runtime::compat_config::CompatOptions::default(),
             ),
@@ -331,7 +337,10 @@ impl RuntimeState {
                 crate::kernel32_wave3a::release_file_mapping(mid.0);
                 (1, None)
             }
-            HandleEntry::VirtualDevice(_) => (1, None),
+            HandleEntry::VirtualDevice(dev_id) => {
+                self.device_namespace.close(dev_id);
+                (1, None)
+            }
         }
     }
 }
@@ -363,7 +372,10 @@ impl Drop for RuntimeState {
                 HandleEntry::FileMapping(mid) => {
                     crate::kernel32_wave3a::release_file_mapping(mid.0);
                 }
-                HandleEntry::ConsoleStream(_) | HandleEntry::VirtualDevice(_) => {}
+                HandleEntry::ConsoleStream(_) => {}
+                HandleEntry::VirtualDevice(dev_id) => {
+                    self.device_namespace.close(dev_id);
+                }
             }
         }
         // Tunggu seluruh worker keluar sebelum melepas referensi handle, stack, dan mapped PE code!
@@ -466,7 +478,7 @@ pub(crate) fn with_active_runtime<R>(f: impl FnOnce(&mut RuntimeState) -> R) -> 
     Some(f(&mut guard))
 }
 
-fn with_runtime<R>(f: impl FnOnce(&mut RuntimeState) -> R) -> Option<R> {
+pub(crate) fn with_runtime<R>(f: impl FnOnce(&mut RuntimeState) -> R) -> Option<R> {
     with_active_runtime(f)
 }
 
@@ -717,7 +729,11 @@ fn read_ansi_c_str<'a>(ptr: *const u8) -> Option<&'a str> {
     core::str::from_utf8(bytes).ok()
 }
 
-fn read_wide_c_str(ptr: *const u16) -> Option<SmallVec<[u8; 256]>> {
+pub(crate) fn set_last_error_code_inner(code: u32) {
+    set_current_last_error(code);
+}
+
+pub(crate) fn read_wide_c_str(ptr: *const u16) -> Option<SmallVec<[u8; 256]>> {
     if ptr.is_null() {
         return None;
     }
@@ -984,7 +1000,7 @@ extern "win64" fn win64_get_current_thread_id() -> u32 {
     tid.0
 }
 
-extern "win64" fn win64_get_last_error() -> u32 {
+pub(crate) extern "win64" fn win64_get_last_error() -> u32 {
     let err = get_current_last_error();
     trace_named_call("kernel32.dll", "GetLastError", u64::from(err));
     err
@@ -1629,7 +1645,7 @@ extern "win64" fn win64_wait_for_single_object(handle: u64, timeout_ms: u32) -> 
     outcome
 }
 
-extern "win64" fn win64_close_handle(handle: u64) -> i32 {
+pub(crate) extern "win64" fn win64_close_handle(handle: u64) -> i32 {
     let outcome = with_runtime(|state| state.close_handle_inner(Handle(handle)));
     let (ok, thread_ref) = match outcome {
         Some((res, cb)) => {
@@ -2140,6 +2156,34 @@ fn create_file_common(
     creation_disposition: u32,
     api_name: &str,
 ) -> u64 {
+    if let Some(dev_name) = windows_runtime::device_namespace::parse_device_path(path) {
+        let dev_res = with_runtime(|state| {
+            let dev_id = state
+                .device_namespace
+                .open(dev_name)
+                .ok_or(ERROR_FILE_NOT_FOUND)?;
+            state
+                .handles
+                .insert(HandleEntry::VirtualDevice(dev_id))
+                .ok_or_else(|| {
+                    state.device_namespace.close(dev_id);
+                    Win32Error::ERROR_NOT_ENOUGH_MEMORY.0
+                })
+        });
+        let raw = match dev_res {
+            Some(Ok(h)) => {
+                set_current_last_error(Win32Error::ERROR_SUCCESS.0);
+                h.0
+            }
+            Some(Err(err)) => {
+                set_current_last_error(err);
+                Handle::INVALID_HANDLE_VALUE.0
+            }
+            None => Handle::INVALID_HANDLE_VALUE.0,
+        };
+        trace_named_call("kernel32.dll", api_name, raw);
+        return raw;
+    }
     let Some(disposition) = parse_win32_disposition(creation_disposition) else {
         set_current_last_error(Win32Error::ERROR_INVALID_PARAMETER.0);
         trace_named_call("kernel32.dll", api_name, Handle::INVALID_HANDLE_VALUE.0);
@@ -2190,7 +2234,7 @@ extern "win64" fn win64_create_file_a(
     create_file_common(path, desired_access, creation_disposition, "CreateFileA")
 }
 
-extern "win64" fn win64_create_file_w(
+pub(crate) extern "win64" fn win64_create_file_w(
     file_name: *const u16,
     desired_access: u32,
     _share_mode: u32,
@@ -3892,16 +3936,30 @@ extern "win64" fn win64_delete_file_w(path_ptr: *const u16) -> i32 {
     ok
 }
 
-extern "win64" fn win64_device_io_control(
-    _device: u64,
-    _io_control_code: u32,
+pub(crate) extern "win64" fn win64_device_io_control(
+    device: u64,
+    io_control_code: u32,
     _in_buffer: *const u8,
-    _in_size: u32,
+    in_size: u32,
     _out_buffer: *mut u8,
-    _out_size: u32,
+    out_size: u32,
     bytes_returned: *mut u32,
     _overlapped: *mut u8,
 ) -> i32 {
+    if let Some(dev_id) = with_runtime(|state| match state.handles.get(Handle(device)) {
+        Some(HandleEntry::VirtualDevice(id)) => Some(id),
+        _ => None,
+    })
+    .flatten()
+    {
+        return crate::scm_device_api::handle_virtual_device_ioctl(
+            dev_id,
+            io_control_code,
+            in_size,
+            out_size,
+            bytes_returned,
+        );
+    }
     if !bytes_returned.is_null() {
         // SAFETY: Pemanggil Win64 menjamin `bytes_returned` writable bila non-null.
         unsafe { bytes_returned.write(0) };

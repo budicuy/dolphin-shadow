@@ -22,11 +22,13 @@ use linux_host::{
     BuiltinRegistration, FileDescriptor, HostFilesystem, LoaderTraceMode, RunnerOptions,
     TraceFilter, inspect_executable_with_registry, load_and_run_executable_with_options,
 };
-use windows_runtime::compat_config::{CompatOptions, PrefixMode, parse_drive_spec};
+use windows_runtime::compat_config::{
+    CompatOptions, DriverMode, PrefixMode, parse_drive_spec, parse_driver_mode,
+};
 use windows_runtime::path::{DriveLetter, DriveMap};
 use windows_runtime::symbol_registry::SymbolRegistry;
 
-const USAGE: &str = "usage: win64-wayland-runner <inspect <file> | run [--prefix=<dir>] [--drive=<L>=<path>] [--emulate-parent-process=<name>] [--block-first-net-req] [--stub-wintrust] [--trace-loader] [--trace-symbols | --trace-module=<csv>] <exe> | --wayland-check>\n";
+const USAGE: &str = "usage: win64-wayland-runner <inspect <file> | run [--prefix=<dir>] [--drive=<L>=<path>] [--emulate-parent-process=<name>] [--block-first-net-req] [--stub-wintrust] [--driver-mode=safe|host] [--trace-loader] [--trace-symbols | --trace-module=<csv>] <exe> | --wayland-check>\n";
 
 fn run_cli() -> Result<i32, String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -72,6 +74,7 @@ fn run_cli() -> Result<i32, String> {
             let mut parent_proc: Option<String> = None;
             let mut block_first_net = false;
             let mut stub_wintrust = false;
+            let mut driver_mode: Option<DriverMode> = None;
             let mut trace_symbols = false;
             let mut trace_loader = false;
             let mut trace_module: Option<String> = None;
@@ -112,6 +115,11 @@ fn run_cli() -> Result<i32, String> {
                     forwarded_flags.push(arg.clone());
                 } else if arg == "--stub-wintrust" {
                     stub_wintrust = true;
+                    forwarded_flags.push(arg.clone());
+                } else if let Some(mode_raw) = arg.strip_prefix("--driver-mode=") {
+                    let parsed = parse_driver_mode(mode_raw)
+                        .map_err(|_| format!("invalid --driver-mode={mode_raw}\n{USAGE}"))?;
+                    driver_mode = Some(parsed);
                     forwarded_flags.push(arg.clone());
                 } else if arg == "--trace-loader" {
                     trace_loader = true;
@@ -160,6 +168,18 @@ fn run_cli() -> Result<i32, String> {
                 stub_wintrust = true;
                 forwarded_flags.push("--stub-wintrust".to_string());
             }
+            let driver_mode = if let Some(cli_mode) = driver_mode {
+                cli_mode
+            } else if let Ok(env_mode) = std::env::var("WIN64_DRIVER_MODE")
+                && !env_mode.is_empty()
+            {
+                let parsed = parse_driver_mode(&env_mode)
+                    .map_err(|_| format!("invalid WIN64_DRIVER_MODE={env_mode}\n{USAGE}"))?;
+                forwarded_flags.push(format!("--driver-mode={env_mode}"));
+                parsed
+            } else {
+                DriverMode::Safe
+            };
 
             let trace_filter = if trace_symbols {
                 TraceFilter::All
@@ -232,6 +252,7 @@ fn run_cli() -> Result<i32, String> {
                 }),
                 block_first_net_req: block_first_net,
                 stub_wintrust,
+                driver_mode,
             };
             posix_spawner::set_forwarded_runner_args(forwarded_flags);
 

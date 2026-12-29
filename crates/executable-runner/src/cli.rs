@@ -1,12 +1,14 @@
 // Copyright (c) budicuy by dolphin developer 2026
 //! Parser argumen CLI bebas `std` untuk binary `win64-runner`.
 
-use linux_host::{DriveLetter, LoaderTraceMode, TraceFilter, parse_drive_spec};
+use linux_host::{
+    DriveLetter, DriverMode, LoaderTraceMode, TraceFilter, parse_drive_spec, parse_driver_mode,
+};
 use smallvec::SmallVec;
 
 /// Pesan penggunaan ringkas CLI `win64-runner`.
 pub const USAGE_TEXT: &str =
-    "Usage:\n  win64-runner inspect <path.exe>\n  win64-runner run [--trace-symbols | --trace-module=<list>] [--trace-loader] [--prefix <dir> | --prefix=<dir>] [--drive=<L>=<path>] [--emulate-parent-process=<name>] [--block-first-net-req] [--stub-wintrust] <path.exe>\n";
+    "Usage:\n  win64-runner inspect <path.exe>\n  win64-runner run [--trace-symbols | --trace-module=<list>] [--trace-loader] [--prefix <dir> | --prefix=<dir>] [--drive=<L>=<path>] [--emulate-parent-process=<name>] [--block-first-net-req] [--stub-wintrust] [--driver-mode=safe|host] <path.exe>\n";
 
 /// Command - Perintah CLI yang sudah tervalidasi.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -30,6 +32,8 @@ pub enum Command<'a> {
         block_first_net_req: bool,
         /// Flag opt-in `STUB_WINTRUST`.
         stub_wintrust: bool,
+        /// Mode Virtual SCM / perangkat virtual (`safe` atau `host`).
+        driver_mode: DriverMode,
         /// Kebijakan pelacakan panggilan API Win64 pada `stderr`.
         trace_filter: TraceFilter,
         /// Kebijakan pelacakan kegagalan `LoadLibrary`/`GetProcAddress` pada `stderr`.
@@ -63,6 +67,7 @@ pub fn parse_args<'a>(args: &[&'a [u8]]) -> Result<Command<'a>, &'static str> {
             let mut parent_process: Option<&'a [u8]> = None;
             let mut block_first_net_req = false;
             let mut stub_wintrust = false;
+            let mut driver_mode = DriverMode::Safe;
             let mut target_path: Option<&'a [u8]> = None;
             let mut index = 0usize;
             while index < rest.len() {
@@ -74,6 +79,7 @@ pub fn parse_args<'a>(args: &[&'a [u8]]) -> Result<Command<'a>, &'static str> {
                     }
                     saw_trace = true;
                     trace_filter = TraceFilter::All;
+                    loader_trace = LoaderTraceMode::MissesOnly;
                     index += 1;
                 } else if let Some(csv_bytes) = token.strip_prefix(b"--trace-module=") {
                     if saw_trace {
@@ -124,6 +130,15 @@ pub fn parse_args<'a>(args: &[&'a [u8]]) -> Result<Command<'a>, &'static str> {
                 } else if token == b"--stub-wintrust" {
                     stub_wintrust = true;
                     index += 1;
+                } else if let Some(mode_bytes) = token.strip_prefix(b"--driver-mode=") {
+                    let Ok(mode_str) = core::str::from_utf8(mode_bytes) else {
+                        return Err(USAGE_TEXT);
+                    };
+                    let Ok(parsed_mode) = parse_driver_mode(mode_str) else {
+                        return Err(USAGE_TEXT);
+                    };
+                    driver_mode = parsed_mode;
+                    index += 1;
                 } else if token.starts_with(b"--") || target_path.is_some() {
                     return Err(USAGE_TEXT);
                 } else {
@@ -141,6 +156,7 @@ pub fn parse_args<'a>(args: &[&'a [u8]]) -> Result<Command<'a>, &'static str> {
                 parent_process,
                 block_first_net_req,
                 stub_wintrust,
+                driver_mode,
                 trace_filter,
                 loader_trace,
             })

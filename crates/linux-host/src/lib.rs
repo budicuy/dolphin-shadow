@@ -18,6 +18,7 @@ pub mod ntsync_device;
 pub mod os_builtins_wave3a;
 pub mod process_heap;
 pub mod process_manager;
+pub mod scm_device_api;
 pub mod seh_host;
 pub mod sync_primitives;
 pub mod syscall;
@@ -75,7 +76,9 @@ pub use crypto_wintrust_api::{
     resolve_crypt32_symbol, resolve_wintrust_symbol, set_crypto_verifier,
     set_stub_wintrust_enabled,
 };
-pub use windows_runtime::compat_config::{CompatOptions, PrefixMode, parse_drive_spec};
+pub use windows_runtime::compat_config::{
+    CompatOptions, DriverMode, PrefixMode, parse_drive_spec, parse_driver_mode,
+};
 pub use windows_runtime::path::{DriveLetter, DriveMap};
 pub use windows_runtime::symbol_registry::SymbolRegistry;
 pub use windows_runtime::trace_filter::{LoaderTraceMode, TraceFilter};
