@@ -183,6 +183,8 @@ pub struct RuntimeState {
     pub(crate) module_loader: ModuleLoader,
     pub(crate) main_module: ModuleHandle,
     peb_image_base: u64,
+    main_thread_tls_array_ptr: u64,
+    propagated_tls_blocks: SmallVec<[(NonNull<u8>, usize); 32]>,
     trace_mode: SymbolTraceMode,
     thread_spawner: Option<&'static dyn crate::thread_manager::ThreadSpawner>,
     pub(crate) service_table: windows_runtime::service_table::ServiceTable,
@@ -229,6 +231,8 @@ impl RuntimeState {
             module_loader,
             main_module: ModuleHandle(0),
             peb_image_base,
+            main_thread_tls_array_ptr: 0,
+            propagated_tls_blocks: SmallVec::new(),
             trace_mode,
             thread_spawner: None,
             service_table: windows_runtime::service_table::ServiceTable::new(),
@@ -246,6 +250,44 @@ impl RuntimeState {
             crt_allocs: SmallVec::new(),
             crt_files: SmallVec::new(),
             allocator: MmapAllocator::new(),
+        }
+    }
+
+    /// set_main_thread_tls_array_ptr - Mencatat array `gs:[0x58]` main thread untuk propagasi TLS dinamis.
+    ///
+    /// # Parameters
+    /// - `ptr`: Alamat tabel `static_tls_array_mapping` milik main thread.
+    ///
+    /// # Context
+    /// Dipanggil sekali oleh `image_loader` sebelum menjalankan entry point guest.
+    pub fn set_main_thread_tls_array_ptr(&mut self, ptr: u64) {
+        self.main_thread_tls_array_ptr = ptr;
+    }
+
+    pub(crate) fn propagate_pending_static_tls(&mut self) {
+        let pending = self.module_loader.take_pending_tls_templates();
+        if pending.is_empty() {
+            return;
+        }
+        let mut arrays = self.thread_manager.live_static_tls_array_ptrs();
+        if self.main_thread_tls_array_ptr != 0 {
+            arrays.push(self.main_thread_tls_array_ptr);
+        }
+        for tpl in &pending {
+            for &arr_ptr in &arrays {
+                // SAFETY: `propagate_pending_static_tls` berjalan di bawah lock `RuntimeState`,
+                // dan setiap thread menghapus `tls_array_ptr` di bawah lock yang sama sebelum `drop`.
+                if let Ok(Some(block)) = unsafe {
+                    ThreadContext::try_populate_static_tls_slot(
+                        arr_ptr,
+                        tpl.slot,
+                        &tpl.data,
+                        tpl.zero_fill,
+                    )
+                } {
+                    self.propagated_tls_blocks.push(block);
+                }
+            }
         }
     }
 
@@ -397,6 +439,12 @@ impl Drop for RuntimeState {
         // Batalkan timer aktif dan tunggu seluruh worker keluar sebelum melepas resource.
         crate::iocp_threadpool_api::cancel_all_timers();
         self.thread_manager.reap_all();
+        for (ptr, size) in self.propagated_tls_blocks.drain(..) {
+            if let Ok(layout) = Layout::from_size_align(size, 16) {
+                // SAFETY: Seluruh thread sudah di-reap dan setiap blok dialokasikan lewat `MmapAllocator`.
+                unsafe { self.allocator.dealloc(ptr.as_ptr(), layout) };
+            }
+        }
         for cb in thread_refs {
             // SAFETY: Referensi handle masih hidup sampai `release_raw` dipanggil di sini.
             unsafe { ThreadControlBlock::release_raw(cb, true) };
@@ -1695,7 +1743,11 @@ pub(crate) extern "win64" fn win64_close_handle(handle: u64) -> i32 {
 
 fn load_library_by_str(name: &str, api_name: &str) -> u64 {
     let outcome = with_current_thread(|ctx| {
-        with_runtime(|state| state.module_loader.load_library_deferred(name, ctx))
+        with_runtime(|state| {
+            let res = state.module_loader.load_library_deferred(name, ctx);
+            state.propagate_pending_static_tls();
+            res
+        })
     })
     .flatten();
     match outcome {
@@ -2638,6 +2690,10 @@ pub fn finalize_thread_exit_without_os_exit(exit_code: u32) -> bool {
             cb.as_ref().mark_exited(exit_code);
             cb.as_ref().done_event()
         };
+        let _ = with_runtime(|_| {
+            // SAFETY: Clearing `tls_array_ptr` di bawah lock runtime mencegah propagasi ke halaman yang di-drop.
+            unsafe { cb.as_ref().clear_tls_array_ptr() };
+        });
         let _ = LinuxNtSyncDevice::set_event_raw(done_event);
         // SAFETY: Melepas referensi milik thread tanpa me-`munmap` stack yang masih dipakai.
         unsafe { ThreadControlBlock::release_raw(cb, false) };

@@ -537,6 +537,7 @@ pub struct ModuleLoader {
     module_page_prots: Vec<(ModuleHandle, u64, u32)>,
     common_trap_handler: VirtualAddress,
     next_tls_slot: u32,
+    pending_tls_templates: SmallVec<[StaticTlsTemplate; 8]>,
 }
 
 impl ModuleLoader {
@@ -565,6 +566,7 @@ impl ModuleLoader {
             module_page_prots: Vec::new(),
             common_trap_handler,
             next_tls_slot: 0,
+            pending_tls_templates: SmallVec::new(),
         }
     }
 
@@ -622,6 +624,17 @@ impl ModuleLoader {
     /// Jalur resmi yang dipakai `kernel32.dll`, `msvcrt.dll`, dan nantinya `vulkan-1.dll` (M2).
     pub fn builtins_mut(&mut self) -> &mut BuiltinModuleRegistry {
         &mut self.builtins
+    }
+
+    /// take_pending_tls_templates - Mengambil template Static TLS modul baru untuk propagasi lintas thread.
+    ///
+    /// # Returns
+    /// Daftar `StaticTlsTemplate` yang belum disalin ke thread lain yang sudah berjalan.
+    ///
+    /// # Context
+    /// Dipanggil tepat setelah `load_library_deferred` di bawah lock `RuntimeState`.
+    pub fn take_pending_tls_templates(&mut self) -> SmallVec<[StaticTlsTemplate; 8]> {
+        core::mem::take(&mut self.pending_tls_templates)
     }
 
     /// snapshot_tls_templates - Mengambil salinan seluruh template Static TLS modul aktif.
@@ -1360,6 +1373,13 @@ impl ModuleLoader {
             origin: ModuleOrigin::MappedImage,
             state: ModuleInitState::Loading,
         });
+        if let Some(slot) = tls_slot_index {
+            self.pending_tls_templates.push(StaticTlsTemplate {
+                slot,
+                data: tls_template.clone(),
+                zero_fill: tls_zero_fill,
+            });
+        }
         self.images.push(LoadedImageData {
             handle,
             base,

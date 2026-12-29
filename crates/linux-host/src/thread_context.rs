@@ -5,6 +5,7 @@ use core::alloc::{GlobalAlloc, Layout};
 use core::arch::asm;
 use core::num::NonZeroUsize;
 use core::ptr::NonNull;
+use core::sync::atomic::{AtomicU64, Ordering};
 use windows_runtime::MAX_STATIC_TLS_SLOTS;
 
 use crate::HostError;
@@ -739,11 +740,83 @@ impl ThreadContext {
             .map_err(|_| HostError::IoError("static TLS pointer exceeds 64-bit"))?;
         // SAFETY: `static_tls_array_mapping` memiliki `MAX_STATIC_TLS_SLOTS` elemen `u64`.
         unsafe {
-            let table = self.static_tls_array_mapping.cast::<u64>().as_ptr();
-            table.add(index).write(ptr_addr);
+            let table = self.static_tls_array_mapping.cast::<AtomicU64>().as_ptr();
+            (*table.add(index)).store(ptr_addr, Ordering::Release);
         }
 
         Ok(ptr)
+    }
+
+    /// try_populate_static_tls_slot - Mengisi slot Static TLS kosong pada array `gs:[0x58]` thread lain.
+    ///
+    /// # Parameters
+    /// - `tls_array_ptr`: Alamat tabel `gs:[0x58]` milik thread target.
+    /// - `slot`: Indeks slot Static TLS (`0..MAX_STATIC_TLS_SLOTS`).
+    /// - `template`: Byte raw data template `.tls` dari modul.
+    /// - `zero_fill`: Jumlah byte nol tambahan setelah `template`.
+    ///
+    /// # Returns
+    /// `Ok(Some((ptr, total)))` bila slot sebelumnya nol dan berhasil diisi lewat CAS,
+    /// `Ok(None)` bila slot sudah terisi.
+    ///
+    /// # Errors
+    /// Mengembalikan `HostError::IoError` bila slot di luar batas atau alokasi overflow.
+    ///
+    /// # Safety
+    /// Pemanggil wajib menjamin `tls_array_ptr` tetap ter-map (`MAX_STATIC_TLS_SLOTS * 8` byte)
+    /// selama fungsi ini berjalan (misalnya di bawah `ACTIVE_RUNTIME` lock).
+    pub unsafe fn try_populate_static_tls_slot(
+        tls_array_ptr: u64,
+        slot: u32,
+        template: &[u8],
+        zero_fill: usize,
+    ) -> Result<Option<(NonNull<u8>, usize)>, HostError> {
+        if tls_array_ptr == 0 {
+            return Ok(None);
+        }
+        let index = usize::try_from(slot).map_err(|_| HostError::IoError("TLS slot overflow"))?;
+        if index >= MAX_STATIC_TLS_SLOTS {
+            return Err(HostError::IoError("static TLS slot capacity exhausted"));
+        }
+        let arr_usize = usize::try_from(tls_array_ptr)
+            .map_err(|_| HostError::IoError("TLS array pointer overflow"))?;
+        let table = core::ptr::with_exposed_provenance::<AtomicU64>(arr_usize);
+        // SAFETY: Pemanggil menjamin `tls_array_ptr` valid sepanjang `MAX_STATIC_TLS_SLOTS * 8` byte.
+        let slot_ref = unsafe { &*table.add(index) };
+        if slot_ref.load(Ordering::Acquire) != 0 {
+            return Ok(None);
+        }
+        let total = template
+            .len()
+            .checked_add(zero_fill)
+            .ok_or(HostError::IoError("static TLS size overflow"))?
+            .max(1);
+        let layout = Layout::from_size_align(total, 16)
+            .map_err(|_| HostError::IoError("invalid static TLS layout"))?;
+        let allocator = MmapAllocator::new();
+        // SAFETY: `layout` valid dan non-nol.
+        let raw = unsafe { allocator.alloc(layout) };
+        let ptr =
+            NonNull::new(raw).ok_or(HostError::IoError("failed to allocate static TLS block"))?;
+        // SAFETY: `ptr` baru dialokasikan dan writable sepanjang `total >= template.len()`.
+        unsafe {
+            core::ptr::write_bytes(ptr.as_ptr(), 0, total);
+            if !template.is_empty() {
+                core::ptr::copy_nonoverlapping(template.as_ptr(), ptr.as_ptr(), template.len());
+            }
+        }
+        let ptr_addr = u64::try_from(ptr.as_ptr().addr())
+            .map_err(|_| HostError::IoError("static TLS pointer exceeds 64-bit"))?;
+        if slot_ref
+            .compare_exchange(0, ptr_addr, Ordering::Release, Ordering::Relaxed)
+            .is_ok()
+        {
+            Ok(Some((ptr, total)))
+        } else {
+            // SAFETY: CAS gagal sehingga tidak ada thread lain yang melihat `ptr`.
+            unsafe { allocator.dealloc(ptr.as_ptr(), layout) };
+            Ok(None)
+        }
     }
 
     /// fls_alloc - Mengalokasikan satu slot Fiber-Local Storage (FLS) dengan destructor opsional.
@@ -1261,6 +1334,63 @@ mod tests {
                 core::ptr::with_exposed_provenance::<u8>(usize::try_from(params_addr).unwrap_or(0));
             let flags = params_ptr.add(0x08).cast::<u32>().read_unaligned();
             assert_eq!(flags, 0);
+        }
+    }
+
+    #[test]
+    fn thread_context_try_populate_static_tls_slot_populates_empty_and_preserves_existing() {
+        let mut ctx = match ThreadContext::allocate(0x1_4000_0000, 0x7FFF_1000, 0x7FFF_0000) {
+            Ok(context) => context,
+            Err(err) => panic!("expected TEB/PEB allocation: {err:?}"),
+        };
+        let existing_tpl = [0x11u8, 0x22, 0x33, 0x44];
+        let existing_block = match ctx.allocate_static_tls_block(0, &existing_tpl, 4) {
+            Ok(p) => p,
+            Err(err) => panic!("slot 0 alloc failed: {err:?}"),
+        };
+        let arr_ptr = ctx.static_tls_array_ptr();
+
+        // SAFETY: `ctx` masih hidup di stack selama test berlangsung.
+        unsafe {
+            assert!(
+                ThreadContext::try_populate_static_tls_slot(arr_ptr, 0, &[0x99; 4], 0)
+                    .ok()
+                    .flatten()
+                    .is_none(),
+                "already-populated slot 0 must not be overwritten"
+            );
+            assert_eq!(*existing_block.as_ptr(), 0x11);
+
+            let new_tpl = [0xAAu8, 0xBB, 0xCC, 0xDD];
+            let created = match ThreadContext::try_populate_static_tls_slot(arr_ptr, 7, &new_tpl, 0x100) {
+                Ok(Some(pair)) => pair,
+                other => panic!("expected slot 7 population, got {other:?}"),
+            };
+            let slot7_addr = ctx
+                .static_tls_array_mapping
+                .cast::<u64>()
+                .as_ptr()
+                .add(7)
+                .read_volatile();
+            assert_eq!(slot7_addr, u64::try_from(created.0.as_ptr().addr()).unwrap_or(0));
+            assert_eq!(core::slice::from_raw_parts(created.0.as_ptr(), 4), &new_tpl);
+            assert_eq!(*created.0.as_ptr().add(0xD0), 0);
+
+            // Cleanup propagated test block
+            if let Ok(layout) = Layout::from_size_align(created.1, 16) {
+                MmapAllocator::new().dealloc(created.0.as_ptr(), layout);
+            }
+
+            // Boundary: slot out of range must return Err
+            assert!(
+                ThreadContext::try_populate_static_tls_slot(
+                    arr_ptr,
+                    u32::try_from(MAX_STATIC_TLS_SLOTS).unwrap_or(64),
+                    &[],
+                    0
+                )
+                .is_err()
+            );
         }
     }
 }

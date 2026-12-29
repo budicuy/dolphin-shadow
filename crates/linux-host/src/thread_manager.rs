@@ -7,7 +7,7 @@ use alloc::vec::Vec;
 use core::alloc::{GlobalAlloc, Layout};
 use core::num::NonZeroUsize;
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use smallvec::SmallVec;
 use windows_runtime::nt_types::{ThreadId, ThreadObjectId};
 use windows_runtime::ntsync::NtSyncObjectId;
@@ -137,6 +137,7 @@ pub struct ThreadControlBlock {
     stack_total_len: Option<NonZeroUsize>,
     join_handle: AtomicPtr<u8>,
     join_fn_addr: AtomicUsize,
+    tls_array_ptr: AtomicU64,
     ref_count: AtomicU32,
     has_exited: AtomicBool,
 }
@@ -151,6 +152,30 @@ impl ThreadControlBlock {
     /// Fungsi `no_std` tanpa alokasi heap.
     pub fn id(&self) -> ThreadObjectId {
         self.id
+    }
+
+    /// set_tls_array_ptr - Mencatat alamat array `gs:[0x58]` thread ini untuk propagasi TLS dinamis.
+    ///
+    /// # Parameters
+    /// - `ptr`: Alamat tabel `static_tls_array_mapping` dari `ThreadContext`.
+    ///
+    /// # Context
+    /// Dipanggil saat thread dibuat sebelum dijalankan atau sebelum `LoadLibrary` mempropagasi slot baru.
+    pub fn set_tls_array_ptr(&self, ptr: u64) {
+        self.tls_array_ptr.store(ptr, Ordering::Release);
+    }
+
+    /// clear_tls_array_ptr - Menghapus alamat array `gs:[0x58]` sebelum `ThreadContext` di-drop.
+    ///
+    /// # Context
+    /// Dipanggil di dalam lock runtime agar propagasi TLS lintas thread tidak pernah menyentuh halaman yang sudah di-unmap.
+    pub fn clear_tls_array_ptr(&self) {
+        self.tls_array_ptr.store(0, Ordering::Release);
+    }
+
+    /// static_tls_array_ptr - Mengembalikan alamat array `gs:[0x58]` aktif, atau `0` bila sudah dilepas.
+    pub fn static_tls_array_ptr(&self) -> u64 {
+        self.tls_array_ptr.load(Ordering::Acquire)
     }
 
     /// done_event - Mengembalikan event manual-reset `/dev/ntsync` penanda selesai thread.
@@ -268,6 +293,7 @@ impl ThreadControlBlock {
                 stack_total_len: None,
                 join_handle: AtomicPtr::new(core::ptr::null_mut()),
                 join_fn_addr: AtomicUsize::new(0),
+                tls_array_ptr: AtomicU64::new(0),
                 ref_count: AtomicU32::new(2),
                 has_exited: AtomicBool::new(false),
             });
@@ -437,6 +463,28 @@ impl ThreadManager {
         None
     }
 
+    /// live_static_tls_array_ptrs - Mengembalikan snapshot alamat `gs:[0x58]` seluruh thread aktif.
+    ///
+    /// # Returns
+    /// Daftar non-nol alamat array TLS milik thread sekunder yang belum keluar.
+    ///
+    /// # Context
+    /// Dipanggil di bawah lock runtime oleh `RuntimeState::propagate_pending_static_tls`.
+    pub fn live_static_tls_array_ptrs(&self) -> SmallVec<[u64; 32]> {
+        let mut ptrs = SmallVec::new();
+        for entry in &self.entries {
+            // SAFETY: Entri dijaga hidup oleh referensi registri `ThreadManager`.
+            let block = unsafe { entry.as_ref() };
+            if !block.is_exited() {
+                let p = block.static_tls_array_ptr();
+                if p != 0 {
+                    ptrs.push(p);
+                }
+            }
+        }
+        ptrs
+    }
+
     /// take_finished - Mengeluarkan seluruh thread yang sudah keluar untuk di-reap di luar lock.
     ///
     /// # Returns
@@ -516,6 +564,12 @@ pub fn prepare_child_bootstrap(
         ThreadContext::allocate(request.peb_image_base, stack_top, stack_limit)?;
     for tpl in &request.tls_templates {
         thread_context.allocate_static_tls_block(tpl.slot, &tpl.data, tpl.zero_fill)?;
+    }
+    // SAFETY: `control_block` valid dan belum dieksekusi oleh thread child.
+    unsafe {
+        control_block
+            .as_ref()
+            .set_tls_array_ptr(thread_context.static_tls_array_ptr());
     }
 
     let allocator = MmapAllocator::new();
@@ -799,6 +853,7 @@ pub fn spawn_guest_thread(
         }
     }
 
+    let tls_array_ptr = thread_context.static_tls_array_ptr();
     let allocator = MmapAllocator::new();
     let ctx_layout = Layout::new::<ThreadContext>()
         .align_to(16)
@@ -838,6 +893,7 @@ pub fn spawn_guest_thread(
             stack_total_len: Some(total_len),
             join_handle: AtomicPtr::new(core::ptr::null_mut()),
             join_fn_addr: AtomicUsize::new(0),
+            tls_array_ptr: AtomicU64::new(tls_array_ptr),
             // 1 untuk registri `ThreadManager` + 1 untuk thread child itu sendiri.
             ref_count: AtomicU32::new(2),
             has_exited: AtomicBool::new(false),

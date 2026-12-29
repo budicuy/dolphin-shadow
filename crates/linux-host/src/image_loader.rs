@@ -593,6 +593,7 @@ pub fn load_and_run_executable_with_options(
     main_thread_context.install_gs()?;
 
     let mut state = RuntimeState::new(ntsync, trap_table, loader, trace_mode, 0);
+    state.set_main_thread_tls_array_ptr(main_thread_context.static_tls_array_ptr());
     state.set_thread_spawner(options.thread_spawner);
     state.driver_mode = options.compat_options.driver_mode;
     state.process_manager = crate::process_manager::ProcessManager::new(options.compat_options);
