@@ -134,6 +134,9 @@ extern "win64" fn gdi_get_object_w(hgdiobj: u64, cb_buffer: i32, lpv_object: *mu
     if hgdiobj == 0 {
         return 0;
     }
+    if let Some(written) = crate::gdi_bitmap::get_object_w(hgdiobj, cb_buffer, lpv_object) {
+        return written;
+    }
     let size = i32::try_from(LOGFONTW_SIZE).unwrap_or(92);
     if lpv_object.is_null() {
         return size;
@@ -183,8 +186,32 @@ extern "win64" fn gdi_get_text_metrics_w(hdc: u64, lptm: *mut u8) -> i32 {
     1
 }
 
-extern "win64" fn gdi_create_compatible_bitmap(_hdc: u64, _cx: i32, _cy: i32) -> u64 {
-    alloc_gdi_handle()
+extern "win64" fn gdi_create_compatible_bitmap(hdc: u64, cx: i32, cy: i32) -> u64 {
+    crate::gdi_bitmap::create_compatible_bitmap(hdc, cx, cy)
+}
+
+extern "win64" fn gdi_get_dibits(
+    hdc: u64,
+    hbm: u64,
+    start: u32,
+    lines: u32,
+    lpv_bits: *mut u8,
+    lpbmi: *mut u8,
+    usage: u32,
+) -> i32 {
+    crate::gdi_bitmap::get_dibits(hdc, hbm, start, lines, lpv_bits, lpbmi, usage)
+}
+
+extern "win64" fn gdi_set_dibits(
+    hdc: u64,
+    hbm: u64,
+    start: u32,
+    lines: u32,
+    lpv_bits: *const u8,
+    lpbmi: *const u8,
+    usage: u32,
+) -> i32 {
+    crate::gdi_bitmap::set_dibits(hdc, hbm, start, lines, lpv_bits, lpbmi, usage)
 }
 
 extern "win64" fn gdi_create_dc_w(_driver: *const u16, _dev: *const u16, _port: *const u16, _dm: *const u8) -> u64 {
@@ -226,7 +253,6 @@ define_traced_stub!(gdi_5b_stub_035, "gdi32.dll", "GetCharWidthW", StubReturnKin
 define_traced_stub!(gdi_5b_stub_036, "gdi32.dll", "GetClipBox", StubReturnKind::Zero);
 define_traced_stub!(gdi_5b_stub_037, "gdi32.dll", "GetClipRgn", StubReturnKind::Zero);
 define_traced_stub!(gdi_5b_stub_038, "gdi32.dll", "GetCurrentObject", StubReturnKind::Zero);
-define_traced_stub!(gdi_5b_stub_039, "gdi32.dll", "GetDIBits", StubReturnKind::Zero);
 define_traced_stub!(gdi_5b_stub_040, "gdi32.dll", "GetEnhMetaFileBits", StubReturnKind::Zero);
 define_traced_stub!(gdi_5b_stub_041, "gdi32.dll", "GetEnhMetaFileHeader", StubReturnKind::Zero);
 define_traced_stub!(gdi_5b_stub_042, "gdi32.dll", "GetFontData", StubReturnKind::Zero);
@@ -262,7 +288,6 @@ define_traced_stub!(gdi_5b_stub_074, "gdi32.dll", "SetBkMode", StubReturnKind::Z
 define_traced_stub!(gdi_5b_stub_075, "gdi32.dll", "SetBrushOrgEx", StubReturnKind::Zero);
 define_traced_stub!(gdi_5b_stub_076, "gdi32.dll", "SetDCBrushColor", StubReturnKind::Zero);
 define_traced_stub!(gdi_5b_stub_077, "gdi32.dll", "SetDCPenColor", StubReturnKind::Zero);
-define_traced_stub!(gdi_5b_stub_078, "gdi32.dll", "SetDIBits", StubReturnKind::Zero);
 define_traced_stub!(gdi_5b_stub_079, "gdi32.dll", "SetDIBitsToDevice", StubReturnKind::Zero);
 define_traced_stub!(gdi_5b_stub_080, "gdi32.dll", "SetEnhMetaFileBits", StubReturnKind::Zero);
 define_traced_stub!(gdi_5b_stub_081, "gdi32.dll", "SetGraphicsMode", StubReturnKind::Zero);
@@ -330,7 +355,7 @@ pub fn resolve_gdi32_wave5b_symbol(name: &str) -> Option<usize> {
         "GetClipBox" => (gdi_5b_stub_036 as *const ()).addr(),
         "GetClipRgn" => (gdi_5b_stub_037 as *const ()).addr(),
         "GetCurrentObject" => (gdi_5b_stub_038 as *const ()).addr(),
-        "GetDIBits" => (gdi_5b_stub_039 as *const ()).addr(),
+        "GetDIBits" => (gdi_get_dibits as *const ()).addr(),
         "GetEnhMetaFileBits" => (gdi_5b_stub_040 as *const ()).addr(),
         "GetEnhMetaFileHeader" => (gdi_5b_stub_041 as *const ()).addr(),
         "GetFontData" => (gdi_5b_stub_042 as *const ()).addr(),
@@ -369,7 +394,7 @@ pub fn resolve_gdi32_wave5b_symbol(name: &str) -> Option<usize> {
         "SetBrushOrgEx" => (gdi_5b_stub_075 as *const ()).addr(),
         "SetDCBrushColor" => (gdi_5b_stub_076 as *const ()).addr(),
         "SetDCPenColor" => (gdi_5b_stub_077 as *const ()).addr(),
-        "SetDIBits" => (gdi_5b_stub_078 as *const ()).addr(),
+        "SetDIBits" => (gdi_set_dibits as *const ()).addr(),
         "SetDIBitsToDevice" => (gdi_5b_stub_079 as *const ()).addr(),
         "SetEnhMetaFileBits" => (gdi_5b_stub_080 as *const ()).addr(),
         "SetGraphicsMode" => (gdi_5b_stub_081 as *const ()).addr(),

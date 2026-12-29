@@ -163,8 +163,27 @@ extern "win64" fn gdi32_set_pixel_format(_hdc: u64, _fmt: i32, _pfd: *const u8) 
 extern "win64" fn gdi32_swap_buffers(_hdc: u64) -> i32 {
     1
 }
-extern "win64" fn gdi32_delete_object(_obj: u64) -> i32 {
-    1
+extern "win64" fn gdi32_delete_object(obj: u64) -> i32 {
+    crate::gdi_bitmap::delete_object(obj).unwrap_or(1)
+}
+extern "win64" fn gdi32_create_bitmap(
+    width: i32,
+    height: i32,
+    planes: u32,
+    bpp: u32,
+    bits: *const u8,
+) -> u64 {
+    crate::gdi_bitmap::create_bitmap(width, height, planes, bpp, bits)
+}
+pub(crate) extern "win64" fn gdi32_create_dib_section(
+    hdc: u64,
+    pbmi: *const u8,
+    usage: u32,
+    ppv_bits: *mut *mut u8,
+    hsection: u64,
+    offset: u32,
+) -> u64 {
+    crate::gdi_bitmap::create_dib_section(hdc, pbmi, usage, ppv_bits, hsection, offset)
 }
 extern "win64" fn gdi32_select_object(_hdc: u64, obj: u64) -> u64 {
     obj
@@ -200,8 +219,6 @@ extern "win64" fn gdi32_describe_pixel_format(
     0
 }
 define_traced_stub!(gdi_stub_stretch_dibits, "gdi32.dll", "StretchDIBits", StubReturnKind::Zero);
-define_traced_stub!(gdi_stub_create_bitmap, "gdi32.dll", "CreateBitmap", StubReturnKind::Zero);
-define_traced_stub!(gdi_stub_create_dib, "gdi32.dll", "CreateDIBSection", StubReturnKind::Zero);
 define_traced_stub!(gdi_stub_create_font_a, "gdi32.dll", "CreateFontA", StubReturnKind::Zero);
 define_traced_stub!(gdi_stub_text_out_a, "gdi32.dll", "TextOutA", StubReturnKind::Zero);
 
@@ -218,8 +235,8 @@ pub fn resolve_gdi32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> 
     };
     let wave3b = match name {
         "ChoosePixelFormat" => Some((gdi32_choose_pixel_format as *const ()).addr()),
-        "CreateBitmap" => Some((gdi_stub_create_bitmap as *const ()).addr()),
-        "CreateDIBSection" => Some((gdi_stub_create_dib as *const ()).addr()),
+        "CreateBitmap" => Some((gdi32_create_bitmap as *const ()).addr()),
+        "CreateDIBSection" => Some((gdi32_create_dib_section as *const ()).addr()),
         "CreateFontA" => Some((gdi_stub_create_font_a as *const ()).addr()),
         "DeleteObject" => Some((gdi32_delete_object as *const ()).addr()),
         "DescribePixelFormat" => Some((gdi32_describe_pixel_format as *const ()).addr()),
