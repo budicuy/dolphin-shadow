@@ -579,17 +579,10 @@ extern "win64" fn advapi32_system_function_036(buf: *mut u8, len: u32) -> u8 {
 // Stubs dingin advapi32 (SCM, CryptoAPI legacy, Token/SID, EventLog)
 define_traced_stub!(adv_stub_adj_tok, "advapi32.dll", "AdjustTokenPrivileges", StubReturnKind::One);
 define_traced_stub!(adv_stub_sid_str, "advapi32.dll", "ConvertSidToStringSidW", StubReturnKind::Win32Error(120));
-define_traced_stub!(adv_stub_crypt_acq_a, "advapi32.dll", "CryptAcquireContextA", StubReturnKind::Win32Error(120));
-define_traced_stub!(adv_stub_crypt_acq_w, "advapi32.dll", "CryptAcquireContextW", StubReturnKind::Win32Error(120));
-define_traced_stub!(adv_stub_crypt_ch, "advapi32.dll", "CryptCreateHash", StubReturnKind::Win32Error(120));
 define_traced_stub!(adv_stub_crypt_dec, "advapi32.dll", "CryptDecrypt", StubReturnKind::Win32Error(120));
 define_traced_stub!(adv_stub_crypt_der, "advapi32.dll", "CryptDeriveKey", StubReturnKind::Win32Error(120));
-define_traced_stub!(adv_stub_crypt_dh, "advapi32.dll", "CryptDestroyHash", StubReturnKind::One);
 define_traced_stub!(adv_stub_crypt_dk, "advapi32.dll", "CryptDestroyKey", StubReturnKind::One);
 define_traced_stub!(adv_stub_crypt_enc, "advapi32.dll", "CryptEncrypt", StubReturnKind::Win32Error(120));
-define_traced_stub!(adv_stub_crypt_ghp, "advapi32.dll", "CryptGetHashParam", StubReturnKind::Win32Error(120));
-define_traced_stub!(adv_stub_crypt_hd, "advapi32.dll", "CryptHashData", StubReturnKind::Win32Error(120));
-define_traced_stub!(adv_stub_crypt_rel, "advapi32.dll", "CryptReleaseContext", StubReturnKind::One);
 define_traced_stub!(adv_stub_crypt_skp, "advapi32.dll", "CryptSetKeyParam", StubReturnKind::Win32Error(120));
 extern "win64" fn advapi32_reg_open_key_w(
     hkey: u64,
@@ -655,11 +648,9 @@ define_traced_stub!(adv_stub_crypt_sign_hw, "advapi32.dll", "CryptSignHashW", St
 define_traced_stub!(adv_stub_dereg_ev, "advapi32.dll", "DeregisterEventSource", StubReturnKind::One);
 define_traced_stub!(adv_stub_hw_prof, "advapi32.dll", "GetCurrentHwProfileA", StubReturnKind::Win32Error(120));
 define_traced_stub!(adv_stub_sid_sub, "advapi32.dll", "GetSidSubAuthority", StubReturnKind::Zero);
-define_traced_stub!(adv_stub_tok_info, "advapi32.dll", "GetTokenInformation", StubReturnKind::Win32Error(120));
 define_traced_stub!(adv_stub_lk_acct_n, "advapi32.dll", "LookupAccountNameW", StubReturnKind::Win32Error(120));
 define_traced_stub!(adv_stub_lk_acct_s, "advapi32.dll", "LookupAccountSidW", StubReturnKind::Win32Error(120));
 define_traced_stub!(adv_stub_lk_priv, "advapi32.dll", "LookupPrivilegeValueW", StubReturnKind::One);
-define_traced_stub!(adv_stub_open_ptok, "advapi32.dll", "OpenProcessToken", StubReturnKind::Win32Error(120));
 define_traced_stub!(adv_stub_open_ttok, "advapi32.dll", "OpenThreadToken", StubReturnKind::Win32Error(1008));
 define_traced_stub!(adv_stub_reg_ev, "advapi32.dll", "RegisterEventSourceW", StubReturnKind::Zero);
 define_traced_stub!(adv_stub_rep_ev, "advapi32.dll", "ReportEventW", StubReturnKind::One);
@@ -690,28 +681,19 @@ pub fn resolve_advapi32_wave3a_symbol(name: &str) -> Option<VirtualAddress> {
         "ControlService" => (crate::scm_device_api::advapi32_control_service as *const ()).addr(),
         "ConvertSidToStringSidW" => (adv_stub_sid_str as *const ()).addr(),
         "CreateServiceW" => (crate::scm_device_api::advapi32_create_service_w as *const ()).addr(),
-        "CryptAcquireContextA" => (adv_stub_crypt_acq_a as *const ()).addr(),
-        "CryptAcquireContextW" => (adv_stub_crypt_acq_w as *const ()).addr(),
-        "CryptCreateHash" => (adv_stub_crypt_ch as *const ()).addr(),
         "CryptDecrypt" => (adv_stub_crypt_dec as *const ()).addr(),
         "CryptDeriveKey" => (adv_stub_crypt_der as *const ()).addr(),
-        "CryptDestroyHash" => (adv_stub_crypt_dh as *const ()).addr(),
         "CryptDestroyKey" => (adv_stub_crypt_dk as *const ()).addr(),
         "CryptEncrypt" => (adv_stub_crypt_enc as *const ()).addr(),
-        "CryptGetHashParam" => (adv_stub_crypt_ghp as *const ()).addr(),
-        "CryptHashData" => (adv_stub_crypt_hd as *const ()).addr(),
-        "CryptReleaseContext" => (adv_stub_crypt_rel as *const ()).addr(),
         "CryptSetKeyParam" => (adv_stub_crypt_skp as *const ()).addr(),
         "DeleteService" => (crate::scm_device_api::advapi32_delete_service as *const ()).addr(),
         "DeregisterEventSource" => (adv_stub_dereg_ev as *const ()).addr(),
         "EnumServicesStatusExW" => (crate::scm_device_api::advapi32_enum_services_status_ex_w as *const ()).addr(),
         "GetCurrentHwProfileA" => (adv_stub_hw_prof as *const ()).addr(),
         "GetSidSubAuthority" => (adv_stub_sid_sub as *const ()).addr(),
-        "GetTokenInformation" => (adv_stub_tok_info as *const ()).addr(),
         "LookupAccountNameW" => (adv_stub_lk_acct_n as *const ()).addr(),
         "LookupAccountSidW" => (adv_stub_lk_acct_s as *const ()).addr(),
         "LookupPrivilegeValueW" => (adv_stub_lk_priv as *const ()).addr(),
-        "OpenProcessToken" => (adv_stub_open_ptok as *const ()).addr(),
         "OpenSCManagerW" => (crate::scm_device_api::advapi32_open_sc_manager_w as *const ()).addr(),
         "OpenServiceW" => (crate::scm_device_api::advapi32_open_service_w as *const ()).addr(),
         "OpenThreadToken" => (adv_stub_open_ttok as *const ()).addr(),
@@ -734,7 +716,12 @@ pub fn resolve_advapi32_wave3a_symbol(name: &str) -> Option<VirtualAddress> {
         "CryptImportKey" => (adv_stub_crypt_imp_key as *const ()).addr(),
         "CryptSetHashParam" => (adv_stub_crypt_set_hp as *const ()).addr(),
         "CryptSignHashW" => (adv_stub_crypt_sign_hw as *const ()).addr(),
-        _ => return crate::os_wave5a::resolve_advapi32_wave5a_symbol(name),
+        _ => {
+            if let Some(va) = crate::token_crypto_wave5c::resolve_token_crypto_wave5c_symbol(name) {
+                return Some(va);
+            }
+            return crate::os_wave5a::resolve_advapi32_wave5a_symbol(name);
+        }
     };
     Some(VirtualAddress::new(u64::try_from(addr).ok()?))
 }

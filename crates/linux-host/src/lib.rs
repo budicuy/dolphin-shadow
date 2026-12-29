@@ -32,6 +32,7 @@ pub mod thread_context;
 pub mod thread_manager;
 pub mod thread_suspend;
 pub mod thin_modules_wave4c;
+pub mod token_crypto_wave5c;
 pub mod traced_stub;
 pub mod trap_thunk;
 pub mod win64_api;

@@ -308,6 +308,12 @@ impl RuntimeState {
         if HandleTable::is_pseudo_console_handle(handle).is_some() {
             return (1, None);
         }
+        if crate::token_crypto_wave5c::is_token_handle(handle.0) {
+            return (
+                i32::from(crate::token_crypto_wave5c::close_token_handle(handle.0)),
+                None,
+            );
+        }
         let Some(entry) = self.handles.remove(handle) else {
             return (0, None);
         };

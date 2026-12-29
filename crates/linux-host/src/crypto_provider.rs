@@ -127,6 +127,23 @@ pub fn set_crypto_provider(provider: Option<&'static dyn CryptoProvider>) {
     *CRYPTO_PROVIDER.lock() = provider;
 }
 
+/// compute_hash_oneshot - Menghitung hash satu kali melalui `CryptoProvider` global aktif.
+///
+/// # Parameters
+/// - `alg`: Algoritma hash (`Sha256`, `Sha384`, `Sha512`, `Sha1`, `Md5`).
+/// - `data`: Data input yang akan di-hash.
+/// - `out`: Buffer output tujuan digest.
+///
+/// # Returns
+/// `Some(written)` bila penyedia terpasang dan sukses, atau `None` bila tidak tersedia/gagal.
+///
+/// # Context
+/// Dipakai oleh `token_crypto_wave5c` agar CryptoAPI legacy memakai backend OpenSSL yang sama.
+pub(crate) fn compute_hash_oneshot(alg: CryptoAlgorithm, data: &[u8], out: &mut [u8]) -> Option<usize> {
+    let provider = (*CRYPTO_PROVIDER.lock())?;
+    provider.hash_oneshot(alg, data, out).ok()
+}
+
 fn read_wide_c_str_utf8(ptr: *const u16) -> Option<SmallVec<[u8; 256]>> {
     if ptr.is_null() {
         return None;
@@ -611,6 +628,9 @@ pub fn resolve_bcrypt_wave4c_symbol(name: &str) -> Option<VirtualAddress> {
 }
 
 #[cfg(test)]
+pub(crate) static CRYPTO_PROVIDER_TEST_LOCK: FutexLock<()> = FutexLock::new(());
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use windows_runtime::unicode::utf8_to_utf16le;
@@ -720,6 +740,7 @@ mod tests {
 
     #[test]
     fn bcrypt_state_machine_validates_handles_buffers_and_delegates_to_provider() {
+        let _crypto_guard = CRYPTO_PROVIDER_TEST_LOCK.lock();
         set_crypto_provider(Some(&MOCK_PROVIDER));
 
         // SAFETY: Signature cocok dengan fungsi `extern "win64"` Win32 BCrypt.
