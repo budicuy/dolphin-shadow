@@ -7,7 +7,10 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
-use linux_host::{signal_win32_event, win64_heap_alloc, win64_heap_free};
+use linux_host::{
+    close_win32_event_handle, dup_win32_event_handle, signal_win32_event, win64_heap_alloc,
+    win64_heap_free,
+};
 use portable_executable::{SymbolLookup, VirtualAddress};
 use windows_runtime::nt_types::{Handle, ModuleHandle};
 
@@ -245,8 +248,11 @@ struct MmDeviceVtbl {
 #[repr(C)]
 struct MmDeviceObj {
     vtbl: *const MmDeviceVtbl,
+    endpoint_vtbl: *const MmEndpointVtbl,
     refs: AtomicU32,
 }
+
+const _: () = assert!(core::mem::offset_of!(MmDeviceObj, endpoint_vtbl) == 8);
 
 #[repr(C)]
 struct MmDeviceCollectionVtbl {
@@ -293,7 +299,6 @@ struct MmEndpointVtbl {
 #[repr(C)]
 struct MmEndpointObj {
     vtbl: *const MmEndpointVtbl,
-    refs: AtomicU32,
 }
 
 #[repr(C)]
@@ -345,6 +350,8 @@ impl Drop for AudioClientObj {
         {
             let _ = handle.join();
         }
+        let prev = self.event_handle.swap(0, Ordering::AcqRel);
+        close_win32_event_handle(prev);
     }
 }
 
@@ -423,6 +430,7 @@ extern "win64" fn enum_default_endpoint(_this: *mut MmDeviceEnumeratorObj, _flow
     }
     let dev = Box::into_raw(Box::new(MmDeviceObj {
         vtbl: &MM_DEVICE_VTBL,
+        endpoint_vtbl: &MM_ENDPOINT_VTBL,
         refs: AtomicU32::new(1),
     }));
     // SAFETY: `out` writable 8 byte.
@@ -509,6 +517,7 @@ extern "win64" fn coll_item(this: *mut MmDeviceCollectionObj, idx: u32, out: *mu
     }
     let dev = Box::into_raw(Box::new(MmDeviceObj {
         vtbl: &MM_DEVICE_VTBL,
+        endpoint_vtbl: &MM_ENDPOINT_VTBL,
         refs: AtomicU32::new(1),
     }));
     // SAFETY: `out` writable 8 byte.
@@ -528,7 +537,7 @@ static MM_DEVICE_COLLECTION_VTBL: MmDeviceCollectionVtbl = MmDeviceCollectionVtb
 fn default_wave_format() -> WaveFormatExtensibleLayout {
     WaveFormatExtensibleLayout {
         w_format_tag: 0xFFFE, // WAVE_FORMAT_EXTENSIBLE
-        n_channels: CHANNELS as u16,
+        n_channels: u16::try_from(CHANNELS).unwrap_or(2),
         n_samples_per_sec: SAMPLE_RATE,
         n_avg_bytes_per_sec: SAMPLE_RATE.saturating_mul(u32::from(BLOCK_ALIGN)),
         n_block_align: BLOCK_ALIGN,
@@ -665,43 +674,39 @@ static PROPERTY_STORE_VTBL: PropertyStoreVtbl = PropertyStoreVtbl {
     commit: ps_commit,
 };
 
-// Endpoint impl
+// Endpoint impl (sub-interface tersemat di `MmDeviceObj` untuk identitas COM sejati)
+unsafe fn ep_to_dev(this: *mut MmEndpointObj) -> *mut MmDeviceObj {
+    // SAFETY: `this` selalu menunjuk field `MmDeviceObj.endpoint_vtbl` pada offset 8 byte.
+    unsafe {
+        this.cast::<u8>()
+            .byte_sub(core::mem::offset_of!(MmDeviceObj, endpoint_vtbl))
+            .cast::<MmDeviceObj>()
+    }
+}
+
 extern "win64" fn ep_qi(this: *mut MmEndpointObj, iid: *const GuidLayout, out: *mut *mut u8) -> u32 {
-    if out.is_null() || iid.is_null() {
+    if this.is_null() {
         return E_POINTER;
     }
-    // SAFETY: `iid` valid 16 byte.
-    let req = unsafe { *iid };
-    if req != IID_IUNKNOWN && req != IID_IMMENDPOINT {
-        // SAFETY: `out` writable 8 byte.
-        unsafe { out.write(core::ptr::null_mut()) };
-        return E_NOINTERFACE;
-    }
-    let _ = ep_add_ref(this);
-    // SAFETY: `out` writable 8 byte.
-    unsafe { out.write(this.cast::<u8>()) };
-    S_OK
+    // SAFETY: `this` menunjuk sub-interface `endpoint_vtbl` milik `MmDeviceObj`.
+    let dev = unsafe { ep_to_dev(this) };
+    dev_qi(dev, iid, out)
 }
 extern "win64" fn ep_add_ref(this: *mut MmEndpointObj) -> u32 {
     if this.is_null() {
         return 0;
     }
-    // SAFETY: `this` valid dari `Box::into_raw`.
-    unsafe { (*this).refs.fetch_add(1, Ordering::AcqRel) + 1 }
+    // SAFETY: `this` menunjuk sub-interface `endpoint_vtbl` milik `MmDeviceObj`.
+    let dev = unsafe { ep_to_dev(this) };
+    dev_add_ref(dev)
 }
 extern "win64" fn ep_release(this: *mut MmEndpointObj) -> u32 {
     if this.is_null() {
         return 0;
     }
-    // SAFETY: `this` valid dari `Box::into_raw`.
-    let prev = unsafe { (*this).refs.fetch_sub(1, Ordering::AcqRel) };
-    if prev == 1 {
-        // SAFETY: Refcount mencapai 0.
-        unsafe { drop(Box::from_raw(this)) };
-        0
-    } else {
-        prev.saturating_sub(1)
-    }
+    // SAFETY: `this` menunjuk sub-interface `endpoint_vtbl` milik `MmDeviceObj`.
+    let dev = unsafe { ep_to_dev(this) };
+    dev_release(dev)
 }
 extern "win64" fn ep_get_data_flow(_this: *mut MmEndpointObj, flow_out: *mut u32) -> u32 {
     if flow_out.is_null() {
@@ -721,18 +726,17 @@ static MM_ENDPOINT_VTBL: MmEndpointVtbl = MmEndpointVtbl {
 
 // Device impl
 extern "win64" fn dev_qi(this: *mut MmDeviceObj, iid: *const GuidLayout, out: *mut *mut u8) -> u32 {
-    if out.is_null() || iid.is_null() {
+    if this.is_null() || out.is_null() || iid.is_null() {
         return E_POINTER;
     }
     // SAFETY: `iid` valid 16 byte.
     let req = unsafe { *iid };
     if req == IID_IMMENDPOINT {
-        let ep = Box::into_raw(Box::new(MmEndpointObj {
-            vtbl: &MM_ENDPOINT_VTBL,
-            refs: AtomicU32::new(1),
-        }));
+        let _ = dev_add_ref(this);
+        // SAFETY: `this` valid non-null; kembalikan pointer sub-interface `endpoint_vtbl` berbagi `refs`.
+        let ep_ptr = unsafe { core::ptr::addr_of_mut!((*this).endpoint_vtbl).cast::<u8>() };
         // SAFETY: `out` writable 8 byte.
-        unsafe { out.write(ep.cast::<u8>()) };
+        unsafe { out.write(ep_ptr) };
         return S_OK;
     }
     if req != IID_IUNKNOWN && req != IID_IMMDEVICE {
@@ -927,18 +931,7 @@ extern "win64" fn ac_get_mix_format(_this: *mut AudioClientObj, out: *mut *mut u
     if ptr.is_null() {
         return E_POINTER;
     }
-    let fmt = WaveFormatExtensibleLayout {
-        w_format_tag: 0xFFFE, // WAVE_FORMAT_EXTENSIBLE
-        n_channels: CHANNELS as u16,
-        n_samples_per_sec: SAMPLE_RATE,
-        n_avg_bytes_per_sec: SAMPLE_RATE.saturating_mul(u32::from(BLOCK_ALIGN)),
-        n_block_align: BLOCK_ALIGN,
-        w_bits_per_sample: BITS_PER_SAMPLE,
-        cb_size: 22,
-        w_valid_bits_per_sample: BITS_PER_SAMPLE,
-        dw_channel_mask: 0x3,
-        sub_format: KSDATAFORMAT_SUBTYPE_IEEE_FLOAT,
-    };
+    let fmt = default_wave_format();
     // SAFETY: `ptr` dialokasikan sepanjang 40 byte dan `out` writable 8 byte.
     unsafe {
         ptr.cast::<WaveFormatExtensibleLayout>().write_unaligned(fmt);
@@ -1008,8 +1001,16 @@ extern "win64" fn ac_set_event_handle(this: *mut AudioClientObj, event: u64) -> 
     if this.is_null() {
         return E_POINTER;
     }
+    // Duplikasi handle event Win32 menjadi handle independen agar penutupan handle sumber
+    // oleh guest tidak menyebabkan sinyal keliru pada handle lain akibat reuse nomor handle.
+    let owned_dup = if event != 0 {
+        dup_win32_event_handle(event).unwrap_or(0)
+    } else {
+        0
+    };
     // SAFETY: `this` valid non-null.
-    unsafe { (*this).event_handle.store(event, Ordering::Release) };
+    let prev = unsafe { (*this).event_handle.swap(owned_dup, Ordering::AcqRel) };
+    close_win32_event_handle(prev);
     S_OK
 }
 extern "win64" fn ac_is_offload_capable(_this: *mut AudioClientObj, _category: u32, capable_out: *mut i32) -> u32 {
@@ -1802,14 +1803,28 @@ mod tests {
             assert_eq!(cnt, 0);
             assert_eq!(((*(*cap_coll).vtbl).release)(cap_coll), 0);
 
-            // 2. IMMEndpoint via QueryInterface -> eRender (0).
+            // 2. IMMEndpoint via QueryInterface -> eRender (0) + identitas COM IUnknown/IMMDevice utuh.
             let mut ep_raw: *mut u8 = core::ptr::null_mut();
             assert_eq!(((*(*dev).vtbl).query_interface)(dev, &IID_IMMENDPOINT, &mut ep_raw), S_OK);
             let ep = ep_raw.cast::<MmEndpointObj>();
             let mut flow = 99u32;
             assert_eq!(((*(*ep).vtbl).get_data_flow)(ep, &mut flow), S_OK);
             assert_eq!(flow, 0);
-            assert_eq!(((*(*ep).vtbl).release)(ep), 0);
+            // QueryInterface balik dari IMMEndpoint -> IMMDevice dan IUnknown wajib mengembalikan
+            // pointer identitas yang sama persis dengan `dev`.
+            let mut dev_back: *mut u8 = core::ptr::null_mut();
+            assert_eq!(((*(*ep).vtbl).query_interface)(ep, &IID_IMMDEVICE, &mut dev_back), S_OK);
+            assert_eq!(dev_back, dev.cast::<u8>());
+            let mut unk_from_ep: *mut u8 = core::ptr::null_mut();
+            let mut unk_from_dev: *mut u8 = core::ptr::null_mut();
+            assert_eq!(((*(*ep).vtbl).query_interface)(ep, &IID_IUNKNOWN, &mut unk_from_ep), S_OK);
+            assert_eq!(((*(*dev).vtbl).query_interface)(dev, &IID_IUNKNOWN, &mut unk_from_dev), S_OK);
+            assert_eq!(unk_from_ep, unk_from_dev);
+            assert_eq!(unk_from_ep, dev.cast::<u8>());
+            let _ = ((*(*dev).vtbl).release)(dev);
+            let _ = ((*(*dev).vtbl).release)(dev);
+            let _ = ((*(*dev).vtbl).release)(dev);
+            assert_eq!(((*(*ep).vtbl).release)(ep), 1);
 
             // 3. IPropertyStore -> PKEY_Device_FriendlyName (VT_LPWSTR=31) & PKEY_AudioEngine_DeviceFormat (VT_BLOB=65).
             let mut ps_raw: *mut u8 = core::ptr::null_mut();

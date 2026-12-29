@@ -343,6 +343,7 @@ struct User32State {
     active_hwnd: u64,
     focus_hwnd: u64,
     capture_hwnd: u64,
+    message_only_hwnds: Vec<u64>,
 }
 
 impl User32State {
@@ -363,6 +364,7 @@ impl User32State {
             active_hwnd: 0,
             focus_hwnd: 0,
             capture_hwnd: 0,
+            message_only_hwnds: Vec::new(),
         }
     }
 
@@ -570,19 +572,24 @@ extern "win64" fn user32_create_window_ex_w(
                 bottom: h,
             };
             if skip_wayland {
-                guard
-                    .registry
-                    .create_window(
-                        &class_name,
-                        &title,
-                        style,
-                        ex_style,
-                        win_rect,
-                        client_rect,
-                        instance,
-                        0,
-                    )
-                    .map(|hwnd| (hwnd.0, wnd_proc))
+                let created = guard.registry.create_window(
+                    &class_name,
+                    &title,
+                    style,
+                    ex_style,
+                    win_rect,
+                    client_rect,
+                    instance,
+                    0,
+                );
+                if let Some(hwnd) = created {
+                    if is_message_only {
+                        guard.message_only_hwnds.push(hwnd.0);
+                    }
+                    Some((hwnd.0, wnd_proc))
+                } else {
+                    None
+                }
             } else {
                 let wl_result = ensure_wayland(&mut guard)
                     .and_then(|conn| conn.create_window(&title_utf8, w, h));
@@ -708,6 +715,7 @@ extern "win64" fn user32_destroy_window(hwnd: u64) -> i32 {
     if guard.capture_hwnd == hwnd {
         guard.capture_hwnd = 0;
     }
+    guard.message_only_hwnds.retain(|&h| h != hwnd);
     linux_host::trace_named_call("user32.dll", "DestroyWindow", 1);
     1
 }
@@ -861,9 +869,14 @@ extern "win64" fn user32_get_monitor_info_w(
         right: w,
         bottom: h,
     };
-    // SAFETY: Pemanggil menjamin `info_out` non-null dan writable minimal `cb_size >= 40` byte.
+    // SAFETY: Pemanggil menjamin `info_out` non-null dan readable minimal 4 byte `cb_size`.
+    let cb_size = unsafe { (*info_out).cb_size };
+    if cb_size < 40 {
+        linux_host::trace_named_call("user32.dll", "GetMonitorInfoW", 0);
+        return 0;
+    }
+    // SAFETY: `cb_size >= 40` diverifikasi sebelum menulis `MonitorInfoLayout` (40 byte).
     unsafe {
-        let cb_size = (*info_out).cb_size;
         let info = &mut *info_out;
         info.rc_monitor = rect;
         info.rc_work = rect;
@@ -1834,6 +1847,7 @@ extern "win64" fn user32_pt_in_rect(rect: *const RectLayout, pt: PointLayout) ->
 extern "win64" fn user32_show_window(hwnd: u64, cmd: i32) -> i32 {
     let info = {
         let mut g = state_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let is_msg_only = g.message_only_hwnds.contains(&hwnd);
         let rec_info = g.registry.get(WindowHandle(hwnd)).map(|r| {
             (
                 r.window_proc,
@@ -1841,7 +1855,7 @@ extern "win64" fn user32_show_window(hwnd: u64, cmd: i32) -> i32 {
                 r.client_rect.bottom.saturating_sub(r.client_rect.top),
             )
         });
-        if rec_info.is_some() && cmd != 0 {
+        if rec_info.is_some() && cmd != 0 && !is_msg_only {
             g.active_hwnd = hwnd;
             g.focus_hwnd = hwnd;
         }
@@ -1946,9 +1960,13 @@ extern "win64" fn user32_get_monitor_info_a(monitor: u64, info: *mut MonitorInfo
         right: w,
         bottom: h,
     };
-    // SAFETY: `info` writable minimal `cb_size >= 40` byte.
+    // SAFETY: `info` non-null readable minimal 4 byte `cb_size`.
+    let cb_size = unsafe { (*info).cb_size };
+    if cb_size < 40 {
+        return 0;
+    }
+    // SAFETY: `cb_size >= 40` diverifikasi sebelum menulis `MonitorInfoLayout` (40 byte).
     unsafe {
-        let cb_size = (*info).cb_size;
         (*info).rc_monitor = rect;
         (*info).rc_work = rect;
         (*info).dw_flags = MONITORINFOF_PRIMARY;
@@ -1973,6 +1991,11 @@ pub(crate) extern "win64" fn user32_enum_display_devices_a(
     if dev_num != 0 || display_device.is_null() {
         return 0;
     }
+    // SAFETY: `display_device` non-null readable minimal 4 byte field `cb`.
+    let cb = unsafe { (*display_device).cb };
+    if cb < 424 {
+        return 0;
+    }
     let (name, desc, flags): (&[u8], &[u8], u32) = if device_name.is_null() {
         (
             b"\\\\.\\DISPLAY1",
@@ -1980,17 +2003,30 @@ pub(crate) extern "win64" fn user32_enum_display_devices_a(
             DISPLAY_DEVICE_ACTIVE | DISPLAY_DEVICE_PRIMARY_DEVICE,
         )
     } else {
+        let mut req_buf = [0u8; 32];
+        let mut req_len = 0usize;
+        while req_len < req_buf.len() {
+            // SAFETY: `device_name` adalah string ASCII NUL-terminated.
+            let b = unsafe { device_name.add(req_len).read() };
+            if b == 0 {
+                break;
+            }
+            req_buf[req_len] = b;
+            req_len += 1;
+        }
+        if !req_buf[..req_len].eq_ignore_ascii_case(b"\\\\.\\DISPLAY1") {
+            return 0;
+        }
         (
             b"\\\\.\\DISPLAY1\\Monitor0",
             b"Generic PnP Monitor",
             DISPLAY_DEVICE_ACTIVE,
         )
     };
-    // SAFETY: `display_device` diverifikasi non-null dan menunjuk `DISPLAY_DEVICEA` 424 byte.
+    // SAFETY: `cb >= 424` diverifikasi sebelum menulis `DISPLAY_DEVICEA` 424 byte.
     unsafe {
-        let cb = (*display_device).cb;
         let mut out = DisplayDeviceALayout {
-            cb: if cb != 0 { cb } else { 424 },
+            cb,
             state_flags: flags,
             ..DisplayDeviceALayout::default()
         };
@@ -2013,6 +2049,11 @@ pub(crate) extern "win64" fn user32_enum_display_devices_w(
     if dev_num != 0 || display_device.is_null() {
         return 0;
     }
+    // SAFETY: `display_device` non-null readable minimal 4 byte field `cb`.
+    let cb = unsafe { (*display_device).cb };
+    if cb < 840 {
+        return 0;
+    }
     let (name, desc, flags): (&str, &str, u32) = if device_name.is_null() {
         (
             r"\\.\DISPLAY1",
@@ -2020,17 +2061,36 @@ pub(crate) extern "win64" fn user32_enum_display_devices_w(
             DISPLAY_DEVICE_ACTIVE | DISPLAY_DEVICE_PRIMARY_DEVICE,
         )
     } else {
+        let mut req_units = [0u16; 32];
+        let mut req_len = 0usize;
+        while req_len < req_units.len() {
+            // SAFETY: `device_name` adalah string UTF-16LE NUL-terminated.
+            let u = unsafe { device_name.add(req_len).read_unaligned() };
+            if u == 0 {
+                break;
+            }
+            req_units[req_len] = u;
+            req_len += 1;
+        }
+        let expected = b"\\\\.\\DISPLAY1";
+        let matches_primary = req_len == expected.len()
+            && req_units[..req_len]
+                .iter()
+                .zip(expected.iter())
+                .all(|(&u, &e)| u <= 0x7F && u8::try_from(u).is_ok_and(|b| b.eq_ignore_ascii_case(&e)));
+        if !matches_primary {
+            return 0;
+        }
         (
             r"\\.\DISPLAY1\Monitor0",
             "Generic PnP Monitor",
             DISPLAY_DEVICE_ACTIVE,
         )
     };
-    // SAFETY: `display_device` diverifikasi non-null dan menunjuk `DISPLAY_DEVICEW` 840 byte.
+    // SAFETY: `cb >= 840` diverifikasi sebelum menulis `DISPLAY_DEVICEW` 840 byte.
     unsafe {
-        let cb = (*display_device).cb;
         let mut out = DisplayDeviceWLayout {
-            cb: if cb != 0 { cb } else { 840 },
+            cb,
             state_flags: flags,
             ..DisplayDeviceWLayout::default()
         };
@@ -3354,6 +3414,42 @@ mod tests {
         );
         assert_ne!(msg_only_hwnd, 0);
         assert_eq!(user32_get_foreground_window(), hidden_hwnd);
+        // ShowWindow pada message-only window juga tidak boleh mencuri foreground window.
+        assert_eq!(user32_show_window(msg_only_hwnd, 5), 1);
+        assert_eq!(user32_get_foreground_window(), hidden_hwnd);
+
+        // Validasi batas ukuran `cb_size`/`cb` & nama perangkat tidak dikenal pada Monitor/Display API.
+        let mut short_mi = MonitorInfoLayout {
+            cb_size: 20,
+            ..Default::default()
+        };
+        assert_eq!(user32_get_monitor_info_w(PRIMARY_MONITOR_HANDLE, &mut short_mi), 0);
+        assert_eq!(user32_get_monitor_info_a(PRIMARY_MONITOR_HANDLE, &mut short_mi), 0);
+        let mut short_dda = DisplayDeviceALayout {
+            cb: 100,
+            ..Default::default()
+        };
+        assert_eq!(user32_enum_display_devices_a(core::ptr::null(), 0, &mut short_dda, 0), 0);
+        let mut ok_dda = DisplayDeviceALayout {
+            cb: 424,
+            ..Default::default()
+        };
+        assert_eq!(
+            user32_enum_display_devices_a(c"\\\\.\\DISPLAY99".as_ptr().cast::<u8>(), 0, &mut ok_dda, 0),
+            0
+        );
+        let mut short_ddw = DisplayDeviceWLayout {
+            cb: 100,
+            ..Default::default()
+        };
+        assert_eq!(user32_enum_display_devices_w(core::ptr::null(), 0, &mut short_ddw, 0), 0);
+        let bad_disp_w: Vec<u16> = "\\\\.\\DISPLAY99\0".encode_utf16().collect();
+        let mut ok_ddw = DisplayDeviceWLayout {
+            cb: 840,
+            ..Default::default()
+        };
+        assert_eq!(user32_enum_display_devices_w(bad_disp_w.as_ptr(), 0, &mut ok_ddw, 0), 0);
+
         assert_eq!(user32_destroy_window(msg_only_hwnd), 1);
         assert_eq!(user32_destroy_window(hidden_hwnd), 1);
     }
