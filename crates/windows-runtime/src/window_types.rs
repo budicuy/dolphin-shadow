@@ -55,12 +55,18 @@ pub const WM_LBUTTONUP: u32 = 0x0202;
 pub const WM_RBUTTONDOWN: u32 = 0x0204;
 /// Pesan klik kanan lepas (`WM_RBUTTONUP`).
 pub const WM_RBUTTONUP: u32 = 0x0205;
-/// Pesan gulir roda mouse (`WM_MOUSEWHEEL`).
+/// Pesan gulir roda mouse vertikal (`WM_MOUSEWHEEL`).
 pub const WM_MOUSEWHEEL: u32 = 0x020A;
+/// Pesan gulir roda mouse horizontal (`WM_MOUSEHWHEEL`).
+pub const WM_MOUSEHWHEEL: u32 = 0x020E;
 /// Pesan input mentah (`WM_INPUT`).
 pub const WM_INPUT: u32 = 0x00FF;
 /// Tipe perangkat raw input mouse (`RIM_TYPEMOUSE`).
 pub const RIM_TYPEMOUSE: u32 = 0;
+/// Tipe perangkat raw input keyboard (`RIM_TYPEKEYBOARD`).
+pub const RIM_TYPEKEYBOARD: u32 = 1;
+/// Tipe perangkat raw input HID (`RIM_TYPEHID`).
+pub const RIM_TYPEHID: u32 = 2;
 /// Flag perpindahan mouse relatif pada `RAWMOUSE.usFlags` (`MOUSE_MOVE_RELATIVE`).
 pub const MOUSE_MOVE_RELATIVE: u16 = 0x0000;
 
@@ -180,6 +186,23 @@ impl MessageQueue {
 
     /// push - Menambahkan satu pesan ke ekor antrean.
     pub fn push(&mut self, msg: MsgLayout) {
+        self.items.push(msg);
+    }
+
+    /// push_or_coalesce_mousemove - Menggabungkan `WM_MOUSEMOVE` di ekor bila `(hwnd, w_param)` identik
+    /// tanpa pernah melompati batas pesan non-motion (seperti `WM_*BUTTONDOWN`/`WM_*BUTTONUP`).
+    pub fn push_or_coalesce_mousemove(&mut self, msg: MsgLayout) {
+        if msg.message == WM_MOUSEMOVE
+            && let Some(last) = self.items.last_mut()
+            && last.message == WM_MOUSEMOVE
+            && last.hwnd == msg.hwnd
+            && last.w_param == msg.w_param
+        {
+            last.l_param = msg.l_param;
+            last.time = msg.time;
+            last.pt = msg.pt;
+            return;
+        }
         self.items.push(msg);
     }
 
@@ -966,5 +989,59 @@ mod tests {
             time_ms: 2,
         });
         assert_eq!(sat.drain_accumulated(), Some((i32::MAX, i32::MIN)));
+    }
+
+    #[test]
+    fn window_types_coalesce_mousemove_merges_same_wparam_only_and_respects_button_boundary() {
+        let mut q = MessageQueue::new();
+        let m1 = MsgLayout {
+            hwnd: 1,
+            message: WM_MOUSEMOVE,
+            w_param: 1,
+            l_param: 10,
+            time: 1,
+            pt: PointLayout { x: 10, y: 0 },
+            padding0: 0,
+            padding1: 0,
+        };
+        let m2 = MsgLayout {
+            hwnd: 1,
+            message: WM_MOUSEMOVE,
+            w_param: 1,
+            l_param: 20,
+            time: 2,
+            pt: PointLayout { x: 20, y: 0 },
+            padding0: 0,
+            padding1: 0,
+        };
+        q.push_or_coalesce_mousemove(m1);
+        q.push_or_coalesce_mousemove(m2);
+        assert_eq!(q.len(), 1);
+        let btn_up = MsgLayout {
+            hwnd: 1,
+            message: WM_LBUTTONUP,
+            w_param: 0,
+            l_param: 20,
+            time: 3,
+            pt: PointLayout { x: 20, y: 0 },
+            padding0: 0,
+            padding1: 0,
+        };
+        q.push(btn_up);
+        let m3 = MsgLayout {
+            hwnd: 1,
+            message: WM_MOUSEMOVE,
+            w_param: 0,
+            l_param: 30,
+            time: 4,
+            pt: PointLayout { x: 30, y: 0 },
+            padding0: 0,
+            padding1: 0,
+        };
+        q.push_or_coalesce_mousemove(m3);
+        assert_eq!(q.len(), 3);
+        assert_eq!(q.peek(0, 0, 0, PM_REMOVE).map(|m| m.pt.x), Some(20));
+        assert_eq!(q.peek(0, 0, 0, PM_REMOVE).map(|m| m.message), Some(WM_LBUTTONUP));
+        assert_eq!(q.peek(0, 0, 0, PM_REMOVE).map(|m| m.pt.x), Some(30));
     }
 }

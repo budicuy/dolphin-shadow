@@ -10,6 +10,7 @@ pub mod crypto_types;
 pub mod device_namespace;
 pub mod diagnostics;
 pub mod handle_table;
+pub mod input_fabric;
 pub mod iocp_types;
 pub mod module_table;
 pub mod net_types;
@@ -101,13 +102,18 @@ pub use virtual_memory::{
     MEM_PRIVATE, MemoryBasicInformation, RegionEntry, VIRTUAL_PAGE_SIZE, VirtualMemoryError,
     VirtualMemoryTracker,
 };
+pub use input_fabric::{
+    FractionalAccumulator, PointerConstraintMode, PointerLockReason, PointerModeMachine,
+    RawInputRegFlags, ScrollAxisInput, resolve_scroll_delta_120,
+};
 pub use window_types::{
     GWL_EXSTYLE, GWL_STYLE, GWLP_HINSTANCE, GWLP_ID, GWLP_USERDATA, GWLP_WNDPROC, KeyStateTable,
     MOUSE_MOVE_RELATIVE, MessageQueue, MsgLayout, PM_NOREMOVE, PM_REMOVE, PointLayout,
-    RIM_TYPEMOUSE, RawMouseEvent, RawMouseQueue, RectLayout, WM_CHAR, WM_CLOSE, WM_DESTROY,
-    WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_NULL, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WS_BORDER, WS_CAPTION, WS_DLGFRAME, WS_POPUP,
-    WS_THICKFRAME, WindowClassRecord, WindowHandle, WindowRecord, WindowRegistry,
+    RIM_TYPEHID, RIM_TYPEKEYBOARD, RIM_TYPEMOUSE, RawMouseEvent, RawMouseQueue, RectLayout,
+    WM_CHAR, WM_CLOSE, WM_DESTROY, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NULL, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WS_BORDER, WS_CAPTION, WS_DLGFRAME, WS_POPUP, WS_THICKFRAME, WindowClassRecord, WindowHandle,
+    WindowRecord, WindowRegistry,
 };
 pub use xinput_types::{
     AxisPolarity, BATTERY_LEVEL_FULL, BATTERY_TYPE_WIRED, ERROR_DEVICE_NOT_CONNECTED, ERROR_EMPTY,
