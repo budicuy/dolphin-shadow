@@ -634,6 +634,27 @@ pub fn sys_fstat_size(fd: FileDescriptor) -> Result<u64, Errno> {
     u64::try_from(stat.st_size).map_err(|_| Errno::EINVAL)
 }
 
+/// sys_fstat_info - Mengambil metadata lengkap `StatLayout` (144 byte) dari file descriptor aktif.
+///
+/// # Parameters
+/// - `fd`: File descriptor Linux yang valid.
+///
+/// # Returns
+/// `StatLayout` berisi ukuran, mode, dan timestamp berkas.
+pub fn sys_fstat_info(fd: FileDescriptor) -> Result<StatLayout, Errno> {
+    let mut stat = StatLayout::default();
+    // SAFETY: `stat` berukuran tepat 144 byte sesuai ABI `struct stat` Linux x86-64.
+    let raw = unsafe {
+        syscall2(
+            SYS_FSTAT,
+            usize::from_ne_bytes(i64::from(fd.as_raw()).to_ne_bytes()),
+            core::ptr::from_mut(&mut stat).addr(),
+        )
+    };
+    decode_result(raw)?;
+    Ok(stat)
+}
+
 /// sys_mmap - Memetakan region memori virtual anonim atau berbasis berkas.
 ///
 /// # Parameters

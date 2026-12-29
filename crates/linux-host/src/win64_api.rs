@@ -22,7 +22,9 @@ use windows_runtime::symbol_registry::{SymbolId, SymbolRegistry};
 use windows_runtime::trace_filter::TraceFilter;
 use windows_runtime::unicode::{utf8_to_utf16le, utf16le_to_utf8};
 use windows_runtime::unwind::{
-    CONTEXT_FULL, MAX_UNWIND_CHAIN_DEPTH, X64Context, parse_unwind_header, unwind_frame_at_offset,
+    CONTEXT_FULL, DispatcherContext, MAX_UNWIND_CHAIN_DEPTH, UNW_FLAG_EHANDLER, UNW_FLAG_UHANDLER,
+    UnwindHandlerKind, X64Context, parse_unwind_handler, parse_unwind_header,
+    unwind_frame_at_offset,
 };
 use windows_runtime::virtual_memory::{MemoryBasicInformation, VirtualMemoryTracker};
 
@@ -329,6 +331,7 @@ impl RuntimeState {
                 crate::kernel32_wave3a::release_file_mapping(mid.0);
                 (1, None)
             }
+            HandleEntry::VirtualDevice(_) => (1, None),
         }
     }
 }
@@ -360,7 +363,7 @@ impl Drop for RuntimeState {
                 HandleEntry::FileMapping(mid) => {
                     crate::kernel32_wave3a::release_file_mapping(mid.0);
                 }
-                HandleEntry::ConsoleStream(_) => {}
+                HandleEntry::ConsoleStream(_) | HandleEntry::VirtualDevice(_) => {}
             }
         }
         // Tunggu seluruh worker keluar sebelum melepas referensi handle, stack, dan mapped PE code!
@@ -676,6 +679,18 @@ fn writable_fd(state: &RuntimeState, handle: Handle) -> Option<FileDescriptor> {
         }
         _ => None,
     }
+}
+
+pub(crate) fn file_fd_for_handle(handle: Handle) -> Option<FileDescriptor> {
+    with_runtime(|state| match state.handles.get(handle)? {
+        HandleEntry::File(raw_fd) => Some(FileDescriptor::from_raw(raw_fd.0)),
+        _ => None,
+    })
+    .flatten()
+}
+
+pub(crate) fn module_info_for_handle_active(handle: ModuleHandle) -> Option<(u64, u32, u64)> {
+    with_runtime(|state| state.module_loader.module_info_for_handle(handle)).flatten()
 }
 
 fn readable_fd(state: &RuntimeState, handle: Handle) -> Option<FileDescriptor> {
@@ -1542,7 +1557,8 @@ fn resolve_waitable_ntsync(state: &RuntimeState, handle: Handle) -> Option<NtSyn
         HandleEntry::ConsoleStream(_)
         | HandleEntry::File(_)
         | HandleEntry::FindSearch(_)
-        | HandleEntry::FileMapping(_) => None,
+        | HandleEntry::FileMapping(_)
+        | HandleEntry::VirtualDevice(_) => None,
     }
 }
 
@@ -2787,7 +2803,8 @@ fn duplicate_handle_inner(state: &mut RuntimeState, source: Handle) -> Option<Ha
         }
         HandleEntry::ChildProcess(_)
         | HandleEntry::FindSearch(_)
-        | HandleEntry::FileMapping(_) => return None,
+        | HandleEntry::FileMapping(_)
+        | HandleEntry::VirtualDevice(_) => return None,
     };
     state.handles.insert(duplicated)
 }
@@ -3237,8 +3254,31 @@ fn read_guest_stack_u64(address: u64) -> Option<u64> {
     read_guest_stack_u64_in_bounds(address, stack_limit, stack_base)
 }
 
+const EXCEPTION_UNWINDING: u32 = 0x0000_0002;
+const EXCEPTION_TARGET_UNWIND: u32 = 0x0000_0020;
+const EXCEPTION_DISPOSITION_CONTINUE_EXECUTION: u32 = 0;
+const STATUS_UNWIND: u32 = 0xC000_0027;
+const MAX_SEH_WALK_FRAMES: usize = 512;
+
+type LanguageHandlerFn = extern "win64" fn(
+    *mut ExceptionRecord,
+    u64,
+    *mut X64Context,
+    *mut DispatcherContext,
+) -> u32;
+
+fn handler_kind_matches(kind: UnwindHandlerKind, handler_type: u32) -> bool {
+    let want_e = (handler_type & u32::from(UNW_FLAG_EHANDLER)) != 0;
+    let want_u = (handler_type & u32::from(UNW_FLAG_UHANDLER)) != 0;
+    match kind {
+        UnwindHandlerKind::Both => want_e || want_u,
+        UnwindHandlerKind::ExceptionOnly => want_e,
+        UnwindHandlerKind::UnwindOnly => want_u,
+    }
+}
+
 extern "win64" fn win64_rtl_virtual_unwind(
-    _handler_type: u32,
+    handler_type: u32,
     image_base: u64,
     control_pc: u64,
     function_entry: *const RuntimeFunction,
@@ -3257,10 +3297,12 @@ extern "win64" fn win64_rtl_virtual_unwind(
     }
     // SAFETY: `function_entry` sudah dicek non-null dan menunjuk `RUNTIME_FUNCTION` valid.
     let mut current_rf = unsafe { core::ptr::read_unaligned(function_entry) };
-    // SAFETY: `context_record` sudah dicek non-null dan menunjuk `X64ContextSubset` eksklusif.
+    // SAFETY: `context_record` sudah dicek non-null dan menunjuk `X64Context` eksklusif.
     let context = unsafe { &mut *context_record };
     let saved_context = *context;
     let mut final_establisher: Option<u64> = None;
+    let mut matched_handler: u64 = 0;
+    let mut matched_handler_data: u64 = 0;
     let mut reached_terminal = false;
 
     for depth in 0..MAX_UNWIND_CHAIN_DEPTH {
@@ -3275,6 +3317,19 @@ extern "win64" fn win64_rtl_virtual_unwind(
         };
         // SAFETY: `ptr..ptr+len` berada di dalam section readable modul yang sudah dipetakan.
         let unwind_bytes = unsafe { core::slice::from_raw_parts(ptr.as_ptr(), len) };
+        if depth == 0
+            && let Ok(Some(handler_info)) = parse_unwind_handler(unwind_bytes)
+            && handler_kind_matches(handler_info.kind, handler_type)
+            && let Some(h_va) = image_base.checked_add(u64::from(handler_info.handler_rva.as_u32()))
+        {
+            let data_off_u64 = u64::try_from(handler_info.handler_data_offset).unwrap_or(0);
+            let data_va = image_base
+                .checked_add(u64::from(current_rf.unwind_data.as_u32()))
+                .and_then(|info_va| info_va.checked_add(data_off_u64))
+                .unwrap_or(0);
+            matched_handler = h_va;
+            matched_handler_data = data_va;
+        }
         let prolog_offset = if depth == 0 {
             let fn_start = image_base.checked_add(u64::from(current_rf.begin_address.as_u32()));
             match (fn_start, parse_unwind_header(unwind_bytes)) {
@@ -3313,10 +3368,14 @@ extern "win64" fn win64_rtl_virtual_unwind(
             // SAFETY: Pemanggil Win64 menjamin `establisher_frame` writable bila non-null.
             unsafe { establisher_frame.write(0) };
         }
+        matched_handler = 0;
+    } else if matched_handler != 0 && !handler_data.is_null() {
+        // SAFETY: Pemanggil Win64 menjamin `handler_data` writable bila non-null.
+        unsafe { handler_data.write(matched_handler_data) };
     }
 
-    trace_named_call("kernel32.dll", "RtlVirtualUnwind", 0);
-    0
+    trace_named_call("kernel32.dll", "RtlVirtualUnwind", matched_handler);
+    matched_handler
 }
 
 #[unsafe(naked)]
@@ -3404,10 +3463,10 @@ unsafe extern "win64" fn restore_and_jump_x64_context(context_record: *const X64
 extern "win64" fn win64_rtl_unwind_ex(
     target_frame: u64,
     target_ip: u64,
-    _exception_record: *const ExceptionRecord,
+    exception_record: *const ExceptionRecord,
     return_value: u64,
     original_context: *mut X64Context,
-    _history_table: *mut u8,
+    history_table: *mut u8,
 ) {
     let mut local_ctx = X64Context::default();
     let ctx = if original_context.is_null() {
@@ -3417,13 +3476,30 @@ extern "win64" fn win64_rtl_unwind_ex(
         // SAFETY: Pemanggil Win64 menjamin `original_context` valid 1232 byte.
         unsafe { &mut *original_context }
     };
+    let mut unwind_record = if exception_record.is_null() {
+        ExceptionRecord {
+            exception_code: STATUS_UNWIND,
+            exception_flags: EXCEPTION_UNWINDING,
+            exception_record: 0,
+            exception_address: target_ip,
+            number_parameters: 0,
+            padding0: 0,
+            exception_information: [0; EXCEPTION_MAXIMUM_PARAMETERS],
+        }
+    } else {
+        // SAFETY: Pemanggil Win64 menjamin `exception_record` valid dibaca.
+        let mut copy = unsafe { *exception_record };
+        copy.exception_flags |= EXCEPTION_UNWINDING;
+        copy
+    };
 
-    for _ in 0..64usize {
+    for _ in 0..MAX_SEH_WALK_FRAMES {
         let mut image_base = 0u64;
+        let control_pc = ctx.rip;
         let fn_entry = win64_rtl_lookup_function_entry(
-            ctx.rip,
+            control_pc,
             core::ptr::from_mut(&mut image_base),
-            core::ptr::null_mut(),
+            history_table,
         );
         if fn_entry.is_null() {
             break;
@@ -3431,22 +3507,52 @@ extern "win64" fn win64_rtl_unwind_ex(
         let prev_ctx = *ctx;
         let mut handler_data = 0u64;
         let mut establisher = 0u64;
-        let _ = win64_rtl_virtual_unwind(
-            0,
+        let handler_addr = win64_rtl_virtual_unwind(
+            u32::from(UNW_FLAG_UHANDLER),
             image_base,
-            ctx.rip,
+            control_pc,
             fn_entry,
             core::ptr::from_mut(ctx),
             core::ptr::from_mut(&mut handler_data),
             core::ptr::from_mut(&mut establisher),
             core::ptr::null_mut(),
         );
-        // Hentikan segera jika unwind gagal / tidak membuat progres.
-        if ctx.rip == prev_ctx.rip && ctx.rsp == prev_ctx.rsp {
+        let at_target = target_frame != 0 && establisher >= target_frame;
+        if handler_addr != 0 {
+            if at_target {
+                unwind_record.exception_flags |= EXCEPTION_TARGET_UNWIND;
+            }
+            let mut dispatch_ctx = DispatcherContext {
+                control_pc,
+                image_base,
+                function_entry: u64::try_from(fn_entry.addr()).unwrap_or(0),
+                establisher_frame: establisher,
+                target_ip,
+                context_record: u64::try_from(core::ptr::from_mut(ctx).addr()).unwrap_or(0),
+                language_handler: handler_addr,
+                handler_data,
+                history_table: u64::try_from(history_table.addr()).unwrap_or(0),
+                scope_index: 0,
+                fill0: 0,
+            };
+            let h_ptr = core::ptr::with_exposed_provenance::<()>(
+                usize::try_from(handler_addr).unwrap_or(0),
+            );
+            // SAFETY: `handler_addr` berasal dari `.pdata` `UNW_FLAG_UHANDLER` modul terpetakan.
+            let handler: LanguageHandlerFn = unsafe { core::mem::transmute(h_ptr) };
+            let _ = handler(
+                core::ptr::from_mut(&mut unwind_record),
+                establisher,
+                core::ptr::from_mut(ctx),
+                core::ptr::from_mut(&mut dispatch_ctx),
+            );
+        }
+        if at_target {
+            *ctx = prev_ctx;
             break;
         }
-        if target_frame != 0 && establisher >= target_frame {
-            *ctx = prev_ctx;
+        // Hentikan segera jika unwind gagal / tidak membuat progres.
+        if ctx.rip == prev_ctx.rip && ctx.rsp == prev_ctx.rsp {
             break;
         }
     }
@@ -3531,19 +3637,85 @@ extern "win64" fn raise_exception_impl(
     let disposition = dispatch_vectored_handlers(&handlers, core::ptr::from_mut(&mut pointers));
     trace_named_call("kernel32.dll", "RaiseException", u64::from(exception_code));
 
-    if (exception_flags & EXCEPTION_NONCONTINUABLE) != 0
-        || disposition != EXCEPTION_CONTINUE_EXECUTION
+    if (exception_flags & EXCEPTION_NONCONTINUABLE) == 0
+        && disposition == EXCEPTION_CONTINUE_EXECUTION
     {
-        let mut msg = StackWriter::new();
-        let _ = core::fmt::Write::write_fmt(
-            &mut msg,
-            format_args!(
-                "[UNHANDLED] exception 0x{exception_code:08X} at 0x{caller_rip:X}\n"
-            ),
-        );
-        let _ = sys_write(FileDescriptor::STANDARD_ERROR, msg.as_bytes());
-        sys_exit_group(1);
+        return;
     }
+
+    // Frame-based SEH / C++ unwind (`.pdata` `UNW_FLAG_EHANDLER`), sepenuhnya di luar `FutexLock`.
+    // SAFETY: `context_ptr` valid 1232B di stack stub `win64_raise_exception`.
+    let mut walk_ctx = unsafe { *context_ptr };
+    for _ in 0..MAX_SEH_WALK_FRAMES {
+        let mut image_base = 0u64;
+        let control_pc = walk_ctx.rip;
+        let fn_entry = win64_rtl_lookup_function_entry(
+            control_pc,
+            core::ptr::from_mut(&mut image_base),
+            core::ptr::null_mut(),
+        );
+        if fn_entry.is_null() {
+            break;
+        }
+        let prev_ctx = walk_ctx;
+        let mut handler_data = 0u64;
+        let mut establisher = 0u64;
+        let handler_addr = win64_rtl_virtual_unwind(
+            u32::from(UNW_FLAG_EHANDLER),
+            image_base,
+            control_pc,
+            fn_entry,
+            core::ptr::from_mut(&mut walk_ctx),
+            core::ptr::from_mut(&mut handler_data),
+            core::ptr::from_mut(&mut establisher),
+            core::ptr::null_mut(),
+        );
+        if handler_addr != 0 {
+            let mut dispatch_ctx = DispatcherContext {
+                control_pc,
+                image_base,
+                function_entry: u64::try_from(fn_entry.addr()).unwrap_or(0),
+                establisher_frame: establisher,
+                target_ip: 0,
+                context_record: u64::try_from(context_ptr.addr()).unwrap_or(0),
+                language_handler: handler_addr,
+                handler_data,
+                history_table: 0,
+                scope_index: 0,
+                fill0: 0,
+            };
+            let h_ptr = core::ptr::with_exposed_provenance::<()>(
+                usize::try_from(handler_addr).unwrap_or(0),
+            );
+            // SAFETY: `handler_addr` berasal dari `.pdata` `UNW_FLAG_EHANDLER` modul terpetakan.
+            let handler: LanguageHandlerFn = unsafe { core::mem::transmute(h_ptr) };
+            let h_disp = handler(
+                core::ptr::from_mut(&mut record),
+                establisher,
+                context_ptr,
+                core::ptr::from_mut(&mut dispatch_ctx),
+            );
+            if h_disp == EXCEPTION_DISPOSITION_CONTINUE_EXECUTION
+                && (exception_flags & EXCEPTION_NONCONTINUABLE) == 0
+            {
+                // SAFETY: Handler meminta lanjut pada `context_ptr` yang telah diperbarui.
+                unsafe { restore_and_jump_x64_context(context_ptr.cast_const()) };
+            }
+        }
+        if walk_ctx.rip == prev_ctx.rip && walk_ctx.rsp == prev_ctx.rsp {
+            break;
+        }
+    }
+
+    let mut msg = StackWriter::new();
+    let _ = core::fmt::Write::write_fmt(
+        &mut msg,
+        format_args!(
+            "[UNHANDLED] exception 0x{exception_code:08X} at 0x{caller_rip:X}\n"
+        ),
+    );
+    let _ = sys_write(FileDescriptor::STANDARD_ERROR, msg.as_bytes());
+    sys_exit_group(1);
 }
 
 #[unsafe(naked)]
@@ -4043,7 +4215,7 @@ extern "win64" fn win64_wide_char_to_multi_byte(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::filesystem::HostFilesystem;
     use windows_runtime::symbol_registry::WAVE_ONE_A_SYMBOLS;
@@ -4058,6 +4230,11 @@ mod tests {
             seen.push(addr);
         }
         assert_eq!(seen.len(), 69);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn make_test_state_for_sibling() -> RuntimeState {
+        make_test_state()
     }
 
     fn make_test_state() -> RuntimeState {
@@ -4531,5 +4708,98 @@ mod tests {
         install_loader_trace_mode(windows_runtime::trace_filter::LoaderTraceMode::MissesOnly);
         assert!(loader_trace_enabled());
         install_loader_trace_mode(windows_runtime::trace_filter::LoaderTraceMode::Disabled);
+    }
+
+    #[test]
+    fn win64_api_rtl_virtual_unwind_returns_ehandler_and_handler_data_pointer() {
+        let mut state = make_test_state();
+        let Some(page_len) = NonZeroUsize::new(4096) else {
+            panic!("constant page size");
+        };
+        let Ok(base) = crate::syscall::sys_mmap(
+            None,
+            page_len,
+            crate::syscall::PROT_READ | crate::syscall::PROT_WRITE,
+            crate::syscall::MAP_PRIVATE | crate::syscall::MAP_ANONYMOUS,
+            None,
+            0,
+        ) else {
+            panic!("mmap failed");
+        };
+        let base_u64 = u64::try_from(base.as_ptr().addr()).unwrap_or(0);
+        let handle = ModuleHandle(base_u64);
+        let rf = RuntimeFunction {
+            begin_address: portable_executable::RelativeVirtualAddress::new(0x100),
+            end_address: portable_executable::RelativeVirtualAddress::new(0x200),
+            unwind_data: portable_executable::RelativeVirtualAddress::new(0x300),
+        };
+        let handler_rva = 0x0000_0450u32;
+        let handler_data_magic = 0x1993_0522u32;
+        // SAFETY: `base` berukuran 4096 byte writable dan anonim.
+        unsafe {
+            let p = base.byte_add(0x300).as_ptr();
+            // v1 | (UNW_FLAG_EHANDLER << 3), prolog=0, codes=0, frame_reg=0
+            p.write(0x01 | (windows_runtime::unwind::UNW_FLAG_EHANDLER << 3));
+            p.add(1).write(0);
+            p.add(2).write(0);
+            p.add(3).write(0);
+            core::ptr::copy_nonoverlapping(handler_rva.to_le_bytes().as_ptr(), p.add(4), 4);
+            core::ptr::copy_nonoverlapping(handler_data_magic.to_le_bytes().as_ptr(), p.add(8), 4);
+        }
+        let mut spans = SmallVec::new();
+        spans.push((0x300u32, 0x800u32));
+        state.module_loader.insert_mapped_image_for_test(
+            handle,
+            base,
+            page_len,
+            portable_executable::RelativeVirtualAddress::new(0x100),
+            None,
+            spans,
+        );
+
+        let lock = FutexLock::new(state);
+        let _guard = ActiveRuntimeGuard::install(&lock);
+        let mut ctx = X64Context {
+            rsp: base_u64 + 0xF00,
+            ..X64Context::default()
+        };
+        let mut thread_ctx = match ThreadContext::allocate(base_u64, base_u64 + 0xFF0, base_u64 + 0xE00) {
+            Ok(c) => c,
+            Err(err) => panic!("ThreadContext failed: {err:?}"),
+        };
+        let self_ptr = core::ptr::from_mut(&mut thread_ctx);
+        thread_ctx.set_host_context_ptr(self_ptr);
+        assert_eq!(thread_ctx.install_gs(), Ok(()));
+
+        let mut handler_data = 0u64;
+        let mut establisher = 0u64;
+        let got_e = win64_rtl_virtual_unwind(
+            u32::from(windows_runtime::unwind::UNW_FLAG_EHANDLER),
+            base_u64,
+            base_u64 + 0x120,
+            core::ptr::from_ref(&rf),
+            core::ptr::from_mut(&mut ctx),
+            core::ptr::from_mut(&mut handler_data),
+            core::ptr::from_mut(&mut establisher),
+            core::ptr::null_mut(),
+        );
+        let handler_data_e = handler_data;
+        let got_u = win64_rtl_virtual_unwind(
+            u32::from(windows_runtime::unwind::UNW_FLAG_UHANDLER),
+            base_u64,
+            base_u64 + 0x120,
+            core::ptr::from_ref(&rf),
+            core::ptr::from_mut(&mut ctx),
+            core::ptr::from_mut(&mut handler_data),
+            core::ptr::from_mut(&mut establisher),
+            core::ptr::null_mut(),
+        );
+        thread_ctx.clear_host_context_ptr();
+        thread_ctx.reset_gs();
+
+        assert_eq!(got_e, base_u64 + u64::from(handler_rva));
+        assert_eq!(handler_data_e, base_u64 + 0x308);
+        assert_eq!(got_u, 0);
+        assert_eq!(handler_data, 0);
     }
 }

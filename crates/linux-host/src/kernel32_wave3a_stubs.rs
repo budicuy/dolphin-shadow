@@ -40,10 +40,8 @@ define_traced_stub!(stub_get_console_screen_buffer_info, "kernel32.dll", "GetCon
 define_traced_stub!(stub_get_date_format_w, "kernel32.dll", "GetDateFormatW", StubReturnKind::Win32Error(120));
 define_traced_stub!(stub_get_dynamic_time_zone_information, "kernel32.dll", "GetDynamicTimeZoneInformation", StubReturnKind::Win32Error(120));
 define_traced_stub!(stub_get_file_information_by_handle, "kernel32.dll", "GetFileInformationByHandle", StubReturnKind::Win32Error(120));
-define_traced_stub!(stub_get_file_information_by_handle_ex, "kernel32.dll", "GetFileInformationByHandleEx", StubReturnKind::Win32Error(120));
 define_traced_stub!(stub_get_final_path_name_by_handle_a, "kernel32.dll", "GetFinalPathNameByHandleA", StubReturnKind::Win32Error(120));
 define_traced_stub!(stub_get_final_path_name_by_handle_w, "kernel32.dll", "GetFinalPathNameByHandleW", StubReturnKind::Win32Error(120));
-define_traced_stub!(stub_get_locale_info_ex, "kernel32.dll", "GetLocaleInfoEx", StubReturnKind::Win32Error(120));
 define_traced_stub!(stub_get_locale_info_w, "kernel32.dll", "GetLocaleInfoW", StubReturnKind::Win32Error(120));
 define_traced_stub!(stub_get_logical_processor_information, "kernel32.dll", "GetLogicalProcessorInformation", StubReturnKind::Win32Error(120));
 define_traced_stub!(stub_get_logical_processor_information_ex, "kernel32.dll", "GetLogicalProcessorInformationEx", StubReturnKind::Win32Error(120));
@@ -58,7 +56,6 @@ define_traced_stub!(stub_heap_query_information, "kernel32.dll", "HeapQueryInfor
 define_traced_stub!(stub_k32_enum_process_modules, "kernel32.dll", "K32EnumProcessModules", StubReturnKind::Win32Error(120));
 define_traced_stub!(stub_k32_enum_process_modules_ex, "kernel32.dll", "K32EnumProcessModulesEx", StubReturnKind::Win32Error(120));
 define_traced_stub!(stub_k32_get_mapped_file_name_w, "kernel32.dll", "K32GetMappedFileNameW", StubReturnKind::Win32Error(120));
-define_traced_stub!(stub_k32_get_module_information, "kernel32.dll", "K32GetModuleInformation", StubReturnKind::Win32Error(120));
 define_traced_stub!(stub_k32_get_process_image_file_name_w, "kernel32.dll", "K32GetProcessImageFileNameW", StubReturnKind::Win32Error(120));
 define_traced_stub!(stub_k32_query_working_set, "kernel32.dll", "K32QueryWorkingSet", StubReturnKind::Win32Error(120));
 define_traced_stub!(stub_load_resource, "kernel32.dll", "LoadResource", StubReturnKind::Win32Error(120));
@@ -144,10 +141,8 @@ pub fn resolve_kernel32_wave3a_stub(name: &str) -> Option<VirtualAddress> {
         "GetDateFormatW" => (stub_get_date_format_w as *const ()).addr(),
         "GetDynamicTimeZoneInformation" => (stub_get_dynamic_time_zone_information as *const ()).addr(),
         "GetFileInformationByHandle" => (stub_get_file_information_by_handle as *const ()).addr(),
-        "GetFileInformationByHandleEx" => (stub_get_file_information_by_handle_ex as *const ()).addr(),
         "GetFinalPathNameByHandleA" => (stub_get_final_path_name_by_handle_a as *const ()).addr(),
         "GetFinalPathNameByHandleW" => (stub_get_final_path_name_by_handle_w as *const ()).addr(),
-        "GetLocaleInfoEx" => (stub_get_locale_info_ex as *const ()).addr(),
         "GetLocaleInfoW" => (stub_get_locale_info_w as *const ()).addr(),
         "GetLogicalProcessorInformation" => (stub_get_logical_processor_information as *const ()).addr(),
         "GetLogicalProcessorInformationEx" => (stub_get_logical_processor_information_ex as *const ()).addr(),
@@ -162,7 +157,6 @@ pub fn resolve_kernel32_wave3a_stub(name: &str) -> Option<VirtualAddress> {
         "K32EnumProcessModules" => (stub_k32_enum_process_modules as *const ()).addr(),
         "K32EnumProcessModulesEx" => (stub_k32_enum_process_modules_ex as *const ()).addr(),
         "K32GetMappedFileNameW" => (stub_k32_get_mapped_file_name_w as *const ()).addr(),
-        "K32GetModuleInformation" => (stub_k32_get_module_information as *const ()).addr(),
         "K32GetProcessImageFileNameW" => (stub_k32_get_process_image_file_name_w as *const ()).addr(),
         "K32QueryWorkingSet" => (stub_k32_query_working_set as *const ()).addr(),
         "LoadResource" => (stub_load_resource as *const ()).addr(),

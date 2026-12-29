@@ -2547,6 +2547,246 @@ extern "win64" fn k32_heap_destroy(heap: u64) -> i32 {
     }
 }
 
+use crate::set_last_error_code;
+use windows_runtime::Win32Error;
+
+/// FileBasicInfoLayout - Layout ABI `FILE_BASIC_INFO` Windows (`40` byte fixed-width).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct FileBasicInfoLayout {
+    creation_time: i64,
+    last_access_time: i64,
+    last_write_time: i64,
+    change_time: i64,
+    file_attributes: u32,
+    padding0: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<FileBasicInfoLayout>() == 40);
+const _: () = assert!(core::mem::offset_of!(FileBasicInfoLayout, file_attributes) == 32);
+
+/// FileStandardInfoLayout - Layout ABI `FILE_STANDARD_INFO` Windows (`24` byte fixed-width).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct FileStandardInfoLayout {
+    allocation_size: i64,
+    end_of_file: i64,
+    number_of_links: u32,
+    delete_pending: u8,
+    directory: u8,
+    padding0: u16,
+}
+
+const _: () = assert!(core::mem::size_of::<FileStandardInfoLayout>() == 24);
+const _: () = assert!(core::mem::offset_of!(FileStandardInfoLayout, end_of_file) == 8);
+const _: () = assert!(core::mem::offset_of!(FileStandardInfoLayout, directory) == 21);
+
+/// FileAttributeTagInfoLayout - Layout ABI `FILE_ATTRIBUTE_TAG_INFO` Windows (`8` byte fixed-width).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct FileAttributeTagInfoLayout {
+    file_attributes: u32,
+    reparse_tag: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<FileAttributeTagInfoLayout>() == 8);
+
+/// ModuleInfoLayout - Layout ABI `MODULEINFO` Windows x64 (`24` byte fixed-width).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ModuleInfoLayout {
+    lp_base_of_dll: u64,
+    size_of_image: u32,
+    padding0: u32,
+    entry_point: u64,
+}
+
+const _: () = assert!(core::mem::size_of::<ModuleInfoLayout>() == 24);
+const _: () = assert!(core::mem::offset_of!(ModuleInfoLayout, size_of_image) == 8);
+const _: () = assert!(core::mem::offset_of!(ModuleInfoLayout, entry_point) == 16);
+
+fn unix_to_filetime_i64(sec: i64, nsec: i64) -> i64 {
+    const EPOCH_DIFF_100NS: i64 = 116_444_736_000_000_000;
+    sec.saturating_mul(10_000_000)
+        .saturating_add(nsec / 100)
+        .saturating_add(EPOCH_DIFF_100NS)
+}
+
+extern "win64" fn k32_get_file_information_by_handle_ex(
+    file: u64,
+    info_class: u32,
+    info_ptr: *mut u8,
+    buffer_size: u32,
+) -> i32 {
+    const ERROR_BAD_LENGTH: u32 = 24;
+    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+    const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
+    const S_IFMT: u32 = 0o170000;
+    const S_IFDIR: u32 = 0o040000;
+
+    if info_ptr.is_null() {
+        set_last_error_code(Win32Error::ERROR_INVALID_PARAMETER.0);
+        trace_named_call("kernel32.dll", "GetFileInformationByHandleEx", 0);
+        return 0;
+    }
+    let Some(fd) = crate::win64_api::file_fd_for_handle(Handle(file)) else {
+        set_last_error_code(Win32Error::ERROR_INVALID_HANDLE.0);
+        trace_named_call("kernel32.dll", "GetFileInformationByHandleEx", 0);
+        return 0;
+    };
+    let Ok(stat) = crate::syscall::sys_fstat_info(fd) else {
+        set_last_error_code(Win32Error::ERROR_INVALID_HANDLE.0);
+        trace_named_call("kernel32.dll", "GetFileInformationByHandleEx", 0);
+        return 0;
+    };
+    let is_dir = (stat.st_mode & S_IFMT) == S_IFDIR;
+    let attrs = if is_dir {
+        FILE_ATTRIBUTE_DIRECTORY
+    } else {
+        FILE_ATTRIBUTE_NORMAL
+    };
+    let ok = match info_class {
+        0 => {
+            if buffer_size < 40 {
+                set_last_error_code(ERROR_BAD_LENGTH);
+                0
+            } else {
+                let out = FileBasicInfoLayout {
+                    creation_time: unix_to_filetime_i64(stat.st_ctime_sec, stat.st_ctime_nsec),
+                    last_access_time: unix_to_filetime_i64(stat.st_atime_sec, stat.st_atime_nsec),
+                    last_write_time: unix_to_filetime_i64(stat.st_mtime_sec, stat.st_mtime_nsec),
+                    change_time: unix_to_filetime_i64(stat.st_ctime_sec, stat.st_ctime_nsec),
+                    file_attributes: attrs,
+                    padding0: 0,
+                };
+                // SAFETY: `info_ptr` non-null dan `buffer_size >= 40`.
+                unsafe { core::ptr::write_unaligned(info_ptr.cast::<FileBasicInfoLayout>(), out) };
+                1
+            }
+        }
+        1 => {
+            if buffer_size < 24 {
+                set_last_error_code(ERROR_BAD_LENGTH);
+                0
+            } else {
+                let alloc = stat.st_blocks.saturating_mul(512).max(stat.st_size);
+                let out = FileStandardInfoLayout {
+                    allocation_size: alloc,
+                    end_of_file: stat.st_size.max(0),
+                    number_of_links: u32::try_from(stat.st_nlink).unwrap_or(1).max(1),
+                    delete_pending: 0,
+                    directory: u8::from(is_dir),
+                    padding0: 0,
+                };
+                // SAFETY: `info_ptr` non-null dan `buffer_size >= 24`.
+                unsafe { core::ptr::write_unaligned(info_ptr.cast::<FileStandardInfoLayout>(), out) };
+                1
+            }
+        }
+        9 => {
+            if buffer_size < 8 {
+                set_last_error_code(ERROR_BAD_LENGTH);
+                0
+            } else {
+                let out = FileAttributeTagInfoLayout {
+                    file_attributes: attrs,
+                    reparse_tag: 0,
+                };
+                // SAFETY: `info_ptr` non-null dan `buffer_size >= 8`.
+                unsafe {
+                    core::ptr::write_unaligned(info_ptr.cast::<FileAttributeTagInfoLayout>(), out)
+                };
+                1
+            }
+        }
+        _ => {
+            set_last_error_code(Win32Error::ERROR_INVALID_PARAMETER.0);
+            0
+        }
+    };
+    trace_named_call(
+        "kernel32.dll",
+        "GetFileInformationByHandleEx",
+        u64::try_from(ok).unwrap_or(0),
+    );
+    ok
+}
+
+extern "win64" fn k32_get_locale_info_ex(
+    _locale_name: *const u16,
+    lc_type: u32,
+    lc_data: *mut u16,
+    cch_data: i32,
+) -> i32 {
+    let base_type = lc_type & 0x0FFF_FFFF;
+    let value = match base_type {
+        0x59 => "en",    // LOCALE_SISO639LANGNAME
+        0x5A => "US",    // LOCALE_SISO3166CTRYNAME
+        0x5C => "en-US", // LOCALE_SNAME
+        0x0B | 0x1004 => "0",
+        _ => "en-US",
+    };
+    let mut wide = [0u16; 16];
+    let mut len = 0usize;
+    for b in value.bytes() {
+        if len + 1 >= wide.len() {
+            break;
+        }
+        wide[len] = u16::from(b);
+        len += 1;
+    }
+    wide[len] = 0;
+    let needed = i32::try_from(len + 1).unwrap_or(0);
+    if cch_data == 0 || lc_data.is_null() {
+        trace_named_call("kernel32.dll", "GetLocaleInfoEx", u64::try_from(needed).unwrap_or(0));
+        return needed;
+    }
+    if cch_data < needed {
+        set_last_error_code(Win32Error::ERROR_INSUFFICIENT_BUFFER.0);
+        trace_named_call("kernel32.dll", "GetLocaleInfoEx", 0);
+        return 0;
+    }
+    // SAFETY: `lc_data` non-null dan memiliki kapasitas `>= needed` elemen `u16`.
+    unsafe { core::ptr::copy_nonoverlapping(wide.as_ptr(), lc_data, len + 1) };
+    trace_named_call("kernel32.dll", "GetLocaleInfoEx", u64::try_from(needed).unwrap_or(0));
+    needed
+}
+
+extern "win64" fn k32_get_module_information(
+    _process: u64,
+    module: u64,
+    modinfo: *mut u8,
+    cb: u32,
+) -> i32 {
+    if modinfo.is_null() {
+        set_last_error_code(Win32Error::ERROR_INVALID_PARAMETER.0);
+        trace_named_call("kernel32.dll", "K32GetModuleInformation", 0);
+        return 0;
+    }
+    if cb < 24 {
+        set_last_error_code(Win32Error::ERROR_INSUFFICIENT_BUFFER.0);
+        trace_named_call("kernel32.dll", "K32GetModuleInformation", 0);
+        return 0;
+    }
+    let Some((base, size_of_image, entry_point)) =
+        crate::win64_api::module_info_for_handle_active(windows_runtime::nt_types::ModuleHandle(module))
+    else {
+        set_last_error_code(Win32Error::ERROR_INVALID_HANDLE.0);
+        trace_named_call("kernel32.dll", "K32GetModuleInformation", 0);
+        return 0;
+    };
+    let out = ModuleInfoLayout {
+        lp_base_of_dll: base,
+        size_of_image,
+        padding0: 0,
+        entry_point,
+    };
+    // SAFETY: `modinfo` non-null dan `cb >= 24`.
+    unsafe { core::ptr::write_unaligned(modinfo.cast::<ModuleInfoLayout>(), out) };
+    trace_named_call("kernel32.dll", "K32GetModuleInformation", 1);
+    1
+}
+
 /// resolve_kernel32_wave3a_symbol - Meresolusi 247 simbol tambahan `kernel32.dll` Wave 3A.
 pub fn resolve_kernel32_wave3a_symbol(name: &str) -> Option<VirtualAddress> {
     let addr = match name {
@@ -2698,6 +2938,9 @@ pub fn resolve_kernel32_wave3a_symbol(name: &str) -> Option<VirtualAddress> {
         "GetVersion" => (k32_get_version as *const ()).addr(),
         "HeapDestroy" => (k32_heap_destroy as *const ()).addr(),
         "HeapSize" => (crate::win64_api::win64_heap_size as *const ()).addr(),
+        "GetFileInformationByHandleEx" => (k32_get_file_information_by_handle_ex as *const ()).addr(),
+        "GetLocaleInfoEx" => (k32_get_locale_info_ex as *const ()).addr(),
+        "K32GetModuleInformation" => (k32_get_module_information as *const ()).addr(),
         _ => return crate::kernel32_wave3a_stubs::resolve_kernel32_wave3a_stub(name),
     };
     Some(VirtualAddress::new(u64::try_from(addr).ok()?))
@@ -2844,5 +3087,125 @@ mod tests {
                 core::mem::transmute(to_ptr(setup_inst_w));
             assert_eq!(setup_id_w(0, 0, core::ptr::null_mut(), 0, core::ptr::null_mut()), 0);
         }
+    }
+
+    #[test]
+    fn kernel32_wave3a_file_info_ex_locale_ex_and_module_info_validate_abi_and_buffers() {
+        let Some(file_info_va) = resolve_kernel32_wave3a_symbol("GetFileInformationByHandleEx") else {
+            panic!("missing GetFileInformationByHandleEx");
+        };
+        let Some(locale_va) = resolve_kernel32_wave3a_symbol("GetLocaleInfoEx") else {
+            panic!("missing GetLocaleInfoEx");
+        };
+        let Some(mod_info_va) = resolve_kernel32_wave3a_symbol("K32GetModuleInformation") else {
+            panic!("missing K32GetModuleInformation");
+        };
+
+        let mut state = crate::win64_api::tests::make_test_state_for_sibling();
+        let path_nul = b"/tmp/win64_w4b_file_info_ex_test.bin\0";
+        let _ = crate::syscall::sys_unlinkat(FileDescriptor::AT_FDCWD, path_nul, 0);
+        let Ok(fd) = crate::syscall::sys_openat(
+            FileDescriptor::AT_FDCWD,
+            path_nul,
+            crate::syscall::O_RDWR | crate::syscall::O_CREAT | crate::syscall::O_CLOEXEC,
+            0o600,
+        ) else {
+            panic!("openat temp file failed");
+        };
+        let _ = crate::syscall::sys_write(fd, b"hello-wave4b-data");
+        let Some(file_handle) = state
+            .handles
+            .insert(windows_runtime::handle_table::HandleEntry::File(windows_runtime::nt_types::FileDescriptorRaw(fd.as_raw())))
+        else {
+            panic!("handle insert failed");
+        };
+
+        let Some(page_len) = core::num::NonZeroUsize::new(4096) else {
+            panic!("constant page size");
+        };
+        let Ok(base) = crate::syscall::sys_mmap(
+            None,
+            page_len,
+            crate::syscall::PROT_READ | crate::syscall::PROT_WRITE,
+            crate::syscall::MAP_PRIVATE | crate::syscall::MAP_ANONYMOUS,
+            None,
+            0,
+        ) else {
+            panic!("mmap failed");
+        };
+        let mod_h = windows_runtime::nt_types::ModuleHandle(
+            u64::try_from(base.as_ptr().addr()).unwrap_or(0),
+        );
+        state.module_loader.insert_mapped_image_for_test(
+            mod_h,
+            base,
+            page_len,
+            portable_executable::RelativeVirtualAddress::new(0x120),
+            None,
+            smallvec::SmallVec::new(),
+        );
+
+        let lock = crate::sync_primitives::FutexLock::new(state);
+        let _guard = crate::win64_api::ActiveRuntimeGuard::install(&lock);
+        let to_ptr = |va: VirtualAddress| {
+            core::ptr::with_exposed_provenance::<()>(usize::try_from(va.as_u64()).unwrap_or(0))
+        };
+        // SAFETY: Memanggil fungsi ABI `extern "win64"` yang diresolusi di atas.
+        unsafe {
+            let get_file_info_ex: extern "win64" fn(u64, u32, *mut u8, u32) -> i32 =
+                core::mem::transmute(to_ptr(file_info_va));
+            let get_locale_info_ex: extern "win64" fn(*const u16, u32, *mut u16, i32) -> i32 =
+                core::mem::transmute(to_ptr(locale_va));
+            let get_mod_info: extern "win64" fn(u64, u64, *mut u8, u32) -> i32 =
+                core::mem::transmute(to_ptr(mod_info_va));
+
+            let mut basic = [0u8; 40];
+            assert_eq!(get_file_info_ex(file_handle.0, 0, basic.as_mut_ptr(), 40), 1);
+            let mut std_info = [0u8; 24];
+            assert_eq!(get_file_info_ex(file_handle.0, 1, std_info.as_mut_ptr(), 24), 1);
+            let end_of_file = i64::from_le_bytes([
+                std_info[8], std_info[9], std_info[10], std_info[11],
+                std_info[12], std_info[13], std_info[14], std_info[15],
+            ]);
+            assert_eq!(end_of_file, 17);
+            let mut attr_tag = [0u8; 8];
+            assert_eq!(get_file_info_ex(file_handle.0, 9, attr_tag.as_mut_ptr(), 8), 1);
+            // Error cases: buffer kecil, null, handle invalid, class tak dikenal.
+            assert_eq!(get_file_info_ex(file_handle.0, 1, std_info.as_mut_ptr(), 8), 0);
+            assert_eq!(get_file_info_ex(file_handle.0, 1, core::ptr::null_mut(), 24), 0);
+            assert_eq!(get_file_info_ex(0, 1, std_info.as_mut_ptr(), 24), 0);
+            assert_eq!(get_file_info_ex(file_handle.0, 99, basic.as_mut_ptr(), 40), 0);
+
+            // GetLocaleInfoEx: query size + value.
+            let en_us: [u16; 6] = [b'e'.into(), b'n'.into(), b'-'.into(), b'U'.into(), b'S'.into(), 0];
+            let needed = get_locale_info_ex(en_us.as_ptr(), 0x5C, core::ptr::null_mut(), 0);
+            assert_eq!(needed, 6);
+            let mut lbuf = [0u16; 16];
+            assert_eq!(get_locale_info_ex(en_us.as_ptr(), 0x5C, lbuf.as_mut_ptr(), 16), 6);
+            assert_eq!(&lbuf[..6], &en_us);
+            assert_eq!(get_locale_info_ex(core::ptr::null(), 0x59, lbuf.as_mut_ptr(), 16), 3);
+            assert_eq!(&lbuf[..3], &[b'e'.into(), b'n'.into(), 0]);
+            assert_eq!(get_locale_info_ex(core::ptr::null(), 0x5A, lbuf.as_mut_ptr(), 16), 3);
+            assert_eq!(&lbuf[..3], &[b'U'.into(), b'S'.into(), 0]);
+
+            // K32GetModuleInformation: valid + buffer kecil + handle invalid.
+            let mut minfo = [0u8; 24];
+            assert_eq!(get_mod_info(Handle::CURRENT_PROCESS.0, mod_h.0, minfo.as_mut_ptr(), 24), 1);
+            let out_base = u64::from_le_bytes([
+                minfo[0], minfo[1], minfo[2], minfo[3],
+                minfo[4], minfo[5], minfo[6], minfo[7],
+            ]);
+            let out_size = u32::from_le_bytes([minfo[8], minfo[9], minfo[10], minfo[11]]);
+            let out_entry = u64::from_le_bytes([
+                minfo[16], minfo[17], minfo[18], minfo[19],
+                minfo[20], minfo[21], minfo[22], minfo[23],
+            ]);
+            assert_eq!(out_base, mod_h.0);
+            assert_eq!(out_size, 4096);
+            assert_eq!(out_entry, mod_h.0 + 0x120);
+            assert_eq!(get_mod_info(Handle::CURRENT_PROCESS.0, mod_h.0, minfo.as_mut_ptr(), 12), 0);
+            assert_eq!(get_mod_info(Handle::CURRENT_PROCESS.0, 0xDEAD, minfo.as_mut_ptr(), 24), 0);
+        }
+        let _ = crate::syscall::sys_unlinkat(FileDescriptor::AT_FDCWD, path_nul, 0);
     }
 }

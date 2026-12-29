@@ -935,6 +935,48 @@ impl ModuleLoader {
         None
     }
 
+    /// module_info_for_handle - Mengembalikan `(lpBaseOfDll, SizeOfImage, EntryPoint)` untuk `K32GetModuleInformation`.
+    ///
+    /// # Parameters
+    /// - `handle`: Handle modul terpetakan (`HMODULE`).
+    ///
+    /// # Returns
+    /// `Some((base, size_of_image, entry_point))` bila ditemukan, atau `None` jika bukan image PE.
+    pub fn module_info_for_handle(&self, handle: ModuleHandle) -> Option<(u64, u32, u64)> {
+        let img = self.images.iter().find(|item| item.handle == handle)?;
+        let base = u64::try_from(img.base.as_ptr().addr()).ok()?;
+        let size = u32::try_from(img.image_size).ok()?;
+        let entry = base.checked_add(u64::from(img.entry_point_rva.as_u32()))?;
+        Some((base, size, entry))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_mapped_image_for_test(
+        &mut self,
+        handle: ModuleHandle,
+        base: NonNull<u8>,
+        mapped_len: NonZeroUsize,
+        entry_point_rva: RelativeVirtualAddress,
+        pdata_dir: Option<(RelativeVirtualAddress, usize)>,
+        readable_spans: SmallVec<[(u32, u32); 16]>,
+    ) {
+        self.images.push(LoadedImageData {
+            handle,
+            base,
+            mapped_len,
+            image_size: mapped_len.get(),
+            entry_point_rva,
+            is_dll: true,
+            exports: SmallVec::new(),
+            tls_callbacks: SmallVec::new(),
+            tls_slot: None,
+            tls_template: Vec::new(),
+            tls_zero_fill: 0,
+            pdata_dir,
+            readable_spans,
+        });
+    }
+
     /// unwind_region_for_rva - Mengembalikan pointer & batas panjang region readable untuk `UNWIND_INFO`.
     ///
     /// # Parameters
