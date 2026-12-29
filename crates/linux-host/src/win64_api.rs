@@ -738,6 +738,7 @@ pub fn trace_matches_module(library: &str) -> bool {
 /// - `name`: Nama fungsi Win64.
 /// - `result_hex`: Nilai kembali 64-bit yang ditampilkan dalam heksadesimal.
 pub fn trace_named_call(library: &str, name: &str, result_hex: u64) {
+    let _ = with_current_thread(|ctx| ctx.record_api_call(library, name, result_hex));
     if !TRACE_ENABLED.load(Ordering::Relaxed) {
         return;
     }
@@ -1126,6 +1127,7 @@ extern "win64" fn win64_exit_process(exit_code: u32) -> ! {
         }
         msg.push(b'\n');
         let _ = sys_write(FileDescriptor::from_raw(2), &msg);
+        let _ = with_current_thread(|ctx| ctx.dump_call_ring_to_stderr());
     }
     crate::dxvk_support_api::set_process_shutdown_in_progress(true);
     // Kumpulkan callback di dalam borrow singkat, lalu eksekusi DI LUAR `with_runtime`
@@ -1560,6 +1562,110 @@ extern "win64" fn win64_virtual_protect(
     ok
 }
 
+fn parse_hex_u64(bytes: &[u8]) -> Option<u64> {
+    if bytes.is_empty() || bytes.len() > 16 {
+        return None;
+    }
+    let mut acc = 0u64;
+    for &b in bytes {
+        let digit = match b {
+            b'0'..=b'9' => u64::from(b - b'0'),
+            b'a'..=b'f' => u64::from(b - b'a') + 10,
+            b'A'..=b'F' => u64::from(b - b'A') + 10,
+            _ => return None,
+        };
+        acc = (acc << 4) | digit;
+    }
+    Some(acc)
+}
+
+fn parse_proc_maps_line(line: &[u8], page_addr: u64) -> Option<MemoryBasicInformation> {
+    const MEM_MAPPED: u32 = 0x0004_0000;
+    const MEM_PRIVATE_TYPE: u32 = 0x0002_0000;
+    let dash_pos = line.iter().position(|&b| b == b'-')?;
+    let start = parse_hex_u64(&line[..dash_pos])?;
+    let after_dash = &line[dash_pos + 1..];
+    let space_pos = after_dash.iter().position(|&b| b == b' ')?;
+    let end = parse_hex_u64(&after_dash[..space_pos])?;
+    if page_addr < start || page_addr >= end {
+        return None;
+    }
+    let perms = after_dash.get(space_pos + 1..space_pos + 5)?;
+    let readable = perms[0] == b'r';
+    let writable = perms[1] == b'w';
+    let executable = perms[2] == b'x';
+    let shared = perms[3] == b's';
+    let protect = match (readable, writable, executable) {
+        (_, true, true) => PAGE_EXECUTE_READWRITE,
+        (true, false, true) => PAGE_EXECUTE_READ,
+        (false, false, true) => PAGE_EXECUTE,
+        (_, true, false) => PAGE_READWRITE,
+        (true, false, false) => PAGE_READONLY,
+        (false, false, false) => PAGE_NOACCESS,
+    };
+    Some(MemoryBasicInformation {
+        base_address: page_addr,
+        allocation_base: start,
+        allocation_protect: protect,
+        partition_id: 0,
+        padding0: 0,
+        region_size: end.saturating_sub(page_addr),
+        state: MEM_COMMIT,
+        protect,
+        memory_type: if shared { MEM_MAPPED } else { MEM_PRIVATE_TYPE },
+        padding1: 0,
+    })
+}
+
+/// query_proc_self_maps_region - Memindai `/proc/self/maps` secara `no_std` untuk region `page_addr`.
+///
+/// # Parameters
+/// - `page_addr`: Alamat virtual yang telah diselaraskan halaman 4 KiB.
+///
+/// # Returns
+/// `Some(MemoryBasicInformation)` bila ditemukan VMA Linux yang mencakup `page_addr`.
+///
+/// # Context
+/// Wajib dipanggil di luar `FutexLock<RuntimeState>` agar syscall baca tidak menghalangi thread lain.
+pub(crate) fn query_proc_self_maps_region(page_addr: u64) -> Option<MemoryBasicInformation> {
+    let fd = crate::syscall::sys_openat(
+        FileDescriptor::AT_FDCWD,
+        b"/proc/self/maps\0",
+        crate::syscall::O_RDONLY | crate::syscall::O_CLOEXEC,
+        0,
+    )
+    .ok()?;
+    let mut read_buf = [0u8; 4096];
+    let mut line_buf = [0u8; 512];
+    let mut line_len = 0usize;
+    let mut result = None;
+    while let Ok(n) = crate::syscall::sys_read(fd, &mut read_buf) {
+        if n == 0 {
+            if line_len > 0 {
+                result = parse_proc_maps_line(&line_buf[..line_len], page_addr);
+            }
+            break;
+        }
+        for &byte in &read_buf[..n] {
+            if byte == b'\n' {
+                if let Some(mbi) = parse_proc_maps_line(&line_buf[..line_len], page_addr) {
+                    result = Some(mbi);
+                    break;
+                }
+                line_len = 0;
+            } else if line_len < line_buf.len() {
+                line_buf[line_len] = byte;
+                line_len += 1;
+            }
+        }
+        if result.is_some() {
+            break;
+        }
+    }
+    let _ = crate::syscall::sys_close(fd);
+    result
+}
+
 extern "win64" fn win64_virtual_query(
     address: *const u8,
     buffer: *mut MemoryBasicInformation,
@@ -1571,10 +1677,31 @@ extern "win64" fn win64_virtual_query(
         trace_named_call("kernel32.dll", "VirtualQuery", 0);
         return 0;
     }
+    const MEM_FREE_FLAG: u32 = 0x0001_0000;
     let addr_u64 = u64::try_from(address.addr()).unwrap_or(0);
-    let Some(info) = with_runtime(|state| state.virtual_memory.query(addr_u64)) else {
+    let page_addr = addr_u64 & !0xFFF;
+    let Some(tracked) = with_runtime(|state| {
+        let vm = state.virtual_memory.query(addr_u64);
+        if vm.state != MEM_FREE_FLAG {
+            return (vm, true);
+        }
+        if let Some(stack_mbi) = state.thread_manager.query_thread_stack_region(page_addr) {
+            return (stack_mbi, true);
+        }
+        if let Some(mod_mbi) = state.module_loader.query_module_region(page_addr) {
+            return (mod_mbi, true);
+        }
+        (vm, false)
+    }) else {
         trace_named_call("kernel32.dll", "VirtualQuery", 0);
         return 0;
+    };
+    let info = if tracked.1 {
+        tracked.0
+    } else if let Some(maps_mbi) = query_proc_self_maps_region(page_addr) {
+        maps_mbi
+    } else {
+        tracked.0
     };
     // SAFETY: `buffer` sudah dicek non-null dan `length >= size_of::<MemoryBasicInformation>()`.
     unsafe { buffer.write(info) };
@@ -3056,15 +3183,20 @@ fn duplicate_handle_inner(state: &mut RuntimeState, source: Handle) -> Option<Ha
         return Some(source);
     }
     if source.0 == CURRENT_THREAD_PSEUDO_HANDLE {
-        let cb_raw = with_current_thread(|ctx| ctx.control_block_ptr()).unwrap_or(core::ptr::null_mut());
+        let cb_raw =
+            with_current_thread(|ctx| ctx.control_block_ptr()).unwrap_or(core::ptr::null_mut());
         if let Some(cb) = NonNull::new(cb_raw.cast::<ThreadControlBlock>()) {
             // SAFETY: `cb` dimiliki oleh thread aktif yang memanggil `DuplicateHandle`.
-            let obj_id = unsafe {
+            let (obj_id, tid) = unsafe {
                 cb.as_ref().retain();
-                cb.as_ref().id()
+                (cb.as_ref().id(), cb.as_ref().thread_id().0)
             };
             return match state.handles.insert(HandleEntry::Thread(obj_id)) {
-                Some(h) => Some(h),
+                Some(h) => {
+                    let effective_tid = if tid != 0 { tid } else { sys_gettid() };
+                    crate::thread_suspend::cache_handle_tid(h.0, effective_tid);
+                    Some(h)
+                }
                 None => {
                     // SAFETY: Lepas referensi ekstra bila tabel handle penuh.
                     unsafe { ThreadControlBlock::release_raw(cb, false) };
@@ -3075,6 +3207,7 @@ fn duplicate_handle_inner(state: &mut RuntimeState, source: Handle) -> Option<Ha
         return Some(source);
     }
     let entry = state.handles.get(source)?;
+    let mut duplicated_thread_tid: Option<u32> = None;
     let duplicated = match entry {
         HandleEntry::ConsoleStream(kind) => HandleEntry::ConsoleStream(kind),
         HandleEntry::NtSyncEvent(id) => {
@@ -3096,7 +3229,13 @@ fn duplicate_handle_inner(state: &mut RuntimeState, source: Handle) -> Option<Ha
         HandleEntry::Thread(obj_id) => {
             let cb = state.thread_manager.get(obj_id)?;
             // SAFETY: `cb` hidup di bawah referensi `ThreadManager`.
-            unsafe { cb.as_ref().retain() };
+            let tid = unsafe {
+                cb.as_ref().retain();
+                cb.as_ref().thread_id().0
+            };
+            if tid != 0 {
+                duplicated_thread_tid = Some(tid);
+            }
             HandleEntry::Thread(obj_id)
         }
         HandleEntry::ChildProcess(_)
@@ -3105,7 +3244,57 @@ fn duplicate_handle_inner(state: &mut RuntimeState, source: Handle) -> Option<Ha
         | HandleEntry::VirtualDevice(_)
         | HandleEntry::IoCompletionPort(_) => return None,
     };
-    state.handles.insert(duplicated)
+    let inserted = state.handles.insert(duplicated)?;
+    if let Some(tid) = duplicated_thread_tid {
+        crate::thread_suspend::cache_handle_tid(inserted.0, tid);
+    }
+    Some(inserted)
+}
+
+/// win64_open_thread - Handler Win64 `kernel32.dll!OpenThread`.
+///
+/// # Parameters
+/// - `_desired_access`: Bitmask hak akses thread Win32.
+/// - `_inherit_handle`: Bendera pewarisan handle.
+/// - `thread_id`: Thread ID Linux/Win32 target.
+///
+/// # Returns
+/// Handle thread baru yang valid di `HandleTable` serta tercatat di `HANDLE_TID_CACHE`,
+/// atau `0` jika `thread_id` tidak ditemukan.
+pub(crate) extern "win64" fn win64_open_thread(
+    _desired_access: u32,
+    _inherit_handle: i32,
+    thread_id: u32,
+) -> u64 {
+    let handle = with_runtime(|state| {
+        let cb = state.thread_manager.find_by_tid(ThreadId(thread_id))?;
+        // SAFETY: `cb` hidup di bawah referensi registri `ThreadManager`.
+        let obj_id = unsafe {
+            cb.as_ref().retain();
+            cb.as_ref().id()
+        };
+        match state.handles.insert(HandleEntry::Thread(obj_id)) {
+            Some(h) => {
+                crate::thread_suspend::cache_handle_tid(h.0, thread_id);
+                Some(h.0)
+            }
+            None => {
+                // SAFETY: Lepas referensi ekstra bila tabel handle penuh.
+                unsafe { ThreadControlBlock::release_raw(cb, false) };
+                None
+            }
+        }
+    })
+    .flatten();
+    let raw = match handle {
+        Some(h) => h,
+        None => {
+            set_current_last_error(Win32Error::ERROR_INVALID_PARAMETER.0);
+            0
+        }
+    };
+    trace_named_call("kernel32.dll", "OpenThread", raw);
+    raw
 }
 
 extern "win64" fn win64_duplicate_handle(
@@ -3822,21 +4011,28 @@ fn lookup_function_entry_for_pc(
     win64_rtl_lookup_function_entry(probe_pc, image_base_out, history_table)
 }
 
-extern "win64" fn win64_rtl_unwind_ex(
+const STATUS_UNWIND_CONSOLIDATE: u32 = 0x8000_0029;
+type ConsolidateCallbackFn = extern "win64" fn(*const ExceptionRecord) -> u64;
+
+extern "win64" fn rtl_unwind_ex_impl(
     target_frame: u64,
     target_ip: u64,
     exception_record: *const ExceptionRecord,
     return_value: u64,
     original_context: *mut X64Context,
     history_table: *mut u8,
-) {
-    let mut local_ctx = X64Context::default();
+    captured_context: *mut X64Context,
+) -> ! {
+    // Pada Windows x64, `original_context` adalah buffer scratch yang diisi dengan konteks caller aktual.
     let ctx = if original_context.is_null() {
-        win64_rtl_capture_context(core::ptr::from_mut(&mut local_ctx));
-        &mut local_ctx
+        // SAFETY: `captured_context` selalu menunjuk `X64Context` 1232B valid di stack `win64_rtl_unwind_ex`.
+        unsafe { &mut *captured_context }
     } else {
-        // SAFETY: Pemanggil Win64 menjamin `original_context` valid 1232 byte.
-        unsafe { &mut *original_context }
+        // SAFETY: Pemanggil Win64 menyediakan scratch `X64Context` 1232 byte; isi dengan konteks caller.
+        unsafe {
+            *original_context = *captured_context;
+            &mut *original_context
+        }
     };
     let mut unwind_record = if exception_record.is_null() {
         ExceptionRecord {
@@ -3855,17 +4051,24 @@ extern "win64" fn win64_rtl_unwind_ex(
         copy
     };
 
-    for frame_idx in 0..MAX_SEH_WALK_FRAMES {
+    for _frame_idx in 0..MAX_SEH_WALK_FRAMES {
         let mut image_base = 0u64;
         let control_pc = ctx.rip;
-        let is_return_addr = frame_idx > 0 || original_context.is_null();
         let fn_entry = lookup_function_entry_for_pc(
             control_pc,
-            is_return_addr,
+            true,
             core::ptr::from_mut(&mut image_base),
             history_table,
         );
         if fn_entry.is_null() {
+            // Jika walk menabrak frame Rust host (`raise_exception_impl`), jembatani kembali
+            // ke `X64Context` guest yang disimpan sebelum dispatch language handler.
+            let bridged = with_current_thread(|tc| tc.pop_exception_dispatch_context_above(ctx.rsp))
+                .flatten();
+            if let Some(guest_ctx) = bridged {
+                *ctx = guest_ctx;
+                continue;
+            }
             break;
         }
         let prev_ctx = *ctx;
@@ -3921,16 +4124,124 @@ extern "win64" fn win64_rtl_unwind_ex(
         }
     }
 
+    let mut final_target_ip = target_ip;
+    if unwind_record.exception_code == STATUS_UNWIND_CONSOLIDATE
+        && unwind_record.number_parameters >= 1
+        && unwind_record.exception_information[0] != 0
+    {
+        let cb_ptr = core::ptr::with_exposed_provenance::<()>(
+            usize::try_from(unwind_record.exception_information[0]).unwrap_or(0),
+        );
+        // SAFETY: Kontrak `STATUS_UNWIND_CONSOLIDATE` menyimpan fungsi `fn(*const ExceptionRecord) -> u64`
+        // di `ExceptionInformation[0]` untuk mengeksekusi catch funclet dan mengembalikan IP lanjutan.
+        let consolidate_cb: ConsolidateCallbackFn = unsafe { core::mem::transmute(cb_ptr) };
+        let resumed_ip = consolidate_cb(core::ptr::from_ref(&unwind_record));
+        if resumed_ip != 0 {
+            final_target_ip = resumed_ip;
+        }
+    }
+
+    let _ = with_current_thread(|tc| tc.prune_exception_dispatch_contexts_below(ctx.rsp));
     ctx.rax = return_value;
-    if target_ip != 0 {
-        ctx.rip = target_ip;
+    if final_target_ip != 0 {
+        ctx.rip = final_target_ip;
     }
     trace_named_call("kernel32.dll", "RtlUnwindEx", return_value);
     // SAFETY: `ctx` memuat `rsp`, `rip`, dan register non-volatil hasil unwind yang valid.
     unsafe { restore_and_jump_x64_context(core::ptr::from_ref(ctx)) };
 }
 
-extern "win64" fn win64_add_vectored_exception_handler(
+#[unsafe(naked)]
+extern "win64" fn win64_rtl_unwind_ex(
+    _target_frame: u64,
+    _target_ip: u64,
+    _exception_record: *const ExceptionRecord,
+    _return_value: u64,
+    _original_context: *mut X64Context,
+    _history_table: *mut u8,
+) {
+    // Frame 0x528 byte menyelaraskan rsp ke kelipatan 16 sebelum `call rtl_unwind_ex_impl`:
+    //   [rsp + 0x00..0x20] ruang cadangan 32-byte ABI Win64
+    //   [rsp + 0x20]       arg 5 (original_context)
+    //   [rsp + 0x28]       arg 6 (history_table)
+    //   [rsp + 0x30]       arg 7 (captured_context)
+    //   [rsp + 0x40..0x510] X64Context (1232 byte = 0x4D0, 16-byte aligned)
+    //   [rsp + 0x528]      return address pemanggil (rip)
+    //   rsp + 0x530        stack pointer pemanggil (rsp)
+    //   [rsp + 0x550]      original_context pemanggil
+    //   [rsp + 0x558]      history_table pemanggil
+    core::arch::naked_asm!(
+        "sub rsp, 0x528",
+        "mov [rsp + 0x00], rcx",
+        "mov [rsp + 0x08], rdx",
+        "mov [rsp + 0x10], r8",
+        "mov [rsp + 0x18], r9",
+        "mov [rsp + 0x20], rax",
+        "mov [rsp + 0x28], rdi",
+        "lea rdi, [rsp + 0x40]",
+        "xor eax, eax",
+        "mov ecx, 154",
+        "cld",
+        "rep stosq",
+        "mov rcx, [rsp + 0x00]",
+        "mov rdx, [rsp + 0x08]",
+        "mov r8,  [rsp + 0x10]",
+        "mov r9,  [rsp + 0x18]",
+        "mov rax, [rsp + 0x20]",
+        "mov rdi, [rsp + 0x28]",
+        "mov dword ptr [rsp + 0x40 + 0x30], {ctx_full}",
+        "stmxcsr [rsp + 0x40 + 0x34]",
+        "mov [rsp + 0x40 + 0x78], rax",
+        "mov [rsp + 0x40 + 0x80], rcx",
+        "mov [rsp + 0x40 + 0x88], rdx",
+        "mov [rsp + 0x40 + 0x90], rbx",
+        "lea rax, [rsp + 0x530]",
+        "mov [rsp + 0x40 + 0x98], rax",
+        "mov [rsp + 0x40 + 0xA0], rbp",
+        "mov [rsp + 0x40 + 0xA8], rsi",
+        "mov [rsp + 0x40 + 0xB0], rdi",
+        "mov [rsp + 0x40 + 0xB8], r8",
+        "mov [rsp + 0x40 + 0xC0], r9",
+        "mov [rsp + 0x40 + 0xC8], r10",
+        "mov [rsp + 0x40 + 0xD0], r11",
+        "mov [rsp + 0x40 + 0xD8], r12",
+        "mov [rsp + 0x40 + 0xE0], r13",
+        "mov [rsp + 0x40 + 0xE8], r14",
+        "mov [rsp + 0x40 + 0xF0], r15",
+        "mov rax, [rsp + 0x528]",
+        "mov [rsp + 0x40 + 0xF8], rax",
+        "pushfq",
+        "pop rax",
+        "mov dword ptr [rsp + 0x40 + 0x44], eax",
+        "movdqu [rsp + 0x40 + 0x1A0], xmm0",
+        "movdqu [rsp + 0x40 + 0x1B0], xmm1",
+        "movdqu [rsp + 0x40 + 0x1C0], xmm2",
+        "movdqu [rsp + 0x40 + 0x1D0], xmm3",
+        "movdqu [rsp + 0x40 + 0x1E0], xmm4",
+        "movdqu [rsp + 0x40 + 0x1F0], xmm5",
+        "movdqu [rsp + 0x40 + 0x200], xmm6",
+        "movdqu [rsp + 0x40 + 0x210], xmm7",
+        "movdqu [rsp + 0x40 + 0x220], xmm8",
+        "movdqu [rsp + 0x40 + 0x230], xmm9",
+        "movdqu [rsp + 0x40 + 0x240], xmm10",
+        "movdqu [rsp + 0x40 + 0x250], xmm11",
+        "movdqu [rsp + 0x40 + 0x260], xmm12",
+        "movdqu [rsp + 0x40 + 0x270], xmm13",
+        "movdqu [rsp + 0x40 + 0x280], xmm14",
+        "movdqu [rsp + 0x40 + 0x290], xmm15",
+        "mov rax, [rsp + 0x550]",
+        "mov [rsp + 0x20], rax",
+        "mov rax, [rsp + 0x558]",
+        "mov [rsp + 0x28], rax",
+        "lea rax, [rsp + 0x40]",
+        "mov [rsp + 0x30], rax",
+        "call {impl_fn}",
+        ctx_full = const CONTEXT_FULL,
+        impl_fn = sym rtl_unwind_ex_impl,
+    );
+}
+
+pub(crate) extern "win64" fn win64_add_vectored_exception_handler(
     first: u32,
     handler: Option<VectoredExceptionHandlerFn>,
 ) -> u64 {
@@ -3945,7 +4256,7 @@ extern "win64" fn win64_add_vectored_exception_handler(
     handle
 }
 
-extern "win64" fn win64_remove_vectored_exception_handler(handle: u64) -> u32 {
+pub(crate) extern "win64" fn win64_remove_vectored_exception_handler(handle: u64) -> u32 {
     let removed = with_runtime(|state| state.vectored_handlers.remove(handle)).unwrap_or(false);
     let result = u32::from(removed);
     trace_named_call(
@@ -4010,6 +4321,19 @@ extern "win64" fn raise_exception_impl(
     // Frame-based SEH / C++ unwind (`.pdata` `UNW_FLAG_EHANDLER`), sepenuhnya di luar `FutexLock`.
     // SAFETY: `context_ptr` valid 1232B di stack stub `win64_raise_exception`.
     let mut walk_ctx = unsafe { *context_ptr };
+    struct ExceptionDispatchGuard(bool);
+    impl Drop for ExceptionDispatchGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                let _ = with_current_thread(|tc| {
+                    let _ = tc.pop_exception_dispatch_context();
+                });
+            }
+        }
+    }
+    let pushed = with_current_thread(|tc| tc.push_exception_dispatch_context(walk_ctx))
+        .unwrap_or(false);
+    let _dispatch_guard = ExceptionDispatchGuard(pushed);
     for _ in 0..MAX_SEH_WALK_FRAMES {
         let mut image_base = 0u64;
         let control_pc = walk_ctx.rip;
@@ -5366,5 +5690,250 @@ pub(crate) mod tests {
             let sys_hi = base.add(0x018).cast::<u32>().read_volatile();
             assert!(sys_hi > 0, "expected live SystemTime high part > 0");
         }
+    }
+
+    #[test]
+    fn win64_api_virtual_query_layers_stack_module_and_proc_maps() {
+        let _serial = ACTIVE_RUNTIME_TEST_LOCK.lock();
+        let mut state = make_test_state();
+        let Ok(ev) = state
+            .ntsync
+            .create_event(EventResetMode::Manual, InitialEventState::Nonsignaled)
+        else {
+            panic!("expected event");
+        };
+        let main_id = state.thread_manager.allocate_id();
+        let tid = ThreadId(sys_gettid());
+        let Ok(cb) = ThreadControlBlock::new_for_main_thread(
+            main_id,
+            ev,
+            tid,
+            0x7100_0000,
+            0x7100_8000,
+        ) else {
+            panic!("new_for_main_thread failed");
+        };
+        state.thread_manager.register(cb);
+
+        let Some(mod_len) = core::num::NonZeroUsize::new(0x2000) else {
+            panic!("const size");
+        };
+        let Ok(mod_base) = crate::syscall::sys_mmap(
+            None,
+            mod_len,
+            crate::syscall::PROT_READ | crate::syscall::PROT_WRITE,
+            crate::syscall::MAP_PRIVATE | crate::syscall::MAP_ANONYMOUS,
+            None,
+            0,
+        ) else {
+            panic!("mmap failed");
+        };
+        let mod_addr = u64::try_from(mod_base.as_ptr().addr()).unwrap_or(0);
+        let mod_h = ModuleHandle(mod_addr);
+        state
+            .module_loader
+            .register_test_module_range(mod_h, VirtualAddress::new(mod_addr), 0x2000);
+        state.module_loader.insert_mapped_image_for_test(
+            mod_h,
+            mod_base,
+            mod_len,
+            portable_executable::RelativeVirtualAddress::new(0x1000),
+            None,
+            SmallVec::new(),
+        );
+        state
+            .module_loader
+            .set_module_page_protect(mod_h, mod_addr + 0x1000, mod_addr + 0x2000, PAGE_EXECUTE_READ);
+
+        let lock = FutexLock::new(state);
+        let _guard = ActiveRuntimeGuard::install(&lock);
+
+        let mut mbi = MemoryBasicInformation {
+            base_address: 0,
+            allocation_base: 0,
+            allocation_protect: 0,
+            partition_id: 0,
+            padding0: 0,
+            region_size: 0,
+            state: 0,
+            protect: 0,
+            memory_type: 0,
+            padding1: 0,
+        };
+        let mbi_size = u64::try_from(core::mem::size_of::<MemoryBasicInformation>()).unwrap_or(48);
+
+        // 1. Thread stack range dari ThreadManager.
+        let stack_probe = core::ptr::without_provenance::<u8>(0x7100_1234);
+        assert_eq!(win64_virtual_query(stack_probe, &mut mbi, mbi_size), mbi_size);
+        assert_eq!(mbi.state, MEM_COMMIT);
+        assert_eq!(mbi.protect, PAGE_READWRITE);
+        assert_eq!(mbi.allocation_base, 0x7100_0000);
+
+        // 2. Halaman modul PE dari ModuleLoader (`MEM_IMAGE`).
+        let mod_probe = core::ptr::with_exposed_provenance::<u8>(
+            usize::try_from(mod_addr + 0x1080).unwrap_or(0),
+        );
+        assert_eq!(win64_virtual_query(mod_probe, &mut mbi, mbi_size), mbi_size);
+        assert_eq!(mbi.state, MEM_COMMIT);
+        assert_eq!(mbi.protect, PAGE_EXECUTE_READ);
+        assert_eq!(mbi.memory_type, 0x0100_0000);
+
+        // 3. Fallback `/proc/self/maps` untuk stack lokal nyata.
+        let local_var = 42u64;
+        assert_eq!(
+            win64_virtual_query(core::ptr::from_ref(&local_var).cast::<u8>(), &mut mbi, mbi_size),
+            mbi_size
+        );
+        assert_eq!(mbi.state, MEM_COMMIT);
+        assert!(mbi.region_size >= 4096);
+        assert_ne!(mbi.protect, 0);
+
+        // 4. Error path: buffer null atau ukuran terlalu kecil.
+        assert_eq!(win64_virtual_query(stack_probe, core::ptr::null_mut(), mbi_size), 0);
+        assert_eq!(win64_virtual_query(stack_probe, &mut mbi, 16), 0);
+    }
+
+    #[test]
+    fn win64_api_open_thread_and_duplicate_current_thread_cache_tid() {
+        let _serial = ACTIVE_RUNTIME_TEST_LOCK.lock();
+        let mut state = make_test_state();
+        let Ok(ev) = state
+            .ntsync
+            .create_event(EventResetMode::Manual, InitialEventState::Nonsignaled)
+        else {
+            panic!("expected event");
+        };
+        let main_id = state.thread_manager.allocate_id();
+        let tid = ThreadId(sys_gettid());
+        let Ok(cb) = ThreadControlBlock::new_for_main_thread(
+            main_id,
+            ev,
+            tid,
+            0x7000_0000,
+            0x7001_0000,
+        ) else {
+            panic!("new_for_main_thread failed");
+        };
+        state.thread_manager.register(cb);
+
+        let mut tc = match ThreadContext::allocate(0x1_4000_0000, 0x7001_0000, 0x7000_0000) {
+            Ok(c) => c,
+            Err(err) => panic!("ThreadContext failed: {err:?}"),
+        };
+        let tc_ptr = core::ptr::from_mut(&mut tc);
+        tc.set_host_context_ptr(tc_ptr);
+        tc.set_control_block_ptr(cb.cast::<u8>().as_ptr());
+        assert_eq!(tc.install_gs(), Ok(()));
+
+        let lock = FutexLock::new(state);
+        let _guard = ActiveRuntimeGuard::install(&lock);
+
+        let Some(open_thread_va) =
+            crate::kernel32_wave3a_stubs::resolve_kernel32_wave3a_stub("OpenThread")
+        else {
+            panic!("missing OpenThread");
+        };
+        let open_ptr = core::ptr::with_exposed_provenance::<()>(
+            usize::try_from(open_thread_va.as_u64()).unwrap_or(0),
+        );
+        // SAFETY: Signature `OpenThread(DWORD, BOOL, DWORD) -> HANDLE`.
+        let open_thread: extern "win64" fn(u32, i32, u32) -> u64 =
+            unsafe { core::mem::transmute(open_ptr) };
+
+        let h_opened = open_thread(0x001F_FFFF, 0, tid.0);
+        assert_ne!(h_opened, 0);
+        assert_eq!(open_thread(0x001F_FFFF, 0, 0x7FFF_FFFE), 0);
+
+        let mut ctx = X64Context::default();
+        assert_eq!(crate::thread_suspend::k32_get_thread_context(h_opened, &mut ctx), 1);
+
+        let mut h_dup = 0u64;
+        assert_eq!(
+            win64_duplicate_handle(
+                Handle::CURRENT_PROCESS.0,
+                CURRENT_THREAD_PSEUDO_HANDLE,
+                Handle::CURRENT_PROCESS.0,
+                &mut h_dup,
+                0,
+                0,
+                2,
+            ),
+            1
+        );
+        assert_ne!(h_dup, 0);
+        assert_ne!(h_dup, CURRENT_THREAD_PSEUDO_HANDLE);
+        assert_eq!(crate::thread_suspend::k32_get_thread_context(h_dup, &mut ctx), 1);
+
+        assert_eq!(win64_close_handle(h_opened), 1);
+        assert_eq!(win64_close_handle(h_dup), 1);
+        tc.clear_host_context_ptr();
+        tc.reset_gs();
+    }
+
+    #[test]
+    fn win64_api_rtl_unwind_ex_runs_consolidate_callback_and_jumps_to_returned_ip() {
+        static CONSOLIDATE_CALLED: AtomicU64 = AtomicU64::new(0);
+        static LANDING_TARGET_IP: AtomicU64 = AtomicU64::new(0);
+        CONSOLIDATE_CALLED.store(0, Ordering::Release);
+
+        extern "win64" fn test_consolidate_cb(rec: *const ExceptionRecord) -> u64 {
+            // SAFETY: `rec` valid selama panggilan `RtlUnwindEx`.
+            let code = unsafe { (*rec).exception_code };
+            CONSOLIDATE_CALLED.store(u64::from(code), Ordering::Release);
+            LANDING_TARGET_IP.load(Ordering::Acquire)
+        }
+
+        let mut rec = ExceptionRecord {
+            exception_code: 0x8000_0029, // STATUS_UNWIND_CONSOLIDATE
+            exception_flags: 0,
+            exception_record: 0,
+            exception_address: 0,
+            number_parameters: 1,
+            padding0: 0,
+            exception_information: [0; EXCEPTION_MAXIMUM_PARAMETERS],
+        };
+        rec.exception_information[0] =
+            u64::try_from((test_consolidate_cb as *const ()).addr()).unwrap_or(0);
+
+        let mut ctx = X64Context::default();
+        let mut landed_rax = 0u64;
+        // SAFETY: Memanggil `win64_rtl_unwind_ex` dengan `STATUS_UNWIND_CONSOLIDATE`;
+        // callback mengembalikan label `2:` di dalam blok `asm!` sehingga eksekusi kembali utuh.
+        unsafe {
+            core::arch::asm!(
+                "push rbp",
+                "push rbx",
+                "push r12",
+                "push r13",
+                "push r14",
+                "push r15",
+                "lea rax, [rip + 2f]",
+                "mov [rsi], rax",
+                "sub rsp, 0x30",
+                "xor rcx, rcx",
+                "xor rdx, rdx",
+                "mov r9, 0x1337",
+                "mov [rsp + 0x20], rdi",
+                "mov qword ptr [rsp + 0x28], 0",
+                "call {unwind_ex}",
+                "2:",
+                "add rsp, 0x30",
+                "pop r15",
+                "pop r14",
+                "pop r13",
+                "pop r12",
+                "pop rbx",
+                "pop rbp",
+                in("rsi") LANDING_TARGET_IP.as_ptr(),
+                in("rdi") core::ptr::from_mut(&mut ctx),
+                inout("r8") core::ptr::from_ref(&rec) => _,
+                unwind_ex = sym win64_rtl_unwind_ex,
+                lateout("rax") landed_rax,
+                out("rcx") _, out("rdx") _,
+                out("r9") _, out("r10") _, out("r11") _,
+            );
+        }
+        assert_eq!(CONSOLIDATE_CALLED.load(Ordering::Acquire), 0x8000_0029);
+        assert_eq!(landed_rax, 0x1337);
     }
 }

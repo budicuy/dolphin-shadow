@@ -267,6 +267,12 @@ extern "C" fn crash_signal_handler(sig: i32, siginfo: *const u8, ucontext: *cons
     }
 
     let _ = sys_write(FileDescriptor::STANDARD_ERROR, &buf[..pos]);
+    // SAFETY: `current_thread_context` dan `dump_call_ring_to_stderr` 100% async-signal-safe (tanpa lock/heap).
+    if let Some(ctx_ptr) = unsafe { crate::thread_context::ThreadContext::current_thread_context() }
+    {
+        // SAFETY: `ctx_ptr` menunjuk `ThreadContext` milik thread yang sedang mengalami crash.
+        unsafe { (*ctx_ptr).dump_call_ring_to_stderr() };
+    }
     sys_exit_group(128i32.saturating_add(sig));
 }
 

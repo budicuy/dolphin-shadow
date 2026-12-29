@@ -135,6 +135,8 @@ pub struct ThreadControlBlock {
     child_tid_futex: AtomicU32,
     stack_base: Option<NonNull<u8>>,
     stack_total_len: Option<NonZeroUsize>,
+    stack_range_low: AtomicU64,
+    stack_range_high: AtomicU64,
     join_handle: AtomicPtr<u8>,
     join_fn_addr: AtomicUsize,
     tls_array_ptr: AtomicU64,
@@ -176,6 +178,24 @@ impl ThreadControlBlock {
     /// static_tls_array_ptr - Mengembalikan alamat array `gs:[0x58]` aktif, atau `0` bila sudah dilepas.
     pub fn static_tls_array_ptr(&self) -> u64 {
         self.tls_array_ptr.load(Ordering::Acquire)
+    }
+
+    /// set_stack_range - Mencatat rentang alamat stack aktif `[low, high)` untuk `VirtualQuery`.
+    ///
+    /// # Parameters
+    /// - `low`: Batas bawah stack thread (`TEB.StackLimit`).
+    /// - `high`: Batas atas stack thread (`TEB.StackBase`).
+    pub fn set_stack_range(&self, low: u64, high: u64) {
+        self.stack_range_low.store(low, Ordering::Release);
+        self.stack_range_high.store(high, Ordering::Release);
+    }
+
+    /// stack_range - Mengembalikan rentang stack thread `(low, high)` yang terakhir dicatat.
+    pub fn stack_range(&self) -> (u64, u64) {
+        (
+            self.stack_range_low.load(Ordering::Acquire),
+            self.stack_range_high.load(Ordering::Acquire),
+        )
     }
 
     /// done_event - Mengembalikan event manual-reset `/dev/ntsync` penanda selesai thread.
@@ -291,10 +311,65 @@ impl ThreadControlBlock {
                 child_tid_futex: AtomicU32::new(0),
                 stack_base: None,
                 stack_total_len: None,
+                stack_range_low: AtomicU64::new(0),
+                stack_range_high: AtomicU64::new(0),
                 join_handle: AtomicPtr::new(core::ptr::null_mut()),
                 join_fn_addr: AtomicUsize::new(0),
                 tls_array_ptr: AtomicU64::new(0),
                 ref_count: AtomicU32::new(2),
+                has_exited: AtomicBool::new(false),
+            });
+        }
+        Ok(control_block)
+    }
+
+    /// new_for_main_thread - Membuat `ThreadControlBlock` untuk main thread proses OS.
+    ///
+    /// # Parameters
+    /// - `id`: `ThreadObjectId` dari `ThreadManager::allocate_id`.
+    /// - `done_event`: Event `/dev/ntsync` manual-reset penanda selesai.
+    /// - `tid`: `ThreadId` milik main thread aktif.
+    /// - `stack_low`: Batas bawah stack main thread.
+    /// - `stack_high`: Batas atas stack main thread.
+    ///
+    /// # Returns
+    /// `NonNull<ThreadControlBlock>` dengan `ref_count == 1` (dimiliki oleh `ThreadManager`,
+    /// tanpa `munmap` stack maupun blokir `child_tid_futex` saat `reap_all`).
+    ///
+    /// # Errors
+    /// Mengembalikan `HostError::IoError` jika alokasi gagal.
+    pub fn new_for_main_thread(
+        id: ThreadObjectId,
+        done_event: NtSyncObjectId,
+        tid: ThreadId,
+        stack_low: u64,
+        stack_high: u64,
+    ) -> Result<NonNull<Self>, HostError> {
+        let allocator = MmapAllocator::new();
+        let cb_layout = Layout::new::<Self>()
+            .align_to(16)
+            .map_err(|_| HostError::IoError("invalid ThreadControlBlock layout"))?;
+        // SAFETY: `cb_layout` valid dan non-nol.
+        let cb_raw = unsafe { allocator.alloc(cb_layout) };
+        let Some(control_block) = NonNull::new(cb_raw.cast::<Self>()) else {
+            return Err(HostError::IoError("failed to allocate main ThreadControlBlock"));
+        };
+        // SAFETY: `control_block` baru dialokasikan dan unik.
+        unsafe {
+            control_block.as_ptr().write(Self {
+                id,
+                tid: AtomicU32::new(tid.0),
+                exit_code: AtomicU32::new(STILL_ACTIVE),
+                done_event,
+                child_tid_futex: AtomicU32::new(0),
+                stack_base: None,
+                stack_total_len: None,
+                stack_range_low: AtomicU64::new(stack_low),
+                stack_range_high: AtomicU64::new(stack_high),
+                join_handle: AtomicPtr::new(core::ptr::null_mut()),
+                join_fn_addr: AtomicUsize::new(0),
+                tls_array_ptr: AtomicU64::new(0),
+                ref_count: AtomicU32::new(1),
                 has_exited: AtomicBool::new(false),
             });
         }
@@ -458,6 +533,79 @@ impl ThreadManager {
             // SAFETY: Setiap entri dalam `self.entries` dijaga hidup oleh referensi registri.
             if unsafe { entry.as_ref().id() } == id {
                 return Some(*entry);
+            }
+        }
+        None
+    }
+
+    /// find_by_tid - Mencari `ThreadControlBlock` berdasarkan `ThreadId` Linux/Win32.
+    ///
+    /// # Parameters
+    /// - `tid`: Identifikator thread non-nol.
+    ///
+    /// # Returns
+    /// `Some(NonNull<ThreadControlBlock>)` bila thread masih terdaftar.
+    pub fn find_by_tid(&self, tid: ThreadId) -> Option<NonNull<ThreadControlBlock>> {
+        if tid.0 == 0 {
+            return None;
+        }
+        for entry in &self.entries {
+            // SAFETY: Setiap entri dalam `self.entries` dijaga hidup oleh referensi registri.
+            if unsafe { entry.as_ref().thread_id() } == tid {
+                return Some(*entry);
+            }
+        }
+        None
+    }
+
+    /// query_thread_stack_region - Mengembalikan `MemoryBasicInformation` untuk halaman stack thread aktif.
+    ///
+    /// # Parameters
+    /// - `page_addr`: Alamat virtual yang telah diselaraskan ke batas halaman 4 KiB.
+    ///
+    /// # Returns
+    /// `Some(MemoryBasicInformation)` (`MEM_COMMIT`, `PAGE_READWRITE`, `MEM_PRIVATE`) bila berada
+    /// di dalam rentang stack salah satu thread aktif.
+    ///
+    /// # Context
+    /// Melindungi pemindai stack (seperti Boehm GC) dari perbedaan layout guard page `MADV_GUARD_INSTALL`.
+    pub fn query_thread_stack_region(
+        &self,
+        page_addr: u64,
+    ) -> Option<windows_runtime::virtual_memory::MemoryBasicInformation> {
+        const PAGE_SIZE_U64: u64 = 0x1000;
+        const PAGE_MASK_U64: u64 = PAGE_SIZE_U64 - 1;
+        const MEM_COMMIT_FLAG: u32 = 0x1000;
+        const PAGE_READWRITE_FLAG: u32 = 0x04;
+        const MEM_PRIVATE_FLAG: u32 = 0x0002_0000;
+
+        for entry in &self.entries {
+            // SAFETY: Entri dijaga hidup oleh referensi registri `ThreadManager`.
+            let block = unsafe { entry.as_ref() };
+            if block.is_exited() {
+                continue;
+            }
+            let (low, high) = block.stack_range();
+            if high <= low {
+                continue;
+            }
+            let low_aligned = low & !PAGE_MASK_U64;
+            let high_aligned = high
+                .checked_add(PAGE_MASK_U64)
+                .map_or(high, |v| v & !PAGE_MASK_U64);
+            if page_addr >= low_aligned && page_addr < high_aligned {
+                return Some(windows_runtime::virtual_memory::MemoryBasicInformation {
+                    base_address: page_addr,
+                    allocation_base: low_aligned,
+                    allocation_protect: PAGE_READWRITE_FLAG,
+                    partition_id: 0,
+                    padding0: 0,
+                    region_size: high_aligned.saturating_sub(page_addr),
+                    state: MEM_COMMIT_FLAG,
+                    protect: PAGE_READWRITE_FLAG,
+                    memory_type: MEM_PRIVATE_FLAG,
+                    padding1: 0,
+                });
             }
         }
         None
@@ -717,6 +865,10 @@ pub unsafe fn run_child_bootstrap_and_return(
         }
         ctx.refresh_thread_id();
         bootstrap.control_block.as_ref().set_thread_id(ThreadId(tid));
+        bootstrap
+            .control_block
+            .as_ref()
+            .set_stack_range(resolved_limit, resolved_base);
     }
     if let Some(slot) = ready_tid {
         slot.store(tid, Ordering::Release);
@@ -897,6 +1049,8 @@ pub fn spawn_guest_thread(
             child_tid_futex: AtomicU32::new(1),
             stack_base: Some(stack_base),
             stack_total_len: Some(total_len),
+            stack_range_low: AtomicU64::new(stack_limit),
+            stack_range_high: AtomicU64::new(stack_top),
             join_handle: AtomicPtr::new(core::ptr::null_mut()),
             join_fn_addr: AtomicUsize::new(0),
             tls_array_ptr: AtomicU64::new(tls_array_ptr),
@@ -1261,5 +1415,49 @@ mod tests {
             assert_eq!(cb.as_ref().exit_code(), 10);
             ThreadControlBlock::release_raw(cb, true);
         }
+    }
+
+    #[test]
+    fn thread_manager_main_thread_stack_query_and_find_by_tid_succeed() {
+        let mut device = match LinuxNtSyncDevice::open() {
+            Ok(dev) => dev,
+            Err(err) => panic!("expected /dev/ntsync: {err:?}"),
+        };
+        let Ok(ev) = device.create_event(EventResetMode::Manual, InitialEventState::Nonsignaled)
+        else {
+            panic!("expected event");
+        };
+        let mut manager = ThreadManager::new();
+        let id = manager.allocate_id();
+        let tid = ThreadId(sys_gettid());
+        let cb = match ThreadControlBlock::new_for_main_thread(
+            id,
+            ev,
+            tid,
+            0x7000_0000,
+            0x7001_0000,
+        ) {
+            Ok(ptr) => ptr,
+            Err(err) => panic!("new_for_main_thread failed: {err:?}"),
+        };
+        manager.register(cb);
+
+        assert_eq!(manager.find_by_tid(tid), Some(cb));
+        assert_eq!(manager.find_by_tid(ThreadId(0)), None);
+
+        let mbi = match manager.query_thread_stack_region(0x7000_2000) {
+            Some(info) => info,
+            None => panic!("expected stack MBI"),
+        };
+        assert_eq!(mbi.base_address, 0x7000_2000);
+        assert_eq!(mbi.allocation_base, 0x7000_0000);
+        assert_eq!(mbi.region_size, 0xE000);
+        assert_eq!(mbi.state, 0x1000);
+        assert_eq!(mbi.protect, 0x04);
+        assert_eq!(mbi.memory_type, 0x0002_0000);
+        assert!(manager.query_thread_stack_region(0x6FFF_F000).is_none());
+
+        // `reap_all` pada main thread tidak boleh memblokir atau me-`munmap` alamat stack.
+        manager.reap_all();
     }
 }

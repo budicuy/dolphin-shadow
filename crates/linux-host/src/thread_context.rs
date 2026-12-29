@@ -5,20 +5,46 @@ use core::alloc::{GlobalAlloc, Layout};
 use core::arch::asm;
 use core::num::NonZeroUsize;
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use windows_runtime::MAX_STATIC_TLS_SLOTS;
+use windows_runtime::unwind::X64Context;
 
 use crate::HostError;
 use crate::allocator::MmapAllocator;
 use crate::syscall::{
-    ARCH_SET_GS, MAP_ANONYMOUS, MAP_PRIVATE, PROT_READ, PROT_WRITE, sys_arch_prctl,
-    sys_arch_prctl_get_gs, sys_getpid, sys_gettid, sys_mmap, sys_munmap,
+    ARCH_SET_GS, FileDescriptor, MAP_ANONYMOUS, MAP_PRIVATE, PROT_READ, PROT_WRITE, sys_arch_prctl,
+    sys_arch_prctl_get_gs, sys_getpid, sys_gettid, sys_mmap, sys_munmap, sys_write,
 };
 
 const TEB_PAGE_SIZE: usize = 0x2000;
 const PEB_PAGE_SIZE: usize = 0x1000;
 const TLS_SLOT_COUNT: usize = 64;
 const FLS_SLOT_COUNT: usize = 64;
+const CALL_RING_CAPACITY: usize = 32;
+const CALL_RING_LIB_MAX: usize = 24;
+const CALL_RING_NAME_MAX: usize = 40;
+const MAX_EXCEPTION_DISPATCH_DEPTH: usize = 8;
+
+#[derive(Clone, Copy)]
+struct ApiCallRecord {
+    lib: [u8; CALL_RING_LIB_MAX],
+    lib_len: u8,
+    name: [u8; CALL_RING_NAME_MAX],
+    name_len: u8,
+    result: u64,
+}
+
+impl ApiCallRecord {
+    const fn empty() -> Self {
+        Self {
+            lib: [0; CALL_RING_LIB_MAX],
+            lib_len: 0,
+            name: [0; CALL_RING_NAME_MAX],
+            name_len: 0,
+            result: 0,
+        }
+    }
+}
 
 /// Callback destructor FLS Win64 (`PFLS_CALLBACK_FUNCTION`).
 pub type FlsCallbackFn = Option<extern "win64" fn(*mut u8)>;
@@ -219,6 +245,10 @@ pub struct ThreadContext {
     owns_peb: bool,
     control_block_ptr: *mut u8,
     alt_stack: Option<crate::crash_handler::CrashAltStackGuard>,
+    call_ring: [ApiCallRecord; CALL_RING_CAPACITY],
+    call_ring_seq: AtomicUsize,
+    exception_dispatch_stack: [Option<X64Context>; MAX_EXCEPTION_DISPATCH_DEPTH],
+    exception_dispatch_depth: usize,
 }
 
 impl ThreadContext {
@@ -412,6 +442,10 @@ impl ThreadContext {
             owns_peb: true,
             control_block_ptr: core::ptr::null_mut(),
             alt_stack: None,
+            call_ring: [ApiCallRecord::empty(); CALL_RING_CAPACITY],
+            call_ring_seq: AtomicUsize::new(0),
+            exception_dispatch_stack: [None; MAX_EXCEPTION_DISPATCH_DEPTH],
+            exception_dispatch_depth: 0,
         })
     }
 
@@ -465,6 +499,152 @@ impl ThreadContext {
     /// - `guard`: Guard `CrashAltStackGuard` milik thread ini.
     pub fn set_alt_stack_guard(&mut self, guard: Option<crate::crash_handler::CrashAltStackGuard>) {
         self.alt_stack = guard;
+    }
+
+    /// record_api_call - Mencatat satu panggilan API Win32 ke ring buffer 32-entri per-thread.
+    ///
+    /// # Parameters
+    /// - `library`: Nama DLL (dipotong maks 24 byte).
+    /// - `name`: Nama simbol (dipotong maks 40 byte).
+    /// - `result`: Nilai kembalian mentah 64-bit.
+    ///
+    /// # Context
+    /// Bebas alokasi heap dan bebas lock; pembaruan `call_ring_seq` memakai `Release` setelah slot terisi
+    /// agar pembacaan dari signal handler pada thread yang sama selalu konsisten.
+    pub fn record_api_call(&mut self, library: &str, name: &str, result: u64) {
+        let seq = self.call_ring_seq.load(Ordering::Relaxed);
+        let slot_idx = seq % CALL_RING_CAPACITY;
+        let lib_bytes = library.as_bytes();
+        let lib_len = lib_bytes.len().min(CALL_RING_LIB_MAX);
+        let name_bytes = name.as_bytes();
+        let name_len = name_bytes.len().min(CALL_RING_NAME_MAX);
+        let rec = &mut self.call_ring[slot_idx];
+        rec.lib[..lib_len].copy_from_slice(&lib_bytes[..lib_len]);
+        rec.lib_len = u8::try_from(lib_len).unwrap_or(0);
+        rec.name[..name_len].copy_from_slice(&name_bytes[..name_len]);
+        rec.name_len = u8::try_from(name_len).unwrap_or(0);
+        rec.result = result;
+        self.call_ring_seq
+            .store(seq.wrapping_add(1), Ordering::Release);
+    }
+
+    /// format_call_ring_into - Memformat riwayat panggilan API terakhir ke buffer stack tanpa alokasi.
+    ///
+    /// # Parameters
+    /// - `out`: Buffer tujuan UTF-8/ASCII.
+    ///
+    /// # Returns
+    /// Jumlah byte valid yang ditulis ke `out` (`0` bila ring masih kosong).
+    ///
+    /// # Context
+    /// 100% async-signal-safe: melewati slot yang berpotensi sedang ditulis saat sinyal datang.
+    pub fn format_call_ring_into(&self, out: &mut [u8]) -> usize {
+        let total = self.call_ring_seq.load(Ordering::Acquire);
+        if total == 0 || out.is_empty() {
+            return 0;
+        }
+        // Lewati maksimal 1 slot tertua ketika sudah wrap agar tidak bertabrakan dengan slot `total % 32`
+        // yang mungkin sedang ditimpa tepat saat sinyal crash terjadi pada thread ini.
+        let count = total.min(CALL_RING_CAPACITY - 1);
+        let start = total.wrapping_sub(count);
+        let mut pos = 0usize;
+        ring_push_bytes(out, &mut pos, b"[RING] recent Win32 calls:\n");
+        for offset in 0..count {
+            let idx = start.wrapping_add(offset) % CALL_RING_CAPACITY;
+            let rec = &self.call_ring[idx];
+            let lib_len = usize::from(rec.lib_len).min(CALL_RING_LIB_MAX);
+            let name_len = usize::from(rec.name_len).min(CALL_RING_NAME_MAX);
+            ring_push_bytes(out, &mut pos, b"  ");
+            ring_push_bytes(out, &mut pos, &rec.lib[..lib_len]);
+            ring_push_bytes(out, &mut pos, b"!");
+            ring_push_bytes(out, &mut pos, &rec.name[..name_len]);
+            ring_push_bytes(out, &mut pos, b" -> 0x");
+            ring_push_hex_u64(out, &mut pos, rec.result);
+            ring_push_bytes(out, &mut pos, b"\n");
+        }
+        pos
+    }
+
+    /// dump_call_ring_to_stderr - Mencetak ring buffer 32 panggilan terakhir ke `stderr` secara async-signal-safe.
+    ///
+    /// # Context
+    /// Hanya memakai buffer stack 2048 byte dan `sys_write(2, ...)`, aman dari signal handler `[CRASH]`.
+    pub fn dump_call_ring_to_stderr(&self) {
+        let mut buf = [0u8; 2048];
+        let written = self.format_call_ring_into(&mut buf);
+        if written > 0 {
+            let _ = sys_write(FileDescriptor::STANDARD_ERROR, &buf[..written]);
+        }
+    }
+
+    /// push_exception_dispatch_context - Menyimpan `X64Context` guest saat `RaiseException` masuk frame host.
+    ///
+    /// # Parameters
+    /// - `context`: Salinan penuh `X64Context` pada titik pemanggilan `RaiseException`.
+    ///
+    /// # Returns
+    /// `true` jika berhasil disimpan, `false` bila kedalaman nested exception mencapai batas (8).
+    ///
+    /// # Context
+    /// Memungkinkan `RtlUnwindEx` melompati frame Rust host (tanpa `.pdata`) kembali ke stack guest.
+    pub fn push_exception_dispatch_context(&mut self, context: X64Context) -> bool {
+        if self.exception_dispatch_depth >= MAX_EXCEPTION_DISPATCH_DEPTH {
+            return false;
+        }
+        self.exception_dispatch_stack[self.exception_dispatch_depth] = Some(context);
+        self.exception_dispatch_depth = self.exception_dispatch_depth.saturating_add(1);
+        true
+    }
+
+    /// pop_exception_dispatch_context - Mengeluarkan `X64Context` teratas dari tumpukan dispatch exception.
+    ///
+    /// # Returns
+    /// `Some(X64Context)` bila tumpukan tidak kosong.
+    pub fn pop_exception_dispatch_context(&mut self) -> Option<X64Context> {
+        if self.exception_dispatch_depth == 0 {
+            return None;
+        }
+        self.exception_dispatch_depth -= 1;
+        self.exception_dispatch_stack[self.exception_dispatch_depth].take()
+    }
+
+    /// pop_exception_dispatch_context_above - Mencari dan mengeluarkan konteks guest dengan `rsp >= min_rsp`.
+    ///
+    /// # Parameters
+    /// - `min_rsp`: Nilai `rsp` frame saat ini yang menabrak batas frame host tanpa `.pdata`.
+    ///
+    /// # Returns
+    /// `Some(X64Context)` dari konteks exception guest di atas `min_rsp`, atau `None`.
+    pub fn pop_exception_dispatch_context_above(&mut self, min_rsp: u64) -> Option<X64Context> {
+        while self.exception_dispatch_depth > 0 {
+            self.exception_dispatch_depth -= 1;
+            if let Some(ctx) = self.exception_dispatch_stack[self.exception_dispatch_depth].take()
+                && ctx.rsp >= min_rsp
+            {
+                return Some(ctx);
+            }
+        }
+        None
+    }
+
+    /// prune_exception_dispatch_contexts_below - Membersihkan konteks exception basi yang `rsp <= target_rsp`.
+    ///
+    /// # Parameters
+    /// - `target_rsp`: Nilai `rsp` tujuan lompatan `RtlUnwindEx`.
+    ///
+    /// # Context
+    /// Dipanggil tepat sebelum `restore_and_jump_x64_context` agar exception berikutnya tetap bersih.
+    pub fn prune_exception_dispatch_contexts_below(&mut self, target_rsp: u64) {
+        while self.exception_dispatch_depth > 0 {
+            let top_rsp = self.exception_dispatch_stack[self.exception_dispatch_depth - 1]
+                .map_or(0, |c| c.rsp);
+            if top_rsp <= target_rsp {
+                self.exception_dispatch_depth -= 1;
+                self.exception_dispatch_stack[self.exception_dispatch_depth] = None;
+            } else {
+                break;
+            }
+        }
     }
 
     /// clear_host_context_ptr - Mengosongkan pointer `ThreadContext` pada tail `HostTebPage`.
@@ -1276,6 +1456,36 @@ impl ThreadContext {
     }
 }
 
+fn ring_push_bytes(out: &mut [u8], pos: &mut usize, src: &[u8]) {
+    let avail = out.len().saturating_sub(*pos);
+    let count = avail.min(src.len());
+    if count > 0 {
+        out[*pos..*pos + count].copy_from_slice(&src[..count]);
+        *pos += count;
+    }
+}
+
+fn ring_push_hex_u64(out: &mut [u8], pos: &mut usize, mut value: u64) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut digits = [0u8; 16];
+    let mut len = 0usize;
+    if value == 0 {
+        digits[0] = b'0';
+        len = 1;
+    } else {
+        while value != 0 && len < 16 {
+            let nibble = usize::try_from(value & 0xF).unwrap_or(0);
+            digits[len] = HEX[nibble];
+            len += 1;
+            value >>= 4;
+        }
+    }
+    while len > 0 {
+        len -= 1;
+        ring_push_bytes(out, pos, &digits[len..len + 1]);
+    }
+}
+
 impl Drop for ThreadContext {
     fn drop(&mut self) {
         self.reset_gs();
@@ -1551,5 +1761,74 @@ mod tests {
             assert_eq!(peb_ptr.add(0x120).cast::<u16>().read_unaligned(), 19045);
             assert_eq!(peb_ptr.add(0x124).cast::<u32>().read_unaligned(), 2);
         }
+    }
+
+    #[test]
+    fn thread_context_call_ring_records_wraps_and_formats_safely() {
+        let mut ctx = match ThreadContext::allocate(0x1_4000_0000, 0x7FFF_1000, 0x7FFF_0000) {
+            Ok(context) => context,
+            Err(err) => panic!("expected TEB/PEB allocation: {err:?}"),
+        };
+        let mut buf = [0u8; 2048];
+        // Ring kosong tidak menulis entri apa pun.
+        assert_eq!(ctx.format_call_ring_into(&mut buf), 0);
+
+        // Rekam 35 panggilan (melebihi kapasitas 32) untuk menguji wrap-around.
+        for i in 0u64..35 {
+            if i == 0 {
+                ctx.record_api_call("kernel32.dll", "FirstEvictedCall", 0xAA);
+            } else if i == 34 {
+                ctx.record_api_call("ntdll.dll", "LastRecordedCall", 0xBEEF);
+            } else {
+                ctx.record_api_call("kernel32.dll", "MidCall", i);
+            }
+        }
+        let written = ctx.format_call_ring_into(&mut buf);
+        let text = core::str::from_utf8(&buf[..written]).unwrap_or("");
+        assert!(text.contains("ntdll.dll!LastRecordedCall -> 0xbeef"), "got: {text}");
+        assert!(!text.contains("FirstEvictedCall"), "oldest entry must be evicted: {text}");
+
+        // Boundary: buffer kecil tidak boleh panic.
+        let mut tiny = [0u8; 16];
+        let tiny_n = ctx.format_call_ring_into(&mut tiny);
+        assert!(tiny_n <= 16);
+    }
+
+    #[test]
+    fn thread_context_exception_dispatch_stack_pushes_bridges_above_and_prunes() {
+        let mut ctx = match ThreadContext::allocate(0x1_4000_0000, 0x7FFF_1000, 0x7FFF_0000) {
+            Ok(context) => context,
+            Err(err) => panic!("expected TEB/PEB allocation: {err:?}"),
+        };
+        let outer = windows_runtime::unwind::X64Context {
+            rsp: 0x7000_4000,
+            rip: 0x1_4000_1111,
+            ..windows_runtime::unwind::X64Context::default()
+        };
+        let inner = windows_runtime::unwind::X64Context {
+            rsp: 0x7000_2000,
+            rip: 0x1_4000_2222,
+            ..windows_runtime::unwind::X64Context::default()
+        };
+        assert!(ctx.push_exception_dispatch_context(outer));
+        assert!(ctx.push_exception_dispatch_context(inner));
+        // Menjembatani di atas RSP=0x7000_3000 harus melewati `inner` (0x2000) dan menemukan `outer` (0x4000).
+        let bridged = ctx.pop_exception_dispatch_context_above(0x7000_3000);
+        assert_eq!(bridged.map(|c| c.rip), Some(0x1_4000_1111));
+        assert!(ctx.pop_exception_dispatch_context_above(0x7000_1000).is_none());
+
+        // Uji kapasitas maksimum 8 slot dan pruning konteks basi.
+        for idx in 0u64..8 {
+            let item = windows_runtime::unwind::X64Context {
+                rsp: 0x7000_1000 + (8 - idx) * 0x100,
+                rip: 0x1_4000_0000 + idx,
+                ..windows_runtime::unwind::X64Context::default()
+            };
+            assert!(ctx.push_exception_dispatch_context(item));
+        }
+        assert!(!ctx.push_exception_dispatch_context(outer));
+        ctx.prune_exception_dispatch_contexts_below(0x7000_1600);
+        let remaining = ctx.pop_exception_dispatch_context();
+        assert_eq!(remaining.map(|c| c.rsp), Some(0x7000_1700));
     }
 }

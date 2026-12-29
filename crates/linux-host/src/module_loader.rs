@@ -861,6 +861,65 @@ impl ModuleLoader {
         Some(0x02) // Default header PE: PAGE_READONLY.
     }
 
+    /// query_module_region - Mengembalikan `MemoryBasicInformation` (`MEM_IMAGE`) untuk halaman modul PE.
+    ///
+    /// # Parameters
+    /// - `page_addr`: Alamat virtual yang telah diselaraskan ke batas halaman 4 KiB.
+    ///
+    /// # Returns
+    /// `Some(MemoryBasicInformation)` jika `page_addr` berada di dalam modul PE terpetakan.
+    ///
+    /// # Context
+    /// Menggabungkan seluruh halaman kontigu yang memiliki proteksi Win32 sama dalam satu modul.
+    pub fn query_module_region(
+        &self,
+        page_addr: u64,
+    ) -> Option<windows_runtime::virtual_memory::MemoryBasicInformation> {
+        const PAGE_SIZE_U64: u64 = 0x1000;
+        const MEM_COMMIT_FLAG: u32 = 0x1000;
+        const MEM_IMAGE_FLAG: u32 = 0x0100_0000;
+        const PAGE_EXECUTE_READ_FLAG: u32 = 0x20;
+        const PAGE_READONLY_FLAG: u32 = 0x02;
+
+        let entry = self.modules.find_by_address(VirtualAddress::new(page_addr))?;
+        let alloc_base = entry.handle.0;
+        let raw_end = alloc_base.checked_add(u64::from(entry.image_size))?;
+        let mod_end = raw_end
+            .checked_add(PAGE_SIZE_U64 - 1)
+            .map_or(raw_end, |v| v & !(PAGE_SIZE_U64 - 1));
+        if page_addr < alloc_base || page_addr >= mod_end {
+            return None;
+        }
+        let protect = self
+            .lookup_module_page_protect(entry.handle, page_addr)
+            .unwrap_or(PAGE_READONLY_FLAG);
+        let mut cur = page_addr.checked_add(PAGE_SIZE_U64)?;
+        while cur < mod_end {
+            let next_prot = self
+                .lookup_module_page_protect(entry.handle, cur)
+                .unwrap_or(PAGE_READONLY_FLAG);
+            if next_prot != protect {
+                break;
+            }
+            let Some(next) = cur.checked_add(PAGE_SIZE_U64) else {
+                break;
+            };
+            cur = next;
+        }
+        Some(windows_runtime::virtual_memory::MemoryBasicInformation {
+            base_address: page_addr,
+            allocation_base: alloc_base,
+            allocation_protect: PAGE_EXECUTE_READ_FLAG,
+            partition_id: 0,
+            padding0: 0,
+            region_size: cur.saturating_sub(page_addr),
+            state: MEM_COMMIT_FLAG,
+            protect,
+            memory_type: MEM_IMAGE_FLAG,
+            padding1: 0,
+        })
+    }
+
     /// set_module_page_protect - Memperbarui catatan proteksi Win32 halaman modul PE pasca `mprotect`.
     pub fn set_module_page_protect(
         &mut self,
@@ -2302,5 +2361,57 @@ mod tests {
                 .get_proc_address(spool_handle, SymbolLookup::Name("OpenPrinterW"))
                 .is_some()
         );
+    }
+
+    #[test]
+    fn module_loader_query_module_region_returns_mem_image_and_section_protect() {
+        let fs = HostFilesystem::new(b"/tmp");
+        let mut loader = ModuleLoader::new(fs, VirtualAddress::new(0x1000));
+        let Some(len) = core::num::NonZeroUsize::new(0x3000) else {
+            panic!("constant size");
+        };
+        let Ok(base_ptr) = crate::syscall::sys_mmap(
+            None,
+            len,
+            crate::syscall::PROT_READ | crate::syscall::PROT_WRITE,
+            crate::syscall::MAP_PRIVATE | crate::syscall::MAP_ANONYMOUS,
+            None,
+            0,
+        ) else {
+            panic!("mmap failed");
+        };
+        let base_addr = u64::try_from(base_ptr.as_ptr().addr()).unwrap_or(0);
+        let handle = ModuleHandle(base_addr);
+        loader.register_test_module_range(handle, VirtualAddress::new(base_addr), 0x3000);
+        loader.insert_mapped_image_for_test(
+            handle,
+            base_ptr,
+            len,
+            portable_executable::RelativeVirtualAddress::new(0x1000),
+            None,
+            SmallVec::new(),
+        );
+        loader.set_module_page_protect(handle, base_addr + 0x1000, base_addr + 0x2000, 0x20);
+        loader.set_module_page_protect(handle, base_addr + 0x2000, base_addr + 0x3000, 0x04);
+
+        let hdr = match loader.query_module_region(base_addr) {
+            Some(mbi) => mbi,
+            None => panic!("expected header MBI"),
+        };
+        assert_eq!(hdr.base_address, base_addr);
+        assert_eq!(hdr.allocation_base, base_addr);
+        assert_eq!(hdr.region_size, 0x1000);
+        assert_eq!(hdr.state, 0x1000);
+        assert_eq!(hdr.protect, 0x02);
+        assert_eq!(hdr.memory_type, 0x0100_0000);
+
+        let text = match loader.query_module_region(base_addr + 0x1000) {
+            Some(mbi) => mbi,
+            None => panic!("expected .text MBI"),
+        };
+        assert_eq!(text.protect, 0x20);
+        assert_eq!(text.region_size, 0x1000);
+
+        assert!(loader.query_module_region(base_addr + 0x3000).is_none());
     }
 }

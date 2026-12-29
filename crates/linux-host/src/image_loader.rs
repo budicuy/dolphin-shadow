@@ -594,13 +594,49 @@ pub fn load_and_run_executable_with_options(
     unsafe {
         asm!("mov {}, rsp", out(reg) current_rsp, options(nomem, nostack, preserves_flags));
     }
-    let stack_limit = current_rsp.saturating_sub(0x0010_0000);
-    let mut main_thread_context = ThreadContext::allocate(0, current_rsp, stack_limit)?;
+    let page_aligned_rsp = current_rsp & !0xFFF;
+    let (stack_limit, stack_base) =
+        if let Some(mbi) = crate::win64_api::query_proc_self_maps_region(page_aligned_rsp) {
+            let vma_top = mbi.base_address.saturating_add(mbi.region_size);
+            let low = mbi
+                .allocation_base
+                .min(current_rsp.saturating_sub(0x0010_0000));
+            (low, vma_top.max(current_rsp))
+        } else {
+            (
+                current_rsp.saturating_sub(0x0010_0000),
+                current_rsp.saturating_add(0xFFF) & !0xFFF,
+            )
+        };
+    let mut main_thread_context = ThreadContext::allocate(0, stack_base, stack_limit)?;
     let main_ctx_ptr = core::ptr::from_mut(&mut main_thread_context);
     main_thread_context.set_host_context_ptr(main_ctx_ptr);
     main_thread_context.install_gs()?;
 
     let mut state = RuntimeState::new(ntsync, trap_table, loader, trace_mode, 0);
+    if let Ok(main_done_ev) = windows_runtime::ntsync::NtSyncBackend::create_event(
+        &mut state.ntsync,
+        windows_runtime::ntsync::EventResetMode::Manual,
+        windows_runtime::ntsync::InitialEventState::Nonsignaled,
+    ) {
+        let main_id = state.thread_manager.allocate_id();
+        let main_tid = windows_runtime::nt_types::ThreadId(crate::syscall::sys_gettid());
+        if let Ok(main_cb) = crate::thread_manager::ThreadControlBlock::new_for_main_thread(
+            main_id,
+            main_done_ev,
+            main_tid,
+            stack_limit,
+            stack_base,
+        ) {
+            state.thread_manager.register(main_cb);
+            main_thread_context.set_control_block_ptr(main_cb.cast::<u8>().as_ptr());
+        } else {
+            let _ = windows_runtime::ntsync::NtSyncBackend::close_object(
+                &mut state.ntsync,
+                main_done_ev,
+            );
+        }
+    }
     state.set_main_thread_tls_array_ptr(main_thread_context.static_tls_array_ptr());
     state.set_thread_spawner(options.thread_spawner);
     state.driver_mode = options.compat_options.driver_mode;

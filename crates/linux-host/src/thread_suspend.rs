@@ -89,7 +89,7 @@ static HANDLE_TID_CACHE: [HandleTidEntry; MAX_SUSPEND_SLOTS] =
     [const { HandleTidEntry::empty() }; MAX_SUSPEND_SLOTS];
 static HANDLER_INSTALLED: AtomicBool = AtomicBool::new(false);
 
-fn cache_handle_tid(handle: u64, tid: u32) {
+pub(crate) fn cache_handle_tid(handle: u64, tid: u32) {
     if handle == 0 || tid == 0 {
         return;
     }
