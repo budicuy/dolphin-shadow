@@ -1443,7 +1443,30 @@ extern "win64" fn user32_system_parameters_info_w(
     _f_win_ini: u32,
 ) -> i32 {
     const SPI_GETNONCLIENTMETRICS: u32 = 0x0029;
+    const SPI_GETFONTSMOOTHING: u32 = 0x004A;
+    const SPI_GETFONTSMOOTHINGTYPE: u32 = 0x200A;
+    const SPI_GETFONTSMOOTHINGCONTRAST: u32 = 0x200C;
+    const SPI_GETFONTSMOOTHINGORIENTATION: u32 = 0x2012;
+    const FE_FONTSMOOTHINGSTANDARD: u32 = 0x0001;
+    const FE_FONTSMOOTHINGORIENTATIONRGB: u32 = 0x0001;
     const NCM_SIZE: usize = 504;
+    match ui_action {
+        SPI_GETFONTSMOOTHING | SPI_GETFONTSMOOTHINGTYPE | SPI_GETFONTSMOOTHINGCONTRAST | SPI_GETFONTSMOOTHINGORIENTATION => {
+            if pv_param.is_null() {
+                return 0;
+            }
+            let val = match ui_action {
+                SPI_GETFONTSMOOTHING => 1u32,
+                SPI_GETFONTSMOOTHINGTYPE => FE_FONTSMOOTHINGSTANDARD,
+                SPI_GETFONTSMOOTHINGCONTRAST => 1200u32,
+                _ => FE_FONTSMOOTHINGORIENTATIONRGB,
+            };
+            // SAFETY: Pemanggil Win64 menjamin `pv_param` writable 4 byte (`BOOL`/`UINT`) bila non-null.
+            unsafe { pv_param.cast::<u32>().write_unaligned(val) };
+            return 1;
+        }
+        _ => {}
+    }
     if ui_action == SPI_GETNONCLIENTMETRICS && !pv_param.is_null() {
         let cap = usize::try_from(ui_param).unwrap_or(0);
         if cap >= 500 {
@@ -5611,6 +5634,58 @@ mod tests {
         assert_eq!(i32::from_le_bytes([ncm[424], ncm[425], ncm[426], ncm[427]]), 400);
         let first_ch = u16::from_le_bytes([ncm[436], ncm[437]]);
         assert_eq!(first_ch, b'D' as u16);
+    }
+
+    #[test]
+    fn user32_system_parameters_info_w_enables_font_smoothing() {
+        let mut enabled: u32 = 0;
+        assert_eq!(
+            user32_system_parameters_info_w(0x004A, 0, core::ptr::from_mut(&mut enabled).cast(), 0),
+            1
+        );
+        assert_eq!(enabled, 1, "SPI_GETFONTSMOOTHING must report TRUE");
+
+        let mut smooth_type: u32 = 0;
+        assert_eq!(
+            user32_system_parameters_info_w(
+                0x200A,
+                0,
+                core::ptr::from_mut(&mut smooth_type).cast(),
+                0
+            ),
+            1
+        );
+        assert_eq!(smooth_type, 1, "SPI_GETFONTSMOOTHINGTYPE must report FE_FONTSMOOTHINGSTANDARD");
+
+        let mut contrast: u32 = 0;
+        assert_eq!(
+            user32_system_parameters_info_w(
+                0x200C,
+                0,
+                core::ptr::from_mut(&mut contrast).cast(),
+                0
+            ),
+            1
+        );
+        assert_eq!(contrast, 1200, "SPI_GETFONTSMOOTHINGCONTRAST must report 1200");
+
+        let mut orientation: u32 = 0;
+        assert_eq!(
+            user32_system_parameters_info_w(
+                0x2012,
+                0,
+                core::ptr::from_mut(&mut orientation).cast(),
+                0
+            ),
+            1
+        );
+        assert_eq!(
+            orientation, 1,
+            "SPI_GETFONTSMOOTHINGORIENTATION must report FE_FONTSMOOTHINGORIENTATIONRGB"
+        );
+
+        // Null pointer must remain safe.
+        assert_eq!(user32_system_parameters_info_w(0x004A, 0, core::ptr::null_mut(), 0), 0);
     }
 
     #[test]
