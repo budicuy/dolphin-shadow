@@ -6,7 +6,7 @@ use std::ffi::CString;
 use std::sync::OnceLock;
 
 use crate::ffi::DynamicLibrary;
-use crate::xkb_keymap::{ModifierFlags, XkbKeymapState};
+use crate::xkb_keymap::{ModifierFlags, XkbKeyText, XkbKeymapState};
 use crate::wayland_protocol::{
     ScalingInterfaces, UnstablePointerInterfaces, WL_COMPOSITOR_CREATE_SURFACE,
     WL_DISPLAY_GET_REGISTRY, WL_KEYBOARD_RELEASE, WL_MARSHAL_FLAG_DESTROY, WL_POINTER_RELEASE,
@@ -154,7 +154,7 @@ pub enum WaylandInputEvent {
         key: u32,
         pressed: bool,
         time_ms: u32,
-        text_utf32: Option<u32>,
+        key_text: XkbKeyText,
     },
     /// Perubahan status modifier efektif dari `wl_keyboard.modifiers`.
     Modifiers {
@@ -559,16 +559,16 @@ unsafe extern "C" fn on_kbd_key(
         // SAFETY: `data` menunjuk `Box<RegistryGlobals>` milik koneksi aktif.
         let globals = unsafe { &mut *data.cast::<RegistryGlobals>() };
         let pressed = state != 0;
-        let text_utf32 = if pressed {
-            globals.xkb.translate_key_utf32(key)
+        let key_text = if pressed {
+            globals.xkb.translate_key_text(key)
         } else {
-            None
+            XkbKeyText::NoChar
         };
         globals.input_events.push(WaylandInputEvent::Key {
             key,
             pressed,
             time_ms,
-            text_utf32,
+            key_text,
         });
     }
 }
@@ -2396,12 +2396,12 @@ mod tests {
                 key,
                 pressed,
                 time_ms,
-                text_utf32,
+                key_text,
             } => {
                 assert_eq!(key, 3);
                 assert!(pressed);
                 assert_eq!(time_ms, 100);
-                assert_eq!(text_utf32, Some(u32::from(b'@')));
+                assert_eq!(key_text, XkbKeyText::Char(u32::from(b'@')));
             }
             other => panic!("expected Key press event, got {other:?}"),
         }
@@ -2409,12 +2409,12 @@ mod tests {
             WaylandInputEvent::Key {
                 key,
                 pressed,
-                text_utf32,
+                key_text,
                 ..
             } => {
                 assert_eq!(key, 3);
                 assert!(!pressed);
-                assert_eq!(text_utf32, None);
+                assert_eq!(key_text, XkbKeyText::NoChar);
             }
             other => panic!("expected Key release event, got {other:?}"),
         }

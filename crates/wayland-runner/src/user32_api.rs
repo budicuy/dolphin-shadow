@@ -24,7 +24,7 @@ use crate::wayland_client::{
     FractionalScale120, WaylandConnection, WaylandInputEvent, WaylandWindowHandle,
     logical_coord_to_physical,
 };
-use crate::xkb_keymap::ModifierFlags;
+use crate::xkb_keymap::{ModifierFlags, XkbKeyText};
 
 /// Handle sintetis modul builtin `user32.dll`.
 pub const BUILTIN_USER32_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0006);
@@ -1608,7 +1608,7 @@ fn us_qwerty_char_for_entry(
     let ch = if entry.vk.is_ascii_uppercase() {
         if shift ^ caps_lock { hi } else { lo }
     } else if matches!(entry.vk, 0x60..=0x69 | 0x6E) {
-        if num_lock || shift {
+        if num_lock ^ shift {
             lo
         } else {
             return None;
@@ -1636,22 +1636,59 @@ fn ctrl_control_char(vk: u8) -> Option<u32> {
 fn resolve_wm_char(
     vk: u8,
     evdev_key: u32,
-    text_utf32: Option<u32>,
+    key_text: XkbKeyText,
     mods: ModifierFlags,
 ) -> Option<u32> {
     // Ctrl tanpa Alt menghasilkan karakter kontrol (mis. Ctrl+A -> 0x01).
+    // Pada layout non-US (mis. AZERTY), hormati karakter kontrol dari XKB bila `cp < 0x20`.
     // Saat Ctrl+Alt bersama (AltGr di layout Eropa), lanjutkan ke karakter teks XKB.
     if mods.ctrl && !mods.alt {
+        if let XkbKeyText::Char(cp) = key_text
+            && cp < 0x20
+        {
+            return Some(cp);
+        }
         return ctrl_control_char(vk);
     }
     if mods.alt && !mods.ctrl {
         return None;
     }
-    if let Some(cp) = text_utf32 {
-        return Some(cp);
+    match key_text {
+        XkbKeyText::Char(cp) => Some(cp),
+        XkbKeyText::NoChar => None,
+        XkbKeyText::NoKeymap => {
+            let entry = KEY_MAPPINGS.iter().find(|e| e.evdev == evdev_key)?;
+            us_qwerty_char_for_entry(entry, mods.shift, mods.caps_lock, mods.num_lock)
+        }
     }
-    let entry = KEY_MAPPINGS.iter().find(|e| e.evdev == evdev_key)?;
-    us_qwerty_char_for_entry(entry, mods.shift, mods.caps_lock, mods.num_lock)
+}
+
+fn generic_modifier_vk(vk: u8) -> u8 {
+    match vk {
+        0xA0 | 0xA1 => 0x10,
+        0xA2 | 0xA3 => 0x11,
+        0xA4 | 0xA5 => 0x12,
+        other => other,
+    }
+}
+
+fn key_state_from_byte(byte: u8) -> i16 {
+    let mut bits = 0u16;
+    if (byte & 0x80) != 0 {
+        bits |= 0x8000;
+    }
+    if (byte & 0x01) != 0 {
+        bits |= 0x0001;
+    }
+    i16::from_ne_bytes(bits.to_ne_bytes())
+}
+
+fn async_key_state_from_byte(byte: u8) -> i16 {
+    if (byte & 0x80) != 0 {
+        i16::from_ne_bytes(0x8001u16.to_ne_bytes())
+    } else {
+        0
+    }
 }
 
 fn set_single_vk(state: &mut User32State, vk: u8, pressed: bool) {
@@ -1695,8 +1732,20 @@ fn set_vk_pressed(state: &mut User32State, vk: u8, pressed: bool) {
 fn sync_modifiers_to_state(state: &mut User32State, mods: ModifierFlags) {
     state.modifiers = mods;
     set_single_vk(state, 0x10, mods.shift);
+    if !mods.shift {
+        set_single_vk(state, 0xA0, false);
+        set_single_vk(state, 0xA1, false);
+    }
     set_single_vk(state, 0x11, mods.ctrl);
+    if !mods.ctrl {
+        set_single_vk(state, 0xA2, false);
+        set_single_vk(state, 0xA3, false);
+    }
     set_single_vk(state, 0x12, mods.alt);
+    if !mods.alt {
+        set_single_vk(state, 0xA4, false);
+        set_single_vk(state, 0xA5, false);
+    }
     if mods.caps_lock {
         state.kbd_bytes[0x14] |= 0x01;
     } else {
@@ -1939,26 +1988,27 @@ fn apply_wayland_event_to_state(state: &mut User32State, target_hwnd: u64, ev: W
             key,
             pressed,
             time_ms,
-            text_utf32,
+            key_text,
         } => {
             if let Some(mapping) = evdev_to_key_mapping(key) {
                 let prev_down = (state.kbd_bytes[usize::from(mapping.vk)] & 0x80) != 0;
                 set_vk_pressed(state, mapping.vk, pressed);
                 let l_param =
                     build_key_lparam(mapping.scan_code, mapping.extended, pressed, prev_down);
+                let msg_vk = generic_modifier_vk(mapping.vk);
                 state.last_msg_time = time_ms;
                 state.msg_queue.push(MsgLayout {
                     hwnd: target_hwnd,
                     message: if pressed { WM_KEYDOWN } else { WM_KEYUP },
                     padding0: 0,
-                    w_param: u64::from(mapping.vk),
+                    w_param: u64::from(msg_vk),
                     l_param,
                     time: time_ms,
                     pt: state.cursor_pos,
                     padding1: 0,
                 });
                 if pressed
-                    && let Some(ch) = resolve_wm_char(mapping.vk, key, text_utf32, state.modifiers)
+                    && let Some(ch) = resolve_wm_char(mapping.vk, key, key_text, state.modifiers)
                 {
                     state.msg_queue.push(MsgLayout {
                         hwnd: target_hwnd,
@@ -2247,14 +2297,14 @@ extern "win64" fn user32_get_async_key_state(vk: i32) -> i16 {
         return 0;
     };
     let guard = state_lock().lock().unwrap_or_else(|e| e.into_inner());
-    guard.key_state.async_key_state(idx)
+    async_key_state_from_byte(guard.kbd_bytes[usize::from(idx)])
 }
 extern "win64" fn user32_get_key_state(vk: i32) -> i16 {
     let Ok(idx) = u8::try_from(vk) else {
         return 0;
     };
     let guard = state_lock().lock().unwrap_or_else(|e| e.into_inner());
-    guard.key_state.key_state(idx)
+    key_state_from_byte(guard.kbd_bytes[usize::from(idx)])
 }
 extern "win64" fn user32_get_window_long_ptr_w(hwnd: u64, index: i32) -> u64 {
     let guard = state_lock().lock().unwrap_or_else(|e| e.into_inner());
@@ -4199,7 +4249,7 @@ mod tests {
                 key: 52,
                 pressed: true,
                 time_ms: 1,
-                text_utf32: None,
+                key_text: XkbKeyText::NoKeymap,
             },
         );
         let _ = state.msg_queue.peek(0, 0, 0, 1);
@@ -4217,7 +4267,7 @@ mod tests {
                 key: 42,
                 pressed: true,
                 time_ms: 2,
-                text_utf32: None,
+                key_text: XkbKeyText::NoKeymap,
             },
         );
         assert_eq!(state.kbd_bytes[0xA0], 0x80);
@@ -4229,7 +4279,7 @@ mod tests {
                 key: 3,
                 pressed: true,
                 time_ms: 3,
-                text_utf32: None,
+                key_text: XkbKeyText::NoKeymap,
             },
         );
         while state.msg_queue.peek(0, 0, 0, 1).is_some_and(|m| m.message != WM_CHAR) {}
@@ -4241,7 +4291,7 @@ mod tests {
                 key: 42,
                 pressed: true,
                 time_ms: 1,
-                text_utf32: None,
+                key_text: XkbKeyText::NoKeymap,
             },
         );
         apply_wayland_event_to_state(
@@ -4251,7 +4301,7 @@ mod tests {
                 key: 3,
                 pressed: true,
                 time_ms: 2,
-                text_utf32: None,
+                key_text: XkbKeyText::NoKeymap,
             },
         );
         let mut saw_at = false;
@@ -4281,7 +4331,7 @@ mod tests {
                 key: 30,
                 pressed: true,
                 time_ms: 1,
-                text_utf32: None,
+                key_text: XkbKeyText::NoKeymap,
             },
         );
         let mut saw_upper_a = false;
@@ -4301,7 +4351,7 @@ mod tests {
                 key: 29,
                 pressed: true,
                 time_ms: 10,
-                text_utf32: None,
+                key_text: XkbKeyText::NoKeymap,
             },
         );
         assert_eq!(state_ctrl.kbd_bytes[0xA2], 0x80);
@@ -4315,7 +4365,7 @@ mod tests {
                 key: 30,
                 pressed: true,
                 time_ms: 11,
-                text_utf32: Some(u32::from(b'a')),
+                key_text: XkbKeyText::Char(u32::from(b'a')),
             },
         );
         apply_wayland_event_to_state(
@@ -4325,7 +4375,7 @@ mod tests {
                 key: 30,
                 pressed: false,
                 time_ms: 12,
-                text_utf32: None,
+                key_text: XkbKeyText::NoKeymap,
             },
         );
         let mut saw_ctrl_a_char = false;
@@ -4372,7 +4422,7 @@ mod tests {
                 key: 3,
                 pressed: true,
                 time_ms: 20,
-                text_utf32: Some(u32::from(b'@')),
+                key_text: XkbKeyText::Char(u32::from(b'@')),
             },
         );
         let mut saw_altgr_at = false;
@@ -4402,7 +4452,7 @@ mod tests {
                 key: 30,
                 pressed: true,
                 time_ms: 30,
-                text_utf32: Some(u32::from(b'a')),
+                key_text: XkbKeyText::Char(u32::from(b'a')),
             },
         );
         while let Some(m) = state_alt.msg_queue.peek(0, 0, 0, 1) {
@@ -4446,5 +4496,83 @@ mod tests {
             // SAFETY: Alamat berasal dari tabel handler `user32_wave5b` ber-ABI `extern "win64"`.
             unsafe { core::mem::transmute(core::ptr::with_exposed_provenance::<()>(hkl_addr)) };
         assert_eq!(get_kl(0), 0x0409_0409);
+    }
+
+    #[test]
+    fn user32_keyboard_review_fixes_sync_modifiers_xkb_nochar_azerty_numpad_and_wparam() {
+        // Critical #1: sync_modifiers_to_state(ctrl=false) wajib melepas VK_LCONTROL & VK_RCONTROL.
+        let mut state = User32State::new_empty();
+        apply_wayland_event_to_state(
+            &mut state,
+            0x10010,
+            WaylandInputEvent::Key {
+                key: 29,
+                pressed: true,
+                time_ms: 1,
+                key_text: XkbKeyText::NoKeymap,
+            },
+        );
+        assert_eq!(state.kbd_bytes[0xA2], 0x80);
+        apply_wayland_event_to_state(
+            &mut state,
+            0x10010,
+            WaylandInputEvent::Modifiers {
+                mods: ModifierFlags::default(),
+            },
+        );
+        assert_eq!(state.kbd_bytes[0xA2], 0);
+        assert_eq!(state.kbd_bytes[0xA3], 0);
+        assert_eq!(state.kbd_bytes[0x11], 0);
+        assert_eq!(key_state_from_byte(state.kbd_bytes[0xA2]), 0);
+
+        // Important #6: WM_KEYDOWN untuk LCtrl wajib memakai VK_CONTROL (0x11) di w_param.
+        let Some(ctrl_down) = state.msg_queue.peek(0, 0, 0, 1) else {
+            panic!("expected WM_KEYDOWN for LCtrl");
+        };
+        assert_eq!(ctrl_down.message, WM_KEYDOWN);
+        assert_eq!(ctrl_down.w_param, 0x11);
+
+        // Important #1: GetKeyState & GetKeyboardState selalu konsisten untuk CapsLock toggle.
+        apply_wayland_event_to_state(
+            &mut state,
+            0x10010,
+            WaylandInputEvent::Modifiers {
+                mods: ModifierFlags {
+                    caps_lock: true,
+                    ..ModifierFlags::default()
+                },
+            },
+        );
+        assert_eq!(state.kbd_bytes[0x14] & 0x01, 0x01);
+        assert_eq!(key_state_from_byte(state.kbd_bytes[0x14]) & 0x0001, 0x0001);
+
+        // Important #2: XkbKeyText::NoChar (mis. dead key) tidak boleh fallback ke US QWERTY.
+        assert_eq!(
+            resolve_wm_char(b'A', 30, XkbKeyText::NoChar, ModifierFlags::default()),
+            None
+        );
+
+        // Important #3: Ctrl+A pada AZERTY (evdev 16 = 'Q' fisik, XKB kirim Char(0x01)) -> 0x01.
+        assert_eq!(
+            resolve_wm_char(
+                b'Q',
+                16,
+                XkbKeyText::Char(0x01),
+                ModifierFlags {
+                    ctrl: true,
+                    ..ModifierFlags::default()
+                }
+            ),
+            Some(0x01)
+        );
+
+        // Important #4: Numpad Shift membalik NumLock (`num_lock ^ shift`).
+        let np7 = KEY_MAPPINGS.iter().find(|e| e.evdev == 71);
+        let Some(np7_entry) = np7 else {
+            panic!("missing numpad 7 entry");
+        };
+        assert_eq!(us_qwerty_char_for_entry(np7_entry, false, false, true), Some(u32::from(b'7')));
+        assert_eq!(us_qwerty_char_for_entry(np7_entry, true, false, true), None);
+        assert_eq!(us_qwerty_char_for_entry(np7_entry, true, false, false), Some(u32::from(b'7')));
     }
 }

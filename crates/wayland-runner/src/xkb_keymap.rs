@@ -10,7 +10,13 @@ use crate::ffi::DynamicLibrary;
 unsafe extern "C" {
     fn close(fd: c_int) -> c_int;
     fn read(fd: c_int, buf: *mut c_void, count: usize) -> isize;
+    fn pread(fd: c_int, buf: *mut c_void, count: usize, offset: i64) -> isize;
+    fn __errno_location() -> *mut c_int;
 }
+
+/// Konstanta `errno` Linux untuk retry sinyal dan deteksi pipe.
+const EINTR: c_int = 4;
+const ESPIPE: c_int = 29;
 
 /// Format keymap XKB teks v1 (`WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1` / `XKB_KEYMAP_FORMAT_TEXT_V1`).
 const XKB_KEYMAP_FORMAT_TEXT_V1: u32 = 1;
@@ -126,6 +132,17 @@ pub struct ModifierFlags {
     pub num_lock: bool,
 }
 
+/// XkbKeyText - Membedakan "keymap belum termuat" dari "XKB sengaja tidak menghasilkan karakter".
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum XkbKeyText {
+    /// `libxkbcommon` atau keymap belum tersedia sehingga fallback US QWERTY boleh dipakai.
+    NoKeymap,
+    /// Keymap aktif, tetapi tombol ini (mis. dead key/Compose/navigasi) tidak menghasilkan karakter.
+    NoChar,
+    /// Code point UTF-32 hasil dekode XKB.
+    Char(u32),
+}
+
 /// XkbKeymapState - Pemegang context/keymap/state `libxkbcommon` untuk satu koneksi Wayland.
 pub struct XkbKeymapState {
     lib: Option<&'static XkbLibrary>,
@@ -189,11 +206,36 @@ impl XkbKeymapState {
 
         let mut buf = vec![0u8; len];
         let mut total = 0usize;
+        let mut use_read_fallback = false;
         while total < len {
             let rem = len.saturating_sub(total);
+            let Ok(off) = i64::try_from(total) else {
+                return false;
+            };
             // SAFETY: `buf[total..]` writable sepanjang `rem` byte dan `fd` valid.
-            let n = unsafe { read(fd, buf.as_mut_ptr().add(total).cast::<c_void>(), rem) };
-            if n <= 0 {
+            // Utamakan `pread` dari offset 0 agar tidak menggeser offset file bersama `memfd`;
+            // fallback ke `read` bila `fd` adalah pipe (`ESPIPE`).
+            let n = unsafe {
+                let dst = buf.as_mut_ptr().add(total).cast::<c_void>();
+                if use_read_fallback {
+                    read(fd, dst, rem)
+                } else {
+                    pread(fd, dst, rem, off)
+                }
+            };
+            if n < 0 {
+                // SAFETY: `__errno_location` mengembalikan pointer thread-local `errno` valid.
+                let err = unsafe { *__errno_location() };
+                if err == EINTR {
+                    continue;
+                }
+                if !use_read_fallback && err == ESPIPE {
+                    use_read_fallback = true;
+                    continue;
+                }
+                return false;
+            }
+            if n == 0 {
                 break;
             }
             let Ok(got) = usize::try_from(n) else {
@@ -284,24 +326,27 @@ impl XkbKeymapState {
         }
     }
 
-    /// translate_key_utf32 - Menerjemahkan kode `evdev` menjadi code point UTF-32 lewat `xkb_state`.
+    /// translate_key_text - Menerjemahkan kode `evdev` menjadi `XkbKeyText` lewat `xkb_state`.
     ///
     /// # Parameters
     /// - `evdev_key`: Kode tombol Linux evdev dari `wl_keyboard.key`.
     ///
     /// # Returns
-    /// `Some(codepoint)` bila XKB menghasilkan karakter non-nol; `None` bila belum ada keymap atau bukan karakter.
-    pub fn translate_key_utf32(&self, evdev_key: u32) -> Option<u32> {
+    /// `XkbKeyText::NoKeymap` bila XKB/keymap belum aktif, `NoChar` bila tidak menghasilkan karakter,
+    /// atau `Char(codepoint)` bila aktif dan valid.
+    pub fn translate_key_text(&self, evdev_key: u32) -> XkbKeyText {
         let (Some(lib), false) = (self.lib, self.state.is_null()) else {
-            return None;
+            return XkbKeyText::NoKeymap;
         };
-        let keycode = evdev_key.checked_add(EVDEV_TO_XKB_OFFSET)?;
+        let Some(keycode) = evdev_key.checked_add(EVDEV_TO_XKB_OFFSET) else {
+            return XkbKeyText::NoChar;
+        };
         // SAFETY: `self.state` non-null dan valid.
         let ch = unsafe { (lib.state_key_get_utf32)(self.state, keycode) };
         if ch == 0 {
-            None
+            XkbKeyText::NoChar
         } else {
-            Some(ch)
+            XkbKeyText::Char(ch)
         }
     }
 }
@@ -419,20 +464,20 @@ xkb_keymap {
         // SAFETY: Memeriksa apakah `fd` sudah tertutup (`fcntl` mengembalikan `-1`).
         assert_eq!(unsafe { fcntl(fd, F_GETFD) }, -1);
 
-        assert_eq!(state.translate_key_utf32(30), Some(u32::from(b'a')));
-        assert_eq!(state.translate_key_utf32(3), Some(u32::from(b'2')));
-        assert_eq!(state.translate_key_utf32(52), Some(u32::from(b'.')));
-        assert_eq!(state.translate_key_utf32(51), Some(u32::from(b',')));
+        assert_eq!(state.translate_key_text(30), XkbKeyText::Char(u32::from(b'a')));
+        assert_eq!(state.translate_key_text(3), XkbKeyText::Char(u32::from(b'2')));
+        assert_eq!(state.translate_key_text(52), XkbKeyText::Char(u32::from(b'.')));
+        assert_eq!(state.translate_key_text(51), XkbKeyText::Char(u32::from(b',')));
 
         // Shift aktif (bit 0 pada keymap XKB minimal).
         let mods = state.update_modifiers(1, 0, 0, 0);
         assert!(mods.shift);
-        assert_eq!(state.translate_key_utf32(30), Some(u32::from(b'A')));
-        assert_eq!(state.translate_key_utf32(3), Some(u32::from(b'@')));
+        assert_eq!(state.translate_key_text(30), XkbKeyText::Char(u32::from(b'A')));
+        assert_eq!(state.translate_key_text(3), XkbKeyText::Char(u32::from(b'@')));
 
         let cleared = state.update_modifiers(0, 0, 0, 0);
         assert!(!cleared.shift);
-        assert_eq!(state.translate_key_utf32(3), Some(u32::from(b'2')));
+        assert_eq!(state.translate_key_text(3), XkbKeyText::Char(u32::from(b'2')));
     }
 
     #[test]
@@ -445,6 +490,6 @@ xkb_keymap {
         assert!(!state.load_keymap_from_fd(1, fd, 5 * 1024 * 1024));
         // SAFETY: Memastikan `fd` tetap ditutup pada jalur penolakan oversize.
         assert_eq!(unsafe { fcntl(fd, F_GETFD) }, -1);
-        assert_eq!(state.translate_key_utf32(u32::MAX), None);
+        assert_eq!(state.translate_key_text(u32::MAX), XkbKeyText::NoKeymap);
     }
 }
