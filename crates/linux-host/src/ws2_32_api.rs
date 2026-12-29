@@ -18,7 +18,7 @@ use crate::define_traced_stub;
 use crate::sync_primitives::FutexLock;
 use crate::syscall::{
     Errno, FileDescriptor, PollFdLayout, sys_accept4, sys_bind, sys_close, sys_connect,
-    sys_getpeername, sys_getsockname, sys_getsockopt, sys_listen, sys_poll, sys_recvfrom,
+    sys_getpeername, sys_getsockname, sys_getsockopt, sys_ioctl, sys_listen, sys_poll, sys_recvfrom,
     sys_sendto, sys_setsockopt, sys_shutdown, sys_socket,
 };
 use crate::traced_stub::StubReturnKind;
@@ -260,6 +260,7 @@ extern "win64" fn ws2_closesocket(sock: u64) -> i32 {
         return SOCKET_ERROR;
     };
     SOCKET_TABLE.lock().retain(|m| m.fd != fd_i32);
+    EVENT_SELECT_TABLE.lock().retain(|b| b.fd != fd_i32);
     match sys_close(FileDescriptor::from_raw(fd_i32)) {
         Ok(()) => 0,
         Err(err) => {
@@ -943,23 +944,386 @@ extern "win64" fn ws2_freeaddrinfo(ai: *mut u8) {
     }
 }
 
-define_traced_stub!(ws2_stub_ioctlsocket, "ws2_32.dll", "ioctlsocket", StubReturnKind::Zero);
-define_traced_stub!(ws2_stub_select, "ws2_32.dll", "select", StubReturnKind::Zero);
+const WIN32_AF_INET6: i32 = 23;
+const WIN32_FIONBIO: u32 = 0x8004_667E;
+const WIN32_FIONREAD: u32 = 0x4004_667F;
+const LINUX_FIONBIO: u64 = 0x5421;
+const LINUX_FIONREAD: u64 = 0x541B;
+const POLLIN: i16 = 0x0001;
+const POLLOUT: i16 = 0x0004;
+const POLLERR: i16 = 0x0008;
+const POLLHUP: i16 = 0x0010;
+const FD_READ: i32 = 0x01;
+const FD_WRITE: i32 = 0x02;
+const FD_CONNECT: i32 = 0x10;
+const FD_CLOSE: i32 = 0x20;
+const WSA_WAIT_TIMEOUT: u32 = 258;
+const WSA_WAIT_FAILED: u32 = u32::MAX;
+const WSA_INFINITE: u32 = u32::MAX;
+const FD_SET_MAX: usize = 64;
+
+#[derive(Clone, Copy)]
+struct EventSelectBinding {
+    event_handle: u64,
+    fd: i32,
+    network_events: i32,
+}
+
+static EVENT_SELECT_TABLE: FutexLock<Vec<EventSelectBinding>> = FutexLock::new(Vec::new());
+
+extern "win64" fn ws2_ioctlsocket(sock: u64, cmd: u32, argp: *mut u32) -> i32 {
+    if argp.is_null() {
+        ws2_set_last_error(WSAEINVAL);
+        return SOCKET_ERROR;
+    }
+    let Ok(fd_i32) = i32::try_from(sock) else {
+        ws2_set_last_error(WSAENOTSOCK);
+        return SOCKET_ERROR;
+    };
+    let linux_req = match cmd {
+        WIN32_FIONBIO => LINUX_FIONBIO,
+        WIN32_FIONREAD => LINUX_FIONREAD,
+        _ => {
+            ws2_set_last_error(WSAEINVAL);
+            return SOCKET_ERROR;
+        }
+    };
+    match sys_ioctl(FileDescriptor::from_raw(fd_i32), linux_req, argp.cast::<u8>()) {
+        Ok(_) => 0,
+        Err(err) => {
+            ws2_set_last_error(errno_to_wsa(err));
+            SOCKET_ERROR
+        }
+    }
+}
+
+extern "win64" fn ws2_inet_pton(af: i32, src: *const u8, dst: *mut u8) -> i32 {
+    if src.is_null() || dst.is_null() {
+        return 0;
+    }
+    let mut buf = SmallVec::<[u8; 64]>::new();
+    for i in 0..63 {
+        // SAFETY: `src` adalah string C null-terminated.
+        let b = unsafe { src.add(i).read_unaligned() };
+        if b == 0 {
+            break;
+        }
+        buf.push(b);
+    }
+    let Ok(text) = core::str::from_utf8(&buf) else {
+        return 0;
+    };
+    match af {
+        2 => {
+            let Ok(ip) = text.parse::<core::net::Ipv4Addr>() else {
+                return 0;
+            };
+            let octets = ip.octets();
+            // SAFETY: `dst` writable 4 byte untuk `AF_INET`.
+            unsafe { core::ptr::copy_nonoverlapping(octets.as_ptr(), dst, 4) };
+            1
+        }
+        WIN32_AF_INET6 | 10 => {
+            let Ok(ip) = text.parse::<core::net::Ipv6Addr>() else {
+                return 0;
+            };
+            let octets = ip.octets();
+            // SAFETY: `dst` writable 16 byte untuk `AF_INET6`.
+            unsafe { core::ptr::copy_nonoverlapping(octets.as_ptr(), dst, 16) };
+            1
+        }
+        _ => {
+            ws2_set_last_error(10047); // WSAEAFNOSUPPORT
+            -1
+        }
+    }
+}
+
+fn read_fd_set(ptr: *const u8, out: &mut SmallVec<[u64; 64]>) {
+    out.clear();
+    if ptr.is_null() {
+        return;
+    }
+    // SAFETY: Tata letak `fd_set` Win64: `fd_count: u32` @0, `fd_array: [u64; 64]` @8.
+    let count = unsafe { ptr.cast::<u32>().read_unaligned() };
+    let n = usize::try_from(count).unwrap_or(0).min(FD_SET_MAX);
+    for i in 0..n {
+        // SAFETY: `i < n <= 64` di dalam `fd_array`.
+        let sock = unsafe { ptr.add(8 + i * 8).cast::<u64>().read_unaligned() };
+        out.push(sock);
+    }
+}
+
+fn write_fd_set(ptr: *mut u8, socks: &[u64]) {
+    if ptr.is_null() {
+        return;
+    }
+    let n = socks.len().min(FD_SET_MAX);
+    let count_u32 = u32::try_from(n).unwrap_or(0);
+    // SAFETY: Tata letak `fd_set` Win64: `fd_count: u32` @0, `fd_array: [u64; 64]` @8.
+    unsafe {
+        ptr.cast::<u32>().write_unaligned(count_u32);
+        for (i, &sock) in socks.iter().take(n).enumerate() {
+            ptr.add(8 + i * 8).cast::<u64>().write_unaligned(sock);
+        }
+    }
+}
+
+extern "win64" fn ws2_fd_isset(sock: u64, set_ptr: *const u8) -> i32 {
+    let mut socks = SmallVec::<[u64; 64]>::new();
+    read_fd_set(set_ptr, &mut socks);
+    i32::from(socks.contains(&sock))
+}
+
+extern "win64" fn ws2_select(
+    _nfds: i32,
+    read_ptr: *mut u8,
+    write_ptr: *mut u8,
+    except_ptr: *mut u8,
+    timeout_ptr: *const u8,
+) -> i32 {
+    let mut reads = SmallVec::<[u64; 64]>::new();
+    let mut writes = SmallVec::<[u64; 64]>::new();
+    let mut excepts = SmallVec::<[u64; 64]>::new();
+    read_fd_set(read_ptr, &mut reads);
+    read_fd_set(write_ptr, &mut writes);
+    read_fd_set(except_ptr, &mut excepts);
+
+    let timeout_ms = if timeout_ptr.is_null() {
+        -1i32
+    } else {
+        // SAFETY: `timeval` Win64 berisi `tv_sec: i32` @0, `tv_usec: i32` @4.
+        let (sec, usec) = unsafe {
+            (
+                timeout_ptr.cast::<i32>().read_unaligned(),
+                timeout_ptr.add(4).cast::<i32>().read_unaligned(),
+            )
+        };
+        let ms = i64::from(sec.max(0))
+            .saturating_mul(1000)
+            .saturating_add(i64::from(usec.max(0)) / 1000);
+        i32::try_from(ms.min(i64::from(i32::MAX))).unwrap_or(i32::MAX)
+    };
+
+    let mut pfds = SmallVec::<[PollFdLayout; 64]>::new();
+    let mut add_fd = |sock: u64, ev: i16| {
+        let Ok(fd) = i32::try_from(sock) else {
+            return;
+        };
+        if let Some(existing) = pfds.iter_mut().find(|p| p.fd == fd) {
+            existing.events |= ev;
+        } else {
+            pfds.push(PollFdLayout {
+                fd,
+                events: ev,
+                revents: 0,
+            });
+        }
+    };
+    for &s in &reads {
+        add_fd(s, POLLIN);
+    }
+    for &s in &writes {
+        add_fd(s, POLLOUT);
+    }
+    for &s in &excepts {
+        add_fd(s, POLLERR | POLLHUP);
+    }
+    if pfds.is_empty() {
+        if timeout_ms > 0 {
+            let _ = crate::syscall::sys_nanosleep(u64::try_from(timeout_ms).unwrap_or(0).saturating_mul(1_000_000));
+        }
+        return 0;
+    }
+    match sys_poll(&mut pfds, timeout_ms) {
+        Ok(0) => {
+            write_fd_set(read_ptr, &[]);
+            write_fd_set(write_ptr, &[]);
+            write_fd_set(except_ptr, &[]);
+            0
+        }
+        Ok(_) => {
+            let mut r_out = SmallVec::<[u64; 64]>::new();
+            let mut w_out = SmallVec::<[u64; 64]>::new();
+            let mut e_out = SmallVec::<[u64; 64]>::new();
+            for &s in &reads {
+                if let Ok(fd) = i32::try_from(s)
+                    && pfds
+                        .iter()
+                        .any(|p| p.fd == fd && (p.revents & (POLLIN | POLLHUP | POLLERR)) != 0)
+                {
+                    r_out.push(s);
+                }
+            }
+            for &s in &writes {
+                if let Ok(fd) = i32::try_from(s)
+                    && pfds.iter().any(|p| p.fd == fd && (p.revents & POLLOUT) != 0)
+                {
+                    w_out.push(s);
+                }
+            }
+            for &s in &excepts {
+                if let Ok(fd) = i32::try_from(s)
+                    && pfds
+                        .iter()
+                        .any(|p| p.fd == fd && (p.revents & (POLLERR | POLLHUP)) != 0)
+                {
+                    e_out.push(s);
+                }
+            }
+            let total = r_out.len().saturating_add(w_out.len()).saturating_add(e_out.len());
+            write_fd_set(read_ptr, &r_out);
+            write_fd_set(write_ptr, &w_out);
+            write_fd_set(except_ptr, &e_out);
+            i32::try_from(total).unwrap_or(0)
+        }
+        Err(err) => {
+            ws2_set_last_error(errno_to_wsa(err));
+            SOCKET_ERROR
+        }
+    }
+}
+
+extern "win64" fn ws2_event_select(sock: u64, event_handle: u64, network_events: i32) -> i32 {
+    let Ok(fd_i32) = i32::try_from(sock) else {
+        ws2_set_last_error(WSAENOTSOCK);
+        return SOCKET_ERROR;
+    };
+    let mut table = EVENT_SELECT_TABLE.lock();
+    table.retain(|b| b.fd != fd_i32);
+    if event_handle != 0 && network_events != 0 {
+        table.push(EventSelectBinding {
+            event_handle,
+            fd: fd_i32,
+            network_events,
+        });
+        let mut nonblock = 1u32;
+        let _ = sys_ioctl(
+            FileDescriptor::from_raw(fd_i32),
+            LINUX_FIONBIO,
+            core::ptr::from_mut(&mut nonblock).cast::<u8>(),
+        );
+    }
+    0
+}
+
+extern "win64" fn ws2_enum_network_events(
+    sock: u64,
+    event_handle: u64,
+    out_ptr: *mut u8,
+) -> i32 {
+    let Ok(fd_i32) = i32::try_from(sock) else {
+        ws2_set_last_error(WSAENOTSOCK);
+        return SOCKET_ERROR;
+    };
+    if out_ptr.is_null() {
+        ws2_set_last_error(WSAEINVAL);
+        return SOCKET_ERROR;
+    }
+    let mut pfd = [PollFdLayout {
+        fd: fd_i32,
+        events: POLLIN | POLLOUT | POLLERR | POLLHUP,
+        revents: 0,
+    }];
+    let _ = sys_poll(&mut pfd, 0);
+    let rev = pfd[0].revents;
+    let mask = EVENT_SELECT_TABLE
+        .lock()
+        .iter()
+        .find(|b| b.fd == fd_i32)
+        .map_or(FD_READ | FD_WRITE | FD_CONNECT | FD_CLOSE, |b| b.network_events);
+    let mut fired = 0i32;
+    if (rev & POLLIN) != 0 && (mask & FD_READ) != 0 {
+        fired |= FD_READ;
+    }
+    if (rev & POLLOUT) != 0 {
+        if (mask & FD_WRITE) != 0 {
+            fired |= FD_WRITE;
+        }
+        if (mask & FD_CONNECT) != 0 {
+            fired |= FD_CONNECT;
+        }
+    }
+    if (rev & (POLLHUP | POLLERR)) != 0 && (mask & FD_CLOSE) != 0 {
+        fired |= FD_CLOSE;
+    }
+    // SAFETY: `WSANETWORKEVENTS` berukuran 44 byte (`lNetworkEvents: i32` + `iErrorCode: [i32; 10]`).
+    unsafe {
+        core::ptr::write_bytes(out_ptr, 0, 44);
+        out_ptr.cast::<i32>().write_unaligned(fired);
+    }
+    if event_handle != 0 {
+        let _ = ws2_reset_event(event_handle);
+    }
+    0
+}
+
+extern "win64" fn ws2_wait_for_multiple_events(
+    count: u32,
+    events_ptr: *const u64,
+    _wait_all: i32,
+    timeout_ms: u32,
+    _alertable: i32,
+) -> u32 {
+    let n = usize::try_from(count).unwrap_or(0).min(64);
+    if n > 0 && events_ptr.is_null() {
+        ws2_set_last_error(WSAEINVAL);
+        return WSA_WAIT_FAILED;
+    }
+    let mut pfds = SmallVec::<[PollFdLayout; 32]>::new();
+    let mut pfd_event_idx = SmallVec::<[u32; 32]>::new();
+    {
+        let bindings = EVENT_SELECT_TABLE.lock();
+        for i in 0..n {
+            // SAFETY: `events_ptr` non-null dan valid `n` handle `u64`.
+            let h = unsafe { events_ptr.add(i).read_unaligned() };
+            for b in bindings.iter().filter(|b| b.event_handle == h) {
+                let mut ev = POLLERR | POLLHUP;
+                if (b.network_events & FD_READ) != 0 {
+                    ev |= POLLIN;
+                }
+                if (b.network_events & (FD_WRITE | FD_CONNECT)) != 0 {
+                    ev |= POLLOUT;
+                }
+                pfds.push(PollFdLayout {
+                    fd: b.fd,
+                    events: ev,
+                    revents: 0,
+                });
+                pfd_event_idx.push(u32::try_from(i).unwrap_or(0));
+            }
+        }
+    }
+    let wait_ms = if timeout_ms == WSA_INFINITE {
+        50i32
+    } else {
+        i32::try_from(timeout_ms.min(50)).unwrap_or(50)
+    };
+    if !pfds.is_empty() {
+        if let Ok(ready) = sys_poll(&mut pfds, wait_ms)
+            && ready > 0
+            && let Some(pos) = pfds.iter().position(|p| p.revents != 0)
+        {
+            return pfd_event_idx[pos];
+        }
+        return WSA_WAIT_TIMEOUT;
+    }
+    if wait_ms > 0 {
+        let _ = crate::syscall::sys_nanosleep(u64::try_from(wait_ms).unwrap_or(0).saturating_mul(1_000_000));
+    }
+    WSA_WAIT_TIMEOUT
+}
+
 define_traced_stub!(ws2_stub_wsa_ioctl, "ws2_32.dll", "WSAIoctl", StubReturnKind::Zero);
-define_traced_stub!(ws2_stub_event_select, "ws2_32.dll", "WSAEventSelect", StubReturnKind::Zero);
-define_traced_stub!(ws2_stub_enum_events, "ws2_32.dll", "WSAEnumNetworkEvents", StubReturnKind::Zero);
 define_traced_stub!(ws2_stub_send_disc, "ws2_32.dll", "WSASendDisconnect", StubReturnKind::Zero);
-define_traced_stub!(ws2_stub_wait_events, "ws2_32.dll", "WSAWaitForMultipleEvents", StubReturnKind::Zero);
 define_traced_stub!(ws2_stub_getnameinfo, "ws2_32.dll", "getnameinfo", StubReturnKind::Win32Error(10022));
 define_traced_stub!(ws2_stub_inet_ntop, "ws2_32.dll", "inet_ntop", StubReturnKind::Zero);
-define_traced_stub!(ws2_stub_inet_pton, "ws2_32.dll", "inet_pton", StubReturnKind::Zero);
 define_traced_stub!(ws2_stub_gethostbyaddr, "ws2_32.dll", "gethostbyaddr", StubReturnKind::Zero);
 define_traced_stub!(ws2_stub_gethostbyname, "ws2_32.dll", "gethostbyname", StubReturnKind::Zero);
 define_traced_stub!(ws2_stub_getservbyname, "ws2_32.dll", "getservbyname", StubReturnKind::Zero);
 define_traced_stub!(ws2_stub_getservbyport, "ws2_32.dll", "getservbyport", StubReturnKind::Zero);
 define_traced_stub!(ws2_stub_async_host, "ws2_32.dll", "WSAAsyncGetHostByName", StubReturnKind::Zero);
 define_traced_stub!(ws2_stub_cancel_async, "ws2_32.dll", "WSACancelAsyncRequest", StubReturnKind::Zero);
-define_traced_stub!(ws2_stub_fd_isset, "ws2_32.dll", "__WSAFDIsSet", StubReturnKind::Zero);
 
 /// resolve_ws2_32_symbol - Resolver modul builtin `ws2_32.dll` (18 nama + 35 ordinal).
 pub fn resolve_ws2_32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> {
@@ -968,8 +1332,8 @@ pub fn resolve_ws2_32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress>
             "WSAAccept" => (ws2_wsa_accept as *const ()).addr(),
             "WSACloseEvent" => (ws2_close_event as *const ()).addr(),
             "WSACreateEvent" => (ws2_create_event as *const ()).addr(),
-            "WSAEnumNetworkEvents" => (ws2_stub_enum_events as *const ()).addr(),
-            "WSAEventSelect" => (ws2_stub_event_select as *const ()).addr(),
+            "WSAEnumNetworkEvents" => (ws2_enum_network_events as *const ()).addr(),
+            "WSAEventSelect" => (ws2_event_select as *const ()).addr(),
             "WSAIoctl" => (ws2_stub_wsa_ioctl as *const ()).addr(),
             "WSAPoll" => (ws2_wsa_poll as *const ()).addr(),
             "WSARecv" => (ws2_wsa_recv as *const ()).addr(),
@@ -977,12 +1341,12 @@ pub fn resolve_ws2_32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress>
             "WSASend" => (ws2_wsa_send as *const ()).addr(),
             "WSASendDisconnect" => (ws2_stub_send_disc as *const ()).addr(),
             "WSASocketW" => (ws2_socket_w as *const ()).addr(),
-            "WSAWaitForMultipleEvents" => (ws2_stub_wait_events as *const ()).addr(),
+            "WSAWaitForMultipleEvents" => (ws2_wait_for_multiple_events as *const ()).addr(),
             "freeaddrinfo" => (ws2_freeaddrinfo as *const ()).addr(),
             "getaddrinfo" => (ws2_getaddrinfo as *const ()).addr(),
             "getnameinfo" => (ws2_stub_getnameinfo as *const ()).addr(),
             "inet_ntop" => (ws2_stub_inet_ntop as *const ()).addr(),
-            "inet_pton" => (ws2_stub_inet_pton as *const ()).addr(),
+            "inet_pton" => (ws2_inet_pton as *const ()).addr(),
             _ => {
                 return crate::os_wave5a::resolve_ws2_32_wave5a_symbol(name)
                     .or_else(|| crate::cef_os_wave5b::resolve_ws2_32_wave5b_symbol(name));
@@ -998,7 +1362,7 @@ pub fn resolve_ws2_32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress>
             7 => (ws2_getsockopt as *const ()).addr(),
             8 => (ws2_htonl as *const ()).addr(),
             9 => (ws2_htons as *const ()).addr(),
-            10 => (ws2_stub_ioctlsocket as *const ()).addr(),
+            10 => (ws2_ioctlsocket as *const ()).addr(),
             11 => (ws2_inet_addr as *const ()).addr(),
             12 => (ws2_inet_ntoa as *const ()).addr(),
             13 => (ws2_listen as *const ()).addr(),
@@ -1006,7 +1370,7 @@ pub fn resolve_ws2_32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress>
             15 => (ws2_ntohs as *const ()).addr(),
             16 => (ws2_recv as *const ()).addr(),
             17 => (ws2_recvfrom as *const ()).addr(),
-            18 => (ws2_stub_select as *const ()).addr(),
+            18 => (ws2_select as *const ()).addr(),
             19 => (ws2_send as *const ()).addr(),
             20 => (ws2_sendto as *const ()).addr(),
             21 => (ws2_setsockopt as *const ()).addr(),
@@ -1023,7 +1387,7 @@ pub fn resolve_ws2_32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress>
             112 => (ws2_set_last_error as *const ()).addr(),
             115 => (ws2_startup as *const ()).addr(),
             116 => (ws2_cleanup as *const ()).addr(),
-            151 => (ws2_stub_fd_isset as *const ()).addr(),
+            151 => (ws2_fd_isset as *const ()).addr(),
             _ => return None,
         },
     };
@@ -1178,5 +1542,78 @@ mod tests {
         let _ = ws2_closesocket(ext);
         set_block_first_req_enabled(false);
         reset_first_request_gate_for_test();
+    }
+
+    #[test]
+    fn ws2_32_inet_pton_ioctlsocket_select_and_fd_isset_behave_accurately() {
+        let Some(inet_pton_va) = resolve_ws2_32_symbol(SymbolLookup::Name("inet_pton")) else {
+            panic!("missing inet_pton");
+        };
+        let Some(ioctl_va) = resolve_ws2_32_symbol(SymbolLookup::Ordinal(10)) else {
+            panic!("missing ioctlsocket");
+        };
+        let Some(select_va) = resolve_ws2_32_symbol(SymbolLookup::Ordinal(18)) else {
+            panic!("missing select");
+        };
+        let Some(isset_va) = resolve_ws2_32_symbol(SymbolLookup::Ordinal(151)) else {
+            panic!("missing __WSAFDIsSet");
+        };
+        let Some(wait_va) = resolve_ws2_32_symbol(SymbolLookup::Name("WSAWaitForMultipleEvents")) else {
+            panic!("missing WSAWaitForMultipleEvents");
+        };
+        let to_ptr = |va: VirtualAddress| {
+            core::ptr::with_exposed_provenance::<()>(usize::try_from(va.as_u64()).unwrap_or(0))
+        };
+        // SAFETY: Memanggil handler `extern "win64"` ws2_32 yang diresolusi lewat tabel.
+        unsafe {
+            let inet_pton_fn: extern "win64" fn(i32, *const u8, *mut u8) -> i32 =
+                core::mem::transmute(to_ptr(inet_pton_va));
+            let ioctl_fn: extern "win64" fn(u64, u32, *mut u32) -> i32 =
+                core::mem::transmute(to_ptr(ioctl_va));
+            let select_fn: extern "win64" fn(i32, *mut u8, *mut u8, *mut u8, *const u8) -> i32 =
+                core::mem::transmute(to_ptr(select_va));
+            let isset_fn: extern "win64" fn(u64, *const u8) -> i32 =
+                core::mem::transmute(to_ptr(isset_va));
+            let wait_fn: extern "win64" fn(u32, *const u64, i32, u32, i32) -> u32 =
+                core::mem::transmute(to_ptr(wait_va));
+
+            let mut v4 = [0u8; 4];
+            assert_eq!(inet_pton_fn(2, c"127.0.0.1".as_ptr().cast(), v4.as_mut_ptr()), 1);
+            assert_eq!(v4, [127, 0, 0, 1]);
+            assert_eq!(inet_pton_fn(2, c"not-an-ip".as_ptr().cast(), v4.as_mut_ptr()), 0);
+            let mut v6 = [0u8; 16];
+            assert_eq!(inet_pton_fn(23, c"::1".as_ptr().cast(), v6.as_mut_ptr()), 1);
+            assert_eq!(v6[15], 1);
+
+            let sock = ws2_socket(2, 1, 6);
+            assert_ne!(sock, INVALID_SOCKET);
+            let bind_addr = SockAddrIn {
+                sin_family: 2,
+                sin_port: 0,
+                sin_addr: [127, 0, 0, 1],
+                sin_zero: [0; 8],
+            };
+            assert_eq!(ws2_bind(sock, core::ptr::from_ref(&bind_addr).cast(), 16), 0);
+            assert_eq!(ws2_listen(sock, 1), 0);
+            let mut nonblock = 1u32;
+            assert_eq!(ioctl_fn(sock, 0x8004_667E, &mut nonblock), 0);
+
+            // Build Win32 fd_set with count=1, fd_array[0]=sock
+            let mut fdset = [0u8; 8 + 64 * 8];
+            fdset[..4].copy_from_slice(&1u32.to_le_bytes());
+            fdset[8..16].copy_from_slice(&sock.to_le_bytes());
+            assert_eq!(isset_fn(sock, fdset.as_ptr()), 1);
+            assert_eq!(isset_fn(sock + 100, fdset.as_ptr()), 0);
+
+            // timeout = {0, 0} on idle listening socket should return 0
+            let tv = [0u8; 8];
+            assert_eq!(
+                select_fn(0, fdset.as_mut_ptr(), core::ptr::null_mut(), core::ptr::null_mut(), tv.as_ptr()),
+                0
+            );
+            // WSAWaitForMultipleEvents with 0 handles + timeout=10ms should return WAIT_TIMEOUT (258), not 0!
+            assert_eq!(wait_fn(0, core::ptr::null(), 0, 10, 0), 258);
+            let _ = ws2_closesocket(sock);
+        }
     }
 }
