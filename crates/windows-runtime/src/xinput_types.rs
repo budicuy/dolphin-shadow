@@ -253,10 +253,10 @@ impl GamepadButtonState {
     /// `true` jika bitmask tombol benar-benar berubah.
     pub fn apply_evdev_key(&mut self, code: u16, pressed: bool) -> bool {
         let mask = match code {
-            0x130 => XINPUT_GAMEPAD_A,              // BTN_SOUTH
-            0x131 => XINPUT_GAMEPAD_B,              // BTN_EAST
-            0x134 => XINPUT_GAMEPAD_X,              // BTN_WEST
-            0x133 => XINPUT_GAMEPAD_Y,              // BTN_NORTH
+            0x130 => XINPUT_GAMEPAD_A,              // BTN_SOUTH / BTN_A
+            0x131 => XINPUT_GAMEPAD_B,              // BTN_EAST / BTN_B
+            0x133 => XINPUT_GAMEPAD_X,              // BTN_NORTH / BTN_X
+            0x134 => XINPUT_GAMEPAD_Y,              // BTN_WEST / BTN_Y
             0x136 => XINPUT_GAMEPAD_LEFT_SHOULDER,  // BTN_TL
             0x137 => XINPUT_GAMEPAD_RIGHT_SHOULDER, // BTN_TR
             0x13a => XINPUT_GAMEPAD_BACK,           // BTN_SELECT
@@ -408,8 +408,20 @@ mod tests {
     #[test]
     fn xinput_evdev_button_hat_and_guide_mask_map_accurately() {
         let mut pad = GamepadButtonState::new();
-        pad.apply_evdev_key(0x130, true); // BTN_SOUTH -> A
-        pad.apply_evdev_key(0x131, true); // BTN_EAST -> B
+        pad.apply_evdev_key(0x130, true); // BTN_SOUTH / BTN_A -> A
+        pad.apply_evdev_key(0x131, true); // BTN_EAST / BTN_B -> B
+        pad.apply_evdev_key(0x133, true); // BTN_NORTH / BTN_X -> X
+        assert_eq!(
+            pad.to_xinput_state(1, GuideButtonMask::Standard).gamepad.w_buttons,
+            XINPUT_GAMEPAD_A | XINPUT_GAMEPAD_B | XINPUT_GAMEPAD_X
+        );
+        pad.apply_evdev_key(0x133, false);
+        pad.apply_evdev_key(0x134, true); // BTN_WEST / BTN_Y -> Y
+        assert_eq!(
+            pad.to_xinput_state(2, GuideButtonMask::Standard).gamepad.w_buttons,
+            XINPUT_GAMEPAD_A | XINPUT_GAMEPAD_B | XINPUT_GAMEPAD_Y
+        );
+        pad.apply_evdev_key(0x134, false);
         pad.apply_evdev_key(0x13b, true); // BTN_START -> START
         pad.apply_evdev_key(0x13c, true); // BTN_MODE -> GUIDE
         pad.apply_evdev_hat(-1, 1); // Left + Down
