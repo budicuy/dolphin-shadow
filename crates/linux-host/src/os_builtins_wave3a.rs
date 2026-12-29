@@ -1481,6 +1481,43 @@ const _: () = assert!(core::mem::offset_of!(IpAdapterUnicastAddressLayout, prefi
 const _: () =
     assert!(core::mem::offset_of!(IpAdapterUnicastAddressLayout, on_link_prefix_length) == 0x38);
 
+fn parse_ipv4_octets(s: &str) -> Option<[u8; 4]> {
+    let mut parts = s.trim().split('.');
+    let a = parts.next()?.parse::<u8>().ok()?;
+    let b = parts.next()?.parse::<u8>().ok()?;
+    let c = parts.next()?.parse::<u8>().ok()?;
+    let d = parts.next()?.parse::<u8>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some([a, b, c, d])
+}
+
+fn read_system_dns_ipv4() -> [u8; 4] {
+    let Ok(fd) = crate::syscall::sys_openat(
+        crate::syscall::FileDescriptor::AT_FDCWD,
+        b"/etc/resolv.conf\0",
+        crate::syscall::O_RDONLY | crate::syscall::O_CLOEXEC,
+        0,
+    ) else {
+        return [127, 0, 0, 1];
+    };
+    let mut buf = [0u8; 512];
+    let n = crate::syscall::sys_read(fd, &mut buf).unwrap_or(0);
+    let _ = crate::syscall::sys_close(fd);
+    if let Ok(text) = core::str::from_utf8(&buf[..n]) {
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("nameserver")
+                && let Some(ip) = parse_ipv4_octets(rest)
+            {
+                return ip;
+            }
+        }
+    }
+    [127, 0, 0, 1]
+}
+
 extern "win64" fn iphlpapi_get_adapters_addresses(
     _family: u32,
     _flags: u32,
@@ -1495,7 +1532,10 @@ extern "win64" fn iphlpapi_get_adapters_addresses(
     const SOCKADDR_OFF: usize = UNICAST_OFF + core::mem::size_of::<IpAdapterUnicastAddressLayout>();
     const NAME_OFF: usize = SOCKADDR_OFF + core::mem::size_of::<SockAddrInLayout>();
     const FRIENDLY_OFF: usize = NAME_OFF + 16;
-    const TOTAL_NEEDED: usize = FRIENDLY_OFF + 32;
+    const DNS_OFF: usize = FRIENDLY_OFF + 32;
+    const DNS_SOCKADDR_OFF: usize = DNS_OFF + 32;
+    const DNS_SUFFIX_OFF: usize = DNS_SOCKADDR_OFF + core::mem::size_of::<SockAddrInLayout>();
+    const TOTAL_NEEDED: usize = DNS_SUFFIX_OFF + 4;
 
     if size_pointer.is_null() {
         return ERROR_INVALID_PARAMETER;
@@ -1513,6 +1553,9 @@ extern "win64" fn iphlpapi_get_adapters_addresses(
     let sockaddr_addr = base_addr.saturating_add(u64::try_from(SOCKADDR_OFF).unwrap_or(512));
     let name_addr = base_addr.saturating_add(u64::try_from(NAME_OFF).unwrap_or(528));
     let friendly_addr = base_addr.saturating_add(u64::try_from(FRIENDLY_OFF).unwrap_or(544));
+    let dns_addr = base_addr.saturating_add(u64::try_from(DNS_OFF).unwrap_or(576));
+    let dns_sockaddr_addr = base_addr.saturating_add(u64::try_from(DNS_SOCKADDR_OFF).unwrap_or(608));
+    let dns_suffix_addr = base_addr.saturating_add(u64::try_from(DNS_SUFFIX_OFF).unwrap_or(624));
 
     // SAFETY: `cap >= TOTAL_NEEDED` menjamin `adapter_addresses` writable sepanjang `TOTAL_NEEDED` byte.
     unsafe {
@@ -1533,6 +1576,8 @@ extern "win64" fn iphlpapi_get_adapters_addresses(
         adapter_addresses.add(4).cast::<u32>().write_unaligned(1); // IfIndex
         adapter_addresses.add(16).cast::<u64>().write_unaligned(name_addr); // AdapterName
         adapter_addresses.add(24).cast::<u64>().write_unaligned(unicast_addr); // FirstUnicastAddress
+        adapter_addresses.add(48).cast::<u64>().write_unaligned(dns_addr); // FirstDnsServerAddress
+        adapter_addresses.add(56).cast::<u64>().write_unaligned(dns_suffix_addr); // DnsSuffix (L"")
         adapter_addresses.add(64).cast::<u64>().write_unaligned(friendly_addr); // Description
         adapter_addresses.add(72).cast::<u64>().write_unaligned(friendly_addr); // FriendlyName
         let mac: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x01];
@@ -1573,6 +1618,27 @@ extern "win64" fn iphlpapi_get_adapters_addresses(
             .add(SOCKADDR_OFF)
             .cast::<SockAddrInLayout>()
             .write_unaligned(sockaddr);
+
+        // `IP_ADAPTER_DNS_SERVER_ADDRESS_XP` (32 byte): Length(4), Reserved(4), Next(8), lpSockaddr(8), iSockaddrLength(4), Pad(4).
+        adapter_addresses.add(DNS_OFF).cast::<u32>().write_unaligned(32);
+        adapter_addresses
+            .add(DNS_OFF + 16)
+            .cast::<u64>()
+            .write_unaligned(dns_sockaddr_addr);
+        adapter_addresses
+            .add(DNS_OFF + 24)
+            .cast::<i32>()
+            .write_unaligned(16);
+        let dns_sockaddr = SockAddrInLayout {
+            sin_family: 2, // AF_INET
+            sin_port: 0,
+            sin_addr: read_system_dns_ipv4(),
+            sin_zero: [0; 8],
+        };
+        adapter_addresses
+            .add(DNS_SOCKADDR_OFF)
+            .cast::<SockAddrInLayout>()
+            .write_unaligned(dns_sockaddr);
 
         let name_bytes = b"eth0\0";
         core::ptr::copy_nonoverlapping(
@@ -2111,6 +2177,14 @@ mod tests {
             assert_ne!(unicast_ptr, 0);
             assert_eq!(u32::from_le_bytes([buf[100], buf[101], buf[102], buf[103]]), 6);
             assert_eq!(u32::from_le_bytes([buf[104], buf[105], buf[106], buf[107]]), 1);
+            let dns_srv_ptr = u64::from_le_bytes([
+                buf[48], buf[49], buf[50], buf[51], buf[52], buf[53], buf[54], buf[55],
+            ]);
+            let dns_suffix_ptr = u64::from_le_bytes([
+                buf[56], buf[57], buf[58], buf[59], buf[60], buf[61], buf[62], buf[63],
+            ]);
+            assert_ne!(dns_srv_ptr, 0);
+            assert_ne!(dns_suffix_ptr, 0);
         }
     }
 
