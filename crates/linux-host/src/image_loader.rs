@@ -528,7 +528,7 @@ pub fn load_and_run_executable_with_options(
     );
     loader.builtins_mut().register(
         "dwrite.dll",
-        crate::cef_thin_modules_wave5b::BUILTIN_DWRITE_HANDLE,
+        crate::cef_thin_modules_wave5b::dwrite_module_handle(),
         crate::cef_thin_modules_wave5b::resolve_dwrite_symbol,
     );
     loader.builtins_mut().register(

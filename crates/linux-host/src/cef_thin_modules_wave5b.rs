@@ -34,6 +34,45 @@ pub const BUILTIN_DHCPCSVC_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_
 pub const BUILTIN_DWMAPI_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0031);
 /// Handle sintetis modul builtin `dwrite.dll`.
 pub const BUILTIN_DWRITE_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0032);
+
+#[repr(C, align(4096))]
+struct AlignedPeStub([u8; 4096]);
+
+const fn build_minimal_pe64_stub() -> AlignedPeStub {
+    let mut b = [0u8; 4096];
+    // DOS header: "MZ" + e_lfanew = 0x40.
+    b[0] = b'M';
+    b[1] = b'Z';
+    b[0x3C] = 0x40;
+    // PE signature: "PE\0\0".
+    b[0x40] = b'P';
+    b[0x41] = b'E';
+    // IMAGE_FILE_HEADER: AMD64, SizeOfOptionalHeader=0xF0, DLL.
+    b[0x44] = 0x64;
+    b[0x45] = 0x86;
+    b[0x54] = 0xF0;
+    b[0x56] = 0x22;
+    b[0x57] = 0x20;
+    // IMAGE_OPTIONAL_HEADER64: Magic=0x020B, SizeOfImage=0x1000, SizeOfHeaders=0x200, 16 dirs.
+    b[0x58] = 0x0B;
+    b[0x59] = 0x02;
+    b[0x91] = 0x10;
+    b[0x95] = 0x02;
+    b[0xC4] = 16;
+    AlignedPeStub(b)
+}
+
+static DWRITE_PE_STUB: AlignedPeStub = build_minimal_pe64_stub();
+
+/// dwrite_module_handle - Mengembalikan `HMODULE` `dwrite.dll` ber-header PE64 minimal valid.
+///
+/// # Returns
+/// `ModuleHandle` yang menunjuk halaman header PE64 statis tanpa tabel impor/ekspor agar
+/// inspeksi `PEImage::VerifyMagic` dan `IATPatchFunction` berjalan aman tanpa `SIGSEGV`.
+pub fn dwrite_module_handle() -> ModuleHandle {
+    let addr = core::ptr::addr_of!(DWRITE_PE_STUB.0).addr();
+    ModuleHandle(u64::try_from(addr).unwrap_or(BUILTIN_DWRITE_HANDLE.0))
+}
 /// Handle sintetis modul builtin `dxva2.dll`.
 pub const BUILTIN_DXVA2_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0033);
 /// Handle sintetis modul builtin `esent.dll`.
@@ -1005,5 +1044,22 @@ mod tests {
         assert_eq!(thin5b_comdlg32_002(), u64::from(E_NOTIMPL));
         assert_eq!(thin5b_credui_003(), 1223);
         assert_eq!(thin5b_uxtheme_052(), u64::from(E_NOTIMPL));
+    }
+
+    #[test]
+    fn dwrite_module_handle_points_to_valid_minimal_pe64_header() {
+        let h = dwrite_module_handle();
+        let base = h.0 as *const u8;
+        assert!(!base.is_null());
+        // SAFETY: `dwrite_module_handle()` harus mengarah ke halaman header PE64 statis 4 KiB terbaca.
+        let hdr = unsafe { core::slice::from_raw_parts(base, 0x150) };
+        assert_eq!(&hdr[0..2], b"MZ");
+        let e_lfanew = u32::from_le_bytes([hdr[0x3C], hdr[0x3D], hdr[0x3E], hdr[0x3F]]) as usize;
+        assert_eq!(e_lfanew, 0x40);
+        assert_eq!(&hdr[e_lfanew..e_lfanew + 4], b"PE\0\0");
+        assert_eq!(u16::from_le_bytes([hdr[e_lfanew + 0x14], hdr[e_lfanew + 0x15]]), 0xF0);
+        assert_eq!(u16::from_le_bytes([hdr[e_lfanew + 0x18], hdr[e_lfanew + 0x19]]), 0x020B);
+        // Import directory (RVA + Size) wajib 0 agar IATPatchFunction keluar bersih.
+        assert_eq!(&hdr[e_lfanew + 0x90..e_lfanew + 0x98], &[0u8; 8]);
     }
 }
