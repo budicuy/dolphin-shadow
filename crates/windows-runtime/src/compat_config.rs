@@ -30,6 +30,36 @@ pub enum CompatConfigError {
     InvalidDriveLetter,
 }
 
+/// DriverMode - Mode penanganan service driver kernel & perangkat virtual (`--driver-mode`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DriverMode {
+    /// Mode default: Virtual SCM + `DeviceNamespace` terkontrol tanpa mengeksekusi kode `.sys`.
+    #[default]
+    Safe,
+    /// Jalur eskalasi in-process: reserved untuk pemuatan PE `.sys` level-API bila dibutuhkan.
+    Host,
+}
+
+/// parse_driver_mode - Mem-parse nilai `--driver-mode` / `WIN64_DRIVER_MODE`.
+///
+/// # Parameters
+/// - `raw`: String konfigurasi (`"safe"` atau `"host"`, case-insensitive ASCII).
+///
+/// # Returns
+/// `Ok(DriverMode)` jika valid, atau `Err(CompatConfigError::InvalidFormat)` jika tidak dikenal.
+///
+/// # Context
+/// Fungsi `no_std` murni tanpa alokasi heap.
+pub fn parse_driver_mode(raw: &str) -> Result<DriverMode, CompatConfigError> {
+    if raw.eq_ignore_ascii_case("safe") {
+        Ok(DriverMode::Safe)
+    } else if raw.eq_ignore_ascii_case("host") {
+        Ok(DriverMode::Host)
+    } else {
+        Err(CompatConfigError::InvalidFormat)
+    }
+}
+
 /// CompatOptions - Kumpulan flag opt-in kompatibilitas generik (nol hardcode nama game).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CompatOptions {
@@ -41,6 +71,8 @@ pub struct CompatOptions {
     pub block_first_net_req: bool,
     /// Mengaktifkan stub katalog `wintrust.dll` untuk `CryptCATAdmin*`.
     pub stub_wintrust: bool,
+    /// Mode penanganan Virtual SCM / perangkat virtual (`Safe` default).
+    pub driver_mode: DriverMode,
 }
 
 impl CompatOptions {
@@ -117,6 +149,17 @@ mod tests {
         assert_eq!(
             parse_drive_spec("C=/tmp"),
             Err(CompatConfigError::ReservedDriveC)
+        );
+    }
+
+    #[test]
+    fn compat_config_driver_mode_defaults_safe_and_parses_safe_or_host() {
+        assert_eq!(CompatOptions::default().driver_mode, DriverMode::Safe);
+        assert_eq!(parse_driver_mode("safe"), Ok(DriverMode::Safe));
+        assert_eq!(parse_driver_mode("HOST"), Ok(DriverMode::Host));
+        assert_eq!(
+            parse_driver_mode("bogus"),
+            Err(CompatConfigError::InvalidFormat)
         );
     }
 }

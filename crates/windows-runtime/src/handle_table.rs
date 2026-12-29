@@ -3,6 +3,7 @@
 
 use smallvec::SmallVec;
 
+use crate::device_namespace::DeviceId;
 use crate::nt_types::{
     FileDescriptorRaw, FileMappingId, FindSearchId, Handle, ProcessObjectId, ThreadObjectId,
 };
@@ -40,6 +41,8 @@ pub enum HandleEntry {
     FindSearch(FindSearchId),
     /// Objek pemetaan berkas `CreateFileMapping*`.
     FileMapping(FileMappingId),
+    /// Perangkat virtual `\\.\*` pada `DeviceNamespace`.
+    VirtualDevice(DeviceId),
 }
 
 #[derive(Clone, Copy, Debug)]

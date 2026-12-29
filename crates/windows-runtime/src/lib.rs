@@ -6,6 +6,7 @@
 pub mod cert_pem;
 pub mod compat_config;
 pub mod crt_helpers;
+pub mod device_namespace;
 pub mod diagnostics;
 pub mod handle_table;
 pub mod module_table;
@@ -13,6 +14,7 @@ pub mod net_types;
 pub mod nt_types;
 pub mod ntsync;
 pub mod path;
+pub mod service_table;
 pub mod symbol_registry;
 pub mod trace_filter;
 pub mod unicode;
@@ -26,7 +28,17 @@ pub mod window_types;
 pub mod xinput_types;
 
 pub use cert_pem::{PemError, parse_pem_certificates};
-pub use compat_config::{CompatConfigError, CompatOptions, PrefixMode, parse_drive_spec};
+pub use compat_config::{
+    CompatConfigError, CompatOptions, DriverMode, PrefixMode, parse_drive_spec, parse_driver_mode,
+};
+pub use device_namespace::{DeviceId, DeviceNamespace, DeviceRecordView, parse_device_path};
+pub use service_table::{
+    SERVICE_ACCEPT_STOP, SERVICE_CONTROL_INTERROGATE, SERVICE_CONTROL_STOP,
+    SERVICE_KERNEL_DRIVER, SERVICE_NO_CHANGE, SERVICE_RUNNING_VALUE, SERVICE_START_PENDING_VALUE,
+    SERVICE_STOP_PENDING_VALUE, SERVICE_STOPPED_VALUE, SERVICE_WIN32_OWN_PROCESS, ServiceError,
+    ServiceHandle, ServiceManagerHandle, ServiceRecordView, ServiceState, ServiceStatusLayout,
+    ServiceStatusProcessLayout, ServiceTable,
+};
 pub use net_types::{
     FirstRequestGate, IpKind, SOCKET_ERROR, SocketProtocol, WSAECONNREFUSED, WSAEINVAL,
     WSAENOTSOCK, WSAEWOULDBLOCK, classify_sockaddr_ipv4, classify_sockaddr_ipv6,
@@ -66,9 +78,10 @@ pub use symbol_registry::{
 pub use trace_filter::{LoaderTraceMode, TraceFilter};
 pub use unicode::{utf8_to_utf16le, utf16le_to_utf8};
 pub use unwind::{
-    CONTEXT_FULL, MAX_UNWIND_CHAIN_DEPTH, UNW_FLAG_CHAININFO, UnwindCode, UnwindError,
-    UnwindInfoHeader, UnwindOp, X64Context, parse_unwind_header, unwind_frame,
-    unwind_frame_at_offset,
+    CONTEXT_FULL, DispatcherContext, MAX_UNWIND_CHAIN_DEPTH, UNW_FLAG_CHAININFO,
+    UNW_FLAG_EHANDLER, UNW_FLAG_UHANDLER, UnwindCode, UnwindError, UnwindHandlerInfo,
+    UnwindHandlerKind, UnwindInfoHeader, UnwindOp, X64Context, parse_unwind_handler,
+    parse_unwind_header, unwind_frame, unwind_frame_at_offset,
 };
 pub use virtual_memory::{
     MEM_PRIVATE, MemoryBasicInformation, RegionEntry, VIRTUAL_PAGE_SIZE, VirtualMemoryError,

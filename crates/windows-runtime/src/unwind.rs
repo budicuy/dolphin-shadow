@@ -3,8 +3,126 @@
 
 use portable_executable::{RelativeVirtualAddress, RuntimeFunction, VirtualAddress};
 
+/// Flag `UNWIND_INFO`: terdapat exception handler untuk dispatch exception (`UNW_FLAG_EHANDLER`).
+pub const UNW_FLAG_EHANDLER: u8 = 0x01;
+
+/// Flag `UNWIND_INFO`: terdapat termination/unwind handler (`UNW_FLAG_UHANDLER`).
+pub const UNW_FLAG_UHANDLER: u8 = 0x02;
+
 /// Flag `UNWIND_INFO`: terdapat `RUNTIME_FUNCTION` berantai di akhir array `UNWIND_CODE`.
 pub const UNW_FLAG_CHAININFO: u8 = 0x04;
+
+/// UnwindHandlerKind - Jenis language handler yang tercatat di akhir `UNWIND_INFO`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnwindHandlerKind {
+    /// Hanya menangani dispatch exception (`UNW_FLAG_EHANDLER`).
+    ExceptionOnly,
+    /// Hanya menangani unwind/termination (`UNW_FLAG_UHANDLER`).
+    UnwindOnly,
+    /// Menangani keduanya (`UNW_FLAG_EHANDLER | UNW_FLAG_UHANDLER`).
+    Both,
+}
+
+/// UnwindHandlerInfo - Metadata language handler yang diekstrak dari `UNWIND_INFO`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UnwindHandlerInfo {
+    /// Jenis flag handler.
+    pub kind: UnwindHandlerKind,
+    /// RVA language handler relatif terhadap `image_base`.
+    pub handler_rva: RelativeVirtualAddress,
+    /// Offset byte dari awal `UNWIND_INFO` menuju `ExceptionData` / `HandlerData`.
+    pub handler_data_offset: usize,
+}
+
+/// DispatcherContext - Layout ABI `DISPATCHER_CONTEXT` Windows x64 (`80` byte fixed-width).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DispatcherContext {
+    /// Alamat instruksi kontrol saat ini (`+0x00`).
+    pub control_pc: u64,
+    /// Alamat basis image modul (`+0x08`).
+    pub image_base: u64,
+    /// Pointer ke entri `RUNTIME_FUNCTION` (`+0x10`).
+    pub function_entry: u64,
+    /// Frame establisher fungsi pemilik handler (`+0x18`).
+    pub establisher_frame: u64,
+    /// IP target saat unwind (`+0x20`).
+    pub target_ip: u64,
+    /// Pointer ke `X64Context` (`+0x28`).
+    pub context_record: u64,
+    /// Pointer ke language handler (`+0x30`).
+    pub language_handler: u64,
+    /// Pointer ke data khusus bahasa (`+0x38`).
+    pub handler_data: u64,
+    /// Pointer ke `UNWIND_HISTORY_TABLE` opsional (`+0x40`).
+    pub history_table: u64,
+    /// Indeks scope saat ini (`+0x48`).
+    pub scope_index: u32,
+    /// Padding penyelarasan 4-byte (`+0x4C`).
+    pub fill0: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<DispatcherContext>() == 80);
+const _: () = assert!(core::mem::offset_of!(DispatcherContext, control_pc) == 0x00);
+const _: () = assert!(core::mem::offset_of!(DispatcherContext, image_base) == 0x08);
+const _: () = assert!(core::mem::offset_of!(DispatcherContext, function_entry) == 0x10);
+const _: () = assert!(core::mem::offset_of!(DispatcherContext, establisher_frame) == 0x18);
+const _: () = assert!(core::mem::offset_of!(DispatcherContext, target_ip) == 0x20);
+const _: () = assert!(core::mem::offset_of!(DispatcherContext, context_record) == 0x28);
+const _: () = assert!(core::mem::offset_of!(DispatcherContext, language_handler) == 0x30);
+const _: () = assert!(core::mem::offset_of!(DispatcherContext, handler_data) == 0x38);
+const _: () = assert!(core::mem::offset_of!(DispatcherContext, history_table) == 0x40);
+const _: () = assert!(core::mem::offset_of!(DispatcherContext, scope_index) == 0x48);
+
+/// parse_unwind_handler - Mengekstrak RVA language handler dan offset data bahasa dari `UNWIND_INFO`.
+///
+/// Mengembalikan `Ok(None)` apabila `UNW_FLAG_CHAININFO` aktif atau tidak ada flag handler.
+///
+/// # Parameters
+/// - `unwind_bytes`: Slice byte `UNWIND_INFO` dalam section readable modul.
+///
+/// # Returns
+/// `Ok(Some(UnwindHandlerInfo))` jika handler valid ditemukan, atau `Ok(None)` jika tidak ada.
+///
+/// # Errors
+/// Mengembalikan `UnwindError` jika header/versi tidak valid atau RVA handler terpotong.
+pub fn parse_unwind_handler(
+    unwind_bytes: &[u8],
+) -> Result<Option<UnwindHandlerInfo>, UnwindError> {
+    let header = parse_unwind_header(unwind_bytes)?;
+    let flags = header.flags();
+    if (flags & UNW_FLAG_CHAININFO) != 0 {
+        return Ok(None);
+    }
+    let has_e = (flags & UNW_FLAG_EHANDLER) != 0;
+    let has_u = (flags & UNW_FLAG_UHANDLER) != 0;
+    let kind = match (has_e, has_u) {
+        (true, true) => UnwindHandlerKind::Both,
+        (true, false) => UnwindHandlerKind::ExceptionOnly,
+        (false, true) => UnwindHandlerKind::UnwindOnly,
+        (false, false) => return Ok(None),
+    };
+    let aligned_codes = usize::from(header.count_of_codes)
+        .checked_add(1)
+        .ok_or(UnwindError::TruncatedInfo)?
+        & !1usize;
+    let rva_offset = 4usize
+        .checked_add(
+            aligned_codes
+                .checked_mul(2)
+                .ok_or(UnwindError::TruncatedInfo)?,
+        )
+        .ok_or(UnwindError::TruncatedInfo)?;
+    let rva = RelativeVirtualAddress::new(read_u32_le_at(unwind_bytes, rva_offset)?);
+    let handler_data_offset = rva_offset
+        .checked_add(4)
+        .ok_or(UnwindError::TruncatedInfo)?;
+    Ok(Some(UnwindHandlerInfo {
+        kind,
+        handler_rva: rva,
+        handler_data_offset,
+    }))
+}
 
 /// Batas maksimum kedalaman rantai `UNW_FLAG_CHAININFO` untuk mencegah siklus tak hingga.
 pub const MAX_UNWIND_CHAIN_DEPTH: usize = 16;
@@ -982,5 +1100,61 @@ mod tests {
         assert_eq!(ctx.rbp, 0x2222_BBBB);
         assert_eq!(ctx.rsp, base + 24);
         assert_eq!(ctx.rip, 0x1_4000_7777);
+    }
+
+    #[test]
+    fn parse_unwind_handler_extracts_ehandler_uhandler_and_skips_chaininfo() {
+        // count_of_codes = 1 (ganjil) => padding 2 byte sebelum RVA handler di offset 8.
+        let mut bytes = [0u8; 16];
+        bytes[0] = 0x01 | (UNW_FLAG_EHANDLER << 3);
+        bytes[1] = 0x04;
+        bytes[2] = 0x01;
+        bytes[3] = 0x00;
+        bytes[4] = 0x04;
+        bytes[5] = 0x12;
+        bytes[8..12].copy_from_slice(&0x0000_4560u32.to_le_bytes());
+        bytes[12..16].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+
+        let parsed = parse_unwind_handler(&bytes);
+        assert_eq!(
+            parsed,
+            Ok(Some(UnwindHandlerInfo {
+                kind: UnwindHandlerKind::ExceptionOnly,
+                handler_rva: RelativeVirtualAddress::new(0x0000_4560),
+                handler_data_offset: 12,
+            }))
+        );
+
+        bytes[0] = 0x01 | (UNW_FLAG_UHANDLER << 3);
+        assert_eq!(
+            parse_unwind_handler(&bytes),
+            Ok(Some(UnwindHandlerInfo {
+                kind: UnwindHandlerKind::UnwindOnly,
+                handler_rva: RelativeVirtualAddress::new(0x0000_4560),
+                handler_data_offset: 12,
+            }))
+        );
+
+        bytes[0] = 0x01 | ((UNW_FLAG_EHANDLER | UNW_FLAG_UHANDLER) << 3);
+        assert_eq!(
+            parse_unwind_handler(&bytes),
+            Ok(Some(UnwindHandlerInfo {
+                kind: UnwindHandlerKind::Both,
+                handler_rva: RelativeVirtualAddress::new(0x0000_4560),
+                handler_data_offset: 12,
+            }))
+        );
+
+        bytes[0] = 0x01;
+        assert_eq!(parse_unwind_handler(&bytes), Ok(None));
+
+        bytes[0] = 0x01 | (UNW_FLAG_CHAININFO << 3);
+        assert_eq!(parse_unwind_handler(&bytes), Ok(None));
+
+        bytes[0] = 0x01 | (UNW_FLAG_EHANDLER << 3);
+        assert_eq!(
+            parse_unwind_handler(&bytes[..10]),
+            Err(UnwindError::TruncatedInfo)
+        );
     }
 }
