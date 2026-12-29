@@ -541,6 +541,92 @@ extern "win64" fn ntdll_nt_query_section(
     STATUS_SUCCESS
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PublicObjectBasicInformationLayout {
+    attributes: u32,
+    granted_access: u32,
+    handle_count: u32,
+    pointer_count: u32,
+    reserved: [u32; 10],
+}
+const _: () = assert!(core::mem::size_of::<PublicObjectBasicInformationLayout>() == 56);
+const _: () = assert!(core::mem::offset_of!(PublicObjectBasicInformationLayout, granted_access) == 4);
+
+extern "win64" fn ntdll_nt_query_object(
+    handle: u64,
+    info_class: u32,
+    info_out: *mut u8,
+    info_len: u32,
+    return_len: *mut u32,
+) -> u32 {
+    const STATUS_INVALID_INFO_CLASS: u32 = 0xC000_0003;
+    const STATUS_INFO_LENGTH_MISMATCH: u32 = 0xC000_0004;
+    const OBJECT_BASIC_INFORMATION: u32 = 0;
+    const F_GETFL: i32 = 3;
+    const O_ACCMODE: i32 = 3;
+    const FILE_GENERIC_READ: u32 = 0x0012_0089;
+    const FILE_GENERIC_WRITE: u32 = 0x0012_0116;
+    const FILE_ALL_ACCESS: u32 = 0x001F_01FF;
+    const SECTION_ALL_ACCESS: u32 = 0x000F_001F;
+    const GENERIC_OBJECT_ACCESS: u32 = 0x001F_0003;
+
+    if info_class != OBJECT_BASIC_INFORMATION {
+        trace_named_call("ntdll.dll", "NtQueryObject", u64::from(STATUS_INVALID_INFO_CLASS));
+        return STATUS_INVALID_INFO_CLASS;
+    }
+    let needed = u32::try_from(core::mem::size_of::<PublicObjectBasicInformationLayout>()).unwrap_or(56);
+    if !return_len.is_null() {
+        // SAFETY: Pemanggil Win64 menjamin `return_len` writable 4 byte bila non-null.
+        unsafe { return_len.write(needed) };
+    }
+    if info_out.is_null() || info_len < needed {
+        trace_named_call("ntdll.dll", "NtQueryObject", u64::from(STATUS_INFO_LENGTH_MISMATCH));
+        return STATUS_INFO_LENGTH_MISMATCH;
+    }
+    if handle == 0 || handle == u64::MAX {
+        trace_named_call("ntdll.dll", "NtQueryObject", u64::from(STATUS_INVALID_HANDLE));
+        return STATUS_INVALID_HANDLE;
+    }
+    let granted_opt = crate::win64_api::with_runtime(|state| {
+        let entry = state.handles.get(windows_runtime::Handle(handle))?;
+        let access = match entry {
+            windows_runtime::handle_table::HandleEntry::File(raw_fd) => {
+                let fd = crate::syscall::FileDescriptor::from_raw(raw_fd.0);
+                match crate::syscall::sys_fcntl(fd, F_GETFL, 0) {
+                    Ok(flags) => match flags & O_ACCMODE {
+                        crate::syscall::O_RDONLY => FILE_GENERIC_READ,
+                        crate::syscall::O_WRONLY => FILE_GENERIC_WRITE,
+                        _ => FILE_ALL_ACCESS,
+                    },
+                    Err(_) => FILE_GENERIC_READ,
+                }
+            }
+            windows_runtime::handle_table::HandleEntry::FileMapping(_) => SECTION_ALL_ACCESS,
+            _ => GENERIC_OBJECT_ACCESS,
+        };
+        Some(access)
+    })
+    .flatten();
+    let Some(granted_access) = granted_opt else {
+        trace_named_call("ntdll.dll", "NtQueryObject", u64::from(STATUS_INVALID_HANDLE));
+        return STATUS_INVALID_HANDLE;
+    };
+    let basic = PublicObjectBasicInformationLayout {
+        attributes: 0,
+        granted_access,
+        handle_count: 1,
+        pointer_count: 1,
+        reserved: [0u32; 10],
+    };
+    // SAFETY: `info_out` non-null dan `info_len >= 56` byte telah diverifikasi.
+    unsafe {
+        info_out.cast::<PublicObjectBasicInformationLayout>().write_unaligned(basic);
+    }
+    trace_named_call("ntdll.dll", "NtQueryObject", u64::from(STATUS_SUCCESS));
+    STATUS_SUCCESS
+}
+
 extern "win64" fn ntdll_nt_close(handle: u64) -> u32 {
     let status = if crate::win64_api::win64_close_handle(handle) == 1 {
         STATUS_SUCCESS
@@ -653,6 +739,7 @@ pub fn resolve_ntdll_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> 
         "NtOpenKeyEx" => (ntdll_nt_open_key_ex as *const ()).addr(),
         "NtQueryInformationThread" => (ntdll_nt_query_information_thread as *const ()).addr(),
         "NtQueryKey" => (ntdll_nt_query_key as *const ()).addr(),
+        "NtQueryObject" => (ntdll_nt_query_object as *const ()).addr(),
         "NtQuerySection" => (ntdll_nt_query_section as *const ()).addr(),
         "NtQuerySystemInformation" => (ntdll_nt_query_system_information as *const ()).addr(),
         "NtQueryValueKey" => (ntdll_nt_query_value_key as *const ()).addr(),
@@ -1740,6 +1827,80 @@ mod tests {
             assert_ne!(handle, 0);
             grow_fn(handle, 2);
             del_fn(handle);
+        }
+    }
+
+    #[test]
+    fn ntdll_query_object_reports_readonly_vs_readwrite_file_access() {
+        let _serial = crate::win64_api::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
+        let lock = crate::sync_primitives::FutexLock::new(
+            crate::win64_api::tests::make_test_state_for_sibling(),
+        );
+        let _guard = crate::win64_api::ActiveRuntimeGuard::install(&lock);
+
+        let Some(va) = resolve_ntdll_symbol(SymbolLookup::Name("NtQueryObject")) else {
+            panic!("missing ntdll.dll!NtQueryObject");
+        };
+        // SAFETY: Alamat berasal dari `resolve_ntdll_symbol` ber-ABI `extern "win64"`.
+        unsafe {
+            let nt_query_object: extern "win64" fn(u64, u32, *mut u8, u32, *mut u32) -> u32 =
+                core::mem::transmute(core::ptr::with_exposed_provenance::<()>(
+                    usize::try_from(va.as_u64()).unwrap_or(0),
+                ));
+            let fd_ro = crate::syscall::sys_openat(
+                crate::syscall::FileDescriptor::AT_FDCWD,
+                b"/dev/null\0",
+                crate::syscall::O_RDONLY | crate::syscall::O_CLOEXEC,
+                0,
+            );
+            let Ok(fd_ro) = fd_ro else {
+                panic!("gagal membuka /dev/null read-only");
+            };
+            let h_ro = lock.lock().handles.insert(
+                windows_runtime::handle_table::HandleEntry::File(
+                    windows_runtime::FileDescriptorRaw(fd_ro.as_raw()),
+                ),
+            );
+            let Some(h_ro) = h_ro else {
+                panic!("gagal memasukkan handle read-only");
+            };
+
+            let mut buf = [0u8; 56];
+            let mut ret_len = 0u32;
+            // Buffer terlalu kecil -> STATUS_INFO_LENGTH_MISMATCH (0xC000_0004).
+            assert_eq!(nt_query_object(h_ro.0, 0, buf.as_mut_ptr(), 16, &mut ret_len), 0xC000_0004);
+            assert_eq!(ret_len, 56);
+            // Invalid handle -> STATUS_INVALID_HANDLE (0xC000_0008).
+            assert_eq!(nt_query_object(0, 0, buf.as_mut_ptr(), 56, &mut ret_len), 0xC000_0008);
+            // Read-only file must have zero write/delete/dac bits (0x000D_0116).
+            assert_eq!(nt_query_object(h_ro.0, 0, buf.as_mut_ptr(), 56, &mut ret_len), 0);
+            assert_eq!(ret_len, 56);
+            let granted_ro = u32::from_le_bytes(buf[4..8].try_into().unwrap_or([0; 4]));
+            assert_eq!(granted_ro & 0x000D_0116, 0);
+            assert_ne!(granted_ro, 0);
+
+            let fd_rw = crate::syscall::sys_openat(
+                crate::syscall::FileDescriptor::AT_FDCWD,
+                b"/dev/null\0",
+                crate::syscall::O_RDWR | crate::syscall::O_CLOEXEC,
+                0,
+            );
+            let Ok(fd_rw) = fd_rw else {
+                panic!("gagal membuka /dev/null read-write");
+            };
+            let Some(h_rw) = lock.lock().handles.insert(
+                windows_runtime::handle_table::HandleEntry::File(
+                    windows_runtime::FileDescriptorRaw(fd_rw.as_raw()),
+                ),
+            ) else {
+                panic!("gagal memasukkan handle read-write");
+            };
+            assert_eq!(nt_query_object(h_rw.0, 0, buf.as_mut_ptr(), 56, &mut ret_len), 0);
+            let granted_rw = u32::from_le_bytes(buf[4..8].try_into().unwrap_or([0; 4]));
+            assert_ne!(granted_rw & 0x000D_0116, 0);
+
+            let _ = crate::win64_api::win64_close_handle(h_ro.0);
+            let _ = crate::win64_api::win64_close_handle(h_rw.0);
         }
     }
 }
