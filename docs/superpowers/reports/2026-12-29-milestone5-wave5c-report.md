@@ -1,6 +1,8 @@
 <!-- Copyright (c) budicuy by dolphin developer 2026 -->
 # Laporan Milestone 5 Wave 5C — Promosi Token/CryptoAPI, Perbaikan Live `StarRail.exe`, & Batas Frontier Saat Ini
 
+> **Catatan Status (2026-12-30):** Dokumen ini adalah arsip historis titik `240b8a2` sebelum penembusan visual Wayland, Chromium IPC Split-Plane, dan Zero-IPC Unified Input Fabric. Untuk status penutupan resmi Milestone 5 yang mutakhir (`HEAD = b90d1a8`), lihat [2026-12-30-milestone5-full-report.md](file:///home/budicuy/Dokumen/PROJEK/PROJEK/Dolphin-Shadow/docs/superpowers/reports/2026-12-30-milestone5-full-report.md).
+
 - **Tanggal:** 2026-12-29
 - **Rentang commit:** `5fc1751..HEAD` (`main`)
 - **Spec acuan:** [2026-12-29-milestone5-full-plugins-visual-playable-design.md](file:///home/budicuy/Dokumen/PROJEK/PROJEK/Dolphin-Shadow/docs/superpowers/specs/2026-12-29-milestone5-full-plugins-visual-playable-design.md)
