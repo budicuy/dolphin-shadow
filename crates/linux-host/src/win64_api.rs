@@ -2579,7 +2579,7 @@ pub fn handler_address(id: SymbolId) -> VirtualAddress {
         SymbolId::IsDBCSLeadByteEx => (win64_is_dbcs_lead_byte_ex as *const ()).addr(),
         SymbolId::LocalFree => (win64_local_free as *const ()).addr(),
         SymbolId::ProcessIdToSessionId => (win64_process_id_to_session_id as *const ()).addr(),
-        SymbolId::ResumeThread => (win64_resume_thread as *const ()).addr(),
+        SymbolId::ResumeThread => (crate::thread_suspend::k32_resume_thread as *const ()).addr(),
         SymbolId::RtlUnwindEx => (win64_rtl_unwind_ex as *const ()).addr(),
         SymbolId::SetThreadPriority => (win64_set_thread_priority as *const ()).addr(),
         SymbolId::SleepConditionVariableCS => {
@@ -3434,7 +3434,7 @@ extern "win64" fn win64_rtl_virtual_unwind(
 }
 
 #[unsafe(naked)]
-extern "win64" fn win64_rtl_capture_context(context_record: *mut X64Context) {
+pub(crate) extern "win64" fn win64_rtl_capture_context(context_record: *mut X64Context) {
     // Menyimpan register integer, kontrol, dan XMM0..XMM15 sesuai layout 1232B `X64Context`.
     core::arch::naked_asm!(
         "test rcx, rcx",
@@ -4253,11 +4253,6 @@ extern "win64" fn win64_process_id_to_session_id(_pid: u32, session_id_out: *mut
     unsafe { session_id_out.write(1) };
     trace_named_call("kernel32.dll", "ProcessIdToSessionId", 1);
     1
-}
-
-extern "win64" fn win64_resume_thread(_thread: u64) -> u32 {
-    trace_named_call("kernel32.dll", "ResumeThread", 0);
-    0
 }
 
 extern "win64" fn win64_set_thread_priority(_thread: u64, _priority: i32) -> i32 {

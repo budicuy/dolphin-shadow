@@ -635,6 +635,15 @@ extern "win64" fn advapi32_event_write(
     0 // ERROR_SUCCESS
 }
 
+extern "win64" fn advapi32_event_set_information(
+    _reg_handle: u64,
+    _info_class: u32,
+    _event_info: u64,
+    _info_len: u32,
+) -> u32 {
+    0 // ERROR_SUCCESS
+}
+
 define_traced_stub!(adv_stub_crypt_enum_prov, "advapi32.dll", "CryptEnumProvidersW", StubReturnKind::Win32Error(120));
 define_traced_stub!(adv_stub_crypt_exp_key, "advapi32.dll", "CryptExportKey", StubReturnKind::Win32Error(120));
 define_traced_stub!(adv_stub_crypt_get_pp, "advapi32.dll", "CryptGetProvParam", StubReturnKind::Win32Error(120));
@@ -715,6 +724,7 @@ pub fn resolve_advapi32_wave3a_symbol(name: &str) -> Option<VirtualAddress> {
         "RegDeleteValueW" => (advapi32_reg_delete_value_w as *const ()).addr(),
         "RegEnumKeyExA" => (advapi32_reg_enum_no_more as *const ()).addr(),
         "EventRegister" => (advapi32_event_register as *const ()).addr(),
+        "EventSetInformation" => (advapi32_event_set_information as *const ()).addr(),
         "EventUnregister" => (advapi32_event_unregister as *const ()).addr(),
         "EventWrite" => (advapi32_event_write as *const ()).addr(),
         "CryptEnumProvidersW" => (adv_stub_crypt_enum_prov as *const ()).addr(),
@@ -1691,6 +1701,7 @@ mod tests {
             "RegEnumKeyExA",
             "RegOpenKeyW",
             "EventRegister",
+            "EventSetInformation",
             "EventUnregister",
             "EventWrite",
         ] {

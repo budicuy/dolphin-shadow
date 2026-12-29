@@ -49,7 +49,6 @@ define_traced_stub!(stub_get_overlapped_result, "kernel32.dll", "GetOverlappedRe
 define_traced_stub!(stub_get_system_firmware_table, "kernel32.dll", "GetSystemFirmwareTable", StubReturnKind::Win32Error(120));
 define_traced_stub!(stub_get_system_power_status, "kernel32.dll", "GetSystemPowerStatus", StubReturnKind::Win32Error(120));
 define_traced_stub!(stub_get_system_times, "kernel32.dll", "GetSystemTimes", StubReturnKind::Win32Error(120));
-define_traced_stub!(stub_get_thread_context, "kernel32.dll", "GetThreadContext", StubReturnKind::Win32Error(120));
 define_traced_stub!(stub_get_time_format_w, "kernel32.dll", "GetTimeFormatW", StubReturnKind::Win32Error(120));
 define_traced_stub!(stub_global_memory_status, "kernel32.dll", "GlobalMemoryStatus", StubReturnKind::Win32Error(120));
 define_traced_stub!(stub_heap_query_information, "kernel32.dll", "HeapQueryInformation", StubReturnKind::Win32Error(120));
@@ -93,7 +92,6 @@ define_traced_stub!(stub_set_waitable_timer, "kernel32.dll", "SetWaitableTimer",
 define_traced_stub!(stub_sizeof_resource, "kernel32.dll", "SizeofResource", StubReturnKind::Win32Error(120));
 define_traced_stub!(stub_start_threadpool_io, "kernel32.dll", "StartThreadpoolIo", StubReturnKind::Win32Error(120));
 define_traced_stub!(stub_submit_threadpool_work, "kernel32.dll", "SubmitThreadpoolWork", StubReturnKind::Win32Error(120));
-define_traced_stub!(stub_suspend_thread, "kernel32.dll", "SuspendThread", StubReturnKind::Win32Error(120));
 define_traced_stub!(stub_switch_to_fiber, "kernel32.dll", "SwitchToFiber", StubReturnKind::Win32Error(120));
 define_traced_stub!(stub_system_time_to_file_time, "kernel32.dll", "SystemTimeToFileTime", StubReturnKind::Win32Error(120));
 define_traced_stub!(stub_system_time_to_tz_specific_local_time, "kernel32.dll", "SystemTimeToTzSpecificLocalTime", StubReturnKind::Win32Error(120));
@@ -150,7 +148,7 @@ pub fn resolve_kernel32_wave3a_stub(name: &str) -> Option<VirtualAddress> {
         "GetSystemFirmwareTable" => (stub_get_system_firmware_table as *const ()).addr(),
         "GetSystemPowerStatus" => (stub_get_system_power_status as *const ()).addr(),
         "GetSystemTimes" => (stub_get_system_times as *const ()).addr(),
-        "GetThreadContext" => (stub_get_thread_context as *const ()).addr(),
+        "GetThreadContext" => (crate::thread_suspend::k32_get_thread_context as *const ()).addr(),
         "GetTimeFormatW" => (stub_get_time_format_w as *const ()).addr(),
         "GlobalMemoryStatus" => (stub_global_memory_status as *const ()).addr(),
         "HeapQueryInformation" => (stub_heap_query_information as *const ()).addr(),
@@ -194,7 +192,7 @@ pub fn resolve_kernel32_wave3a_stub(name: &str) -> Option<VirtualAddress> {
         "SizeofResource" => (stub_sizeof_resource as *const ()).addr(),
         "StartThreadpoolIo" => (stub_start_threadpool_io as *const ()).addr(),
         "SubmitThreadpoolWork" => (stub_submit_threadpool_work as *const ()).addr(),
-        "SuspendThread" => (stub_suspend_thread as *const ()).addr(),
+        "SuspendThread" => (crate::thread_suspend::k32_suspend_thread as *const ()).addr(),
         "SwitchToFiber" => (stub_switch_to_fiber as *const ()).addr(),
         "SystemTimeToFileTime" => (stub_system_time_to_file_time as *const ()).addr(),
         "SystemTimeToTzSpecificLocalTime" => (stub_system_time_to_tz_specific_local_time as *const ()).addr(),

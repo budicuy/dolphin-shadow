@@ -261,6 +261,8 @@ const FUTEX_WAKE_PRIVATE: i32 = 129;
 
 /// Flag `rt_sigaction`: gunakan handler 3-argumen `(sig, info, ucontext)`.
 pub const SA_SIGINFO: u64 = 0x0000_0004;
+/// Flag `sa_flags` agar syscall yang terinterupsi sinyal otomatis diulang (`SA_RESTART`).
+pub const SA_RESTART: u64 = 0x1000_0000;
 /// Flag `rt_sigaction`: jalankan handler di atas `sigaltstack`.
 pub const SA_ONSTACK: u64 = 0x0800_0000;
 /// Flag `rt_sigaction`: sertakan trampoline `sa_restorer`.
@@ -1311,6 +1313,29 @@ pub unsafe fn sys_rt_sigaction(
     let sig_usize = usize::from_ne_bytes(i64::from(sig).to_ne_bytes());
     // SAFETY: ABI `SYS_rt_sigaction` Linux x86-64 memakai `sigsetsize = 8`.
     let raw = unsafe { syscall4(SYS_RT_SIGACTION, sig_usize, act.addr(), old_act.addr(), 8) };
+    decode_result(raw).map(|_| ())
+}
+
+const SYS_TGKILL: usize = 234;
+
+/// sys_tgkill - Mengirim sinyal POSIX ke satu thread spesifik di grup proses aktif.
+///
+/// # Parameters
+/// - `tgid`: Process ID (`sys_getpid()`).
+/// - `tid`: Linux thread ID target (`sys_gettid()`).
+/// - `sig`: Nomor sinyal POSIX (mis. `12` untuk `SIGUSR2`).
+///
+/// # Returns
+/// `Ok(())` bila kernel menerima pengiriman sinyal.
+///
+/// # Errors
+/// Mengembalikan `Errno` jika `tid` sudah keluar atau parameter tidak valid.
+pub fn sys_tgkill(tgid: u32, tid: u32, sig: i32) -> Result<(), Errno> {
+    let tgid_u = usize::try_from(tgid).unwrap_or(0);
+    let tid_u = usize::try_from(tid).unwrap_or(0);
+    let sig_u = usize::from_ne_bytes(i64::from(sig).to_ne_bytes());
+    // SAFETY: `SYS_tgkill` tidak mendereferensikan pointer pengguna.
+    let raw = unsafe { syscall3(SYS_TGKILL, tgid_u, tid_u, sig_u) };
     decode_result(raw).map(|_| ())
 }
 

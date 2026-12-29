@@ -166,7 +166,7 @@ pub fn format_fault_location(rip: u64, out: &mut [u8]) -> usize {
 }
 
 #[unsafe(naked)]
-unsafe extern "C" fn signal_restorer() {
+pub(crate) unsafe extern "C" fn signal_restorer() {
     // SYS_rt_sigreturn = 15 (Linux x86-64).
     core::arch::naked_asm!("mov eax, 15", "syscall");
 }
@@ -315,6 +315,7 @@ pub fn install_crash_handlers() -> Result<(), HostError> {
         unsafe { sys_rt_sigaction(sig, &action, core::ptr::null_mut()) }
             .map_err(HostError::SyscallFailed)?;
     }
+    crate::thread_suspend::install_suspend_signal_handler()?;
     Ok(())
 }
 
