@@ -1395,6 +1395,38 @@ struct WaitableTimerShared {
 }
 
 static WAITABLE_TIMERS: FutexLock<Vec<Arc<WaitableTimerShared>>> = FutexLock::new(Vec::new());
+static ACTIVE_WAITABLE_TIMER_COUNT: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+
+/// WaitableTimerStop - Token pembatalan worker `SetWaitableTimer` untuk di-signal di luar `FutexLock`.
+pub(crate) struct WaitableTimerStop(Arc<OwnedNtSyncFd>);
+
+/// evict_waitable_timer_for_handle - Menghapus entri timer & menaikkan generasi worker saat handle ditutup.
+pub(crate) fn evict_waitable_timer_for_handle(
+    handle: u64,
+    timer_id: NtSyncObjectId,
+) -> Option<WaitableTimerStop> {
+    if ACTIVE_WAITABLE_TIMER_COUNT.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    let removed = {
+        let mut timers = WAITABLE_TIMERS.lock();
+        let pos = timers
+            .iter()
+            .position(|t| t.handle == handle && t.timer_id == timer_id)?;
+        let entry = timers.swap_remove(pos);
+        ACTIVE_WAITABLE_TIMER_COUNT.store(timers.len(), Ordering::Release);
+        entry
+    };
+    removed.generation.fetch_add(1, Ordering::AcqRel);
+    let stop = removed.stop.lock().take()?;
+    Some(WaitableTimerStop(stop))
+}
+
+/// signal_waitable_timer_stop - Membangunkan worker `SetWaitableTimer` di luar `FutexLock` runtime.
+pub(crate) fn signal_waitable_timer_stop(stop: WaitableTimerStop) {
+    let _ = with_runtime(|state| state.ntsync.set_event(stop.0.0));
+}
 
 struct WaitableTimerDispatch {
     shared: Arc<WaitableTimerShared>,
@@ -1509,6 +1541,7 @@ pub(crate) extern "win64" fn k32_set_waitable_timer(
                 stop: FutexLock::new(None),
             });
             timers.push(Arc::clone(&entry));
+            ACTIVE_WAITABLE_TIMER_COUNT.store(timers.len(), Ordering::Release);
             entry
         }
     };
@@ -2621,5 +2654,43 @@ mod tests {
         );
         assert_eq!(win64_wait_for_single_object(rel_timer, 250), WAIT_OBJECT_0);
         assert_eq!(win64_close_handle(rel_timer), 1);
+    }
+
+    #[test]
+    fn iocp_waitable_timer_close_invalidates_worker_and_evicts_entry() {
+        let _serial = ACTIVE_RUNTIME_TEST_LOCK.lock();
+        let lock = FutexLock::new(make_test_state_for_sibling());
+        let _guard = ActiveRuntimeGuard::install(&lock);
+
+        let timer = k32_create_waitable_timer_w(core::ptr::null_mut(), 0, core::ptr::null());
+        assert_ne!(timer, 0);
+        let rel_due: i64 = -400_000;
+        assert_eq!(
+            k32_set_waitable_timer(
+                timer,
+                &rel_due,
+                0,
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                0
+            ),
+            1
+        );
+        {
+            let timers = WAITABLE_TIMERS.lock();
+            assert!(
+                timers.iter().any(|t| t.handle == timer),
+                "expected active WAITABLE_TIMERS entry after SetWaitableTimer"
+            );
+        }
+        assert_eq!(win64_close_handle(timer), 1);
+        {
+            let timers = WAITABLE_TIMERS.lock();
+            assert!(
+                !timers.iter().any(|t| t.handle == timer),
+                "expected WAITABLE_TIMERS entry evicted after CloseHandle"
+            );
+        }
+        let _ = crate::syscall::sys_nanosleep(60_000_000);
     }
 }

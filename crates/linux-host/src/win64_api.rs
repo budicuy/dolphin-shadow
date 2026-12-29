@@ -208,6 +208,7 @@ pub(crate) struct CloseOutcome {
     pub(crate) thread_ref: Option<NonNull<ThreadControlBlock>>,
     pub(crate) pipe_ref: Option<windows_runtime::nt_types::NamedPipeId>,
     pub(crate) job_ref: Option<windows_runtime::nt_types::JobObjectId>,
+    pub(crate) timer_stop: Option<crate::iocp_threadpool_api::WaitableTimerStop>,
 }
 
 impl CloseOutcome {
@@ -217,6 +218,7 @@ impl CloseOutcome {
             thread_ref: None,
             pipe_ref: None,
             job_ref: None,
+            timer_stop: None,
         }
     }
 }
@@ -399,12 +401,24 @@ impl RuntimeState {
         };
         match entry {
             HandleEntry::ConsoleStream(_) | HandleEntry::RemoteProcess(_) => CloseOutcome::simple(1),
-            HandleEntry::NtSyncEvent(id)
-            | HandleEntry::NtSyncMutex(id)
-            | HandleEntry::NtSyncSemaphore(id) => match self.ntsync.close_object(id) {
-                Ok(()) => CloseOutcome::simple(1),
-                Err(_) => CloseOutcome::simple(0),
-            },
+            HandleEntry::NtSyncEvent(id) => {
+                let timer_stop =
+                    crate::iocp_threadpool_api::evict_waitable_timer_for_handle(handle.0, id);
+                let ok = i32::from(self.ntsync.close_object(id).is_ok());
+                CloseOutcome {
+                    ok,
+                    thread_ref: None,
+                    pipe_ref: None,
+                    job_ref: None,
+                    timer_stop,
+                }
+            }
+            HandleEntry::NtSyncMutex(id) | HandleEntry::NtSyncSemaphore(id) => {
+                match self.ntsync.close_object(id) {
+                    Ok(()) => CloseOutcome::simple(1),
+                    Err(_) => CloseOutcome::simple(0),
+                }
+            }
             HandleEntry::Thread(thread_obj_id) => {
                 crate::thread_suspend::clear_cached_handle(handle.0);
                 CloseOutcome {
@@ -412,6 +426,7 @@ impl RuntimeState {
                     thread_ref: self.thread_manager.get(thread_obj_id),
                     pipe_ref: None,
                     job_ref: None,
+                    timer_stop: None,
                 }
             }
             HandleEntry::File(raw_fd) => {
@@ -446,12 +461,14 @@ impl RuntimeState {
                 thread_ref: None,
                 pipe_ref: Some(pipe_id),
                 job_ref: None,
+                timer_stop: None,
             },
             HandleEntry::JobObject(job_id) => CloseOutcome {
                 ok: 1,
                 thread_ref: None,
                 pipe_ref: None,
                 job_ref: Some(job_id),
+                timer_stop: None,
             },
         }
     }
@@ -2184,6 +2201,10 @@ pub(crate) extern "win64" fn win64_close_handle(handle: u64) -> i32 {
         }
     };
     let ok = close_out.ok;
+    if let Some(stop) = close_out.timer_stop {
+        // Bangunkan worker `SetWaitableTimer` di luar `FutexLock` runtime.
+        crate::iocp_threadpool_api::signal_waitable_timer_stop(stop);
+    }
     if let Some(job_id) = close_out.job_ref {
         // Lepas job (termasuk SIGTERM/poll/SIGKILL hingga 200 ms) di luar `FutexLock` runtime.
         crate::job_object::release_job_object(job_id);
@@ -3707,6 +3728,9 @@ extern "win64" fn win64_duplicate_handle(
                 })
                 .flatten();
                 result.map(|(new_h, close_out)| {
+                    if let Some(stop) = close_out.timer_stop {
+                        crate::iocp_threadpool_api::signal_waitable_timer_stop(stop);
+                    }
                     if let Some(job_id) = close_out.job_ref {
                         crate::job_object::release_job_object(job_id);
                     }
