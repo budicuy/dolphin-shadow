@@ -1,6 +1,9 @@
 // Copyright (c) budicuy by dolphin developer 2026
 //! Implementasi handler API Win64 `extern "win64"` (M0 + Wave 1A), konteks runtime aktif, dan trace simbol.
 
+extern crate alloc;
+
+use alloc::boxed::Box;
 use core::alloc::{GlobalAlloc, Layout};
 use core::num::NonZeroUsize;
 use core::ptr::NonNull;
@@ -33,7 +36,8 @@ use windows_runtime::virtual_memory::{
 use crate::allocator::MmapAllocator;
 use crate::image_loader::SymbolTraceMode;
 use crate::module_loader::{DllCallReason, ModuleLoader, PendingModuleCallback};
-use crate::msvcrt_api::{CrtAllocation, CrtFile};
+use crate::msvcrt_api::CrtFile;
+use crate::process_heap::ProcessHeapPool;
 use crate::ntsync_device::LinuxNtSyncDevice;
 use crate::seh_host::{
     EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_MAXIMUM_PARAMETERS, ExceptionPointers, ExceptionRecord,
@@ -195,12 +199,10 @@ pub struct RuntimeState {
     pub(crate) iocp_table: crate::iocp_threadpool_api::IocpTable,
     pub(crate) driver_mode: windows_runtime::compat_config::DriverMode,
     pub(crate) process_manager: crate::process_manager::ProcessManager,
-    process_heap: crate::process_heap::ProcessHeapPool,
     pub(crate) virtual_memory: VirtualMemoryTracker,
     pub(crate) thread_manager: ThreadManager,
     vectored_handlers: VectoredHandlerTable,
     fls_table: ProcessFlsTable,
-    pub(crate) crt_allocs: SmallVec<[CrtAllocation; 32]>,
     pub(crate) crt_files: SmallVec<[NonNull<CrtFile>; 16]>,
     pub(crate) allocator: MmapAllocator,
 }
@@ -265,12 +267,10 @@ impl RuntimeState {
             process_manager: crate::process_manager::ProcessManager::new(
                 windows_runtime::compat_config::CompatOptions::default(),
             ),
-            process_heap: crate::process_heap::ProcessHeapPool::new(),
             virtual_memory: VirtualMemoryTracker::new(),
             thread_manager: ThreadManager::new(),
             vectored_handlers: VectoredHandlerTable::new(),
             fls_table: ProcessFlsTable::new(),
-            crt_allocs: SmallVec::new(),
             crt_files: SmallVec::new(),
             allocator: MmapAllocator::new(),
         }
@@ -543,12 +543,6 @@ impl Drop for RuntimeState {
                 }
             }
         }
-        for alloc_entry in self.crt_allocs.drain(..) {
-            if let Ok(layout) = Layout::from_size_align(alloc_entry.size, alloc_entry.align) {
-                // SAFETY: Setiap entri `crt_allocs` dialokasikan lewat `allocator`.
-                unsafe { allocator.dealloc(alloc_entry.ptr.as_ptr(), layout) };
-            }
-        }
         for (base_u64, total_u64) in self.virtual_memory.allocations_bases() {
             if let (Ok(base_usize), Ok(len_usize)) =
                 (usize::try_from(base_u64), usize::try_from(total_u64))
@@ -563,14 +557,20 @@ impl Drop for RuntimeState {
 }
 
 static ACTIVE_RUNTIME: AtomicPtr<FutexLock<RuntimeState>> = AtomicPtr::new(core::ptr::null_mut());
+// Pool heap proses dipisahkan dari kunci `ACTIVE_RUNTIME` agar `HeapAlloc`/`HeapFree`/`malloc`/`free`
+// tidak pernah memblokir handle table, NTSync, atau I/O streaming aset lintas thread.
+static ACTIVE_PROCESS_HEAP: AtomicPtr<FutexLock<ProcessHeapPool>> =
+    AtomicPtr::new(core::ptr::null_mut());
 static TRACE_ENABLED: AtomicBool = AtomicBool::new(false);
 // Indeks TLS (`TlsAlloc`/`TlsFree`) bersifat proses-wide di Windows; nilainya tetap per-thread di `TEB`.
 static PROCESS_TLS_ALLOCATED_MASK: AtomicU64 = AtomicU64::new(0);
 // Generasi per-slot mencegah nilai basi terlihat oleh worker thread setelah `TlsFree` + `TlsAlloc`.
 static PROCESS_TLS_GENERATIONS: [AtomicU32; 64] = [const { AtomicU32::new(0) }; 64];
 
-/// ActiveRuntimeGuard - Guard RAII yang menjaga `ACTIVE_RUNTIME` selalu bersih saat keluar.
-pub struct ActiveRuntimeGuard;
+/// ActiveRuntimeGuard - Guard RAII yang menjaga `ACTIVE_RUNTIME` dan `ACTIVE_PROCESS_HEAP` selalu bersih saat keluar.
+pub struct ActiveRuntimeGuard {
+    heap_box: *mut FutexLock<ProcessHeapPool>,
+}
 
 impl ActiveRuntimeGuard {
     /// install - Memasang pointer `FutexLock<RuntimeState>` sebagai runtime aktif proses.
@@ -579,19 +579,21 @@ impl ActiveRuntimeGuard {
     /// - `state`: Referensi ke `FutexLock<RuntimeState>` yang hidup selama eksekusi PE64.
     ///
     /// # Returns
-    /// Guard RAII yang mereset `ACTIVE_RUNTIME` ke null saat di-drop.
+    /// Guard RAII yang mereset `ACTIVE_RUNTIME` dan melepaskan `ACTIVE_PROCESS_HEAP` saat di-drop.
     ///
     /// # Context
-    /// Aman digunakan oleh multi-thread karena seluruh akses disinkronkan melalui `FutexLock`.
+    /// Aman digunakan oleh multi-thread karena seluruh akses disinkronkan melalui `FutexLock` terpisah.
     pub fn install(state: &FutexLock<RuntimeState>) -> Self {
         let trace = state.lock().trace_mode == SymbolTraceMode::Enabled;
         TRACE_ENABLED.store(trace, Ordering::Release);
         PROCESS_TLS_ALLOCATED_MASK.store(0, Ordering::Release);
+        let heap_box = Box::into_raw(Box::new(FutexLock::new(ProcessHeapPool::new())));
+        ACTIVE_PROCESS_HEAP.store(heap_box, Ordering::Release);
         ACTIVE_RUNTIME.store(
             core::ptr::from_ref(state).cast_mut(),
             Ordering::Release,
         );
-        Self
+        Self { heap_box }
     }
 }
 
@@ -600,6 +602,112 @@ impl Drop for ActiveRuntimeGuard {
         TRACE_ENABLED.store(false, Ordering::Release);
         PROCESS_TLS_ALLOCATED_MASK.store(0, Ordering::Release);
         ACTIVE_RUNTIME.store(core::ptr::null_mut(), Ordering::Release);
+        ACTIVE_PROCESS_HEAP.store(core::ptr::null_mut(), Ordering::Release);
+        if !self.heap_box.is_null() {
+            // SAFETY: `self.heap_box` dialokasikan via `Box::into_raw` di `install` dan sudah dilepas dari `ACTIVE_PROCESS_HEAP`.
+            unsafe { drop(Box::from_raw(self.heap_box)) };
+            self.heap_box = core::ptr::null_mut();
+        }
+    }
+}
+
+fn with_active_heap<R>(f: impl FnOnce(&mut ProcessHeapPool) -> R) -> Option<R> {
+    let ptr = ACTIVE_PROCESS_HEAP.load(Ordering::Acquire);
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: `ACTIVE_PROCESS_HEAP` menunjuk `FutexLock<ProcessHeapPool>` hidup selama `ActiveRuntimeGuard` aktif.
+    let lock = unsafe { &*ptr };
+    let mut guard = lock.lock();
+    Some(f(&mut guard))
+}
+
+/// active_heap_alloc - Mengalokasikan memori dari heap proses terpisah (O(1) slab s/d 256 KiB; `mmap` di luar kunci untuk > 256 KiB).
+pub(crate) fn active_heap_alloc(size: usize, zero_init: bool) -> *mut u8 {
+    let alloc_size = size.max(1);
+    if !ProcessHeapPool::is_slab_size(alloc_size) {
+        if ACTIVE_PROCESS_HEAP.load(Ordering::Acquire).is_null() {
+            return core::ptr::null_mut();
+        }
+        // `sys_mmap` dijalankan di luar kunci heap agar blok besar tidak menghambat thread lain.
+        let Some((hdr, payload)) = ProcessHeapPool::alloc_large_detached(alloc_size) else {
+            return core::ptr::null_mut();
+        };
+        let linked = with_active_heap(|pool| {
+            // SAFETY: `hdr` unik dan baru dialokasikan oleh `alloc_large_detached`.
+            unsafe { pool.attach_large(hdr) };
+        })
+        .is_some();
+        if linked {
+            return payload.as_ptr();
+        }
+        let mut temp = ProcessHeapPool::new();
+        // SAFETY: Bersihkan pemetaan jika runtime sudah shutdown sebelum ditautkan.
+        unsafe {
+            temp.attach_large(hdr);
+        }
+        return core::ptr::null_mut();
+    }
+    with_active_heap(|pool| pool.alloc(alloc_size, zero_init))
+        .flatten()
+        .map_or(core::ptr::null_mut(), NonNull::as_ptr)
+}
+
+/// active_heap_free - Membebaskan blok heap proses (`sys_munmap` blok besar dilakukan di luar kunci).
+///
+/// # Safety
+/// `mem` harus null atau berasal dari `active_heap_alloc`/`active_heap_realloc`.
+pub(crate) unsafe fn active_heap_free(mem: *mut u8) -> bool {
+    if mem.is_null() {
+        return true;
+    }
+    let Some((ok, pending_unmap)) = with_active_heap(|pool| {
+        // SAFETY: Kontrak diteruskan dari pemanggil.
+        unsafe { pool.free_detached(mem) }
+    }) else {
+        return false;
+    };
+    if let Some((base_nn, map_len)) = pending_unmap {
+        let _ = sys_munmap(base_nn, map_len);
+    }
+    ok
+}
+
+/// active_heap_realloc - Mengubah ukuran blok heap proses (in-place O(1) atau copy + free di luar kunci).
+///
+/// # Safety
+/// `mem` harus berasal dari `active_heap_alloc`/`active_heap_realloc`.
+pub(crate) unsafe fn active_heap_realloc(mem: *mut u8, new_size: usize, zero_new: bool) -> *mut u8 {
+    if mem.is_null() {
+        return active_heap_alloc(new_size, zero_new);
+    }
+    let target_size = new_size.max(1);
+    let in_place = with_active_heap(|pool| {
+        // SAFETY: Pemanggil menjamin `mem` valid milik pool aktif.
+        let old_size = unsafe { pool.size(mem) }?;
+        if ProcessHeapPool::is_slab_size(target_size) && ProcessHeapPool::is_slab_size(old_size) {
+            // SAFETY: Kedua ukuran di dalam slab; `realloc` in-place atau slab->slab bebas syscall TLB.
+            return Some(Ok(unsafe { pool.realloc(mem, target_size, zero_new) }));
+        }
+        Some(Err(old_size))
+    })
+    .flatten();
+    match in_place {
+        Some(Ok(ptr)) => ptr.map_or(core::ptr::null_mut(), NonNull::as_ptr),
+        Some(Err(old_size)) => {
+            let new_ptr = active_heap_alloc(target_size, zero_new);
+            if new_ptr.is_null() {
+                return core::ptr::null_mut();
+            }
+            let copy_len = old_size.min(target_size);
+            // SAFETY: `mem` dan `new_ptr` tidak saling tumpang tindih dan berukuran minimal `copy_len`.
+            unsafe {
+                core::ptr::copy_nonoverlapping(mem, new_ptr, copy_len);
+                let _ = active_heap_free(mem);
+            }
+            new_ptr
+        }
+        None => core::ptr::null_mut(),
     }
 }
 
@@ -1388,26 +1496,19 @@ extern "win64" fn win64_get_process_heap() -> u64 {
 }
 
 pub extern "win64" fn win64_heap_alloc(heap: u64, flags: u32, bytes: u64) -> *mut u8 {
-    let res = with_runtime(|state| {
-        if Handle(heap) != Handle::PROCESS_HEAP_HANDLE {
-            return Err(Win32Error::ERROR_INVALID_HANDLE.0);
-        }
-        let Ok(size) = usize::try_from(bytes) else {
-            return Err(Win32Error::ERROR_NOT_ENOUGH_MEMORY.0);
-        };
+    let ptr = if Handle(heap) != Handle::PROCESS_HEAP_HANDLE {
+        set_current_last_error(Win32Error::ERROR_INVALID_HANDLE.0);
+        core::ptr::null_mut()
+    } else if let Ok(size) = usize::try_from(bytes) {
         let zero_init = (flags & HEAP_ZERO_MEMORY) != 0;
-        let Some(ptr) = state.process_heap.alloc(size, zero_init) else {
-            return Err(Win32Error::ERROR_NOT_ENOUGH_MEMORY.0);
-        };
-        Ok(ptr.as_ptr())
-    });
-    let ptr = match res {
-        Some(Ok(p)) => p,
-        Some(Err(err)) => {
-            set_current_last_error(err);
-            core::ptr::null_mut()
+        let allocated = active_heap_alloc(size, zero_init);
+        if allocated.is_null() {
+            set_current_last_error(Win32Error::ERROR_NOT_ENOUGH_MEMORY.0);
         }
-        None => core::ptr::null_mut(),
+        allocated
+    } else {
+        set_current_last_error(Win32Error::ERROR_NOT_ENOUGH_MEMORY.0);
+        core::ptr::null_mut()
     };
     trace_named_call(
         "kernel32.dll",
@@ -1423,27 +1524,20 @@ extern "win64" fn win64_heap_realloc(
     mem: *mut u8,
     bytes: u64,
 ) -> *mut u8 {
-    let res = with_runtime(|state| {
-        if Handle(heap) != Handle::PROCESS_HEAP_HANDLE {
-            return Err(Win32Error::ERROR_INVALID_HANDLE.0);
-        }
-        let Ok(new_size) = usize::try_from(bytes) else {
-            return Err(Win32Error::ERROR_NOT_ENOUGH_MEMORY.0);
-        };
+    let ptr = if Handle(heap) != Handle::PROCESS_HEAP_HANDLE {
+        set_current_last_error(Win32Error::ERROR_INVALID_HANDLE.0);
+        core::ptr::null_mut()
+    } else if let Ok(new_size) = usize::try_from(bytes) {
         let zero_new = (flags & HEAP_ZERO_MEMORY) != 0;
         // SAFETY: Kontrak `HeapReAlloc` Win32 mewajibkan `mem` berasal dari `HeapAlloc`/`HeapReAlloc`.
-        let Some(new_ptr) = (unsafe { state.process_heap.realloc(mem, new_size, zero_new) }) else {
-            return Err(Win32Error::ERROR_INVALID_PARAMETER.0);
-        };
-        Ok(new_ptr.as_ptr())
-    });
-    let ptr = match res {
-        Some(Ok(p)) => p,
-        Some(Err(err)) => {
-            set_current_last_error(err);
-            core::ptr::null_mut()
+        let reallocated = unsafe { active_heap_realloc(mem, new_size, zero_new) };
+        if reallocated.is_null() {
+            set_current_last_error(Win32Error::ERROR_INVALID_PARAMETER.0);
         }
-        None => core::ptr::null_mut(),
+        reallocated
+    } else {
+        set_current_last_error(Win32Error::ERROR_NOT_ENOUGH_MEMORY.0);
+        core::ptr::null_mut()
     };
     trace_named_call(
         "kernel32.dll",
@@ -1458,45 +1552,38 @@ extern "win64" fn win64_heap_realloc(
 /// # Safety
 /// Pemanggil wajib meneruskan `mem` null atau pointer dari `win64_heap_alloc`/`win64_heap_realloc`.
 pub unsafe extern "win64" fn win64_heap_free(heap: u64, _flags: u32, mem: *mut u8) -> i32 {
-    let res = with_runtime(|state| {
-        if Handle(heap) != Handle::PROCESS_HEAP_HANDLE {
-            return Err(Win32Error::ERROR_INVALID_HANDLE.0);
-        }
-        if mem.is_null() {
-            return Ok(());
-        }
+    let ok = if Handle(heap) != Handle::PROCESS_HEAP_HANDLE {
+        set_current_last_error(Win32Error::ERROR_INVALID_HANDLE.0);
+        0
+    } else if mem.is_null() {
+        1
+    } else {
         // SAFETY: Kontrak `HeapFree` Win32 mewajibkan `mem` null atau berasal dari `HeapAlloc`/`HeapReAlloc`.
-        if !(unsafe { state.process_heap.free(mem) }) {
-            return Err(Win32Error::ERROR_INVALID_PARAMETER.0);
-        }
-        Ok(())
-    });
-    let ok = match res {
-        Some(Ok(())) => 1,
-        Some(Err(err)) => {
-            set_current_last_error(err);
+        if unsafe { active_heap_free(mem) } {
+            1
+        } else {
+            set_current_last_error(Win32Error::ERROR_INVALID_PARAMETER.0);
             0
         }
-        None => 0,
     };
     trace_named_call("kernel32.dll", "HeapFree", u64::try_from(ok).unwrap_or(0));
     ok
 }
 
-fn heap_size_inner(state: &RuntimeState, heap: u64, mem: *const u8) -> Option<usize> {
+fn heap_size_inner(pool: &ProcessHeapPool, heap: u64, mem: *const u8) -> Option<usize> {
     if Handle(heap) != Handle::PROCESS_HEAP_HANDLE || mem.is_null() {
         return None;
     }
-    if !state.process_heap.owns_pointer(mem) {
+    if !pool.owns_pointer(mem) {
         return None;
     }
-    // SAFETY: `owns_pointer` menjamin `mem` berada dalam blok terpetakan milik `process_heap`.
-    unsafe { state.process_heap.size(mem) }
+    // SAFETY: `owns_pointer` menjamin `mem` berada dalam blok terpetakan milik `pool`.
+    unsafe { pool.size(mem) }
 }
 
 /// win64_heap_size - Mengembalikan ukuran alokasi blok heap proses (`(SIZE_T)-1` jika tidak valid).
 pub(crate) extern "win64" fn win64_heap_size(heap: u64, _flags: u32, mem: *const u8) -> u64 {
-    let size = with_runtime(|state| heap_size_inner(state, heap, mem)).flatten();
+    let size = with_active_heap(|pool| heap_size_inner(pool, heap, mem)).flatten();
     let result = match size {
         Some(n) => u64::try_from(n).unwrap_or(u64::MAX),
         None => {
@@ -5945,19 +6032,18 @@ pub(crate) mod tests {
 
     #[test]
     fn win64_api_heap_size_returns_real_allocation_size_or_max_on_invalid() {
-        let _serial = ACTIVE_RUNTIME_TEST_LOCK.lock();
-        let mut state = make_test_state();
-        let Some(nn) = state.process_heap.alloc(128, false) else {
+        let mut pool = ProcessHeapPool::new();
+        let Some(nn) = pool.alloc(128, false) else {
             panic!("alloc failed");
         };
         let raw = nn.as_ptr();
         assert_eq!(
-            heap_size_inner(&state, Handle::PROCESS_HEAP_HANDLE.0, raw),
+            heap_size_inner(&pool, Handle::PROCESS_HEAP_HANDLE.0, raw),
             Some(128)
         );
-        assert_eq!(heap_size_inner(&state, 0, raw), None);
+        assert_eq!(heap_size_inner(&pool, 0, raw), None);
         assert_eq!(
-            heap_size_inner(&state, Handle::PROCESS_HEAP_HANDLE.0, core::ptr::null()),
+            heap_size_inner(&pool, Handle::PROCESS_HEAP_HANDLE.0, core::ptr::null()),
             None
         );
     }

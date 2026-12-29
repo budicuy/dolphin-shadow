@@ -11,13 +11,15 @@ const LARGE_HEADER_SIZE: usize = 32;
 const CHUNK_HEADER_SIZE: usize = 16;
 const PAGE_SIZE: usize = 4096;
 const SLAB_CHUNK_SIZE: usize = 256 * 1024;
+const LARGE_SLAB_CHUNK_SIZE: usize = 2 * 1024 * 1024;
 const MAGIC_MASK: u64 = !0xFFu64;
 const LIVE_SLAB_MAGIC: u64 = 0x5736_3453_4C41_4200;
 const LIVE_LARGE_MAGIC: u64 = 0x5736_344C_4152_47FF;
 const FREED_MAGIC: u64 = 0x4652_4545_4845_4150;
-const CLASS_COUNT: usize = 10;
+const CLASS_COUNT: usize = 14;
+const MAX_SLAB_PAYLOAD_SIZE: usize = 262_144;
 const CLASS_PAYLOAD_SIZES: [usize; CLASS_COUNT] = [
-    32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384,
+    32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536, 131_072, 262_144,
 ];
 
 #[repr(C)]
@@ -29,9 +31,10 @@ struct SlabHeader {
 
 const _: () = assert!(core::mem::size_of::<SlabHeader>() == SLAB_HEADER_SIZE);
 
+/// LargeHeader - Header blok alokasi besar (> 256 KiB) berbasis `mmap` terpisah.
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct LargeHeader {
+pub struct LargeHeader {
     prev: *mut LargeHeader,
     next: *mut LargeHeader,
     magic_and_tag: u64,
@@ -44,7 +47,7 @@ const _: () = assert!(core::mem::size_of::<LargeHeader>() == LARGE_HEADER_SIZE);
 #[derive(Clone, Copy)]
 struct ChunkHeader {
     next_chunk: *mut ChunkHeader,
-    _pad: u64,
+    chunk_len: usize,
 }
 
 const _: () = assert!(core::mem::size_of::<ChunkHeader>() == CHUNK_HEADER_SIZE);
@@ -52,6 +55,7 @@ const _: () = assert!(core::mem::size_of::<ChunkHeader>() == CHUNK_HEADER_SIZE);
 #[derive(Clone, Copy)]
 struct ActiveSlab {
     chunk_base: NonNull<u8>,
+    chunk_len: usize,
     bump_offset: usize,
     slot_stride: usize,
 }
@@ -95,10 +99,23 @@ impl ProcessHeapPool {
         }
     }
 
+    /// is_slab_size - Mengembalikan `true` jika ukuran payload ditangani kelas slab tanpa `mmap` per blok.
+    pub const fn is_slab_size(size: usize) -> bool {
+        size <= MAX_SLAB_PAYLOAD_SIZE
+    }
+
     fn class_for_size(size: usize) -> Option<usize> {
         CLASS_PAYLOAD_SIZES
             .iter()
             .position(|&payload| size <= payload)
+    }
+
+    const fn chunk_size_for_class(class_index: usize) -> usize {
+        if class_index >= 10 {
+            LARGE_SLAB_CHUNK_SIZE
+        } else {
+            SLAB_CHUNK_SIZE
+        }
     }
 
     fn alloc_slab(&mut self, class_index: usize, requested_size: usize, zero_init: bool) -> Option<NonNull<u8>> {
@@ -126,11 +143,12 @@ impl ProcessHeapPool {
             Some(active) => active
                 .bump_offset
                 .checked_add(slot_stride)
-                .is_none_or(|end| end > SLAB_CHUNK_SIZE),
+                .is_none_or(|end| end > active.chunk_len),
             None => true,
         };
         if need_new_chunk {
-            let chunk_len = NonZeroUsize::new(SLAB_CHUNK_SIZE)?;
+            let chunk_bytes = Self::chunk_size_for_class(class_index);
+            let chunk_len = NonZeroUsize::new(chunk_bytes)?;
             let base = sys_mmap(
                 None,
                 chunk_len,
@@ -140,16 +158,17 @@ impl ProcessHeapPool {
                 0,
             )
             .ok()?;
-            // SAFETY: `base` unik, writable, dan berukuran `SLAB_CHUNK_SIZE` (>= `CHUNK_HEADER_SIZE`).
+            // SAFETY: `base` unik, writable, dan berukuran `chunk_bytes` (>= `CHUNK_HEADER_SIZE`).
             unsafe {
                 base.cast::<ChunkHeader>().as_ptr().write(ChunkHeader {
                     next_chunk: self.chunks_head,
-                    _pad: 0,
+                    chunk_len: chunk_bytes,
                 });
             }
             self.chunks_head = base.cast::<ChunkHeader>().as_ptr();
             self.active_slabs[class_index] = Some(ActiveSlab {
                 chunk_base: base,
+                chunk_len: chunk_bytes,
                 bump_offset: CHUNK_HEADER_SIZE,
                 slot_stride,
             });
@@ -158,7 +177,7 @@ impl ProcessHeapPool {
         let active = self.active_slabs[class_index].as_mut()?;
         let offset = active.bump_offset;
         active.bump_offset = offset.checked_add(active.slot_stride)?;
-        // SAFETY: `offset + slot_stride <= SLAB_CHUNK_SIZE` dijamin oleh pemeriksaan di atas;
+        // SAFETY: `offset + slot_stride <= active.chunk_len` dijamin oleh pemeriksaan di atas;
         // memori baru dari `mmap(MAP_ANONYMOUS)` sudah nol dari kernel.
         unsafe {
             let header_ptr = active.chunk_base.byte_add(offset).cast::<SlabHeader>();
@@ -171,8 +190,16 @@ impl ProcessHeapPool {
         }
     }
 
-    fn alloc_large(&mut self, requested_size: usize) -> Option<NonNull<u8>> {
-        let map_len = NonZeroUsize::new(align_up_page(requested_size.checked_add(LARGE_HEADER_SIZE)?)?)?;
+    /// alloc_large_detached - Memetakan blok besar (> 256 KiB) lewat `sys_mmap` di luar kunci heap.
+    ///
+    /// # Parameters
+    /// - `requested_size`: Ukuran payload dalam byte.
+    ///
+    /// # Returns
+    /// `Some((header_ptr, payload_ptr))` siap ditautkan via `attach_large`.
+    pub fn alloc_large_detached(requested_size: usize) -> Option<(*mut LargeHeader, NonNull<u8>)> {
+        let alloc_size = requested_size.max(1);
+        let map_len = NonZeroUsize::new(align_up_page(alloc_size.checked_add(LARGE_HEADER_SIZE)?)?)?;
         let base = sys_mmap(
             None,
             map_len,
@@ -187,16 +214,35 @@ impl ProcessHeapPool {
         unsafe {
             header_ptr.write(LargeHeader {
                 prev: core::ptr::null_mut(),
-                next: self.large_head,
+                next: core::ptr::null_mut(),
                 magic_and_tag: LIVE_LARGE_MAGIC,
-                requested_size: u64::try_from(requested_size).ok()?,
+                requested_size: u64::try_from(alloc_size).ok()?,
             });
+            Some((header_ptr, base.byte_add(LARGE_HEADER_SIZE)))
+        }
+    }
+
+    /// attach_large - Menautkan `LargeHeader` hasil `alloc_large_detached` ke daftar blok besar pool.
+    ///
+    /// # Safety
+    /// `header_ptr` wajib valid, unik, belum ditautkan, dan berasal dari `alloc_large_detached`.
+    pub unsafe fn attach_large(&mut self, header_ptr: *mut LargeHeader) {
+        // SAFETY: Pemanggil menjamin `header_ptr` valid dan eksklusif.
+        unsafe {
+            (*header_ptr).prev = core::ptr::null_mut();
+            (*header_ptr).next = self.large_head;
             if !self.large_head.is_null() {
                 (*self.large_head).prev = header_ptr;
             }
             self.large_head = header_ptr;
-            Some(base.byte_add(LARGE_HEADER_SIZE))
         }
+    }
+
+    fn alloc_large(&mut self, requested_size: usize) -> Option<NonNull<u8>> {
+        let (header_ptr, payload) = Self::alloc_large_detached(requested_size)?;
+        // SAFETY: `header_ptr` baru dialokasikan oleh `alloc_large_detached`.
+        unsafe { self.attach_large(header_ptr) };
+        Some(payload)
     }
 
     /// alloc - Mengalokasikan `requested_size` byte selaras 16 byte (`0` dinormalisasi ke `1`).
@@ -233,16 +279,17 @@ impl ProcessHeapPool {
         let mut chunk = self.chunks_head;
         while !chunk.is_null() {
             let start = chunk.addr();
+            // SAFETY: `chunk` adalah node `ChunkHeader` valid yang dipetakan oleh pool ini.
+            let (chunk_len, next) = unsafe { ((*chunk).chunk_len, (*chunk).next_chunk) };
             if let (Some(payload_start), Some(end)) = (
                 start.checked_add(CHUNK_HEADER_SIZE + SLAB_HEADER_SIZE),
-                start.checked_add(SLAB_CHUNK_SIZE),
+                start.checked_add(chunk_len),
             ) && target >= payload_start
                 && target < end
             {
                 return true;
             }
-            // SAFETY: `chunk` adalah node `ChunkHeader` valid yang dipetakan oleh pool ini.
-            chunk = unsafe { (*chunk).next_chunk };
+            chunk = next;
         }
         let mut large = self.large_head;
         while !large.is_null() {
@@ -281,19 +328,14 @@ impl ProcessHeapPool {
         }
     }
 
-    /// free - Membebaskan blok hidup dalam kompleksitas `O(1)` dan menolak double-free.
+    /// free_detached - Membebaskan blok hidup dan mengembalikan rentang `munmap` bila blok besar.
     ///
-    /// # Parameters
-    /// - `ptr`: Pointer payload yang berasal dari `alloc`/`realloc` (atau null).
-    ///
-    /// # Returns
-    /// `true` bila berhasil dibebaskan (atau null), `false` bila magic tidak valid / double-free.
     /// # Safety
     /// Pemanggil wajib meneruskan `ptr` null atau pointer dari `alloc`/`realloc` pada pool ini
-    /// (blok besar tidak boleh diakses ulang setelah dibebaskan).
-    pub unsafe fn free(&mut self, ptr: *mut u8) -> bool {
+    /// dan memanggil `sys_munmap` pada rentang kembalian (bila `Some`) setelah melepas kunci pool.
+    pub unsafe fn free_detached(&mut self, ptr: *mut u8) -> (bool, Option<(NonNull<u8>, NonZeroUsize)>) {
         if ptr.is_null() {
-            return true;
+            return (true, None);
         }
         // SAFETY: Header 16 byte berada tepat sebelum pointer payload milik pool ini.
         let slab_hdr_ptr = unsafe { ptr.byte_sub(SLAB_HEADER_SIZE).cast::<SlabHeader>() };
@@ -302,10 +344,10 @@ impl ProcessHeapPool {
         if (hdr.magic_and_class & MAGIC_MASK) == LIVE_SLAB_MAGIC {
             let class_index = usize::try_from(hdr.magic_and_class & 0xFF).unwrap_or(CLASS_COUNT);
             if class_index >= CLASS_COUNT {
-                return false;
+                return (false, None);
             }
             let Some(slot_nn) = NonNull::new(ptr) else {
-                return false;
+                return (false, None);
             };
             let prev_head = match self.free_heads[class_index] {
                 Some(nn) => nn.as_ptr(),
@@ -320,18 +362,18 @@ impl ProcessHeapPool {
                 ptr.cast::<*mut u8>().write(prev_head);
             }
             self.free_heads[class_index] = Some(slot_nn);
-            return true;
+            return (true, None);
         }
         if hdr.magic_and_class == LIVE_LARGE_MAGIC {
             let Ok(req_size) = usize::try_from(hdr.requested_size) else {
-                return false;
+                return (false, None);
             };
             let Some(map_len) = req_size
                 .checked_add(LARGE_HEADER_SIZE)
                 .and_then(align_up_page)
                 .and_then(NonZeroUsize::new)
             else {
-                return false;
+                return (false, None);
             };
             // SAFETY: Blok besar selalu memiliki `LargeHeader` 32 byte tepat sebelum payload.
             unsafe {
@@ -347,13 +389,30 @@ impl ProcessHeapPool {
                     (*next).prev = prev;
                 }
                 (*large_ptr).magic_and_tag = FREED_MAGIC;
-                if let Some(base_nn) = NonNull::new(large_ptr.cast::<u8>()) {
-                    let _ = sys_munmap(base_nn, map_len);
-                }
+                let pending = NonNull::new(large_ptr.cast::<u8>()).map(|b| (b, map_len));
+                return (true, pending);
             }
-            return true;
         }
-        false
+        (false, None)
+    }
+
+    /// free - Membebaskan blok hidup dalam kompleksitas `O(1)` dan menolak double-free.
+    ///
+    /// # Parameters
+    /// - `ptr`: Pointer payload yang berasal dari `alloc`/`realloc` (atau null).
+    ///
+    /// # Returns
+    /// `true` bila berhasil dibebaskan (atau null), `false` bila magic tidak valid / double-free.
+    /// # Safety
+    /// Pemanggil wajib meneruskan `ptr` null atau pointer dari `alloc`/`realloc` pada pool ini
+    /// (blok besar tidak boleh diakses ulang setelah dibebaskan).
+    pub unsafe fn free(&mut self, ptr: *mut u8) -> bool {
+        // SAFETY: Diteruskan dengan kontrak yang sama; langsung me-`munmap` bila blok besar.
+        let (ok, pending) = unsafe { self.free_detached(ptr) };
+        if let Some((base_nn, map_len)) = pending {
+            let _ = sys_munmap(base_nn, map_len);
+        }
+        ok
     }
 
     /// realloc - Mengubah ukuran blok hidup, memperbarui in-place bila masih satu kelas slab.
@@ -431,10 +490,11 @@ impl ProcessHeapPool {
         let mut chunk_cur = self.chunks_head;
         self.chunks_head = core::ptr::null_mut();
         while !chunk_cur.is_null() {
-            // SAFETY: Setiap node dalam daftar `chunks_head` berukuran `SLAB_CHUNK_SIZE`.
+            // SAFETY: Setiap node dalam daftar `chunks_head` menyimpan panjang pemetaannya di `chunk_len`.
             unsafe {
                 let next = (*chunk_cur).next_chunk;
-                if let Some(len) = NonZeroUsize::new(SLAB_CHUNK_SIZE)
+                let chunk_bytes = (*chunk_cur).chunk_len;
+                if let Some(len) = NonZeroUsize::new(chunk_bytes)
                     && let Some(base_nn) = NonNull::new(chunk_cur.cast::<u8>())
                 {
                     let _ = sys_munmap(base_nn, len);
@@ -526,6 +586,45 @@ mod tests {
             assert_eq!(p_big.as_ptr().add(30).read(), 0);
             assert_eq!(p_big.as_ptr().add(64 * 1024 - 1).read(), 0);
             assert!(pool.free(p_big.as_ptr()));
+        }
+    }
+
+    #[test]
+    fn process_heap_pool_256kb_slab_reuses_slots_and_detached_large_unmaps_cleanly() {
+        let mut pool = ProcessHeapPool::new();
+        assert!(ProcessHeapPool::is_slab_size(256 * 1024));
+        assert!(!ProcessHeapPool::is_slab_size(512 * 1024));
+
+        // Alokasi 64 KiB dan 256 KiB wajib masuk freelist slab (O(1) reuse tanpa munmap).
+        let Some(p64a) = pool.alloc(65_536, false) else {
+            panic!("64KiB slab alloc failed");
+        };
+        // SAFETY: `p64a` dimiliki oleh `pool`.
+        let (ok, unmap) = unsafe { pool.free_detached(p64a.as_ptr()) };
+        assert!(ok);
+        assert!(unmap.is_none(), "64KiB slab must stay pooled without munmap");
+        let Some(p64b) = pool.alloc(65_536, false) else {
+            panic!("64KiB slab reuse failed");
+        };
+        assert_eq!(p64b, p64a, "64KiB slab slot must be reused");
+        // SAFETY: `p64b` dimiliki oleh `pool`.
+        assert!(unsafe { pool.free(p64b.as_ptr()) });
+
+        // Alokasi besar 512 KiB melalui jalur detached (sys_mmap/sys_munmap di luar kunci).
+        let Some((hdr, ptr)) = ProcessHeapPool::alloc_large_detached(512 * 1024) else {
+            panic!("detached large alloc failed");
+        };
+        // SAFETY: `hdr` baru dibuat oleh `alloc_large_detached`.
+        unsafe {
+            pool.attach_large(hdr);
+            assert_eq!(pool.size(ptr.as_ptr()), Some(512 * 1024));
+            let (freed, pending_unmap) = pool.free_detached(ptr.as_ptr());
+            assert!(freed);
+            let Some((base, len)) = pending_unmap else {
+                panic!("512KiB large free must return deferred munmap region");
+            };
+            assert!(len.get() >= 512 * 1024);
+            let _ = sys_munmap(base, len);
         }
     }
 }

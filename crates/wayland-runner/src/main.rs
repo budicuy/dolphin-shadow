@@ -415,6 +415,10 @@ fn run_cli() -> Result<i32, String> {
                 let _ = fs_init.sync_system_fonts();
                 if std::env::var_os("DXVK_STATE_CACHE_PATH").is_none() {
                     let win_cache_dir = prepare_dxvk_state_cache_windows_path(&pfx_str);
+                    linux_host::kernel32_wave3a::set_env_value(
+                        b"DXVK_STATE_CACHE_PATH",
+                        win_cache_dir.as_bytes(),
+                    );
                     // SAFETY: Dieksekusi sebelum thread guest atau Vulkan/Wayland dibuat.
                     unsafe { std::env::set_var("DXVK_STATE_CACHE_PATH", win_cache_dir) };
                 }

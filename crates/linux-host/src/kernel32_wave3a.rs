@@ -872,6 +872,61 @@ extern "win64" fn k32_set_env_w(name: *const u16, value: *const u16) -> i32 {
 
 /// lookup_env_value - Membaca variabel lingkungan dari `ENV_STORE` lalu `/proc/self/environ`.
 ///
+static PROC_ENVIRON_CACHE: crate::sync_primitives::FutexLock<Option<alloc::vec::Vec<u8>>> =
+    crate::sync_primitives::FutexLock::new(None);
+
+/// set_env_value - Menetapkan/menimpa variabel lingkungan guest di `ENV_STORE` agar terbaca `GetEnvironmentVariable*`.
+///
+/// # Parameters
+/// - `key`: Nama variabel ASCII (perbandingan tidak sensitif huruf besar/kecil).
+/// - `val`: Nilai variabel dalam UTF-8/ASCII.
+///
+/// # Context
+/// Dipakai oleh runner sebelum eksekusi PE64 agar variabel seperti `DXVK_STATE_CACHE_PATH`
+/// terbaca DLL guest tanpa bergantung pada `/proc/self/environ` yang statis sejak `execve`.
+pub fn set_env_value(key: &[u8], val: &[u8]) {
+    if key.is_empty() {
+        return;
+    }
+    let mut store = ENV_STORE.lock();
+    if let Some(slot) = store
+        .iter_mut()
+        .find(|(existing, _)| existing.eq_ignore_ascii_case(key))
+    {
+        slot.1 = val.to_vec();
+    } else {
+        store.push((key.to_vec(), val.to_vec()));
+    }
+}
+
+fn load_proc_environ_once() -> alloc::vec::Vec<u8> {
+    let mut raw = alloc::vec::Vec::new();
+    let Ok(fd) = crate::syscall::sys_openat(
+        FileDescriptor::AT_FDCWD,
+        b"/proc/self/environ\0",
+        crate::syscall::O_RDONLY | O_CLOEXEC,
+        0,
+    ) else {
+        return raw;
+    };
+    let mut chunk = [0u8; 4096];
+    loop {
+        match crate::syscall::sys_read(fd, &mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                raw.extend_from_slice(&chunk[..n]);
+                if raw.len() > 256 * 1024 {
+                    break;
+                }
+            }
+            Err(crate::syscall::Errno::EINTR) => continue,
+            Err(_) => break,
+        }
+    }
+    let _ = sys_close(fd);
+    raw
+}
+
 /// # Parameters
 /// - `key`: Nama variabel ASCII (perbandingan tidak sensitif huruf besar/kecil).
 ///
@@ -893,29 +948,8 @@ pub(crate) fn lookup_env_value(key: &[u8]) -> Option<alloc::vec::Vec<u8>> {
             return Some(val.clone());
         }
     }
-    let fd = crate::syscall::sys_openat(
-        FileDescriptor::AT_FDCWD,
-        b"/proc/self/environ\0",
-        crate::syscall::O_RDONLY | O_CLOEXEC,
-        0,
-    )
-    .ok()?;
-    let mut raw = alloc::vec::Vec::new();
-    let mut chunk = [0u8; 4096];
-    loop {
-        match crate::syscall::sys_read(fd, &mut chunk) {
-            Ok(0) => break,
-            Ok(n) => {
-                raw.extend_from_slice(&chunk[..n]);
-                if raw.len() > 256 * 1024 {
-                    break;
-                }
-            }
-            Err(crate::syscall::Errno::EINTR) => continue,
-            Err(_) => break,
-        }
-    }
-    let _ = sys_close(fd);
+    let mut cache = PROC_ENVIRON_CACHE.lock();
+    let raw = cache.get_or_insert_with(load_proc_environ_once);
     for entry in raw.split(|&b| b == 0) {
         if let Some(eq_pos) = entry.iter().position(|&b| b == b'=') {
             let (k, rest) = entry.split_at(eq_pos);
@@ -5113,6 +5147,20 @@ mod tests {
             ),
             0,
             "Windows 10.0.19045 must NOT satisfy build >= 22000"
+        );
+    }
+
+    #[test]
+    fn kernel32_set_env_value_overrides_and_returns_via_lookup_env_value() {
+        set_env_value(b"DXVK_STATE_CACHE_PATH", br"C:\dxvk_cache");
+        assert_eq!(
+            lookup_env_value(b"dxvk_state_cache_path").as_deref(),
+            Some(br"C:\dxvk_cache".as_slice())
+        );
+        set_env_value(b"DXVK_STATE_CACHE_PATH", br"C:\dxvk_cache_v2");
+        assert_eq!(
+            lookup_env_value(b"DXVK_STATE_CACHE_PATH").as_deref(),
+            Some(br"C:\dxvk_cache_v2".as_slice())
         );
     }
 }

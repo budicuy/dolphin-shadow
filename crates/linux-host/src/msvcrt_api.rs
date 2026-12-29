@@ -67,15 +67,7 @@ pub struct MsvcrtStat64 {
 const _: () = assert!(core::mem::size_of::<MsvcrtStat64>() == 56);
 const _: () = assert!(core::mem::offset_of!(MsvcrtStat64, st_size) == 24);
 
-/// CrtAllocation - Metadata blok memori yang dialokasikan lewat `msvcrt.dll`.
-pub struct CrtAllocation {
-    /// Pointer blok hasil alokasi dengan strict provenance.
-    pub ptr: NonNull<u8>,
-    /// Ukuran byte blok.
-    pub size: usize,
-    /// Alignment blok (minimal 16 atau nilai `_aligned_malloc`).
-    pub align: usize,
-}
+const ALIGNED_CRT_MAGIC: u64 = 0x414C_4947_4E45_4431;
 
 /// CrtFile - State stream `FILE*` minimal pada host (48 byte selaras ukuran `_iobuf` Windows x64).
 #[repr(C)]
@@ -275,50 +267,68 @@ fn alloc_crt_bytes(size: usize, align: usize, zeroed: bool) -> *mut u8 {
         return core::ptr::null_mut();
     }
     let actual_size = size.max(1);
-    let actual_align = align.max(16);
-    with_active_runtime(|state| {
-        let Ok(layout) = Layout::from_size_align(actual_size, actual_align) else {
-            set_crt_errno(CRT_EINVAL);
-            return core::ptr::null_mut();
-        };
-        // SAFETY: `layout` valid dan non-nol.
-        let raw = unsafe { state.allocator.alloc(layout) };
-        let Some(ptr) = NonNull::new(raw) else {
+    if align <= 16 {
+        let ptr = crate::win64_api::active_heap_alloc(actual_size, zeroed);
+        if ptr.is_null() {
             set_crt_errno(CRT_ENOMEM);
-            return core::ptr::null_mut();
-        };
-        if zeroed {
-            // SAFETY: `ptr` writable sepanjang `actual_size` byte.
-            unsafe { core::ptr::write_bytes(ptr.as_ptr(), 0, actual_size) };
         }
-        state.crt_allocs.push(CrtAllocation {
-            ptr,
-            size: actual_size,
-            align: actual_align,
-        });
-        ptr.as_ptr()
-    })
-    .unwrap_or(core::ptr::null_mut())
+        return ptr;
+    }
+    let Some(total) = actual_size
+        .checked_add(align)
+        .and_then(|v| v.checked_add(16))
+    else {
+        set_crt_errno(CRT_ENOMEM);
+        return core::ptr::null_mut();
+    };
+    let base = crate::win64_api::active_heap_alloc(total, zeroed);
+    if base.is_null() {
+        set_crt_errno(CRT_ENOMEM);
+        return core::ptr::null_mut();
+    }
+    let base_addr = base.addr();
+    let Some(aligned_addr) = base_addr
+        .checked_add(16)
+        .and_then(|v| v.checked_add(align - 1))
+        .map(|v| v & !(align - 1))
+    else {
+        // SAFETY: `base` baru dialokasikan dari `active_heap_alloc`.
+        let _ = unsafe { crate::win64_api::active_heap_free(base) };
+        set_crt_errno(CRT_ENOMEM);
+        return core::ptr::null_mut();
+    };
+    let offset = aligned_addr.saturating_sub(base_addr);
+    // SAFETY: `offset >= 16` dan `offset + actual_size <= total`, sehingga 16 byte tepat sebelum
+    // `aligned` berada di dalam blok `base` yang baru dialokasikan.
+    unsafe {
+        let aligned = base.add(offset);
+        let hdr = aligned.sub(16).cast::<u64>();
+        hdr.write(ALIGNED_CRT_MAGIC);
+        hdr.add(1).write(u64::try_from(base_addr).unwrap_or(0));
+        aligned
+    }
 }
 
 fn free_crt_bytes(mem: *mut u8) {
     if mem.is_null() {
         return;
     }
-    let _ = with_active_runtime(|state| {
-        let Some(pos) = state
-            .crt_allocs
-            .iter()
-            .position(|entry| entry.ptr.as_ptr() == mem)
-        else {
-            return;
-        };
-        let entry = state.crt_allocs.swap_remove(pos);
-        if let Ok(layout) = Layout::from_size_align(entry.size, entry.align) {
-            // SAFETY: Pointer berasal dari `state.allocator` dan dilepas tepat sekali.
-            unsafe { state.allocator.dealloc(entry.ptr.as_ptr(), layout) };
+    // SAFETY: Blok hasil `_aligned_malloc` (> 16B) maupun `active_heap_alloc` selalu memiliki
+    // header 16 byte valid tepat sebelum `mem` (`ALIGNED_CRT_MAGIC` atau `SlabHeader`/`LargeHeader`).
+    let magic = unsafe { mem.sub(16).cast::<u64>().read() };
+    if magic == ALIGNED_CRT_MAGIC {
+        // SAFETY: Header aligned menyimpan pointer `base` asli di `mem - 8`.
+        unsafe {
+            let hdr = mem.sub(16).cast::<u64>();
+            let orig_addr = usize::try_from(hdr.add(1).read()).unwrap_or(0);
+            hdr.write(0);
+            let orig_ptr = core::ptr::with_exposed_provenance_mut::<u8>(orig_addr);
+            let _ = crate::win64_api::active_heap_free(orig_ptr);
         }
-    });
+        return;
+    }
+    // SAFETY: `mem` dialokasikan langsung melalui `active_heap_alloc` (`align <= 16`).
+    let _ = unsafe { crate::win64_api::active_heap_free(mem) };
 }
 
 fn open_crt_stream(path: &str, mode: &str) -> *mut CrtFile {
@@ -430,35 +440,11 @@ extern "win64" fn msvcrt_realloc(mem: *mut u8, size: u64) -> *mut u8 {
         trace_named_call("msvcrt.dll", "realloc", 0);
         return core::ptr::null_mut();
     }
-    let ptr = with_active_runtime(|state| {
-        let Some(pos) = state
-            .crt_allocs
-            .iter()
-            .position(|entry| entry.ptr.as_ptr() == mem)
-        else {
-            set_crt_errno(CRT_EINVAL);
-            return core::ptr::null_mut();
-        };
-        let old_size = state.crt_allocs[pos].size;
-        let align = state.crt_allocs[pos].align;
-        let Ok(old_layout) = Layout::from_size_align(old_size, align) else {
-            set_crt_errno(CRT_EINVAL);
-            return core::ptr::null_mut();
-        };
-        // SAFETY: `mem` berasal dari `state.allocator` dengan `old_layout`.
-        let raw = unsafe { state.allocator.realloc(mem, old_layout, new_size) };
-        let Some(new_ptr) = NonNull::new(raw) else {
-            set_crt_errno(CRT_ENOMEM);
-            return core::ptr::null_mut();
-        };
-        state.crt_allocs[pos] = CrtAllocation {
-            ptr: new_ptr,
-            size: new_size,
-            align,
-        };
-        new_ptr.as_ptr()
-    })
-    .unwrap_or(core::ptr::null_mut());
+    // SAFETY: `mem` non-null dan berasal dari `malloc`/`calloc`/`realloc` (`active_heap_alloc`).
+    let ptr = unsafe { crate::win64_api::active_heap_realloc(mem, new_size, false) };
+    if ptr.is_null() {
+        set_crt_errno(CRT_ENOMEM);
+    }
     trace_named_call(
         "msvcrt.dll",
         "realloc",
@@ -2133,5 +2119,50 @@ mod tests {
         let formatted = format_minimal_bytes(b"val=%d hex=0x%x %%", &[42, 0xAB]);
         assert_eq!(formatted.as_slice(), b"val=42 hex=0xab %");
         assert_eq!(core::mem::size_of::<CrtLconv>(), 152);
+    }
+
+    #[test]
+    fn msvcrt_api_malloc_realloc_aligned_64_roundtrip_on_slab_heap() {
+        use crate::sync_primitives::FutexLock;
+        use crate::win64_api::ActiveRuntimeGuard;
+        use crate::win64_api::tests::{ACTIVE_RUNTIME_TEST_LOCK, make_test_state_for_sibling};
+
+        let _serial = ACTIVE_RUNTIME_TEST_LOCK.lock();
+        let state = FutexLock::new(make_test_state_for_sibling());
+        let _guard = ActiveRuntimeGuard::install(&state);
+
+        // Uji malloc + realloc + free pada slab heap terpisah (O(1) tanpa crt_allocs).
+        let p = msvcrt_malloc(100);
+        assert!(!p.is_null());
+        // SAFETY: `p` valid sepanjang 100 byte.
+        unsafe {
+            core::ptr::write_bytes(p, 0x3C, 100);
+        }
+        let p2 = msvcrt_realloc(p, 512);
+        assert!(!p2.is_null());
+        // SAFETY: 100 byte awal wajib terpelihara setelah realloc.
+        unsafe {
+            assert_eq!(p2.read(), 0x3C);
+            assert_eq!(p2.add(99).read(), 0x3C);
+        }
+        msvcrt_free(p2);
+
+        // Uji _aligned_malloc(128, 64) dan _aligned_free O(1).
+        let pa = msvcrt_aligned_malloc(128, 64);
+        assert!(!pa.is_null());
+        assert_eq!(pa.addr() % 64, 0, "_aligned_malloc must honor 64-byte alignment");
+        // SAFETY: `pa` writable sepanjang 128 byte.
+        unsafe {
+            core::ptr::write_bytes(pa, 0xAB, 128);
+            assert_eq!(pa.add(127).read(), 0xAB);
+        }
+        msvcrt_aligned_free(pa);
+
+        // Pastikan pool heap aktif mencatat reuse O(1) dan tidak bergantung pada `crt_allocs`.
+        let r1 = msvcrt_malloc(48);
+        msvcrt_free(r1);
+        let r2 = msvcrt_malloc(48);
+        assert_eq!(r2, r1, "msvcrt malloc/free must reuse O(1) slab slot");
+        msvcrt_free(r2);
     }
 }
