@@ -262,6 +262,24 @@ fn parse_hex_prefix(line: &[u8]) -> Option<(u64, usize)> {
     if i == 0 { None } else { Some((val, i)) }
 }
 
+fn parse_maps_line_file_offset(line: &[u8], rip: u64) -> Option<u64> {
+    let (lo, p1) = parse_hex_prefix(line)?;
+    if line.get(p1) != Some(&b'-') {
+        return None;
+    }
+    let (hi, p2) = parse_hex_prefix(&line[p1 + 1..])?;
+    if rip < lo || rip >= hi {
+        return None;
+    }
+    let after_range = &line[p1 + 1 + p2..];
+    let after_space1 = after_range.iter().position(|&b| b == b' ')?;
+    let perms_rest = &after_range[after_space1 + 1..];
+    let perms_end = perms_rest.iter().position(|&b| b == b' ')?;
+    let off_start = &perms_rest[perms_end + 1..];
+    let (file_off, _) = parse_hex_prefix(off_start)?;
+    rip.checked_sub(lo)?.checked_add(file_off)
+}
+
 fn dump_host_map_for_rip(rip: u64, si_addr: u64) {
     let Ok(fd) = sys_openat(FileDescriptor::AT_FDCWD, b"/proc/self/maps\0", O_RDONLY | O_CLOEXEC, 0)
     else {
@@ -270,7 +288,6 @@ fn dump_host_map_for_rip(rip: u64, si_addr: u64) {
     let mut raw = [0u8; 4096];
     let mut carry = [0u8; 256];
     let mut carry_len = 0usize;
-    let mut first_base = 0u64;
     loop {
         let Ok(n) = sys_read(fd, &mut raw) else {
             break;
@@ -298,23 +315,25 @@ fn dump_host_map_for_rip(rip: u64, si_addr: u64) {
             if let Some((lo, p1)) = parse_hex_prefix(line)
                 && line.get(p1) == Some(&b'-')
                 && let Some((hi, _)) = parse_hex_prefix(&line[p1 + 1..])
+                && ((rip >= lo && rip < hi) || (si_addr != 0 && si_addr >= lo && si_addr < hi))
             {
-                if first_base == 0 {
-                    first_base = lo;
+                let mut out = [0u8; 320];
+                let mut opos = 0usize;
+                push_bytes(&mut out, &mut opos, b"  map: ");
+                push_bytes(&mut out, &mut opos, line);
+                // Hitung offset file eksak dari kolom offset baris pemetaan itu sendiri
+                // (bukan dari baris pertama `/proc/self/maps`).
+                if rip >= lo
+                    && rip < hi
+                    && line.contains(&b'/')
+                    && let Some(file_off) = parse_maps_line_file_offset(line, rip)
+                {
+                    push_bytes(&mut out, &mut opos, b" (file_off=0x");
+                    push_hex_u64(&mut out, &mut opos, file_off);
+                    push_bytes(&mut out, &mut opos, b")");
                 }
-                if (rip >= lo && rip < hi) || (si_addr != 0 && si_addr >= lo && si_addr < hi) {
-                    let mut out = [0u8; 320];
-                    let mut opos = 0usize;
-                    push_bytes(&mut out, &mut opos, b"  map: ");
-                    push_bytes(&mut out, &mut opos, line);
-                    if rip >= lo && rip < hi && first_base != 0 && rip >= first_base {
-                        push_bytes(&mut out, &mut opos, b" (pie_off=0x");
-                        push_hex_u64(&mut out, &mut opos, rip.saturating_sub(first_base));
-                        push_bytes(&mut out, &mut opos, b")");
-                    }
-                    push_bytes(&mut out, &mut opos, b"\n");
-                    let _ = sys_write(FileDescriptor::STANDARD_ERROR, &out[..opos]);
-                }
+                push_bytes(&mut out, &mut opos, b"\n");
+                let _ = sys_write(FileDescriptor::STANDARD_ERROR, &out[..opos]);
             }
             start = chunk_end + 1;
         }
@@ -399,38 +418,25 @@ extern "C" fn crash_signal_handler(sig: i32, siginfo: *const u8, ucontext: *cons
         // SAFETY: `ctx_ptr` menunjuk `ThreadContext` milik thread yang sedang mengalami crash.
         let (stack_limit, stack_base) = unsafe { (*ctx_ptr).stack_bounds() };
         let sp = read_greg(ucontext, REG_RSP);
-        let safe_sp = if si_addr != 0 && sp <= si_addr && si_addr.saturating_sub(sp) <= 4096 {
-            (si_addr | 0xFFF).saturating_add(1)
-        } else if si_addr != 0 && si_addr <= sp && sp.saturating_sub(si_addr) <= 64 {
-            (sp | 0xFFF).saturating_add(1)
-        } else {
-            sp & !7u64
-        };
-        let scan_start = if stack_base > stack_limit && safe_sp >= stack_limit && safe_sp < stack_base {
-            safe_sp
-        } else if stack_base > stack_limit && safe_sp < stack_limit && stack_limit.saturating_sub(safe_sp) <= 65536 {
-            stack_limit & !7u64
-        } else {
-            safe_sp
-        };
-        let scan_end = if stack_base > scan_start {
-            stack_base
-        } else {
-            scan_start.saturating_add(4096)
-        };
-        if scan_end > scan_start {
+        let near_guard = si_addr != 0 && sp.abs_diff(si_addr) <= 4096;
+        if near_guard {
+            let _ = sys_write(
+                FileDescriptor::STANDARD_ERROR,
+                b"  hint: fault near rsp (possible stack overflow); use gdb/coredumpctl for exact backtrace\n",
+            );
+        } else if stack_base > stack_limit && sp >= stack_limit && sp < stack_base {
             let mut bt_buf = [0u8; 768];
             let mut bt_pos = 0usize;
             push_bytes(&mut bt_buf, &mut bt_pos, b"  bt:");
             let mut frames = 0usize;
-            let mut cur = scan_start;
+            let mut cur = sp & !7u64;
             let mut scanned = 0usize;
             let mut last_val = 0u64;
-            while cur.saturating_add(8) <= scan_end && scanned < 2048 && frames < 12 {
+            while cur.saturating_add(8) <= stack_base && scanned < 256 && frames < 10 {
                 let slot_ptr = core::ptr::with_exposed_provenance::<u64>(
                     usize::try_from(cur).unwrap_or(0),
                 );
-                // SAFETY: `cur` berada di dalam stack aktif thread ini (atau di atas `stack_limit`) dan aligned 8 byte.
+                // SAFETY: `cur` berada ketat di dalam `[stack_limit, stack_base)` thread ini dan tidak dekat guard page.
                 let val = unsafe { core::ptr::read_unaligned(slot_ptr) };
                 if val != last_val {
                     let mut tmp = [0u8; 96];
@@ -602,5 +608,18 @@ mod tests {
         let guard = install_current_thread_sigaltstack();
         assert!(guard.is_ok());
         drop(guard);
+    }
+
+    #[test]
+    fn crash_handler_parse_maps_line_file_offset_uses_entry_offset() {
+        let line = b"55a016d2e000-55a016ed0000 r-xp 0009c000 00:24 9297310 /usr/bin/example";
+        assert_eq!(
+            parse_maps_line_file_offset(line, 0x55a0_16db_db1e),
+            Some(0x12_bb1e)
+        );
+        assert_eq!(parse_maps_line_file_offset(line, 0x55a0_16d2_dfff), None);
+        assert_eq!(parse_maps_line_file_offset(line, 0x55a0_16ed_0000), None);
+        let anon = b"7fff1000-7fff2000 rw-p 00000000 00:00 0";
+        assert_eq!(parse_maps_line_file_offset(anon, 0x7fff_1010), Some(0x10));
     }
 }

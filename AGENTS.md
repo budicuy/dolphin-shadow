@@ -53,3 +53,16 @@ Aturan ini wajib dipatuhi pada setiap perubahan kode, pengujian, dan dokumentasi
 ## 8. Disiplin Lingkup Target
 - Sinkronisasi kernel: hanya `/dev/ntsync` (tanpa fallback Fsync/Esync).
 - Target grafis masa depan: hanya Wayland (tanpa X11; tanpa stub Wayland kosong pada Milestone 0).
+
+## 9. Disiplin Debugging & Profiling
+Referensi metodologi: [The Rust Performance Book](https://nnethercote.github.io/perf-book/).
+- Dilarang melakukan loop "patch `crash_handler.rs` → build release → tunggu 45 detik" untuk menebak alamat crash atau stack overflow.
+- Wajib gunakan tool diagnostik yang sudah terpasang (`gdb`, `coredumpctl`, `strace`, `llvm-symbolizer`, `addr2line`, `llvm-objdump`, `pefile`). Jika butuh profiling CPU/flamegraph nanti, cek dulu apakah `perf`/`samply` terpasang.
+- Aktifkan `debug = true` pada `[profile.release]` di `Cargo.toml` agar `llvm-symbolizer`/`gdb` langsung memetakan fungsi dan nomor baris Rust. Saat melacak call stack host Rust yang kompleks, gunakan `RUSTFLAGS="-C force-frame-pointers=yes"`.
+- Untuk crash/stack overflow lintas kode host Rust dan modul PE x64 (`zf_cef.dll`, `GameAssembly.dll`, dll.):
+  - Jangan mengandalkan scan qword mentah di stack atau perhitungan `pie_off` dari baris pertama `/proc/self/maps`.
+  - Gunakan `gdb` (`set follow-fork-mode child` atau attach/core dump `coredumpctl`) atau conditional breakpoint pada fungsi pemicu rekursi agar akar masalah ketemu dalam 1 run.
+  - Untuk backtrace kode PE x64 di dalam loader, utamakan unwind eksak berbasis `.pdata`/`.xdata` (`win64_rtl_virtual_unwind` + `RtlLookupFunctionEntry`) dibanding scan stack mentah.
+  - Jika nanti memakai `perf` untuk profiling PE, tulis `/tmp/perf-<PID>.map` dari tabel export PE supaya simbol terbaca.
+- Saat menyimpulkan penyebab crash, wajib cantumkan bukti eksak dari `gdb`/`llvm-symbolizer`/`.pdata` (nama fungsi + baris / RVA + siklus caller), bukan tebakan.
+- Khusus Chromium/CEF (`ZFGameBrowser.exe`), manfaatkan flag logging bawaan bila perlu untuk menangkap error font/DWrite/sandbox secara langsung.
