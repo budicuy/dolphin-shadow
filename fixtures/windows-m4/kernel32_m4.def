@@ -17,3 +17,12 @@ EXPORTS
     K32GetModuleInformation
     GetCurrentProcess
     GetModuleHandleW
+    CreateIoCompletionPort
+    PostQueuedCompletionStatus
+    GetQueuedCompletionStatus
+    InitOnceExecuteOnce
+    CreateTimerQueue
+    CreateTimerQueueTimer
+    DeleteTimerQueueTimer
+    Sleep
+    GetTickCount64

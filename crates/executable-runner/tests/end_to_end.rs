@@ -855,3 +855,88 @@ fn wave_four_b_cli_rejects_invalid_driver_mode() {
         );
     }
 }
+
+#[test]
+fn wave_four_c_crypto_iocp_timer_winhttp_and_thin_dlls_pass_e2e() {
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let wayland_bin = repo_root.join("target/release/win64-wayland-runner");
+    let test_exe = repo_root.join("fixtures/windows-m4/build/wave4c_sdk_gameplay_test.exe");
+    if !wayland_bin.is_file() || !test_exe.is_file() {
+        return;
+    }
+    let out = match Command::new(&wayland_bin).arg("run").arg(&test_exe).output() {
+        Ok(o) => o,
+        Err(err) => panic!("failed to run wave4c fixture: {err}"),
+    };
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    for marker in [
+        "SHA256_OK=1",
+        "HMAC_OK=1",
+        "AES_OK=1",
+        "IOCP_OK=1",
+        "TIMER_OK=1",
+        "URL_OK=1",
+        "UUID_OK=1",
+        "PSAPI_OK=1",
+        "PASS: wave4c-complete",
+    ] {
+        assert!(stdout.contains(marker), "missing {marker} in stdout:\n{stdout}");
+    }
+}
+
+#[test]
+fn wave_four_c_inspect_four_login_sdks_and_nine_gameplay_plugins_has_zero_os_missing() {
+    let hsr_plugins = PathBuf::from("/mnt/SSD_Data/GAME/HSR/StarRail_Data/Plugins/x86_64");
+    if !hsr_plugins.is_dir() {
+        return;
+    }
+    let bin = PathBuf::from(runner_binary());
+    let targets = [
+        "AccountPlatNative.dll",
+        "HYPass.dll",
+        "HoYoNetworkSDK.dll",
+        "HoYoSDKNetworkFallback.dll",
+        "cri_ware_unity.dll",
+        "cri_mana_vpx.dll",
+        "kcp.dll",
+        "xlua.dll",
+        "xluau.dll",
+        "GfxPluginHoYoChannel.dll",
+        "HoYoChannel.dll",
+        "Astrolabe.dll",
+        "d3dcompiler_47.dll",
+    ];
+    let mut os_missing = Vec::new();
+    for dll in targets {
+        let path = hsr_plugins.join(dll);
+        assert!(path.is_file(), "expected target DLL at {}", path.display());
+        let out = match Command::new(&bin).args(["inspect"]).arg(&path).output() {
+            Ok(o) => o,
+            Err(err) => panic!("failed to inspect {dll}: {err}"),
+        };
+        assert_eq!(out.status.code(), Some(0), "inspect failed on {dll}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        for line in stdout.lines() {
+            let trimmed = line.trim_start();
+            if let Some(sym) = trimmed.strip_prefix("[MISSING] ") {
+                let lower = sym.to_ascii_lowercase();
+                let is_external_dxvk =
+                    lower == "dxgi.dll!createdxgifactory" || lower == "d3d11.dll!d3d11createdevice";
+                if !is_external_dxvk {
+                    os_missing.push(format!("{dll}: {sym}"));
+                }
+            }
+        }
+    }
+    assert!(
+        os_missing.is_empty(),
+        "unexpected missing OS symbols on Wave 4C 13 target DLLs:\n{}",
+        os_missing.join("\n")
+    );
+}

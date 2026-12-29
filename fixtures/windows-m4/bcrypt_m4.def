@@ -1,0 +1,13 @@
+LIBRARY bcrypt.dll
+EXPORTS
+    BCryptOpenAlgorithmProvider
+    BCryptCloseAlgorithmProvider
+    BCryptGetProperty
+    BCryptSetProperty
+    BCryptCreateHash
+    BCryptHashData
+    BCryptFinishHash
+    BCryptDestroyHash
+    BCryptGenerateSymmetricKey
+    BCryptEncrypt
+    BCryptDestroyKey
