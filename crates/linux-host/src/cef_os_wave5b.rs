@@ -1575,6 +1575,138 @@ define_traced_stub!(os5b_kernel32_049, "kernel32.dll", "Wow64GetThreadContext", 
 ///
 /// # Context
 /// Dipanggil dari fallback resolver `kernel32.dll`.
+/// k32_get_current_package_id - Melaporkan bahwa proses berjalan sebagai desktop Win32 non-MSIX.
+///
+/// # Parameters
+/// - `buffer_len`: Pointer ukuran buffer keluaran (diisi `0` bila non-null).
+/// - `_buffer`: Buffer keluaran yang tidak ditulis karena tidak ada paket MSIX.
+///
+/// # Returns
+/// `APPMODEL_ERROR_NO_PACKAGE` (`15700`).
+extern "win64" fn k32_get_current_package_id(buffer_len: *mut u32, _buffer: *mut u8) -> i32 {
+    const APPMODEL_ERROR_NO_PACKAGE: i32 = 15_700;
+    if !buffer_len.is_null() {
+        // SAFETY: Pemanggil Win64 menjamin `buffer_len` writable 4 byte bila non-null.
+        unsafe { buffer_len.write(0) };
+    }
+    trace_named_call(
+        "kernel32.dll",
+        "GetCurrentPackageId",
+        u64::try_from(APPMODEL_ERROR_NO_PACKAGE).unwrap_or(0),
+    );
+    APPMODEL_ERROR_NO_PACKAGE
+}
+
+/// k32_is_valid_locale_name - Memvalidasi string nama lokal UTF-16LE berformat BCP-47 dasar.
+///
+/// # Parameters
+/// - `locale_name`: Pointer string UTF-16LE berakhiran NUL.
+///
+/// # Returns
+/// `1` jika non-kosong, panjang <= 85 karakter, dan hanya berisi `[A-Za-z0-9-]`; selain itu `0`.
+extern "win64" fn k32_is_valid_locale_name(locale_name: *const u16) -> i32 {
+    const LOCALE_NAME_MAX_LENGTH: usize = 85;
+    if locale_name.is_null() {
+        trace_named_call("kernel32.dll", "IsValidLocaleName", 0);
+        return 0;
+    }
+    let mut len = 0usize;
+    let mut valid = true;
+    loop {
+        if len > LOCALE_NAME_MAX_LENGTH {
+            valid = false;
+            break;
+        }
+        // SAFETY: String UTF-16LE dibatasi NUL atau maksimum `LOCALE_NAME_MAX_LENGTH + 1` unit.
+        let unit = unsafe { locale_name.add(len).read() };
+        if unit == 0 {
+            break;
+        }
+        let is_ascii_bcp47 = unit <= 0x7F
+            && (u8::try_from(unit).is_ok_and(|b| b.is_ascii_alphanumeric() || b == b'-'));
+        if !is_ascii_bcp47 {
+            valid = false;
+            break;
+        }
+        len = len.saturating_add(1);
+    }
+    let ret = i32::from(valid && len > 0);
+    trace_named_call("kernel32.dll", "IsValidLocaleName", u64::from(valid && len > 0));
+    ret
+}
+
+/// k32_is_wow64_process2 - Melaporkan arsitektur proses native AMD64 (bukan WOW64).
+///
+/// # Parameters
+/// - `_process`: Handle proses target.
+/// - `process_machine`: Pointer keluaran `IMAGE_FILE_MACHINE_*` (`0` = `UNKNOWN`/native).
+/// - `native_machine`: Pointer keluaran arsitektur host (`0x8664` = `AMD64`).
+///
+/// # Returns
+/// `1` bila kedua pointer valid, selain itu `0` dengan `ERROR_INVALID_PARAMETER`.
+extern "win64" fn k32_is_wow64_process2(
+    _process: u64,
+    process_machine: *mut u16,
+    native_machine: *mut u16,
+) -> i32 {
+    const IMAGE_FILE_MACHINE_UNKNOWN: u16 = 0;
+    const IMAGE_FILE_MACHINE_AMD64: u16 = 0x8664;
+    if process_machine.is_null() || native_machine.is_null() {
+        set_last_error_code(ERROR_INVALID_PARAMETER);
+        trace_named_call("kernel32.dll", "IsWow64Process2", 0);
+        return 0;
+    }
+    // SAFETY: Pemanggil Win64 menjamin kedua pointer non-null writable 2 byte.
+    unsafe {
+        process_machine.write(IMAGE_FILE_MACHINE_UNKNOWN);
+        native_machine.write(IMAGE_FILE_MACHINE_AMD64);
+    }
+    trace_named_call("kernel32.dll", "IsWow64Process2", 1);
+    1
+}
+
+/// k32_get_process_mitigation_policy - Mengembalikan struct policy mitigasi ter-nol (non-aktif).
+///
+/// # Parameters
+/// - `_process`: Handle proses target.
+/// - `policy`: ID `PROCESS_MITIGATION_POLICY` (`0..=15`).
+/// - `buffer`: Buffer keluaran struct policy.
+/// - `length`: Panjang buffer dalam byte (`1..=64`).
+///
+/// # Returns
+/// `1` saat parameter valid dan buffer di-nolkan; selain itu `0` dengan `ERROR_INVALID_PARAMETER`.
+extern "win64" fn k32_get_process_mitigation_policy(
+    _process: u64,
+    policy: i32,
+    buffer: *mut u8,
+    length: usize,
+) -> i32 {
+    if buffer.is_null() || length == 0 || length > 64 || !(0..=15).contains(&policy) {
+        set_last_error_code(ERROR_INVALID_PARAMETER);
+        trace_named_call("kernel32.dll", "GetProcessMitigationPolicy", 0);
+        return 0;
+    }
+    // SAFETY: `buffer` non-null dan pemanggil menjamin ruang tulis `length` byte (<= 64).
+    unsafe { core::ptr::write_bytes(buffer, 0, length) };
+    trace_named_call("kernel32.dll", "GetProcessMitigationPolicy", 1);
+    1
+}
+
+/// k32_rtl_capture_stack_back_trace - Mengembalikan `0` frame secara aman tanpa unwinding tak tervalidasi.
+extern "win64" fn k32_rtl_capture_stack_back_trace(
+    _frames_to_skip: u32,
+    _frames_to_capture: u32,
+    _back_trace: *mut u64,
+    back_trace_hash: *mut u32,
+) -> u16 {
+    if !back_trace_hash.is_null() {
+        // SAFETY: Pemanggil Win64 menjamin `back_trace_hash` writable 4 byte bila non-null.
+        unsafe { back_trace_hash.write(0) };
+    }
+    trace_named_call("kernel32.dll", "RtlCaptureStackBackTrace", 0);
+    0
+}
+
 pub fn resolve_kernel32_wave5b_symbol(name: &str) -> Option<VirtualAddress> {
     let addr = match name {
         "AssignProcessToJobObject" => (crate::job_object::k32_assign_process_to_job_object as *const ()).addr(),
@@ -1603,12 +1735,14 @@ pub fn resolve_kernel32_wave5b_symbol(name: &str) -> Option<VirtualAddress> {
         "GetComputerNameExA" => (k32_get_computer_name_ex_a as *const ()).addr(),
         "GetConsoleDisplayMode" => (os5b_kernel32_021 as *const ()).addr(),
         "GetCurrencyFormatEx" => (os5b_kernel32_022 as *const ()).addr(),
+        "GetCurrentPackageId" => (k32_get_current_package_id as *const ()).addr(),
         "GetDateFormatEx" => (os5b_kernel32_023 as *const ()).addr(),
         "GetGeoInfoW" => (os5b_kernel32_024 as *const ()).addr(),
         "GetNumberFormatEx" => (os5b_kernel32_025 as *const ()).addr(),
         "GetPriorityClass" => (k32_get_priority_class as *const ()).addr(),
         "GetProcessHandleCount" => (k32_get_process_handle_count as *const ()).addr(),
         "GetProcessHeaps" => (k32_get_process_heaps as *const ()).addr(),
+        "GetProcessMitigationPolicy" => (k32_get_process_mitigation_policy as *const ()).addr(),
         "GetShortPathNameW" => (os5b_kernel32_026 as *const ()).addr(),
         "GetSystemDefaultLCID" => (k32_get_system_default_lcid as *const ()).addr(),
         "GetThreadGroupAffinity" => (k32_get_thread_group_affinity as *const ()).addr(),
@@ -1625,6 +1759,8 @@ pub fn resolve_kernel32_wave5b_symbol(name: &str) -> Option<VirtualAddress> {
         "HeapUnlock" => (k32_heap_unlock as *const ()).addr(),
         "HeapWalk" => (os5b_kernel32_032 as *const ()).addr(),
         "IsProcessInJob" => (crate::job_object::k32_is_process_in_job as *const ()).addr(),
+        "IsValidLocaleName" => (k32_is_valid_locale_name as *const ()).addr(),
+        "IsWow64Process2" => (k32_is_wow64_process2 as *const ()).addr(),
         "K32EmptyWorkingSet" => (os5b_kernel32_033 as *const ()).addr(),
         "K32GetPerformanceInfo" => (os5b_kernel32_034 as *const ()).addr(),
         "K32QueryWorkingSetEx" => (os5b_kernel32_035 as *const ()).addr(),
@@ -1641,6 +1777,7 @@ pub fn resolve_kernel32_wave5b_symbol(name: &str) -> Option<VirtualAddress> {
         "RaiseFailFastException" => (k32_raise_fail_fast_exception as *const ()).addr(),
         "RemoveDirectoryA" => (k32_remove_directory_a as *const ()).addr(),
         "ResolveLocaleName" => (k32_resolve_locale_name as *const ()).addr(),
+        "RtlCaptureStackBackTrace" => (k32_rtl_capture_stack_back_trace as *const ()).addr(),
         "SetCommState" => (os5b_kernel32_042 as *const ()).addr(),
         "SetCommTimeouts" => (os5b_kernel32_043 as *const ()).addr(),
         "SetInformationJobObject" => (crate::job_object::k32_set_information_job_object as *const ()).addr(),
@@ -2189,7 +2326,7 @@ mod tests {
                 named_ok += 1;
             }
         }
-        assert_eq!(named_ok, 170);
+        assert_eq!(named_ok, 171);
 
         for (dll, ord) in [
             ("shell32.dll", 2u16),
@@ -3047,5 +3184,64 @@ mod tests {
             crate::syscall::AT_REMOVEDIR,
         );
         crate::ipc_namespace::set_active_ipc_root(&prev_root);
+    }
+
+    #[test]
+    fn chromium_wave_c_kernel32_compat_contracts() {
+        let resolve = |name: &str| {
+            let Some(va) = resolve_kernel32_wave5b_symbol(name) else {
+                panic!("missing kernel32.dll!{name}");
+            };
+            core::ptr::with_exposed_provenance::<()>(usize::try_from(va.as_u64()).unwrap_or(0))
+        };
+        // SAFETY: Alamat berasal dari `resolve_kernel32_wave5b_symbol` ber-ABI `extern "win64"`.
+        unsafe {
+            let get_pkg_id: extern "win64" fn(*mut u32, *mut u8) -> i32 =
+                core::mem::transmute(resolve("GetCurrentPackageId"));
+            let mut pkg_len = 64u32;
+            assert_eq!(get_pkg_id(&mut pkg_len, core::ptr::null_mut()), 15_700);
+            assert_eq!(pkg_len, 0);
+            assert_eq!(get_pkg_id(core::ptr::null_mut(), core::ptr::null_mut()), 15_700);
+
+            let is_valid_loc: extern "win64" fn(*const u16) -> i32 =
+                core::mem::transmute(resolve("IsValidLocaleName"));
+            let loc_ok = windows_runtime::unicode::utf8_to_utf16le("en-US");
+            let mut loc_ok_z = loc_ok.to_vec();
+            loc_ok_z.push(0);
+            let mut loc_empty = [0u16; 1];
+            loc_empty[0] = 0;
+            let mut loc_bad = windows_runtime::unicode::utf8_to_utf16le("en_US!").to_vec();
+            loc_bad.push(0);
+            assert_eq!(is_valid_loc(loc_ok_z.as_ptr()), 1);
+            assert_eq!(is_valid_loc(loc_empty.as_ptr()), 0);
+            assert_eq!(is_valid_loc(loc_bad.as_ptr()), 0);
+            assert_eq!(is_valid_loc(core::ptr::null()), 0);
+
+            let is_wow64_2: extern "win64" fn(u64, *mut u16, *mut u16) -> i32 =
+                core::mem::transmute(resolve("IsWow64Process2"));
+            let mut proc_m = 0xFFFFu16;
+            let mut nat_m = 0u16;
+            assert_eq!(is_wow64_2(u64::MAX, core::ptr::null_mut(), &mut nat_m), 0);
+            assert_eq!(is_wow64_2(u64::MAX, &mut proc_m, core::ptr::null_mut()), 0);
+            assert_eq!(is_wow64_2(u64::MAX, &mut proc_m, &mut nat_m), 1);
+            assert_eq!(proc_m, 0);
+            assert_eq!(nat_m, 0x8664);
+
+            let get_mitigation: extern "win64" fn(u64, i32, *mut u8, usize) -> i32 =
+                core::mem::transmute(resolve("GetProcessMitigationPolicy"));
+            let mut pol_buf = [0xAAu8; 8];
+            assert_eq!(get_mitigation(u64::MAX, 0, core::ptr::null_mut(), 4), 0);
+            assert_eq!(get_mitigation(u64::MAX, 0, pol_buf.as_mut_ptr(), 0), 0);
+            assert_eq!(get_mitigation(u64::MAX, 0, pol_buf.as_mut_ptr(), 128), 0);
+            assert_eq!(get_mitigation(u64::MAX, 99, pol_buf.as_mut_ptr(), 4), 0);
+            assert_eq!(get_mitigation(u64::MAX, 0, pol_buf.as_mut_ptr(), 4), 1);
+            assert_eq!(&pol_buf[..4], &[0, 0, 0, 0]);
+
+            let rtl_bt: extern "win64" fn(u32, u32, *mut u64, *mut u32) -> u16 =
+                core::mem::transmute(resolve("RtlCaptureStackBackTrace"));
+            let mut hash = 0xBEEFu32;
+            assert_eq!(rtl_bt(0, 4, core::ptr::null_mut(), &mut hash), 0);
+            assert_eq!(hash, 0);
+        }
     }
 }

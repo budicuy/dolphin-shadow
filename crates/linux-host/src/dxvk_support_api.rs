@@ -344,6 +344,129 @@ extern "win64" fn ntdll_nt_query_system_information(
     status
 }
 
+const STATUS_SUCCESS: u32 = 0;
+const STATUS_INVALID_HANDLE: u32 = 0xC000_0008;
+const STATUS_OBJECT_NAME_NOT_FOUND: u32 = 0xC000_0034;
+
+extern "win64" fn ntdll_rtl_capture_stack_back_trace(
+    _frames_to_skip: u32,
+    _frames_to_capture: u32,
+    _back_trace: *mut u64,
+    back_trace_hash: *mut u32,
+) -> u16 {
+    if !back_trace_hash.is_null() {
+        // SAFETY: Pemanggil Win64 menjamin `back_trace_hash` writable 4 byte bila non-null.
+        unsafe { back_trace_hash.write(0) };
+    }
+    trace_named_call("ntdll.dll", "RtlCaptureStackBackTrace", 0);
+    0
+}
+
+extern "win64" fn ntdll_nt_create_key(
+    key_handle: *mut u64,
+    _desired_access: u32,
+    _object_attributes: *const u8,
+    _title_index: u32,
+    _class: *const u8,
+    _create_options: u32,
+    _disposition: *mut u32,
+) -> u32 {
+    if !key_handle.is_null() {
+        // SAFETY: Pemanggil Win64 menjamin `key_handle` writable 8 byte bila non-null.
+        unsafe { key_handle.write(0) };
+    }
+    trace_named_call("ntdll.dll", "NtCreateKey", u64::from(STATUS_OBJECT_NAME_NOT_FOUND));
+    STATUS_OBJECT_NAME_NOT_FOUND
+}
+
+extern "win64" fn ntdll_nt_open_key_ex(
+    key_handle: *mut u64,
+    _desired_access: u32,
+    _object_attributes: *const u8,
+    _open_options: u32,
+) -> u32 {
+    if !key_handle.is_null() {
+        // SAFETY: Pemanggil Win64 menjamin `key_handle` writable 8 byte bila non-null.
+        unsafe { key_handle.write(0) };
+    }
+    trace_named_call("ntdll.dll", "NtOpenKeyEx", u64::from(STATUS_OBJECT_NAME_NOT_FOUND));
+    STATUS_OBJECT_NAME_NOT_FOUND
+}
+
+extern "win64" fn ntdll_nt_delete_key(_key_handle: u64) -> u32 {
+    trace_named_call("ntdll.dll", "NtDeleteKey", u64::from(STATUS_OBJECT_NAME_NOT_FOUND));
+    STATUS_OBJECT_NAME_NOT_FOUND
+}
+
+extern "win64" fn ntdll_nt_query_key(
+    _key_handle: u64,
+    _info_class: u32,
+    _info: *mut u8,
+    _length: u32,
+    result_length: *mut u32,
+) -> u32 {
+    if !result_length.is_null() {
+        // SAFETY: Pemanggil Win64 menjamin `result_length` writable 4 byte bila non-null.
+        unsafe { result_length.write(0) };
+    }
+    trace_named_call("ntdll.dll", "NtQueryKey", u64::from(STATUS_INVALID_HANDLE));
+    STATUS_INVALID_HANDLE
+}
+
+extern "win64" fn ntdll_nt_enumerate_key(
+    _key_handle: u64,
+    _index: u32,
+    _info_class: u32,
+    _info: *mut u8,
+    _length: u32,
+    result_length: *mut u32,
+) -> u32 {
+    if !result_length.is_null() {
+        // SAFETY: Pemanggil Win64 menjamin `result_length` writable 4 byte bila non-null.
+        unsafe { result_length.write(0) };
+    }
+    trace_named_call("ntdll.dll", "NtEnumerateKey", u64::from(STATUS_INVALID_HANDLE));
+    STATUS_INVALID_HANDLE
+}
+
+extern "win64" fn ntdll_nt_query_value_key(
+    _key_handle: u64,
+    _value_name: *const u8,
+    _info_class: u32,
+    _info: *mut u8,
+    _length: u32,
+    result_length: *mut u32,
+) -> u32 {
+    if !result_length.is_null() {
+        // SAFETY: Pemanggil Win64 menjamin `result_length` writable 4 byte bila non-null.
+        unsafe { result_length.write(0) };
+    }
+    trace_named_call("ntdll.dll", "NtQueryValueKey", u64::from(STATUS_INVALID_HANDLE));
+    STATUS_INVALID_HANDLE
+}
+
+extern "win64" fn ntdll_nt_set_value_key(
+    _key_handle: u64,
+    _value_name: *const u8,
+    _title_index: u32,
+    _value_type: u32,
+    _data: *const u8,
+    _data_size: u32,
+) -> u32 {
+    trace_named_call("ntdll.dll", "NtSetValueKey", u64::from(STATUS_INVALID_HANDLE));
+    STATUS_INVALID_HANDLE
+}
+
+extern "win64" fn ntdll_nt_close(handle: u64) -> u32 {
+    let status = if crate::win64_api::win64_close_handle(handle) == 1 {
+        STATUS_SUCCESS
+    } else {
+        STATUS_INVALID_HANDLE
+    };
+    trace_named_call("ntdll.dll", "NtClose", u64::from(status));
+    status
+}
+
 /// resolve_ntdll_symbol - Resolver modul builtin `ntdll.dll` (DXVK + Wave 3A).
 pub fn resolve_ntdll_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> {
     let SymbolLookup::Name(name) = lookup else {
@@ -357,13 +480,22 @@ pub fn resolve_ntdll_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> 
         "LdrUnregisterDllNotification" => {
             (ntdll_ldr_unregister_dll_notification as *const ()).addr()
         }
+        "NtClose" => (ntdll_nt_close as *const ()).addr(),
+        "NtCreateKey" => (ntdll_nt_create_key as *const ()).addr(),
         "NtDelayExecution" => (ntdll_nt_delay_execution as *const ()).addr(),
+        "NtDeleteKey" => (ntdll_nt_delete_key as *const ()).addr(),
+        "NtEnumerateKey" => (ntdll_nt_enumerate_key as *const ()).addr(),
+        "NtOpenKeyEx" => (ntdll_nt_open_key_ex as *const ()).addr(),
         "NtQueryInformationThread" => (ntdll_nt_query_information_thread as *const ()).addr(),
+        "NtQueryKey" => (ntdll_nt_query_key as *const ()).addr(),
         "NtQuerySystemInformation" => (ntdll_nt_query_system_information as *const ()).addr(),
+        "NtQueryValueKey" => (ntdll_nt_query_value_key as *const ()).addr(),
         "NtSetInformationThread" => (ntdll_nt_set_information_thread as *const ()).addr(),
+        "NtSetValueKey" => (ntdll_nt_set_value_key as *const ()).addr(),
         "RtlAddVectoredExceptionHandler" => {
             (crate::win64_api::win64_add_vectored_exception_handler as *const ()).addr()
         }
+        "RtlCaptureStackBackTrace" => (ntdll_rtl_capture_stack_back_trace as *const ()).addr(),
         "RtlDllShutdownInProgress" => (ntdll_rtl_dll_shutdown_in_progress as *const ()).addr(),
         "RtlGetNtVersionNumbers" => (ntdll_rtl_get_nt_version_numbers as *const ()).addr(),
         "RtlGetVersion" => (ntdll_rtl_get_version as *const ()).addr(),
@@ -850,6 +982,72 @@ mod tests {
             ] {
                 let _ = resolve_nt(sym);
             }
+        }
+    }
+
+    #[test]
+    fn chromium_wave_c_ntdll_key_and_stack_apis_return_safe_status() {
+        let resolve_nt = |name: &str| {
+            let Some(va) = resolve_ntdll_symbol(SymbolLookup::Name(name)) else {
+                panic!("missing ntdll.dll!{name}");
+            };
+            core::ptr::with_exposed_provenance::<()>(usize::try_from(va.as_u64()).unwrap_or(0))
+        };
+        // SAFETY: Seluruh alamat berasal dari `resolve_ntdll_symbol` ber-ABI `extern "win64"`.
+        unsafe {
+            let rtl_bt: extern "win64" fn(u32, u32, *mut u64, *mut u32) -> u16 =
+                core::mem::transmute(resolve_nt("RtlCaptureStackBackTrace"));
+            let mut hash = 0xCAFEu32;
+            assert_eq!(rtl_bt(0, 8, core::ptr::null_mut(), &mut hash), 0);
+            assert_eq!(hash, 0);
+
+            let nt_create_key: extern "win64" fn(*mut u64, u32, *const u8, u32, *const u8, u32, *mut u32) -> u32 =
+                core::mem::transmute(resolve_nt("NtCreateKey"));
+            let mut hkey = 0x1234u64;
+            assert_eq!(
+                nt_create_key(&mut hkey, 0, core::ptr::null(), 0, core::ptr::null(), 0, core::ptr::null_mut()),
+                0xC000_0034
+            );
+            assert_eq!(hkey, 0);
+
+            let nt_open_key_ex: extern "win64" fn(*mut u64, u32, *const u8, u32) -> u32 =
+                core::mem::transmute(resolve_nt("NtOpenKeyEx"));
+            hkey = 0x5678;
+            assert_eq!(nt_open_key_ex(&mut hkey, 0, core::ptr::null(), 0), 0xC000_0034);
+            assert_eq!(hkey, 0);
+
+            let nt_query_key: extern "win64" fn(u64, u32, *mut u8, u32, *mut u32) -> u32 =
+                core::mem::transmute(resolve_nt("NtQueryKey"));
+            let mut ret_len = 99u32;
+            assert_eq!(nt_query_key(0, 0, core::ptr::null_mut(), 0, &mut ret_len), 0xC000_0008);
+            assert_eq!(ret_len, 0);
+
+            let nt_enum_key: extern "win64" fn(u64, u32, u32, *mut u8, u32, *mut u32) -> u32 =
+                core::mem::transmute(resolve_nt("NtEnumerateKey"));
+            ret_len = 77;
+            assert_eq!(nt_enum_key(0, 0, 0, core::ptr::null_mut(), 0, &mut ret_len), 0xC000_0008);
+            assert_eq!(ret_len, 0);
+
+            let nt_query_val: extern "win64" fn(u64, *const u8, u32, *mut u8, u32, *mut u32) -> u32 =
+                core::mem::transmute(resolve_nt("NtQueryValueKey"));
+            ret_len = 66;
+            assert_eq!(
+                nt_query_val(0, core::ptr::null(), 0, core::ptr::null_mut(), 0, &mut ret_len),
+                0xC000_0008
+            );
+            assert_eq!(ret_len, 0);
+
+            let nt_set_val: extern "win64" fn(u64, *const u8, u32, u32, *const u8, u32) -> u32 =
+                core::mem::transmute(resolve_nt("NtSetValueKey"));
+            assert_eq!(nt_set_val(0, core::ptr::null(), 0, 1, core::ptr::null(), 0), 0xC000_0008);
+
+            let nt_del_key: extern "win64" fn(u64) -> u32 =
+                core::mem::transmute(resolve_nt("NtDeleteKey"));
+            assert_eq!(nt_del_key(0), 0xC000_0034);
+
+            let nt_close: extern "win64" fn(u64) -> u32 =
+                core::mem::transmute(resolve_nt("NtClose"));
+            assert_eq!(nt_close(0), 0xC000_0008);
         }
     }
 }

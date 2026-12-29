@@ -457,6 +457,15 @@ define_traced_stub!(u32_5b_stub_117, "user32.dll", "WindowFromPoint", StubReturn
 ///
 /// # Context
 /// Dipanggil sebagai fallback dari `user32_api::resolve_user32_symbol`.
+extern "win64" fn u32_set_process_dpi_awareness_context(value: isize) -> i32 {
+    if (-5..=-1).contains(&value) { 1 } else { 0 }
+}
+
+extern "win64" fn u32_set_process_dpi_awareness_internal(value: u32) -> i32 {
+    const E_INVALIDARG: i32 = i32::from_ne_bytes(0x8007_0057u32.to_ne_bytes());
+    if value <= 2 { 0 } else { E_INVALIDARG }
+}
+
 pub fn resolve_user32_wave5b_symbol(name: &str) -> Option<usize> {
     let raw = match name {
         "BeginPaint" => (u32_5b_stub_000 as *const ()).addr(),
@@ -491,6 +500,8 @@ pub fn resolve_user32_wave5b_symbol(name: &str) -> Option<usize> {
         "DrawTextExW" => (u32_5b_stub_029 as *const ()).addr(),
         "EnableMenuItem" => (u32_5b_stub_030 as *const ()).addr(),
         "EnableWindow" => (u32_enable_window as *const ()).addr(),
+        "SetProcessDpiAwarenessContext" => (u32_set_process_dpi_awareness_context as *const ()).addr(),
+        "SetProcessDpiAwarenessInternal" => (u32_set_process_dpi_awareness_internal as *const ()).addr(),
         "EndMenu" => (u32_5b_stub_032 as *const ()).addr(),
         "EndPaint" => (u32_5b_stub_033 as *const ()).addr(),
         "EnumDisplayDevicesW" => (user32_enum_display_devices_w as *const ()).addr(),
@@ -655,5 +666,34 @@ mod tests {
         assert_eq!(out_ks[0x41], 0x80);
         assert_eq!(u32_map_virtual_key_w(0x41, 2), u32::from(b'A'));
         assert_eq!(u32_map_virtual_key_ex_w(0x41, 2, 0), u32::from(b'A'));
+    }
+
+    #[test]
+    fn user32_wave_c_dpi_awareness_contracts() {
+        let resolve = |name: &str| {
+            let Some(va) = crate::user32_api::resolve_user32_symbol(SymbolLookup::Name(name)) else {
+                panic!("missing user32.dll!{name}");
+            };
+            core::ptr::with_exposed_provenance::<()>(usize::try_from(va.as_u64()).unwrap_or(0))
+        };
+        // SAFETY: Alamat berasal dari `resolve_user32_symbol` ber-ABI `extern "win64"`.
+        unsafe {
+            let set_ctx: extern "win64" fn(isize) -> i32 =
+                core::mem::transmute(resolve("SetProcessDpiAwarenessContext"));
+            assert_eq!(set_ctx(-4), 1);
+            assert_eq!(set_ctx(-1), 1);
+            assert_eq!(set_ctx(-5), 1);
+            assert_eq!(set_ctx(0), 0);
+            assert_eq!(set_ctx(-6), 0);
+
+            let set_internal: extern "win64" fn(u32) -> i32 =
+                core::mem::transmute(resolve("SetProcessDpiAwarenessInternal"));
+            assert_eq!(set_internal(0), 0);
+            assert_eq!(set_internal(2), 0);
+            assert_eq!(
+                set_internal(3),
+                i32::from_ne_bytes(0x8007_0057u32.to_ne_bytes())
+            );
+        }
     }
 }
