@@ -5264,6 +5264,21 @@ pub(crate) extern "win64" fn win64_delete_file_w(path_ptr: *const u16) -> i32 {
     ok
 }
 
+/// with_resolved_guest_path - Meresolusi path Windows guest dan meneruskan slice NUL-terminated host ke `f`.
+///
+/// # Parameters
+/// - `win_path`: Path Windows UTF-8 (mis. `C:\windows\Fonts\DejaVuSans.ttf`).
+/// - `f`: Callback yang menerima slice path host NUL-terminated tanpa alokasi tambahan.
+///
+/// # Returns
+/// `Some(R)` bila runtime aktif dan berkas ditemukan, `None` selain itu.
+pub(crate) fn with_resolved_guest_path<R>(win_path: &str, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
+    match with_runtime(|state| state.module_loader.filesystem().resolve_existing_path(win_path)) {
+        Some(Ok(path_nul)) => Some(f(&path_nul)),
+        _ => None,
+    }
+}
+
 pub(crate) extern "win64" fn win64_device_io_control(
     device: u64,
     io_control_code: u32,
