@@ -522,6 +522,67 @@ extern "win64" fn user32_register_class_ex_w(wc_ptr: *const WndClassExWLayout) -
     atom
 }
 
+/// user32_get_class_info_ex_w - Mengembalikan metadata `WNDCLASSEXW` kelas terdaftar lewat atom atau nama.
+///
+/// # Parameters
+/// - `_instance`: Handle modul `HINSTANCE` (diabaikan untuk kelas lokal/global).
+/// - `class_name_ptr`: Atom 16-bit (`addr <= 0xFFFF`) atau pointer string UTF-16LE.
+/// - `out_ptr`: Pointer struct `WNDCLASSEXW` (80 byte) tujuan.
+///
+/// # Returns
+/// `1` jika kelas ditemukan dan ditulis ke `out_ptr`, selain itu `0` dengan `ERROR_CLASS_DOES_NOT_EXIST`.
+pub(crate) extern "win64" fn user32_get_class_info_ex_w(
+    _instance: u64,
+    class_name_ptr: *const u16,
+    out_ptr: *mut WndClassExWLayout,
+) -> i32 {
+    const ERROR_CLASS_DOES_NOT_EXIST: u32 = 1411;
+    if class_name_ptr.is_null() || out_ptr.is_null() {
+        linux_host::set_last_error_code(Win32Error::ERROR_INVALID_PARAMETER.0);
+        linux_host::trace_named_call("user32.dll", "GetClassInfoExW", 0);
+        return 0;
+    }
+    let addr = class_name_ptr.addr();
+    let found = {
+        let guard = state_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let rec_opt = if addr <= 0xFFFF {
+            let atom = u16::try_from(addr).unwrap_or(0);
+            guard.registry.find_class_by_atom(atom)
+        } else {
+            let name = read_wide_cstr(class_name_ptr, 128);
+            if name.is_empty() {
+                None
+            } else {
+                guard.registry.find_class(&name)
+            }
+        };
+        rec_opt.cloned()
+    };
+    let Some(rec) = found else {
+        linux_host::set_last_error_code(ERROR_CLASS_DOES_NOT_EXIST);
+        linux_host::trace_named_call("user32.dll", "GetClassInfoExW", 0);
+        return 0;
+    };
+    let out = WndClassExWLayout {
+        cb_size: 80,
+        style: rec.style,
+        wnd_proc: rec.window_proc,
+        cls_extra: rec.cls_extra,
+        wnd_extra: rec.wnd_extra,
+        instance: rec.instance,
+        icon: 0,
+        cursor: 0,
+        background: 0,
+        menu_name: core::ptr::null(),
+        class_name: class_name_ptr,
+        icon_sm: 0,
+    };
+    // SAFETY: Pemanggil Win64 menjamin `out_ptr` non-null writable 80 byte (`WNDCLASSEXW`).
+    unsafe { out_ptr.write(out) };
+    linux_host::trace_named_call("user32.dll", "GetClassInfoExW", 1);
+    1
+}
+
 extern "win64" fn user32_create_window_ex_w(
     ex_style: u32,
     class_name_ptr: *const u16,

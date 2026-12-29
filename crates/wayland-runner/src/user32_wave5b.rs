@@ -396,7 +396,6 @@ define_traced_stub!(u32_5b_stub_040, "user32.dll", "FindWindowW", StubReturnKind
 define_traced_stub!(u32_5b_stub_041, "user32.dll", "FlashWindowEx", StubReturnKind::Zero);
 define_traced_stub!(u32_5b_stub_042, "user32.dll", "FrameRect", StubReturnKind::Zero);
 define_traced_stub!(u32_5b_stub_044, "user32.dll", "GetCapture", StubReturnKind::Zero);
-define_traced_stub!(u32_5b_stub_045, "user32.dll", "GetClassInfoExW", StubReturnKind::Zero);
 define_traced_stub!(u32_5b_stub_046, "user32.dll", "GetClassLongPtrW", StubReturnKind::Zero);
 define_traced_stub!(u32_5b_stub_047, "user32.dll", "GetClipboardSequenceNumber", StubReturnKind::Zero);
 define_traced_stub!(u32_5b_stub_048, "user32.dll", "GetCursorInfo", StubReturnKind::Zero);
@@ -515,7 +514,7 @@ pub fn resolve_user32_wave5b_symbol(name: &str) -> Option<usize> {
         "FrameRect" => (u32_5b_stub_042 as *const ()).addr(),
         "GetAncestor" => (u32_get_ancestor as *const ()).addr(),
         "GetCapture" => (u32_5b_stub_044 as *const ()).addr(),
-        "GetClassInfoExW" => (u32_5b_stub_045 as *const ()).addr(),
+        "GetClassInfoExW" => (crate::user32_api::user32_get_class_info_ex_w as *const ()).addr(),
         "GetClassLongPtrW" => (u32_5b_stub_046 as *const ()).addr(),
         "GetClipboardSequenceNumber" => (u32_5b_stub_047 as *const ()).addr(),
         "GetCursorInfo" => (u32_5b_stub_048 as *const ()).addr(),
@@ -694,6 +693,71 @@ mod tests {
                 set_internal(3),
                 i32::from_ne_bytes(0x8007_0057u32.to_ne_bytes())
             );
+        }
+    }
+
+    #[test]
+    fn user32_wave_c_get_class_info_ex_w_returns_registered_class_by_atom_and_name() {
+        let reg_va = crate::user32_api::resolve_user32_symbol(SymbolLookup::Name("RegisterClassExW"))
+            .unwrap_or_else(|| panic!("missing RegisterClassExW"));
+        let get_va = crate::user32_api::resolve_user32_symbol(SymbolLookup::Name("GetClassInfoExW"))
+            .unwrap_or_else(|| panic!("missing GetClassInfoExW"));
+        let name: Vec<u16> = "WaveCClass\0".encode_utf16().collect();
+        let wc = crate::user32_api::WndClassExWLayout {
+            cb_size: 80,
+            style: 0x0003,
+            wnd_proc: 0x1_8427_6CE0,
+            cls_extra: 4,
+            wnd_extra: 8,
+            instance: 0x1_4000_0000,
+            icon: 0,
+            cursor: 0,
+            background: 0,
+            menu_name: core::ptr::null(),
+            class_name: name.as_ptr(),
+            icon_sm: 0,
+        };
+        // SAFETY: Alamat berasal dari `resolve_user32_symbol` ber-ABI `extern "win64"`.
+        unsafe {
+            let reg_fn: extern "win64" fn(*const crate::user32_api::WndClassExWLayout) -> u16 =
+                core::mem::transmute(core::ptr::with_exposed_provenance::<()>(
+                    usize::try_from(reg_va.as_u64()).unwrap_or(0),
+                ));
+            let get_fn: extern "win64" fn(
+                u64,
+                *const u16,
+                *mut crate::user32_api::WndClassExWLayout,
+            ) -> i32 = core::mem::transmute(core::ptr::with_exposed_provenance::<()>(
+                usize::try_from(get_va.as_u64()).unwrap_or(0),
+            ));
+            let atom = reg_fn(&wc);
+            assert_ne!(atom, 0);
+
+            // Lookup by atom.
+            let mut out = crate::user32_api::WndClassExWLayout {
+                cb_size: 80,
+                ..core::mem::zeroed()
+            };
+            let atom_ptr = core::ptr::with_exposed_provenance::<u16>(usize::from(atom));
+            assert_eq!(get_fn(0x1_4000_0000, atom_ptr, &mut out), 1);
+            assert_eq!(out.wnd_proc, 0x1_8427_6CE0);
+            assert_eq!(out.style, 0x0003);
+            assert_eq!(out.cls_extra, 4);
+            assert_eq!(out.wnd_extra, 8);
+            assert_eq!(out.instance, 0x1_4000_0000);
+
+            // Lookup by name (case-insensitive).
+            let name_ci: Vec<u16> = "wavecclass\0".encode_utf16().collect();
+            let mut out2 = crate::user32_api::WndClassExWLayout {
+                cb_size: 80,
+                ..core::mem::zeroed()
+            };
+            assert_eq!(get_fn(0x1_4000_0000, name_ci.as_ptr(), &mut out2), 1);
+            assert_eq!(out2.wnd_proc, 0x1_8427_6CE0);
+
+            // Lookup missing class returns 0.
+            let missing: Vec<u16> = "NoSuchWaveCClass\0".encode_utf16().collect();
+            assert_eq!(get_fn(0x1_4000_0000, missing.as_ptr(), &mut out2), 0);
         }
     }
 }
