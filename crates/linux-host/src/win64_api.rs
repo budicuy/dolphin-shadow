@@ -367,63 +367,68 @@ impl RuntimeState {
         self.module_loader.detach_all_modules();
     }
 
-    pub(crate) fn close_handle_inner(&mut self, handle: Handle) -> (i32, Option<NonNull<ThreadControlBlock>>) {
+    pub(crate) fn close_handle_inner(
+        &mut self,
+        handle: Handle,
+    ) -> (
+        i32,
+        Option<NonNull<ThreadControlBlock>>,
+        Option<windows_runtime::nt_types::NamedPipeId>,
+    ) {
         if HandleTable::is_pseudo_console_handle(handle).is_some() {
-            return (1, None);
+            return (1, None, None);
         }
         if crate::token_crypto_wave5c::is_token_handle(handle.0) {
             return (
                 i32::from(crate::token_crypto_wave5c::close_token_handle(handle.0)),
                 None,
+                None,
             );
         }
         let Some(entry) = self.handles.remove(handle) else {
-            return (0, None);
+            return (0, None, None);
         };
         match entry {
-            HandleEntry::ConsoleStream(_) => (1, None),
+            HandleEntry::ConsoleStream(_) => (1, None, None),
             HandleEntry::NtSyncEvent(id)
             | HandleEntry::NtSyncMutex(id)
             | HandleEntry::NtSyncSemaphore(id) => match self.ntsync.close_object(id) {
-                Ok(()) => (1, None),
-                Err(_) => (0, None),
+                Ok(()) => (1, None, None),
+                Err(_) => (0, None, None),
             },
             HandleEntry::Thread(thread_obj_id) => {
                 crate::thread_suspend::clear_cached_handle(handle.0);
                 let cb = self.thread_manager.get(thread_obj_id);
-                (1, cb)
+                (1, cb, None)
             }
             HandleEntry::File(raw_fd) => {
                 crate::iocp_threadpool_api::clear_iocp_assoc(handle.0);
                 match sys_close(FileDescriptor::from_raw(raw_fd.0)) {
-                    Ok(()) => (1, None),
-                    Err(_) => (0, None),
+                    Ok(()) => (1, None, None),
+                    Err(_) => (0, None, None),
                 }
             }
             HandleEntry::ChildProcess(proc_id) => {
                 self.process_manager.release_handle(proc_id, &mut self.ntsync);
-                (1, None)
+                (1, None, None)
             }
             HandleEntry::FindSearch(fid) => {
                 crate::kernel32_wave3a::release_find_or_snap_session(fid.0);
-                (1, None)
+                (1, None, None)
             }
             HandleEntry::FileMapping(mid) => {
                 crate::kernel32_wave3a::release_file_mapping(mid.0);
-                (1, None)
+                (1, None, None)
             }
             HandleEntry::VirtualDevice(dev_id) => {
                 self.device_namespace.close(dev_id);
-                (1, None)
+                (1, None, None)
             }
             HandleEntry::IoCompletionPort(iocp_id) => {
                 self.iocp_table.close_port(iocp_id, &mut self.ntsync);
-                (1, None)
+                (1, None, None)
             }
-            HandleEntry::NamedPipe(pipe_id) => {
-                crate::cef_os_wave5b::release_named_pipe(pipe_id);
-                (1, None)
-            }
+            HandleEntry::NamedPipe(pipe_id) => (1, None, Some(pipe_id)),
         }
     }
 }
@@ -462,9 +467,7 @@ impl Drop for RuntimeState {
                 HandleEntry::IoCompletionPort(iocp_id) => {
                     self.iocp_table.close_port(iocp_id, &mut self.ntsync);
                 }
-                HandleEntry::NamedPipe(pipe_id) => {
-                    crate::cef_os_wave5b::release_named_pipe(pipe_id);
-                }
+                HandleEntry::NamedPipe(_) => {}
             }
         }
         // Batalkan timer & named pipe milik runtime ini lalu tunggu seluruh worker keluar.
@@ -1264,6 +1267,7 @@ extern "win64" fn win64_exit_process(exit_code: u32) -> ! {
         crate::module_loader::execute_pending_callbacks(&cbs);
     }
     let _ = with_current_thread(run_current_thread_fls_destructors);
+    crate::ipc_namespace::run_exit_cleanup_hook();
     sys_exit_group(i32::from_ne_bytes(exit_code.to_ne_bytes()));
 }
 
@@ -2122,20 +2126,24 @@ pub(crate) extern "win64" fn win64_wait_for_single_object(handle: u64, timeout_m
 
 pub(crate) extern "win64" fn win64_close_handle(handle: u64) -> i32 {
     let outcome = with_runtime(|state| state.close_handle_inner(Handle(handle)));
-    let (ok, thread_ref) = match outcome {
-        Some((res, cb)) => {
+    let (ok, thread_ref, pipe_ref) = match outcome {
+        Some((res, cb, pid)) => {
             if res == 1 {
                 set_current_last_error(Win32Error::ERROR_SUCCESS.0);
             } else {
                 set_current_last_error(Win32Error::ERROR_INVALID_HANDLE.0);
             }
-            (res, cb)
+            (res, cb, pid)
         }
         None => {
             set_current_last_error(Win32Error::ERROR_INVALID_HANDLE.0);
-            (0, None)
+            (0, None, None)
         }
     };
+    if let Some(pipe_id) = pipe_ref {
+        // Lepas pipe & tunggu worker `async_accept_worker` di luar `FutexLock` runtime agar bebas deadlock.
+        crate::cef_os_wave5b::release_named_pipe(pipe_id);
+    }
     if let Some(cb) = thread_ref {
         // Lepas referensi handle di luar `FutexLock` agar tidak deadlock bila ini referensi terakhir.
         // SAFETY: `HandleTable` memegang satu referensi `retain()` untuk entri ini.

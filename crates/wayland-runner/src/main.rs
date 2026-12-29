@@ -197,28 +197,66 @@ struct IpcTempDirGuard {
     path: Option<String>,
 }
 
+static EXIT_IPC_TEMP_DIR: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+fn cleanup_ipc_temp_dir_on_exit() {
+    if let Ok(mut guard) = EXIT_IPC_TEMP_DIR.lock()
+        && let Some(dir) = guard.take()
+    {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
 impl Drop for IpcTempDirGuard {
     fn drop(&mut self) {
         if let Some(dir) = self.path.take() {
+            if let Ok(mut guard) = EXIT_IPC_TEMP_DIR.lock()
+                && guard.as_deref() == Some(dir.as_str())
+            {
+                *guard = None;
+            }
             let _ = std::fs::remove_dir_all(dir);
         }
     }
 }
 
+fn quote_windows_arg(arg: &str, force_quote: bool, out: &mut String) {
+    let needs_quote = force_quote || arg.is_empty() || arg.contains([' ', '\t', '"']);
+    if !needs_quote {
+        out.push_str(arg);
+        return;
+    }
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        if ch == '\\' {
+            backslashes += 1;
+        } else if ch == '"' {
+            for _ in 0..(backslashes * 2 + 1) {
+                out.push('\\');
+            }
+            out.push('"');
+            backslashes = 0;
+        } else {
+            for _ in 0..backslashes {
+                out.push('\\');
+            }
+            backslashes = 0;
+            out.push(ch);
+        }
+    }
+    for _ in 0..(backslashes * 2) {
+        out.push('\\');
+    }
+    out.push('"');
+}
+
 fn build_quoted_cmdline(exe_display: &str, guest_args: &[String]) -> String {
     let mut out = String::new();
-    out.push('"');
-    out.push_str(exe_display);
-    out.push('"');
+    quote_windows_arg(exe_display, true, &mut out);
     for arg in guest_args {
         out.push(' ');
-        if arg.is_empty() || arg.contains([' ', '\t']) {
-            out.push('"');
-            out.push_str(arg);
-            out.push('"');
-        } else {
-            out.push_str(arg);
-        }
+        quote_windows_arg(arg, false, &mut out);
     }
     out
 }
@@ -402,6 +440,12 @@ fn run_cli() -> Result<i32, String> {
                 std::process::id(),
                 env_xdg.as_deref(),
             );
+            if should_cleanup_ipc {
+                if let Ok(mut guard) = EXIT_IPC_TEMP_DIR.lock() {
+                    *guard = Some(ipc_root.clone());
+                }
+                linux_host::ipc_namespace::set_exit_cleanup_hook(cleanup_ipc_temp_dir_on_exit);
+            }
             let _ipc_cleanup_guard = IpcTempDirGuard {
                 path: should_cleanup_ipc.then(|| ipc_root.clone()),
             };
@@ -568,5 +612,20 @@ mod tests {
         let (flat_tmp, cleanup_tmp) = resolve_ipc_root(None, None, 4242, None);
         assert!(flat_tmp.starts_with("/tmp/win64-ipc-") && flat_tmp.ends_with("-4242"));
         assert!(cleanup_tmp);
+    }
+
+    #[test]
+    fn build_quoted_cmdline_escapes_embedded_quotes_and_trailing_backslashes() {
+        let out = super::build_quoted_cmdline(
+            "D:\\App\\app.exe",
+            &[
+                "--zfb-channel=\"a b\"".to_string(),
+                "C:\\dir with space\\".to_string(),
+            ],
+        );
+        assert_eq!(
+            out,
+            "\"D:\\App\\app.exe\" \"--zfb-channel=\\\"a b\\\"\" \"C:\\dir with space\\\\\""
+        );
     }
 }

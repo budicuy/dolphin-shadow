@@ -74,6 +74,8 @@ impl Errno {
     pub const EINVAL: Self = Self(22);
     /// Nilai hasil meluap (`EOVERFLOW`).
     pub const EOVERFLOW: Self = Self(75);
+    /// Alamat lokal sudah digunakan (`EADDRINUSE`).
+    pub const EADDRINUSE: Self = Self(98);
     /// Broken pipe (`EPIPE`).
     pub const EPIPE: Self = Self(32);
     /// Socket type tidak cocok untuk protokol (`EPROTOTYPE`).
@@ -140,10 +142,17 @@ pub const SOCK_CLOEXEC: i32 = 0x8_0000;
 
 /// Flag `recv`: intip data tanpa mengonsumsi (`MSG_PEEK`).
 pub const MSG_PEEK: i32 = 0x02;
+/// Flag `recv`: kembalikan panjang datagram penuh meski buffer kecil (`MSG_TRUNC`).
+pub const MSG_TRUNC: i32 = 0x20;
 /// Flag `recv`/`send`: operasi non-blocking (`MSG_DONTWAIT`).
 pub const MSG_DONTWAIT: i32 = 0x40;
 /// Flag `send`: jangan kirim sinyal `SIGPIPE` saat peer tutup (`MSG_NOSIGNAL`).
 pub const MSG_NOSIGNAL: i32 = 0x4000;
+
+/// Konstanta `shutdown`: tutup baca dan tulis (`SHUT_RDWR`).
+pub const SHUT_RDWR: i32 = 2;
+/// Kode `ioctl`: baca jumlah byte tersedia di antrean baca (`FIONREAD`).
+pub const FIONREAD: usize = 0x541B;
 
 /// Flag `eventfd2`: non-blocking (`EFD_NONBLOCK`).
 pub const EFD_NONBLOCK: i32 = 0x800;
@@ -2088,6 +2097,32 @@ pub fn sys_memfd_create(name_nul: &[u8], flags: u32) -> Result<FileDescriptor, E
     i32::try_from(raw)
         .map(FileDescriptor::from_raw)
         .map_err(|_| Errno::EOVERFLOW)
+}
+
+/// sys_ioctl_fionread - Membaca jumlah byte siap dibaca pada socket/pipe (`FIONREAD`).
+///
+/// # Parameters
+/// - `fd`: File descriptor socket/pipe aktif.
+///
+/// # Returns
+/// `Ok(bytes_available)` atau `Err(Errno)` bila kernel menolak `ioctl`.
+pub fn sys_ioctl_fionread(fd: FileDescriptor) -> Result<u32, Errno> {
+    let mut avail: i32 = 0;
+    // SAFETY: `avail` writable 4 byte sesuai kontrak ABI Linux `FIONREAD`.
+    let ret = unsafe {
+        syscall3(
+            SYS_IOCTL,
+            i32_as_syscall_arg(fd.as_raw()),
+            FIONREAD,
+            core::ptr::from_mut(&mut avail).addr(),
+        )
+    };
+    decode_result(ret)?;
+    if avail <= 0 {
+        Ok(0)
+    } else {
+        u32::try_from(avail).map_err(|_| Errno::EOVERFLOW)
+    }
 }
 
 

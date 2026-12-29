@@ -20,10 +20,11 @@ use crate::ntsync_device::LinuxNtSyncDevice;
 use crate::sync_primitives::FutexLock;
 use crate::syscall::{
     AF_UNIX, EFD_CLOEXEC, EFD_NONBLOCK, Errno, FileDescriptor, MSG_DONTWAIT, MSG_NOSIGNAL,
-    MSG_PEEK, O_CLOEXEC, O_DIRECTORY, O_PATH, POLLERR, POLLHUP, POLLIN, PollFdLayout, SOCK_CLOEXEC,
-    SOCK_SEQPACKET, SOCK_STREAM, sys_accept4, sys_clock_gettime_monotonic_ns, sys_close,
-    sys_eventfd2, sys_getpid, sys_listen, sys_openat, sys_poll, sys_recvfrom, sys_sendto,
-    sys_socket, sys_write,
+    MSG_PEEK, MSG_TRUNC, O_CLOEXEC, O_DIRECTORY, O_PATH, POLLERR, POLLHUP, POLLIN, PollFdLayout,
+    SHUT_RDWR, SOCK_CLOEXEC, SOCK_NONBLOCK, SOCK_SEQPACKET, SOCK_STREAM, sys_accept4,
+    sys_clock_gettime_monotonic_ns, sys_close, sys_eventfd2, sys_fstat_info, sys_getpid,
+    sys_ioctl_fionread, sys_listen, sys_openat, sys_poll, sys_read, sys_recvfrom, sys_sendto,
+    sys_shutdown, sys_socket, sys_write,
 };
 use crate::traced_stub::{StubReturnKind, log_traced_stub_once};
 use crate::win64_api::{
@@ -388,31 +389,50 @@ const ERROR_PIPE_BUSY: u32 = 231;
 const ERROR_PIPE_CONNECTED: u32 = 535;
 const ERROR_OPERATION_ABORTED: u32 = 995;
 const ERROR_IO_PENDING: u32 = 997;
-const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
 const PIPE_TYPE_MESSAGE: u32 = 0x0000_0004;
+
+struct OwnedSocketFd(FileDescriptor);
+
+impl OwnedSocketFd {
+    fn fd(&self) -> FileDescriptor {
+        self.0
+    }
+}
+
+impl Drop for OwnedSocketFd {
+    fn drop(&mut self) {
+        let _ = sys_close(self.0);
+    }
+}
 
 struct NamedPipeRecord {
     id: NamedPipeId,
     listener_fd: Option<FileDescriptor>,
-    connected_fd: FutexLock<Option<FileDescriptor>>,
+    listener_ino: Option<u64>,
+    connected_fd: FutexLock<Option<Arc<OwnedSocketFd>>>,
     cancel_eventfd: FileDescriptor,
     io_done_event: NtSyncObjectId,
     owner_device_fd: i32,
     is_message_mode: bool,
-    is_overlapped: bool,
     pipe_dir_nul: SmallVec<[u8; 256]>,
     pipe_file_nul: SmallVec<[u8; 32]>,
     closed: AtomicBool,
+    active_waiters: AtomicU32,
+    active_accept_thread: FutexLock<Option<u64>>,
 }
 
 impl Drop for NamedPipeRecord {
     fn drop(&mut self) {
-        if let Some(fd) = self.connected_fd.lock().take() {
-            let _ = sys_close(fd);
-        }
+        let _ = self.connected_fd.lock().take();
         if let Some(lfd) = self.listener_fd.take() {
             let _ = sys_close(lfd);
-            let _ = crate::ipc_namespace::unlink_in_dir(&self.pipe_dir_nul, &self.pipe_file_nul);
+            if let Some(ino) = self.listener_ino {
+                let _ = crate::ipc_namespace::unlink_if_inode_matches(
+                    &self.pipe_dir_nul,
+                    &self.pipe_file_nul,
+                    ino,
+                );
+            }
         }
         let _ = sys_close(self.cancel_eventfd);
         if let Ok(raw) = i32::try_from(self.io_done_event.0) {
@@ -421,10 +441,27 @@ impl Drop for NamedPipeRecord {
     }
 }
 
+struct SendOverlappedPtr(*mut OverlappedLayout);
+
+// SAFETY: Pointer `OVERLAPPED` milik pemanggil dijamin tetap hidup hingga `async_accept_worker` selesai
+// (dijamin oleh `release_named_pipe` yang menunggu `active_accept_thread` sebelum kembali).
+unsafe impl Send for SendOverlappedPtr {}
+
 struct PendingAccept {
     pipe: Arc<NamedPipeRecord>,
     h_pipe: u64,
-    overlapped_addr: usize,
+    overlapped: SendOverlappedPtr,
+}
+
+struct WaiterGuard<'a>(&'a NamedPipeRecord);
+
+impl Drop for WaiterGuard<'_> {
+    fn drop(&mut self) {
+        let prev = self.0.active_waiters.fetch_sub(1, Ordering::AcqRel);
+        if prev == 1 && !self.0.closed.load(Ordering::Acquire) {
+            drain_cancel_eventfd(self.0.cancel_eventfd);
+        }
+    }
 }
 
 static NEXT_NAMED_PIPE_ID: AtomicU32 = AtomicU32::new(1);
@@ -511,6 +548,50 @@ fn signal_cancel_eventfd(fd: FileDescriptor) {
     let _ = sys_write(fd, &one);
 }
 
+fn drain_cancel_eventfd(fd: FileDescriptor) {
+    let mut buf = [0u8; 8];
+    loop {
+        match sys_read(fd, &mut buf) {
+            Ok(0) | Err(Errno::EAGAIN) => break,
+            Err(Errno::EINTR) => continue,
+            _ => break,
+        }
+    }
+}
+
+fn try_accept_prequeued(listener_fd: FileDescriptor) -> Option<FileDescriptor> {
+    let mut fds = [PollFdLayout {
+        fd: listener_fd.as_raw(),
+        events: POLLIN,
+        revents: 0,
+    }];
+    if !matches!(sys_poll(&mut fds, 0), Ok(n) if n > 0 && (fds[0].revents & POLLIN) != 0) {
+        return None;
+    }
+    // SAFETY: `poll` melaporkan `POLLIN`, argumen null diizinkan oleh `accept4` Linux.
+    unsafe {
+        sys_accept4(
+            listener_fd,
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            SOCK_CLOEXEC,
+        )
+        .ok()
+    }
+}
+
+fn probe_socket_is_stale(pipes_dir: &[u8], pipe_file: &[u8]) -> bool {
+    let Ok(probe_fd) = sys_socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0) else {
+        return false;
+    };
+    let stale = matches!(
+        crate::ipc_namespace::connect_unix_socket_in_dir(pipes_dir, pipe_file, probe_fd),
+        Err(Errno::ECONNREFUSED)
+    );
+    let _ = sys_close(probe_fd);
+    stale
+}
+
 fn lookup_pipe_by_id(id: NamedPipeId) -> Option<Arc<NamedPipeRecord>> {
     NAMED_PIPES.lock().iter().find(|r| r.id == id).cloned()
 }
@@ -528,6 +609,8 @@ fn wait_and_accept_connection(pipe: &NamedPipeRecord) -> Result<FileDescriptor, 
     let Some(listener_fd) = pipe.listener_fd else {
         return Err(ERROR_OPERATION_ABORTED);
     };
+    pipe.active_waiters.fetch_add(1, Ordering::AcqRel);
+    let _waiter_guard = WaiterGuard(pipe);
     loop {
         if pipe.closed.load(Ordering::Acquire) {
             return Err(ERROR_OPERATION_ABORTED);
@@ -549,6 +632,9 @@ fn wait_and_accept_connection(pipe: &NamedPipeRecord) -> Result<FileDescriptor, 
                 if (fds[1].revents & (POLLIN | POLLERR | POLLHUP)) != 0
                     || pipe.closed.load(Ordering::Acquire)
                 {
+                    if !pipe.closed.load(Ordering::Acquire) {
+                        drain_cancel_eventfd(pipe.cancel_eventfd);
+                    }
                     return Err(ERROR_OPERATION_ABORTED);
                 }
                 if (fds[0].revents & (POLLERR | POLLHUP)) != 0 {
@@ -579,10 +665,10 @@ fn wait_and_accept_connection(pipe: &NamedPipeRecord) -> Result<FileDescriptor, 
 extern "win64" fn async_accept_worker(raw: *mut u8) -> u32 {
     // SAFETY: `raw` dibuat lewat `Box::into_raw(Box::new(PendingAccept { ... }))` di `k32_connect_named_pipe`.
     let pending = unsafe { Box::from_raw(raw.cast::<PendingAccept>()) };
-    let ov_ptr = core::ptr::with_exposed_provenance_mut::<OverlappedLayout>(pending.overlapped_addr);
+    let ov_ptr = pending.overlapped.0;
     match wait_and_accept_connection(&pending.pipe) {
         Ok(client_fd) => {
-            *pending.pipe.connected_fd.lock() = Some(client_fd);
+            *pending.pipe.connected_fd.lock() = Some(Arc::new(OwnedSocketFd(client_fd)));
             if !ov_ptr.is_null() {
                 complete_overlapped_io(pending.h_pipe, ov_ptr, 0);
             }
@@ -599,6 +685,14 @@ extern "win64" fn async_accept_worker(raw: *mut u8) -> u32 {
                 if clean != 0 {
                     let _ = win64_set_event(clean);
                 }
+                if (h_event & 1u64) == 0 {
+                    let ov_addr = u64::try_from(ov_ptr.addr()).unwrap_or(0);
+                    crate::iocp_threadpool_api::notify_iocp_for_overlapped_io(
+                        pending.h_pipe,
+                        0,
+                        ov_addr,
+                    );
+                }
             }
         }
     }
@@ -608,7 +702,7 @@ extern "win64" fn async_accept_worker(raw: *mut u8) -> u32 {
 
 fn create_named_pipe_inner(
     name_opt: Option<&str>,
-    open_mode: u32,
+    _open_mode: u32,
     pipe_mode: u32,
     api_name: &str,
 ) -> u64 {
@@ -617,11 +711,9 @@ fn create_named_pipe_inner(
         trace_named_call("kernel32.dll", api_name, INVALID_HANDLE_VALUE);
         return INVALID_HANDLE_VALUE;
     };
-    let is_message_mode = (pipe_mode & PIPE_TYPE_MESSAGE) != 0;
-    let is_overlapped = (open_mode & FILE_FLAG_OVERLAPPED) != 0;
+    let mut is_message_mode = (pipe_mode & PIPE_TYPE_MESSAGE) != 0;
     let pipes_dir = resolve_pipes_dir_nul();
     let pipe_file = crate::ipc_namespace::format_pipe_filename(name);
-    let _ = crate::ipc_namespace::unlink_in_dir(&pipes_dir, &pipe_file);
 
     let sock_type = if is_message_mode {
         SOCK_SEQPACKET | SOCK_CLOEXEC
@@ -630,31 +722,49 @@ fn create_named_pipe_inner(
     };
     let listener_fd = match sys_socket(AF_UNIX, sock_type, 0) {
         Ok(fd) => fd,
-        Err(_) if is_message_mode => match sys_socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0) {
-            Ok(fd) => fd,
-            Err(_) => {
-                set_last_error_code(Win32Error::ERROR_NOT_ENOUGH_MEMORY.0);
-                trace_named_call("kernel32.dll", api_name, INVALID_HANDLE_VALUE);
-                return INVALID_HANDLE_VALUE;
+        Err(_) if is_message_mode => {
+            is_message_mode = false;
+            match sys_socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0) {
+                Ok(fd) => fd,
+                Err(_) => {
+                    set_last_error_code(Win32Error::ERROR_NOT_ENOUGH_MEMORY.0);
+                    trace_named_call("kernel32.dll", api_name, INVALID_HANDLE_VALUE);
+                    return INVALID_HANDLE_VALUE;
+                }
             }
-        },
+        }
         Err(_) => {
             set_last_error_code(Win32Error::ERROR_NOT_ENOUGH_MEMORY.0);
             trace_named_call("kernel32.dll", api_name, INVALID_HANDLE_VALUE);
             return INVALID_HANDLE_VALUE;
         }
     };
-    if crate::ipc_namespace::bind_unix_socket_in_dir(&pipes_dir, &pipe_file, listener_fd).is_err()
-        || sys_listen(listener_fd, 8).is_err()
-    {
+    let bind_res = crate::ipc_namespace::bind_unix_socket_in_dir(&pipes_dir, &pipe_file, listener_fd);
+    let bound_ok = match bind_res {
+        Ok(()) => true,
+        Err(Errno::EADDRINUSE) => {
+            if probe_socket_is_stale(&pipes_dir, &pipe_file) {
+                let _ = crate::ipc_namespace::unlink_in_dir(&pipes_dir, &pipe_file);
+                crate::ipc_namespace::bind_unix_socket_in_dir(&pipes_dir, &pipe_file, listener_fd)
+                    .is_ok()
+            } else {
+                false
+            }
+        }
+        Err(_) => false,
+    };
+    if !bound_ok || sys_listen(listener_fd, 8).is_err() {
         let _ = sys_close(listener_fd);
         set_last_error_code(ERROR_PIPE_BUSY);
         trace_named_call("kernel32.dll", api_name, INVALID_HANDLE_VALUE);
         return INVALID_HANDLE_VALUE;
     }
+    let listener_ino = sys_fstat_info(listener_fd).ok().map(|st| st.st_ino);
     let Ok(cancel_eventfd) = sys_eventfd2(0, EFD_NONBLOCK | EFD_CLOEXEC) else {
         let _ = sys_close(listener_fd);
-        let _ = crate::ipc_namespace::unlink_in_dir(&pipes_dir, &pipe_file);
+        if let Some(ino) = listener_ino {
+            let _ = crate::ipc_namespace::unlink_if_inode_matches(&pipes_dir, &pipe_file, ino);
+        }
         set_last_error_code(Win32Error::ERROR_NOT_ENOUGH_MEMORY.0);
         trace_named_call("kernel32.dll", api_name, INVALID_HANDLE_VALUE);
         return INVALID_HANDLE_VALUE;
@@ -669,7 +779,9 @@ fn create_named_pipe_inner(
     .flatten() else {
         let _ = sys_close(cancel_eventfd);
         let _ = sys_close(listener_fd);
-        let _ = crate::ipc_namespace::unlink_in_dir(&pipes_dir, &pipe_file);
+        if let Some(ino) = listener_ino {
+            let _ = crate::ipc_namespace::unlink_if_inode_matches(&pipes_dir, &pipe_file, ino);
+        }
         set_last_error_code(Win32Error::ERROR_NOT_ENOUGH_MEMORY.0);
         trace_named_call("kernel32.dll", api_name, INVALID_HANDLE_VALUE);
         return INVALID_HANDLE_VALUE;
@@ -679,15 +791,17 @@ fn create_named_pipe_inner(
     let record = Arc::new(NamedPipeRecord {
         id: pipe_id,
         listener_fd: Some(listener_fd),
+        listener_ino,
         connected_fd: FutexLock::new(None),
         cancel_eventfd,
         io_done_event,
         owner_device_fd,
         is_message_mode,
-        is_overlapped,
         pipe_dir_nul: pipes_dir,
         pipe_file_nul: pipe_file,
         closed: AtomicBool::new(false),
+        active_waiters: AtomicU32::new(0),
+        active_accept_thread: FutexLock::new(None),
     });
     let inserted = with_runtime(|state| state.handles.insert(HandleEntry::NamedPipe(pipe_id)))
         .flatten()
@@ -749,7 +863,7 @@ extern "win64" fn k32_create_named_pipe_w(
 ///
 /// # Context
 /// Dipanggil oleh `win64_create_file_a`/`win64_create_file_w` sebelum translasi huruf drive.
-pub(crate) fn open_named_pipe_client(win_path: &str, overlapped: bool) -> Option<u64> {
+pub(crate) fn open_named_pipe_client(win_path: &str, _overlapped: bool) -> Option<u64> {
     if !is_pipe_path(win_path) {
         return None;
     }
@@ -774,10 +888,9 @@ pub(crate) fn open_named_pipe_client(win_path: &str, overlapped: bool) -> Option
                         stream_fd,
                     ) {
                         let _ = sys_close(stream_fd);
-                        set_last_error_code(if err == Errno::ENOENT {
-                            ERROR_FILE_NOT_FOUND
-                        } else {
-                            ERROR_PIPE_BUSY
+                        set_last_error_code(match err {
+                            Errno::ENOENT | Errno::ECONNREFUSED => ERROR_FILE_NOT_FOUND,
+                            _ => ERROR_PIPE_BUSY,
                         });
                         return Some(INVALID_HANDLE_VALUE);
                     }
@@ -785,10 +898,9 @@ pub(crate) fn open_named_pipe_client(win_path: &str, overlapped: bool) -> Option
                 }
                 Err(err) => {
                     let _ = sys_close(fd);
-                    set_last_error_code(if err == Errno::ENOENT {
-                        ERROR_FILE_NOT_FOUND
-                    } else {
-                        ERROR_PIPE_BUSY
+                    set_last_error_code(match err {
+                        Errno::ENOENT | Errno::ECONNREFUSED => ERROR_FILE_NOT_FOUND,
+                        _ => ERROR_PIPE_BUSY,
                     });
                     return Some(INVALID_HANDLE_VALUE);
                 }
@@ -804,10 +916,9 @@ pub(crate) fn open_named_pipe_client(win_path: &str, overlapped: bool) -> Option
                 crate::ipc_namespace::connect_unix_socket_in_dir(&pipes_dir, &pipe_file, stream_fd)
             {
                 let _ = sys_close(stream_fd);
-                set_last_error_code(if err == Errno::ENOENT {
-                    ERROR_FILE_NOT_FOUND
-                } else {
-                    ERROR_PIPE_BUSY
+                set_last_error_code(match err {
+                    Errno::ENOENT | Errno::ECONNREFUSED => ERROR_FILE_NOT_FOUND,
+                    _ => ERROR_PIPE_BUSY,
                 });
                 return Some(INVALID_HANDLE_VALUE);
             }
@@ -838,15 +949,17 @@ pub(crate) fn open_named_pipe_client(win_path: &str, overlapped: bool) -> Option
     let record = Arc::new(NamedPipeRecord {
         id: pipe_id,
         listener_fd: None,
-        connected_fd: FutexLock::new(Some(sock_fd)),
+        listener_ino: None,
+        connected_fd: FutexLock::new(Some(Arc::new(OwnedSocketFd(sock_fd)))),
         cancel_eventfd,
         io_done_event,
         owner_device_fd,
         is_message_mode,
-        is_overlapped: overlapped,
         pipe_dir_nul: pipes_dir,
         pipe_file_nul: pipe_file,
         closed: AtomicBool::new(false),
+        active_waiters: AtomicU32::new(0),
+        active_accept_thread: FutexLock::new(None),
     });
     let inserted = with_runtime(|state| state.handles.insert(HandleEntry::NamedPipe(pipe_id)))
         .flatten()
@@ -867,7 +980,26 @@ extern "win64" fn k32_connect_named_pipe(h_pipe: u64, lp_overlapped: *mut Overla
         trace_named_call("kernel32.dll", "ConnectNamedPipe", 0);
         return 0;
     };
+    // Bersihkan handle worker accept sebelumnya bila ada.
+    if let Some(prev_th) = pipe.active_accept_thread.lock().take() {
+        let _ = crate::win64_api::win64_wait_for_single_object(prev_th, 1000);
+        let _ = crate::win64_api::win64_close_handle(prev_th);
+    }
     if pipe.connected_fd.lock().is_some() {
+        if !lp_overlapped.is_null() {
+            complete_overlapped_io(h_pipe, lp_overlapped, 0);
+        }
+        set_last_error_code(ERROR_PIPE_CONNECTED);
+        trace_named_call("kernel32.dll", "ConnectNamedPipe", 0);
+        return 0;
+    }
+    if let Some(lfd) = pipe.listener_fd
+        && let Some(client_fd) = try_accept_prequeued(lfd)
+    {
+        *pipe.connected_fd.lock() = Some(Arc::new(OwnedSocketFd(client_fd)));
+        if !lp_overlapped.is_null() {
+            complete_overlapped_io(h_pipe, lp_overlapped, 0);
+        }
         set_last_error_code(ERROR_PIPE_CONNECTED);
         trace_named_call("kernel32.dll", "ConnectNamedPipe", 0);
         return 0;
@@ -882,7 +1014,7 @@ extern "win64" fn k32_connect_named_pipe(h_pipe: u64, lp_overlapped: *mut Overla
         let pending = Box::into_raw(Box::new(PendingAccept {
             pipe: Arc::clone(&pipe),
             h_pipe,
-            overlapped_addr: lp_overlapped.addr(),
+            overlapped: SendOverlappedPtr(lp_overlapped),
         }));
         let th = win64_create_thread(
             core::ptr::null_mut(),
@@ -899,14 +1031,14 @@ extern "win64" fn k32_connect_named_pipe(h_pipe: u64, lp_overlapped: *mut Overla
             set_last_error_code(Win32Error::ERROR_NOT_ENOUGH_MEMORY.0);
             return 0;
         }
-        let _ = crate::win64_api::win64_close_handle(th);
+        *pipe.active_accept_thread.lock() = Some(th);
         set_last_error_code(ERROR_IO_PENDING);
         trace_named_call("kernel32.dll", "ConnectNamedPipe", 0);
         return 0;
     }
     match wait_and_accept_connection(&pipe) {
         Ok(client_fd) => {
-            *pipe.connected_fd.lock() = Some(client_fd);
+            *pipe.connected_fd.lock() = Some(Arc::new(OwnedSocketFd(client_fd)));
             set_last_error_code(Win32Error::ERROR_SUCCESS.0);
             trace_named_call("kernel32.dll", "ConnectNamedPipe", 1);
             1
@@ -948,7 +1080,7 @@ pub(crate) fn read_named_pipe(
         set_last_error_code(Win32Error::ERROR_INVALID_HANDLE.0);
         return 0;
     };
-    let Some(fd) = *pipe.connected_fd.lock() else {
+    let Some(sock) = pipe.connected_fd.lock().clone() else {
         if !read_out.is_null() {
             // SAFETY: Pemanggil menjamin `read_out` writable.
             unsafe { read_out.write(0) };
@@ -956,8 +1088,8 @@ pub(crate) fn read_named_pipe(
         set_last_error_code(ERROR_BROKEN_PIPE);
         return 0;
     };
+    let fd = sock.fd();
     let want = usize::try_from(len).unwrap_or(0);
-    let _keep_alive = pipe.is_message_mode || pipe.is_overlapped;
     loop {
         // SAFETY: Pemanggil menjamin `buf` writable sepanjang `want` byte.
         match unsafe {
@@ -1037,7 +1169,7 @@ pub(crate) fn write_named_pipe(
         set_last_error_code(Win32Error::ERROR_INVALID_HANDLE.0);
         return 0;
     };
-    let Some(fd) = *pipe.connected_fd.lock() else {
+    let Some(sock) = pipe.connected_fd.lock().clone() else {
         if !written_out.is_null() {
             // SAFETY: Pemanggil menjamin `written_out` writable.
             unsafe { written_out.write(0) };
@@ -1045,27 +1177,33 @@ pub(crate) fn write_named_pipe(
         set_last_error_code(ERROR_BROKEN_PIPE);
         return 0;
     };
+    let fd = sock.fd();
     let send_len = usize::try_from(len).unwrap_or(0);
+    let mut total_sent = 0usize;
     loop {
+        let remaining = send_len.saturating_sub(total_sent);
         // SAFETY: Pemanggil menjamin `buf` readable sepanjang `send_len` byte.
         match unsafe {
             sys_sendto(
                 fd,
-                buf,
-                send_len,
+                buf.add(total_sent),
+                remaining,
                 MSG_NOSIGNAL,
                 core::ptr::null(),
                 0,
             )
         } {
             Ok(n) => {
-                let count = u32::try_from(n).unwrap_or(len);
-                if !written_out.is_null() {
-                    // SAFETY: Pemanggil menjamin `written_out` writable.
-                    unsafe { written_out.write(count) };
+                total_sent = total_sent.saturating_add(n);
+                if pipe.is_message_mode || total_sent >= send_len || n == 0 {
+                    let count = u32::try_from(total_sent).unwrap_or(len);
+                    if !written_out.is_null() {
+                        // SAFETY: Pemanggil menjamin `written_out` writable.
+                        unsafe { written_out.write(count) };
+                    }
+                    set_last_error_code(Win32Error::ERROR_SUCCESS.0);
+                    return 1;
                 }
-                set_last_error_code(Win32Error::ERROR_SUCCESS.0);
-                return 1;
             }
             Err(Errno::EINTR) => continue,
             Err(_) => {
@@ -1106,6 +1244,14 @@ pub(crate) fn release_named_pipe(id: NamedPipeId) {
     if let Some(pipe) = removed {
         pipe.closed.store(true, Ordering::Release);
         signal_cancel_eventfd(pipe.cancel_eventfd);
+        if let Some(sock) = pipe.connected_fd.lock().take() {
+            let _ = sys_shutdown(sock.fd(), SHUT_RDWR);
+        }
+        // Tunggu worker `async_accept_worker` selesai menulis `OVERLAPPED` sebelum `CloseHandle` kembali.
+        if let Some(th) = pipe.active_accept_thread.lock().take() {
+            let _ = crate::win64_api::win64_wait_for_single_object(th, 1000);
+            let _ = crate::win64_api::win64_close_handle(th);
+        }
         let _ = LinuxNtSyncDevice::set_event_raw(pipe.io_done_event);
     }
 }
@@ -1188,15 +1334,21 @@ pub(crate) extern "win64" fn k32_peek_named_pipe(
         set_last_error_code(Win32Error::ERROR_INVALID_HANDLE.0);
         return 0;
     };
-    let Some(fd) = *pipe.connected_fd.lock() else {
+    let Some(sock) = pipe.connected_fd.lock().clone() else {
         set_last_error_code(ERROR_BROKEN_PIPE);
         return 0;
     };
+    let fd = sock.fd();
     let mut scratch = [0u8; 4096];
     let (peek_ptr, peek_len) = if !buffer.is_null() && buffer_size > 0 {
         (buffer, usize::try_from(buffer_size).unwrap_or(0))
     } else {
         (scratch.as_mut_ptr(), scratch.len())
+    };
+    let peek_flags = if pipe.is_message_mode {
+        MSG_PEEK | MSG_DONTWAIT | MSG_TRUNC
+    } else {
+        MSG_PEEK | MSG_DONTWAIT
     };
     // SAFETY: `peek_ptr` writable sepanjang `peek_len` byte.
     let res = unsafe {
@@ -1204,7 +1356,7 @@ pub(crate) extern "win64" fn k32_peek_named_pipe(
             fd,
             peek_ptr,
             peek_len,
-            MSG_PEEK | MSG_DONTWAIT,
+            peek_flags,
             core::ptr::null_mut(),
             core::ptr::null_mut(),
         )
@@ -1215,10 +1367,15 @@ pub(crate) extern "win64" fn k32_peek_named_pipe(
             0
         }
         Ok(n) => {
-            let avail = u32::try_from(n).unwrap_or(u32::MAX);
+            let mut avail = u32::try_from(n).unwrap_or(u32::MAX);
+            if !pipe.is_message_mode
+                && let Ok(fionread) = sys_ioctl_fionread(fd)
+            {
+                avail = avail.max(fionread);
+            }
             if !bytes_read.is_null() {
                 let copied = if !buffer.is_null() && buffer_size > 0 {
-                    avail.min(buffer_size)
+                    u32::try_from(n).unwrap_or(buffer_size).min(buffer_size)
                 } else {
                     0
                 };
@@ -1288,9 +1445,15 @@ extern "win64" fn k32_disconnect_named_pipe(h_pipe: u64) -> i32 {
         set_last_error_code(Win32Error::ERROR_INVALID_HANDLE.0);
         return 0;
     };
-    signal_cancel_eventfd(pipe.cancel_eventfd);
-    if let Some(fd) = pipe.connected_fd.lock().take() {
-        let _ = sys_close(fd);
+    if pipe.active_waiters.load(Ordering::Acquire) > 0 {
+        signal_cancel_eventfd(pipe.cancel_eventfd);
+    }
+    if let Some(sock) = pipe.connected_fd.lock().take() {
+        let _ = sys_shutdown(sock.fd(), SHUT_RDWR);
+    }
+    if let Some(th) = pipe.active_accept_thread.lock().take() {
+        let _ = crate::win64_api::win64_wait_for_single_object(th, 1000);
+        let _ = crate::win64_api::win64_close_handle(th);
     }
     let _ = LinuxNtSyncDevice::set_event_raw(pipe.io_done_event);
     1
@@ -2537,6 +2700,290 @@ mod tests {
             let _ = crate::win64_api::win64_close_handle(h_ov_cli);
             let _ = crate::win64_api::win64_close_handle(ev_ov);
             let _ = crate::win64_api::win64_close_handle(h_ov);
+        }
+
+        let mut pipes_dir = root.clone();
+        pipes_dir.extend_from_slice(b"/pipes\0");
+        let mut shm_dir = root.clone();
+        shm_dir.extend_from_slice(b"/shm\0");
+        let mut proc_dir = root.clone();
+        proc_dir.extend_from_slice(b"/proc\0");
+        let mut root_nul = root.clone();
+        root_nul.push(0);
+        let _ = crate::syscall::sys_unlinkat(
+            FileDescriptor::AT_FDCWD,
+            &pipes_dir,
+            crate::syscall::AT_REMOVEDIR,
+        );
+        let _ = crate::syscall::sys_unlinkat(
+            FileDescriptor::AT_FDCWD,
+            &shm_dir,
+            crate::syscall::AT_REMOVEDIR,
+        );
+        let _ = crate::syscall::sys_unlinkat(
+            FileDescriptor::AT_FDCWD,
+            &proc_dir,
+            crate::syscall::AT_REMOVEDIR,
+        );
+        let _ = crate::syscall::sys_unlinkat(
+            FileDescriptor::AT_FDCWD,
+            &root_nul,
+            crate::syscall::AT_REMOVEDIR,
+        );
+        crate::ipc_namespace::set_active_ipc_root(&prev_root);
+    }
+
+    #[test]
+    fn cef_os_wave5b_named_pipe_review_fixes_disconnect_reuse_prequeued_peek_and_write_eof() {
+        let _serial = crate::win64_api::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
+        let mut thread_ctx = match crate::thread_context::ThreadContext::allocate(
+            0x1_4000_0000,
+            0x7FFF_1000,
+            0x7FFF_0000,
+        ) {
+            Ok(c) => c,
+            Err(err) => panic!("ThreadContext failed: {err:?}"),
+        };
+        let self_ptr = core::ptr::from_mut(&mut thread_ctx);
+        thread_ctx.set_host_context_ptr(self_ptr);
+        assert_eq!(thread_ctx.install_gs(), Ok(()));
+
+        let state = crate::win64_api::tests::make_test_state_for_sibling();
+        let lock = crate::sync_primitives::FutexLock::new(state);
+        let _guard = crate::win64_api::ActiveRuntimeGuard::install(&lock);
+
+        let pid = crate::syscall::sys_getpid();
+        let mut root = smallvec::SmallVec::<[u8; 128]>::new();
+        root.extend_from_slice(b"/tmp/win64_pipe_rev_");
+        let mut digits = [0u8; 12];
+        let mut n = pid;
+        let mut pos = 0usize;
+        if n == 0 {
+            digits[0] = b'0';
+            pos = 1;
+        } else {
+            while n > 0 {
+                let d = (n % 10) as u8;
+                digits[pos] = b'0'.saturating_add(d);
+                n /= 10;
+                pos += 1;
+            }
+        }
+        while pos > 0 {
+            pos -= 1;
+            root.push(digits[pos]);
+        }
+        let prev_root = crate::ipc_namespace::active_ipc_root();
+        crate::ipc_namespace::set_active_ipc_root(&root);
+        if let Err(err) = crate::ipc_namespace::ensure_ipc_subdirs(&root) {
+            panic!("ensure_ipc_subdirs failed: {err:?}");
+        }
+
+        let Some(create_a_va) =
+            crate::win64_api::resolve_kernel32_symbol(SymbolLookup::Name("CreateFileA"))
+        else {
+            panic!("missing CreateFileA");
+        };
+        let Some(write_va) =
+            crate::win64_api::resolve_kernel32_symbol(SymbolLookup::Name("WriteFile"))
+        else {
+            panic!("missing WriteFile");
+        };
+        let Some(read_va) =
+            crate::win64_api::resolve_kernel32_symbol(SymbolLookup::Name("ReadFile"))
+        else {
+            panic!("missing ReadFile");
+        };
+        let Some(ev_va) =
+            crate::win64_api::resolve_kernel32_symbol(SymbolLookup::Name("CreateEventA"))
+        else {
+            panic!("missing CreateEventA");
+        };
+
+        // SAFETY: Memanggil fungsi `extern "win64"` yang diresolusi dari tabel kernel32.
+        unsafe {
+            let create_file_a: extern "win64" fn(
+                *const u8,
+                u32,
+                u32,
+                *mut u8,
+                u32,
+                u32,
+                u64,
+            ) -> u64 = core::mem::transmute(core::ptr::with_exposed_provenance::<()>(
+                usize::try_from(create_a_va.as_u64()).unwrap_or(0),
+            ));
+            let write_file: extern "win64" fn(u64, *const u8, u32, *mut u32, *mut u8) -> i32 =
+                core::mem::transmute(core::ptr::with_exposed_provenance::<()>(
+                    usize::try_from(write_va.as_u64()).unwrap_or(0),
+                ));
+            let read_file: extern "win64" fn(u64, *mut u8, u32, *mut u32, *mut u8) -> i32 =
+                core::mem::transmute(core::ptr::with_exposed_provenance::<()>(
+                    usize::try_from(read_va.as_u64()).unwrap_or(0),
+                ));
+            let create_event_a: extern "win64" fn(*mut u8, i32, i32, *const u8) -> u64 =
+                core::mem::transmute(core::ptr::with_exposed_provenance::<()>(
+                    usize::try_from(ev_va.as_u64()).unwrap_or(0),
+                ));
+
+            // 1. DisconnectNamedPipe tidak boleh meracuni cancel_eventfd; ConnectNamedPipe
+            //    berikutnya + pre-queued client wajib mengembalikan ERROR_PIPE_CONNECTED (535).
+            let h_srv = k32_create_named_pipe_a(
+                c"\\\\.\\pipe\\rev-reuse".as_ptr().cast(),
+                3,
+                0,
+                1,
+                8192,
+                8192,
+                0,
+                core::ptr::null(),
+            );
+            assert_ne!(h_srv, INVALID_HANDLE_VALUE);
+            assert_eq!(k32_disconnect_named_pipe(h_srv), 1);
+
+            let h_cli = create_file_a(
+                c"\\\\.\\pipe\\rev-reuse".as_ptr().cast(),
+                0xC000_0000,
+                0,
+                core::ptr::null_mut(),
+                3,
+                0,
+                0,
+            );
+            assert_ne!(h_cli, INVALID_HANDLE_VALUE);
+            assert_eq!(k32_connect_named_pipe(h_srv, core::ptr::null_mut()), 0);
+            assert_eq!(crate::win64_api::win64_get_last_error(), ERROR_PIPE_CONNECTED);
+
+            // 2. PeekNamedPipe dengan payload > 4096 byte dan buffer null tidak boleh terpotong di 4096.
+            let big = alloc::vec![0x5Au8; 5000];
+            let mut written = 0u32;
+            assert_eq!(
+                write_file(h_cli, big.as_ptr(), 5000, &mut written, core::ptr::null_mut()),
+                1
+            );
+            assert_eq!(written, 5000);
+            let mut avail = 0u32;
+            assert_eq!(
+                k32_peek_named_pipe(
+                    h_srv,
+                    core::ptr::null_mut(),
+                    0,
+                    core::ptr::null_mut(),
+                    &mut avail,
+                    core::ptr::null_mut(),
+                ),
+                1
+            );
+            assert_eq!(avail, 5000);
+            let mut recv_buf = alloc::vec![0u8; 5000];
+            let mut nread = 0u32;
+            assert_eq!(
+                read_file(h_srv, recv_buf.as_mut_ptr(), 5000, &mut nread, core::ptr::null_mut()),
+                1
+            );
+            assert_eq!(nread, 5000);
+
+            // 3. WriteFile setelah peer tutup wajib mengembalikan 0 + ERROR_BROKEN_PIPE (tanpa SIGPIPE).
+            assert_eq!(crate::win64_api::win64_close_handle(h_cli), 1);
+            assert_eq!(
+                write_file(h_srv, b"after-eof".as_ptr(), 9, &mut written, core::ptr::null_mut()),
+                0
+            );
+            assert_eq!(crate::win64_api::win64_get_last_error(), ERROR_BROKEN_PIPE);
+
+            // 4. OVERLAPPED ConnectNamedPipe + CloseHandle harus selesai bersih (worker selesai
+            //    menulis STATUS_CANCELLED sebelum CloseHandle kembali) dan recreate nama sama berhasil.
+            assert_eq!(k32_disconnect_named_pipe(h_srv), 1);
+            let ev_ov = create_event_a(core::ptr::null_mut(), 1, 0, core::ptr::null());
+            let mut ov = OverlappedLayout {
+                internal: 0,
+                internal_high: 0,
+                offset_low: 0,
+                offset_high: 0,
+                h_event: ev_ov,
+            };
+            assert_eq!(k32_connect_named_pipe(h_srv, &mut ov), 0);
+            assert_eq!(crate::win64_api::win64_get_last_error(), ERROR_IO_PENDING);
+            assert_eq!(crate::win64_api::win64_close_handle(h_srv), 1);
+            assert_eq!(ov.internal, 0xC000_0120);
+            assert_eq!(crate::win64_api::win64_wait_for_single_object(ev_ov, 100), 0);
+            let _ = crate::win64_api::win64_close_handle(ev_ov);
+
+            let h_srv2 = k32_create_named_pipe_a(
+                c"\\\\.\\pipe\\rev-reuse".as_ptr().cast(),
+                3,
+                0,
+                1,
+                4096,
+                4096,
+                0,
+                core::ptr::null(),
+            );
+            assert_ne!(h_srv2, INVALID_HANDLE_VALUE);
+            let h_cli2 = create_file_a(
+                c"\\\\.\\pipe\\rev-reuse".as_ptr().cast(),
+                0xC000_0000,
+                0,
+                core::ptr::null_mut(),
+                3,
+                0,
+                0,
+            );
+            assert_ne!(h_cli2, INVALID_HANDLE_VALUE);
+            let _ = crate::win64_api::win64_close_handle(h_cli2);
+            let _ = crate::win64_api::win64_close_handle(h_srv2);
+
+            // 5. CreateFile ke pipe yang tidak ada wajib mengembalikan ERROR_FILE_NOT_FOUND (2).
+            assert_eq!(
+                create_file_a(
+                    c"\\\\.\\pipe\\never-created-999".as_ptr().cast(),
+                    0xC000_0000,
+                    0,
+                    core::ptr::null_mut(),
+                    3,
+                    0,
+                    0,
+                ),
+                INVALID_HANDLE_VALUE
+            );
+            assert_eq!(crate::win64_api::win64_get_last_error(), ERROR_FILE_NOT_FOUND);
+
+            // 6. CreateNamedPipe kedua pada nama live tidak boleh menghancurkan listener pertama.
+            let h_live1 = k32_create_named_pipe_a(
+                c"\\\\.\\pipe\\rev-live".as_ptr().cast(),
+                3,
+                0,
+                1,
+                4096,
+                4096,
+                0,
+                core::ptr::null(),
+            );
+            assert_ne!(h_live1, INVALID_HANDLE_VALUE);
+            let h_live2 = k32_create_named_pipe_a(
+                c"\\\\.\\pipe\\rev-live".as_ptr().cast(),
+                3,
+                0,
+                1,
+                4096,
+                4096,
+                0,
+                core::ptr::null(),
+            );
+            assert_eq!(h_live2, INVALID_HANDLE_VALUE);
+            assert_eq!(crate::win64_api::win64_get_last_error(), ERROR_PIPE_BUSY);
+            let h_lcli = create_file_a(
+                c"\\\\.\\pipe\\rev-live".as_ptr().cast(),
+                0xC000_0000,
+                0,
+                core::ptr::null_mut(),
+                3,
+                0,
+                0,
+            );
+            assert_ne!(h_lcli, INVALID_HANDLE_VALUE);
+            let _ = crate::win64_api::win64_close_handle(h_lcli);
+            let _ = crate::win64_api::win64_close_handle(h_live1);
         }
 
         let mut pipes_dir = root.clone();

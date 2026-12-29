@@ -139,6 +139,37 @@ unsafe fn c_str_with_nul<'a>(ptr: *const u8) -> &'a [u8] {
     unsafe { core::slice::from_raw_parts(ptr, len.saturating_add(1)) }
 }
 
+fn quote_windows_arg(arg: &str, force_quote: bool, out: &mut alloc::string::String) {
+    let needs_quote = force_quote || arg.is_empty() || arg.contains([' ', '\t', '"']);
+    if !needs_quote {
+        out.push_str(arg);
+        return;
+    }
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        if ch == '\\' {
+            backslashes += 1;
+        } else if ch == '"' {
+            for _ in 0..(backslashes * 2 + 1) {
+                out.push('\\');
+            }
+            out.push('"');
+            backslashes = 0;
+        } else {
+            for _ in 0..backslashes {
+                out.push('\\');
+            }
+            backslashes = 0;
+            out.push(ch);
+        }
+    }
+    for _ in 0..(backslashes * 2) {
+        out.push('\\');
+    }
+    out.push('"');
+}
+
 fn parent_dir_of(path_nul: &[u8]) -> &[u8] {
     let trimmed = path_nul.strip_suffix(&[0]).unwrap_or(path_nul);
     if let Some(pos) = trimmed.iter().rposition(|byte| *byte == b'/') {
@@ -247,28 +278,28 @@ extern "C" fn runner_main(argc: usize, argv: *const *const u8) -> ! {
             };
             let mut rebuilt_cmdline = alloc::string::String::new();
             let guest_cmdline_opt = if !guest_args.is_empty() {
-                rebuilt_cmdline.push('"');
-                if let Ok(exe_s) = core::str::from_utf8(exe_trimmed) {
-                    rebuilt_cmdline.push_str(exe_s);
-                } else {
-                    rebuilt_cmdline.push_str("app.exe");
-                }
-                rebuilt_cmdline.push('"');
+                let exe_s = core::str::from_utf8(exe_trimmed).unwrap_or("app.exe");
+                quote_windows_arg(exe_s, true, &mut rebuilt_cmdline);
                 for arg_raw in &guest_args {
                     let arg_trim = arg_raw.strip_suffix(&[0]).unwrap_or(arg_raw);
                     if let Ok(arg_s) = core::str::from_utf8(arg_trim) {
                         rebuilt_cmdline.push(' ');
-                        let needs_quote = arg_s.is_empty() || arg_s.contains([' ', '\t']);
-                        if needs_quote {
-                            rebuilt_cmdline.push('"');
-                            rebuilt_cmdline.push_str(arg_s);
-                            rebuilt_cmdline.push('"');
-                        } else {
-                            rebuilt_cmdline.push_str(arg_s);
-                        }
+                        quote_windows_arg(arg_s, false, &mut rebuilt_cmdline);
                     }
                 }
                 Some(rebuilt_cmdline.as_str())
+            } else {
+                None
+            };
+            let mut ipc_root_buf = SmallVec::<[u8; 256]>::new();
+            let ipc_root_opt = if prefix_mode == PrefixMode::ThinPrefix {
+                ipc_root_buf.extend_from_slice(prefix.trim_ascii_end());
+                if let Some(stripped) = ipc_root_buf.strip_suffix(b"/") {
+                    let new_len = stripped.len();
+                    ipc_root_buf.truncate(new_len);
+                }
+                ipc_root_buf.extend_from_slice(b"/.runtime-ipc");
+                Some(ipc_root_buf.as_slice())
             } else {
                 None
             };
@@ -279,7 +310,7 @@ extern "C" fn runner_main(argc: usize, argv: *const *const u8) -> ! {
                 drive_map: drive_map_opt,
                 main_exe_host_path: Some(exe_trimmed),
                 guest_command_line: guest_cmdline_opt,
-                ipc_root_dir: None,
+                ipc_root_dir: ipc_root_opt,
                 ..RunnerOptions::default()
             };
             read_entire_file(path_nul)

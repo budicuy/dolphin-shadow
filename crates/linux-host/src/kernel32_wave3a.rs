@@ -620,6 +620,7 @@ extern "win64" fn k32_load_library_ex_w(name: *const u16, _file: u64, _flags: u3
 }
 
 extern "win64" fn k32_terminate_process(_process: u64, exit_code: u32) -> i32 {
+    crate::ipc_namespace::run_exit_cleanup_hook();
     sys_exit_group(i32::from_ne_bytes(exit_code.to_ne_bytes()));
 }
 
@@ -1501,6 +1502,17 @@ fn resolve_shm_dir_nul() -> SmallVec<[u8; 256]> {
     root
 }
 
+fn wait_for_nonzero_shm_size(fd: FileDescriptor) -> u64 {
+    for _ in 0..50u32 {
+        let cur = sys_fstat_size(fd).unwrap_or(0);
+        if cur > 0 {
+            return cur;
+        }
+        let _ = crate::syscall::sys_poll(&mut [], 1);
+    }
+    0
+}
+
 fn create_file_mapping_inner(
     file_handle: u64,
     size: u64,
@@ -1545,7 +1557,7 @@ fn create_file_mapping_inner(
                 };
                 let _ = sys_close(dir_fd);
                 let eff = if exists {
-                    let cur = sys_fstat_size(fd).unwrap_or(0);
+                    let cur = wait_for_nonzero_shm_size(fd);
                     let chosen = if cur > 0 { cur } else { size };
                     usize::try_from(chosen).unwrap_or(0)
                 } else {
@@ -1718,7 +1730,7 @@ fn open_file_mapping_inner(desired_access: u32, name_utf8: Option<&str>) -> u64 
         }
     };
     let _ = sys_close(dir_fd);
-    let size = usize::try_from(sys_fstat_size(fd).unwrap_or(0)).unwrap_or(0);
+    let size = usize::try_from(wait_for_nonzero_shm_size(fd)).unwrap_or(0);
     if size == 0 {
         let _ = sys_close(fd);
         set_current_last_error(ERROR_FILE_NOT_FOUND);

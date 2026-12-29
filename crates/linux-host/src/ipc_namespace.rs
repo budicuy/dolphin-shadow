@@ -1,17 +1,20 @@
 // Copyright (c) budicuy by dolphin developer 2026
 //! Ruang nama IPC lintas-proses berbasis direktori prefix yang aman terhadap batas `sun_path` Linux.
 
+extern crate alloc;
+
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicUsize, Ordering};
 use smallvec::SmallVec;
 
 use crate::sync_primitives::FutexLock;
 use crate::syscall::{
     AF_UNIX, Errno, FileDescriptor, O_CLOEXEC, O_DIRECTORY, O_PATH, sys_bind, sys_close,
-    sys_connect, sys_mkdirat, sys_openat, sys_unlinkat,
+    sys_connect, sys_fstat_info, sys_mkdirat, sys_openat, sys_unlinkat,
 };
 
 const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0100_0000_01b3;
-const MAX_ACTIVE_ROOT_BYTES: usize = 512;
 const SUN_PATH_MAX_DIRECT_BYTES: usize = 100;
 
 /// SockAddrUn - Layout ABI `struct sockaddr_un` Linux x86-64 (110 byte fixed-width).
@@ -24,15 +27,8 @@ struct SockAddrUn {
 
 const _: () = assert!(core::mem::size_of::<SockAddrUn>() == 110);
 
-struct ActiveIpcRoot {
-    len: usize,
-    bytes: [u8; MAX_ACTIVE_ROOT_BYTES],
-}
-
-static ACTIVE_IPC_ROOT: FutexLock<ActiveIpcRoot> = FutexLock::new(ActiveIpcRoot {
-    len: 0,
-    bytes: [0u8; MAX_ACTIVE_ROOT_BYTES],
-});
+static ACTIVE_IPC_ROOT: FutexLock<Vec<u8>> = FutexLock::new(Vec::new());
+static IPC_EXIT_CLEANUP_FN: AtomicUsize = AtomicUsize::new(0);
 
 fn strip_nul(bytes: &[u8]) -> &[u8] {
     match bytes.last() {
@@ -160,24 +156,41 @@ fn with_unix_sockaddr<R>(
 /// Dipanggil oleh runner saat boot sebelum menjalankan executable guest.
 pub fn set_active_ipc_root(root: &[u8]) {
     let clean = strip_nul(root);
-    let copy_len = clean.len().min(MAX_ACTIVE_ROOT_BYTES);
     let mut guard = ACTIVE_IPC_ROOT.lock();
-    guard.len = copy_len;
-    guard.bytes[..copy_len].copy_from_slice(&clean[..copy_len]);
+    guard.clear();
+    guard.extend_from_slice(clean);
 }
 
 /// active_ipc_root - Mengambil salinan direktori akar namespace IPC aktif.
 ///
 /// # Returns
-/// `SmallVec<[u8; 256]>` tanpa terminator NUL (kosong bila belum disetel).
+/// `SmallVec<[u8; 256]>` tanpa terminator NUL (kosong bila belum disetel; spill ke heap bila >256 byte).
 ///
 /// # Context
 /// Aman dipanggil dari banyak thread karena dilindungi `FutexLock`.
 pub fn active_ipc_root() -> SmallVec<[u8; 256]> {
     let guard = ACTIVE_IPC_ROOT.lock();
     let mut out = SmallVec::new();
-    out.extend_from_slice(&guard.bytes[..guard.len]);
+    out.extend_from_slice(&guard);
     out
+}
+
+/// set_exit_cleanup_hook - Mendaftarkan fungsi pembersihan direktori IPC sementara sebelum `exit_group`.
+///
+/// # Parameters
+/// - `hook`: Fungsi bebas argumen yang dijalankan sekali sebelum proses guest berakhir lewat `ExitProcess`.
+pub fn set_exit_cleanup_hook(hook: fn()) {
+    IPC_EXIT_CLEANUP_FN.store(hook as usize, Ordering::Release);
+}
+
+/// run_exit_cleanup_hook - Menjalankan hook pembersihan IPC sementara jika terdaftar (maksimal sekali).
+pub fn run_exit_cleanup_hook() {
+    let addr = IPC_EXIT_CLEANUP_FN.swap(0, Ordering::AcqRel);
+    if addr != 0 {
+        // SAFETY: `addr` berasal dari pointer fungsi `fn()` valid pada `set_exit_cleanup_hook`.
+        let hook: fn() = unsafe { core::mem::transmute(addr) };
+        hook();
+    }
 }
 
 /// ensure_ipc_subdirs - Membuat direktori akar IPC beserta subdirektori `pipes`, `shm`, dan `proc`.
@@ -371,6 +384,43 @@ pub fn unlink_in_dir(dir_nul: &[u8], file_nul: &[u8]) -> Result<(), Errno> {
     res
 }
 
+/// unlink_if_inode_matches - Menghapus `file_nul` di `dir_nul` hanya jika inode cocok dengan `expected_ino`.
+///
+/// # Parameters
+/// - `dir_nul`: Direktori induk berakhiran NUL.
+/// - `file_nul`: Nama berkas berakhiran NUL.
+/// - `expected_ino`: Nomor inode (`st_ino`) milik socket yang memang dibuat instance ini.
+///
+/// # Returns
+/// `Ok(())` bila file dihapus atau inode sudah berubah (milik instance baru).
+///
+/// # Context
+/// Mencegah delayed `Drop` sebuah pipe server menghapus socket aktif milik instance baru bernama sama.
+pub fn unlink_if_inode_matches(
+    dir_nul: &[u8],
+    file_nul: &[u8],
+    expected_ino: u64,
+) -> Result<(), Errno> {
+    let dir_fd = sys_openat(
+        FileDescriptor::AT_FDCWD,
+        dir_nul,
+        O_DIRECTORY | O_PATH | O_CLOEXEC,
+        0,
+    )?;
+    let match_res = sys_openat(dir_fd, file_nul, O_PATH | O_CLOEXEC, 0).and_then(|entry_fd| {
+        let stat_res = sys_fstat_info(entry_fd);
+        let _ = sys_close(entry_fd);
+        stat_res.map(|st| st.st_ino == expected_ino)
+    });
+    let res = match match_res {
+        Ok(true) => sys_unlinkat(dir_fd, file_nul, 0),
+        Ok(false) | Err(Errno::ENOENT) => Ok(()),
+        Err(err) => Err(err),
+    };
+    let _ = sys_close(dir_fd);
+    res
+}
+
 #[cfg(test)]
 mod tests {
     use smallvec::SmallVec;
@@ -473,5 +523,19 @@ mod tests {
         let _ = sys_unlinkat(FileDescriptor::AT_FDCWD, &shm_dir, AT_REMOVEDIR);
         let _ = sys_unlinkat(FileDescriptor::AT_FDCWD, &proc_dir, AT_REMOVEDIR);
         let _ = sys_unlinkat(FileDescriptor::AT_FDCWD, &root_nul, AT_REMOVEDIR);
+    }
+
+    #[test]
+    fn ipc_namespace_preserves_active_root_longer_than_512_bytes() {
+        let prev = super::active_ipc_root();
+        let mut long_root = SmallVec::<[u8; 256]>::new();
+        long_root.extend_from_slice(b"/tmp/");
+        while long_root.len() < 600 {
+            long_root.push(b'x');
+        }
+        super::set_active_ipc_root(&long_root);
+        let got = super::active_ipc_root();
+        assert_eq!(got.as_slice(), long_root.as_slice());
+        super::set_active_ipc_root(&prev);
     }
 }
