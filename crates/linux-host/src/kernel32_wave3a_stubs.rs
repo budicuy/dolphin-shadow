@@ -284,12 +284,16 @@ extern "win64" fn k32_get_logical_processor_information_ex(
 }
 
 extern "win64" fn k32_get_overlapped_result(
-    _h_file: u64,
+    h_file: u64,
     lp_overlapped: *const crate::win64_api::OverlappedLayout,
     lp_bytes_transferred: *mut u32,
     b_wait: i32,
 ) -> i32 {
     const STATUS_PENDING: u64 = 0x0000_0103;
+    const STATUS_CANCELLED: u64 = 0xC000_0120;
+    const STATUS_PIPE_BROKEN: u64 = 0xC000_014B;
+    const ERROR_BROKEN_PIPE: u32 = 109;
+    const ERROR_OPERATION_ABORTED: u32 = 995;
     const ERROR_IO_INCOMPLETE: u32 = 996;
     const ERROR_GEN_FAILURE: u32 = 31;
     if lp_overlapped.is_null() || lp_bytes_transferred.is_null() {
@@ -298,8 +302,14 @@ extern "win64" fn k32_get_overlapped_result(
     }
     // SAFETY: `lp_overlapped` diverifikasi non-null 32 byte.
     let mut ov = unsafe { lp_overlapped.read_unaligned() };
-    if ov.internal == STATUS_PENDING && b_wait != 0 && ov.h_event != 0 {
-        let _ = crate::win64_api::win64_wait_for_single_object(ov.h_event, u32::MAX);
+    if ov.internal == STATUS_PENDING && b_wait != 0 {
+        let wait_handle = {
+            let clean = ov.h_event & !1u64;
+            if clean != 0 { clean } else { h_file }
+        };
+        if wait_handle != 0 {
+            let _ = crate::win64_api::win64_wait_for_single_object(wait_handle, u32::MAX);
+        }
         // SAFETY: Baca ulang `OVERLAPPED` setelah menunggu event selesai.
         ov = unsafe { lp_overlapped.read_unaligned() };
     }
@@ -308,8 +318,16 @@ extern "win64" fn k32_get_overlapped_result(
         crate::win64_api::trace_named_call("kernel32.dll", "GetOverlappedResult", 0);
         return 0;
     }
-    if (ov.internal & 0xFFFF_FFFF) >= 0x8000_0000 {
-        crate::win64_api::set_current_last_error(ERROR_GEN_FAILURE);
+    let status32 = ov.internal & 0xFFFF_FFFF;
+    if status32 >= 0x8000_0000 {
+        let err = if status32 == STATUS_PIPE_BROKEN {
+            ERROR_BROKEN_PIPE
+        } else if status32 == STATUS_CANCELLED {
+            ERROR_OPERATION_ABORTED
+        } else {
+            ERROR_GEN_FAILURE
+        };
+        crate::win64_api::set_current_last_error(err);
         crate::win64_api::trace_named_call("kernel32.dll", "GetOverlappedResult", 0);
         return 0;
     }
@@ -505,8 +523,18 @@ extern "win64" fn k32_get_thread_description(_thread: u64, desc_out: *mut *mut u
     0 // S_OK
 }
 
+extern "win64" fn k32_cancel_io(h_file: u64) -> i32 {
+    if crate::cef_os_wave5b::cancel_named_pipe_io(h_file, core::ptr::null()).is_some() {
+        crate::win64_api::set_current_last_error(0);
+        crate::win64_api::trace_named_call("kernel32.dll", "CancelIo", 1);
+        return 1;
+    }
+    crate::win64_api::set_current_last_error(0);
+    crate::win64_api::trace_named_call("kernel32.dll", "CancelIo", 1);
+    1
+}
+
 define_traced_stub!(stub_attach_console, "kernel32.dll", "AttachConsole", StubReturnKind::Win32Error(120));
-define_traced_stub!(stub_cancel_io, "kernel32.dll", "CancelIo", StubReturnKind::Win32Error(120));
 define_traced_stub!(stub_close_threadpool, "kernel32.dll", "CloseThreadpool", StubReturnKind::Zero);
 define_traced_stub!(stub_close_threadpool_cleanup_group, "kernel32.dll", "CloseThreadpoolCleanupGroup", StubReturnKind::Zero);
 define_traced_stub!(stub_close_threadpool_cleanup_group_members, "kernel32.dll", "CloseThreadpoolCleanupGroupMembers", StubReturnKind::Zero);
@@ -625,7 +653,7 @@ define_traced_stub!(stub_wow64_enable_wow64_fs_redirection, "kernel32.dll", "Wow
 pub fn resolve_kernel32_wave3a_stub(name: &str) -> Option<VirtualAddress> {
     let addr = match name {
         "AttachConsole" => (stub_attach_console as *const ()).addr(),
-        "CancelIo" => (stub_cancel_io as *const ()).addr(),
+        "CancelIo" => (k32_cancel_io as *const ()).addr(),
         "CloseThreadpool" => (stub_close_threadpool as *const ()).addr(),
         "CloseThreadpoolCleanupGroup" => (stub_close_threadpool_cleanup_group as *const ()).addr(),
         "CloseThreadpoolCleanupGroupMembers" => (stub_close_threadpool_cleanup_group_members as *const ()).addr(),

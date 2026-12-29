@@ -28,8 +28,9 @@ use crate::syscall::{
 };
 use crate::traced_stub::{StubReturnKind, log_traced_stub_once};
 use crate::win64_api::{
-    OverlappedLayout, complete_overlapped_io, set_last_error_code, trace_named_call,
-    win64_create_thread, win64_set_event, win64_virtual_alloc, win64_virtual_free, with_runtime,
+    OverlappedLayout, complete_overlapped_io, complete_overlapped_io_error, set_last_error_code,
+    trace_named_call, win64_create_thread, win64_reset_event, win64_set_event, win64_virtual_alloc,
+    win64_virtual_free, with_runtime,
 };
 
 const ERROR_ACCESS_DENIED: u32 = 5;
@@ -457,6 +458,302 @@ impl Drop for WaiterGuard<'_> {
 
 static NEXT_NAMED_PIPE_ID: AtomicU32 = AtomicU32::new(1);
 static NAMED_PIPES: FutexLock<Vec<Arc<NamedPipeRecord>>> = FutexLock::new(Vec::new());
+
+const STATUS_CANCELLED: u64 = 0xC000_0120;
+const STATUS_PIPE_BROKEN: u64 = 0xC000_014B;
+const ERROR_NOT_FOUND: u32 = 1168;
+
+struct PendingPipeRead {
+    pipe: Arc<NamedPipeRecord>,
+    sock: Arc<OwnedSocketFd>,
+    h_pipe: u64,
+    buf_addr: usize,
+    len: u32,
+    overlapped_addr: usize,
+}
+
+struct PipeReactorHandle {
+    owner_device_fd: i32,
+    wake_fd: FileDescriptor,
+    stop: Arc<AtomicBool>,
+}
+
+struct PipeReactorWorkerArgs {
+    owner_device_fd: i32,
+    wake_fd: FileDescriptor,
+    stop: Arc<AtomicBool>,
+}
+
+struct CompletedPipeRead {
+    h_pipe: u64,
+    overlapped_addr: usize,
+    io_done_event: NtSyncObjectId,
+    result: Result<u32, u64>,
+}
+
+static REACTOR_IO_LOCK: FutexLock<()> = FutexLock::new(());
+static PENDING_PIPE_READS: FutexLock<Vec<PendingPipeRead>> = FutexLock::new(Vec::new());
+static PIPE_REACTORS: FutexLock<Vec<PipeReactorHandle>> = FutexLock::new(Vec::new());
+
+fn wake_pipe_reactor(owner_device_fd: i32) {
+    let wake_fd = {
+        let guard = PIPE_REACTORS.lock();
+        guard
+            .iter()
+            .find(|r| r.owner_device_fd == owner_device_fd && !r.stop.load(Ordering::Acquire))
+            .map(|r| r.wake_fd)
+    };
+    if let Some(fd) = wake_fd {
+        signal_cancel_eventfd(fd);
+    }
+}
+
+fn finish_completed_pipe_reads(completed: &[CompletedPipeRead]) {
+    for item in completed {
+        let ov_ptr = core::ptr::with_exposed_provenance_mut::<OverlappedLayout>(
+            item.overlapped_addr,
+        );
+        match item.result {
+            Ok(bytes) => complete_overlapped_io(item.h_pipe, ov_ptr, bytes),
+            Err(status) => complete_overlapped_io_error(item.h_pipe, ov_ptr, status),
+        }
+        let _ = LinuxNtSyncDevice::set_event_raw(item.io_done_event);
+    }
+}
+
+extern "win64" fn pipe_reactor_worker(raw: *mut u8) -> u32 {
+    // SAFETY: `raw` dialokasikan via `Box::into_raw(Box::new(PipeReactorWorkerArgs { ... }))`.
+    let args = unsafe { Box::from_raw(raw.cast::<PipeReactorWorkerArgs>()) };
+    let mut pollfds: Vec<PollFdLayout> = Vec::new();
+    let mut ready_fds: SmallVec<[i32; 16]> = SmallVec::new();
+    let mut completed: SmallVec<[CompletedPipeRead; 8]> = SmallVec::new();
+
+    while !args.stop.load(Ordering::Acquire) {
+        pollfds.clear();
+        pollfds.push(PollFdLayout {
+            fd: args.wake_fd.as_raw(),
+            events: POLLIN,
+            revents: 0,
+        });
+        {
+            let pending = PENDING_PIPE_READS.lock();
+            for item in pending.iter() {
+                if item.pipe.owner_device_fd == args.owner_device_fd {
+                    pollfds.push(PollFdLayout {
+                        fd: item.sock.fd().as_raw(),
+                        events: POLLIN,
+                        revents: 0,
+                    });
+                }
+            }
+        }
+        match sys_poll(&mut pollfds, -1) {
+            Ok(_) => {}
+            Err(Errno::EINTR) => continue,
+            Err(_) => break,
+        }
+        if (pollfds[0].revents & POLLIN) != 0 {
+            drain_cancel_eventfd(args.wake_fd);
+        }
+        if args.stop.load(Ordering::Acquire) {
+            break;
+        }
+
+        ready_fds.clear();
+        for pfd in pollfds.iter().skip(1) {
+            if (pfd.revents & (POLLIN | POLLERR | POLLHUP)) != 0 {
+                ready_fds.push(pfd.fd);
+            }
+        }
+
+        let _io_guard = REACTOR_IO_LOCK.lock();
+        completed.clear();
+        {
+            let mut pending = PENDING_PIPE_READS.lock();
+            let mut idx = 0usize;
+            while idx < pending.len() {
+                if pending[idx].pipe.owner_device_fd != args.owner_device_fd {
+                    idx = idx.saturating_add(1);
+                    continue;
+                }
+                if pending[idx].pipe.closed.load(Ordering::Acquire) {
+                    let item = pending.swap_remove(idx);
+                    completed.push(CompletedPipeRead {
+                        h_pipe: item.h_pipe,
+                        overlapped_addr: item.overlapped_addr,
+                        io_done_event: item.pipe.io_done_event,
+                        result: Err(STATUS_CANCELLED),
+                    });
+                    continue;
+                }
+                let sock_raw = pending[idx].sock.fd().as_raw();
+                if !ready_fds.contains(&sock_raw) {
+                    idx = idx.saturating_add(1);
+                    continue;
+                }
+                let buf_ptr = core::ptr::with_exposed_provenance_mut::<u8>(pending[idx].buf_addr);
+                let want = usize::try_from(pending[idx].len).unwrap_or(0);
+                // SAFETY: `REACTOR_IO_LOCK` mencegah `CancelIo`/`CloseHandle` membebaskan buffer selama recv non-blocking.
+                match unsafe {
+                    sys_recvfrom(
+                        pending[idx].sock.fd(),
+                        buf_ptr,
+                        want,
+                        MSG_DONTWAIT,
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                    )
+                } {
+                    Ok(0)
+                    | Err(Errno::ECONNRESET)
+                    | Err(Errno::ENOTCONN)
+                    | Err(Errno::EPIPE) => {
+                        let item = pending.swap_remove(idx);
+                        completed.push(CompletedPipeRead {
+                            h_pipe: item.h_pipe,
+                            overlapped_addr: item.overlapped_addr,
+                            io_done_event: item.pipe.io_done_event,
+                            result: Err(STATUS_PIPE_BROKEN),
+                        });
+                    }
+                    Ok(n) => {
+                        let item = pending.swap_remove(idx);
+                        let count = u32::try_from(n).unwrap_or(item.len);
+                        completed.push(CompletedPipeRead {
+                            h_pipe: item.h_pipe,
+                            overlapped_addr: item.overlapped_addr,
+                            io_done_event: item.pipe.io_done_event,
+                            result: Ok(count),
+                        });
+                    }
+                    Err(Errno::EAGAIN) | Err(Errno::EINTR) => {
+                        idx = idx.saturating_add(1);
+                    }
+                    Err(_) => {
+                        let item = pending.swap_remove(idx);
+                        completed.push(CompletedPipeRead {
+                            h_pipe: item.h_pipe,
+                            overlapped_addr: item.overlapped_addr,
+                            io_done_event: item.pipe.io_done_event,
+                            result: Err(STATUS_PIPE_BROKEN),
+                        });
+                    }
+                }
+            }
+        }
+        finish_completed_pipe_reads(&completed);
+    }
+
+    let _ = sys_close(args.wake_fd);
+    0
+}
+
+fn ensure_pipe_reactor_started(owner_device_fd: i32) -> Option<FileDescriptor> {
+    let mut reactors = PIPE_REACTORS.lock();
+    if let Some(existing) = reactors
+        .iter()
+        .find(|r| r.owner_device_fd == owner_device_fd && !r.stop.load(Ordering::Acquire))
+    {
+        return Some(existing.wake_fd);
+    }
+    let wake_fd = sys_eventfd2(0, EFD_NONBLOCK | EFD_CLOEXEC).ok()?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let worker_args = Box::into_raw(Box::new(PipeReactorWorkerArgs {
+        owner_device_fd,
+        wake_fd,
+        stop: Arc::clone(&stop),
+    }));
+    reactors.push(PipeReactorHandle {
+        owner_device_fd,
+        wake_fd,
+        stop: Arc::clone(&stop),
+    });
+    drop(reactors);
+
+    let th = win64_create_thread(
+        core::ptr::null_mut(),
+        0,
+        Some(pipe_reactor_worker),
+        worker_args.cast::<u8>(),
+        0,
+        core::ptr::null_mut(),
+    );
+    if th == 0 {
+        PIPE_REACTORS
+            .lock()
+            .retain(|r| r.wake_fd.as_raw() != wake_fd.as_raw());
+        // SAFETY: Thread gagal dibuat sehingga ownership `worker_args` kembali ke sini.
+        let _ = unsafe { Box::from_raw(worker_args) };
+        let _ = sys_close(wake_fd);
+        return None;
+    }
+    let _ = crate::win64_api::win64_close_handle(th);
+    Some(wake_fd)
+}
+
+/// cancel_named_pipe_io - Membatalkan operasi `ReadFile` `OVERLAPPED` tertunda pada named pipe.
+///
+/// # Parameters
+/// - `h_pipe`: Handle named pipe Win32 target.
+/// - `overlapped_opt`: Jika non-null, hanya membatalkan operasi dengan pointer `OVERLAPPED` yang cocok.
+///
+/// # Returns
+/// `Some(cancelled_count)` jika `h_pipe` adalah named pipe valid, `None` bila bukan.
+pub(crate) fn cancel_named_pipe_io(
+    h_pipe: u64,
+    overlapped_opt: *const OverlappedLayout,
+) -> Option<usize> {
+    let pipe = lookup_pipe_by_handle(h_pipe)?;
+    let target_ov = if overlapped_opt.is_null() {
+        None
+    } else {
+        Some(overlapped_opt.addr())
+    };
+    let _io_guard = REACTOR_IO_LOCK.lock();
+    let mut completed: SmallVec<[CompletedPipeRead; 8]> = SmallVec::new();
+    {
+        let mut pending = PENDING_PIPE_READS.lock();
+        let mut idx = 0usize;
+        while idx < pending.len() {
+            let matches_pipe = pending[idx].h_pipe == h_pipe || pending[idx].pipe.id == pipe.id;
+            let matches_ov = target_ov.is_none_or(|addr| pending[idx].overlapped_addr == addr);
+            if matches_pipe && matches_ov {
+                let item = pending.swap_remove(idx);
+                completed.push(CompletedPipeRead {
+                    h_pipe: item.h_pipe,
+                    overlapped_addr: item.overlapped_addr,
+                    io_done_event: item.pipe.io_done_event,
+                    result: Err(STATUS_CANCELLED),
+                });
+            } else {
+                idx = idx.saturating_add(1);
+            }
+        }
+    }
+    let count = completed.len();
+    finish_completed_pipe_reads(&completed);
+    drop(_io_guard);
+    if count > 0 {
+        wake_pipe_reactor(pipe.owner_device_fd);
+    }
+    Some(count)
+}
+
+extern "win64" fn k32_cancel_io_ex(h_file: u64, lp_overlapped: *const OverlappedLayout) -> i32 {
+    if let Some(cancelled) = cancel_named_pipe_io(h_file, lp_overlapped) {
+        if cancelled > 0 {
+            set_last_error_code(Win32Error::ERROR_SUCCESS.0);
+            trace_named_call("kernel32.dll", "CancelIoEx", 1);
+            return 1;
+        }
+        set_last_error_code(ERROR_NOT_FOUND);
+        trace_named_call("kernel32.dll", "CancelIoEx", 0);
+        return 0;
+    }
+    set_last_error_code(ERROR_NOT_FOUND);
+    trace_named_call("kernel32.dll", "CancelIoEx", 0);
+    0
+}
 
 fn resolve_pipes_dir_nul() -> SmallVec<[u8; 256]> {
     let mut root = crate::ipc_namespace::active_ipc_root();
@@ -1124,24 +1421,29 @@ extern "win64" fn k32_connect_named_pipe(h_pipe: u64, lp_overlapped: *mut Overla
 
 /// read_named_pipe - Membaca data dari `HandleEntry::NamedPipe` berbasis `AF_UNIX`.
 ///
+/// Mendukung baca sinkron (`overlapped.is_null()`) dan asinkron `OVERLAPPED` berbasis
+/// reactor `poll` bersama yang mengirim penyelesaian ke event & IOCP tanpa memblokir IO thread.
+///
 /// # Parameters
+/// - `h_pipe`: Handle Win32 named pipe untuk notifikasi IOCP pada mode `OVERLAPPED`.
 /// - `id`: `NamedPipeId` objek pipe.
 /// - `buf`: Buffer tujuan yang writable sepanjang `len` byte.
 /// - `len`: Kapasitas baca dalam byte.
 /// - `read_out`: Output jumlah byte yang berhasil dibaca.
-/// - `_overlapped`: Metadata `OVERLAPPED` opsional (penyelesaian dilakukan oleh pemanggil).
+/// - `overlapped`: Metadata `OVERLAPPED` opsional (null = sinkron, non-null = asinkron).
 ///
 /// # Returns
-/// `1` bila berhasil membaca, `0` bila error/EOF (`ERROR_BROKEN_PIPE = 109`).
+/// `1` bila berhasil membaca langsung, `0` bila tertunda (`ERROR_IO_PENDING`) atau error/EOF.
 ///
 /// # Context
 /// Dipanggil dari `win64_read_file`.
 pub(crate) fn read_named_pipe(
+    h_pipe: u64,
     id: NamedPipeId,
     buf: *mut u8,
     len: u32,
     read_out: *mut u32,
-    _overlapped: *mut OverlappedLayout,
+    overlapped: *mut OverlappedLayout,
 ) -> i32 {
     let Some(pipe) = lookup_pipe_by_id(id) else {
         if !read_out.is_null() {
@@ -1161,6 +1463,94 @@ pub(crate) fn read_named_pipe(
     };
     let fd = sock.fd();
     let want = usize::try_from(len).unwrap_or(0);
+
+    if !overlapped.is_null() {
+        if pipe.closed.load(Ordering::Acquire) {
+            if !read_out.is_null() {
+                // SAFETY: Pemanggil menjamin `read_out` writable.
+                unsafe { read_out.write(0) };
+            }
+            set_last_error_code(ERROR_BROKEN_PIPE);
+            return 0;
+        }
+        // Coba baca non-blocking terlebih dahulu bila data sudah tersedia di buffer socket.
+        // SAFETY: Pemanggil menjamin `buf` writable sepanjang `want` byte.
+        match unsafe {
+            sys_recvfrom(
+                fd,
+                buf,
+                want,
+                MSG_DONTWAIT,
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+            )
+        } {
+            Ok(0)
+            | Err(Errno::ECONNRESET)
+            | Err(Errno::ENOTCONN)
+            | Err(Errno::EPIPE) => {
+                if !read_out.is_null() {
+                    // SAFETY: Pemanggil menjamin `read_out` writable.
+                    unsafe { read_out.write(0) };
+                }
+                set_last_error_code(ERROR_BROKEN_PIPE);
+                return 0;
+            }
+            Ok(n) => {
+                let count = u32::try_from(n).unwrap_or(len);
+                if !read_out.is_null() {
+                    // SAFETY: Pemanggil menjamin `read_out` writable.
+                    unsafe { read_out.write(count) };
+                }
+                complete_overlapped_io(h_pipe, overlapped, count);
+                let _ = LinuxNtSyncDevice::set_event_raw(pipe.io_done_event);
+                set_last_error_code(Win32Error::ERROR_SUCCESS.0);
+                return 1;
+            }
+            Err(Errno::EAGAIN) | Err(Errno::EINTR) => {
+                // SAFETY: `overlapped` non-null writable 32 byte sesuai kontrak Win32.
+                let h_event = unsafe {
+                    (*overlapped).internal = STATUS_PENDING;
+                    (*overlapped).internal_high = 0;
+                    (*overlapped).h_event
+                };
+                let clean_event = h_event & !1u64;
+                if clean_event != 0 {
+                    let _ = win64_reset_event(clean_event);
+                }
+                let _ = LinuxNtSyncDevice::reset_event_raw(pipe.io_done_event);
+                let owner_dev = pipe.owner_device_fd;
+                let Some(wake_fd) = ensure_pipe_reactor_started(owner_dev) else {
+                    set_last_error_code(Win32Error::ERROR_NOT_ENOUGH_MEMORY.0);
+                    return 0;
+                };
+                PENDING_PIPE_READS.lock().push(PendingPipeRead {
+                    pipe,
+                    sock,
+                    h_pipe,
+                    buf_addr: buf.addr(),
+                    len,
+                    overlapped_addr: overlapped.addr(),
+                });
+                signal_cancel_eventfd(wake_fd);
+                if !read_out.is_null() {
+                    // SAFETY: Pemanggil menjamin `read_out` writable.
+                    unsafe { read_out.write(0) };
+                }
+                set_last_error_code(ERROR_IO_PENDING);
+                return 0;
+            }
+            Err(_) => {
+                if !read_out.is_null() {
+                    // SAFETY: Pemanggil menjamin `read_out` writable.
+                    unsafe { read_out.write(0) };
+                }
+                set_last_error_code(ERROR_BROKEN_PIPE);
+                return 0;
+            }
+        }
+    }
+
     pipe.active_waiters.fetch_add(1, Ordering::AcqRel);
     let _waiter_guard = WaiterGuard(&pipe);
     loop {
@@ -1363,6 +1753,30 @@ pub(crate) fn release_named_pipe(id: NamedPipeId) {
     if let Some(pipe) = removed {
         pipe.closed.store(true, Ordering::Release);
         signal_cancel_eventfd(pipe.cancel_eventfd);
+        // Batalkan & selesaikan seluruh ReadFile OVERLAPPED tertunda sebelum melepas fd.
+        {
+            let _io_guard = REACTOR_IO_LOCK.lock();
+            let mut completed: SmallVec<[CompletedPipeRead; 8]> = SmallVec::new();
+            {
+                let mut pending = PENDING_PIPE_READS.lock();
+                let mut idx = 0usize;
+                while idx < pending.len() {
+                    if pending[idx].pipe.id == pipe.id {
+                        let item = pending.swap_remove(idx);
+                        completed.push(CompletedPipeRead {
+                            h_pipe: item.h_pipe,
+                            overlapped_addr: item.overlapped_addr,
+                            io_done_event: item.pipe.io_done_event,
+                            result: Err(STATUS_CANCELLED),
+                        });
+                    } else {
+                        idx = idx.saturating_add(1);
+                    }
+                }
+            }
+            finish_completed_pipe_reads(&completed);
+        }
+        wake_pipe_reactor(pipe.owner_device_fd);
         // Lepas referensi `Arc<OwnedSocketFd>` lokal tanpa memanggil `shutdown(SHUT_RDWR)`,
         // karena `shutdown()` merusak deskripsi socket kernel milik salinan `dup()` / proses anak.
         let _ = pipe.connected_fd.lock().take();
@@ -1604,10 +2018,33 @@ pub(crate) fn cancel_named_pipes_for_device(device_fd: FileDescriptor) {
         signal_cancel_eventfd(pipe.cancel_eventfd);
         let _ = LinuxNtSyncDevice::set_event_raw(pipe.io_done_event);
     }
+    // Hentikan reactor OVERLAPPED milik runtime ini agar `reap_all()` bersih tanpa hang.
+    {
+        let _io_guard = REACTOR_IO_LOCK.lock();
+        PENDING_PIPE_READS
+            .lock()
+            .retain(|item| item.pipe.owner_device_fd != target_fd);
+    }
+    let stopped_reactors: Vec<PipeReactorHandle> = {
+        let mut reactors = PIPE_REACTORS.lock();
+        let mut out = Vec::new();
+        let mut idx = 0usize;
+        while idx < reactors.len() {
+            if reactors[idx].owner_device_fd == target_fd {
+                out.push(reactors.swap_remove(idx));
+            } else {
+                idx = idx.saturating_add(1);
+            }
+        }
+        out
+    };
+    for reactor in stopped_reactors {
+        reactor.stop.store(true, Ordering::Release);
+        signal_cancel_eventfd(reactor.wake_fd);
+    }
 }
 
 // --- `kernel32.dll` (+78 bernama, +0 ordinal) ---
-define_traced_stub!(os5b_kernel32_001, "kernel32.dll", "CancelIoEx", StubReturnKind::Zero);
 define_traced_stub!(os5b_kernel32_002, "kernel32.dll", "ClearCommError", StubReturnKind::Zero);
 define_traced_stub!(os5b_kernel32_004, "kernel32.dll", "CreateHardLinkW", StubReturnKind::Zero);
 define_traced_stub!(os5b_kernel32_006, "kernel32.dll", "CreateMemoryResourceNotification", StubReturnKind::Zero);
@@ -1836,7 +2273,7 @@ pub fn resolve_kernel32_wave5b_symbol(name: &str) -> Option<VirtualAddress> {
             (k32_app_policy_get_thread_initialization_type as *const ()).addr()
         }
         "AssignProcessToJobObject" => (crate::job_object::k32_assign_process_to_job_object as *const ()).addr(),
-        "CancelIoEx" => (os5b_kernel32_001 as *const ()).addr(),
+        "CancelIoEx" => (k32_cancel_io_ex as *const ()).addr(),
         "CheckRemoteDebuggerPresent" => (k32_check_remote_debugger_present as *const ()).addr(),
         "ClearCommError" => (os5b_kernel32_002 as *const ()).addr(),
         "ConnectNamedPipe" => (k32_connect_named_pipe as *const ()).addr(),
@@ -3449,6 +3886,7 @@ mod tests {
         let mut read_n = 0u32;
         assert_eq!(
             read_named_pipe(
+                0,
                 dup_cli_id,
                 buf.as_mut_ptr(),
                 16,
@@ -3464,5 +3902,184 @@ mod tests {
         release_named_pipe(srv_id);
         let _ = crate::win64_api::win64_close_handle(h_srv);
         let _ = crate::win64_api::win64_close_handle(h_cli);
+    }
+
+    #[test]
+    fn overlapped_named_pipe_read_returns_io_pending_and_notifies_iocp() {
+        let _serial = crate::win64_api::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
+        let mut thread_ctx = match crate::thread_context::ThreadContext::allocate(
+            0x1_4000_0000,
+            0x7FFF_1000,
+            0x7FFF_0000,
+        ) {
+            Ok(c) => c,
+            Err(err) => panic!("ThreadContext failed: {err:?}"),
+        };
+        let self_ptr = core::ptr::from_mut(&mut thread_ctx);
+        thread_ctx.set_host_context_ptr(self_ptr);
+        assert_eq!(thread_ctx.install_gs(), Ok(()));
+
+        let state = crate::win64_api::tests::make_test_state_for_sibling();
+        let lock = crate::sync_primitives::FutexLock::new(state);
+        let _guard = crate::win64_api::ActiveRuntimeGuard::install(&lock);
+
+        let pipe_name = r"\\.\pipe\test_overlapped_iocp_read";
+        let h_srv = create_named_pipe_inner(
+            Some(pipe_name),
+            0x4000_0003, // PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED
+            0,
+            false,
+            "CreateNamedPipeA",
+        );
+        assert_ne!(h_srv, INVALID_HANDLE_VALUE);
+        let Some(h_cli) = open_named_pipe_client_with_inherit(pipe_name, true, false) else {
+            panic!("open_named_pipe_client_with_inherit returned None");
+        };
+        assert_ne!(h_cli, INVALID_HANDLE_VALUE);
+        let _ = k32_connect_named_pipe(h_srv, core::ptr::null_mut());
+
+        // Resolve IOCP & ReadFile via real symbol tables.
+        let iocp_create_addr = crate::iocp_threadpool_api::resolve_kernel32_wave4c_symbol(
+            "CreateIoCompletionPort",
+        )
+        .unwrap_or_else(|| panic!("missing CreateIoCompletionPort"))
+        .as_u64();
+        let iocp_get_addr = crate::iocp_threadpool_api::resolve_kernel32_wave4c_symbol(
+            "GetQueuedCompletionStatus",
+        )
+        .unwrap_or_else(|| panic!("missing GetQueuedCompletionStatus"))
+        .as_u64();
+        let read_file_addr = crate::win64_api::resolve_kernel32_symbol(
+            portable_executable::SymbolLookup::Name("ReadFile"),
+        )
+        .unwrap_or_else(|| panic!("missing ReadFile"))
+        .as_u64();
+        // SAFETY: Alamat fungsi valid dari tabel simbol `kernel32.dll`.
+        let create_iocp: extern "win64" fn(u64, u64, u64, u32) -> u64 = unsafe {
+            core::mem::transmute(core::ptr::with_exposed_provenance::<()>(
+                usize::try_from(iocp_create_addr).unwrap_or(0),
+            ))
+        };
+        // SAFETY: Alamat fungsi valid dari tabel simbol `kernel32.dll`.
+        let get_qcs: extern "win64" fn(u64, *mut u32, *mut u64, *mut u64, u32) -> i32 = unsafe {
+            core::mem::transmute(core::ptr::with_exposed_provenance::<()>(
+                usize::try_from(iocp_get_addr).unwrap_or(0),
+            ))
+        };
+        // SAFETY: Alamat fungsi valid dari tabel simbol `kernel32.dll`.
+        let read_file: extern "win64" fn(u64, *mut u8, u32, *mut u32, *mut u8) -> i32 = unsafe {
+            core::mem::transmute(core::ptr::with_exposed_provenance::<()>(
+                usize::try_from(read_file_addr).unwrap_or(0),
+            ))
+        };
+
+        let h_iocp = create_iocp(INVALID_HANDLE_VALUE, 0, 0, 0);
+        assert_ne!(h_iocp, 0);
+        assert_eq!(create_iocp(h_srv, h_iocp, 0x4242, 0), h_iocp);
+
+        // Thread pengirim tertunda 80 ms agar ReadFile OVERLAPPED yang memblokir gagal cepat (tidak hang).
+        static WRITE_H_CLI: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+        WRITE_H_CLI.store(h_cli, Ordering::Release);
+        extern "win64" fn delayed_writer(_arg: *mut u8) -> u32 {
+            let _ = crate::syscall::sys_poll(&mut [], 80);
+            let hc = WRITE_H_CLI.load(Ordering::Acquire);
+            let cli_id = with_runtime(|rt| match rt.handles.get(Handle(hc)) {
+                Some(HandleEntry::NamedPipe(id)) => Some(id),
+                _ => None,
+            })
+            .flatten();
+            if let Some(id) = cli_id {
+                let payload = b"hello-iocp";
+                let mut written = 0u32;
+                let _ = write_named_pipe(
+                    id,
+                    payload.as_ptr(),
+                    10,
+                    &mut written,
+                    core::ptr::null_mut(),
+                );
+            }
+            0
+        }
+        let writer_th = win64_create_thread(
+            core::ptr::null_mut(),
+            0,
+            Some(delayed_writer),
+            core::ptr::null_mut(),
+            0,
+            core::ptr::null_mut(),
+        );
+        assert_ne!(writer_th, 0);
+
+        let mut buf = [0u8; 32];
+        let mut read_n = 0u32;
+        let mut ov = OverlappedLayout {
+            internal: 0,
+            internal_high: 0,
+            offset_low: 0,
+            offset_high: 0,
+            h_event: 0,
+        };
+        let t0 = crate::syscall::sys_clock_gettime_monotonic_ns().unwrap_or(0);
+        let rc = read_file(
+            h_srv,
+            buf.as_mut_ptr(),
+            32,
+            &mut read_n,
+            core::ptr::addr_of_mut!(ov).cast::<u8>(),
+        );
+        let elapsed_ms = crate::syscall::sys_clock_gettime_monotonic_ns()
+            .unwrap_or(t0)
+            .saturating_sub(t0)
+            / 1_000_000;
+        let err = crate::win64_api::win64_get_last_error();
+
+        assert_eq!(rc, 0, "OVERLAPPED ReadFile on empty pipe must return 0 (pending), not block");
+        assert_eq!(err, ERROR_IO_PENDING, "expected ERROR_IO_PENDING (997)");
+        assert!(elapsed_ms < 60, "OVERLAPPED ReadFile must not block ({elapsed_ms}ms)");
+
+        let mut bytes = 0u32;
+        let mut key = 0u64;
+        let mut ov_out = 0u64;
+        assert_eq!(get_qcs(h_iocp, &mut bytes, &mut key, &mut ov_out, 2000), 1);
+        assert_eq!(bytes, 10);
+        assert_eq!(key, 0x4242);
+        assert_eq!(
+            ov_out,
+            u64::try_from(core::ptr::addr_of!(ov).addr()).unwrap_or(0)
+        );
+        assert_eq!(&buf[..10], b"hello-iocp");
+        assert_eq!(ov.internal, 0);
+        assert_eq!(ov.internal_high, 10);
+
+        // Uji CancelIoEx membatalkan ReadFile OVERLAPPED tertunda secara bersih.
+        let mut buf2 = [0u8; 32];
+        let mut read_n2 = 0u32;
+        let mut ov2 = OverlappedLayout {
+            internal: 0,
+            internal_high: 0,
+            offset_low: 0,
+            offset_high: 0,
+            h_event: 0,
+        };
+        assert_eq!(
+            read_file(
+                h_srv,
+                buf2.as_mut_ptr(),
+                32,
+                &mut read_n2,
+                core::ptr::addr_of_mut!(ov2).cast::<u8>(),
+            ),
+            0
+        );
+        assert_eq!(crate::win64_api::win64_get_last_error(), ERROR_IO_PENDING);
+        assert_eq!(k32_cancel_io_ex(h_srv, &ov2), 1);
+        assert_eq!(ov2.internal, STATUS_CANCELLED);
+
+        let _ = crate::win64_api::win64_wait_for_single_object(writer_th, 2000);
+        let _ = crate::win64_api::win64_close_handle(writer_th);
+        let _ = crate::win64_api::win64_close_handle(h_iocp);
+        let _ = crate::win64_api::win64_close_handle(h_cli);
+        let _ = crate::win64_api::win64_close_handle(h_srv);
     }
 }

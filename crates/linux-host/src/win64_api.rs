@@ -1003,6 +1003,33 @@ pub(crate) fn complete_overlapped_io(
     }
 }
 
+/// complete_overlapped_io_error - Menyelesaikan operasi `OVERLAPPED` dengan kode `NTSTATUS` gagal.
+///
+/// # Parameters
+/// - `handle`: Handle berkas/pipe Win32 yang menyelesaikan operasi.
+/// - `overlapped`: Pointer non-null writable ke `OVERLAPPED` (32 byte).
+/// - `ntstatus`: Kode status NT gagal (mis. `STATUS_PIPE_BROKEN` / `STATUS_CANCELLED`).
+pub(crate) fn complete_overlapped_io_error(
+    handle: u64,
+    overlapped: *mut OverlappedLayout,
+    ntstatus: u64,
+) {
+    // SAFETY: Pemanggil menjamin `overlapped` non-null dan menunjuk `OVERLAPPED` 32 byte writable.
+    let h_event = unsafe {
+        (*overlapped).internal = ntstatus;
+        (*overlapped).internal_high = 0;
+        (*overlapped).h_event
+    };
+    let clean_event = h_event & !1u64;
+    if clean_event != 0 {
+        let _ = win64_set_event(clean_event);
+    }
+    if (h_event & 1u64) == 0 {
+        let ov_addr = u64::try_from(overlapped.addr()).unwrap_or(0);
+        crate::iocp_threadpool_api::notify_iocp_for_overlapped_io(handle, 0, ov_addr);
+    }
+}
+
 fn parse_win32_disposition(value: u32) -> Option<FileCreationDisposition> {
     match value {
         1 => Some(FileCreationDisposition::CreateNew),
@@ -2147,7 +2174,7 @@ pub(crate) extern "win64" fn win64_set_event(handle: u64) -> i32 {
     ok
 }
 
-extern "win64" fn win64_reset_event(handle: u64) -> i32 {
+pub(crate) extern "win64" fn win64_reset_event(handle: u64) -> i32 {
     let Some(object_id) = with_runtime(|state| match state.handles.get(Handle(handle)) {
         Some(HandleEntry::NtSyncEvent(id)) => Some(id),
         _ => None,
@@ -2952,17 +2979,13 @@ extern "win64" fn win64_read_file(
             bytes_read
         };
         let ok = crate::cef_os_wave5b::read_named_pipe(
+            handle,
             id,
             buffer,
             bytes_to_read,
             out_ptr,
             overlapped.cast::<OverlappedLayout>(),
         );
-        if ok == 1 && !overlapped.is_null() {
-            // SAFETY: `out_ptr` baru ditulis oleh `read_named_pipe`.
-            let read_val = unsafe { *out_ptr };
-            complete_overlapped_io(handle, overlapped.cast::<OverlappedLayout>(), read_val);
-        }
         trace_named_call("kernel32.dll", "ReadFile", u64::try_from(ok).unwrap_or(0));
         return ok;
     }
