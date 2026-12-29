@@ -539,6 +539,10 @@ pub enum SymbolId {
     WaveThreeCOrdinal(u16),
     /// Simbol bernama tambahan Milestone 4 Wave 4A (berindeks ke `WAVE_FOUR_A_EXTRA_SYMBOLS`).
     WaveFourA(u16),
+    /// Simbol bernama tambahan Milestone 4 Wave 4C (berindeks ke `WAVE_FOUR_C_EXTRA_SYMBOLS`).
+    WaveFourC(u16),
+    /// Simbol ordinal tambahan Milestone 4 Wave 4C (berindeks ke `WAVE_FOUR_C_ORDINALS`).
+    WaveFourCOrdinal(u16),
 }
 
 /// OrdinalSymbolEntry - Satu entri tabel simbol yang diimpor berdasarkan ordinal 16-bit.
@@ -1393,6 +1397,58 @@ const fn build_wave_four_a_symbols() -> [SymbolEntry; WAVE_FOUR_A_TOTAL_NAMED] {
 pub static WAVE_FOUR_A_SYMBOLS: [SymbolEntry; WAVE_FOUR_A_TOTAL_NAMED] =
     build_wave_four_a_symbols();
 
+const WAVE_FOUR_C_TOTAL_NAMED: usize =
+    WAVE_FOUR_A_TOTAL_NAMED + crate::wave4c_symbols::WAVE_FOUR_C_EXTRA_COUNT;
+const WAVE_FOUR_C_TOTAL_ORDINALS: usize =
+    WAVE_THREE_C_TOTAL_ORDINALS + crate::wave4c_symbols::WAVE_FOUR_C_ORDINAL_COUNT;
+
+const fn build_wave_four_c_symbols() -> [SymbolEntry; WAVE_FOUR_C_TOTAL_NAMED] {
+    let mut out = [SymbolEntry {
+        id: SymbolId::GetStdHandle,
+        library: "kernel32.dll",
+        name: "GetStdHandle",
+    }; WAVE_FOUR_C_TOTAL_NAMED];
+    let mut i = 0usize;
+    while i < WAVE_FOUR_A_TOTAL_NAMED {
+        out[i] = WAVE_FOUR_A_SYMBOLS[i];
+        i += 1;
+    }
+    let mut j = 0usize;
+    while j < crate::wave4c_symbols::WAVE_FOUR_C_EXTRA_SYMBOLS.len() {
+        out[WAVE_FOUR_A_TOTAL_NAMED + j] = crate::wave4c_symbols::WAVE_FOUR_C_EXTRA_SYMBOLS[j];
+        j += 1;
+    }
+    out
+}
+
+const fn build_wave_four_c_ordinals() -> [OrdinalSymbolEntry; WAVE_FOUR_C_TOTAL_ORDINALS] {
+    let mut out = [OrdinalSymbolEntry {
+        id: SymbolId::WaveThreeAOrdinal(0),
+        library: "wldap32.dll",
+        ordinal: 0,
+        canonical_name: "",
+    }; WAVE_FOUR_C_TOTAL_ORDINALS];
+    let mut i = 0usize;
+    while i < WAVE_THREE_C_TOTAL_ORDINALS {
+        out[i] = WAVE_THREE_C_ALL_ORDINALS[i];
+        i += 1;
+    }
+    let mut j = 0usize;
+    while j < crate::wave4c_symbols::WAVE_FOUR_C_ORDINALS.len() {
+        out[WAVE_THREE_C_TOTAL_ORDINALS + j] = crate::wave4c_symbols::WAVE_FOUR_C_ORDINALS[j];
+        j += 1;
+    }
+    out
+}
+
+/// WAVE_FOUR_C_SYMBOLS - Daftar statis seluruh 977 simbol bernama M0–M4 Wave 4C.
+pub static WAVE_FOUR_C_SYMBOLS: [SymbolEntry; WAVE_FOUR_C_TOTAL_NAMED] =
+    build_wave_four_c_symbols();
+
+/// WAVE_FOUR_C_ALL_ORDINALS - Daftar statis seluruh 90 entri ordinal (`wldap32`, `ws2_32`, `oleaut32`, `xinput*`).
+pub static WAVE_FOUR_C_ALL_ORDINALS: [OrdinalSymbolEntry; WAVE_FOUR_C_TOTAL_ORDINALS] =
+    build_wave_four_c_ordinals();
+
 /// SymbolRegistry - Tabel resolusi simbol host dan auditor impor PE32+.
 #[derive(Clone, Copy, Debug)]
 pub struct SymbolRegistry {
@@ -1520,6 +1576,14 @@ impl SymbolRegistry {
         Self {
             entries: &WAVE_FOUR_A_SYMBOLS,
             ordinal_entries: &WAVE_THREE_C_ALL_ORDINALS,
+        }
+    }
+
+    /// wave_four_c - Membuat registri seluruh simbol M0–M4 Wave 4C (977 nama + 90 ordinal).
+    pub fn wave_four_c() -> Self {
+        Self {
+            entries: &WAVE_FOUR_C_SYMBOLS,
+            ordinal_entries: &WAVE_FOUR_C_ALL_ORDINALS,
         }
     }
 
@@ -2074,6 +2138,55 @@ mod tests {
                     "duplicate named symbol {}!{}",
                     entries[i].library,
                     entries[i].name
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn symbol_registry_wave_four_c_resolves_all_977_named_and_90_ordinals_without_duplicates() {
+        let registry = SymbolRegistry::wave_four_c();
+        assert_eq!(registry.entries().len(), 977);
+        assert_eq!(registry.ordinal_entries().len(), 90);
+
+        for (dll, name) in [
+            ("avrt.dll", "AvSetMmThreadCharacteristicsA"),
+            ("psapi.dll", "GetProcessMemoryInfo"),
+            ("rpcrt4.dll", "UuidCreate"),
+            ("propsys.dll", "PropVariantToStringAlloc"),
+            ("mfplat.dll", "MFStartup"),
+            ("bcrypt.dll", "BCryptOpenAlgorithmProvider"),
+            ("winhttp.dll", "WinHttpCrackUrl"),
+            ("advapi32.dll", "EventRegister"),
+            ("kernel32.dll", "CreateIoCompletionPort"),
+        ] {
+            assert!(
+                registry.resolve(dll, name).is_some(),
+                "missing wave 4c symbol {dll}!{name}"
+            );
+        }
+        assert!(registry.resolve_ordinal("wldap32.dll", 143).is_some());
+        assert!(registry.resolve_ordinal("wldap32.dll", 217).is_some());
+
+        let entries = registry.entries();
+        for i in 0..entries.len() {
+            for j in (i + 1)..entries.len() {
+                assert!(
+                    entries[i].library != entries[j].library || entries[i].name != entries[j].name,
+                    "duplicate named symbol {}!{}",
+                    entries[i].library,
+                    entries[j].name
+                );
+            }
+        }
+        let ords = registry.ordinal_entries();
+        for i in 0..ords.len() {
+            for j in (i + 1)..ords.len() {
+                assert!(
+                    ords[i].library != ords[j].library || ords[i].ordinal != ords[j].ordinal,
+                    "duplicate ordinal symbol {}!#{}",
+                    ords[i].library,
+                    ords[i].ordinal
                 );
             }
         }

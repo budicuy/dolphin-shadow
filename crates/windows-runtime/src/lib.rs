@@ -6,9 +6,11 @@
 pub mod cert_pem;
 pub mod compat_config;
 pub mod crt_helpers;
+pub mod crypto_types;
 pub mod device_namespace;
 pub mod diagnostics;
 pub mod handle_table;
+pub mod iocp_types;
 pub mod module_table;
 pub mod net_types;
 pub mod nt_types;
@@ -24,6 +26,7 @@ pub mod wave3a_symbols;
 pub mod wave3b_symbols;
 pub mod wave3c_symbols;
 pub mod wave4a_symbols;
+pub mod wave4c_symbols;
 pub mod window_types;
 pub mod xinput_types;
 
@@ -32,6 +35,13 @@ pub use compat_config::{
     CompatConfigError, CompatOptions, DriverMode, PrefixMode, parse_drive_spec, parse_driver_mode,
 };
 pub use device_namespace::{DeviceId, DeviceNamespace, DeviceRecordView, parse_device_path};
+pub use crypto_types::{
+    BCRYPT_ALG_HANDLE_HMAC_FLAG, BCRYPT_ALG_HANDLE_TAG, BCRYPT_BLOCK_PADDING,
+    BCRYPT_HASH_HANDLE_TAG, BCRYPT_KEY_HANDLE_TAG, BCryptAlgHandle,
+    BCryptAuthCipherModeInfoLayout, BCryptHashHandle, BCryptKeyHandle, CipherChainingMode,
+    CryptoAlgorithm, parse_bcrypt_algorithm, parse_bcrypt_chaining_mode,
+};
+pub use iocp_types::{CompletionPacket, CompletionQueue, IocpId};
 pub use service_table::{
     SERVICE_ACCEPT_STOP, SERVICE_CONTROL_INTERROGATE, SERVICE_CONTROL_STOP,
     SERVICE_KERNEL_DRIVER, SERVICE_NO_CHANGE, SERVICE_RUNNING_VALUE, SERVICE_START_PENDING_VALUE,
@@ -72,8 +82,9 @@ pub use path::{
 };
 pub use symbol_registry::{
     AuditedSymbol, ImportAuditReport, OrdinalSymbolEntry, SymbolEntry, SymbolId, SymbolRegistry,
-    SymbolStatus, WAVE_FOUR_A_SYMBOLS, WAVE_ONE_A_SYMBOLS, WAVE_ONE_B_SYMBOLS, WAVE_ONE_C_SYMBOLS,
-    WAVE_THREE_A_SYMBOLS, WAVE_THREE_C_SYMBOLS, WAVE_TWO_A_SYMBOLS, WAVE_TWO_B_SYMBOLS,
+    SymbolStatus, WAVE_FOUR_A_SYMBOLS, WAVE_FOUR_C_ALL_ORDINALS, WAVE_FOUR_C_SYMBOLS,
+    WAVE_ONE_A_SYMBOLS, WAVE_ONE_B_SYMBOLS, WAVE_ONE_C_SYMBOLS, WAVE_THREE_A_SYMBOLS,
+    WAVE_THREE_C_SYMBOLS, WAVE_TWO_A_SYMBOLS, WAVE_TWO_B_SYMBOLS,
 };
 pub use trace_filter::{LoaderTraceMode, TraceFilter};
 pub use unicode::{utf8_to_utf16le, utf16le_to_utf8};

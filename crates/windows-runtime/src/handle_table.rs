@@ -4,6 +4,7 @@
 use smallvec::SmallVec;
 
 use crate::device_namespace::DeviceId;
+use crate::iocp_types::IocpId;
 use crate::nt_types::{
     FileDescriptorRaw, FileMappingId, FindSearchId, Handle, ProcessObjectId, ThreadObjectId,
 };
@@ -43,6 +44,8 @@ pub enum HandleEntry {
     FileMapping(FileMappingId),
     /// Perangkat virtual `\\.\*` pada `DeviceNamespace`.
     VirtualDevice(DeviceId),
+    /// I/O Completion Port berbasis antrean FIFO + event manual-reset `/dev/ntsync`.
+    IoCompletionPort(IocpId),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -390,5 +393,18 @@ mod tests {
         assert_eq!(table.get(h_proc), None);
         assert_eq!(table.remove(h_find), Some(find_entry));
         assert_eq!(table.remove(h_map), Some(map_entry));
+    }
+
+    #[test]
+    fn handle_table_iocp_entry_insert_get_remove_succeeds() {
+        let mut table = HandleTable::new();
+        let entry = HandleEntry::IoCompletionPort(IocpId(7));
+        let Some(handle) = table.insert(entry) else {
+            panic!("expected iocp handle allocation");
+        };
+        assert_eq!(table.get(handle), Some(entry));
+        assert_eq!(table.remove(handle), Some(entry));
+        assert_eq!(table.get(handle), None);
+        assert_eq!(table.remove(handle), None);
     }
 }
