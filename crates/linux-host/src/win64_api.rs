@@ -1952,17 +1952,31 @@ extern "win64" fn win64_tls_free(index: u32) -> i32 {
     ok
 }
 
-extern "win64" fn win64_create_event_w(
-    _attrs: *mut u8,
+/// security_attributes_inheritable - Membaca `SECURITY_ATTRIBUTES.bInheritHandle` (offset 16 Win64).
+pub(crate) fn security_attributes_inheritable(ptr: *const u8) -> bool {
+    if ptr.is_null() {
+        return false;
+    }
+    // SAFETY: `SECURITY_ATTRIBUTES` Win64 berukuran 24 byte dengan `bInheritHandle` di offset 16.
+    let inherit = unsafe { ptr.byte_add(16).cast::<i32>().read_unaligned() };
+    inherit != 0
+}
+
+pub(crate) extern "win64" fn win64_create_event_w(
+    attrs: *mut u8,
     manual_reset: i32,
     initial_state: i32,
     _name: *const u16,
 ) -> u64 {
+    let inheritable = security_attributes_inheritable(attrs.cast_const());
     let reset_mode = EventResetMode::from_win32_flag(manual_reset);
     let init_state = InitialEventState::from_win32_flag(initial_state);
     let handle = with_runtime(|state| {
         let object_id = state.ntsync.create_event(reset_mode, init_state).ok()?;
-        match state.handles.insert(HandleEntry::NtSyncEvent(object_id)) {
+        match state
+            .handles
+            .insert_with_inherit(HandleEntry::NtSyncEvent(object_id), inheritable)
+        {
             Some(h) => Some(h),
             None => {
                 let _ = state.ntsync.close_object(object_id);
@@ -2728,14 +2742,18 @@ extern "win64" fn win64_multi_byte_to_wide_char(
 fn create_file_common(
     path: &str,
     desired_access: u32,
+    security_attrs: *mut u8,
     creation_disposition: u32,
     flags: u32,
     api_name: &str,
 ) -> u64 {
     const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
-    if let Some(pipe_handle) =
-        crate::cef_os_wave5b::open_named_pipe_client(path, (flags & FILE_FLAG_OVERLAPPED) != 0)
-    {
+    let inheritable = security_attributes_inheritable(security_attrs.cast_const());
+    if let Some(pipe_handle) = crate::cef_os_wave5b::open_named_pipe_client_with_inherit(
+        path,
+        (flags & FILE_FLAG_OVERLAPPED) != 0,
+        inheritable,
+    ) {
         trace_named_call("kernel32.dll", api_name, pipe_handle);
         return pipe_handle;
     }
@@ -2783,7 +2801,7 @@ fn create_file_common(
         };
         let Some(handle) = state
             .handles
-            .insert(HandleEntry::File(FileDescriptorRaw(fd.as_raw())))
+            .insert_with_inherit(HandleEntry::File(FileDescriptorRaw(fd.as_raw())), inheritable)
         else {
             let _ = sys_close(fd);
             return Err(Win32Error::ERROR_NOT_ENOUGH_MEMORY.0);
@@ -2806,7 +2824,7 @@ extern "win64" fn win64_create_file_a(
     file_name: *const u8,
     desired_access: u32,
     _share_mode: u32,
-    _security_attrs: *mut u8,
+    security_attrs: *mut u8,
     creation_disposition: u32,
     flags: u32,
     _template: u64,
@@ -2814,14 +2832,21 @@ extern "win64" fn win64_create_file_a(
     let Some(path) = read_ansi_c_str(file_name) else {
         return Handle::INVALID_HANDLE_VALUE.0;
     };
-    create_file_common(path, desired_access, creation_disposition, flags, "CreateFileA")
+    create_file_common(
+        path,
+        desired_access,
+        security_attrs,
+        creation_disposition,
+        flags,
+        "CreateFileA",
+    )
 }
 
 pub(crate) extern "win64" fn win64_create_file_w(
     file_name: *const u16,
     desired_access: u32,
     _share_mode: u32,
-    _security_attrs: *mut u8,
+    security_attrs: *mut u8,
     creation_disposition: u32,
     flags: u32,
     _template: u64,
@@ -2832,7 +2857,14 @@ pub(crate) extern "win64" fn win64_create_file_w(
     let Ok(path) = core::str::from_utf8(&bytes) else {
         return Handle::INVALID_HANDLE_VALUE.0;
     };
-    create_file_common(path, desired_access, creation_disposition, flags, "CreateFileW")
+    create_file_common(
+        path,
+        desired_access,
+        security_attrs,
+        creation_disposition,
+        flags,
+        "CreateFileW",
+    )
 }
 
 extern "win64" fn win64_read_file(
@@ -3611,16 +3643,20 @@ extern "win64" fn win64_duplicate_handle(
 // --- Wave 1B Handlers: NTSync Lengkap & ANSI ---
 
 extern "win64" fn win64_create_event_a(
-    _attrs: *mut u8,
+    attrs: *mut u8,
     manual_reset: i32,
     initial_state: i32,
     _name: *const u8,
 ) -> u64 {
+    let inheritable = security_attributes_inheritable(attrs.cast_const());
     let reset_mode = EventResetMode::from_win32_flag(manual_reset);
     let init_state = InitialEventState::from_win32_flag(initial_state);
     let handle = with_runtime(|state| {
         let object_id = state.ntsync.create_event(reset_mode, init_state).ok()?;
-        match state.handles.insert(HandleEntry::NtSyncEvent(object_id)) {
+        match state
+            .handles
+            .insert_with_inherit(HandleEntry::NtSyncEvent(object_id), inheritable)
+        {
             Some(h) => Some(h),
             None => {
                 let _ = state.ntsync.close_object(object_id);
@@ -3641,10 +3677,11 @@ extern "win64" fn win64_create_event_a(
 }
 
 extern "win64" fn win64_create_mutex_w(
-    _attrs: *mut u8,
+    attrs: *mut u8,
     initial_owner: i32,
     _name: *const u16,
 ) -> u64 {
+    let inheritable = security_attributes_inheritable(attrs.cast_const());
     let owner = if initial_owner != 0 {
         Some(ThreadId(sys_gettid()))
     } else {
@@ -3652,7 +3689,10 @@ extern "win64" fn win64_create_mutex_w(
     };
     let handle = with_runtime(|state| {
         let object_id = state.ntsync.create_mutex(owner).ok()?;
-        match state.handles.insert(HandleEntry::NtSyncMutex(object_id)) {
+        match state
+            .handles
+            .insert_with_inherit(HandleEntry::NtSyncMutex(object_id), inheritable)
+        {
             Some(h) => Some(h),
             None => {
                 let _ = state.ntsync.close_object(object_id);

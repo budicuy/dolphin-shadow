@@ -704,6 +704,7 @@ fn create_named_pipe_inner(
     name_opt: Option<&str>,
     _open_mode: u32,
     pipe_mode: u32,
+    inheritable: bool,
     api_name: &str,
 ) -> u64 {
     let Some(name) = name_opt.filter(|s| !s.is_empty()) else {
@@ -803,9 +804,13 @@ fn create_named_pipe_inner(
         active_waiters: AtomicU32::new(0),
         active_accept_thread: FutexLock::new(None),
     });
-    let inserted = with_runtime(|state| state.handles.insert(HandleEntry::NamedPipe(pipe_id)))
-        .flatten()
-        .map(|h| h.0);
+    let inserted = with_runtime(|state| {
+        state
+            .handles
+            .insert_with_inherit(HandleEntry::NamedPipe(pipe_id), inheritable)
+    })
+    .flatten()
+    .map(|h| h.0);
     let Some(handle) = inserted else {
         drop(record);
         set_last_error_code(Win32Error::ERROR_NOT_ENOUGH_MEMORY.0);
@@ -826,13 +831,14 @@ extern "win64" fn k32_create_named_pipe_a(
     _out_buf_size: u32,
     _in_buf_size: u32,
     _default_timeout: u32,
-    _sec_attr: *const u8,
+    sec_attr: *const u8,
 ) -> u64 {
     let name_bytes = read_ansi_pipe_name(name);
     let name_str = name_bytes
         .as_deref()
         .and_then(|b| core::str::from_utf8(b).ok());
-    create_named_pipe_inner(name_str, open_mode, pipe_mode, "CreateNamedPipeA")
+    let inheritable = crate::win64_api::security_attributes_inheritable(sec_attr);
+    create_named_pipe_inner(name_str, open_mode, pipe_mode, inheritable, "CreateNamedPipeA")
 }
 
 extern "win64" fn k32_create_named_pipe_w(
@@ -843,27 +849,63 @@ extern "win64" fn k32_create_named_pipe_w(
     _out_buf_size: u32,
     _in_buf_size: u32,
     _default_timeout: u32,
-    _sec_attr: *const u8,
+    sec_attr: *const u8,
 ) -> u64 {
     let name_bytes = read_wide_pipe_name(name);
     let name_str = name_bytes
         .as_deref()
         .and_then(|b| core::str::from_utf8(b).ok());
-    create_named_pipe_inner(name_str, open_mode, pipe_mode, "CreateNamedPipeW")
+    let inheritable = crate::win64_api::security_attributes_inheritable(sec_attr);
+    create_named_pipe_inner(name_str, open_mode, pipe_mode, inheritable, "CreateNamedPipeW")
 }
 
-/// open_named_pipe_client - Membuka sisi client named pipe `\\.\pipe\*` lewat `AF_UNIX`.
-///
-/// # Parameters
-/// - `win_path`: Path Win32 mentah dari `CreateFileA/W`.
-/// - `overlapped`: `true` bila dibuka dengan `FILE_FLAG_OVERLAPPED`.
-///
-/// # Returns
-/// `None` bila `win_path` bukan path pipe; `Some(handle)` atau `Some(INVALID_HANDLE_VALUE)` bila path pipe.
-///
-/// # Context
-/// Dipanggil oleh `win64_create_file_a`/`win64_create_file_w` sebelum translasi huruf drive.
-pub(crate) fn open_named_pipe_client(win_path: &str, _overlapped: bool) -> Option<u64> {
+/// register_inherited_named_pipe - Mendaftarkan fd named pipe yang diwariskan dari induk/SCM_RIGHTS.
+pub(crate) fn register_inherited_named_pipe(
+    fd: FileDescriptor,
+    is_message_mode: bool,
+    owner_device_fd: i32,
+) -> Option<NamedPipeId> {
+    let cancel_eventfd = sys_eventfd2(0, EFD_NONBLOCK | EFD_CLOEXEC).ok()?;
+    let io_done_event = with_runtime(|state| {
+        state
+            .ntsync
+            .create_event(EventResetMode::Manual, InitialEventState::Signaled)
+            .ok()
+    })
+    .flatten()?;
+    let pipe_id = NamedPipeId(NEXT_NAMED_PIPE_ID.fetch_add(1, Ordering::Relaxed).max(1));
+    NAMED_PIPES.lock().push(Arc::new(NamedPipeRecord {
+        id: pipe_id,
+        listener_fd: None,
+        listener_ino: None,
+        connected_fd: FutexLock::new(Some(Arc::new(OwnedSocketFd(fd)))),
+        cancel_eventfd,
+        io_done_event,
+        owner_device_fd,
+        is_message_mode,
+        pipe_dir_nul: SmallVec::new(),
+        pipe_file_nul: SmallVec::new(),
+        closed: AtomicBool::new(false),
+        active_waiters: AtomicU32::new(0),
+        active_accept_thread: FutexLock::new(None),
+    }));
+    Some(pipe_id)
+}
+
+/// named_pipe_export_info - Mengekspor `(dup_fd, is_message_mode)` untuk pewarisan / `SCM_RIGHTS`.
+pub(crate) fn named_pipe_export_info(id: NamedPipeId) -> Option<(FileDescriptor, bool)> {
+    let pipe = lookup_pipe_by_id(id)?;
+    let sock = pipe.connected_fd.lock().clone()?;
+    let dup_fd = crate::syscall::sys_dup(sock.fd()).ok()?;
+    Some((dup_fd, pipe.is_message_mode))
+}
+
+/// open_named_pipe_client_with_inherit - Membuka sisi client named pipe dengan bendera pewarisan.
+pub(crate) fn open_named_pipe_client_with_inherit(
+    win_path: &str,
+    _overlapped: bool,
+    inheritable: bool,
+) -> Option<u64> {
     if !is_pipe_path(win_path) {
         return None;
     }
@@ -961,9 +1003,13 @@ pub(crate) fn open_named_pipe_client(win_path: &str, _overlapped: bool) -> Optio
         active_waiters: AtomicU32::new(0),
         active_accept_thread: FutexLock::new(None),
     });
-    let inserted = with_runtime(|state| state.handles.insert(HandleEntry::NamedPipe(pipe_id)))
-        .flatten()
-        .map(|h| h.0);
+    let inserted = with_runtime(|state| {
+        state
+            .handles
+            .insert_with_inherit(HandleEntry::NamedPipe(pipe_id), inheritable)
+    })
+    .flatten()
+    .map(|h| h.0);
     let Some(handle) = inserted else {
         drop(record);
         set_last_error_code(Win32Error::ERROR_NOT_ENOUGH_MEMORY.0);

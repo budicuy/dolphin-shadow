@@ -96,6 +96,28 @@ pub(crate) fn release_find_or_snap_session(id: u32) {
     }
 }
 
+/// register_inherited_file_mapping - Mendaftarkan fd `FileMapping` hasil pewarisan / `SCM_RIGHTS`.
+pub(crate) fn register_inherited_file_mapping(fd: FileDescriptor, size: usize) -> u32 {
+    let id = NEXT_MAP_ID.fetch_add(1, Ordering::Relaxed).max(1);
+    FILE_MAPPINGS.lock().push(FileMappingRecord {
+        id,
+        fd: Some(fd),
+        size,
+    });
+    id
+}
+
+/// file_mapping_export_info - Mengekspor `(dup_fd, size)` untuk pewarisan / `SCM_RIGHTS`.
+pub(crate) fn file_mapping_export_info(id: u32) -> Option<(FileDescriptor, usize)> {
+    let (fd, size) = {
+        let guard = FILE_MAPPINGS.lock();
+        let rec = guard.iter().find(|r| r.id == id)?;
+        (rec.fd?, rec.size)
+    };
+    let dup_fd = crate::syscall::sys_dup(fd).ok()?;
+    Some((dup_fd, size))
+}
+
 /// release_file_mapping - Menutup fd duplikat dan menghapus metadata `CreateFileMapping*`.
 pub(crate) fn release_file_mapping(id: u32) {
     let removed = {
@@ -1517,6 +1539,7 @@ fn create_file_mapping_inner(
     file_handle: u64,
     size: u64,
     name_utf8: Option<&str>,
+    inheritable: bool,
 ) -> u64 {
     let (fd_opt, effective_size, already_exists) =
         if file_handle == INVALID_HANDLE_VALUE || file_handle == 0 {
@@ -1641,9 +1664,12 @@ fn create_file_mapping_inner(
     let inserted = with_active_runtime(|state| {
         state
             .handles
-            .insert(windows_runtime::handle_table::HandleEntry::FileMapping(
-                windows_runtime::nt_types::FileMappingId(id),
-            ))
+            .insert_with_inherit(
+                windows_runtime::handle_table::HandleEntry::FileMapping(
+                    windows_runtime::nt_types::FileMappingId(id),
+                ),
+                inheritable,
+            )
             .map(|h| h.0)
     })
     .flatten();
@@ -1665,7 +1691,7 @@ fn create_file_mapping_inner(
 
 extern "win64" fn k32_create_file_mapping_w(
     file_handle: u64,
-    _sec: u64,
+    sec: u64,
     _protect: u32,
     max_size_high: u32,
     max_size_low: u32,
@@ -1676,12 +1702,15 @@ extern "win64" fn k32_create_file_mapping_w(
     let name_str = name_bytes
         .as_deref()
         .and_then(|b| core::str::from_utf8(b).ok());
-    create_file_mapping_inner(file_handle, size, name_str)
+    let inheritable = crate::win64_api::security_attributes_inheritable(
+        core::ptr::with_exposed_provenance::<u8>(usize::try_from(sec).unwrap_or(0)),
+    );
+    create_file_mapping_inner(file_handle, size, name_str, inheritable)
 }
 
 extern "win64" fn k32_create_file_mapping_a(
     file_handle: u64,
-    _sec: u64,
+    sec: u64,
     _protect: u32,
     max_size_high: u32,
     max_size_low: u32,
@@ -1692,10 +1721,13 @@ extern "win64" fn k32_create_file_mapping_a(
     let name_str = name_bytes
         .as_deref()
         .and_then(|b| core::str::from_utf8(b).ok());
-    create_file_mapping_inner(file_handle, size, name_str)
+    let inheritable = crate::win64_api::security_attributes_inheritable(
+        core::ptr::with_exposed_provenance::<u8>(usize::try_from(sec).unwrap_or(0)),
+    );
+    create_file_mapping_inner(file_handle, size, name_str, inheritable)
 }
 
-fn open_file_mapping_inner(desired_access: u32, name_utf8: Option<&str>) -> u64 {
+fn open_file_mapping_inner(desired_access: u32, name_utf8: Option<&str>, inheritable: bool) -> u64 {
     const FILE_MAP_COPY: u32 = 0x0001;
     const FILE_MAP_WRITE: u32 = 0x0002;
     const FILE_MAP_ALL_ACCESS: u32 = 0x000F_001F;
@@ -1745,9 +1777,12 @@ fn open_file_mapping_inner(desired_access: u32, name_utf8: Option<&str>) -> u64 
     let inserted = with_active_runtime(|state| {
         state
             .handles
-            .insert(windows_runtime::handle_table::HandleEntry::FileMapping(
-                windows_runtime::nt_types::FileMappingId(id),
-            ))
+            .insert_with_inherit(
+                windows_runtime::handle_table::HandleEntry::FileMapping(
+                    windows_runtime::nt_types::FileMappingId(id),
+                ),
+                inheritable,
+            )
             .map(|h| h.0)
     })
     .flatten();
@@ -1777,14 +1812,14 @@ fn open_file_mapping_inner(desired_access: u32, name_utf8: Option<&str>) -> u64 
 /// Membuka berkas backing `<ipc>/shm/s_<16hex>` dengan hash case-insensitive yang sama dengan `CreateFileMapping*`.
 pub(crate) extern "win64" fn k32_open_file_mapping_w(
     desired_access: u32,
-    _inherit_handle: i32,
+    inherit_handle: i32,
     name: *const u16,
 ) -> u64 {
     let name_bytes = read_wide_string(name);
     let name_str = name_bytes
         .as_deref()
         .and_then(|b| core::str::from_utf8(b).ok());
-    let h = open_file_mapping_inner(desired_access, name_str);
+    let h = open_file_mapping_inner(desired_access, name_str, inherit_handle != 0);
     trace_named_call("kernel32.dll", "OpenFileMappingW", h);
     h
 }
@@ -1793,7 +1828,7 @@ pub(crate) extern "win64" fn k32_open_file_mapping_w(
 ///
 /// # Parameters
 /// - `desired_access`: Bitmask akses `FILE_MAP_*`.
-/// - `_inherit_handle`: Flag pewarisan (ditangani pada Wave B).
+/// - `inherit_handle`: Flag pewarisan (`bInheritHandle`).
 /// - `name`: Nama objek ANSI/UTF-8 berakhiran NUL.
 ///
 /// # Returns
@@ -1803,14 +1838,14 @@ pub(crate) extern "win64" fn k32_open_file_mapping_w(
 /// Membuka berkas backing `<ipc>/shm/s_<16hex>` dengan hash case-insensitive yang sama dengan `CreateFileMapping*`.
 pub(crate) extern "win64" fn k32_open_file_mapping_a(
     desired_access: u32,
-    _inherit_handle: i32,
+    inherit_handle: i32,
     name: *const u8,
 ) -> u64 {
     let name_bytes = read_ansi_string(name);
     let name_str = name_bytes
         .as_deref()
         .and_then(|b| core::str::from_utf8(b).ok());
-    let h = open_file_mapping_inner(desired_access, name_str);
+    let h = open_file_mapping_inner(desired_access, name_str, inherit_handle != 0);
     trace_named_call("kernel32.dll", "OpenFileMappingA", h);
     h
 }
@@ -1899,27 +1934,27 @@ extern "win64" fn k32_unmap_view_of_file(addr: *const u8) -> i32 {
 extern "win64" fn k32_create_pipe(
     read_out: *mut u64,
     write_out: *mut u64,
-    _sec: u64,
+    sec: u64,
     _size: u32,
 ) -> i32 {
     if read_out.is_null() || write_out.is_null() {
         return 0;
     }
+    let inheritable = crate::win64_api::security_attributes_inheritable(
+        core::ptr::with_exposed_provenance::<u8>(usize::try_from(sec).unwrap_or(0)),
+    );
     let Ok((r_fd, w_fd)) = sys_pipe2(O_CLOEXEC) else {
         return 0;
     };
     let handles = with_active_runtime(|state| {
-        let r = state
-            .handles
-            .insert(windows_runtime::handle_table::HandleEntry::File(
-                FileDescriptorRaw(r_fd.as_raw()),
-            ))?;
-        let Some(w) = state
-            .handles
-            .insert(windows_runtime::handle_table::HandleEntry::File(
-                FileDescriptorRaw(w_fd.as_raw()),
-            ))
-        else {
+        let r = state.handles.insert_with_inherit(
+            windows_runtime::handle_table::HandleEntry::File(FileDescriptorRaw(r_fd.as_raw())),
+            inheritable,
+        )?;
+        let Some(w) = state.handles.insert_with_inherit(
+            windows_runtime::handle_table::HandleEntry::File(FileDescriptorRaw(w_fd.as_raw())),
+            inheritable,
+        ) else {
             let _ = state.handles.remove(r);
             return None;
         };
@@ -1943,22 +1978,135 @@ extern "win64" fn k32_create_pipe(
     }
 }
 
+fn export_entry_as_inherited_spec(
+    win32_handle: u64,
+    entry: windows_runtime::handle_table::HandleEntry,
+) -> Option<crate::ipc_handle_passing::InheritedHandleSpec> {
+    use crate::ipc_handle_passing::{InheritedHandleKind, InheritedHandleSpec};
+    use windows_runtime::handle_table::HandleEntry;
+    match entry {
+        HandleEntry::File(raw_fd) => Some(InheritedHandleSpec {
+            win32_handle,
+            kind: InheritedHandleKind::File,
+            fd: FileDescriptor::from_raw(raw_fd.0),
+            meta: 0,
+        }),
+        HandleEntry::NamedPipe(pipe_id) => {
+            let (fd, is_msg) = crate::cef_os_wave5b::named_pipe_export_info(pipe_id)?;
+            Some(InheritedHandleSpec {
+                win32_handle,
+                kind: InheritedHandleKind::NamedPipe,
+                fd,
+                meta: u64::from(is_msg),
+            })
+        }
+        HandleEntry::FileMapping(mid) => {
+            let (fd, size) = file_mapping_export_info(mid.0)?;
+            Some(InheritedHandleSpec {
+                win32_handle,
+                kind: InheritedHandleKind::FileMapping,
+                fd,
+                meta: u64::try_from(size).unwrap_or(0),
+            })
+        }
+        HandleEntry::NtSyncEvent(id) => Some(InheritedHandleSpec {
+            win32_handle,
+            kind: InheritedHandleKind::NtSyncEvent,
+            fd: FileDescriptor::from_raw(i32::try_from(id.0).ok()?),
+            meta: 0,
+        }),
+        HandleEntry::NtSyncMutex(id) => Some(InheritedHandleSpec {
+            win32_handle,
+            kind: InheritedHandleKind::NtSyncMutex,
+            fd: FileDescriptor::from_raw(i32::try_from(id.0).ok()?),
+            meta: 0,
+        }),
+        HandleEntry::NtSyncSemaphore(id) => Some(InheritedHandleSpec {
+            win32_handle,
+            kind: InheritedHandleKind::NtSyncSemaphore,
+            fd: FileDescriptor::from_raw(i32::try_from(id.0).ok()?),
+            meta: 0,
+        }),
+        _ => None,
+    }
+}
+
+/// collect_inheritable_specs - Mengumpulkan `InheritedHandleSpec` untuk `CreateProcessW`.
+pub(crate) fn collect_inheritable_specs(
+    handle_list_filter: Option<&[u64]>,
+) -> SmallVec<[crate::ipc_handle_passing::InheritedHandleSpec; 16]> {
+    let mut raw_entries = SmallVec::<[(Handle, windows_runtime::handle_table::HandleEntry); 32]>::new();
+    with_active_runtime(|state| {
+        if let Some(filter) = handle_list_filter {
+            for &h_val in filter {
+                let h = Handle(h_val);
+                if let Some(entry) = state.handles.get(h) {
+                    raw_entries.push((h, entry));
+                }
+            }
+        } else {
+            raw_entries = state.handles.collect_inheritable();
+        }
+    });
+    let mut specs = SmallVec::new();
+    for (h, entry) in raw_entries {
+        if let Some(spec) = export_entry_as_inherited_spec(h.0, entry) {
+            specs.push(spec);
+        }
+    }
+    specs
+}
+
+fn release_exported_dup_fds(specs: &[crate::ipc_handle_passing::InheritedHandleSpec]) {
+    use crate::ipc_handle_passing::InheritedHandleKind;
+    for spec in specs {
+        if matches!(
+            spec.kind,
+            InheritedHandleKind::NamedPipe | InheritedHandleKind::FileMapping
+        ) {
+            let _ = sys_close(spec.fd);
+        }
+    }
+}
+
 pub(crate) extern "win64" fn k32_create_process_w(
     app_name: *const u16,
     cmd_line: *mut u16,
     _proc_attr: u64,
     _thread_attr: u64,
-    _inherit_handles: i32,
-    _flags: u32,
+    inherit_handles: i32,
+    flags: u32,
     _env: u64,
     current_dir: *const u16,
-    _startup_info: *const StartupInfoWLayout,
+    startup_info: *const StartupInfoWLayout,
     proc_info: *mut ProcessInformationLayout,
 ) -> i32 {
+    const EXTENDED_STARTUPINFO_PRESENT: u32 = 0x0008_0000;
     if proc_info.is_null() {
         set_current_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
+    let handle_list_opt = if (flags & EXTENDED_STARTUPINFO_PRESENT) != 0 && !startup_info.is_null() {
+        // SAFETY: Bila `EXTENDED_STARTUPINFO_PRESENT`, `startup_info` menunjuk `STARTUPINFOEXW` (112 byte)
+        // dengan `lpAttributeList` di offset 104.
+        let attr_list_ptr = unsafe {
+            let base = startup_info.cast::<u8>();
+            let cb = base.cast::<u32>().read_unaligned();
+            if cb >= 112 {
+                base.byte_add(104).cast::<u64>().read_unaligned()
+            } else {
+                0
+            }
+        };
+        crate::os_wave5a::read_handle_list_from_attr_list(attr_list_ptr)
+    } else {
+        None
+    };
+    let inherited_specs = if inherit_handles != 0 {
+        collect_inheritable_specs(handle_list_opt.as_deref())
+    } else {
+        SmallVec::new()
+    };
     let target_wide = if !app_name.is_null() {
         read_wide_string(app_name)
     } else {
@@ -2001,6 +2149,8 @@ pub(crate) extern "win64" fn k32_create_process_w(
             executable_host_path: host_exe_trimmed,
             command_line_utf8: cmd_str,
             current_dir_host_path: cur_dir_slice,
+            ntsync_device_fd: Some(state.ntsync.device_fd()),
+            inherited_handles: &inherited_specs,
         };
         let (proc_id, pid) = state.process_manager.spawn_child_with_refs(&mut state.ntsync, &req, 2)?;
         let Some(h_proc) = state
@@ -2022,6 +2172,7 @@ pub(crate) extern "win64" fn k32_create_process_w(
         };
         Ok((h_proc.0, h_thread.0, pid))
     });
+    release_exported_dup_fds(&inherited_specs);
     match spawn_res {
         Some(Ok((proc_handle, thread_handle, pid))) => {
             // SAFETY: `proc_info` non-null writable 24 byte.
@@ -2927,8 +3078,24 @@ extern "win64" fn k32_flush_instruction_cache(_proc: u64, _base: u64, _size: u64
     1
 }
 
-extern "win64" fn k32_set_handle_information(_h: u64, _mask: u32, _flags: u32) -> i32 {
-    1
+extern "win64" fn k32_set_handle_information(h: u64, mask: u32, flags: u32) -> i32 {
+    const HANDLE_FLAG_INHERIT: u32 = 1;
+    let ok = with_active_runtime(|state| {
+        if (mask & HANDLE_FLAG_INHERIT) != 0 {
+            state
+                .handles
+                .set_inheritable(Handle(h), (flags & HANDLE_FLAG_INHERIT) != 0)
+        } else {
+            state.handles.get(Handle(h)).is_some()
+        }
+    })
+    .unwrap_or(false);
+    if ok {
+        1
+    } else {
+        set_current_last_error(ERROR_INVALID_HANDLE);
+        0
+    }
 }
 
 extern "win64" fn k32_set_console_ctrl_handler(_handler: u64, _add: i32) -> i32 {
@@ -4086,5 +4253,58 @@ mod tests {
         let _ = sys_unlinkat(FileDescriptor::AT_FDCWD, &proc_dir, AT_REMOVEDIR);
         let _ = sys_unlinkat(FileDescriptor::AT_FDCWD, &root_nul, AT_REMOVEDIR);
         crate::ipc_namespace::set_active_ipc_root(&prev_root);
+    }
+
+    #[test]
+    fn kernel32_set_handle_information_and_create_process_handle_list_collects_exact_specs() {
+        let _serial = crate::win64_api::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
+        let state = crate::win64_api::tests::make_test_state_for_sibling();
+        let lock = crate::sync_primitives::FutexLock::new(state);
+        let _guard = crate::win64_api::ActiveRuntimeGuard::install(&lock);
+
+        #[repr(C)]
+        struct SecAttr {
+            len: u32,
+            pad: u32,
+            sec_desc: u64,
+            inherit: i32,
+            pad2: i32,
+        }
+        let sa_inh = SecAttr {
+            len: 24,
+            pad: 0,
+            sec_desc: 0,
+            inherit: 1,
+            pad2: 0,
+        };
+        let sa_ptr = core::ptr::from_ref(&sa_inh).cast::<u8>().cast_mut();
+        let h_ev1 = crate::win64_api::win64_create_event_w(sa_ptr, 1, 0, core::ptr::null());
+        let h_ev2 =
+            crate::win64_api::win64_create_event_w(core::ptr::null_mut(), 1, 0, core::ptr::null());
+        let h_shm = k32_create_file_mapping_w(
+            INVALID_HANDLE_VALUE,
+            0,
+            0x04,
+            0,
+            4096,
+            core::ptr::null(),
+        );
+        assert_ne!(h_ev1, 0);
+        assert_ne!(h_ev2, 0);
+        assert_ne!(h_shm, 0);
+        assert_eq!(k32_set_handle_information(h_shm, 1, 1), 1);
+
+        let all_specs = collect_inheritable_specs(None);
+        assert!(all_specs.iter().any(|s| s.win32_handle == h_ev1));
+        assert!(all_specs.iter().any(|s| s.win32_handle == h_shm));
+        assert!(!all_specs.iter().any(|s| s.win32_handle == h_ev2));
+
+        let filtered = collect_inheritable_specs(Some(&[h_ev1]));
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].win32_handle, h_ev1);
+
+        let _ = crate::win64_api::win64_close_handle(h_shm);
+        let _ = crate::win64_api::win64_close_handle(h_ev2);
+        let _ = crate::win64_api::win64_close_handle(h_ev1);
     }
 }

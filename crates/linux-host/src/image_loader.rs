@@ -97,6 +97,10 @@ pub struct RunnerOptions<'a> {
     pub guest_command_line: Option<&'a str>,
     /// Direktori akar namespace IPC lintas-proses (`.runtime-ipc` atau direktori sementara `FlatLegacy`).
     pub ipc_root_dir: Option<&'a [u8]>,
+    /// File descriptor `/dev/ntsync` yang diwariskan dari proses induk (`WIN64_NTSYNC_DEVICE_FD`).
+    pub inherited_ntsync_fd: Option<FileDescriptor>,
+    /// Daftar handle yang diwariskan lintas `exec` (`WIN64_INHERITED_HANDLES`).
+    pub inherited_handles: &'a [crate::ipc_handle_passing::InheritedHandleSpec],
 }
 
 impl Default for RunnerOptions<'_> {
@@ -115,6 +119,8 @@ impl Default for RunnerOptions<'_> {
             main_exe_host_path: None,
             guest_command_line: None,
             ipc_root_dir: None,
+            inherited_ntsync_fd: None,
+            inherited_handles: &[],
         }
     }
 }
@@ -272,7 +278,10 @@ pub fn load_and_run_executable_with_options(
     options: RunnerOptions<'_>,
 ) -> Result<i32, HostError> {
     let _ = install_crash_handlers();
-    let ntsync = LinuxNtSyncDevice::open()?;
+    let ntsync = match options.inherited_ntsync_fd {
+        Some(fd) => LinuxNtSyncDevice::from_inherited_fd(fd),
+        None => LinuxNtSyncDevice::open()?,
+    };
     let common_trap = common_trap_stub_address();
     let trap_table = TrapTable::build(SmallVec::new(), common_trap)?;
 
@@ -658,6 +667,47 @@ pub fn load_and_run_executable_with_options(
     state.process_manager.set_spawner(options.process_spawner);
     let runtime_lock = FutexLock::new(state);
     let _runtime_guard = ActiveRuntimeGuard::install(&runtime_lock);
+
+    for spec in options.inherited_handles {
+        use crate::ipc_handle_passing::InheritedHandleKind;
+        use windows_runtime::handle_table::HandleEntry;
+        use windows_runtime::nt_types::{FileDescriptorRaw, FileMappingId, Handle};
+        use windows_runtime::ntsync::NtSyncObjectId;
+        let entry = match spec.kind {
+            InheritedHandleKind::File => {
+                Some(HandleEntry::File(FileDescriptorRaw(spec.fd.as_raw())))
+            }
+            InheritedHandleKind::FileMapping => {
+                let sz = usize::try_from(spec.meta).unwrap_or(0);
+                let mid = crate::kernel32_wave3a::register_inherited_file_mapping(spec.fd, sz);
+                Some(HandleEntry::FileMapping(FileMappingId(mid)))
+            }
+            InheritedHandleKind::NamedPipe => {
+                let dev_fd = runtime_lock.lock().ntsync.device_fd().as_raw();
+                crate::cef_os_wave5b::register_inherited_named_pipe(
+                    spec.fd,
+                    spec.meta != 0,
+                    dev_fd,
+                )
+                .map(HandleEntry::NamedPipe)
+            }
+            InheritedHandleKind::NtSyncEvent => u32::try_from(spec.fd.as_raw())
+                .ok()
+                .map(|r| HandleEntry::NtSyncEvent(NtSyncObjectId(r))),
+            InheritedHandleKind::NtSyncMutex => u32::try_from(spec.fd.as_raw())
+                .ok()
+                .map(|r| HandleEntry::NtSyncMutex(NtSyncObjectId(r))),
+            InheritedHandleKind::NtSyncSemaphore => u32::try_from(spec.fd.as_raw())
+                .ok()
+                .map(|r| HandleEntry::NtSyncSemaphore(NtSyncObjectId(r))),
+        };
+        if let Some(ent) = entry {
+            let _ = runtime_lock
+                .lock()
+                .handles
+                .insert_at(Handle(spec.win32_handle), ent, true);
+        }
+    }
 
     let (main_handle, entry_va, pending_callbacks) = {
         let mut guard = runtime_lock.lock();

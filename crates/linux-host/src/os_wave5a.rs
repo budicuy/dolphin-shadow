@@ -274,16 +274,145 @@ extern "win64" fn k32_set_console_title_a(_title: *const u8) -> i32 {
     1
 }
 extern "win64" fn k32_wait_for_threadpool_work_callbacks(_wk: u64, _cancel: i32) {}
-extern "win64" fn k32_delete_proc_thread_attribute_list(_list: u64) {}
+/// Nilai konstanta Win32 `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`.
+pub(crate) const PROC_THREAD_ATTRIBUTE_HANDLE_LIST: u64 = 0x0002_0002;
+const PROC_ATTR_MAGIC: u32 = 0x5054_414C;
+const ERROR_INVALID_PARAMETER: u32 = 87;
+const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+use crate::win64_api::set_last_error_code;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ProcThreadAttrListHeader {
+    magic: u32,
+    max_entries: u32,
+    handle_list_ptr: u64,
+    handle_list_bytes: u64,
+}
+
+const _: () = assert!(core::mem::size_of::<ProcThreadAttrListHeader>() == 24);
+
+extern "win64" fn k32_initialize_proc_thread_attribute_list(
+    list: *mut u8,
+    attr_count: u32,
+    flags: u32,
+    size_out: *mut u64,
+) -> i32 {
+    if flags != 0 || size_out.is_null() {
+        set_last_error_code(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let required = u64::try_from(core::mem::size_of::<ProcThreadAttrListHeader>()).unwrap_or(24);
+    // SAFETY: `size_out` sudah diverifikasi non-null writable 8 byte.
+    let provided = unsafe { size_out.read() };
+    // SAFETY: Menulis ukuran wajib ke `size_out` sesuai kontrak Win32.
+    unsafe { size_out.write(required) };
+    if list.is_null() || provided < required {
+        set_last_error_code(ERROR_INSUFFICIENT_BUFFER);
+        return 0;
+    }
+    let header = ProcThreadAttrListHeader {
+        magic: PROC_ATTR_MAGIC,
+        max_entries: attr_count,
+        handle_list_ptr: 0,
+        handle_list_bytes: 0,
+    };
+    // SAFETY: `list` non-null dan memiliki kapasitas minimal `required` (24 byte).
+    unsafe { list.cast::<ProcThreadAttrListHeader>().write_unaligned(header) };
+    1
+}
+
+extern "win64" fn k32_update_proc_thread_attribute(
+    list: *mut u8,
+    flags: u32,
+    attribute: u64,
+    value: *const u8,
+    size: u64,
+    _prev_value: *mut u8,
+    _return_size: *mut u64,
+) -> i32 {
+    if list.is_null() || flags != 0 {
+        set_last_error_code(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    // SAFETY: Pemanggil menyerahkan buffer hasil `InitializeProcThreadAttributeList`.
+    let mut header = unsafe { list.cast::<ProcThreadAttrListHeader>().read_unaligned() };
+    if header.magic != PROC_ATTR_MAGIC {
+        set_last_error_code(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    if attribute == PROC_THREAD_ATTRIBUTE_HANDLE_LIST {
+        if value.is_null() || (size % 8) != 0 {
+            set_last_error_code(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        header.handle_list_ptr = u64::try_from(value.addr()).unwrap_or(0);
+        header.handle_list_bytes = size;
+        // SAFETY: `list` writable minimal 24 byte.
+        unsafe { list.cast::<ProcThreadAttrListHeader>().write_unaligned(header) };
+        return 1;
+    }
+    1
+}
+
+extern "win64" fn k32_delete_proc_thread_attribute_list(list: u64) {
+    if list == 0 {
+        return;
+    }
+    let Ok(addr) = usize::try_from(list) else {
+        return;
+    };
+    let ptr = core::ptr::with_exposed_provenance_mut::<ProcThreadAttrListHeader>(addr);
+    // SAFETY: `ptr` berasal dari `InitializeProcThreadAttributeList` pemanggil.
+    let header = unsafe { ptr.read_unaligned() };
+    if header.magic == PROC_ATTR_MAGIC {
+        // SAFETY: Menghapus magic dan pointer daftar handle.
+        unsafe {
+            ptr.write_unaligned(ProcThreadAttrListHeader {
+                magic: 0,
+                max_entries: 0,
+                handle_list_ptr: 0,
+                handle_list_bytes: 0,
+            });
+        }
+    }
+}
+
+/// read_handle_list_from_attr_list - Membaca daftar handle eksplisit dari `LPPROC_THREAD_ATTRIBUTE_LIST`.
+pub(crate) fn read_handle_list_from_attr_list(
+    list_addr: u64,
+) -> Option<smallvec::SmallVec<[u64; 16]>> {
+    if list_addr == 0 {
+        return None;
+    }
+    let addr = usize::try_from(list_addr).ok()?;
+    let ptr = core::ptr::with_exposed_provenance::<ProcThreadAttrListHeader>(addr);
+    // SAFETY: `ptr` menunjuk buffer hasil `InitializeProcThreadAttributeList` yang masih hidup.
+    let header = unsafe { ptr.read_unaligned() };
+    if header.magic != PROC_ATTR_MAGIC
+        || header.handle_list_ptr == 0
+        || header.handle_list_bytes == 0
+        || (header.handle_list_bytes % 8) != 0
+    {
+        return None;
+    }
+    let count = usize::try_from(header.handle_list_bytes / 8).ok()?;
+    let list_ptr =
+        core::ptr::with_exposed_provenance::<u64>(usize::try_from(header.handle_list_ptr).ok()?);
+    let mut out = smallvec::SmallVec::new();
+    for idx in 0..count {
+        // SAFETY: Pemanggil `UpdateProcThreadAttribute` menjamin array valid sepanjang `size` byte.
+        out.push(unsafe { list_ptr.add(idx).read_unaligned() });
+    }
+    Some(out)
+}
 
 define_traced_stub!(k32_stub_conv_fiber_ex, "kernel32.dll", "ConvertThreadToFiberEx", StubReturnKind::Zero);
 define_traced_stub!(k32_stub_create_fiber_ex, "kernel32.dll", "CreateFiberEx", StubReturnKind::Zero);
 define_traced_stub!(k32_stub_create_remote_thread_ex, "kernel32.dll", "CreateRemoteThreadEx", StubReturnKind::Win32Error(ERROR_CALL_NOT_IMPLEMENTED));
 define_traced_stub!(k32_stub_get_console_window, "kernel32.dll", "GetConsoleWindow", StubReturnKind::Zero);
 define_traced_stub!(k32_stub_get_temp_file_name_a, "kernel32.dll", "GetTempFileNameA", StubReturnKind::Zero);
-define_traced_stub!(k32_stub_init_proc_attr_list, "kernel32.dll", "InitializeProcThreadAttributeList", StubReturnKind::Zero);
 define_traced_stub!(k32_stub_tz_to_sys, "kernel32.dll", "TzSpecificLocalTimeToSystemTime", StubReturnKind::Zero);
-define_traced_stub!(k32_stub_update_proc_attr, "kernel32.dll", "UpdateProcThreadAttribute", StubReturnKind::Zero);
 
 /// resolve_kernel32_wave5a_symbol - Resolver 21 simbol tambahan `kernel32.dll` Wave 5A.
 pub fn resolve_kernel32_wave5a_symbol(name: &str) -> Option<VirtualAddress> {
@@ -298,14 +427,14 @@ pub fn resolve_kernel32_wave5a_symbol(name: &str) -> Option<VirtualAddress> {
         "GetProcessTimes" => (k32_get_process_times as *const ()).addr(),
         "GetProductInfo" => (k32_get_product_info as *const ()).addr(),
         "GetTempFileNameA" => (k32_stub_get_temp_file_name_a as *const ()).addr(),
-        "InitializeProcThreadAttributeList" => (k32_stub_init_proc_attr_list as *const ()).addr(),
+        "InitializeProcThreadAttributeList" => (k32_initialize_proc_thread_attribute_list as *const ()).addr(),
         "K32GetProcessMemoryInfo" => (k32_k32_get_process_memory_info as *const ()).addr(),
         "QueryThreadCycleTime" => (k32_query_thread_cycle_time as *const ()).addr(),
         "SetConsoleTitleA" => (k32_set_console_title_a as *const ()).addr(),
         "SetThreadExecutionState" => (k32_set_thread_execution_state as *const ()).addr(),
         "TryAcquireSRWLockShared" => (k32_try_acquire_srw_lock_shared as *const ()).addr(),
         "TzSpecificLocalTimeToSystemTime" => (k32_stub_tz_to_sys as *const ()).addr(),
-        "UpdateProcThreadAttribute" => (k32_stub_update_proc_attr as *const ()).addr(),
+        "UpdateProcThreadAttribute" => (k32_update_proc_thread_attribute as *const ()).addr(),
         "WaitForThreadpoolWorkCallbacks" => (k32_wait_for_threadpool_work_callbacks as *const ()).addr(),
         "WaitNamedPipeW" => (crate::cef_os_wave5b::k32_wait_named_pipe_w as *const ()).addr(),
         "lstrlenA" => (k32_lstrlen_a as *const ()).addr(),
@@ -587,5 +716,38 @@ mod tests {
             }
         }
         assert_eq!(resolved, 80);
+    }
+
+    #[test]
+    fn proc_thread_attribute_list_stores_explicit_handle_list() {
+        extern crate alloc;
+        let mut size = 0u64;
+        assert_eq!(
+            k32_initialize_proc_thread_attribute_list(core::ptr::null_mut(), 1, 0, &mut size),
+            0
+        );
+        assert!(size > 0);
+        let mut buf = alloc::vec![0u8; usize::try_from(size).unwrap_or(0)];
+        assert_eq!(
+            k32_initialize_proc_thread_attribute_list(buf.as_mut_ptr(), 1, 0, &mut size),
+            1
+        );
+        let handles = [0x4u64, 0x10u64, 0x18u64];
+        assert_eq!(
+            k32_update_proc_thread_attribute(
+                buf.as_mut_ptr(),
+                0,
+                PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                handles.as_ptr().cast(),
+                u64::try_from(core::mem::size_of_val(&handles)).unwrap_or(0),
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+            ),
+            1
+        );
+        let got = read_handle_list_from_attr_list(buf.as_mut_ptr().addr() as u64);
+        assert_eq!(got.as_deref(), Some(handles.as_slice()));
+        k32_delete_proc_thread_attribute_list(buf.as_mut_ptr().addr() as u64);
+        assert_eq!(read_handle_list_from_attr_list(buf.as_mut_ptr().addr() as u64), None);
     }
 }

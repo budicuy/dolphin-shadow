@@ -294,6 +294,10 @@ pub struct ProcessSpawnRequest<'a> {
     pub command_line_utf8: &'a str,
     /// Direktori kerja host opsional.
     pub current_dir_host_path: Option<&'a [u8]>,
+    /// File descriptor `/dev/ntsync` induk untuk diwariskan ke seluruh pohon proses.
+    pub ntsync_device_fd: Option<FileDescriptor>,
+    /// Daftar handle eksplisit untuk diwariskan pada nomor `HANDLE` Win64 yang sama.
+    pub inherited_handles: &'a [crate::ipc_handle_passing::InheritedHandleSpec],
 }
 
 /// SpawnedProcessInfo - Informasi hasil peluncuran proses anak OS.
@@ -679,6 +683,8 @@ mod tests {
             executable_host_path: b"/tmp/child.exe",
             command_line_utf8: "D:\\child.exe",
             current_dir_host_path: None,
+            ntsync_device_fd: None,
+            inherited_handles: &[],
         };
         let (proc_id, pid) = match mgr.spawn_child(&mut ntsync, &req) {
             Ok(pair) => pair,
@@ -725,6 +731,8 @@ mod tests {
             executable_host_path: b"/tmp/nope.exe",
             command_line_utf8: "D:\\nope.exe",
             current_dir_host_path: None,
+            ntsync_device_fd: None,
+            inherited_handles: &[],
         };
         // Critical #2: Must not double-close done_event_fd when spawner returns Err.
         assert!(mgr.spawn_child(&mut ntsync, &req).is_err());

@@ -5,6 +5,7 @@ use core::ffi::c_void;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicU32, Ordering};
 use std::cell::Cell;
+use std::os::unix::process::CommandExt;
 use std::sync::Arc;
 
 use linux_host::HostError;
@@ -142,6 +143,37 @@ impl ProcessSpawner for PosixProcessSpawner {
             cmd.env("WIN64_GUEST_CMDLINE_UTF8", &spec.guest_cmdline_utf8);
             if let Some(ipc_root) = &spec.ipc_root {
                 cmd.env("WIN64_IPC_ROOT", ipc_root);
+            }
+            if let Some(ntsync_fd) = request.ntsync_device_fd {
+                let (target_ntsync, remapped) = linux_host::ipc_handle_passing::plan_pre_exec_fd_remap(
+                    ntsync_fd,
+                    request.inherited_handles,
+                );
+                cmd.env("WIN64_NTSYNC_DEVICE_FD", target_ntsync.to_string());
+                if !remapped.is_empty() {
+                    cmd.env(
+                        "WIN64_INHERITED_HANDLES",
+                        linux_host::ipc_handle_passing::serialize_inherited_handles(&remapped),
+                    );
+                }
+                let mut pairs: Vec<(i32, i32)> = Vec::with_capacity(remapped.len() + 1);
+                pairs.push((ntsync_fd.as_raw(), target_ntsync));
+                for (src, dst) in request.inherited_handles.iter().zip(remapped.iter()) {
+                    pairs.push((src.fd.as_raw(), dst.fd.as_raw()));
+                }
+                // SAFETY: `pre_exec` hanya menjalankan raw syscall `dup2` (async-signal-safe, nol alokasi).
+                unsafe {
+                    cmd.pre_exec(move || {
+                        for &(src, dst) in &pairs {
+                            let src_fd = linux_host::FileDescriptor::from_raw(src);
+                            let dst_fd = linux_host::FileDescriptor::from_raw(dst);
+                            if let Err(err) = linux_host::syscall::sys_dup2(src_fd, dst_fd) {
+                                return Err(std::io::Error::from_raw_os_error(err.0));
+                            }
+                        }
+                        Ok(())
+                    });
+                }
             }
             cmd
         } else {
@@ -509,6 +541,8 @@ mod tests {
             executable_host_path: b"/bin/sh",
             command_line_utf8: "/bin/sh -c \"exit 7\"",
             current_dir_host_path: None,
+            ntsync_device_fd: None,
+            inherited_handles: &[],
         };
         let (proc_id, pid) = match mgr.spawn_child(&mut ntsync, &req) {
             Ok(pair) => pair,
@@ -563,6 +597,8 @@ mod tests {
             executable_host_path: b"/tmp/nonexistent_helper.exe",
             command_line_utf8: cmdline,
             current_dir_host_path: None,
+            ntsync_device_fd: None,
+            inherited_handles: &[],
         };
         if let Err(HostError::IoError(msg)) = mgr.spawn_child(&mut ntsync, &req) {
             assert!(

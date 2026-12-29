@@ -514,6 +514,15 @@ fn run_cli() -> Result<i32, String> {
                     resolver: xinput_api::resolve_xinput_symbol,
                 },
             ];
+            let inherited_ntsync_fd = std::env::var("WIN64_NTSYNC_DEVICE_FD")
+                .ok()
+                .and_then(|s| s.parse::<i32>().ok())
+                .filter(|&fd| fd >= 0)
+                .map(FileDescriptor::from_raw);
+            let inherited_handles = std::env::var("WIN64_INHERITED_HANDLES")
+                .ok()
+                .map(|s| linux_host::ipc_handle_passing::parse_inherited_handles(&s))
+                .unwrap_or_default();
             let options = RunnerOptions {
                 trace_filter,
                 loader_trace,
@@ -528,6 +537,8 @@ fn run_cli() -> Result<i32, String> {
                 main_exe_host_path: Some(exe_abs_str.as_bytes()),
                 guest_command_line: guest_cmdline_owned.as_deref(),
                 ipc_root_dir: Some(ipc_root.as_bytes()),
+                inherited_ntsync_fd,
+                inherited_handles: &inherited_handles,
             };
             load_and_run_executable_with_options(&bytes, prefix_dir.as_bytes(), options)
                 .map_err(|err| format!("execution failed: {err:?}"))

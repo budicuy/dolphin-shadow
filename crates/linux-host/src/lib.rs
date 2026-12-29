@@ -13,6 +13,7 @@ pub mod crypto_wintrust_api;
 pub mod dxvk_support_api;
 pub mod filesystem;
 pub mod image_loader;
+pub mod ipc_handle_passing;
 pub mod ipc_namespace;
 pub mod iocp_threadpool_api;
 pub mod kernel32_wave3a;
