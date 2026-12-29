@@ -10,6 +10,7 @@ pub mod crash_handler;
 pub mod crt_wave5a;
 pub mod crypto_provider;
 pub mod crypto_wintrust_api;
+pub mod dwrite_com;
 pub mod dxvk_support_api;
 pub mod filesystem;
 pub mod image_loader;

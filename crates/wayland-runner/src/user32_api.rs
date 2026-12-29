@@ -1173,6 +1173,53 @@ extern "win64" fn user32_set_window_pos(
 ///
 /// # Returns
 /// `Some(VirtualAddress)` jika simbol termasuk 25 simbol `user32.dll` Wave 2B.
+extern "win64" fn user32_system_parameters_info_w(
+    ui_action: u32,
+    ui_param: u32,
+    pv_param: *mut u8,
+    _f_win_ini: u32,
+) -> i32 {
+    const SPI_GETNONCLIENTMETRICS: u32 = 0x0029;
+    const NCM_SIZE: usize = 504;
+    if ui_action == SPI_GETNONCLIENTMETRICS && !pv_param.is_null() {
+        let cap = usize::try_from(ui_param).unwrap_or(0);
+        if cap >= 500 {
+            let write_len = cap.min(NCM_SIZE);
+            // SAFETY: Pemanggil Win64 menjamin `pv_param` writable sepanjang `ui_param`.
+            unsafe { core::ptr::write_bytes(pv_param, 0, write_len) };
+            let mut lf = [0u8; 92];
+            lf[0..4].copy_from_slice(&(-12i32).to_le_bytes());
+            lf[16..20].copy_from_slice(&400i32.to_le_bytes());
+            for (i, ch) in "DejaVu Sans\0".encode_utf16().enumerate() {
+                let off = 28 + i * 2;
+                lf[off..off + 2].copy_from_slice(&ch.to_le_bytes());
+            }
+            // SAFETY: `write_len >= 500` menjamin semua field berikut berada dalam buffer.
+            unsafe {
+                pv_param.cast::<u32>().write_unaligned(u32::try_from(write_len).unwrap_or(500));
+                pv_param.add(4).cast::<i32>().write_unaligned(1); // iBorderWidth
+                pv_param.add(8).cast::<i32>().write_unaligned(17); // iScrollWidth
+                pv_param.add(12).cast::<i32>().write_unaligned(17); // iScrollHeight
+                pv_param.add(16).cast::<i32>().write_unaligned(36); // iCaptionWidth
+                pv_param.add(20).cast::<i32>().write_unaligned(22); // iCaptionHeight
+                core::ptr::copy_nonoverlapping(lf.as_ptr(), pv_param.add(24), 92);
+                pv_param.add(116).cast::<i32>().write_unaligned(22); // iSmCaptionWidth
+                pv_param.add(120).cast::<i32>().write_unaligned(22); // iSmCaptionHeight
+                core::ptr::copy_nonoverlapping(lf.as_ptr(), pv_param.add(124), 92);
+                pv_param.add(216).cast::<i32>().write_unaligned(19); // iMenuWidth
+                pv_param.add(220).cast::<i32>().write_unaligned(19); // iMenuHeight
+                core::ptr::copy_nonoverlapping(lf.as_ptr(), pv_param.add(224), 92);
+                core::ptr::copy_nonoverlapping(lf.as_ptr(), pv_param.add(316), 92);
+                core::ptr::copy_nonoverlapping(lf.as_ptr(), pv_param.add(408), 92);
+                if write_len >= NCM_SIZE {
+                    pv_param.add(500).cast::<i32>().write_unaligned(4); // iPaddedBorderWidth
+                }
+            }
+        }
+    }
+    1
+}
+
 extern "win64" fn user32_get_class_name_w(hwnd: u64, buf: *mut u16, max_count: i32) -> i32 {
     if hwnd == 0 || buf.is_null() || max_count <= 0 {
         return 0;
@@ -3284,9 +3331,10 @@ fn resolve_user32_wave3b(name: &str) -> Option<usize> {
         "UnregisterClassA" => (user32_unregister_class_a as *const ()).addr(),
         "WindowFromDC" => (user32_window_from_dc as *const ()).addr(),
         "AllowSetForegroundWindow" | "DestroyCursor" | "DestroyIcon" | "KillTimer"
-        | "SetWindowTextW" | "SystemParametersInfoW" | "TrackMouseEvent" | "SetTimer" => {
+        | "SetWindowTextW" | "TrackMouseEvent" | "SetTimer" => {
             (user32_ret_one as *const ()).addr()
         }
+        "SystemParametersInfoW" => (user32_system_parameters_info_w as *const ()).addr(),
         "ClipCursor" => (user32_clip_cursor as *const ()).addr(),
         "RegisterRawInputDevices" => (user32_register_raw_input_devices as *const ()).addr(),
         "CallNextHookEx" => (u32_stub_call_next_hook as *const ()).addr(),
@@ -3900,6 +3948,18 @@ mod tests {
 
         let mut g = state_lock().lock().unwrap_or_else(|e| e.into_inner());
         let _ = g.registry.destroy_window(WindowHandle(hwnd));
+    }
+
+    #[test]
+    fn user32_system_parameters_info_w_populates_non_client_metrics() {
+        let mut ncm = [0xAAu8; 504];
+        assert_eq!(user32_system_parameters_info_w(0x0029, 504, ncm.as_mut_ptr(), 0), 1);
+        assert_eq!(u32::from_le_bytes([ncm[0], ncm[1], ncm[2], ncm[3]]), 504);
+        // lfMessageFont starts at offset 408: lfHeight=-12, lfWeight=400, face="DejaVu Sans".
+        assert_eq!(i32::from_le_bytes([ncm[408], ncm[409], ncm[410], ncm[411]]), -12);
+        assert_eq!(i32::from_le_bytes([ncm[424], ncm[425], ncm[426], ncm[427]]), 400);
+        let first_ch = u16::from_le_bytes([ncm[436], ncm[437]]);
+        assert_eq!(first_ch, b'D' as u16);
     }
 
     #[test]

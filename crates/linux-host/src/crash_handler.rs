@@ -6,9 +6,9 @@ use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering}
 
 use crate::HostError;
 use crate::syscall::{
-    FileDescriptor, MAP_ANONYMOUS, MAP_PRIVATE, PROT_READ, PROT_WRITE, SA_ONSTACK, SA_RESTORER,
-    SA_SIGINFO, SigAction, SigAltStack, sys_exit_group, sys_mmap, sys_munmap, sys_rt_sigaction,
-    sys_sigaltstack, sys_write,
+    FileDescriptor, MAP_ANONYMOUS, MAP_PRIVATE, O_CLOEXEC, O_RDONLY, PROT_READ, PROT_WRITE,
+    SA_ONSTACK, SA_RESTORER, SA_SIGINFO, SigAction, SigAltStack, sys_close, sys_exit_group,
+    sys_mmap, sys_munmap, sys_openat, sys_read, sys_rt_sigaction, sys_sigaltstack, sys_write,
 };
 
 /// Kapasitas maksimum snapshot modul untuk lookup async-signal-safe saat crash.
@@ -246,6 +246,90 @@ fn read_greg(ucontext: *const u8, index: usize) -> u64 {
     unsafe { core::ptr::read_unaligned(ucontext.add(offset).cast::<u64>()) }
 }
 
+fn parse_hex_prefix(line: &[u8]) -> Option<(u64, usize)> {
+    let mut val = 0u64;
+    let mut i = 0usize;
+    while i < line.len() {
+        let d = match line[i] {
+            b'0'..=b'9' => u64::from(line[i] - b'0'),
+            b'a'..=b'f' => u64::from(line[i] - b'a') + 10,
+            b'A'..=b'F' => u64::from(line[i] - b'A') + 10,
+            _ => break,
+        };
+        val = val.checked_shl(4)?.saturating_add(d);
+        i += 1;
+    }
+    if i == 0 { None } else { Some((val, i)) }
+}
+
+fn dump_host_map_for_rip(rip: u64, si_addr: u64) {
+    let Ok(fd) = sys_openat(FileDescriptor::AT_FDCWD, b"/proc/self/maps\0", O_RDONLY | O_CLOEXEC, 0)
+    else {
+        return;
+    };
+    let mut raw = [0u8; 4096];
+    let mut carry = [0u8; 256];
+    let mut carry_len = 0usize;
+    let mut first_base = 0u64;
+    loop {
+        let Ok(n) = sys_read(fd, &mut raw) else {
+            break;
+        };
+        if n == 0 {
+            break;
+        }
+        let mut start = 0usize;
+        while start < n {
+            let nl = raw[start..n].iter().position(|&b| b == b'\n');
+            let chunk_end = nl.map_or(n, |p| start + p);
+            let mut line_buf = [0u8; 256];
+            let mut line_len = carry_len;
+            line_buf[..carry_len].copy_from_slice(&carry[..carry_len]);
+            let copy_n = (chunk_end - start).min(line_buf.len().saturating_sub(line_len));
+            line_buf[line_len..line_len + copy_n].copy_from_slice(&raw[start..start + copy_n]);
+            line_len += copy_n;
+            carry_len = 0;
+            if nl.is_none() {
+                carry[..line_len].copy_from_slice(&line_buf[..line_len]);
+                carry_len = line_len;
+                break;
+            }
+            let line = &line_buf[..line_len];
+            if let Some((lo, p1)) = parse_hex_prefix(line)
+                && line.get(p1) == Some(&b'-')
+                && let Some((hi, _)) = parse_hex_prefix(&line[p1 + 1..])
+            {
+                if first_base == 0 {
+                    first_base = lo;
+                }
+                if (rip >= lo && rip < hi) || (si_addr != 0 && si_addr >= lo && si_addr < hi) {
+                    let mut out = [0u8; 320];
+                    let mut opos = 0usize;
+                    push_bytes(&mut out, &mut opos, b"  map: ");
+                    push_bytes(&mut out, &mut opos, line);
+                    if rip >= lo && rip < hi && first_base != 0 && rip >= first_base {
+                        push_bytes(&mut out, &mut opos, b" (pie_off=0x");
+                        push_hex_u64(&mut out, &mut opos, rip.saturating_sub(first_base));
+                        push_bytes(&mut out, &mut opos, b")");
+                    }
+                    push_bytes(&mut out, &mut opos, b"\n");
+                    let _ = sys_write(FileDescriptor::STANDARD_ERROR, &out[..opos]);
+                }
+            }
+            start = chunk_end + 1;
+        }
+    }
+    let _ = sys_close(fd);
+}
+
+fn read_si_code(siginfo: *const u8) -> i32 {
+    if siginfo.is_null() {
+        return 0;
+    }
+    // SAFETY: Kernel Linux x86-64 menempatkan `siginfo_t.si_code` di offset 8 (`i32`).
+    unsafe { core::ptr::read_unaligned(siginfo.add(8).cast::<i32>()) }
+}
+
 fn read_si_addr(siginfo: *const u8) -> u64 {
     if siginfo.is_null() {
         return 0;
@@ -266,7 +350,14 @@ extern "C" fn crash_signal_handler(sig: i32, siginfo: *const u8, ucontext: *cons
     };
     let pid = crate::syscall::sys_getpid();
     let rip = read_greg(ucontext, REG_RIP);
-    let mut pos = format_crash_header(pid, sig_name, rip, read_si_addr(siginfo), &mut buf);
+    let si_addr = read_si_addr(siginfo);
+    let si_code = read_si_code(siginfo);
+    let mut pos = format_crash_header(pid, sig_name, rip, si_addr, &mut buf);
+    if si_code != 0 {
+        push_bytes(&mut buf, &mut pos, b"  si_code=");
+        push_dec_u32(&mut buf, &mut pos, u32::try_from(si_code).unwrap_or(0));
+        push_bytes(&mut buf, &mut pos, b"\n");
+    }
 
     let regs: [(&[u8], usize); 16] = [
         (b"rax", REG_RAX),
@@ -297,31 +388,59 @@ extern "C" fn crash_signal_handler(sig: i32, siginfo: *const u8, ucontext: *cons
     }
 
     let _ = sys_write(FileDescriptor::STANDARD_ERROR, &buf[..pos]);
+    let mut loc_check = [0u8; 32];
+    let loc_len = format_fault_location(rip, &mut loc_check);
+    if loc_len == 0 || loc_check[..loc_len].starts_with(b"unknown+") {
+        dump_host_map_for_rip(rip, si_addr);
+    }
     // SAFETY: `current_thread_context` dan `dump_call_ring_to_stderr` 100% async-signal-safe (tanpa lock/heap).
     if let Some(ctx_ptr) = unsafe { crate::thread_context::ThreadContext::current_thread_context() }
     {
         // SAFETY: `ctx_ptr` menunjuk `ThreadContext` milik thread yang sedang mengalami crash.
         let (stack_limit, stack_base) = unsafe { (*ctx_ptr).stack_bounds() };
         let sp = read_greg(ucontext, REG_RSP);
-        if stack_base > stack_limit && sp >= stack_limit && sp < stack_base {
+        let safe_sp = if si_addr != 0 && sp <= si_addr && si_addr.saturating_sub(sp) <= 4096 {
+            (si_addr | 0xFFF).saturating_add(1)
+        } else if si_addr != 0 && si_addr <= sp && sp.saturating_sub(si_addr) <= 64 {
+            (sp | 0xFFF).saturating_add(1)
+        } else {
+            sp & !7u64
+        };
+        let scan_start = if stack_base > stack_limit && safe_sp >= stack_limit && safe_sp < stack_base {
+            safe_sp
+        } else if stack_base > stack_limit && safe_sp < stack_limit && stack_limit.saturating_sub(safe_sp) <= 65536 {
+            stack_limit & !7u64
+        } else {
+            safe_sp
+        };
+        let scan_end = if stack_base > scan_start {
+            stack_base
+        } else {
+            scan_start.saturating_add(4096)
+        };
+        if scan_end > scan_start {
             let mut bt_buf = [0u8; 768];
             let mut bt_pos = 0usize;
             push_bytes(&mut bt_buf, &mut bt_pos, b"  bt:");
             let mut frames = 0usize;
-            let mut cur = sp & !7u64;
+            let mut cur = scan_start;
             let mut scanned = 0usize;
-            while cur.saturating_add(8) <= stack_base && scanned < 256 && frames < 10 {
+            let mut last_val = 0u64;
+            while cur.saturating_add(8) <= scan_end && scanned < 2048 && frames < 12 {
                 let slot_ptr = core::ptr::with_exposed_provenance::<u64>(
                     usize::try_from(cur).unwrap_or(0),
                 );
-                // SAFETY: `cur` berada di dalam `[stack_limit, stack_base)` thread ini dan aligned 8 byte.
+                // SAFETY: `cur` berada di dalam stack aktif thread ini (atau di atas `stack_limit`) dan aligned 8 byte.
                 let val = unsafe { core::ptr::read_unaligned(slot_ptr) };
-                let mut tmp = [0u8; 96];
-                let tlen = format_fault_location(val, &mut tmp);
-                if tlen > 0 && !tmp[..tlen].starts_with(b"unknown+") {
-                    push_bytes(&mut bt_buf, &mut bt_pos, if frames == 0 { b" " } else { b" <- " });
-                    push_bytes(&mut bt_buf, &mut bt_pos, &tmp[..tlen]);
-                    frames += 1;
+                if val != last_val {
+                    let mut tmp = [0u8; 96];
+                    let tlen = format_fault_location(val, &mut tmp);
+                    if tlen > 0 && !tmp[..tlen].starts_with(b"unknown+") {
+                        push_bytes(&mut bt_buf, &mut bt_pos, if frames == 0 { b" " } else { b" <- " });
+                        push_bytes(&mut bt_buf, &mut bt_pos, &tmp[..tlen]);
+                        frames += 1;
+                        last_val = val;
+                    }
                 }
                 cur = cur.saturating_add(8);
                 scanned += 1;
