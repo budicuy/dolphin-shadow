@@ -1128,7 +1128,10 @@ fn heap_size_inner(state: &RuntimeState, heap: u64, mem: *const u8) -> Option<us
     if Handle(heap) != Handle::PROCESS_HEAP_HANDLE || mem.is_null() {
         return None;
     }
-    // SAFETY: Kontrak `HeapSize` Win32 mewajibkan `mem` berasal dari `HeapAlloc`/`HeapReAlloc`.
+    if !state.process_heap.owns_pointer(mem) {
+        return None;
+    }
+    // SAFETY: `owns_pointer` menjamin `mem` berada dalam blok terpetakan milik `process_heap`.
     unsafe { state.process_heap.size(mem) }
 }
 

@@ -13,6 +13,8 @@ const E_NOTIMPL: u32 = 0x8000_4001;
 const E_NOINTERFACE: u32 = 0x8000_4002;
 const NTE_NOT_SUPPORTED: u32 = 0x8009_0029;
 const ERROR_CALL_NOT_IMPLEMENTED: u32 = 120;
+const ERROR_CANCELLED: u64 = 1223;
+const JET_ERR_FEATURE_NOT_AVAILABLE: u64 = u32::from_ne_bytes((-1003i32).to_ne_bytes()) as u64;
 
 /// Handle sintetis modul builtin `comctl32.dll`.
 pub const BUILTIN_COMCTL32_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_002B);
@@ -186,7 +188,7 @@ pub fn resolve_comctl32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddres
 // --- `comdlg32.dll` (3 bernama, 0 ordinal) ---
 define_traced_stub!(thin5b_comdlg32_000, "comdlg32.dll", "GetOpenFileNameW", StubReturnKind::Zero);
 define_traced_stub!(thin5b_comdlg32_001, "comdlg32.dll", "GetSaveFileNameW", StubReturnKind::Zero);
-define_traced_stub!(thin5b_comdlg32_002, "comdlg32.dll", "PrintDlgExW", StubReturnKind::Zero);
+define_traced_stub!(thin5b_comdlg32_002, "comdlg32.dll", "PrintDlgExW", StubReturnKind::Hresult(E_NOTIMPL));
 
 /// resolve_comdlg32_symbol - Resolver modul builtin `comdlg32.dll`.
 ///
@@ -209,7 +211,7 @@ pub fn resolve_comdlg32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddres
 }
 
 // --- `credui.dll` (1 bernama, 0 ordinal) ---
-define_traced_stub!(thin5b_credui_003, "credui.dll", "CredUIPromptForWindowsCredentialsW", StubReturnKind::Zero);
+define_traced_stub!(thin5b_credui_003, "credui.dll", "CredUIPromptForWindowsCredentialsW", StubReturnKind::Raw(ERROR_CANCELLED));
 
 /// resolve_credui_symbol - Resolver modul builtin `credui.dll`.
 ///
@@ -367,18 +369,18 @@ pub fn resolve_dxva2_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> 
 }
 
 // --- `esent.dll` (12 bernama, 0 ordinal) ---
-define_traced_stub!(thin5b_esent_013, "esent.dll", "JetAttachDatabase2W", StubReturnKind::Win32Error(ERROR_CALL_NOT_IMPLEMENTED));
-define_traced_stub!(thin5b_esent_014, "esent.dll", "JetBeginSessionW", StubReturnKind::Win32Error(ERROR_CALL_NOT_IMPLEMENTED));
-define_traced_stub!(thin5b_esent_015, "esent.dll", "JetCloseTable", StubReturnKind::Win32Error(ERROR_CALL_NOT_IMPLEMENTED));
-define_traced_stub!(thin5b_esent_016, "esent.dll", "JetCreateInstanceW", StubReturnKind::Win32Error(ERROR_CALL_NOT_IMPLEMENTED));
-define_traced_stub!(thin5b_esent_017, "esent.dll", "JetGetTableColumnInfoW", StubReturnKind::Win32Error(ERROR_CALL_NOT_IMPLEMENTED));
-define_traced_stub!(thin5b_esent_018, "esent.dll", "JetInit", StubReturnKind::Win32Error(ERROR_CALL_NOT_IMPLEMENTED));
-define_traced_stub!(thin5b_esent_019, "esent.dll", "JetMove", StubReturnKind::Win32Error(ERROR_CALL_NOT_IMPLEMENTED));
-define_traced_stub!(thin5b_esent_020, "esent.dll", "JetOpenDatabaseW", StubReturnKind::Win32Error(ERROR_CALL_NOT_IMPLEMENTED));
-define_traced_stub!(thin5b_esent_021, "esent.dll", "JetOpenTableW", StubReturnKind::Win32Error(ERROR_CALL_NOT_IMPLEMENTED));
-define_traced_stub!(thin5b_esent_022, "esent.dll", "JetRetrieveColumn", StubReturnKind::Win32Error(ERROR_CALL_NOT_IMPLEMENTED));
-define_traced_stub!(thin5b_esent_023, "esent.dll", "JetSetSystemParameterW", StubReturnKind::Win32Error(ERROR_CALL_NOT_IMPLEMENTED));
-define_traced_stub!(thin5b_esent_024, "esent.dll", "JetTerm", StubReturnKind::Win32Error(ERROR_CALL_NOT_IMPLEMENTED));
+define_traced_stub!(thin5b_esent_013, "esent.dll", "JetAttachDatabase2W", StubReturnKind::Raw(JET_ERR_FEATURE_NOT_AVAILABLE));
+define_traced_stub!(thin5b_esent_014, "esent.dll", "JetBeginSessionW", StubReturnKind::Raw(JET_ERR_FEATURE_NOT_AVAILABLE));
+define_traced_stub!(thin5b_esent_015, "esent.dll", "JetCloseTable", StubReturnKind::Raw(JET_ERR_FEATURE_NOT_AVAILABLE));
+define_traced_stub!(thin5b_esent_016, "esent.dll", "JetCreateInstanceW", StubReturnKind::Raw(JET_ERR_FEATURE_NOT_AVAILABLE));
+define_traced_stub!(thin5b_esent_017, "esent.dll", "JetGetTableColumnInfoW", StubReturnKind::Raw(JET_ERR_FEATURE_NOT_AVAILABLE));
+define_traced_stub!(thin5b_esent_018, "esent.dll", "JetInit", StubReturnKind::Raw(JET_ERR_FEATURE_NOT_AVAILABLE));
+define_traced_stub!(thin5b_esent_019, "esent.dll", "JetMove", StubReturnKind::Raw(JET_ERR_FEATURE_NOT_AVAILABLE));
+define_traced_stub!(thin5b_esent_020, "esent.dll", "JetOpenDatabaseW", StubReturnKind::Raw(JET_ERR_FEATURE_NOT_AVAILABLE));
+define_traced_stub!(thin5b_esent_021, "esent.dll", "JetOpenTableW", StubReturnKind::Raw(JET_ERR_FEATURE_NOT_AVAILABLE));
+define_traced_stub!(thin5b_esent_022, "esent.dll", "JetRetrieveColumn", StubReturnKind::Raw(JET_ERR_FEATURE_NOT_AVAILABLE));
+define_traced_stub!(thin5b_esent_023, "esent.dll", "JetSetSystemParameterW", StubReturnKind::Raw(JET_ERR_FEATURE_NOT_AVAILABLE));
+define_traced_stub!(thin5b_esent_024, "esent.dll", "JetTerm", StubReturnKind::Raw(JET_ERR_FEATURE_NOT_AVAILABLE));
 
 /// resolve_esent_symbol - Resolver modul builtin `esent.dll`.
 ///
@@ -581,10 +583,10 @@ pub fn resolve_usp10_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> 
 }
 
 // --- `uxtheme.dll` (5 bernama, 1 ordinal) ---
-define_traced_stub!(thin5b_uxtheme_052, "uxtheme.dll", "CloseThemeData", StubReturnKind::Zero);
-define_traced_stub!(thin5b_uxtheme_053, "uxtheme.dll", "DrawThemeBackground", StubReturnKind::Zero);
-define_traced_stub!(thin5b_uxtheme_054, "uxtheme.dll", "GetThemeBackgroundContentRect", StubReturnKind::Zero);
-define_traced_stub!(thin5b_uxtheme_055, "uxtheme.dll", "GetThemePartSize", StubReturnKind::Zero);
+define_traced_stub!(thin5b_uxtheme_052, "uxtheme.dll", "CloseThemeData", StubReturnKind::Hresult(E_NOTIMPL));
+define_traced_stub!(thin5b_uxtheme_053, "uxtheme.dll", "DrawThemeBackground", StubReturnKind::Hresult(E_NOTIMPL));
+define_traced_stub!(thin5b_uxtheme_054, "uxtheme.dll", "GetThemeBackgroundContentRect", StubReturnKind::Hresult(E_NOTIMPL));
+define_traced_stub!(thin5b_uxtheme_055, "uxtheme.dll", "GetThemePartSize", StubReturnKind::Hresult(E_NOTIMPL));
 define_traced_stub!(thin5b_uxtheme_056, "uxtheme.dll", "OpenThemeData", StubReturnKind::Zero);
 define_traced_stub!(thin5b_uxtheme_ord_47, "uxtheme.dll", "#47", StubReturnKind::Hresult(E_NOTIMPL));
 
@@ -647,7 +649,7 @@ define_traced_stub!(thin5b_winspool_064, "winspool.drv", "DocumentPropertiesW", 
 define_traced_stub!(thin5b_winspool_065, "winspool.drv", "EnumPrintersW", StubReturnKind::Zero);
 define_traced_stub!(thin5b_winspool_066, "winspool.drv", "GetPrinterDriverW", StubReturnKind::Zero);
 define_traced_stub!(thin5b_winspool_067, "winspool.drv", "GetPrinterW", StubReturnKind::Zero);
-define_traced_stub!(thin5b_winspool_ord_203, "winspool.drv", "#203", StubReturnKind::Hresult(E_NOTIMPL));
+define_traced_stub!(thin5b_winspool_ord_203, "winspool.drv", "#203", StubReturnKind::Win32Error(ERROR_CALL_NOT_IMPLEMENTED));
 
 /// resolve_winspool_symbol - Resolver modul builtin `winspool.drv`.
 ///
@@ -760,5 +762,13 @@ mod tests {
         assert_eq!(named_count, 82);
         assert!(resolve_uxtheme_symbol(SymbolLookup::Ordinal(47)).is_some());
         assert!(resolve_winspool_symbol(SymbolLookup::Ordinal(203)).is_some());
+
+        // Critical #2, #3 & Important #4: esent negative JET_ERR, winspool!#203 FALSE, PrintDlgExW/uxtheme E_NOTIMPL, credui ERROR_CANCELLED.
+        let jet_rc = i32::from_ne_bytes(u32::try_from(thin5b_esent_018() & 0xFFFF_FFFF).unwrap_or(0).to_ne_bytes());
+        assert!(jet_rc < 0, "JetInit must return negative JET_ERR, got {jet_rc}");
+        assert_eq!(thin5b_winspool_ord_203(), 0);
+        assert_eq!(thin5b_comdlg32_002(), u64::from(E_NOTIMPL));
+        assert_eq!(thin5b_credui_003(), 1223);
+        assert_eq!(thin5b_uxtheme_052(), u64::from(E_NOTIMPL));
     }
 }

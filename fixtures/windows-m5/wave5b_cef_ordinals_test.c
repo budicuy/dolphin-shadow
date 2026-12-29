@@ -56,7 +56,7 @@ void mainCRTStartup(void) {
     u64 printer = 0xDEADBEEFull;
     i32 p_ok = OpenPrinterW((const u16 *)0, &printer, (const void *)0);
     u32 p203 = DocPropOrd203();
-    if (p_ok == 0 && printer == 0 && p203 == 0x80004001u) {
+    if (p_ok == 0 && printer == 0 && p203 == 0) {
         emit(out, "WINSPOOL_OK=1\n");
     } else {
         emit(out, "WINSPOOL_OK=0\n");

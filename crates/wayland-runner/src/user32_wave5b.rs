@@ -305,6 +305,44 @@ extern "win64" fn u32_is_child(_parent: u64, _hwnd: u64) -> i32 {
     0
 }
 
+fn kbd_state_buf() -> &'static Mutex<[u8; 256]> {
+    static KBD: OnceLock<Mutex<[u8; 256]>> = OnceLock::new();
+    KBD.get_or_init(|| Mutex::new([0u8; 256]))
+}
+
+extern "win64" fn u32_get_keyboard_state(out_buf: *mut u8) -> i32 {
+    if out_buf.is_null() {
+        return 0;
+    }
+    let state = kbd_state_buf().lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: Kontrak `GetKeyboardState` menjamin `out_buf` writable 256 byte.
+    unsafe { core::ptr::copy_nonoverlapping(state.as_ptr(), out_buf, 256) };
+    1
+}
+
+extern "win64" fn u32_set_keyboard_state(in_buf: *const u8) -> i32 {
+    if in_buf.is_null() {
+        return 0;
+    }
+    let mut state = kbd_state_buf().lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: Kontrak `SetKeyboardState` menjamin `in_buf` readable 256 byte.
+    unsafe { core::ptr::copy_nonoverlapping(in_buf, state.as_mut_ptr(), 256) };
+    1
+}
+
+extern "win64" fn u32_map_virtual_key_w(code: u32, map_type: u32) -> u32 {
+    match map_type {
+        // MAPVK_VK_TO_CHAR (2): ASCII huruf/angka langsung dipetakan ke kode karakter.
+        2 if (0x30..=0x5A).contains(&code) => code,
+        // MAPVK_VK_TO_VSC (0) / fallback: 0 untuk kode yang tidak dipetakan.
+        _ => 0,
+    }
+}
+
+extern "win64" fn u32_map_virtual_key_ex_w(code: u32, map_type: u32, _hkl: u64) -> u32 {
+    u32_map_virtual_key_w(code, map_type)
+}
+
 extern "win64" fn u32_get_ancestor(hwnd: u64, _flags: u32) -> u64 {
     hwnd
 }
@@ -357,7 +395,6 @@ define_traced_stub!(u32_5b_stub_051, "user32.dll", "GetGuiResources", StubReturn
 define_traced_stub!(u32_5b_stub_052, "user32.dll", "GetIconInfo", StubReturnKind::Zero);
 define_traced_stub!(u32_5b_stub_053, "user32.dll", "GetKeyboardLayout", StubReturnKind::Zero);
 define_traced_stub!(u32_5b_stub_054, "user32.dll", "GetKeyboardLayoutList", StubReturnKind::Zero);
-define_traced_stub!(u32_5b_stub_055, "user32.dll", "GetKeyboardState", StubReturnKind::Zero);
 define_traced_stub!(u32_5b_stub_056, "user32.dll", "GetLayeredWindowAttributes", StubReturnKind::Zero);
 define_traced_stub!(u32_5b_stub_057, "user32.dll", "GetMenuInfo", StubReturnKind::Zero);
 define_traced_stub!(u32_5b_stub_058, "user32.dll", "GetMenuItemCount", StubReturnKind::Zero);
@@ -374,8 +411,6 @@ define_traced_stub!(u32_5b_stub_074, "user32.dll", "InsertMenuItemW", StubReturn
 define_traced_stub!(u32_5b_stub_076, "user32.dll", "InvertRect", StubReturnKind::Zero);
 define_traced_stub!(u32_5b_stub_078, "user32.dll", "IsDialogMessageW", StubReturnKind::Zero);
 define_traced_stub!(u32_5b_stub_082, "user32.dll", "LoadStringW", StubReturnKind::Zero);
-define_traced_stub!(u32_5b_stub_083, "user32.dll", "MapVirtualKeyExW", StubReturnKind::Zero);
-define_traced_stub!(u32_5b_stub_084, "user32.dll", "MapVirtualKeyW", StubReturnKind::Zero);
 define_traced_stub!(u32_5b_stub_085, "user32.dll", "MapWindowPoints", StubReturnKind::Zero);
 define_traced_stub!(u32_5b_stub_086, "user32.dll", "MessageBeep", StubReturnKind::Zero);
 define_traced_stub!(u32_5b_stub_087, "user32.dll", "NotifyWinEvent", StubReturnKind::Zero);
@@ -387,7 +422,6 @@ define_traced_stub!(u32_5b_stub_093, "user32.dll", "RedrawWindow", StubReturnKin
 define_traced_stub!(u32_5b_stub_095, "user32.dll", "RegisterHotKey", StubReturnKind::Zero);
 define_traced_stub!(u32_5b_stub_096, "user32.dll", "RegisterTouchWindow", StubReturnKind::Zero);
 define_traced_stub!(u32_5b_stub_099, "user32.dll", "SetCaretPos", StubReturnKind::Zero);
-define_traced_stub!(u32_5b_stub_100, "user32.dll", "SetKeyboardState", StubReturnKind::Zero);
 define_traced_stub!(u32_5b_stub_101, "user32.dll", "SetMenuDefaultItem", StubReturnKind::Zero);
 define_traced_stub!(u32_5b_stub_102, "user32.dll", "SetMenuInfo", StubReturnKind::Zero);
 define_traced_stub!(u32_5b_stub_103, "user32.dll", "SetMenuItemInfoW", StubReturnKind::Zero);
@@ -471,7 +505,7 @@ pub fn resolve_user32_wave5b_symbol(name: &str) -> Option<usize> {
         "GetIconInfo" => (u32_5b_stub_052 as *const ()).addr(),
         "GetKeyboardLayout" => (u32_5b_stub_053 as *const ()).addr(),
         "GetKeyboardLayoutList" => (u32_5b_stub_054 as *const ()).addr(),
-        "GetKeyboardState" => (u32_5b_stub_055 as *const ()).addr(),
+        "GetKeyboardState" => (u32_get_keyboard_state as *const ()).addr(),
         "GetLayeredWindowAttributes" => (u32_5b_stub_056 as *const ()).addr(),
         "GetMenuInfo" => (u32_5b_stub_057 as *const ()).addr(),
         "GetMenuItemCount" => (u32_5b_stub_058 as *const ()).addr(),
@@ -499,8 +533,8 @@ pub fn resolve_user32_wave5b_symbol(name: &str) -> Option<usize> {
         "IsWindowEnabled" => (u32_is_window_enabled as *const ()).addr(),
         "IsZoomed" => (u32_is_zoomed as *const ()).addr(),
         "LoadStringW" => (u32_5b_stub_082 as *const ()).addr(),
-        "MapVirtualKeyExW" => (u32_5b_stub_083 as *const ()).addr(),
-        "MapVirtualKeyW" => (u32_5b_stub_084 as *const ()).addr(),
+        "MapVirtualKeyExW" => (u32_map_virtual_key_ex_w as *const ()).addr(),
+        "MapVirtualKeyW" => (u32_map_virtual_key_w as *const ()).addr(),
         "MapWindowPoints" => (u32_5b_stub_085 as *const ()).addr(),
         "MessageBeep" => (u32_5b_stub_086 as *const ()).addr(),
         "NotifyWinEvent" => (u32_5b_stub_087 as *const ()).addr(),
@@ -516,7 +550,7 @@ pub fn resolve_user32_wave5b_symbol(name: &str) -> Option<usize> {
         "RegisterWindowMessageW" => (u32_register_window_message_w as *const ()).addr(),
         "RemovePropW" => (u32_remove_prop_w as *const ()).addr(),
         "SetCaretPos" => (u32_5b_stub_099 as *const ()).addr(),
-        "SetKeyboardState" => (u32_5b_stub_100 as *const ()).addr(),
+        "SetKeyboardState" => (u32_set_keyboard_state as *const ()).addr(),
         "SetMenuDefaultItem" => (u32_5b_stub_101 as *const ()).addr(),
         "SetMenuInfo" => (u32_5b_stub_102 as *const ()).addr(),
         "SetMenuItemInfoW" => (u32_5b_stub_103 as *const ()).addr(),
@@ -602,5 +636,15 @@ mod tests {
             }
         }
         assert_eq!(resolved, 118);
+
+        // Important #5: GetKeyboardState/SetKeyboardState & MapVirtualKeyW/ExW real backing.
+        let mut ks = [0u8; 256];
+        ks[0x41] = 0x80;
+        assert_eq!(u32_set_keyboard_state(ks.as_ptr()), 1);
+        let mut out_ks = [0u8; 256];
+        assert_eq!(u32_get_keyboard_state(out_ks.as_mut_ptr()), 1);
+        assert_eq!(out_ks[0x41], 0x80);
+        assert_eq!(u32_map_virtual_key_w(0x41, 2), u32::from(b'A'));
+        assert_eq!(u32_map_virtual_key_ex_w(0x41, 2, 0), u32::from(b'A'));
     }
 }

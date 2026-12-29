@@ -10,8 +10,10 @@ use crate::traced_stub::{StubReturnKind, log_traced_stub_once};
 use crate::win64_api::{set_last_error_code, win64_set_event, win64_virtual_alloc, win64_virtual_free};
 
 const ERROR_ACCESS_DENIED: u32 = 5;
+const ERROR_INVALID_PARAMETER: u32 = 87;
 const ERROR_CALL_NOT_IMPLEMENTED: u32 = 120;
 const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+const MMSYSERR_NOTSUPPORTED: u64 = 8;
 const E_NOTIMPL: u32 = 0x8000_4001;
 const SEC_E_UNSUPPORTED_FUNCTION: u32 = 0x8009_0302;
 const HIDP_STATUS_NOT_IMPLEMENTED: u32 = 0xC011_0001;
@@ -62,7 +64,12 @@ extern "win64" fn k32_global_size(hmem: u64) -> u64 {
     if hmem == 0 {
         return 0;
     }
-    crate::win64_api::win64_heap_size(0, 0, core::ptr::with_exposed_provenance::<u8>(usize::try_from(hmem).unwrap_or(0)))
+    let sz = crate::win64_api::win64_heap_size(
+        windows_runtime::nt_types::Handle::PROCESS_HEAP_HANDLE.0,
+        0,
+        core::ptr::with_exposed_provenance::<u8>(usize::try_from(hmem).unwrap_or(0)),
+    );
+    if sz == u64::MAX { 0 } else { sz }
 }
 
 extern "win64" fn k32_heap_lock(_heap: u64) -> i32 {
@@ -152,7 +159,7 @@ extern "win64" fn k32_get_process_handle_count(_process: u64, count_out: *mut u3
 extern "win64" fn k32_get_process_heaps(num_heaps: u32, heaps_out: *mut u64) -> u32 {
     if num_heaps > 0 && !heaps_out.is_null() {
         // SAFETY: `heaps_out` writable minimal 1 elemen `u64`.
-        unsafe { heaps_out.write(0x0000_0000_0001_0000) };
+        unsafe { heaps_out.write(windows_runtime::nt_types::Handle::PROCESS_HEAP_HANDLE.0) };
     }
     1
 }
@@ -253,11 +260,15 @@ extern "win64" fn k32_write_process_memory(
         return 0;
     }
     if base_address.is_null() || buffer.is_null() {
-        set_last_error_code(ERROR_ACCESS_DENIED);
+        set_last_error_code(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    let Ok(len) = usize::try_from(size) else {
-        set_last_error_code(ERROR_ACCESS_DENIED);
+    let Ok(len_i) = isize::try_from(size) else {
+        set_last_error_code(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    let Ok(len) = usize::try_from(len_i) else {
+        set_last_error_code(ERROR_INVALID_PARAMETER);
         return 0;
     };
     if len > 0 {
@@ -288,7 +299,7 @@ extern "win64" fn shlwapi_path_find_extension_w(path: *const u16) -> *const u16 
         return core::ptr::null();
     }
     let mut last_dot: Option<usize> = None;
-    let mut end = 0usize;
+    let mut end = 4096usize;
     for i in 0..4096usize {
         // SAFETY: String UTF-16LE dijamin berakhir `0u16`.
         let ch = unsafe { path.add(i).read_unaligned() };
@@ -303,7 +314,7 @@ extern "win64" fn shlwapi_path_find_extension_w(path: *const u16) -> *const u16 
         }
     }
     let off = last_dot.unwrap_or(end);
-    // SAFETY: `off <= end` berada di dalam string input.
+    // SAFETY: `off <= end` berada di dalam batas pencarian `path`.
     unsafe { path.add(off) }
 }
 
@@ -314,8 +325,10 @@ extern "win64" fn shlwapi_path_remove_extension_w(path: *mut u16) {
     let ext = shlwapi_path_find_extension_w(path);
     if !ext.is_null() {
         let off = ext.addr().saturating_sub(path.addr()) / 2;
-        // SAFETY: `off` menunjuk titik ekstensi di dalam `path` yang writable.
-        unsafe { path.add(off).write_unaligned(0) };
+        if off < 4096 {
+            // SAFETY: `off` menunjuk titik ekstensi di dalam `path` yang writable.
+            unsafe { path.add(off).write_unaligned(0) };
+        }
     }
 }
 
@@ -493,26 +506,26 @@ pub fn resolve_kernel32_wave5b_symbol(name: &str) -> Option<VirtualAddress> {
 }
 
 // --- `winmm.dll` (+20 bernama, +0 ordinal) ---
-define_traced_stub!(os5b_winmm_050, "winmm.dll", "midiInAddBuffer", StubReturnKind::Win32Error(ERROR_CALL_NOT_IMPLEMENTED));
-define_traced_stub!(os5b_winmm_051, "winmm.dll", "midiInClose", StubReturnKind::Win32Error(ERROR_CALL_NOT_IMPLEMENTED));
-define_traced_stub!(os5b_winmm_052, "winmm.dll", "midiInGetDevCapsW", StubReturnKind::Win32Error(ERROR_CALL_NOT_IMPLEMENTED));
+define_traced_stub!(os5b_winmm_050, "winmm.dll", "midiInAddBuffer", StubReturnKind::Raw(MMSYSERR_NOTSUPPORTED));
+define_traced_stub!(os5b_winmm_051, "winmm.dll", "midiInClose", StubReturnKind::Raw(MMSYSERR_NOTSUPPORTED));
+define_traced_stub!(os5b_winmm_052, "winmm.dll", "midiInGetDevCapsW", StubReturnKind::Raw(MMSYSERR_NOTSUPPORTED));
 define_traced_stub!(os5b_winmm_053, "winmm.dll", "midiInGetNumDevs", StubReturnKind::Zero);
-define_traced_stub!(os5b_winmm_054, "winmm.dll", "midiInOpen", StubReturnKind::Win32Error(ERROR_CALL_NOT_IMPLEMENTED));
-define_traced_stub!(os5b_winmm_055, "winmm.dll", "midiInPrepareHeader", StubReturnKind::Win32Error(ERROR_CALL_NOT_IMPLEMENTED));
-define_traced_stub!(os5b_winmm_056, "winmm.dll", "midiInReset", StubReturnKind::Win32Error(ERROR_CALL_NOT_IMPLEMENTED));
-define_traced_stub!(os5b_winmm_057, "winmm.dll", "midiInStart", StubReturnKind::Win32Error(ERROR_CALL_NOT_IMPLEMENTED));
-define_traced_stub!(os5b_winmm_058, "winmm.dll", "midiInUnprepareHeader", StubReturnKind::Win32Error(ERROR_CALL_NOT_IMPLEMENTED));
-define_traced_stub!(os5b_winmm_059, "winmm.dll", "midiOutClose", StubReturnKind::Win32Error(ERROR_CALL_NOT_IMPLEMENTED));
-define_traced_stub!(os5b_winmm_060, "winmm.dll", "midiOutGetDevCapsW", StubReturnKind::Win32Error(ERROR_CALL_NOT_IMPLEMENTED));
+define_traced_stub!(os5b_winmm_054, "winmm.dll", "midiInOpen", StubReturnKind::Raw(MMSYSERR_NOTSUPPORTED));
+define_traced_stub!(os5b_winmm_055, "winmm.dll", "midiInPrepareHeader", StubReturnKind::Raw(MMSYSERR_NOTSUPPORTED));
+define_traced_stub!(os5b_winmm_056, "winmm.dll", "midiInReset", StubReturnKind::Raw(MMSYSERR_NOTSUPPORTED));
+define_traced_stub!(os5b_winmm_057, "winmm.dll", "midiInStart", StubReturnKind::Raw(MMSYSERR_NOTSUPPORTED));
+define_traced_stub!(os5b_winmm_058, "winmm.dll", "midiInUnprepareHeader", StubReturnKind::Raw(MMSYSERR_NOTSUPPORTED));
+define_traced_stub!(os5b_winmm_059, "winmm.dll", "midiOutClose", StubReturnKind::Raw(MMSYSERR_NOTSUPPORTED));
+define_traced_stub!(os5b_winmm_060, "winmm.dll", "midiOutGetDevCapsW", StubReturnKind::Raw(MMSYSERR_NOTSUPPORTED));
 define_traced_stub!(os5b_winmm_061, "winmm.dll", "midiOutGetNumDevs", StubReturnKind::Zero);
-define_traced_stub!(os5b_winmm_062, "winmm.dll", "midiOutLongMsg", StubReturnKind::Win32Error(ERROR_CALL_NOT_IMPLEMENTED));
-define_traced_stub!(os5b_winmm_063, "winmm.dll", "midiOutOpen", StubReturnKind::Win32Error(ERROR_CALL_NOT_IMPLEMENTED));
-define_traced_stub!(os5b_winmm_064, "winmm.dll", "midiOutPrepareHeader", StubReturnKind::Win32Error(ERROR_CALL_NOT_IMPLEMENTED));
-define_traced_stub!(os5b_winmm_065, "winmm.dll", "midiOutReset", StubReturnKind::Win32Error(ERROR_CALL_NOT_IMPLEMENTED));
-define_traced_stub!(os5b_winmm_066, "winmm.dll", "midiOutShortMsg", StubReturnKind::Win32Error(ERROR_CALL_NOT_IMPLEMENTED));
-define_traced_stub!(os5b_winmm_067, "winmm.dll", "midiOutUnprepareHeader", StubReturnKind::Win32Error(ERROR_CALL_NOT_IMPLEMENTED));
-define_traced_stub!(os5b_winmm_068, "winmm.dll", "waveOutPause", StubReturnKind::Win32Error(ERROR_CALL_NOT_IMPLEMENTED));
-define_traced_stub!(os5b_winmm_069, "winmm.dll", "waveOutRestart", StubReturnKind::Win32Error(ERROR_CALL_NOT_IMPLEMENTED));
+define_traced_stub!(os5b_winmm_062, "winmm.dll", "midiOutLongMsg", StubReturnKind::Raw(MMSYSERR_NOTSUPPORTED));
+define_traced_stub!(os5b_winmm_063, "winmm.dll", "midiOutOpen", StubReturnKind::Raw(MMSYSERR_NOTSUPPORTED));
+define_traced_stub!(os5b_winmm_064, "winmm.dll", "midiOutPrepareHeader", StubReturnKind::Raw(MMSYSERR_NOTSUPPORTED));
+define_traced_stub!(os5b_winmm_065, "winmm.dll", "midiOutReset", StubReturnKind::Raw(MMSYSERR_NOTSUPPORTED));
+define_traced_stub!(os5b_winmm_066, "winmm.dll", "midiOutShortMsg", StubReturnKind::Raw(MMSYSERR_NOTSUPPORTED));
+define_traced_stub!(os5b_winmm_067, "winmm.dll", "midiOutUnprepareHeader", StubReturnKind::Raw(MMSYSERR_NOTSUPPORTED));
+define_traced_stub!(os5b_winmm_068, "winmm.dll", "waveOutPause", StubReturnKind::Raw(MMSYSERR_NOTSUPPORTED));
+define_traced_stub!(os5b_winmm_069, "winmm.dll", "waveOutRestart", StubReturnKind::Raw(MMSYSERR_NOTSUPPORTED));
 
 /// resolve_winmm_wave5b_symbol - Resolver perluasan `winmm.dll` Wave 5B.
 ///
@@ -556,17 +569,17 @@ define_traced_stub!(os5b_shell32_070, "shell32.dll", "DragQueryFileW", StubRetur
 define_traced_stub!(os5b_shell32_071, "shell32.dll", "SHAppBarMessage", StubReturnKind::Zero);
 define_traced_stub!(os5b_shell32_072, "shell32.dll", "SHBrowseForFolderW", StubReturnKind::Zero);
 define_traced_stub!(os5b_shell32_073, "shell32.dll", "SHChangeNotify", StubReturnKind::Zero);
-define_traced_stub!(os5b_shell32_074, "shell32.dll", "SHCreateItemFromParsingName", StubReturnKind::Zero);
-define_traced_stub!(os5b_shell32_075, "shell32.dll", "SHGetDesktopFolder", StubReturnKind::Zero);
+define_traced_stub!(os5b_shell32_074, "shell32.dll", "SHCreateItemFromParsingName", StubReturnKind::Hresult(E_NOTIMPL));
+define_traced_stub!(os5b_shell32_075, "shell32.dll", "SHGetDesktopFolder", StubReturnKind::Hresult(E_NOTIMPL));
 define_traced_stub!(os5b_shell32_076, "shell32.dll", "SHGetFileInfoW", StubReturnKind::Zero);
-define_traced_stub!(os5b_shell32_077, "shell32.dll", "SHGetMalloc", StubReturnKind::Zero);
+define_traced_stub!(os5b_shell32_077, "shell32.dll", "SHGetMalloc", StubReturnKind::Hresult(E_NOTIMPL));
 define_traced_stub!(os5b_shell32_078, "shell32.dll", "SHGetPathFromIDListW", StubReturnKind::Zero);
-define_traced_stub!(os5b_shell32_079, "shell32.dll", "SHGetPropertyStoreForWindow", StubReturnKind::Zero);
-define_traced_stub!(os5b_shell32_080, "shell32.dll", "SHGetSpecialFolderLocation", StubReturnKind::Zero);
-define_traced_stub!(os5b_shell32_081, "shell32.dll", "SHGetStockIconInfo", StubReturnKind::Zero);
-define_traced_stub!(os5b_shell32_082, "shell32.dll", "SHOpenFolderAndSelectItems", StubReturnKind::Zero);
-define_traced_stub!(os5b_shell32_083, "shell32.dll", "SHOpenWithDialog", StubReturnKind::Zero);
-define_traced_stub!(os5b_shell32_084, "shell32.dll", "SHQueryUserNotificationState", StubReturnKind::Zero);
+define_traced_stub!(os5b_shell32_079, "shell32.dll", "SHGetPropertyStoreForWindow", StubReturnKind::Hresult(E_NOTIMPL));
+define_traced_stub!(os5b_shell32_080, "shell32.dll", "SHGetSpecialFolderLocation", StubReturnKind::Hresult(E_NOTIMPL));
+define_traced_stub!(os5b_shell32_081, "shell32.dll", "SHGetStockIconInfo", StubReturnKind::Hresult(E_NOTIMPL));
+define_traced_stub!(os5b_shell32_082, "shell32.dll", "SHOpenFolderAndSelectItems", StubReturnKind::Hresult(E_NOTIMPL));
+define_traced_stub!(os5b_shell32_083, "shell32.dll", "SHOpenWithDialog", StubReturnKind::Hresult(E_NOTIMPL));
+define_traced_stub!(os5b_shell32_084, "shell32.dll", "SHQueryUserNotificationState", StubReturnKind::Hresult(E_NOTIMPL));
 define_traced_stub!(os5b_shell32_085, "shell32.dll", "ShellExecuteA", StubReturnKind::Zero);
 define_traced_stub!(os5b_shell32_086, "shell32.dll", "ShellExecuteExW", StubReturnKind::Zero);
 define_traced_stub!(os5b_shell32_087, "shell32.dll", "Shell_NotifyIconW", StubReturnKind::Zero);
@@ -613,14 +626,14 @@ pub fn resolve_shell32_wave5b_symbol(lookup: SymbolLookup<'_>) -> Option<Virtual
 }
 
 // --- `ws2_32.dll` (+9 bernama, +0 ordinal) ---
-define_traced_stub!(os5b_ws2_32_088, "ws2_32.dll", "WSADuplicateSocketW", StubReturnKind::Win32Error(ERROR_CALL_NOT_IMPLEMENTED));
-define_traced_stub!(os5b_ws2_32_089, "ws2_32.dll", "WSAEnumNameSpaceProvidersW", StubReturnKind::Win32Error(ERROR_CALL_NOT_IMPLEMENTED));
-define_traced_stub!(os5b_ws2_32_090, "ws2_32.dll", "WSALookupServiceBeginW", StubReturnKind::Win32Error(ERROR_CALL_NOT_IMPLEMENTED));
-define_traced_stub!(os5b_ws2_32_091, "ws2_32.dll", "WSALookupServiceEnd", StubReturnKind::Win32Error(ERROR_CALL_NOT_IMPLEMENTED));
-define_traced_stub!(os5b_ws2_32_092, "ws2_32.dll", "WSALookupServiceNextW", StubReturnKind::Win32Error(ERROR_CALL_NOT_IMPLEMENTED));
-define_traced_stub!(os5b_ws2_32_093, "ws2_32.dll", "WSASetServiceW", StubReturnKind::Win32Error(ERROR_CALL_NOT_IMPLEMENTED));
-define_traced_stub!(os5b_ws2_32_094, "ws2_32.dll", "WSCEnumProtocols", StubReturnKind::Win32Error(ERROR_CALL_NOT_IMPLEMENTED));
-define_traced_stub!(os5b_ws2_32_095, "ws2_32.dll", "WSCGetProviderPath", StubReturnKind::Win32Error(ERROR_CALL_NOT_IMPLEMENTED));
+define_traced_stub!(os5b_ws2_32_088, "ws2_32.dll", "WSADuplicateSocketW", StubReturnKind::SocketError(ERROR_CALL_NOT_IMPLEMENTED));
+define_traced_stub!(os5b_ws2_32_089, "ws2_32.dll", "WSAEnumNameSpaceProvidersW", StubReturnKind::SocketError(ERROR_CALL_NOT_IMPLEMENTED));
+define_traced_stub!(os5b_ws2_32_090, "ws2_32.dll", "WSALookupServiceBeginW", StubReturnKind::SocketError(ERROR_CALL_NOT_IMPLEMENTED));
+define_traced_stub!(os5b_ws2_32_091, "ws2_32.dll", "WSALookupServiceEnd", StubReturnKind::SocketError(ERROR_CALL_NOT_IMPLEMENTED));
+define_traced_stub!(os5b_ws2_32_092, "ws2_32.dll", "WSALookupServiceNextW", StubReturnKind::SocketError(ERROR_CALL_NOT_IMPLEMENTED));
+define_traced_stub!(os5b_ws2_32_093, "ws2_32.dll", "WSASetServiceW", StubReturnKind::SocketError(ERROR_CALL_NOT_IMPLEMENTED));
+define_traced_stub!(os5b_ws2_32_094, "ws2_32.dll", "WSCEnumProtocols", StubReturnKind::SocketError(ERROR_CALL_NOT_IMPLEMENTED));
+define_traced_stub!(os5b_ws2_32_095, "ws2_32.dll", "WSCGetProviderPath", StubReturnKind::SocketError(ERROR_CALL_NOT_IMPLEMENTED));
 
 /// resolve_ws2_32_wave5b_symbol - Resolver perluasan `ws2_32.dll` Wave 5B.
 ///
@@ -651,7 +664,7 @@ pub fn resolve_ws2_32_wave5b_symbol(name: &str) -> Option<VirtualAddress> {
 // --- `secur32.dll` (+8 bernama, +0 ordinal) ---
 define_traced_stub!(os5b_secur32_096, "secur32.dll", "AcquireCredentialsHandleA", StubReturnKind::Hresult(SEC_E_UNSUPPORTED_FUNCTION));
 define_traced_stub!(os5b_secur32_097, "secur32.dll", "CompleteAuthToken", StubReturnKind::Hresult(SEC_E_UNSUPPORTED_FUNCTION));
-define_traced_stub!(os5b_secur32_098, "secur32.dll", "GetUserNameExW", StubReturnKind::Hresult(SEC_E_UNSUPPORTED_FUNCTION));
+define_traced_stub!(os5b_secur32_098, "secur32.dll", "GetUserNameExW", StubReturnKind::Win32Error(ERROR_CALL_NOT_IMPLEMENTED));
 define_traced_stub!(os5b_secur32_099, "secur32.dll", "InitializeSecurityContextA", StubReturnKind::Hresult(SEC_E_UNSUPPORTED_FUNCTION));
 define_traced_stub!(os5b_secur32_100, "secur32.dll", "LsaConnectUntrusted", StubReturnKind::Hresult(SEC_E_UNSUPPORTED_FUNCTION));
 define_traced_stub!(os5b_secur32_101, "secur32.dll", "LsaDeregisterLogonProcess", StubReturnKind::Hresult(SEC_E_UNSUPPORTED_FUNCTION));
@@ -881,7 +894,7 @@ pub fn resolve_hid_wave5b_symbol(name: &str) -> Option<VirtualAddress> {
 }
 
 // --- `shlwapi.dll` (+3 bernama, +2 ordinal) ---
-define_traced_stub!(os5b_shlwapi_136, "shlwapi.dll", "AssocQueryStringW", StubReturnKind::Zero);
+define_traced_stub!(os5b_shlwapi_136, "shlwapi.dll", "AssocQueryStringW", StubReturnKind::Hresult(E_NOTIMPL));
 define_traced_stub!(os5b_shlwapi_ord_12, "shlwapi.dll", "#12", StubReturnKind::Zero);
 define_traced_stub!(os5b_shlwapi_ord_437, "shlwapi.dll", "#437", StubReturnKind::Zero);
 
@@ -1037,5 +1050,85 @@ mod tests {
             };
             assert!(va.is_some(), "missing ordinal {dll}!#{ord}");
         }
+    }
+
+    #[test]
+    fn cef_os_wave5b_review_fixes_global_size_heaps_write_pm_path_ext_and_stub_returns() {
+        // Critical #1: GlobalSize(0) & invalid pointer return 0 (never u64::MAX).
+        assert_eq!(k32_global_size(0), 0);
+        let ntsync = match crate::ntsync_device::LinuxNtSyncDevice::open() {
+            Ok(dev) => dev,
+            Err(err) => panic!("expected /dev/ntsync: {err:?}"),
+        };
+        let trap = match crate::trap_thunk::TrapTable::build(
+            smallvec::SmallVec::new(),
+            crate::win64_api::common_trap_stub_address(),
+        ) {
+            Ok(t) => t,
+            Err(err) => panic!("expected TrapTable: {err:?}"),
+        };
+        let loader = crate::module_loader::ModuleLoader::new(
+            crate::filesystem::HostFilesystem::new(b"/tmp"),
+            crate::win64_api::common_trap_stub_address(),
+        );
+        let state = crate::win64_api::RuntimeState::new(
+            ntsync,
+            trap,
+            loader,
+            crate::image_loader::SymbolTraceMode::Disabled,
+            0x1_4000_0000,
+        );
+        let lock = crate::sync_primitives::FutexLock::new(state);
+        let _serial = crate::win64_api::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
+        let _guard = crate::win64_api::ActiveRuntimeGuard::install(&lock);
+
+        let ptr = crate::win64_api::win64_heap_alloc(
+            windows_runtime::nt_types::Handle::PROCESS_HEAP_HANDLE.0,
+            0,
+            64,
+        );
+        assert!(!ptr.is_null());
+        assert_eq!(k32_global_size(u64::try_from(ptr.addr()).unwrap_or(0)), 64);
+        assert_eq!(k32_global_size(0x1234), 0);
+        // SAFETY: `ptr` dialokasikan langsung oleh `win64_heap_alloc` pada `PROCESS_HEAP_HANDLE`.
+        let _ = unsafe {
+            crate::win64_api::win64_heap_free(
+                windows_runtime::nt_types::Handle::PROCESS_HEAP_HANDLE.0,
+                0,
+                ptr,
+            )
+        };
+
+        // Important #1: GetProcessHeaps returns PROCESS_HEAP_HANDLE (0x10_0000).
+        let mut heap_out = 0u64;
+        assert_eq!(k32_get_process_heaps(1, &mut heap_out), 1);
+        assert_eq!(heap_out, windows_runtime::nt_types::Handle::PROCESS_HEAP_HANDLE.0);
+
+        // Important #2: WriteProcessMemory rejects size > isize::MAX.
+        let mut dst = [0u8; 4];
+        let src = [1u8; 4];
+        assert_eq!(
+            k32_write_process_memory(
+                u64::MAX,
+                dst.as_mut_ptr(),
+                src.as_ptr(),
+                u64::try_from(isize::MAX).unwrap_or(0).saturating_add(1),
+                core::ptr::null_mut(),
+            ),
+            0
+        );
+
+        // Important #3: PathRemoveExtensionW on >=4096-unit string without dot must not wipe index 0.
+        let mut long_buf = [b'a' as u16; 4100];
+        long_buf[4099] = 0;
+        shlwapi_path_remove_extension_w(long_buf.as_mut_ptr());
+        assert_eq!(long_buf[0], b'a' as u16);
+
+        // Critical #2 & Important #4: stub return values must signify failure (non-zero for winmm/ws2_32, E_NOTIMPL for shell32/shlwapi, 0 for GetUserNameExW).
+        assert_ne!(os5b_winmm_054(), 0); // midiInOpen -> MMSYSERR_NOTSUPPORTED
+        assert_eq!(os5b_ws2_32_090(), u64::from(u32::MAX)); // WSALookupServiceBeginW -> SOCKET_ERROR
+        assert_eq!(os5b_shell32_074(), u64::from(E_NOTIMPL)); // SHCreateItemFromParsingName
+        assert_eq!(os5b_secur32_098(), 0); // GetUserNameExW -> FALSE
+        assert_eq!(os5b_shlwapi_136(), u64::from(E_NOTIMPL)); // AssocQueryStringW
     }
 }

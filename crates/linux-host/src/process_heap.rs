@@ -215,6 +215,47 @@ impl ProcessHeapPool {
         }
     }
 
+    /// owns_pointer - Memeriksa apakah `ptr` berada pada payload blok hidup milik pool ini.
+    ///
+    /// # Parameters
+    /// - `ptr`: Pointer kandidat yang akan diperiksa tanpa dereference terhadap `ptr`.
+    ///
+    /// # Returns
+    /// `true` jika alamat `ptr` berada dalam chunk slab atau alokasi besar yang masih terpetakan.
+    ///
+    /// # Context
+    /// Mencegah `SIGSEGV` pada `HeapSize`/`GlobalSize` bila pemanggil meneruskan alamat tak dikenal.
+    pub fn owns_pointer(&self, ptr: *const u8) -> bool {
+        if ptr.is_null() {
+            return false;
+        }
+        let target = ptr.addr();
+        let mut chunk = self.chunks_head;
+        while !chunk.is_null() {
+            let start = chunk.addr();
+            if let (Some(payload_start), Some(end)) = (
+                start.checked_add(CHUNK_HEADER_SIZE + SLAB_HEADER_SIZE),
+                start.checked_add(SLAB_CHUNK_SIZE),
+            ) && target >= payload_start
+                && target < end
+            {
+                return true;
+            }
+            // SAFETY: `chunk` adalah node `ChunkHeader` valid yang dipetakan oleh pool ini.
+            chunk = unsafe { (*chunk).next_chunk };
+        }
+        let mut large = self.large_head;
+        while !large.is_null() {
+            let payload = large.addr().checked_add(LARGE_HEADER_SIZE);
+            if payload == Some(target) {
+                return true;
+            }
+            // SAFETY: `large` adalah node `LargeHeader` valid yang masih hidup dalam linked list.
+            large = unsafe { (*large).next };
+        }
+        false
+    }
+
     /// size - Mengembalikan ukuran asli blok hidup dalam kompleksitas `O(1)`.
     ///
     /// # Parameters

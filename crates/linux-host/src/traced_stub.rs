@@ -20,6 +20,10 @@ pub enum StubReturnKind {
     Hresult(u32),
     /// Mengembalikan kode `NTSTATUS` 32-bit (mis. `STATUS_NOT_IMPLEMENTED = 0xC000_0002`).
     NtStatus(u32),
+    /// Mengembalikan nilai integer mentah 64-bit tanpa efek samping `SetLastError` (mis. `MMSYSERR_NOTSUPPORTED`, `JET_ERR`, `ERROR_CANCELLED`).
+    Raw(u64),
+    /// Mengeset `SetLastError(code)` dan mengembalikan `SOCKET_ERROR` (`u32::MAX`).
+    SocketError(u32),
 }
 
 impl StubReturnKind {
@@ -40,6 +44,11 @@ impl StubReturnKind {
             }
             Self::Hresult(hr) => u64::from(hr),
             Self::NtStatus(status) => u64::from(status),
+            Self::Raw(val) => val,
+            Self::SocketError(code) => {
+                crate::win64_api::set_last_error_code(code);
+                u64::from(u32::MAX)
+            }
         }
     }
 }

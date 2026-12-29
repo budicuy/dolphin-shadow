@@ -516,19 +516,19 @@ pub static WAVE_FIVE_B_EXTRA_SYMBOLS: [SymbolEntry; WAVE_FIVE_B_EXTRA_COUNT] = [
 /// WAVE_FIVE_B_ORDINALS - 20 entri simbol ordinal tambahan Wave 5B (`oleaut32`, `shell32`, `shlwapi`, `uxtheme`, `winspool.drv`).
 pub static WAVE_FIVE_B_ORDINALS: [OrdinalSymbolEntry; WAVE_FIVE_B_ORDINAL_COUNT] = [
     // oleaut32.dll (13)
-    OrdinalSymbolEntry { id: SymbolId::WaveFiveBOrdinal(0), library: "oleaut32.dll", ordinal: 10, canonical_name: "SafeArrayDestroy" },
+    OrdinalSymbolEntry { id: SymbolId::WaveFiveBOrdinal(0), library: "oleaut32.dll", ordinal: 10, canonical_name: "VariantCopy" },
     OrdinalSymbolEntry { id: SymbolId::WaveFiveBOrdinal(1), library: "oleaut32.dll", ordinal: 16, canonical_name: "SafeArrayDestroyData" },
-    OrdinalSymbolEntry { id: SymbolId::WaveFiveBOrdinal(2), library: "oleaut32.dll", ordinal: 17, canonical_name: "SafeArrayGetElement" },
+    OrdinalSymbolEntry { id: SymbolId::WaveFiveBOrdinal(2), library: "oleaut32.dll", ordinal: 17, canonical_name: "SafeArrayGetDim" },
     OrdinalSymbolEntry { id: SymbolId::WaveFiveBOrdinal(3), library: "oleaut32.dll", ordinal: 19, canonical_name: "SafeArrayGetLBound" },
     OrdinalSymbolEntry { id: SymbolId::WaveFiveBOrdinal(4), library: "oleaut32.dll", ordinal: 20, canonical_name: "SafeArrayGetUBound" },
     OrdinalSymbolEntry { id: SymbolId::WaveFiveBOrdinal(5), library: "oleaut32.dll", ordinal: 26, canonical_name: "SafeArrayPutElement" },
     OrdinalSymbolEntry { id: SymbolId::WaveFiveBOrdinal(6), library: "oleaut32.dll", ordinal: 77, canonical_name: "VarBstrFromUI4" },
     OrdinalSymbolEntry { id: SymbolId::WaveFiveBOrdinal(7), library: "oleaut32.dll", ordinal: 161, canonical_name: "LoadTypeLib" },
     OrdinalSymbolEntry { id: SymbolId::WaveFiveBOrdinal(8), library: "oleaut32.dll", ordinal: 162, canonical_name: "LoadRegTypeLib" },
-    OrdinalSymbolEntry { id: SymbolId::WaveFiveBOrdinal(9), library: "oleaut32.dll", ordinal: 185, canonical_name: "VariantClear_Alt" },
-    OrdinalSymbolEntry { id: SymbolId::WaveFiveBOrdinal(10), library: "oleaut32.dll", ordinal: 277, canonical_name: "SafeArrayCreateVector" },
-    OrdinalSymbolEntry { id: SymbolId::WaveFiveBOrdinal(11), library: "oleaut32.dll", ordinal: 314, canonical_name: "VarUI4FromStr" },
-    OrdinalSymbolEntry { id: SymbolId::WaveFiveBOrdinal(12), library: "oleaut32.dll", ordinal: 411, canonical_name: "SafeArrayCreateEx" },
+    OrdinalSymbolEntry { id: SymbolId::WaveFiveBOrdinal(9), library: "oleaut32.dll", ordinal: 185, canonical_name: "VariantTimeToSystemTime" },
+    OrdinalSymbolEntry { id: SymbolId::WaveFiveBOrdinal(10), library: "oleaut32.dll", ordinal: 277, canonical_name: "VarUI4FromStr" },
+    OrdinalSymbolEntry { id: SymbolId::WaveFiveBOrdinal(11), library: "oleaut32.dll", ordinal: 314, canonical_name: "VarUI4FromStr_Alt" },
+    OrdinalSymbolEntry { id: SymbolId::WaveFiveBOrdinal(12), library: "oleaut32.dll", ordinal: 411, canonical_name: "SafeArrayCreateVector" },
     // shell32.dll (3)
     OrdinalSymbolEntry { id: SymbolId::WaveFiveBOrdinal(13), library: "shell32.dll", ordinal: 2, canonical_name: "SHChangeNotifyRegister" },
     OrdinalSymbolEntry { id: SymbolId::WaveFiveBOrdinal(14), library: "shell32.dll", ordinal: 4, canonical_name: "SHChangeNotifyDeregister" },
@@ -539,5 +539,5 @@ pub static WAVE_FIVE_B_ORDINALS: [OrdinalSymbolEntry; WAVE_FIVE_B_ORDINAL_COUNT]
     // uxtheme.dll (1)
     OrdinalSymbolEntry { id: SymbolId::WaveFiveBOrdinal(18), library: "uxtheme.dll", ordinal: 47, canonical_name: "SetWindowThemeAttribute" },
     // winspool.drv (1)
-    OrdinalSymbolEntry { id: SymbolId::WaveFiveBOrdinal(19), library: "winspool.drv", ordinal: 203, canonical_name: "DocumentPropertiesW_Ord203" },
+    OrdinalSymbolEntry { id: SymbolId::WaveFiveBOrdinal(19), library: "winspool.drv", ordinal: 203, canonical_name: "GetDefaultPrinterW" },
 ];
