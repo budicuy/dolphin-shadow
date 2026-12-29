@@ -1029,6 +1029,64 @@ extern "win64" fn advapi32_set_kernel_object_security(
     1
 }
 
+extern "win64" fn advapi32_get_security_descriptor_sacl(
+    sd: *const u8,
+    sacl_present: *mut i32,
+    sacl_out: *mut *const u8,
+    sacl_defaulted: *mut i32,
+) -> i32 {
+    const SE_SACL_PRESENT: u16 = 0x0010;
+    const SE_SACL_DEFAULTED: u16 = 0x0020;
+    const SE_SELF_RELATIVE: u16 = 0x8000;
+    if sd.is_null() || sacl_present.is_null() {
+        return 0;
+    }
+    // SAFETY: Pemanggil Win64 menjamin header `SECURITY_DESCRIPTOR` minimal 4 byte terbaca.
+    let revision = unsafe { sd.read() };
+    if revision != 1 {
+        return 0;
+    }
+    // SAFETY: Offset 2..4 adalah field `Control` (`u16`).
+    let control = unsafe { sd.add(2).cast::<u16>().read_unaligned() };
+    if (control & SE_SACL_PRESENT) == 0 {
+        // SAFETY: `sacl_present` telah dipastikan non-null.
+        unsafe { sacl_present.write(0) };
+        if !sacl_out.is_null() {
+            // SAFETY: Pemanggil Win64 menjamin `sacl_out` writable bila non-null.
+            unsafe { sacl_out.write(core::ptr::null()) };
+        }
+        if !sacl_defaulted.is_null() {
+            // SAFETY: Pemanggil Win64 menjamin `sacl_defaulted` writable bila non-null.
+            unsafe { sacl_defaulted.write(0) };
+        }
+        return 1;
+    }
+    // SAFETY: `sacl_present` telah dipastikan non-null.
+    unsafe { sacl_present.write(1) };
+    if !sacl_defaulted.is_null() {
+        // SAFETY: Pemanggil Win64 menjamin `sacl_defaulted` writable bila non-null.
+        unsafe { sacl_defaulted.write(i32::from((control & SE_SACL_DEFAULTED) != 0)) };
+    }
+    if !sacl_out.is_null() {
+        let sacl_ptr = if (control & SE_SELF_RELATIVE) != 0 {
+            // SAFETY: `SECURITY_DESCRIPTOR_RELATIVE.Sacl` berada di offset 12 (`u32`).
+            let off = unsafe { sd.add(12).cast::<u32>().read_unaligned() };
+            if off == 0 {
+                core::ptr::null()
+            } else {
+                // SAFETY: Offset relatif pada `SECURITY_DESCRIPTOR_RELATIVE` berasal dari caller.
+                unsafe { sd.add(usize::try_from(off).unwrap_or(0)) }
+            }
+        } else {
+            // SAFETY: `SECURITY_DESCRIPTOR.Sacl` pada Win64 berada di offset 24 (`*const ACL`).
+            unsafe { sd.add(24).cast::<*const u8>().read_unaligned() }
+        };
+        // SAFETY: Pemanggil Win64 menjamin `sacl_out` writable bila non-null.
+        unsafe { sacl_out.write(sacl_ptr) };
+    }
+    1
+}
+
 /// resolve_advapi32_symbol - Callback `BuiltinModuleRegistry` untuk `advapi32.dll`.
 ///
 /// # Parameters
@@ -1050,6 +1108,7 @@ pub fn resolve_advapi32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddres
         "EqualSid" => (advapi32_equal_sid as *const ()).addr(),
         "GetKernelObjectSecurity" => (advapi32_get_kernel_object_security as *const ()).addr(),
         "GetLengthSid" => (advapi32_get_length_sid as *const ()).addr(),
+        "GetSecurityDescriptorSacl" => (advapi32_get_security_descriptor_sacl as *const ()).addr(),
         "GetSidSubAuthority" => (advapi32_get_sid_sub_authority as *const ()).addr(),
         "GetSidSubAuthorityCount" => (advapi32_get_sid_sub_authority_count as *const ()).addr(),
         "InitializeAcl" => (advapi32_initialize_acl as *const ()).addr(),
@@ -1454,6 +1513,23 @@ mod tests {
                 core::mem::transmute(resolve("GetSidSubAuthority"));
             assert_eq!(*sub_auth(sid.as_ptr(), 0), 32);
             assert_eq!(*sub_auth(sid.as_ptr(), 1), 0x220);
+
+            let get_sacl: extern "win64" fn(*const u8, *mut i32, *mut *const u8, *mut i32) -> i32 =
+                core::mem::transmute(resolve("GetSecurityDescriptorSacl"));
+            let mut present = -1i32;
+            let mut defaulted = -1i32;
+            let mut sacl_ptr = sid.as_ptr();
+            assert_eq!(
+                get_sacl(core::ptr::null(), &mut present, &mut sacl_ptr, &mut defaulted),
+                0
+            );
+            assert_eq!(
+                get_sacl(sec_buf.as_ptr(), &mut present, &mut sacl_ptr, &mut defaulted),
+                1
+            );
+            assert_eq!(present, 0);
+            assert_eq!(defaulted, 0);
+            assert!(sacl_ptr.is_null());
         }
     }
 
