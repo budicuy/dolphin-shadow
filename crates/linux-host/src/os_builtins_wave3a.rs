@@ -534,6 +534,34 @@ extern "win64" fn advapi32_crypt_gen_random(_prov: u64, len: u32, buf: *mut u8) 
     i32::from(sys_getrandom(slice, 0).is_ok())
 }
 
+/// fill_random_with - Mengisi seluruh `buf` sambil mengulang short read dan `EINTR`.
+fn fill_random_with<F>(buf: &mut [u8], mut fill: F) -> bool
+where
+    F: FnMut(&mut [u8]) -> Result<usize, crate::syscall::Errno>,
+{
+    let mut filled = 0usize;
+    while filled < buf.len() {
+        let Some(tail) = buf.get_mut(filled..) else {
+            return false;
+        };
+        match fill(tail) {
+            Ok(0) => return false,
+            Ok(written) => {
+                if written > tail.len() {
+                    return false;
+                }
+                let Some(next) = filled.checked_add(written) else {
+                    return false;
+                };
+                filled = next;
+            }
+            Err(err) if err == crate::syscall::Errno::EINTR => continue,
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
 /// advapi32_system_function_036 - Implementasi `RtlGenRandom` (ABI 2 argumen Win64).
 extern "win64" fn advapi32_system_function_036(buf: *mut u8, len: u32) -> u8 {
     if len == 0 {
@@ -545,7 +573,7 @@ extern "win64" fn advapi32_system_function_036(buf: *mut u8, len: u32) -> u8 {
     let n = usize::try_from(len).unwrap_or(0);
     // SAFETY: `buf` non-null dan writable sepanjang `n` byte sesuai kontrak `RtlGenRandom`.
     let slice = unsafe { core::slice::from_raw_parts_mut(buf, n) };
-    u8::from(sys_getrandom(slice, 0).is_ok())
+    u8::from(fill_random_with(slice, |dst| sys_getrandom(dst, 0)))
 }
 
 // Stubs dingin advapi32 (SCM, CryptoAPI legacy, Token/SID, EventLog)
@@ -1528,5 +1556,43 @@ mod tests {
         assert_eq!(rtl_gen_random(buf_a.as_mut_ptr(), 32), 1);
         assert_eq!(rtl_gen_random(buf_b.as_mut_ptr(), 32), 1);
         assert_ne!(buf_a, buf_b);
+
+        let mut large_a = [0u8; 1024];
+        assert_eq!(rtl_gen_random(large_a.as_mut_ptr(), 1024), 1);
+        assert!(large_a[512..].iter().any(|&b| b != 0));
+    }
+
+    #[test]
+    fn fill_random_with_loops_short_reads_retries_eintr_and_rejects_eof_or_error() {
+        let mut out = [0u8; 1024];
+        let mut step = 0u8;
+        let ok = fill_random_with(&mut out, |dst| {
+            step = step.saturating_add(1);
+            match step {
+                1 => {
+                    dst[..200].fill(0x11);
+                    Ok(200)
+                }
+                2 => Err(crate::syscall::Errno::EINTR),
+                3 => {
+                    dst[..300].fill(0x22);
+                    Ok(300)
+                }
+                _ => {
+                    let n = dst.len();
+                    dst.fill(0x33);
+                    Ok(n)
+                }
+            }
+        });
+        assert!(ok);
+        assert_eq!(step, 4);
+        assert!(out[..200].iter().all(|&b| b == 0x11));
+        assert!(out[200..500].iter().all(|&b| b == 0x22));
+        assert!(out[500..].iter().all(|&b| b == 0x33));
+
+        let mut eof_buf = [0u8; 16];
+        assert!(!fill_random_with(&mut eof_buf, |_| Ok(0)));
+        assert!(!fill_random_with(&mut eof_buf, |_| Err(crate::syscall::Errno::EAGAIN)));
     }
 }

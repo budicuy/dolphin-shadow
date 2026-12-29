@@ -62,6 +62,8 @@ impl Errno {
     pub const EPERM: Self = Self(1);
     /// Berkas atau perangkat tidak ditemukan (`ENOENT`).
     pub const ENOENT: Self = Self(2);
+    /// Syscall terinterupsi oleh sinyal (`EINTR`).
+    pub const EINTR: Self = Self(4);
     /// Nilai tidak cocok atau resource sibuk sementara (`EAGAIN`).
     pub const EAGAIN: Self = Self(11);
     /// Izin ditolak (`EACCES`).

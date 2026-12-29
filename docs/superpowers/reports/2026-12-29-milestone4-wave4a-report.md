@@ -20,7 +20,7 @@
 |---|---|
 | `cargo build --release --workspace` | PASS (`win64-runner` statis **916K**, `win64-wayland-runner` **2.1M**) |
 | `readelf -d target/release/win64-runner` | `Disana tidak ada daerah dinamis dalam berkas ini.` (100% statis) |
-| `cargo test --workspace` | **239/239 PASS** (`executable-runner` 26, `linux-host` 91, `portable-executable` 22, `wayland-runner` 38, `windows-runtime` 62; 0 gagal) |
+| `cargo test --workspace` | **240/240 PASS** (`executable-runner` 26, `linux-host` 92, `portable-executable` 22, `wayland-runner` 38, `windows-runtime` 62; 0 gagal) |
 | `cargo +nightly miri test -p portable-executable -p windows-runtime` | **84/84 PASS** (`portable-executable` 22/22 dalam 5.03s, `windows-runtime` 62/62 dalam 442.60s; 0 UB) |
 | `cargo clippy --workspace --all-targets -- -D warnings` | PASS (0 warning) |
 | Audit `#[allow(...)]` / `#![allow(...)]` di `crates/` | **0** |
