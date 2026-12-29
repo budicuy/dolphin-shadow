@@ -284,7 +284,6 @@ define_traced_stub!(k32_stub_get_temp_file_name_a, "kernel32.dll", "GetTempFileN
 define_traced_stub!(k32_stub_init_proc_attr_list, "kernel32.dll", "InitializeProcThreadAttributeList", StubReturnKind::Zero);
 define_traced_stub!(k32_stub_tz_to_sys, "kernel32.dll", "TzSpecificLocalTimeToSystemTime", StubReturnKind::Zero);
 define_traced_stub!(k32_stub_update_proc_attr, "kernel32.dll", "UpdateProcThreadAttribute", StubReturnKind::Zero);
-define_traced_stub!(k32_stub_wait_named_pipe_w, "kernel32.dll", "WaitNamedPipeW", StubReturnKind::Zero);
 
 /// resolve_kernel32_wave5a_symbol - Resolver 21 simbol tambahan `kernel32.dll` Wave 5A.
 pub fn resolve_kernel32_wave5a_symbol(name: &str) -> Option<VirtualAddress> {
@@ -308,7 +307,7 @@ pub fn resolve_kernel32_wave5a_symbol(name: &str) -> Option<VirtualAddress> {
         "TzSpecificLocalTimeToSystemTime" => (k32_stub_tz_to_sys as *const ()).addr(),
         "UpdateProcThreadAttribute" => (k32_stub_update_proc_attr as *const ()).addr(),
         "WaitForThreadpoolWorkCallbacks" => (k32_wait_for_threadpool_work_callbacks as *const ()).addr(),
-        "WaitNamedPipeW" => (k32_stub_wait_named_pipe_w as *const ()).addr(),
+        "WaitNamedPipeW" => (crate::cef_os_wave5b::k32_wait_named_pipe_w as *const ()).addr(),
         "lstrlenA" => (k32_lstrlen_a as *const ()).addr(),
         _ => return None,
     };

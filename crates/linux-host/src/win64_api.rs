@@ -56,7 +56,6 @@ const FILE_TYPE_UNKNOWN: u32 = 0x0000;
 const FILE_TYPE_DISK: u32 = 0x0001;
 const FILE_TYPE_CHAR: u32 = 0x0002;
 const FILE_TYPE_PIPE: u32 = 0x0003;
-const ERROR_BROKEN_PIPE: u32 = 109;
 const HEAP_ZERO_MEMORY: u32 = 0x0000_0008;
 const MEM_COMMIT: u32 = 0x0000_1000;
 const MEM_RESERVE: u32 = 0x0000_2000;
@@ -421,7 +420,10 @@ impl RuntimeState {
                 self.iocp_table.close_port(iocp_id, &mut self.ntsync);
                 (1, None)
             }
-            HandleEntry::NamedPipe(_) => (0, None),
+            HandleEntry::NamedPipe(pipe_id) => {
+                crate::cef_os_wave5b::release_named_pipe(pipe_id);
+                (1, None)
+            }
         }
     }
 }
@@ -460,7 +462,9 @@ impl Drop for RuntimeState {
                 HandleEntry::IoCompletionPort(iocp_id) => {
                     self.iocp_table.close_port(iocp_id, &mut self.ntsync);
                 }
-                HandleEntry::NamedPipe(_) => {}
+                HandleEntry::NamedPipe(pipe_id) => {
+                    crate::cef_os_wave5b::release_named_pipe(pipe_id);
+                }
             }
         }
         // Batalkan timer & named pipe milik runtime ini lalu tunggu seluruh worker keluar.
@@ -931,7 +935,7 @@ fn pwrite64_all(fd: FileDescriptor, data: &[u8], base_offset: i64) -> Result<usi
     Ok(written)
 }
 
-fn complete_overlapped_io(
+pub(crate) fn complete_overlapped_io(
     handle: u64,
     overlapped: *mut OverlappedLayout,
     transferred: u32,
@@ -1051,14 +1055,32 @@ extern "win64" fn win64_write_file(
         trace_named_call("kernel32.dll", "WriteFile", 0);
         return 0;
     }
-    if crate::cef_os_wave5b::is_named_pipe_handle(handle) {
-        if !bytes_written.is_null() {
-            // SAFETY: Pemanggil Win64 menjamin `bytes_written` writable bila non-null.
-            unsafe { bytes_written.write(0) };
+    let pipe_id = with_runtime(|state| match state.handles.get(Handle(handle)) {
+        Some(HandleEntry::NamedPipe(id)) => Some(id),
+        _ => None,
+    })
+    .flatten();
+    if let Some(id) = pipe_id {
+        let mut written_local = 0u32;
+        let out_ptr = if bytes_written.is_null() {
+            &mut written_local
+        } else {
+            bytes_written
+        };
+        let ok = crate::cef_os_wave5b::write_named_pipe(
+            id,
+            buffer,
+            bytes_to_write,
+            out_ptr,
+            overlapped.cast::<OverlappedLayout>(),
+        );
+        if ok == 1 && !overlapped.is_null() {
+            // SAFETY: `out_ptr` baru ditulis oleh `write_named_pipe`.
+            let written_val = unsafe { *out_ptr };
+            complete_overlapped_io(handle, overlapped.cast::<OverlappedLayout>(), written_val);
         }
-        set_current_last_error(ERROR_BROKEN_PIPE);
-        trace_named_call("kernel32.dll", "WriteFile", 0);
-        return 0;
+        trace_named_call("kernel32.dll", "WriteFile", u64::try_from(ok).unwrap_or(0));
+        return ok;
     }
     let Some(fd) = with_runtime(|state| writable_fd(state, Handle(handle))).flatten() else {
         set_current_last_error(Win32Error::ERROR_INVALID_HANDLE.0);
@@ -1148,18 +1170,15 @@ extern "win64" fn win64_write_console_w(
 }
 
 extern "win64" fn win64_get_file_type(handle: u64) -> u32 {
-    if crate::cef_os_wave5b::is_named_pipe_handle(handle) {
-        set_current_last_error(Win32Error::ERROR_SUCCESS.0);
-        trace_named_call("kernel32.dll", "GetFileType", u64::from(FILE_TYPE_PIPE));
-        return FILE_TYPE_PIPE;
-    }
     let file_type = with_runtime(|state| {
         if HandleTable::is_pseudo_console_handle(Handle(handle)).is_some() {
             (FILE_TYPE_CHAR, Win32Error::ERROR_SUCCESS.0)
-        } else if matches!(state.handles.get(Handle(handle)), Some(HandleEntry::File(_))) {
-            (FILE_TYPE_DISK, Win32Error::ERROR_SUCCESS.0)
         } else {
-            (FILE_TYPE_UNKNOWN, Win32Error::ERROR_INVALID_HANDLE.0)
+            match state.handles.get(Handle(handle)) {
+                Some(HandleEntry::File(_)) => (FILE_TYPE_DISK, Win32Error::ERROR_SUCCESS.0),
+                Some(HandleEntry::NamedPipe(_)) => (FILE_TYPE_PIPE, Win32Error::ERROR_SUCCESS.0),
+                _ => (FILE_TYPE_UNKNOWN, Win32Error::ERROR_INVALID_HANDLE.0),
+            }
         }
     });
     let (res, err) = file_type.unwrap_or((FILE_TYPE_UNKNOWN, Win32Error::ERROR_INVALID_HANDLE.0));
@@ -1967,13 +1986,15 @@ pub(crate) fn resolve_waitable_ntsync(state: &RuntimeState, handle: Handle) -> O
             Some(unsafe { cb.as_ref().done_event() })
         }
         HandleEntry::ChildProcess(proc_id) => state.process_manager.ntsync_event_for(proc_id),
+        HandleEntry::NamedPipe(pipe_id) => {
+            crate::cef_os_wave5b::waitable_event_for_named_pipe(pipe_id)
+        }
         HandleEntry::ConsoleStream(_)
         | HandleEntry::File(_)
         | HandleEntry::FindSearch(_)
         | HandleEntry::FileMapping(_)
         | HandleEntry::VirtualDevice(_)
-        | HandleEntry::IoCompletionPort(_)
-        | HandleEntry::NamedPipe(_) => None,
+        | HandleEntry::IoCompletionPort(_) => None,
     }
 }
 
@@ -2100,11 +2121,6 @@ pub(crate) extern "win64" fn win64_wait_for_single_object(handle: u64, timeout_m
 }
 
 pub(crate) extern "win64" fn win64_close_handle(handle: u64) -> i32 {
-    if crate::cef_os_wave5b::close_named_pipe_handle(handle) {
-        set_current_last_error(Win32Error::ERROR_SUCCESS.0);
-        trace_named_call("kernel32.dll", "CloseHandle", 1);
-        return 1;
-    }
     let outcome = with_runtime(|state| state.close_handle_inner(Handle(handle)));
     let (ok, thread_ref) = match outcome {
         Some((res, cb)) => {
@@ -2700,8 +2716,16 @@ fn create_file_common(
     path: &str,
     desired_access: u32,
     creation_disposition: u32,
+    flags: u32,
     api_name: &str,
 ) -> u64 {
+    const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
+    if let Some(pipe_handle) =
+        crate::cef_os_wave5b::open_named_pipe_client(path, (flags & FILE_FLAG_OVERLAPPED) != 0)
+    {
+        trace_named_call("kernel32.dll", api_name, pipe_handle);
+        return pipe_handle;
+    }
     if let Some(dev_name) = windows_runtime::device_namespace::parse_device_path(path) {
         let dev_res = with_runtime(|state| {
             let dev_id = state
@@ -2771,13 +2795,13 @@ extern "win64" fn win64_create_file_a(
     _share_mode: u32,
     _security_attrs: *mut u8,
     creation_disposition: u32,
-    _flags: u32,
+    flags: u32,
     _template: u64,
 ) -> u64 {
     let Some(path) = read_ansi_c_str(file_name) else {
         return Handle::INVALID_HANDLE_VALUE.0;
     };
-    create_file_common(path, desired_access, creation_disposition, "CreateFileA")
+    create_file_common(path, desired_access, creation_disposition, flags, "CreateFileA")
 }
 
 pub(crate) extern "win64" fn win64_create_file_w(
@@ -2786,7 +2810,7 @@ pub(crate) extern "win64" fn win64_create_file_w(
     _share_mode: u32,
     _security_attrs: *mut u8,
     creation_disposition: u32,
-    _flags: u32,
+    flags: u32,
     _template: u64,
 ) -> u64 {
     let Some(bytes) = read_wide_c_str(file_name) else {
@@ -2795,7 +2819,7 @@ pub(crate) extern "win64" fn win64_create_file_w(
     let Ok(path) = core::str::from_utf8(&bytes) else {
         return Handle::INVALID_HANDLE_VALUE.0;
     };
-    create_file_common(path, desired_access, creation_disposition, "CreateFileW")
+    create_file_common(path, desired_access, creation_disposition, flags, "CreateFileW")
 }
 
 extern "win64" fn win64_read_file(
@@ -2810,14 +2834,32 @@ extern "win64" fn win64_read_file(
         trace_named_call("kernel32.dll", "ReadFile", 0);
         return 0;
     }
-    if crate::cef_os_wave5b::is_named_pipe_handle(handle) {
-        if !bytes_read.is_null() {
-            // SAFETY: Pemanggil Win64 menjamin `bytes_read` writable bila non-null.
-            unsafe { bytes_read.write(0) };
+    let pipe_id = with_runtime(|state| match state.handles.get(Handle(handle)) {
+        Some(HandleEntry::NamedPipe(id)) => Some(id),
+        _ => None,
+    })
+    .flatten();
+    if let Some(id) = pipe_id {
+        let mut read_local = 0u32;
+        let out_ptr = if bytes_read.is_null() {
+            &mut read_local
+        } else {
+            bytes_read
+        };
+        let ok = crate::cef_os_wave5b::read_named_pipe(
+            id,
+            buffer,
+            bytes_to_read,
+            out_ptr,
+            overlapped.cast::<OverlappedLayout>(),
+        );
+        if ok == 1 && !overlapped.is_null() {
+            // SAFETY: `out_ptr` baru ditulis oleh `read_named_pipe`.
+            let read_val = unsafe { *out_ptr };
+            complete_overlapped_io(handle, overlapped.cast::<OverlappedLayout>(), read_val);
         }
-        set_current_last_error(ERROR_BROKEN_PIPE);
-        trace_named_call("kernel32.dll", "ReadFile", 0);
-        return 0;
+        trace_named_call("kernel32.dll", "ReadFile", u64::try_from(ok).unwrap_or(0));
+        return ok;
     }
     let Some(fd) = with_runtime(|state| readable_fd(state, Handle(handle))).flatten() else {
         set_current_last_error(Win32Error::ERROR_INVALID_HANDLE.0);

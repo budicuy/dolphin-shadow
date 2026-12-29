@@ -593,7 +593,6 @@ define_traced_stub!(stub_move_file_w, "kernel32.dll", "MoveFileW", StubReturnKin
 define_traced_stub!(stub_open_event_a, "kernel32.dll", "OpenEventA", StubReturnKind::Win32Error(120));
 define_traced_stub!(stub_open_event_w, "kernel32.dll", "OpenEventW", StubReturnKind::Win32Error(120));
 define_traced_stub!(stub_open_file_by_id, "kernel32.dll", "OpenFileById", StubReturnKind::Win32Error(120));
-define_traced_stub!(stub_peek_named_pipe, "kernel32.dll", "PeekNamedPipe", StubReturnKind::Win32Error(120));
 define_traced_stub!(stub_query_dos_device_w, "kernel32.dll", "QueryDosDeviceW", StubReturnKind::Win32Error(120));
 define_traced_stub!(stub_queue_user_a_p_c, "kernel32.dll", "QueueUserAPC", StubReturnKind::Win32Error(120));
 define_traced_stub!(stub_read_console_a, "kernel32.dll", "ReadConsoleA", StubReturnKind::Win32Error(120));
@@ -693,7 +692,7 @@ pub fn resolve_kernel32_wave3a_stub(name: &str) -> Option<VirtualAddress> {
         "OpenFileById" => (stub_open_file_by_id as *const ()).addr(),
         "OpenFileMappingW" => (crate::kernel32_wave3a::k32_open_file_mapping_w as *const ()).addr(),
         "OpenThread" => (crate::win64_api::win64_open_thread as *const ()).addr(),
-        "PeekNamedPipe" => (stub_peek_named_pipe as *const ()).addr(),
+        "PeekNamedPipe" => (crate::cef_os_wave5b::k32_peek_named_pipe as *const ()).addr(),
         "QueryDosDeviceW" => (stub_query_dos_device_w as *const ()).addr(),
         "QueueUserAPC" => (stub_queue_user_a_p_c as *const ()).addr(),
         "ReadConsoleA" => (stub_read_console_a as *const ()).addr(),
