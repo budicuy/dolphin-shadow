@@ -1,13 +1,26 @@
 // Copyright (c) budicuy by dolphin developer 2026
 //! Perluasan 14 modul OS non-grafis Wave 5B kelompok Chromium/CEF (170 bernama + 5 ordinal).
 
+extern crate alloc;
+
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
 use portable_executable::{SymbolLookup, VirtualAddress};
+use windows_runtime::nt_types::Win32Error;
+use windows_runtime::ntsync::{EventResetMode, InitialEventState, NtSyncBackend, NtSyncObjectId};
 
 use crate::define_traced_stub;
 use crate::msvcrt_api::msvcrt_abort;
-use crate::syscall::sys_clock_gettime_monotonic_ns;
+use crate::ntsync_device::LinuxNtSyncDevice;
+use crate::sync_primitives::FutexLock;
+use crate::syscall::{FileDescriptor, sys_clock_gettime_monotonic_ns, sys_close};
 use crate::traced_stub::{StubReturnKind, log_traced_stub_once};
-use crate::win64_api::{set_last_error_code, win64_set_event, win64_virtual_alloc, win64_virtual_free};
+use crate::win64_api::{
+    OverlappedLayout, set_last_error_code, trace_named_call, win64_set_event, win64_virtual_alloc,
+    win64_virtual_free, with_runtime,
+};
 
 const ERROR_ACCESS_DENIED: u32 = 5;
 const ERROR_INVALID_PARAMETER: u32 = 87;
@@ -358,18 +371,179 @@ extern "win64" fn ws2_wsa_set_event(event: u64) -> i32 {
     win64_set_event(event)
 }
 
+const NAMED_PIPE_HANDLE_TAG: u64 = 0x5049_5045_0000_0000;
+const INVALID_HANDLE_VALUE: u64 = u64::MAX;
+const STATUS_PENDING: u64 = 0x0000_0103;
+const ERROR_OPERATION_ABORTED: u32 = 995;
+const ERROR_IO_PENDING: u32 = 997;
+
+struct NamedPipeRecord {
+    handle: u64,
+    wake_event: NtSyncObjectId,
+    closed: AtomicBool,
+}
+
+impl Drop for NamedPipeRecord {
+    fn drop(&mut self) {
+        if let Ok(raw) = i32::try_from(self.wake_event.0) {
+            let _ = sys_close(FileDescriptor::from_raw(raw));
+        }
+    }
+}
+
+static NEXT_NAMED_PIPE_ID: AtomicU64 = AtomicU64::new(1);
+static NAMED_PIPES: FutexLock<Vec<Arc<NamedPipeRecord>>> = FutexLock::new(Vec::new());
+
+fn create_named_pipe_inner(non_null_name: bool, api_name: &str) -> u64 {
+    if !non_null_name {
+        set_last_error_code(ERROR_INVALID_PARAMETER);
+        trace_named_call("kernel32.dll", api_name, INVALID_HANDLE_VALUE);
+        return INVALID_HANDLE_VALUE;
+    }
+    let Some(wake_event) = with_runtime(|state| {
+        state
+            .ntsync
+            .create_event(EventResetMode::Manual, InitialEventState::Nonsignaled)
+            .ok()
+    })
+    .flatten() else {
+        set_last_error_code(Win32Error::ERROR_NOT_ENOUGH_MEMORY.0);
+        trace_named_call("kernel32.dll", api_name, INVALID_HANDLE_VALUE);
+        return INVALID_HANDLE_VALUE;
+    };
+    let handle = NAMED_PIPE_HANDLE_TAG | NEXT_NAMED_PIPE_ID.fetch_add(1, Ordering::Relaxed);
+    NAMED_PIPES.lock().push(Arc::new(NamedPipeRecord {
+        handle,
+        wake_event,
+        closed: AtomicBool::new(false),
+    }));
+    trace_named_call("kernel32.dll", api_name, handle);
+    handle
+}
+
+extern "win64" fn k32_create_named_pipe_a(
+    name: *const u8,
+    _open_mode: u32,
+    _pipe_mode: u32,
+    _max_instances: u32,
+    _out_buf_size: u32,
+    _in_buf_size: u32,
+    _default_timeout: u32,
+    _sec_attr: *const u8,
+) -> u64 {
+    create_named_pipe_inner(!name.is_null(), "CreateNamedPipeA")
+}
+
+extern "win64" fn k32_create_named_pipe_w(
+    name: *const u16,
+    _open_mode: u32,
+    _pipe_mode: u32,
+    _max_instances: u32,
+    _out_buf_size: u32,
+    _in_buf_size: u32,
+    _default_timeout: u32,
+    _sec_attr: *const u8,
+) -> u64 {
+    create_named_pipe_inner(!name.is_null(), "CreateNamedPipeW")
+}
+
+extern "win64" fn k32_connect_named_pipe(h_pipe: u64, lp_overlapped: *mut OverlappedLayout) -> i32 {
+    let rec = {
+        let guard = NAMED_PIPES.lock();
+        guard.iter().find(|r| r.handle == h_pipe).cloned()
+    };
+    let Some(pipe) = rec else {
+        set_last_error_code(Win32Error::ERROR_INVALID_HANDLE.0);
+        trace_named_call("kernel32.dll", "ConnectNamedPipe", 0);
+        return 0;
+    };
+    if !lp_overlapped.is_null() {
+        // SAFETY: `lp_overlapped` diverifikasi non-null writable 32 byte.
+        unsafe {
+            (*lp_overlapped).internal = STATUS_PENDING;
+            (*lp_overlapped).internal_high = 0;
+        }
+        set_last_error_code(ERROR_IO_PENDING);
+        trace_named_call("kernel32.dll", "ConnectNamedPipe", 0);
+        return 0;
+    }
+    if !pipe.closed.load(Ordering::Acquire)
+        && let Some(device_fd) = with_runtime(|state| state.ntsync.device_fd())
+    {
+        let _ = LinuxNtSyncDevice::wait_single_raw(device_fd, pipe.wake_event, u32::MAX);
+    }
+    set_last_error_code(ERROR_OPERATION_ABORTED);
+    trace_named_call("kernel32.dll", "ConnectNamedPipe", 0);
+    0
+}
+
+extern "win64" fn k32_disconnect_named_pipe(h_pipe: u64) -> i32 {
+    let rec = {
+        let guard = NAMED_PIPES.lock();
+        guard.iter().find(|r| r.handle == h_pipe).cloned()
+    };
+    let Some(pipe) = rec else {
+        set_last_error_code(Win32Error::ERROR_INVALID_HANDLE.0);
+        return 0;
+    };
+    pipe.closed.store(true, Ordering::Release);
+    let _ = LinuxNtSyncDevice::set_event_raw(pipe.wake_event);
+    1
+}
+
+/// close_named_pipe_handle - Menutup handle named pipe server dan membangunkan `ConnectNamedPipe`.
+///
+/// # Parameters
+/// - `handle`: Handle Win32 yang diuji oleh `CloseHandle`.
+///
+/// # Returns
+/// `true` bila `handle` merupakan handle named pipe yang berhasil ditutup.
+///
+/// # Context
+/// Dipanggil dari `win64_close_handle` sebelum pencarian tabel handle umum.
+pub(crate) fn close_named_pipe_handle(handle: u64) -> bool {
+    if (handle & 0xFFFF_FFFF_0000_0000) != NAMED_PIPE_HANDLE_TAG {
+        return false;
+    }
+    let removed = {
+        let mut guard = NAMED_PIPES.lock();
+        guard
+            .iter()
+            .position(|r| r.handle == handle)
+            .map(|pos| guard.swap_remove(pos))
+    };
+    if let Some(pipe) = removed {
+        pipe.closed.store(true, Ordering::Release);
+        let _ = LinuxNtSyncDevice::set_event_raw(pipe.wake_event);
+        true
+    } else {
+        false
+    }
+}
+
+/// cancel_all_named_pipes - Membangunkan seluruh thread `ConnectNamedPipe` saat proses shutdown.
+///
+/// # Context
+/// Dipanggil oleh `cancel_all_timers()` sebelum `reap_all()` saat `ExitProcess`.
+pub(crate) fn cancel_all_named_pipes() {
+    let drained: Vec<Arc<NamedPipeRecord>> = {
+        let mut guard = NAMED_PIPES.lock();
+        guard.drain(..).collect()
+    };
+    for pipe in drained {
+        pipe.closed.store(true, Ordering::Release);
+        let _ = LinuxNtSyncDevice::set_event_raw(pipe.wake_event);
+    }
+}
+
 // --- `kernel32.dll` (+78 bernama, +0 ordinal) ---
 define_traced_stub!(os5b_kernel32_000, "kernel32.dll", "AssignProcessToJobObject", StubReturnKind::Zero);
 define_traced_stub!(os5b_kernel32_001, "kernel32.dll", "CancelIoEx", StubReturnKind::Zero);
 define_traced_stub!(os5b_kernel32_002, "kernel32.dll", "ClearCommError", StubReturnKind::Zero);
-define_traced_stub!(os5b_kernel32_003, "kernel32.dll", "ConnectNamedPipe", StubReturnKind::Zero);
 define_traced_stub!(os5b_kernel32_004, "kernel32.dll", "CreateHardLinkW", StubReturnKind::Zero);
 define_traced_stub!(os5b_kernel32_005, "kernel32.dll", "CreateJobObjectW", StubReturnKind::Zero);
 define_traced_stub!(os5b_kernel32_006, "kernel32.dll", "CreateMemoryResourceNotification", StubReturnKind::Zero);
-define_traced_stub!(os5b_kernel32_007, "kernel32.dll", "CreateNamedPipeA", StubReturnKind::Zero);
-define_traced_stub!(os5b_kernel32_008, "kernel32.dll", "CreateNamedPipeW", StubReturnKind::Zero);
 define_traced_stub!(os5b_kernel32_009, "kernel32.dll", "CreateRemoteThread", StubReturnKind::Zero);
-define_traced_stub!(os5b_kernel32_010, "kernel32.dll", "DisconnectNamedPipe", StubReturnKind::Zero);
 define_traced_stub!(os5b_kernel32_011, "kernel32.dll", "EnumSystemLocalesEx", StubReturnKind::Zero);
 define_traced_stub!(os5b_kernel32_012, "kernel32.dll", "EscapeCommFunction", StubReturnKind::Zero);
 define_traced_stub!(os5b_kernel32_013, "kernel32.dll", "FindCloseChangeNotification", StubReturnKind::Zero);
@@ -426,14 +600,14 @@ pub fn resolve_kernel32_wave5b_symbol(name: &str) -> Option<VirtualAddress> {
         "CancelIoEx" => (os5b_kernel32_001 as *const ()).addr(),
         "CheckRemoteDebuggerPresent" => (k32_check_remote_debugger_present as *const ()).addr(),
         "ClearCommError" => (os5b_kernel32_002 as *const ()).addr(),
-        "ConnectNamedPipe" => (os5b_kernel32_003 as *const ()).addr(),
+        "ConnectNamedPipe" => (k32_connect_named_pipe as *const ()).addr(),
         "CreateHardLinkW" => (os5b_kernel32_004 as *const ()).addr(),
         "CreateJobObjectW" => (os5b_kernel32_005 as *const ()).addr(),
         "CreateMemoryResourceNotification" => (os5b_kernel32_006 as *const ()).addr(),
-        "CreateNamedPipeA" => (os5b_kernel32_007 as *const ()).addr(),
-        "CreateNamedPipeW" => (os5b_kernel32_008 as *const ()).addr(),
+        "CreateNamedPipeA" => (k32_create_named_pipe_a as *const ()).addr(),
+        "CreateNamedPipeW" => (k32_create_named_pipe_w as *const ()).addr(),
         "CreateRemoteThread" => (os5b_kernel32_009 as *const ()).addr(),
-        "DisconnectNamedPipe" => (os5b_kernel32_010 as *const ()).addr(),
+        "DisconnectNamedPipe" => (k32_disconnect_named_pipe as *const ()).addr(),
         "EnumSystemLocalesEx" => (os5b_kernel32_011 as *const ()).addr(),
         "EscapeCommFunction" => (os5b_kernel32_012 as *const ()).addr(),
         "FindCloseChangeNotification" => (os5b_kernel32_013 as *const ()).addr(),
@@ -1130,5 +1304,105 @@ mod tests {
         assert_eq!(os5b_shell32_074(), u64::from(E_NOTIMPL)); // SHCreateItemFromParsingName
         assert_eq!(os5b_secur32_098(), 0); // GetUserNameExW -> FALSE
         assert_eq!(os5b_shlwapi_136(), u64::from(E_NOTIMPL)); // AssocQueryStringW
+    }
+
+    #[test]
+    fn cef_os_wave5b_named_pipe_blocks_on_ntsync_and_wakes_on_close() {
+        let state = crate::win64_api::tests::make_test_state_for_sibling();
+        let lock = crate::sync_primitives::FutexLock::new(state);
+        let _serial = crate::win64_api::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
+        let _guard = crate::win64_api::ActiveRuntimeGuard::install(&lock);
+
+        let Some(create_va) = resolve_kernel32_wave5b_symbol("CreateNamedPipeA") else {
+            panic!("missing CreateNamedPipeA");
+        };
+        let Some(connect_va) = resolve_kernel32_wave5b_symbol("ConnectNamedPipe") else {
+            panic!("missing ConnectNamedPipe");
+        };
+
+        // SAFETY: Memanggil fungsi `extern "win64"` yang baru diresolusi.
+        unsafe {
+            let create_pipe: extern "win64" fn(
+                *const u8,
+                u32,
+                u32,
+                u32,
+                u32,
+                u32,
+                u32,
+                *const u8,
+            ) -> u64 = core::mem::transmute(core::ptr::with_exposed_provenance::<()>(
+                usize::try_from(create_va.as_u64()).unwrap_or(0),
+            ));
+            let connect_pipe: extern "win64" fn(
+                u64,
+                *mut crate::win64_api::OverlappedLayout,
+            ) -> i32 = core::mem::transmute(core::ptr::with_exposed_provenance::<()>(
+                usize::try_from(connect_va.as_u64()).unwrap_or(0),
+            ));
+
+            // Nama NULL wajib gagal dengan INVALID_HANDLE_VALUE (bukan 0).
+            assert_eq!(
+                create_pipe(core::ptr::null(), 3, 0, 1, 4096, 4096, 0, core::ptr::null()),
+                u64::MAX
+            );
+
+            let h = create_pipe(
+                c"\\\\.\\pipe\\test_ipc_pipe".as_ptr().cast::<u8>(),
+                3,
+                0,
+                1,
+                4096,
+                4096,
+                0,
+                core::ptr::null(),
+            );
+            assert_ne!(h, 0);
+            assert_ne!(h, u64::MAX);
+
+            // ConnectNamedPipe overlapped menandai STATUS_PENDING (0x103) dan mengembalikan 0.
+            let mut ov = crate::win64_api::OverlappedLayout::default();
+            assert_eq!(connect_pipe(h, &mut ov), 0);
+            assert_eq!(ov.internal, 0x0000_0103);
+
+            // ConnectNamedPipe sinkron memblokir pada /dev/ntsync hingga CloseHandle membangunkannya.
+            static WAITER_DONE: core::sync::atomic::AtomicU32 =
+                core::sync::atomic::AtomicU32::new(0);
+            static PIPE_ARG: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+            WAITER_DONE.store(0, core::sync::atomic::Ordering::Release);
+            PIPE_ARG.store(h, core::sync::atomic::Ordering::Release);
+            extern "win64" fn pipe_waiter(fn_raw: *mut u8) -> u32 {
+                // SAFETY: `fn_raw` adalah alamat fungsi `ConnectNamedPipe`.
+                let f: extern "win64" fn(u64, *mut crate::win64_api::OverlappedLayout) -> i32 =
+                    unsafe { core::mem::transmute(fn_raw) };
+                let _ = f(
+                    PIPE_ARG.load(core::sync::atomic::Ordering::Acquire),
+                    core::ptr::null_mut(),
+                );
+                WAITER_DONE.store(1, core::sync::atomic::Ordering::Release);
+                0
+            }
+            let th = crate::win64_api::win64_create_thread(
+                core::ptr::null_mut(),
+                0,
+                Some(pipe_waiter),
+                core::ptr::with_exposed_provenance_mut::<u8>(
+                    usize::try_from(connect_va.as_u64()).unwrap_or(0),
+                ),
+                0,
+                core::ptr::null_mut(),
+            );
+            assert_ne!(th, 0);
+            let _ = crate::syscall::sys_nanosleep(15_000_000);
+            assert_eq!(
+                WAITER_DONE.load(core::sync::atomic::Ordering::Acquire),
+                0,
+                "synchronous ConnectNamedPipe must block instead of failing immediately"
+            );
+            assert_eq!(crate::win64_api::win64_close_handle(h), 1);
+            assert_eq!(crate::win64_api::win64_wait_for_single_object(th, 5000), 0);
+            assert_eq!(WAITER_DONE.load(core::sync::atomic::Ordering::Acquire), 1);
+            let _ = crate::win64_api::win64_close_handle(th);
+        }
     }
 }

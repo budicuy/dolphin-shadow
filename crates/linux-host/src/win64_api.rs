@@ -2080,6 +2080,11 @@ pub(crate) extern "win64" fn win64_wait_for_single_object(handle: u64, timeout_m
 }
 
 pub(crate) extern "win64" fn win64_close_handle(handle: u64) -> i32 {
+    if crate::cef_os_wave5b::close_named_pipe_handle(handle) {
+        set_current_last_error(Win32Error::ERROR_SUCCESS.0);
+        trace_named_call("kernel32.dll", "CloseHandle", 1);
+        return 1;
+    }
     let outcome = with_runtime(|state| state.close_handle_inner(Handle(handle)));
     let (ok, thread_ref) = match outcome {
         Some((res, cb)) => {
