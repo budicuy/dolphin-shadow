@@ -932,6 +932,103 @@ extern "win64" fn advapi32_get_length_sid(sid: *const u8) -> u32 {
     8u32.saturating_add(clamped.saturating_mul(4))
 }
 
+extern "win64" fn advapi32_is_valid_sid(sid: *const u8) -> i32 {
+    if sid.is_null() {
+        return 0;
+    }
+    // SAFETY: Offset 0 menyimpan `Revision` (1), offset 1 menyimpan `SubAuthorityCount` (<= 15).
+    let (rev, count) = unsafe { (sid.read(), sid.add(1).read()) };
+    i32::from(rev == 1 && count <= 15)
+}
+
+extern "win64" fn advapi32_equal_sid(sid1: *const u8, sid2: *const u8) -> i32 {
+    if advapi32_is_valid_sid(sid1) == 0 || advapi32_is_valid_sid(sid2) == 0 {
+        return 0;
+    }
+    let len1 = advapi32_get_length_sid(sid1);
+    let len2 = advapi32_get_length_sid(sid2);
+    if len1 != len2 {
+        return 0;
+    }
+    let n = usize::try_from(len1).unwrap_or(0);
+    // SAFETY: Kedua SID tervalidasi dengan panjang `n` byte.
+    let (s1, s2) = unsafe { (core::slice::from_raw_parts(sid1, n), core::slice::from_raw_parts(sid2, n)) };
+    i32::from(s1 == s2)
+}
+
+extern "win64" fn advapi32_copy_sid(dst_len: u32, dst: *mut u8, src: *const u8) -> i32 {
+    if dst.is_null() || advapi32_is_valid_sid(src) == 0 {
+        return 0;
+    }
+    let needed = advapi32_get_length_sid(src);
+    if dst_len < needed {
+        return 0;
+    }
+    let n = usize::try_from(needed).unwrap_or(0);
+    // SAFETY: `dst_len >= needed` dan `src` adalah SID valid sepanjang `n` byte.
+    unsafe { core::ptr::copy_nonoverlapping(src, dst, n) };
+    1
+}
+
+extern "win64" fn advapi32_get_sid_sub_authority_count(sid: *const u8) -> *const u8 {
+    if sid.is_null() {
+        return core::ptr::null();
+    }
+    // SAFETY: Offset 1 pada `SID` menyimpan `SubAuthorityCount`.
+    unsafe { sid.add(1) }
+}
+
+extern "win64" fn advapi32_get_sid_sub_authority(sid: *const u8, index: u32) -> *const u32 {
+    if advapi32_is_valid_sid(sid) == 0 {
+        return core::ptr::null();
+    }
+    // SAFETY: Offset 1 tervalidasi `<= 15`.
+    let count = u32::from(unsafe { sid.add(1).read() });
+    if index >= count {
+        return core::ptr::null();
+    }
+    let off = 8usize.saturating_add(usize::try_from(index).unwrap_or(0).saturating_mul(4));
+    // SAFETY: `index < count <= 15` menjamin `SID` memiliki elemen `SubAuthority[index]`.
+    unsafe { sid.add(off).cast::<u32>() }
+}
+
+extern "win64" fn advapi32_get_kernel_object_security(
+    _handle: u64,
+    _security_info: u32,
+    sd_out: *mut u8,
+    sd_len: u32,
+    len_needed: *mut u32,
+) -> i32 {
+    const SD_SIZE: u32 = 40;
+    if !len_needed.is_null() {
+        // SAFETY: Pemanggil Win64 menjamin `len_needed` writable 4 byte bila non-null.
+        unsafe { len_needed.write(SD_SIZE) };
+    }
+    if sd_out.is_null() || sd_len < SD_SIZE {
+        crate::win64_api::set_last_error_code(122); // ERROR_INSUFFICIENT_BUFFER
+        trace_named_call("advapi32.dll", "GetKernelObjectSecurity", 0);
+        return 0;
+    }
+    // SAFETY: `sd_out` non-null dan `sd_len >= 40`.
+    unsafe {
+        core::ptr::write_bytes(sd_out, 0, usize::try_from(SD_SIZE).unwrap_or(40));
+        sd_out.write(1); // Revision = 1
+        // SE_SELF_RELATIVE (0x8000) | SE_DACL_PRESENT (0x0004)
+        sd_out.add(2).cast::<u16>().write_unaligned(0x8004);
+    }
+    trace_named_call("advapi32.dll", "GetKernelObjectSecurity", 1);
+    1
+}
+
+extern "win64" fn advapi32_set_kernel_object_security(
+    _handle: u64,
+    _security_info: u32,
+    _sd: *const u8,
+) -> i32 {
+    trace_named_call("advapi32.dll", "SetKernelObjectSecurity", 1);
+    1
+}
+
 /// resolve_advapi32_symbol - Callback `BuiltinModuleRegistry` untuk `advapi32.dll`.
 ///
 /// # Parameters
@@ -949,11 +1046,18 @@ pub fn resolve_advapi32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddres
     let acl_addr = match name {
         "AddAccessAllowedAce" => (advapi32_add_access_allowed_ace as *const ()).addr(),
         "AddAccessAllowedAceEx" => (advapi32_add_access_allowed_ace_ex as *const ()).addr(),
+        "CopySid" => (advapi32_copy_sid as *const ()).addr(),
+        "EqualSid" => (advapi32_equal_sid as *const ()).addr(),
+        "GetKernelObjectSecurity" => (advapi32_get_kernel_object_security as *const ()).addr(),
         "GetLengthSid" => (advapi32_get_length_sid as *const ()).addr(),
+        "GetSidSubAuthority" => (advapi32_get_sid_sub_authority as *const ()).addr(),
+        "GetSidSubAuthorityCount" => (advapi32_get_sid_sub_authority_count as *const ()).addr(),
         "InitializeAcl" => (advapi32_initialize_acl as *const ()).addr(),
         "InitializeSecurityDescriptor" => {
             (advapi32_initialize_security_descriptor as *const ()).addr()
         }
+        "IsValidSid" => (advapi32_is_valid_sid as *const ()).addr(),
+        "SetKernelObjectSecurity" => (advapi32_set_kernel_object_security as *const ()).addr(),
         "SetSecurityDescriptorDacl" => (advapi32_set_security_descriptor_dacl as *const ()).addr(),
         _ => 0,
     };
@@ -1313,6 +1417,43 @@ mod tests {
             let sid = [1u8, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 0x20, 2, 0, 0];
             assert_eq!(get_sid_len(core::ptr::null()), 0);
             assert_eq!(get_sid_len(sid.as_ptr()), 16);
+
+            let is_valid_sid: extern "win64" fn(*const u8) -> i32 =
+                core::mem::transmute(resolve("IsValidSid"));
+            assert_eq!(is_valid_sid(core::ptr::null()), 0);
+            assert_eq!(is_valid_sid(sid.as_ptr()), 1);
+            let bad_sid = [2u8, 2, 0, 0, 0, 0, 0, 5];
+            assert_eq!(is_valid_sid(bad_sid.as_ptr()), 0);
+
+            let get_obj_sec: extern "win64" fn(u64, u32, *mut u8, u32, *mut u32) -> i32 =
+                core::mem::transmute(resolve("GetKernelObjectSecurity"));
+            let mut needed = 0u32;
+            let mut sec_buf = [0xFFu8; 40];
+            assert_eq!(get_obj_sec(1, 4, core::ptr::null_mut(), 0, &mut needed), 0);
+            assert_eq!(needed, 40);
+            assert_eq!(get_obj_sec(1, 4, sec_buf.as_mut_ptr(), 40, &mut needed), 1);
+            assert_eq!(sec_buf[0], 1);
+
+            let equal_sid: extern "win64" fn(*const u8, *const u8) -> i32 =
+                core::mem::transmute(resolve("EqualSid"));
+            assert_eq!(equal_sid(sid.as_ptr(), sid.as_ptr()), 1);
+            assert_eq!(equal_sid(sid.as_ptr(), core::ptr::null()), 0);
+
+            let copy_sid: extern "win64" fn(u32, *mut u8, *const u8) -> i32 =
+                core::mem::transmute(resolve("CopySid"));
+            let mut sid_copy = [0u8; 16];
+            assert_eq!(copy_sid(8, sid_copy.as_mut_ptr(), sid.as_ptr()), 0);
+            assert_eq!(copy_sid(16, sid_copy.as_mut_ptr(), sid.as_ptr()), 1);
+            assert_eq!(sid_copy, sid);
+
+            let sub_cnt: extern "win64" fn(*const u8) -> *const u8 =
+                core::mem::transmute(resolve("GetSidSubAuthorityCount"));
+            assert_eq!(*sub_cnt(sid.as_ptr()), 2);
+
+            let sub_auth: extern "win64" fn(*const u8, u32) -> *const u32 =
+                core::mem::transmute(resolve("GetSidSubAuthority"));
+            assert_eq!(*sub_auth(sid.as_ptr(), 0), 32);
+            assert_eq!(*sub_auth(sid.as_ptr(), 1), 0x220);
         }
     }
 
