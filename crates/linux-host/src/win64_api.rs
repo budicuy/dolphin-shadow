@@ -1073,6 +1073,13 @@ pub(crate) fn is_loader_trace_enabled() -> bool {
     LOADER_TRACE_ENABLED.load(Ordering::Relaxed)
 }
 
+#[inline]
+fn exit_stack_slot_in_bounds(addr: u64, stack_limit: u64, stack_base: u64) -> bool {
+    stack_base > stack_limit
+        && addr >= stack_limit
+        && addr.checked_add(8).is_some_and(|end| end <= stack_base)
+}
+
 extern "win64" fn win64_exit_process(exit_code: u32) -> ! {
     if is_loader_trace_enabled() {
         let mut msg = SmallVec::<[u8; 96]>::new();
@@ -1085,12 +1092,17 @@ extern "win64" fn win64_exit_process(exit_code: u32) -> ! {
         unsafe {
             core::arch::asm!("mov {}, rsp", out(reg) sp, options(nomem, nostack, preserves_flags));
         }
+        let (stack_limit, stack_base) =
+            with_current_thread(|ctx| ctx.stack_bounds()).unwrap_or((0, 0));
         let mut loc_buf = [0u8; 96];
         let mut found = 0usize;
         for slot in 0..64usize {
             let Some(addr) = sp.checked_add(u64::try_from(slot * 8).unwrap_or(0)) else {
                 break;
             };
+            if !exit_stack_slot_in_bounds(addr, stack_limit, stack_base) {
+                break;
+            }
             let Ok(ptr_usize) = usize::try_from(addr) else {
                 break;
             };
@@ -2872,8 +2884,14 @@ pub(crate) extern "win64" fn win64_create_thread(
         // SAFETY: `cb` hidup di bawah referensi registri + child thread.
         unsafe { cb.as_ref().retain() };
         state.thread_manager.register(cb);
-        // SAFETY: `cb` baru diregistrasi dan masih hidup di bawah lock runtime.
-        let child_tls_arr = unsafe { cb.as_ref().static_tls_array_ptr() };
+        // SAFETY: `cb` baru diregistrasi dan dicek `!is_exited()` di bawah lock runtime.
+        let child_tls_arr = unsafe {
+            if cb.as_ref().is_exited() {
+                0
+            } else {
+                cb.as_ref().static_tls_array_ptr()
+            }
+        };
         state.propagate_all_static_tls_to(child_tls_arr);
         state.handles.insert(HandleEntry::Thread(obj_id))
     })
@@ -5244,5 +5262,16 @@ pub(crate) mod tests {
         assert_eq!(out.r10, 0x6666_7777_8888_9999);
         assert_eq!(out.r11, 0x7777_8888_9999_AAAA);
         assert_eq!(out.eflags & 0x0040, 0x0040); // ZF preserved
+    }
+
+    #[test]
+    fn win64_api_exit_stack_slot_in_bounds_rejects_out_of_range_addresses() {
+        assert!(exit_stack_slot_in_bounds(0x1000, 0x1000, 0x2000));
+        assert!(exit_stack_slot_in_bounds(0x1FF8, 0x1000, 0x2000));
+        assert!(!exit_stack_slot_in_bounds(0x1FF9, 0x1000, 0x2000));
+        assert!(!exit_stack_slot_in_bounds(0x2000, 0x1000, 0x2000));
+        assert!(!exit_stack_slot_in_bounds(0x0FF8, 0x1000, 0x2000));
+        assert!(!exit_stack_slot_in_bounds(0x1000, 0, 0));
+        assert!(!exit_stack_slot_in_bounds(u64::MAX - 2, 0x1000, u64::MAX));
     }
 }
