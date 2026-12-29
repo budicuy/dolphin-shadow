@@ -1,6 +1,9 @@
 // Copyright (c) budicuy by dolphin developer 2026
 //! Parser argumen CLI bebas `std` untuk binary `win64-runner`.
 
+extern crate alloc;
+
+use alloc::vec::Vec;
 use linux_host::{
     DriveLetter, DriverMode, LoaderTraceMode, TraceFilter, parse_drive_spec, parse_driver_mode,
 };
@@ -8,7 +11,7 @@ use smallvec::SmallVec;
 
 /// Pesan penggunaan ringkas CLI `win64-runner`.
 pub const USAGE_TEXT: &str =
-    "Usage:\n  win64-runner inspect <path.exe>\n  win64-runner run [--trace-symbols | --trace-module=<list>] [--trace-loader] [--prefix <dir> | --prefix=<dir>] [--drive=<L>=<path>] [--emulate-parent-process=<name>] [--block-first-net-req] [--stub-wintrust] [--driver-mode=safe|host] <path.exe>\n";
+    "Usage:\n  win64-runner inspect <path.exe>\n  win64-runner run [--trace-symbols | --trace-module=<list>] [--trace-loader] [--prefix <dir> | --prefix=<dir>] [--drive=<L>=<path>] [--emulate-parent-process=<name>] [--block-first-net-req] [--stub-wintrust] [--driver-mode=safe|host] [--] <path.exe> [guest-args...]\n";
 
 /// Command - Perintah CLI yang sudah tervalidasi.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -38,6 +41,8 @@ pub enum Command<'a> {
         trace_filter: TraceFilter,
         /// Kebijakan pelacakan kegagalan `LoadLibrary`/`GetProcAddress` pada `stderr`.
         loader_trace: LoaderTraceMode,
+        /// Argumen CLI yang diteruskan mentah ke guest (`GetCommandLineA/W`).
+        guest_args: Vec<&'a [u8]>,
     },
 }
 
@@ -69,11 +74,26 @@ pub fn parse_args<'a>(args: &[&'a [u8]]) -> Result<Command<'a>, &'static str> {
             let mut stub_wintrust = false;
             let mut driver_mode = DriverMode::Safe;
             let mut target_path: Option<&'a [u8]> = None;
+            let mut guest_args: Vec<&'a [u8]> = Vec::new();
+            let mut after_double_dash = false;
             let mut index = 0usize;
             while index < rest.len() {
                 let raw = rest[index];
                 let token = strip_nul(raw);
-                if token == b"--trace-symbols" {
+                if target_path.is_some() {
+                    guest_args.push(raw);
+                    index += 1;
+                    continue;
+                }
+                if after_double_dash {
+                    target_path = Some(raw);
+                    index += 1;
+                    continue;
+                }
+                if token == b"--" {
+                    after_double_dash = true;
+                    index += 1;
+                } else if token == b"--trace-symbols" {
                     if saw_trace {
                         return Err(USAGE_TEXT);
                     }
@@ -139,7 +159,7 @@ pub fn parse_args<'a>(args: &[&'a [u8]]) -> Result<Command<'a>, &'static str> {
                     };
                     driver_mode = parsed_mode;
                     index += 1;
-                } else if token.starts_with(b"--") || target_path.is_some() {
+                } else if token.starts_with(b"--") {
                     return Err(USAGE_TEXT);
                 } else {
                     target_path = Some(raw);
@@ -159,6 +179,7 @@ pub fn parse_args<'a>(args: &[&'a [u8]]) -> Result<Command<'a>, &'static str> {
                 driver_mode,
                 trace_filter,
                 loader_trace,
+                guest_args,
             })
         }
         _ => Err(USAGE_TEXT),

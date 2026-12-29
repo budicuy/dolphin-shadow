@@ -1,6 +1,9 @@
 // Copyright (c) budicuy by dolphin developer 2026
 //! Integration test end-to-end untuk binary `#![no_std]` `win64-runner` dan 3 fixture PE64.
 
+#[path = "../src/cli.rs"]
+mod cli;
+
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
@@ -1229,4 +1232,42 @@ fn wave_five_c_token_crypto_wvsprintf_and_display_enum_pass_e2e() {
     ] {
         assert!(stdout.contains(marker), "missing {marker} in stdout:\n{stdout}");
     }
+}
+
+#[test]
+fn cli_parses_double_dash_and_guest_arguments_without_consuming_guest_flags() {
+    let args: [&[u8]; 8] = [
+        b"run\0",
+        b"--prefix=/tmp/p\0",
+        b"--\0",
+        b"app.exe\0",
+        b"--type=renderer\0",
+        b"--flag\0",
+        b"with space\0",
+        b"--no-sandbox\0",
+    ];
+    let parsed = match cli::parse_args(&args) {
+        Ok(cmd) => cmd,
+        Err(msg) => panic!("expected parse_args to succeed, got: {msg}"),
+    };
+    let cli::Command::Run {
+        path_nul,
+        prefix_nul,
+        guest_args,
+        ..
+    } = parsed
+    else {
+        panic!("expected Command::Run");
+    };
+    assert_eq!(path_nul, b"app.exe\0");
+    assert_eq!(prefix_nul, Some(b"/tmp/p".as_slice()));
+    assert_eq!(
+        guest_args,
+        vec![
+            b"--type=renderer\0".as_slice(),
+            b"--flag\0".as_slice(),
+            b"with space\0".as_slice(),
+            b"--no-sandbox\0".as_slice(),
+        ]
+    );
 }

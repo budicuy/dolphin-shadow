@@ -36,12 +36,66 @@ pub struct PosixProcessSpawner;
 pub static POSIX_PROCESS_SPAWNER: PosixProcessSpawner = PosixProcessSpawner;
 
 static FORWARDED_CHILD_ARGS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static ACTIVE_IPC_ROOT: Mutex<String> = Mutex::new(String::new());
 
 /// set_forwarded_runner_args - Menyimpan flag runner (`--prefix`, `--drive`, opt-in) untuk child `.exe`.
 pub fn set_forwarded_runner_args(args: Vec<String>) {
     if let Ok(mut guard) = FORWARDED_CHILD_ARGS.lock() {
         *guard = args;
     }
+}
+
+/// set_ipc_root - Menyimpan direktori akar namespace IPC aktif untuk dipropagasikan ke child `.exe`.
+pub fn set_ipc_root(root: String) {
+    if let Ok(mut guard) = ACTIVE_IPC_ROOT.lock() {
+        *guard = root;
+    }
+}
+
+/// PeChildLaunchSpec - Spesifikasi argumen dan environment peluncuran child executable PE32+.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PeChildLaunchSpec {
+    pub args: Vec<String>,
+    pub guest_cmdline_utf8: String,
+    pub ipc_root: Option<String>,
+}
+
+/// build_pe_child_launch_spec - Menyusun argumen `--` dan environment IPC untuk proses anak `.exe`.
+///
+/// # Parameters
+/// - `executable_host_path`: Path Linux executable anak.
+/// - `command_line_utf8`: Command line Windows penuh dari `CreateProcessW`.
+///
+/// # Returns
+/// `Ok(PeChildLaunchSpec)` berisi daftar argumen `run ... -- <exe>` dan variabel env.
+///
+/// # Errors
+/// Mengembalikan `HostError::IoError` bila path executable bukan UTF-8 valid.
+pub(crate) fn build_pe_child_launch_spec(
+    executable_host_path: &[u8],
+    command_line_utf8: &str,
+) -> Result<PeChildLaunchSpec, HostError> {
+    let exe_str = core::str::from_utf8(executable_host_path)
+        .map_err(|_| HostError::IoError("invalid child executable UTF-8"))?;
+    let mut args = Vec::new();
+    args.push("run".to_string());
+    if let Ok(guard) = FORWARDED_CHILD_ARGS.lock() {
+        for flag in guard.iter() {
+            args.push(flag.clone());
+        }
+    }
+    args.push("--".to_string());
+    args.push(exe_str.to_string());
+    let ipc_root = ACTIVE_IPC_ROOT
+        .lock()
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(|s| s.clone());
+    Ok(PeChildLaunchSpec {
+        args,
+        guest_cmdline_utf8: command_line_utf8.to_string(),
+        ipc_root,
+    })
 }
 
 fn split_cmd_tokens(cmd: &str) -> Vec<String> {
@@ -79,23 +133,16 @@ impl ProcessSpawner for PosixProcessSpawner {
             .map_err(|_| HostError::IoError("invalid child executable UTF-8"))?;
         let is_pe_exe = exe_str.to_ascii_lowercase().ends_with(".exe");
         let mut command = if is_pe_exe {
-            let tokens = split_cmd_tokens(request.command_line_utf8);
-            // Subperintah `run <exe>` saat ini belum meneruskan argumen CLI/IPC lintas-proses ke
-            // child `.exe`. Menjalankan child tanpa argumennya dapat membuat proses induk deadlock
-            // menunggu handshake IPC, sehingga penolakan eksplisit jauh lebih aman dan jujur.
-            if tokens.len() > 1 {
-                return Err(HostError::IoError(
-                    "child PE command-line arguments are not supported",
-                ));
-            }
+            let spec =
+                build_pe_child_launch_spec(request.executable_host_path, request.command_line_utf8)?;
             let mut cmd = std::process::Command::new("/proc/self/exe");
-            cmd.arg("run");
-            if let Ok(guard) = FORWARDED_CHILD_ARGS.lock() {
-                for flag in guard.iter() {
-                    cmd.arg(flag);
-                }
+            for arg in &spec.args {
+                cmd.arg(arg);
             }
-            cmd.arg(exe_str);
+            cmd.env("WIN64_GUEST_CMDLINE_UTF8", &spec.guest_cmdline_utf8);
+            if let Some(ipc_root) = &spec.ipc_root {
+                cmd.env("WIN64_IPC_ROOT", ipc_root);
+            }
             cmd
         } else {
             let mut cmd = std::process::Command::new(exe_str);
@@ -480,7 +527,31 @@ mod tests {
     }
 
     #[test]
-    fn posix_process_spawner_rejects_pe_child_with_unforwardable_arguments() {
+    fn posix_process_spawner_forwards_pe_child_command_line_and_ipc_root() {
+        let prev_flags = FORWARDED_CHILD_ARGS
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let prev_root = ACTIVE_IPC_ROOT.lock().map(|g| g.clone()).unwrap_or_default();
+        set_forwarded_runner_args(vec!["--prefix=/tmp/test_pfx".to_string()]);
+        set_ipc_root("/tmp/test_pfx/.runtime-ipc".to_string());
+
+        let cmdline = "\"D:\\Plugins\\ZFGameBrowser.exe\" --channel=\"zfb_proxyChannel-1\" --no-sandbox";
+        let spec = build_pe_child_launch_spec(b"/tmp/test_pfx/drive_c/ZFGameBrowser.exe", cmdline)
+            .unwrap_or_else(|err| panic!("build_pe_child_launch_spec failed: {err:?}"));
+        let sep_pos = spec.args.iter().position(|a| a == "--");
+        let Some(pos) = sep_pos else {
+            panic!("expected `--` separator before child exe path, got {:?}", spec.args);
+        };
+        assert_eq!(
+            spec.args.get(pos + 1).map(String::as_str),
+            Some("/tmp/test_pfx/drive_c/ZFGameBrowser.exe")
+        );
+        assert_eq!(spec.guest_cmdline_utf8, cmdline);
+        assert_eq!(spec.ipc_root.as_deref(), Some("/tmp/test_pfx/.runtime-ipc"));
+
+        // Pastikan `spawn_child` tidak lagi menolak argumen CLI child `.exe` (gagalnya hanya
+        // karena `/tmp/nonexistent_helper.exe` atau hasil eksekusi child, bukan penolakan `tokens.len() > 1`).
         let Ok(mut ntsync) = LinuxNtSyncDevice::open() else {
             panic!("expected /dev/ntsync");
         };
@@ -490,14 +561,17 @@ mod tests {
         mgr.set_spawner(Some(&POSIX_PROCESS_SPAWNER));
         let req = linux_host::ProcessSpawnRequest {
             executable_host_path: b"/tmp/nonexistent_helper.exe",
-            command_line_utf8: "\"C:\\tools\\helper.exe\" --ipc-channel=pipe_a",
+            command_line_utf8: cmdline,
             current_dir_host_path: None,
         };
-        let res = mgr.spawn_child(&mut ntsync, &req);
-        assert!(
-            res.is_err(),
-            "spawning a child .exe with extra CLI arguments must fail instead of silently dropping arguments"
-        );
-        assert_eq!(split_cmd_tokens("\"C:\\tools\\helper.exe\"").len(), 1);
+        if let Err(HostError::IoError(msg)) = mgr.spawn_child(&mut ntsync, &req) {
+            assert!(
+                !msg.contains("not supported"),
+                "spawn_child must no longer reject child PE command-line arguments: {msg}"
+            );
+        }
+
+        set_forwarded_runner_args(prev_flags);
+        set_ipc_root(prev_root);
     }
 }

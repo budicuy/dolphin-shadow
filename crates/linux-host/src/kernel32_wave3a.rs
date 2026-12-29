@@ -648,6 +648,26 @@ pub(crate) fn set_initial_command_line(exe_windows_path: &str) {
     CMD_LINE_WIDE_PTR.store(wide_leaked.as_mut_ptr(), Ordering::Release);
 }
 
+/// set_initial_command_line_raw - Menetapkan command line proses awal secara bit-exact tanpa quoting ulang.
+///
+/// # Parameters
+/// - `full_cmdline`: String command line Windows penuh dari `CreateProcessW` atau rekonstruksi CLI.
+///
+/// # Context
+/// Dipakai oleh runner saat `WIN64_GUEST_CMDLINE_UTF8` atau argumen guest diteruskan agar
+/// `GetCommandLineA/W` menerima isi persis termasuk tanda kutip dan switch `--...`.
+pub(crate) fn set_initial_command_line_raw(full_cmdline: &str) {
+    let mut ansi = alloc::vec::Vec::with_capacity(full_cmdline.len().saturating_add(1));
+    ansi.extend_from_slice(full_cmdline.as_bytes());
+    let mut wide = utf8_to_utf16le(full_cmdline);
+    wide.push(0);
+    ansi.push(0);
+    let ansi_leaked = alloc::boxed::Box::leak(ansi.into_boxed_slice());
+    let wide_leaked = alloc::boxed::Box::leak(wide.into_vec().into_boxed_slice());
+    CMD_LINE_UTF8_PTR.store(ansi_leaked.as_mut_ptr(), Ordering::Release);
+    CMD_LINE_WIDE_PTR.store(wide_leaked.as_mut_ptr(), Ordering::Release);
+}
+
 /// set_initial_current_dir - Menetapkan direktori kerja awal proses saat executable dimuat.
 ///
 /// # Parameters

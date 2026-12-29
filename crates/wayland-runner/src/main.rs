@@ -31,7 +31,197 @@ use windows_runtime::compat_config::{
 use windows_runtime::path::{DriveLetter, DriveMap};
 use windows_runtime::symbol_registry::SymbolRegistry;
 
-const USAGE: &str = "usage: win64-wayland-runner <inspect <file> | run [--prefix=<dir>] [--drive=<L>=<path>] [--emulate-parent-process=<name>] [--block-first-net-req] [--stub-wintrust] [--driver-mode=safe|host] [--trace-loader] [--trace-symbols | --trace-module=<csv>] <exe> | --wayland-check>\n";
+const USAGE: &str = "usage: win64-wayland-runner <inspect <file> | run [--prefix=<dir>] [--drive=<L>=<path>] [--emulate-parent-process=<name>] [--block-first-net-req] [--stub-wintrust] [--driver-mode=safe|host] [--trace-loader] [--trace-symbols | --trace-module=<csv>] [--] <exe> [guest-args...] | --wayland-check>\n";
+
+struct ParsedRunArgs {
+    prefix_override: Option<String>,
+    drive_specs: Vec<(DriveLetter, String)>,
+    parent_proc: Option<String>,
+    block_first_net: bool,
+    stub_wintrust: bool,
+    driver_mode: Option<DriverMode>,
+    trace_symbols: bool,
+    trace_loader: bool,
+    trace_module: Option<String>,
+    exe_path: String,
+    forwarded_flags: Vec<String>,
+    guest_args: Vec<String>,
+}
+
+fn parse_run_args(args: &[String]) -> Result<ParsedRunArgs, String> {
+    let mut prefix_override: Option<String> = None;
+    let mut drive_specs: Vec<(DriveLetter, String)> = Vec::new();
+    let mut parent_proc: Option<String> = None;
+    let mut block_first_net = false;
+    let mut stub_wintrust = false;
+    let mut driver_mode: Option<DriverMode> = None;
+    let mut trace_symbols = false;
+    let mut trace_loader = false;
+    let mut trace_module: Option<String> = None;
+    let mut exe_path: Option<String> = None;
+    let mut forwarded_flags: Vec<String> = Vec::new();
+    let mut guest_args: Vec<String> = Vec::new();
+    let mut after_double_dash = false;
+
+    let mut idx = 1usize;
+    while idx < args.len() {
+        let arg = &args[idx];
+        if exe_path.is_some() {
+            guest_args.push(arg.clone());
+            idx += 1;
+            continue;
+        }
+        if after_double_dash {
+            exe_path = Some(arg.clone());
+            idx += 1;
+            continue;
+        }
+        if arg == "--" {
+            after_double_dash = true;
+        } else if let Some(prefix) = arg.strip_prefix("--prefix=") {
+            if prefix.is_empty() || prefix_override.is_some() {
+                return Err(USAGE.to_string());
+            }
+            prefix_override = Some(prefix.to_string());
+            forwarded_flags.push(arg.clone());
+        } else if arg == "--prefix" && idx + 1 < args.len() {
+            if prefix_override.is_some() {
+                return Err(USAGE.to_string());
+            }
+            idx += 1;
+            prefix_override = Some(args[idx].clone());
+            forwarded_flags.push(format!("--prefix={}", args[idx]));
+        } else if let Some(spec) = arg.strip_prefix("--drive=") {
+            let (letter, host_p) = parse_drive_spec(spec)
+                .map_err(|err| format!("invalid --drive={spec}: {err:?}"))?;
+            let host_s = core::str::from_utf8(host_p)
+                .map_err(|_| "invalid UTF-8 in --drive path".to_string())?;
+            drive_specs.push((letter, host_s.to_string()));
+            forwarded_flags.push(arg.clone());
+        } else if let Some(parent) = arg.strip_prefix("--emulate-parent-process=") {
+            if parent.is_empty() {
+                return Err(USAGE.to_string());
+            }
+            parent_proc = Some(parent.to_string());
+            forwarded_flags.push(arg.clone());
+        } else if arg == "--block-first-net-req" {
+            block_first_net = true;
+            forwarded_flags.push(arg.clone());
+        } else if arg == "--stub-wintrust" {
+            stub_wintrust = true;
+            forwarded_flags.push(arg.clone());
+        } else if let Some(mode_raw) = arg.strip_prefix("--driver-mode=") {
+            let parsed = parse_driver_mode(mode_raw)
+                .map_err(|_| format!("invalid --driver-mode={mode_raw}\n{USAGE}"))?;
+            driver_mode = Some(parsed);
+            forwarded_flags.push(arg.clone());
+        } else if arg == "--trace-loader" {
+            trace_loader = true;
+            forwarded_flags.push(arg.clone());
+        } else if arg == "--trace-symbols" {
+            if trace_symbols || trace_module.is_some() {
+                return Err(USAGE.to_string());
+            }
+            trace_symbols = true;
+        } else if let Some(csv) = arg.strip_prefix("--trace-module=") {
+            if trace_symbols || trace_module.is_some() || csv.is_empty() {
+                return Err(USAGE.to_string());
+            }
+            trace_module = Some(csv.to_string());
+        } else if arg.starts_with("--") {
+            return Err(USAGE.to_string());
+        } else {
+            exe_path = Some(arg.clone());
+        }
+        idx += 1;
+    }
+
+    let Some(exe_path) = exe_path else {
+        return Err(USAGE.to_string());
+    };
+    Ok(ParsedRunArgs {
+        prefix_override,
+        drive_specs,
+        parent_proc,
+        block_first_net,
+        stub_wintrust,
+        driver_mode,
+        trace_symbols,
+        trace_loader,
+        trace_module,
+        exe_path,
+        forwarded_flags,
+        guest_args,
+    })
+}
+
+fn current_euid() -> u32 {
+    unsafe extern "C" {
+        fn geteuid() -> u32;
+    }
+    // SAFETY: `geteuid` adalah fungsi glibc bebas argumen yang selalu aman dipanggil.
+    unsafe { geteuid() }
+}
+
+/// resolve_ipc_root - Menentukan direktori akar IPC (`ThinPrefix` atau direktori sementara `FlatLegacy`).
+///
+/// # Parameters
+/// - `env_ipc_root`: Nilai `WIN64_IPC_ROOT` yang diwariskan dari proses induk bila ada.
+/// - `prefix_dir`: Path prefix absolut bila berjalan dalam mode `ThinPrefix`.
+/// - `pid`: PID proses akar untuk isolasi mode `FlatLegacy`.
+/// - `xdg_runtime_dir`: Nilai `XDG_RUNTIME_DIR` bila tersedia.
+///
+/// # Returns
+/// Pasangan `(ipc_root_path, should_cleanup_on_exit)`.
+fn resolve_ipc_root(
+    env_ipc_root: Option<&str>,
+    prefix_dir: Option<&str>,
+    pid: u32,
+    xdg_runtime_dir: Option<&str>,
+) -> (String, bool) {
+    if let Some(inherited) = env_ipc_root.filter(|s| !s.is_empty()) {
+        return (inherited.to_string(), false);
+    }
+    if let Some(pfx) = prefix_dir.filter(|s| !s.is_empty()) {
+        let trimmed = pfx.trim_end_matches('/');
+        return (format!("{trimmed}/.runtime-ipc"), false);
+    }
+    if let Some(xdg) = xdg_runtime_dir.filter(|s| !s.is_empty()) {
+        let trimmed = xdg.trim_end_matches('/');
+        return (format!("{trimmed}/win64-ipc-{pid}"), true);
+    }
+    (format!("/tmp/win64-ipc-{}-{pid}", current_euid()), true)
+}
+
+struct IpcTempDirGuard {
+    path: Option<String>,
+}
+
+impl Drop for IpcTempDirGuard {
+    fn drop(&mut self) {
+        if let Some(dir) = self.path.take() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+fn build_quoted_cmdline(exe_display: &str, guest_args: &[String]) -> String {
+    let mut out = String::new();
+    out.push('"');
+    out.push_str(exe_display);
+    out.push('"');
+    for arg in guest_args {
+        out.push(' ');
+        if arg.is_empty() || arg.contains([' ', '\t']) {
+            out.push('"');
+            out.push_str(arg);
+            out.push('"');
+        } else {
+            out.push_str(arg);
+        }
+    }
+    out
+}
 
 fn run_cli() -> Result<i32, String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -77,82 +267,19 @@ fn run_cli() -> Result<i32, String> {
             Ok(0)
         }
         "run" => {
-            let mut prefix_override: Option<String> = None;
-            let mut drive_specs: Vec<(DriveLetter, String)> = Vec::new();
-            let mut parent_proc: Option<String> = None;
-            let mut block_first_net = false;
-            let mut stub_wintrust = false;
-            let mut driver_mode: Option<DriverMode> = None;
-            let mut trace_symbols = false;
-            let mut trace_loader = false;
-            let mut trace_module: Option<String> = None;
-            let mut exe_path: Option<String> = None;
-            let mut forwarded_flags: Vec<String> = Vec::new();
-
-            let mut idx = 1usize;
-            while idx < args.len() {
-                let arg = &args[idx];
-                if let Some(prefix) = arg.strip_prefix("--prefix=") {
-                    if prefix.is_empty() || prefix_override.is_some() {
-                        return Err(USAGE.to_string());
-                    }
-                    prefix_override = Some(prefix.to_string());
-                    forwarded_flags.push(arg.clone());
-                } else if arg == "--prefix" && idx + 1 < args.len() {
-                    if prefix_override.is_some() {
-                        return Err(USAGE.to_string());
-                    }
-                    idx += 1;
-                    prefix_override = Some(args[idx].clone());
-                    forwarded_flags.push(format!("--prefix={}", args[idx]));
-                } else if let Some(spec) = arg.strip_prefix("--drive=") {
-                    let (letter, host_p) = parse_drive_spec(spec)
-                        .map_err(|err| format!("invalid --drive={spec}: {err:?}"))?;
-                    let host_s = core::str::from_utf8(host_p)
-                        .map_err(|_| "invalid UTF-8 in --drive path".to_string())?;
-                    drive_specs.push((letter, host_s.to_string()));
-                    forwarded_flags.push(arg.clone());
-                } else if let Some(parent) = arg.strip_prefix("--emulate-parent-process=") {
-                    if parent.is_empty() {
-                        return Err(USAGE.to_string());
-                    }
-                    parent_proc = Some(parent.to_string());
-                    forwarded_flags.push(arg.clone());
-                } else if arg == "--block-first-net-req" {
-                    block_first_net = true;
-                    forwarded_flags.push(arg.clone());
-                } else if arg == "--stub-wintrust" {
-                    stub_wintrust = true;
-                    forwarded_flags.push(arg.clone());
-                } else if let Some(mode_raw) = arg.strip_prefix("--driver-mode=") {
-                    let parsed = parse_driver_mode(mode_raw)
-                        .map_err(|_| format!("invalid --driver-mode={mode_raw}\n{USAGE}"))?;
-                    driver_mode = Some(parsed);
-                    forwarded_flags.push(arg.clone());
-                } else if arg == "--trace-loader" {
-                    trace_loader = true;
-                    forwarded_flags.push(arg.clone());
-                } else if arg == "--trace-symbols" {
-                    if trace_symbols || trace_module.is_some() {
-                        return Err(USAGE.to_string());
-                    }
-                    trace_symbols = true;
-                } else if let Some(csv) = arg.strip_prefix("--trace-module=") {
-                    if trace_symbols || trace_module.is_some() || csv.is_empty() {
-                        return Err(USAGE.to_string());
-                    }
-                    trace_module = Some(csv.to_string());
-                } else if arg.starts_with("--") || exe_path.is_some() {
-                    return Err(USAGE.to_string());
-                } else {
-                    exe_path = Some(arg.clone());
-                }
-                idx += 1;
-            }
-
-            let Some(path) = exe_path else {
-                return Err(USAGE.to_string());
-            };
+            let parsed = parse_run_args(&args)?;
+            let mut prefix_override = parsed.prefix_override;
+            let drive_specs = parsed.drive_specs;
+            let mut parent_proc = parsed.parent_proc;
+            let mut block_first_net = parsed.block_first_net;
+            let mut stub_wintrust = parsed.stub_wintrust;
+            let driver_mode = parsed.driver_mode;
+            let trace_symbols = parsed.trace_symbols;
+            let trace_loader = parsed.trace_loader;
+            let trace_module = parsed.trace_module;
+            let path = parsed.exe_path;
+            let mut forwarded_flags = parsed.forwarded_flags;
+            let guest_args = parsed.guest_args;
             // Fallback env opt-in generik (nol hardcode nama game).
             if prefix_override.is_none()
                 && let Ok(env_pfx) = std::env::var("WIN64_PREFIX")
@@ -262,6 +389,36 @@ fn run_cli() -> Result<i32, String> {
                 stub_wintrust,
                 driver_mode,
             };
+            let env_ipc = std::env::var("WIN64_IPC_ROOT").ok();
+            let env_xdg = std::env::var("XDG_RUNTIME_DIR").ok();
+            let pfx_arg = if prefix_mode == PrefixMode::ThinPrefix {
+                Some(prefix_dir.as_str())
+            } else {
+                None
+            };
+            let (ipc_root, should_cleanup_ipc) = resolve_ipc_root(
+                env_ipc.as_deref(),
+                pfx_arg,
+                std::process::id(),
+                env_xdg.as_deref(),
+            );
+            let _ipc_cleanup_guard = IpcTempDirGuard {
+                path: should_cleanup_ipc.then(|| ipc_root.clone()),
+            };
+            let _ = linux_host::ipc_namespace::ensure_ipc_subdirs(ipc_root.as_bytes());
+            posix_spawner::set_ipc_root(ipc_root.clone());
+
+            let env_guest_cmdline = std::env::var("WIN64_GUEST_CMDLINE_UTF8")
+                .ok()
+                .filter(|s| !s.is_empty());
+            let guest_cmdline_owned = env_guest_cmdline.or_else(|| {
+                if guest_args.is_empty() {
+                    None
+                } else {
+                    Some(build_quoted_cmdline(&exe_abs_str, &guest_args))
+                }
+            });
+
             posix_spawner::set_forwarded_runner_args(forwarded_flags);
 
             let bytes =
@@ -325,6 +482,8 @@ fn run_cli() -> Result<i32, String> {
                 compat_options,
                 drive_map: drive_map_opt,
                 main_exe_host_path: Some(exe_abs_str.as_bytes()),
+                guest_command_line: guest_cmdline_owned.as_deref(),
+                ipc_root_dir: Some(ipc_root.as_bytes()),
             };
             load_and_run_executable_with_options(&bytes, prefix_dir.as_bytes(), options)
                 .map_err(|err| format!("execution failed: {err:?}"))
@@ -346,5 +505,68 @@ fn main() -> ExitCode {
             }
             ExitCode::from(2)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_run_args, resolve_ipc_root};
+
+    #[test]
+    fn runner_cli_splits_runner_flags_and_guest_args_after_exe_or_double_dash() {
+        let args = vec![
+            "run".to_string(),
+            "--prefix=/tmp/pfx".to_string(),
+            "--".to_string(),
+            "D:\\App\\browser.exe".to_string(),
+            "--type=renderer".to_string(),
+            "--zfb-channel=pipe 1".to_string(),
+        ];
+        let parsed = match parse_run_args(&args) {
+            Ok(p) => p,
+            Err(err) => panic!("parse_run_args with -- failed: {err}"),
+        };
+        assert_eq!(parsed.exe_path, "D:\\App\\browser.exe");
+        assert_eq!(parsed.prefix_override.as_deref(), Some("/tmp/pfx"));
+        assert_eq!(
+            parsed.guest_args,
+            vec!["--type=renderer".to_string(), "--zfb-channel=pipe 1".to_string()]
+        );
+
+        let args_no_sep = vec![
+            "run".to_string(),
+            "--prefix=/tmp/pfx".to_string(),
+            "app.exe".to_string(),
+            "--no-sandbox".to_string(),
+            "--flag=1".to_string(),
+        ];
+        let parsed2 = match parse_run_args(&args_no_sep) {
+            Ok(p) => p,
+            Err(err) => panic!("parse_run_args without -- failed: {err}"),
+        };
+        assert_eq!(parsed2.exe_path, "app.exe");
+        assert_eq!(
+            parsed2.guest_args,
+            vec!["--no-sandbox".to_string(), "--flag=1".to_string()]
+        );
+    }
+
+    #[test]
+    fn resolve_ipc_root_uses_prefix_or_temp_dir_never_exe_parent() {
+        let (thin, cleanup_thin) = resolve_ipc_root(None, Some("/tmp/my_pfx"), 4242, Some("/run/user/1000"));
+        assert_eq!(thin, "/tmp/my_pfx/.runtime-ipc");
+        assert!(!cleanup_thin);
+
+        let (inherited, cleanup_inh) = resolve_ipc_root(Some("/tmp/parent_ipc"), Some("/tmp/other"), 4242, Some("/run/user/1000"));
+        assert_eq!(inherited, "/tmp/parent_ipc");
+        assert!(!cleanup_inh);
+
+        let (flat_xdg, cleanup_xdg) = resolve_ipc_root(None, None, 4242, Some("/run/user/1000"));
+        assert_eq!(flat_xdg, "/run/user/1000/win64-ipc-4242");
+        assert!(cleanup_xdg);
+
+        let (flat_tmp, cleanup_tmp) = resolve_ipc_root(None, None, 4242, None);
+        assert!(flat_tmp.starts_with("/tmp/win64-ipc-") && flat_tmp.ends_with("-4242"));
+        assert!(cleanup_tmp);
     }
 }

@@ -194,6 +194,7 @@ extern "C" fn runner_main(argc: usize, argv: *const *const u8) -> ! {
             driver_mode,
             trace_filter,
             loader_trace,
+            guest_args,
         } => {
             let exe_parent = parent_dir_of(path_nul);
             let exe_trimmed = path_nul.strip_suffix(&[0]).unwrap_or(path_nul);
@@ -244,12 +245,41 @@ extern "C" fn runner_main(argc: usize, argv: *const *const u8) -> ! {
                 stub_wintrust,
                 driver_mode,
             };
+            let mut rebuilt_cmdline = alloc::string::String::new();
+            let guest_cmdline_opt = if !guest_args.is_empty() {
+                rebuilt_cmdline.push('"');
+                if let Ok(exe_s) = core::str::from_utf8(exe_trimmed) {
+                    rebuilt_cmdline.push_str(exe_s);
+                } else {
+                    rebuilt_cmdline.push_str("app.exe");
+                }
+                rebuilt_cmdline.push('"');
+                for arg_raw in &guest_args {
+                    let arg_trim = arg_raw.strip_suffix(&[0]).unwrap_or(arg_raw);
+                    if let Ok(arg_s) = core::str::from_utf8(arg_trim) {
+                        rebuilt_cmdline.push(' ');
+                        let needs_quote = arg_s.is_empty() || arg_s.contains([' ', '\t']);
+                        if needs_quote {
+                            rebuilt_cmdline.push('"');
+                            rebuilt_cmdline.push_str(arg_s);
+                            rebuilt_cmdline.push('"');
+                        } else {
+                            rebuilt_cmdline.push_str(arg_s);
+                        }
+                    }
+                }
+                Some(rebuilt_cmdline.as_str())
+            } else {
+                None
+            };
             let options = RunnerOptions {
                 trace_filter,
                 loader_trace,
                 compat_options,
                 drive_map: drive_map_opt,
                 main_exe_host_path: Some(exe_trimmed),
+                guest_command_line: guest_cmdline_opt,
+                ipc_root_dir: None,
                 ..RunnerOptions::default()
             };
             read_entire_file(path_nul)

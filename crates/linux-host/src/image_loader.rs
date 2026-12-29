@@ -93,6 +93,10 @@ pub struct RunnerOptions<'a> {
     pub drive_map: Option<windows_runtime::path::DriveMap>,
     /// Path host Linux executable utama (opsional, untuk path Windows asli `GetModuleFileNameW`).
     pub main_exe_host_path: Option<&'a [u8]>,
+    /// Command line Windows penuh untuk `GetCommandLineA/W` (opsional, bit-exact dari `WIN64_GUEST_CMDLINE_UTF8`).
+    pub guest_command_line: Option<&'a str>,
+    /// Direktori akar namespace IPC lintas-proses (`.runtime-ipc` atau direktori sementara `FlatLegacy`).
+    pub ipc_root_dir: Option<&'a [u8]>,
 }
 
 impl Default for RunnerOptions<'_> {
@@ -109,6 +113,8 @@ impl Default for RunnerOptions<'_> {
             compat_options: windows_runtime::compat_config::CompatOptions::default(),
             drive_map: None,
             main_exe_host_path: None,
+            guest_command_line: None,
+            ipc_root_dir: None,
         }
     }
 }
@@ -295,7 +301,15 @@ pub fn load_and_run_executable_with_options(
         };
         crate::kernel32_wave3a::set_initial_current_dir(cwd_trimmed);
     }
-    crate::kernel32_wave3a::set_initial_command_line(main_display_str);
+    if let Some(ipc_root) = options.ipc_root_dir {
+        crate::ipc_namespace::set_active_ipc_root(ipc_root);
+        let _ = crate::ipc_namespace::ensure_ipc_subdirs(ipc_root);
+    }
+    if let Some(raw_cmdline) = options.guest_command_line {
+        crate::kernel32_wave3a::set_initial_command_line_raw(raw_cmdline);
+    } else {
+        crate::kernel32_wave3a::set_initial_command_line(main_display_str);
+    }
     loader
         .builtins_mut()
         .register("kernel32.dll", BUILTIN_KERNEL32_HANDLE, resolve_kernel32_symbol);

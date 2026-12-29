@@ -6,7 +6,7 @@ extern crate alloc;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use portable_executable::{SymbolLookup, VirtualAddress};
 use smallvec::SmallVec;
@@ -2295,7 +2295,8 @@ mod tests {
 
             static CANCEL_RC: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(-1);
             static CANCEL_ERR: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-            static CANCEL_PIPE: AtomicU64 = AtomicU64::new(0);
+            static CANCEL_PIPE: core::sync::atomic::AtomicU64 =
+                core::sync::atomic::AtomicU64::new(0);
             CANCEL_RC.store(-1, Ordering::Release);
             CANCEL_ERR.store(0, Ordering::Release);
             CANCEL_PIPE.store(h_cancel, Ordering::Release);
@@ -2344,7 +2345,8 @@ mod tests {
             assert_eq!(k32_wait_named_pipe_w(pipe_w.as_ptr(), 500), 1);
             assert_eq!(k32_wait_named_pipe_w(missing_w.as_ptr(), 50), 0);
 
-            static SRV_PIPE: AtomicU64 = AtomicU64::new(0);
+            static SRV_PIPE: core::sync::atomic::AtomicU64 =
+                core::sync::atomic::AtomicU64::new(0);
             static SRV_CONNECT_OK: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(0);
             SRV_PIPE.store(h_srv, Ordering::Release);
             SRV_CONNECT_OK.store(0, Ordering::Release);
@@ -2383,13 +2385,13 @@ mod tests {
             let _ = crate::win64_api::win64_close_handle(th_acc);
             assert_eq!(SRV_CONNECT_OK.load(Ordering::Acquire), 1);
 
-            let mut mode = 0u32;
+            let mode = 0u32;
             assert_eq!(
-                k32_set_named_pipe_handle_state(h_cli, &mut mode, core::ptr::null(), core::ptr::null()),
+                k32_set_named_pipe_handle_state(h_cli, &mode, core::ptr::null(), core::ptr::null()),
                 1
             );
             assert_eq!(
-                k32_set_named_pipe_handle_state(0x1234_5678, &mut mode, core::ptr::null(), core::ptr::null()),
+                k32_set_named_pipe_handle_state(0x1234_5678, &mode, core::ptr::null(), core::ptr::null()),
                 0
             );
 
