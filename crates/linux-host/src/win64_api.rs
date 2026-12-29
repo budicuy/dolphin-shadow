@@ -652,6 +652,14 @@ fn get_current_last_error() -> u32 {
     with_current_thread(|ctx| ctx.get_last_error()).unwrap_or(0)
 }
 
+pub(crate) fn set_current_last_nt_status(status: u32) {
+    let _ = with_current_thread(|ctx| ctx.set_last_nt_status(status));
+}
+
+pub(crate) fn get_current_last_nt_status() -> u32 {
+    with_current_thread(|ctx| ctx.get_last_nt_status()).unwrap_or(0)
+}
+
 static TRACE_ALL: AtomicBool = AtomicBool::new(false);
 static LOADER_TRACE_ENABLED: AtomicBool = AtomicBool::new(false);
 static TRACE_MODULE_CSV_LEN: AtomicUsize = AtomicUsize::new(0);
@@ -2440,12 +2448,45 @@ extern "win64" fn win64_get_module_handle_w(name_ptr: *const u16) -> u64 {
     get_module_handle_by_opt_str(Some(text), "GetModuleHandleW")
 }
 
+const GET_MODULE_HANDLE_EX_FLAG_PIN: u32 = 0x1;
+const GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT: u32 = 0x2;
+
+fn finish_get_module_handle_ex(
+    flags: u32,
+    handle: Option<ModuleHandle>,
+    out_module: *mut u64,
+    api_name: &str,
+) -> i32 {
+    match handle {
+        Some(h) => {
+            if (flags & GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT) == 0 {
+                let pin = (flags & GET_MODULE_HANDLE_EX_FLAG_PIN) != 0;
+                let _ = with_runtime(|state| state.module_loader.add_module_ref(h, pin));
+            }
+            // SAFETY: `out_module` sudah dicek non-null dan writable sesuai kontrak Win32.
+            unsafe { out_module.write(h.0) };
+            trace_named_call("kernel32.dll", api_name, 1);
+            1
+        }
+        None => {
+            set_current_last_error(ERROR_MOD_NOT_FOUND);
+            trace_named_call("kernel32.dll", api_name, 0);
+            0
+        }
+    }
+}
+
 extern "win64" fn win64_get_module_handle_ex_a(
     flags: u32,
     name_or_addr: *const u8,
     out_module: *mut u64,
 ) -> i32 {
-    if out_module.is_null() {
+    if out_module.is_null()
+        || (flags & (GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT))
+            == (GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT)
+    {
+        set_current_last_error(Win32Error::ERROR_INVALID_PARAMETER.0);
+        trace_named_call("kernel32.dll", "GetModuleHandleExA", 0);
         return 0;
     }
     let handle = if (flags & GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS) != 0 {
@@ -2459,19 +2500,7 @@ extern "win64" fn win64_get_module_handle_ex_a(
         };
         with_runtime(|state| state.module_loader.get_module_handle_by_name(name)).flatten()
     };
-    match handle {
-        Some(h) => {
-            // SAFETY: `out_module` sudah dicek non-null dan writable sesuai kontrak Win32.
-            unsafe { out_module.write(h.0) };
-            trace_named_call("kernel32.dll", "GetModuleHandleExA", 1);
-            1
-        }
-        None => {
-            set_current_last_error(ERROR_MOD_NOT_FOUND);
-            trace_named_call("kernel32.dll", "GetModuleHandleExA", 0);
-            0
-        }
-    }
+    finish_get_module_handle_ex(flags, handle, out_module, "GetModuleHandleExA")
 }
 
 extern "win64" fn win64_get_module_handle_ex_w(
@@ -2479,7 +2508,12 @@ extern "win64" fn win64_get_module_handle_ex_w(
     name_or_addr: *const u16,
     out_module: *mut u64,
 ) -> i32 {
-    if out_module.is_null() {
+    if out_module.is_null()
+        || (flags & (GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT))
+            == (GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT)
+    {
+        set_current_last_error(Win32Error::ERROR_INVALID_PARAMETER.0);
+        trace_named_call("kernel32.dll", "GetModuleHandleExW", 0);
         return 0;
     }
     let handle = if (flags & GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS) != 0 {
@@ -2496,19 +2530,7 @@ extern "win64" fn win64_get_module_handle_ex_w(
         };
         with_runtime(|state| state.module_loader.get_module_handle_by_name(name)).flatten()
     };
-    match handle {
-        Some(h) => {
-            // SAFETY: `out_module` sudah dicek non-null dan writable sesuai kontrak Win32.
-            unsafe { out_module.write(h.0) };
-            trace_named_call("kernel32.dll", "GetModuleHandleExW", 1);
-            1
-        }
-        None => {
-            set_current_last_error(ERROR_MOD_NOT_FOUND);
-            trace_named_call("kernel32.dll", "GetModuleHandleExW", 0);
-            0
-        }
-    }
+    finish_get_module_handle_ex(flags, handle, out_module, "GetModuleHandleExW")
 }
 
 extern "win64" fn win64_get_proc_address(module: u64, proc_name_or_ord: *const u8) -> u64 {
@@ -3853,6 +3875,19 @@ extern "win64" fn win64_duplicate_handle(
         }
     }
 
+    const STATUS_INVALID_HANDLE: u32 = 0xC000_0008;
+    const STATUS_PROCESS_IS_TERMINATING: u32 = 0xC000_010A;
+    let mut remote_fail_status: Option<(u32, u32)> = None;
+    let is_peer_gone = |err: crate::syscall::Errno| -> bool {
+        matches!(
+            err,
+            crate::syscall::Errno::ESRCH
+                | crate::syscall::Errno::ENOENT
+                | crate::syscall::Errno::ECONNREFUSED
+                | crate::syscall::Errno::EPIPE
+                | crate::syscall::Errno::ECONNRESET
+        )
+    };
     let new_handle_opt: Option<u64> = match (src_kind, dst_kind) {
         (None, None) => {
             // Khusus `NamedPipe` (memerlukan lock `NAMED_PIPES` + `ntsync`), lakukan di luar `FutexLock` runtime.
@@ -3922,14 +3957,22 @@ extern "win64" fn win64_duplicate_handle(
                         meta |= crate::ipc_handle_passing::SHM_READONLY_META_FLAG;
                     }
                 }
-                let res = crate::ipc_handle_passing::push_handle_to_remote(
+                let res = match crate::ipc_handle_passing::push_handle_to_remote(
                     dst_pid,
                     kind,
                     dup_fd,
                     meta,
                     inheritable,
-                )
-                .ok();
+                ) {
+                    Ok(h) => Some(h),
+                    Err(err) => {
+                        if is_peer_gone(err) {
+                            remote_fail_status =
+                                Some((ERROR_ACCESS_DENIED, STATUS_PROCESS_IS_TERMINATING));
+                        }
+                        None
+                    }
+                };
                 let _ = sys_close(dup_fd);
                 if res.is_some() && close_source {
                     let _ = win64_close_handle(source_handle);
@@ -3938,32 +3981,65 @@ extern "win64" fn win64_duplicate_handle(
             })
         }
         (Some(src_pid), None) => {
-            crate::ipc_handle_passing::pull_handle_from_remote(src_pid, source_handle, close_source)
-                .ok()
-                .and_then(|(kind, fd, meta)| {
+            match crate::ipc_handle_passing::pull_handle_from_remote(
+                src_pid,
+                source_handle,
+                close_source,
+            ) {
+                Ok((kind, fd, meta)) => {
                     crate::ipc_handle_passing::import_handle_fd(kind, fd, meta, inheritable)
-                })
+                }
+                Err(err) => {
+                    if is_peer_gone(err) {
+                        remote_fail_status =
+                            Some((ERROR_ACCESS_DENIED, STATUS_PROCESS_IS_TERMINATING));
+                    }
+                    None
+                }
+            }
         }
         (Some(src_pid), Some(dst_pid)) => {
-            crate::ipc_handle_passing::pull_handle_from_remote(src_pid, source_handle, close_source)
-                .ok()
-                .and_then(|(kind, fd, meta)| {
-                    let res = crate::ipc_handle_passing::push_handle_to_remote(
+            match crate::ipc_handle_passing::pull_handle_from_remote(
+                src_pid,
+                source_handle,
+                close_source,
+            ) {
+                Ok((kind, fd, meta)) => {
+                    let res = match crate::ipc_handle_passing::push_handle_to_remote(
                         dst_pid,
                         kind,
                         fd,
                         meta,
                         inheritable,
-                    )
-                    .ok();
+                    ) {
+                        Ok(h) => Some(h),
+                        Err(err) => {
+                            if is_peer_gone(err) {
+                                remote_fail_status =
+                                    Some((ERROR_ACCESS_DENIED, STATUS_PROCESS_IS_TERMINATING));
+                            }
+                            None
+                        }
+                    };
                     let _ = sys_close(fd);
                     res
-                })
+                }
+                Err(err) => {
+                    if is_peer_gone(err) {
+                        remote_fail_status =
+                            Some((ERROR_ACCESS_DENIED, STATUS_PROCESS_IS_TERMINATING));
+                    }
+                    None
+                }
+            }
         }
     };
 
     let Some(new_handle) = new_handle_opt else {
-        set_current_last_error(Win32Error::ERROR_INVALID_HANDLE.0);
+        let (win32_err, nt_status) = remote_fail_status
+            .unwrap_or((Win32Error::ERROR_INVALID_HANDLE.0, STATUS_INVALID_HANDLE));
+        set_current_last_error(win32_err);
+        set_current_last_nt_status(nt_status);
         trace_named_call("kernel32.dll", "DuplicateHandle", 0);
         return 0;
     };
@@ -6750,6 +6826,158 @@ pub(crate) mod tests {
         if h_self != Handle::CURRENT_PROCESS.0 {
             let _ = win64_close_handle(h_self);
         }
+    }
+
+    #[test]
+    fn win64_get_module_handle_ex_increments_refcount_and_respects_unchanged_and_pin_flags() {
+        let _serial = ACTIVE_RUNTIME_TEST_LOCK.lock();
+        let mut state = make_test_state_for_sibling();
+        let fake_handle = ModuleHandle(0x7000_0000);
+        let mut cname = smallvec::SmallVec::<[u8; 64]>::new();
+        cname.extend_from_slice(b"hypass_test.dll");
+        let mut wpath = smallvec::SmallVec::<[u16; 128]>::new();
+        wpath.extend_from_slice(&windows_runtime::unicode::utf8_to_utf16le("C:\\hypass_test.dll"));
+        state
+            .module_loader
+            .modules_mut()
+            .insert(windows_runtime::ModuleEntry {
+                handle: fake_handle,
+                canonical_name: cname,
+                full_path_utf16: wpath,
+                image_size: 0x10000,
+                ref_count: 1,
+                tls_slot_index: None,
+                origin: windows_runtime::ModuleOrigin::MappedImage,
+                state: windows_runtime::ModuleInitState::Attached,
+            });
+        let lock = crate::sync_primitives::FutexLock::new(state);
+        let _guard = ActiveRuntimeGuard::install(&lock);
+
+        let mut out = 0u64;
+        let addr_ptr = core::ptr::with_exposed_provenance::<u16>(0x7000_0100);
+        // GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS (0x4) tanpa UNCHANGED_REFCOUNT wajib menambah ref_count -> 2.
+        assert_eq!(win64_get_module_handle_ex_w(0x4, addr_ptr, &mut out), 1);
+        assert_eq!(out, fake_handle.0);
+        let rc_after_ex = with_runtime(|s| {
+            s.module_loader
+                .modules()
+                .find_by_handle(fake_handle)
+                .map(|e| e.ref_count)
+        })
+        .flatten();
+        assert_eq!(
+            rc_after_ex,
+            Some(2),
+            "GetModuleHandleExW without UNCHANGED_REFCOUNT must increment module ref_count"
+        );
+
+        // Dengan UNCHANGED_REFCOUNT (0x2 | 0x4 = 0x6), ref_count tetap 2.
+        assert_eq!(win64_get_module_handle_ex_w(0x6, addr_ptr, &mut out), 1);
+        let rc_unchanged = with_runtime(|s| {
+            s.module_loader
+                .modules()
+                .find_by_handle(fake_handle)
+                .map(|e| e.ref_count)
+        })
+        .flatten();
+        assert_eq!(rc_unchanged, Some(2));
+
+        // Satu FreeLibrary menurunkan ref_count ke 1 (modul tetap Attached, belum Detached!).
+        assert_eq!(win64_free_library(fake_handle.0), 1);
+        let st_after_one_free = with_runtime(|s| {
+            s.module_loader
+                .modules()
+                .find_by_handle(fake_handle)
+                .map(|e| (e.ref_count, e.state))
+        })
+        .flatten();
+        assert_eq!(
+            st_after_one_free,
+            Some((1, windows_runtime::ModuleInitState::Attached))
+        );
+
+        // GET_MODULE_HANDLE_EX_FLAG_PIN (0x1 | 0x4 = 0x5) membuat modul tidak pernah detach meski FreeLibrary dipanggil berulang.
+        assert_eq!(win64_get_module_handle_ex_w(0x5, addr_ptr, &mut out), 1);
+        assert_eq!(win64_free_library(fake_handle.0), 1);
+        assert_eq!(win64_free_library(fake_handle.0), 1);
+        let st_pinned = with_runtime(|s| {
+            s.module_loader
+                .modules()
+                .find_by_handle(fake_handle)
+                .map(|e| e.state)
+        })
+        .flatten();
+        assert_eq!(st_pinned, Some(windows_runtime::ModuleInitState::Attached));
+
+        // Error path: PIN | UNCHANGED_REFCOUNT sekaligus (0x3) dan out_module null wajib gagal.
+        assert_eq!(win64_get_module_handle_ex_w(0x3 | 0x4, addr_ptr, &mut out), 0);
+        assert_eq!(win64_get_module_handle_ex_w(0x4, addr_ptr, core::ptr::null_mut()), 0);
+    }
+
+    #[test]
+    fn win64_duplicate_handle_terminated_remote_sets_access_denied_and_process_terminating_ntstatus() {
+        let _serial = ACTIVE_RUNTIME_TEST_LOCK.lock();
+        let mut thread_ctx = match ThreadContext::allocate(0x1_4000_0000, 0x7FFF_1000, 0x7FFF_0000) {
+            Ok(c) => c,
+            Err(err) => panic!("ThreadContext allocate failed: {err:?}"),
+        };
+        let self_ptr = core::ptr::from_mut(&mut thread_ctx);
+        thread_ctx.set_host_context_ptr(self_ptr);
+        assert_eq!(thread_ctx.install_gs(), Ok(()));
+
+        let state = make_test_state_for_sibling();
+        let lock = crate::sync_primitives::FutexLock::new(state);
+        let _guard = ActiveRuntimeGuard::install(&lock);
+
+        let Some(rtl_status_va) = crate::dxvk_support_api::resolve_ntdll_symbol(
+            portable_executable::SymbolLookup::Name("RtlGetLastNtStatus"),
+        ) else {
+            panic!("ntdll.dll!RtlGetLastNtStatus must resolve");
+        };
+        let rtl_status_ptr = core::ptr::with_exposed_provenance::<()>(
+            usize::try_from(rtl_status_va.as_u64()).unwrap_or(0),
+        );
+        // SAFETY: `rtl_status_va` berasal dari resolver `ntdll.dll!RtlGetLastNtStatus` ber-ABI `extern "win64"`.
+        let rtl_get_last_nt_status: extern "win64" fn() -> u32 =
+            unsafe { core::mem::transmute(rtl_status_ptr) };
+
+        let h_dead_remote = with_runtime(|s| {
+            s.handles
+                .insert(HandleEntry::RemoteProcess(windows_runtime::nt_types::ProcessId(
+                    u32::try_from(i32::MAX).unwrap_or(0x7FFF_FFFF),
+                )))
+                .map(|h| h.0)
+        })
+        .flatten()
+        .unwrap_or(0);
+        assert_ne!(h_dead_remote, 0);
+        let h_ev = win64_create_event_w(core::ptr::null_mut(), 1, 0, core::ptr::null());
+        assert_ne!(h_ev, 0);
+        let mut h_dup = 0u64;
+        assert_eq!(
+            win64_duplicate_handle(
+                Handle::CURRENT_PROCESS.0,
+                h_ev,
+                h_dead_remote,
+                &mut h_dup,
+                0,
+                0,
+                0x2, // DUPLICATE_SAME_ACCESS
+            ),
+            0
+        );
+        assert_eq!(
+            win64_get_last_error(),
+            5,
+            "DuplicateHandle to terminated target process must set ERROR_ACCESS_DENIED (5)"
+        );
+        assert_eq!(
+            rtl_get_last_nt_status(),
+            0xC000_010A,
+            "RtlGetLastNtStatus must report STATUS_PROCESS_IS_TERMINATING (0xC000010A)"
+        );
+        let _ = win64_close_handle(h_ev);
+        let _ = win64_close_handle(h_dead_remote);
     }
 
     #[test]

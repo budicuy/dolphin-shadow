@@ -710,6 +710,11 @@ impl ModuleLoader {
         &self.modules
     }
 
+    #[cfg(test)]
+    pub(crate) fn modules_mut(&mut self) -> &mut ModuleTable {
+        &mut self.modules
+    }
+
     /// builtins - Mengembalikan referensi immutable ke `BuiltinModuleRegistry`.
     ///
     /// # Returns
@@ -838,6 +843,27 @@ impl ModuleLoader {
     /// Fungsi `no_std` tanpa alokasi heap.
     pub fn get_module_handle_by_address(&self, address: VirtualAddress) -> Option<ModuleHandle> {
         self.modules.find_by_address(address).map(|e| e.handle)
+    }
+
+    /// add_module_ref - Menambah `ref_count` modul atau menyematkannya permanen (`GET_MODULE_HANDLE_EX_FLAG_PIN`).
+    ///
+    /// # Parameters
+    /// - `handle`: `HMODULE` target yang ditemukan oleh `GetModuleHandleExA/W`.
+    /// - `pin`: `true` untuk menyematkan modul (`ref_count = u32::MAX`) agar `FreeLibrary` tidak pernah men-detach.
+    ///
+    /// # Context
+    /// Modul builtin host selalu tersemat secara permanen (no-op).
+    pub fn add_module_ref(&mut self, handle: ModuleHandle, pin: bool) {
+        if self.builtins.find_by_handle(handle).is_some() {
+            return;
+        }
+        if let Some(entry) = self.modules.find_by_handle_mut(handle) {
+            if pin {
+                entry.ref_count = u32::MAX;
+            } else if entry.ref_count != u32::MAX {
+                entry.ref_count = entry.ref_count.saturating_add(1);
+            }
+        }
     }
 
     /// lookup_module_page_protect - Mengembalikan proteksi Win32 aktual untuk satu halaman modul PE.
@@ -1680,7 +1706,9 @@ impl ModuleLoader {
         }
         let should_detach = {
             let entry = self.modules.find_by_handle_mut(handle)?;
-            if entry.ref_count > 1 {
+            if entry.ref_count == u32::MAX || entry.ref_count == 0 {
+                false
+            } else if entry.ref_count > 1 {
                 entry.ref_count -= 1;
                 false
             } else {

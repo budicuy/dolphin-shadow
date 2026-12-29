@@ -201,8 +201,12 @@ pub struct ThreadEnvironmentBlock {
     pub process_environment_block: u64,
     /// Nilai last-error thread Win32 (`gs:[0x68]`).
     pub last_error_value: u32,
+    /// Padding penyelarasan hingga `LastStatusValue` pada offset `0x1250`.
+    pub reserved_before_last_status: [u8; 0x1250 - 0x6C],
+    /// Nilai last NTSTATUS thread (`gs:[0x1250]`, dibaca `RtlGetLastNtStatus`).
+    pub last_status_value: u32,
     /// Padding penyelarasan hingga offset slot TLS `0x1480`.
-    pub reserved_before_tls: [u8; 0x1480 - 0x6C],
+    pub reserved_before_tls: [u8; 0x1480 - 0x1254],
     /// 64 slot Thread-Local Storage dinamis (`gs:[0x1480]`).
     pub tls_slots: [u64; TLS_SLOT_COUNT],
 }
@@ -218,6 +222,7 @@ const _: () = assert!(
 const _: () =
     assert!(core::mem::offset_of!(ThreadEnvironmentBlock, process_environment_block) == 0x60);
 const _: () = assert!(core::mem::offset_of!(ThreadEnvironmentBlock, last_error_value) == 0x68);
+const _: () = assert!(core::mem::offset_of!(ThreadEnvironmentBlock, last_status_value) == 0x1250);
 const _: () = assert!(core::mem::offset_of!(ThreadEnvironmentBlock, tls_slots) == 0x1480);
 const _: () = assert!(core::mem::size_of::<ThreadEnvironmentBlock>() == 0x1680);
 
@@ -868,6 +873,28 @@ impl ThreadContext {
     /// Fungsi `no_std` tanpa alokasi heap.
     pub fn set_last_error(&mut self, code: u32) {
         self.teb_mut().last_error_value = code;
+    }
+
+    /// get_last_nt_status - Membaca `LastStatusValue` (`gs:[0x1250]`) dari TEB thread ini.
+    ///
+    /// # Returns
+    /// Nilai `NTSTATUS` terakhir thread dalam format `u32`.
+    ///
+    /// # Context
+    /// Dipanggil oleh `ntdll.dll!RtlGetLastNtStatus`.
+    pub fn get_last_nt_status(&self) -> u32 {
+        self.teb().last_status_value
+    }
+
+    /// set_last_nt_status - Menyimpan `LastStatusValue` (`gs:[0x1250]`) ke TEB thread ini.
+    ///
+    /// # Parameters
+    /// - `status`: Kode `NTSTATUS` 32-bit.
+    ///
+    /// # Context
+    /// Dipanggil oleh handler Win32/NT yang melaporkan status NT spesifik (mis. `STATUS_PROCESS_IS_TERMINATING`).
+    pub fn set_last_nt_status(&mut self, status: u32) {
+        self.teb_mut().last_status_value = status;
     }
 
     /// tls_alloc - Mengalokasikan satu indeks TLS kosong dari 64 slot yang tersedia.

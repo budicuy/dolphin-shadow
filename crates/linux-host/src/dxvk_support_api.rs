@@ -718,6 +718,12 @@ extern "win64" fn ntdll_rtl_delete_growable_function_table(dynamic_table: u64) {
     trace_named_call("ntdll.dll", "RtlDeleteGrowableFunctionTable", 0);
 }
 
+extern "win64" fn ntdll_rtl_get_last_nt_status() -> u32 {
+    let status = crate::win64_api::get_current_last_nt_status();
+    trace_named_call("ntdll.dll", "RtlGetLastNtStatus", u64::from(status));
+    status
+}
+
 /// resolve_ntdll_symbol - Resolver modul builtin `ntdll.dll` (DXVK + Wave 3A).
 pub fn resolve_ntdll_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> {
     let SymbolLookup::Name(name) = lookup else {
@@ -760,6 +766,7 @@ pub fn resolve_ntdll_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> 
         }
         "RtlFreeUnicodeString" => (ntdll_rtl_free_unicode_string as *const ()).addr(),
         "RtlDllShutdownInProgress" => (ntdll_rtl_dll_shutdown_in_progress as *const ()).addr(),
+        "RtlGetLastNtStatus" => (ntdll_rtl_get_last_nt_status as *const ()).addr(),
         "RtlGetNtVersionNumbers" => (ntdll_rtl_get_nt_version_numbers as *const ()).addr(),
         "RtlGetVersion" => (ntdll_rtl_get_version as *const ()).addr(),
         "RtlGrowFunctionTable" => (ntdll_rtl_grow_function_table as *const ()).addr(),

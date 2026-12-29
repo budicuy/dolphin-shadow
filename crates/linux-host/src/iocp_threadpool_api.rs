@@ -385,6 +385,34 @@ pub(crate) fn cancel_all_timers() {
     IOCP_FILE_ASSOCS.lock().clear();
 }
 
+const TP_CALLBACK_INSTANCE_MAGIC: u64 = 0x5450_4349_4E53_5431;
+
+/// TpCallbackInstance - Konteks per-invokasi `TP_CALLBACK_INSTANCE` untuk aksi tertunda saat callback selesai.
+#[repr(C)]
+struct TpCallbackInstance {
+    magic: u64,
+    deferred_free_library: u64,
+}
+
+impl TpCallbackInstance {
+    fn new() -> Self {
+        Self {
+            magic: TP_CALLBACK_INSTANCE_MAGIC,
+            deferred_free_library: 0,
+        }
+    }
+
+    fn as_pci(&mut self) -> u64 {
+        u64::try_from(core::ptr::from_mut(self).addr()).unwrap_or(0)
+    }
+
+    fn finish(self) {
+        if self.deferred_free_library != 0 {
+            let _ = win64_free_library(self.deferred_free_library);
+        }
+    }
+}
+
 struct TpWorkDispatch {
     callback: TpWorkCallbackFn,
     context_addr: usize,
@@ -398,7 +426,10 @@ extern "win64" fn tp_work_worker(raw: *mut u8) -> u32 {
     // SAFETY: `raw` berasal dari `Box::into_raw` pada `k32_submit_threadpool_work`.
     let job = unsafe { Box::from_raw(raw.cast::<TpWorkDispatch>()) };
     let ctx_ptr = core::ptr::with_exposed_provenance_mut::<u8>(job.context_addr);
-    (job.callback)(0, ctx_ptr, job.work_id);
+    let mut inst = TpCallbackInstance::new();
+    let pci = inst.as_pci();
+    (job.callback)(pci, ctx_ptr, job.work_id);
+    inst.finish();
     0
 }
 
@@ -432,7 +463,12 @@ extern "win64" fn tp_timer_worker(raw: *mut u8) -> u32 {
         && !matches!(outcome, Ok(NtSyncWaitOutcome::Signaled))
     {
         let ctx_ptr = core::ptr::with_exposed_provenance_mut::<u8>(job.shared.context_addr);
-        (job.shared.callback)(0, ctx_ptr, job.shared.id);
+        {
+            let mut inst = TpCallbackInstance::new();
+            let pci = inst.as_pci();
+            (job.shared.callback)(pci, ctx_ptr, job.shared.id);
+            inst.finish();
+        }
         while job.period_ms > 0
             && !job.shared.cancelled.load(Ordering::Acquire)
             && job.shared.generation.load(Ordering::Acquire) == job.gen_id
@@ -448,7 +484,10 @@ extern "win64" fn tp_timer_worker(raw: *mut u8) -> u32 {
             {
                 break;
             }
-            (job.shared.callback)(0, ctx_ptr, job.shared.id);
+            let mut inst = TpCallbackInstance::new();
+            let pci = inst.as_pci();
+            (job.shared.callback)(pci, ctx_ptr, job.shared.id);
+            inst.finish();
         }
     }
     0
@@ -500,11 +539,21 @@ extern "win64" fn tp_wait_worker(raw: *mut u8) -> u32 {
         let ctx_ptr = core::ptr::with_exposed_provenance_mut::<u8>(job.shared.context_addr);
         match outcome {
             Ok(NtSyncWaitMultipleOutcome::Signaled(0)) => match job.shared.kind {
-                WaitCallbackKind::TpWait(cb) => cb(0, ctx_ptr, job.shared.id, WAIT_OBJECT_0),
+                WaitCallbackKind::TpWait(cb) => {
+                    let mut inst = TpCallbackInstance::new();
+                    let pci = inst.as_pci();
+                    cb(pci, ctx_ptr, job.shared.id, WAIT_OBJECT_0);
+                    inst.finish();
+                }
                 WaitCallbackKind::LegacyWait(cb) => cb(ctx_ptr, 0),
             },
             Ok(NtSyncWaitMultipleOutcome::TimedOut) => match job.shared.kind {
-                WaitCallbackKind::TpWait(cb) => cb(0, ctx_ptr, job.shared.id, WAIT_TIMEOUT),
+                WaitCallbackKind::TpWait(cb) => {
+                    let mut inst = TpCallbackInstance::new();
+                    let pci = inst.as_pci();
+                    cb(pci, ctx_ptr, job.shared.id, WAIT_TIMEOUT);
+                    inst.finish();
+                }
                 WaitCallbackKind::LegacyWait(cb) => cb(ctx_ptr, 1),
             },
             _ => break,
@@ -1962,7 +2011,21 @@ extern "win64" fn k32_flush_process_write_buffers() {
     trace_named_call("kernel32.dll", "FlushProcessWriteBuffers", 0);
 }
 
-extern "win64" fn k32_free_library_when_callback_returns(_pci: u64, module: u64) {
+extern "win64" fn k32_free_library_when_callback_returns(pci: u64, module: u64) {
+    if pci != 0
+        && let Ok(addr) = usize::try_from(pci)
+    {
+        let ptr = core::ptr::with_exposed_provenance_mut::<TpCallbackInstance>(addr);
+        // SAFETY: `pci` adalah pointer stack-local `TpCallbackInstance` milik worker threadpool saat ini;
+        // verifikasi `magic` memastikan instance valid sebelum mencatat `deferred_free_library`.
+        unsafe {
+            if (*ptr).magic == TP_CALLBACK_INSTANCE_MAGIC {
+                (*ptr).deferred_free_library = module;
+                trace_named_call("kernel32.dll", "FreeLibraryWhenCallbackReturns", 0);
+                return;
+            }
+        }
+    }
     let _ = win64_free_library(module);
     trace_named_call("kernel32.dll", "FreeLibraryWhenCallbackReturns", 0);
 }
@@ -2692,5 +2755,94 @@ mod tests {
             );
         }
         let _ = crate::syscall::sys_nanosleep(60_000_000);
+    }
+
+    static TP_DEFERRED_RC_INSIDE_CB: AtomicU32 = AtomicU32::new(0);
+    static TP_DEFERRED_PCI_NONNULL: AtomicU32 = AtomicU32::new(0);
+
+    extern "win64" fn test_tp_free_lib_when_returns_cb(inst: u64, ctx: *mut u8, _work: u64) {
+        TP_DEFERRED_PCI_NONNULL.store(u32::from(inst != 0), Ordering::Release);
+        let mod_h = u64::try_from(ctx.addr()).unwrap_or(0);
+        k32_free_library_when_callback_returns(inst, mod_h);
+        // Selama callback masih berjalan, ref_count BELUM boleh berkurang!
+        let rc_now = with_runtime(|s| {
+            s.module_loader
+                .modules()
+                .find_by_handle(windows_runtime::nt_types::ModuleHandle(mod_h))
+                .map(|e| e.ref_count)
+        })
+        .flatten()
+        .unwrap_or(0);
+        TP_DEFERRED_RC_INSIDE_CB.store(rc_now, Ordering::Release);
+    }
+
+    #[test]
+    fn iocp_free_library_when_callback_returns_defers_until_callback_finishes() {
+        let _serial = ACTIVE_RUNTIME_TEST_LOCK.lock();
+        let mut state = make_test_state_for_sibling();
+        let fake_handle = windows_runtime::nt_types::ModuleHandle(0x7100_0000);
+        let mut cname = smallvec::SmallVec::<[u8; 64]>::new();
+        cname.extend_from_slice(b"tp_defer_test.dll");
+        let mut wpath = smallvec::SmallVec::<[u16; 128]>::new();
+        wpath.extend_from_slice(&windows_runtime::unicode::utf8_to_utf16le("C:\\tp_defer_test.dll"));
+        state
+            .module_loader
+            .modules_mut()
+            .insert(windows_runtime::ModuleEntry {
+                handle: fake_handle,
+                canonical_name: cname,
+                full_path_utf16: wpath,
+                image_size: 0x10000,
+                ref_count: 2,
+                tls_slot_index: None,
+                origin: windows_runtime::ModuleOrigin::MappedImage,
+                state: windows_runtime::ModuleInitState::Attached,
+            });
+        let lock = FutexLock::new(state);
+        let _guard = ActiveRuntimeGuard::install(&lock);
+
+        TP_DEFERRED_RC_INSIDE_CB.store(0, Ordering::Release);
+        TP_DEFERRED_PCI_NONNULL.store(0, Ordering::Release);
+        let ctx_ptr = core::ptr::with_exposed_provenance_mut::<u8>(
+            usize::try_from(fake_handle.0).unwrap_or(0),
+        );
+        let work = k32_create_threadpool_work(Some(test_tp_free_lib_when_returns_cb), ctx_ptr, 0);
+        assert_ne!(work, 0);
+        k32_submit_threadpool_work(work);
+
+        // Tunggu hingga callback selesai dan FreeLibrary tertunda selesai dijalankan.
+        let mut final_rc = 2u32;
+        for _ in 0..200 {
+            if TP_DEFERRED_RC_INSIDE_CB.load(Ordering::Acquire) != 0 {
+                let cur = with_runtime(|s| {
+                    s.module_loader
+                        .modules()
+                        .find_by_handle(fake_handle)
+                        .map(|e| e.ref_count)
+                })
+                .flatten()
+                .unwrap_or(0);
+                final_rc = cur;
+                if cur == 1 {
+                    break;
+                }
+            }
+            let _ = crate::syscall::sys_nanosleep(2_000_000);
+        }
+        k32_close_threadpool_work(work);
+        assert_eq!(
+            TP_DEFERRED_PCI_NONNULL.load(Ordering::Acquire),
+            1,
+            "PTP_CALLBACK_INSTANCE must be non-null inside threadpool callback"
+        );
+        assert_eq!(
+            TP_DEFERRED_RC_INSIDE_CB.load(Ordering::Acquire),
+            2,
+            "ref_count must remain unchanged while callback is still running"
+        );
+        assert_eq!(
+            final_rc, 1,
+            "ref_count must be decremented after threadpool callback returns"
+        );
     }
 }
