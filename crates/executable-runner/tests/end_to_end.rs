@@ -793,3 +793,65 @@ fn wave_four_a_loader_forwarding_and_trace_loader_passes_e2e() {
         "expected [PROC-MISS] for MissingProc4A, got:\n{traced_err}"
     );
 }
+
+#[test]
+fn wave_four_b_seh_scm_and_device_io_passes_e2e() {
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let wayland_bin = repo_root.join("target/release/win64-wayland-runner");
+    let test_exe = repo_root.join("fixtures/windows-m4/build/wave4b_seh_scm_devio_test.exe");
+    if !wayland_bin.is_file() || !test_exe.is_file() {
+        return;
+    }
+    let out = match Command::new(&wayland_bin)
+        .args(["run", "--driver-mode=safe"])
+        .arg(&test_exe)
+        .output()
+    {
+        Ok(o) => o,
+        Err(err) => panic!("failed to run wave4b fixture: {err}"),
+    };
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(stdout.contains("SEH_CAUGHT=1"), "stdout:\n{stdout}");
+    assert!(stdout.contains("UNWIND_CLEANUP=1"), "stdout:\n{stdout}");
+    assert!(stdout.contains("PASS: wave4b-complete"), "stdout:\n{stdout}");
+    assert!(
+        stderr.contains("[SCM]") && stderr.contains("Wave4BProbe"),
+        "expected [SCM] trace for Wave4BProbe, got:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("[DEVIO]") && stderr.to_ascii_lowercase().contains("wave4bprobe"),
+        "expected [DEVIO] trace for wave4bprobe, got:\n{stderr}"
+    );
+}
+
+#[test]
+fn wave_four_b_cli_rejects_invalid_driver_mode() {
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let wayland_bin = repo_root.join("target/release/win64-wayland-runner");
+    let test_exe = repo_root.join("fixtures/windows-m4/build/wave4b_seh_scm_devio_test.exe");
+    if !wayland_bin.is_file() || !test_exe.is_file() {
+        return;
+    }
+    for bin in [PathBuf::from(runner_binary()), wayland_bin] {
+        let out = match Command::new(&bin)
+            .args(["run", "--driver-mode=bogus"])
+            .arg(&test_exe)
+            .output()
+        {
+            Ok(o) => o,
+            Err(err) => panic!("failed to invoke {}: {err}", bin.display()),
+        };
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "expected exit 2 for invalid --driver-mode on {}",
+            bin.display()
+        );
+    }
+}

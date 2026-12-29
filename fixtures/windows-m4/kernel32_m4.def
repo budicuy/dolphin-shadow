@@ -6,3 +6,14 @@ EXPORTS
     LoadLibraryA
     LoadLibraryW
     GetProcAddress
+    RaiseException
+    RtlUnwindEx
+    CreateFileW
+    DeviceIoControl
+    CloseHandle
+    GetLastError
+    GetFileInformationByHandleEx
+    GetLocaleInfoEx
+    K32GetModuleInformation
+    GetCurrentProcess
+    GetModuleHandleW
