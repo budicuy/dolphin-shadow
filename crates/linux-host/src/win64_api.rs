@@ -4142,10 +4142,25 @@ extern "win64" fn rtl_unwind_ex_impl(
     history_table: *mut u8,
     captured_context: *mut X64Context,
 ) -> ! {
-    // Pada Windows x64, `original_context` adalah buffer scratch yang diisi dengan konteks caller aktual.
+    // Deteksi transfer konteks langsung (`target_frame == 0`, `target_ip != 0`, tanpa `ExceptionRecord`)
+    // saat pemanggil menyediakan `original_context` pra-tangkap (mis. `RtlCaptureContext` + `Rsp` khusus).
+    // Untuk seluruh unwind SEH/C++ nyata (`target_frame != 0`, `exception_record != null`, atau buffer
+    // scratch kosong), `original_context` selalu diisi dari `*captured_context` sebelum berjalan di `.pdata`.
+    let direct_context_jump = target_frame == 0
+        && target_ip != 0
+        && exception_record.is_null()
+        && !original_context.is_null()
+        && {
+            // SAFETY: `original_context` non-null dan pemanggil Win64 menjamin 1232 byte valid.
+            let orig = unsafe { &*original_context };
+            orig.context_flags == CONTEXT_FULL && orig.rsp != 0 && orig.rip != 0
+        };
     let ctx = if original_context.is_null() {
         // SAFETY: `captured_context` selalu menunjuk `X64Context` 1232B valid di stack `win64_rtl_unwind_ex`.
         unsafe { &mut *captured_context }
+    } else if direct_context_jump {
+        // SAFETY: Pemanggil Win64 menyediakan `X64Context` pra-tangkap 1232 byte yang valid.
+        unsafe { &mut *original_context }
     } else {
         // SAFETY: Pemanggil Win64 menyediakan scratch `X64Context` 1232 byte; isi dengan konteks caller.
         unsafe {
@@ -4170,76 +4185,79 @@ extern "win64" fn rtl_unwind_ex_impl(
         copy
     };
 
-    for _frame_idx in 0..MAX_SEH_WALK_FRAMES {
-        let mut image_base = 0u64;
-        let control_pc = ctx.rip;
-        let fn_entry = lookup_function_entry_for_pc(
-            control_pc,
-            true,
-            core::ptr::from_mut(&mut image_base),
-            history_table,
-        );
-        if fn_entry.is_null() {
-            // Jika walk menabrak frame Rust host (`raise_exception_impl`), jembatani kembali
-            // ke `X64Context` guest yang disimpan sebelum dispatch language handler.
-            let bridged = with_current_thread(|tc| tc.pop_exception_dispatch_context_above(ctx.rsp))
-                .flatten();
-            if let Some(guest_ctx) = bridged {
-                *ctx = guest_ctx;
-                continue;
-            }
-            break;
-        }
-        let prev_ctx = *ctx;
-        let mut handler_data = 0u64;
-        let mut establisher = 0u64;
-        let handler_addr = win64_rtl_virtual_unwind(
-            u32::from(UNW_FLAG_UHANDLER),
-            image_base,
-            control_pc,
-            fn_entry,
-            core::ptr::from_mut(ctx),
-            core::ptr::from_mut(&mut handler_data),
-            core::ptr::from_mut(&mut establisher),
-            core::ptr::null_mut(),
-        );
-        let at_target = target_frame != 0 && establisher >= target_frame;
-        if handler_addr != 0 {
-            if at_target {
-                unwind_record.exception_flags |= EXCEPTION_TARGET_UNWIND;
-            }
-            let mut dispatch_ctx = DispatcherContext {
+    if !direct_context_jump {
+        for _frame_idx in 0..MAX_SEH_WALK_FRAMES {
+            let mut image_base = 0u64;
+            let control_pc = ctx.rip;
+            let fn_entry = lookup_function_entry_for_pc(
                 control_pc,
+                true,
+                core::ptr::from_mut(&mut image_base),
+                history_table,
+            );
+            if fn_entry.is_null() {
+                // Jika walk menabrak frame Rust host (`raise_exception_impl`), jembatani kembali
+                // ke `X64Context` guest yang disimpan sebelum dispatch language handler.
+                let bridged =
+                    with_current_thread(|tc| tc.pop_exception_dispatch_context_above(ctx.rsp))
+                        .flatten();
+                if let Some(guest_ctx) = bridged {
+                    *ctx = guest_ctx;
+                    continue;
+                }
+                break;
+            }
+            let prev_ctx = *ctx;
+            let mut handler_data = 0u64;
+            let mut establisher = 0u64;
+            let handler_addr = win64_rtl_virtual_unwind(
+                u32::from(UNW_FLAG_UHANDLER),
                 image_base,
-                function_entry: u64::try_from(fn_entry.addr()).unwrap_or(0),
-                establisher_frame: establisher,
-                target_ip,
-                context_record: u64::try_from(core::ptr::from_mut(ctx).addr()).unwrap_or(0),
-                language_handler: handler_addr,
-                handler_data,
-                history_table: u64::try_from(history_table.addr()).unwrap_or(0),
-                scope_index: 0,
-                fill0: 0,
-            };
-            let h_ptr = core::ptr::with_exposed_provenance::<()>(
-                usize::try_from(handler_addr).unwrap_or(0),
-            );
-            // SAFETY: `handler_addr` berasal dari `.pdata` `UNW_FLAG_UHANDLER` modul terpetakan.
-            let handler: LanguageHandlerFn = unsafe { core::mem::transmute(h_ptr) };
-            let _ = handler(
-                core::ptr::from_mut(&mut unwind_record),
-                establisher,
+                control_pc,
+                fn_entry,
                 core::ptr::from_mut(ctx),
-                core::ptr::from_mut(&mut dispatch_ctx),
+                core::ptr::from_mut(&mut handler_data),
+                core::ptr::from_mut(&mut establisher),
+                core::ptr::null_mut(),
             );
-        }
-        if at_target {
-            *ctx = prev_ctx;
-            break;
-        }
-        // Hentikan segera jika unwind gagal / tidak membuat progres.
-        if ctx.rip == prev_ctx.rip && ctx.rsp == prev_ctx.rsp {
-            break;
+            let at_target = target_frame != 0 && establisher >= target_frame;
+            if handler_addr != 0 {
+                if at_target {
+                    unwind_record.exception_flags |= EXCEPTION_TARGET_UNWIND;
+                }
+                let mut dispatch_ctx = DispatcherContext {
+                    control_pc,
+                    image_base,
+                    function_entry: u64::try_from(fn_entry.addr()).unwrap_or(0),
+                    establisher_frame: establisher,
+                    target_ip,
+                    context_record: u64::try_from(core::ptr::from_mut(ctx).addr()).unwrap_or(0),
+                    language_handler: handler_addr,
+                    handler_data,
+                    history_table: u64::try_from(history_table.addr()).unwrap_or(0),
+                    scope_index: 0,
+                    fill0: 0,
+                };
+                let h_ptr = core::ptr::with_exposed_provenance::<()>(
+                    usize::try_from(handler_addr).unwrap_or(0),
+                );
+                // SAFETY: `handler_addr` berasal dari `.pdata` `UNW_FLAG_UHANDLER` modul terpetakan.
+                let handler: LanguageHandlerFn = unsafe { core::mem::transmute(h_ptr) };
+                let _ = handler(
+                    core::ptr::from_mut(&mut unwind_record),
+                    establisher,
+                    core::ptr::from_mut(ctx),
+                    core::ptr::from_mut(&mut dispatch_ctx),
+                );
+            }
+            if at_target {
+                *ctx = prev_ctx;
+                break;
+            }
+            // Hentikan segera jika unwind gagal / tidak membuat progres.
+            if ctx.rip == prev_ctx.rip && ctx.rsp == prev_ctx.rsp {
+                break;
+            }
         }
     }
 
@@ -6054,5 +6072,72 @@ pub(crate) mod tests {
         }
         assert_eq!(CONSOLIDATE_CALLED.load(Ordering::Acquire), 0x8000_0029);
         assert_eq!(landed_rax, 0x1337);
+    }
+
+    #[test]
+    fn win64_api_rtl_unwind_ex_preserves_precaptured_context_when_targetless() {
+        static SAVED_RSP: AtomicU64 = AtomicU64::new(0);
+        let mut ctx = X64Context::default();
+        win64_rtl_capture_context(core::ptr::from_mut(&mut ctx));
+        assert_eq!(ctx.context_flags, CONTEXT_FULL);
+
+        let mut landed_rax = 0u64;
+        let mut landed_rbx = 0u64;
+        let mut landed_rsp = 0u64;
+        let mut expected_rsp = 0u64;
+        // SAFETY: Memanggil `win64_rtl_unwind_ex(0, label_2, null, 0x12345678, &ctx, null)` dengan
+        // `ctx` yang telah di-capture dan dimodifikasi `rsp`/`rbx`-nya; setelah mendarat di `2:`,
+        // `rsp` dikembalikan dari `SAVED_RSP` dan seluruh register callee-saved dipulihkan.
+        unsafe {
+            core::arch::asm!(
+                "push rbp",
+                "push rbx",
+                "push r12",
+                "push r13",
+                "push r14",
+                "push r15",
+                "sub rsp, 0x50",
+                "mov [rip + {saved_rsp}], rsp",
+                // Siapkan rsp target ter-align `16n + 8` di bawah rsp saat ini dan sentinel rbx.
+                "mov rax, rsp",
+                "sub rax, 0x18",
+                "mov [rdi + 0x98], rax",
+                "mov [rsi], rax",
+                "mov rax, 0x1122334455667788",
+                "mov [rdi + 0x90], rax",
+                "xor rcx, rcx",
+                "lea rdx, [rip + 2f]",
+                "xor r8, r8",
+                "mov r9, 0x12345678",
+                "mov [rsp + 0x20], rdi",
+                "mov qword ptr [rsp + 0x28], 0",
+                "call {unwind_ex}",
+                "2:",
+                "mov r11, rsp",
+                "mov r9, rbx",
+                "mov rsp, [rip + {saved_rsp}]",
+                "add rsp, 0x50",
+                "pop r15",
+                "pop r14",
+                "pop r13",
+                "pop r12",
+                "pop rbx",
+                "pop rbp",
+                in("rdi") core::ptr::from_mut(&mut ctx),
+                in("rsi") core::ptr::from_mut(&mut expected_rsp),
+                saved_rsp = sym SAVED_RSP,
+                unwind_ex = sym win64_rtl_unwind_ex,
+                lateout("rax") landed_rax,
+                lateout("r9") landed_rbx,
+                lateout("r11") landed_rsp,
+                lateout("rcx") _,
+                lateout("rdx") _,
+                lateout("r8") _,
+                lateout("r10") _,
+            );
+        }
+        assert_eq!(landed_rax, 0x1234_5678);
+        assert_eq!(landed_rbx, 0x1122_3344_5566_7788);
+        assert_eq!(landed_rsp, expected_rsp);
     }
 }
