@@ -73,8 +73,8 @@ pub use thread_manager::{
     run_child_bootstrap_and_return,
 };
 pub use win64_api::{
-    finalize_thread_exit_without_os_exit, set_last_error_code, signal_win32_event,
-    trace_named_call, win64_heap_alloc, win64_heap_free,
+    close_win32_event_handle, dup_win32_event_handle, finalize_thread_exit_without_os_exit,
+    set_last_error_code, signal_win32_event, trace_named_call, win64_heap_alloc, win64_heap_free,
 };
 pub use ws2_32_api::{
     BUILTIN_WS2_32_HANDLE, DnsAddressRecord, DnsResolver, resolve_ws2_32_symbol,

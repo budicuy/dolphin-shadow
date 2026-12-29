@@ -287,17 +287,35 @@ extern "win64" fn k32_get_overlapped_result(
     _h_file: u64,
     lp_overlapped: *const crate::win64_api::OverlappedLayout,
     lp_bytes_transferred: *mut u32,
-    _b_wait: i32,
+    b_wait: i32,
 ) -> i32 {
+    const STATUS_PENDING: u64 = 0x0000_0103;
+    const ERROR_IO_INCOMPLETE: u32 = 996;
+    const ERROR_GEN_FAILURE: u32 = 31;
     if lp_overlapped.is_null() || lp_bytes_transferred.is_null() {
         crate::win64_api::set_current_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    // SAFETY: `lp_overlapped` dan `lp_bytes_transferred` diverifikasi non-null.
-    unsafe {
-        let transferred = u32::try_from((*lp_overlapped).internal_high).unwrap_or(0);
-        lp_bytes_transferred.write_unaligned(transferred);
+    // SAFETY: `lp_overlapped` diverifikasi non-null 32 byte.
+    let mut ov = unsafe { lp_overlapped.read_unaligned() };
+    if ov.internal == STATUS_PENDING && b_wait != 0 && ov.h_event != 0 {
+        let _ = crate::win64_api::win64_wait_for_single_object(ov.h_event, u32::MAX);
+        // SAFETY: Baca ulang `OVERLAPPED` setelah menunggu event selesai.
+        ov = unsafe { lp_overlapped.read_unaligned() };
     }
+    if ov.internal == STATUS_PENDING {
+        crate::win64_api::set_current_last_error(ERROR_IO_INCOMPLETE);
+        crate::win64_api::trace_named_call("kernel32.dll", "GetOverlappedResult", 0);
+        return 0;
+    }
+    if (ov.internal & 0xFFFF_FFFF) >= 0x8000_0000 {
+        crate::win64_api::set_current_last_error(ERROR_GEN_FAILURE);
+        crate::win64_api::trace_named_call("kernel32.dll", "GetOverlappedResult", 0);
+        return 0;
+    }
+    let transferred = u32::try_from(ov.internal_high).unwrap_or(u32::MAX);
+    // SAFETY: `lp_bytes_transferred` diverifikasi non-null writable 4 byte.
+    unsafe { lp_bytes_transferred.write_unaligned(transferred) };
     crate::win64_api::trace_named_call("kernel32.dll", "GetOverlappedResult", 1);
     1
 }

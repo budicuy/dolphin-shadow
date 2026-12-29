@@ -1731,7 +1731,12 @@ pub(crate) fn query_proc_self_maps_region(page_addr: u64) -> Option<MemoryBasicI
     let mut line_buf = [0u8; 512];
     let mut line_len = 0usize;
     let mut result = None;
-    while let Ok(n) = crate::syscall::sys_read(fd, &mut read_buf) {
+    loop {
+        let n = match crate::syscall::sys_read(fd, &mut read_buf) {
+            Ok(bytes) => bytes,
+            Err(crate::syscall::Errno::EINTR) => continue,
+            Err(_) => break,
+        };
         if n == 0 {
             if line_len > 0 {
                 result = parse_proc_maps_line(&line_buf[..line_len], page_addr);
@@ -1959,8 +1964,52 @@ pub(crate) fn resolve_waitable_ntsync(state: &RuntimeState, handle: Handle) -> O
 ///
 /// # Returns
 /// `1` bila event berhasil di-signal, `0` selain itu.
+///
+/// # Context
+/// Aman dipanggil dari thread host (mis. thread pacer WASAPI) selama runtime aktif.
 pub fn signal_win32_event(handle: u64) -> i32 {
     win64_set_event(handle)
+}
+
+/// dup_win32_event_handle - Menduplikasi handle event Win32 `/dev/ntsync` menjadi handle independen.
+///
+/// # Parameters
+/// - `handle`: Handle event Win32 sumber yang dimiliki guest.
+///
+/// # Returns
+/// `Some(new_handle)` berisi handle event baru dengan FD terduplikasi bila `handle` valid.
+///
+/// # Context
+/// Digunakan oleh pemanggil host (mis. WASAPI event pacer) agar penutupan handle sumber oleh guest
+/// tidak menyebabkan reuse FD atau sinyal keliru pada handle lain.
+pub fn dup_win32_event_handle(handle: u64) -> Option<u64> {
+    with_runtime(|state| {
+        let HandleEntry::NtSyncEvent(orig_id) = state.handles.get(Handle(handle))? else {
+            return None;
+        };
+        let raw = i32::try_from(orig_id.0).ok()?;
+        let dup_fd = crate::syscall::sys_dup(FileDescriptor::from_raw(raw)).ok()?;
+        let new_id = NtSyncObjectId(u32::try_from(dup_fd.as_raw()).ok()?);
+        let Some(new_handle) = state.handles.insert(HandleEntry::NtSyncEvent(new_id)) else {
+            let _ = sys_close(dup_fd);
+            return None;
+        };
+        Some(new_handle.0)
+    })
+    .flatten()
+}
+
+/// close_win32_event_handle - Menutup handle event Win32 yang sebelumnya diduplikasi oleh host.
+///
+/// # Parameters
+/// - `handle`: Handle event Win32 hasil `dup_win32_event_handle`.
+///
+/// # Context
+/// No-op bila `handle == 0`.
+pub fn close_win32_event_handle(handle: u64) {
+    if handle != 0 {
+        let _ = win64_close_handle(handle);
+    }
 }
 
 pub(crate) extern "win64" fn win64_set_event(handle: u64) -> i32 {
@@ -2443,15 +2492,19 @@ pub fn mark_kuser_shared_data_mapped() {
     KUSER_MAPPED.store(true, Ordering::Release);
 }
 
-/// refresh_kuser_shared_data - Memperbarui field waktu `KUSER_SHARED_DATA` secara langsung.
+/// refresh_kuser_shared_data - Memperbarui field waktu `KUSER_SHARED_DATA` secara tersinkronisasi.
 ///
 /// # Context
-/// Menulis `InterruptTime` (`+0x008`), `SystemTime` (`+0x014`), dan `TickCountQuad` (`+0x320`)
-/// dengan urutan `High2Time -> LowPart -> High1Time` agar pembaca lock-free Windows konsisten.
+/// Diserialisasi dengan `KUSER_UPDATE_LOCK` dan memakai store atomik `Ordering::Release` untuk
+/// `InterruptTime` (`+0x008`), `SystemTime` (`+0x014`), dan `TickCountQuad` (`+0x320`) dengan urutan
+/// `High2Time -> LowPart -> High1Time` agar bebas data race lintas thread.
 pub fn refresh_kuser_shared_data() {
+    static KUSER_UPDATE_LOCK: crate::sync_primitives::FutexLock<()> =
+        crate::sync_primitives::FutexLock::new(());
     if !KUSER_MAPPED.load(Ordering::Acquire) {
         return;
     }
+    let _guard = KUSER_UPDATE_LOCK.lock();
     const EPOCH_DIFF_100NS: u128 = 116_444_736_000_000_000;
     let mono_100ns = sys_clock_gettime_monotonic_ns().unwrap_or(0) / 100;
     let real_ns = sys_clock_gettime_realtime_ns().unwrap_or(0);
@@ -2463,15 +2516,23 @@ pub fn refresh_kuser_shared_data() {
     let s_hi = u32::try_from((sys_100ns >> 32) & 0xFFFF_FFFF).unwrap_or(0);
     let tick_ms = mono_100ns / 10_000;
     let base = core::ptr::with_exposed_provenance_mut::<u8>(0x7FFE_0000);
-    // SAFETY: `KUSER_MAPPED` menjamin halaman `0x7FFE_0000` dipetakan RW 4096 byte.
+    // SAFETY: `KUSER_MAPPED` menjamin halaman `0x7FFE_0000` dipetakan RW 4096 byte dan seluruh offset
+    // `0x008/0x00C/0x010/0x014/0x018/0x01C` ter-align 4 byte, serta `0x320` ter-align 8 byte.
     unsafe {
-        base.add(0x010).cast::<u32>().write_volatile(m_hi);
-        base.add(0x008).cast::<u32>().write_volatile(m_lo);
-        base.add(0x00C).cast::<u32>().write_volatile(m_hi);
-        base.add(0x01C).cast::<u32>().write_volatile(s_hi);
-        base.add(0x014).cast::<u32>().write_volatile(s_lo);
-        base.add(0x018).cast::<u32>().write_volatile(s_hi);
-        base.add(0x320).cast::<u64>().write_volatile(tick_ms);
+        core::sync::atomic::AtomicU32::from_ptr(base.add(0x010).cast::<u32>())
+            .store(m_hi, Ordering::Release);
+        core::sync::atomic::AtomicU32::from_ptr(base.add(0x008).cast::<u32>())
+            .store(m_lo, Ordering::Release);
+        core::sync::atomic::AtomicU32::from_ptr(base.add(0x00C).cast::<u32>())
+            .store(m_hi, Ordering::Release);
+        core::sync::atomic::AtomicU32::from_ptr(base.add(0x01C).cast::<u32>())
+            .store(s_hi, Ordering::Release);
+        core::sync::atomic::AtomicU32::from_ptr(base.add(0x014).cast::<u32>())
+            .store(s_lo, Ordering::Release);
+        core::sync::atomic::AtomicU32::from_ptr(base.add(0x018).cast::<u32>())
+            .store(s_hi, Ordering::Release);
+        core::sync::atomic::AtomicU64::from_ptr(base.add(0x320).cast::<u64>())
+            .store(tick_ms, Ordering::Release);
     }
 }
 
@@ -4153,7 +4214,7 @@ extern "win64" fn rtl_unwind_ex_impl(
         && {
             // SAFETY: `original_context` non-null dan pemanggil Win64 menjamin 1232 byte valid.
             let orig = unsafe { &*original_context };
-            orig.context_flags == CONTEXT_FULL && orig.rsp != 0 && orig.rip != 0
+            (orig.context_flags & CONTEXT_FULL) == CONTEXT_FULL && orig.rsp != 0 && orig.rip != 0
         };
     let ctx = if original_context.is_null() {
         // SAFETY: `captured_context` selalu menunjuk `X64Context` 1232B valid di stack `win64_rtl_unwind_ex`.
@@ -4308,13 +4369,17 @@ extern "win64" fn win64_rtl_unwind_ex(
     //   [rsp + 0x550]      original_context pemanggil
     //   [rsp + 0x558]      history_table pemanggil
     core::arch::naked_asm!(
-        "sub rsp, 0x528",
+        // Gunakan `lea` agar EFLAGS pemanggil tetap utuh sebelum disimpan via `pushfq`.
+        "lea rsp, [rsp - 0x528]",
         "mov [rsp + 0x00], rcx",
         "mov [rsp + 0x08], rdx",
         "mov [rsp + 0x10], r8",
         "mov [rsp + 0x18], r9",
         "mov [rsp + 0x20], rax",
         "mov [rsp + 0x28], rdi",
+        "pushfq",
+        "pop rax",
+        "mov [rsp + 0x38], rax",
         "lea rdi, [rsp + 0x40]",
         "xor eax, eax",
         "mov ecx, 154",
@@ -4347,8 +4412,7 @@ extern "win64" fn win64_rtl_unwind_ex(
         "mov [rsp + 0x40 + 0xF0], r15",
         "mov rax, [rsp + 0x528]",
         "mov [rsp + 0x40 + 0xF8], rax",
-        "pushfq",
-        "pop rax",
+        "mov eax, dword ptr [rsp + 0x38]",
         "mov dword ptr [rsp + 0x40 + 0x44], eax",
         "movdqu [rsp + 0x40 + 0x1A0], xmm0",
         "movdqu [rsp + 0x40 + 0x1B0], xmm1",
@@ -5820,10 +5884,18 @@ pub(crate) mod tests {
         let base = core::ptr::with_exposed_provenance::<u8>(0x7FFE_0000);
         // SAFETY: `map_kuser_shared_data` memetakan 4096 byte RW pada `0x7FFE_0000`.
         unsafe {
+            assert_eq!(base.add(0x260).cast::<u32>().read_unaligned(), 19045);
             assert_eq!(base.add(0x26C).cast::<u32>().read_unaligned(), 10);
             assert_eq!(base.add(0x3C0).cast::<u32>().read_unaligned(), 8);
-            let tick_quad = base.add(0x320).cast::<u64>().read_volatile();
+            let mult = u128::from(base.add(0x004).cast::<u32>().read_unaligned());
+            let tick_quad = u128::from(base.add(0x320).cast::<u64>().read_volatile());
             assert!(tick_quad > 0, "expected live monotonic TickCountQuad > 0");
+            let win_tick_ms = u64::try_from((tick_quad * mult) >> 24).unwrap_or(0);
+            let live_tick_ms = win64_get_tick_count_64();
+            assert!(
+                live_tick_ms.abs_diff(win_tick_ms) < 500,
+                "KUSER_SHARED_DATA tick skew: win_tick_ms={win_tick_ms}, live_tick_ms={live_tick_ms}"
+            );
             let sys_hi = base.add(0x018).cast::<u32>().read_volatile();
             assert!(sys_hi > 0, "expected live SystemTime high part > 0");
         }
@@ -6080,6 +6152,8 @@ pub(crate) mod tests {
         let mut ctx = X64Context::default();
         win64_rtl_capture_context(core::ptr::from_mut(&mut ctx));
         assert_eq!(ctx.context_flags, CONTEXT_FULL);
+        // Tambahkan bit ekstra (mis. CONTEXT_ALL / CONTEXT_XSTATE) untuk menguji pemeriksaan bitmask.
+        ctx.context_flags |= 0x0010_0040;
 
         let mut landed_rax = 0u64;
         let mut landed_rbx = 0u64;

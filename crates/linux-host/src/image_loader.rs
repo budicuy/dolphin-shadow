@@ -715,7 +715,9 @@ pub fn map_kuser_shared_data() -> Result<(), HostError> {
         );
         // SAFETY: `sys_mmap(MAP_FIXED_NOREPLACE)` baru memetakan 4096 byte RW di `0x7FFE_0000`.
         unsafe {
-            base.add(0x004).cast::<u32>().write_unaligned(0x0FA0_0000); // TickCountMultiplier
+            // `TickCountMultiplier = 1 << 24` agar `(TickCountQuad * TickCountMultiplier) >> 24 == tick_ms` tepat 1:1.
+            base.add(0x004).cast::<u32>().write_unaligned(0x0100_0000); // TickCountMultiplier
+            base.add(0x260).cast::<u32>().write_unaligned(19045); // NtBuildNumber (Windows 10 22H2)
             base.add(0x264).cast::<u32>().write_unaligned(1); // NtProductWinNt
             base.add(0x268).write(1); // ProductTypeIsValid
             base.add(0x26C).cast::<u32>().write_unaligned(10); // NtMajorVersion

@@ -114,10 +114,10 @@ static ENV_STORE: crate::sync_primitives::FutexLock<
 > = crate::sync_primitives::FutexLock::new(alloc::vec::Vec::new());
 static CURRENT_DIR: crate::sync_primitives::FutexLock<alloc::vec::Vec<u8>> =
     crate::sync_primitives::FutexLock::new(alloc::vec::Vec::new());
-static CMD_LINE_UTF8: crate::sync_primitives::FutexLock<alloc::vec::Vec<u8>> =
-    crate::sync_primitives::FutexLock::new(alloc::vec::Vec::new());
-static CMD_LINE_WIDE: crate::sync_primitives::FutexLock<alloc::vec::Vec<u16>> =
-    crate::sync_primitives::FutexLock::new(alloc::vec::Vec::new());
+static CMD_LINE_UTF8_PTR: core::sync::atomic::AtomicPtr<u8> =
+    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+static CMD_LINE_WIDE_PTR: core::sync::atomic::AtomicPtr<u16> =
+    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
 
 /// SListEntryLayout - Node singly linked list Win64 (`SLIST_ENTRY`, 16 byte).
 #[repr(C, align(16))]
@@ -638,14 +638,21 @@ pub(crate) fn set_initial_command_line(exe_windows_path: &str) {
     let mut wide = utf8_to_utf16le(text);
     wide.push(0);
     ansi.push(0);
-    *CMD_LINE_UTF8.lock() = ansi;
-    *CMD_LINE_WIDE.lock() = wide.into_vec();
+    // Alokasikan salinan imutabel yang tidak pernah direalokasi/dibebaskan agar pointer
+    // yang sudah dikembalikan oleh `GetCommandLineA/W` selalu valid bebas UAF.
+    let ansi_leaked = alloc::boxed::Box::leak(ansi.into_boxed_slice());
+    let wide_leaked = alloc::boxed::Box::leak(wide.into_vec().into_boxed_slice());
+    CMD_LINE_UTF8_PTR.store(ansi_leaked.as_mut_ptr(), Ordering::Release);
+    CMD_LINE_WIDE_PTR.store(wide_leaked.as_mut_ptr(), Ordering::Release);
 }
 
 /// set_initial_current_dir - Menetapkan direktori kerja awal proses saat executable dimuat.
 ///
 /// # Parameters
 /// - `dir`: Path direktori Windows awal.
+///
+/// # Context
+/// Dipanggil sekali pada saat inisialisasi image utama untuk mengisi `CURRENT_DIR`.
 pub(crate) fn set_initial_current_dir(dir: &str) {
     let mut guard = CURRENT_DIR.lock();
     guard.clear();
@@ -664,21 +671,21 @@ extern "win64" fn k32_get_command_line_w() -> *const u16 {
         0,
         0,
     ];
-    let guard = CMD_LINE_WIDE.lock();
-    if guard.is_empty() {
+    let ptr = CMD_LINE_WIDE_PTR.load(Ordering::Acquire);
+    if ptr.is_null() {
         FALLBACK_W.as_ptr()
     } else {
-        guard.as_ptr()
+        ptr.cast_const()
     }
 }
 
 extern "win64" fn k32_get_command_line_a() -> *const u8 {
     static FALLBACK_A: &[u8] = b"app.exe\0";
-    let guard = CMD_LINE_UTF8.lock();
-    if guard.is_empty() {
+    let ptr = CMD_LINE_UTF8_PTR.load(Ordering::Acquire);
+    if ptr.is_null() {
         FALLBACK_A.as_ptr()
     } else {
-        guard.as_ptr()
+        ptr.cast_const()
     }
 }
 
@@ -774,13 +781,17 @@ pub(crate) fn lookup_env_value(key: &[u8]) -> Option<alloc::vec::Vec<u8>> {
     .ok()?;
     let mut raw = alloc::vec::Vec::new();
     let mut chunk = [0u8; 4096];
-    while let Ok(n) = crate::syscall::sys_read(fd, &mut chunk) {
-        if n == 0 {
-            break;
-        }
-        raw.extend_from_slice(&chunk[..n]);
-        if raw.len() > 256 * 1024 {
-            break;
+    loop {
+        match crate::syscall::sys_read(fd, &mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                raw.extend_from_slice(&chunk[..n]);
+                if raw.len() > 256 * 1024 {
+                    break;
+                }
+            }
+            Err(crate::syscall::Errno::EINTR) => continue,
+            Err(_) => break,
         }
     }
     let _ = sys_close(fd);
@@ -3581,6 +3592,62 @@ mod tests {
             let set_tp_min: extern "win64" fn(u64, u32) -> i32 =
                 core::mem::transmute(resolve_k32("SetThreadpoolThreadMinimum"));
             assert_eq!(set_tp_min(1, 2), 1);
+
+            // 5. GetOverlappedResult wajib menolak STATUS_PENDING (ERROR_IO_INCOMPLETE=996)
+            //    dan melakukan saturasi >4 GiB (bukan truncation ke 0).
+            let get_ov_res: extern "win64" fn(
+                u64,
+                *const crate::win64_api::OverlappedLayout,
+                *mut u32,
+                i32,
+            ) -> i32 = core::mem::transmute(resolve_k32("GetOverlappedResult"));
+            let pending_ov = crate::win64_api::OverlappedLayout {
+                internal: 0x0000_0103, // STATUS_PENDING
+                internal_high: 42,
+                offset_low: 0,
+                offset_high: 0,
+                h_event: 0,
+            };
+            let mut thread_ctx = match crate::thread_context::ThreadContext::allocate(
+                0x1_4000_0000,
+                0x7FFF_1000,
+                0x7FFF_0000,
+            ) {
+                Ok(c) => c,
+                Err(err) => panic!("ThreadContext failed: {err:?}"),
+            };
+            let self_ptr = core::ptr::from_mut(&mut thread_ctx);
+            thread_ctx.set_host_context_ptr(self_ptr);
+            assert_eq!(thread_ctx.install_gs(), Ok(()));
+            let mut xfer = 0xDEADu32;
+            assert_eq!(get_ov_res(0, &pending_ov, &mut xfer, 0), 0);
+            assert_eq!(crate::win64_api::try_get_current_last_error(), Some(996));
+
+            let huge_ov = crate::win64_api::OverlappedLayout {
+                internal: 0,
+                internal_high: u64::from(u32::MAX) + 100,
+                offset_low: 0,
+                offset_high: 0,
+                h_event: 0,
+            };
+            assert_eq!(get_ov_res(0, &huge_ov, &mut xfer, 0), 1);
+            assert_eq!(xfer, u32::MAX);
+
+            // 6. GetCommandLineW/A mengembalikan pointer imutabel yang tetap utuh setelah update.
+            set_initial_command_line("C:\\first_path\\alpha.exe");
+            let first_w = k32_get_command_line_w();
+            let first_a = k32_get_command_line_a();
+            set_initial_command_line(
+                "D:\\second_much_longer_path_forcing_reallocation\\beta_program_name.exe",
+            );
+            let second_w = k32_get_command_line_w();
+            let second_a = k32_get_command_line_a();
+            assert_ne!(first_w, second_w);
+            assert_ne!(first_a, second_a);
+            assert_eq!(first_a.read(), b'"');
+            assert_eq!(first_a.add(1).read(), b'C');
+            assert_eq!(first_w.read(), u16::from(b'"'));
+            assert_eq!(first_w.add(1).read(), u16::from(b'C'));
         }
     }
 }

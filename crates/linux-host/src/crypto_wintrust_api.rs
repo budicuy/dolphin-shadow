@@ -205,7 +205,9 @@ fn extract_pe_authenticode_pkcs7(pe_bytes: &[u8]) -> Option<Vec<u8>> {
         win_cert[3],
     ]))
     .ok()?;
-    if dw_len <= 8 || dw_len > win_cert.len() {
+    let cert_type = u16::from_le_bytes([win_cert[6], win_cert[7]]);
+    // WIN_CERT_TYPE_PKCS_SIGNED_DATA == 2
+    if cert_type != 2 || dw_len <= 8 || dw_len > win_cert.len() {
         return None;
     }
     Some(win_cert[8..dw_len].to_vec())
@@ -328,6 +330,7 @@ fn read_file_raw(path_nul: &[u8]) -> Option<Vec<u8>> {
                 break;
             }
             Ok(n) => off = off.saturating_add(n),
+            Err(crate::syscall::Errno::EINTR) => continue,
             Err(_) => {
                 let _ = sys_close(fd);
                 return None;
@@ -1019,9 +1022,11 @@ extern "win64" fn crypt32_find_cert_in_store(
     }
 
     if find_type == CERT_FIND_SUBJECT_CERT && !find_para.is_null() {
-        // Pemanggil dapat mengoper `CERT_INFO` (`SerialNumber` @8, `Issuer` @48) maupun `CMSG_SIGNER_INFO` (`Issuer` @8, `SerialNumber` @24).
+        // Kontrak ABI Windows x64 `CERT_FIND_SUBJECT_CERT`: `pvFindPara` selalu menunjuk `CERT_INFO`
+        // dengan `SerialNumber` (CRYPT_INTEGER_BLOB) di offset `+8` dan `Issuer` (CERT_NAME_BLOB) di `+48`.
+        // Offset `+24`/`+32` adalah `SignatureAlgorithm` dan TIDAK boleh di-dereference sebagai BLOB.
         let read_blob = |base: *const u8, off: usize| -> Option<&[u8]> {
-            // SAFETY: Pemanggil menjamin struktur parameter valid dibaca pada offset ABI-nya.
+            // SAFETY: Pemanggil menjamin `CERT_INFO` valid dibaca pada offset ABI `+8` dan `+48`.
             let (cb, pb) = unsafe {
                 (
                     base.add(off).cast::<u32>().read_unaligned(),
@@ -1034,29 +1039,26 @@ extern "win64" fn crypt32_find_cert_in_store(
             // SAFETY: `pb` valid sepanjang `cb` byte.
             Some(unsafe { core::slice::from_raw_parts(pb, usize::try_from(cb).unwrap_or(0)) })
         };
-        let target_serial_a = read_blob(find_para, 8);
-        let target_issuer_a = read_blob(find_para, 48);
-        let target_issuer_b = read_blob(find_para, 8);
-        let target_serial_b = read_blob(find_para, 24);
-        for (idx, cert) in certs.iter().enumerate().skip(start_idx) {
-            if let Some((iss, ser)) = extract_x509_issuer_and_serial(cert) {
-                let match_a = target_serial_a == Some(ser.as_slice())
-                    && target_issuer_a == Some(iss.as_slice());
-                let match_b = target_serial_b == Some(ser.as_slice())
-                    && target_issuer_b == Some(iss.as_slice());
-                if match_a || match_b {
-                    return alloc_cert_context_from_arc(store, Arc::clone(cert), idx);
+        let target_serial = read_blob(find_para, 8);
+        let target_issuer = read_blob(find_para, 48);
+        if target_serial.is_some() || target_issuer.is_some() {
+            for (idx, cert) in certs.iter().enumerate().skip(start_idx) {
+                if let Some((iss, ser)) = extract_x509_issuer_and_serial(cert) {
+                    let serial_ok = target_serial.is_none_or(|s| s == ser.as_slice());
+                    let issuer_ok = target_issuer.is_none_or(|i| i == iss.as_slice());
+                    if serial_ok && issuer_ok {
+                        return alloc_cert_context_from_arc(store, Arc::clone(cert), idx);
+                    }
                 }
             }
         }
-        // Fallback aman: kembalikan sertifikat leaf pertama jika parameter tidak mencantumkan keduanya.
-        return alloc_cert_context_from_arc(store, Arc::clone(&certs[start_idx]), start_idx);
+        return core::ptr::null();
     }
 
     if find_type == CERT_FIND_ANY || find_para.is_null() {
         return alloc_cert_context_from_arc(store, Arc::clone(&certs[start_idx]), start_idx);
     }
-    alloc_cert_context_from_arc(store, Arc::clone(&certs[start_idx]), start_idx)
+    core::ptr::null()
 }
 
 extern "win64" fn crypt32_get_name_string_w(
@@ -1508,15 +1510,58 @@ mod tests {
             1
         );
 
+        // Bangun `CERT_INFO` standar Win64 (208 byte): SerialNumber @8, Issuer @48,
+        // dan isi `SignatureAlgorithm` (@24 pszObjId, @32 Parameters.cbData=2) dengan nilai
+        // non-zero agar probing offset 24 yang salah langsung tertangkap.
+        let mut cert_info = [0u8; 208];
+        // Salin SerialNumber dari `CMSG_SIGNER_INFO` (@24..40) ke `CERT_INFO.SerialNumber` (@8..24).
+        cert_info[8..24].copy_from_slice(&signer_buf[24..40]);
+        // Salin Issuer dari `CMSG_SIGNER_INFO` (@8..24) ke `CERT_INFO.Issuer` (@48..64).
+        cert_info[48..64].copy_from_slice(&signer_buf[8..24]);
+        // Isi `CERT_INFO.SignatureAlgorithm`: pszObjId @24 = non-zero, Parameters.cbData @32 = 2 (bukan pointer valid!).
+        cert_info[24..32].copy_from_slice(&0x0000_0000_0000_0004u64.to_le_bytes());
+        cert_info[32..40].copy_from_slice(&2u64.to_le_bytes());
+
         let found_ctx = crypt32_find_cert_in_store(
             h_store,
             1,
             0,
             0x000B_0000, // CERT_FIND_SUBJECT_CERT
-            signer_buf.as_ptr(),
+            cert_info.as_ptr(),
             core::ptr::null(),
         );
         assert!(!found_ctx.is_null());
+
+        // Serial tidak cocok dan find_type tidak didukung wajib mengembalikan NULL (bukan leaf fallback).
+        let wrong_serial = [0xFFu8; 4];
+        let mut wrong_ci = cert_info;
+        wrong_ci[8..12].copy_from_slice(&4u32.to_le_bytes());
+        wrong_ci[16..24]
+            .copy_from_slice(&u64::try_from(wrong_serial.as_ptr().addr()).unwrap_or(0).to_le_bytes());
+        assert!(
+            crypt32_find_cert_in_store(
+                h_store,
+                1,
+                0,
+                0x000B_0000,
+                wrong_ci.as_ptr(),
+                core::ptr::null()
+            )
+            .is_null(),
+            "non-matching CERT_FIND_SUBJECT_CERT must return NULL"
+        );
+        assert!(
+            crypt32_find_cert_in_store(
+                h_store,
+                1,
+                0,
+                0xDEAD_BEEF,
+                cert_info.as_ptr(),
+                core::ptr::null()
+            )
+            .is_null(),
+            "unsupported find_type must return NULL"
+        );
 
         let mut name_w = [0u16; 64];
         let n_w = crypt32_get_name_string_w(found_ctx, 4, 0, 0, name_w.as_mut_ptr(), 64);

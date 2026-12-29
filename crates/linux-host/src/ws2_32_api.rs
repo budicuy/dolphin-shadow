@@ -734,7 +734,11 @@ extern "win64" fn ws2_setsockopt(
     let (linux_level, linux_opt) = map_sockopt_to_linux(level, optname);
     // Pada Windows, `SO_SNDTIMEO (0x1005)` & `SO_RCVTIMEO (0x1006)` menerima DWORD milidetik (4 byte),
     // sedangkan kernel Linux mengharapkan `struct timeval` 16 byte (`tv_sec`, `tv_usec`).
-    if level == 0xFFFF && (optname == 0x1005 || optname == 0x1006) && !optval.is_null() && optlen >= 4 {
+    if level == 0xFFFF && (optname == 0x1005 || optname == 0x1006) {
+        if optval.is_null() || optlen < 4 {
+            ws2_set_last_error(10014); // WSAEFAULT
+            return SOCKET_ERROR;
+        }
         // SAFETY: `optval` diverifikasi non-null dan `optlen >= 4`.
         let ms = unsafe { optval.cast::<u32>().read_unaligned() };
         let tv = LinuxTimeValLayout {
@@ -1632,23 +1636,43 @@ struct StaticHostEntBuf {
     addr_list: [*mut u8; 2],
 }
 
-// SAFETY: Akses ke `STATIC_HOSTENT` diserialisasi penuh oleh `FutexLock`.
+impl StaticHostEntBuf {
+    fn new_zeroed() -> Self {
+        Self {
+            hostent: HostEntLayout {
+                h_name: core::ptr::null_mut(),
+                h_aliases: core::ptr::null_mut(),
+                h_addrtype: 2,
+                h_length: 4,
+                padding0: 0,
+                h_addr_list: core::ptr::null_mut(),
+            },
+            name: [0; 256],
+            addr: [0; 4],
+            aliases: [core::ptr::null_mut()],
+            addr_list: [core::ptr::null_mut(); 2],
+        }
+    }
+}
+
+// SAFETY: Setiap entri `Box<StaticHostEntBuf>` di `HOSTENT_BY_TID` memiliki alamat heap stabil
+// dan hanya dibaca/dimodifikasi secara eksklusif oleh thread pemilik TID-nya sendiri.
 unsafe impl Send for StaticHostEntBuf {}
 
-static STATIC_HOSTENT: FutexLock<StaticHostEntBuf> = FutexLock::new(StaticHostEntBuf {
-    hostent: HostEntLayout {
-        h_name: core::ptr::null_mut(),
-        h_aliases: core::ptr::null_mut(),
-        h_addrtype: 2,
-        h_length: 4,
-        padding0: 0,
-        h_addr_list: core::ptr::null_mut(),
-    },
-    name: [0; 256],
-    addr: [0; 4],
-    aliases: [core::ptr::null_mut()],
-    addr_list: [core::ptr::null_mut(); 2],
-});
+static HOSTENT_BY_TID: FutexLock<Vec<(u32, alloc::boxed::Box<StaticHostEntBuf>)>> =
+    FutexLock::new(Vec::new());
+
+fn current_thread_hostent_ptr() -> *mut StaticHostEntBuf {
+    let tid = crate::syscall::sys_gettid();
+    let mut table = HOSTENT_BY_TID.lock();
+    if let Some((_, boxed)) = table.iter_mut().find(|(entry_tid, _)| *entry_tid == tid) {
+        return core::ptr::from_mut(boxed.as_mut());
+    }
+    let mut boxed = alloc::boxed::Box::new(StaticHostEntBuf::new_zeroed());
+    let ptr = core::ptr::from_mut(boxed.as_mut());
+    table.push((tid, boxed));
+    ptr
+}
 
 extern "win64" fn ws2_inet_ntop(af: i32, src: *const u8, dst: *mut u8, size: u64) -> *const u8 {
     if src.is_null() || dst.is_null() || size == 0 {
@@ -1787,19 +1811,22 @@ extern "win64" fn ws2_gethostbyname(name: *const u8) -> *mut u8 {
         return core::ptr::null_mut();
     };
 
-    let mut guard = STATIC_HOSTENT.lock();
-    let copy_n = name_buf.len().min(guard.name.len().saturating_sub(1));
-    guard.name[..copy_n].copy_from_slice(&name_buf[..copy_n]);
-    guard.name[copy_n] = 0;
-    guard.addr = ipv4;
-    let name_ptr = guard.name.as_mut_ptr();
-    let addr_ptr = guard.addr.as_mut_ptr();
-    guard.aliases[0] = core::ptr::null_mut();
-    guard.addr_list[0] = addr_ptr;
-    guard.addr_list[1] = core::ptr::null_mut();
-    let aliases_ptr = guard.aliases.as_mut_ptr();
-    let addr_list_ptr = guard.addr_list.as_mut_ptr();
-    guard.hostent = HostEntLayout {
+    let buf_ptr = current_thread_hostent_ptr();
+    // SAFETY: `buf_ptr` menunjuk `Box<StaticHostEntBuf>` heap-pinned milik eksklusif TID thread ini;
+    // thread lain tidak pernah membaca/menulis slot TID ini dan vektor hanya memindahkan `Box`, bukan isinya.
+    let slot = unsafe { &mut *buf_ptr };
+    let copy_n = name_buf.len().min(slot.name.len().saturating_sub(1));
+    slot.name[..copy_n].copy_from_slice(&name_buf[..copy_n]);
+    slot.name[copy_n] = 0;
+    slot.addr = ipv4;
+    let name_ptr = slot.name.as_mut_ptr();
+    let addr_ptr = slot.addr.as_mut_ptr();
+    slot.aliases[0] = core::ptr::null_mut();
+    slot.addr_list[0] = addr_ptr;
+    slot.addr_list[1] = core::ptr::null_mut();
+    let aliases_ptr = slot.aliases.as_mut_ptr();
+    let addr_list_ptr = slot.addr_list.as_mut_ptr();
+    slot.hostent = HostEntLayout {
         h_name: name_ptr,
         h_aliases: aliases_ptr,
         h_addrtype: 2,
@@ -1807,7 +1834,7 @@ extern "win64" fn ws2_gethostbyname(name: *const u8) -> *mut u8 {
         padding0: 0,
         h_addr_list: addr_list_ptr,
     };
-    core::ptr::from_mut(&mut guard.hostent).cast::<u8>()
+    core::ptr::from_mut(&mut slot.hostent).cast::<u8>()
 }
 
 define_traced_stub!(ws2_stub_wsa_ioctl, "ws2_32.dll", "WSAIoctl", StubReturnKind::Zero);
@@ -2324,6 +2351,48 @@ mod tests {
 
         let he = ws2_gethostbyname(c"127.0.0.1".as_ptr().cast::<u8>());
         assert!(!he.is_null());
+
+        // SO_SNDTIMEO dengan optlen < 4 wajib gagal dengan WSAEFAULT (10014).
+        let short_opt: [u8; 2] = [0x10, 0x00];
+        assert_eq!(ws2_setsockopt(listener, 0xFFFF, 0x1005, short_opt.as_ptr(), 2), SOCKET_ERROR);
+        assert_eq!(ws2_get_last_error(), 10014);
+
+        // gethostbyname harus menggunakan buffer terpisah per thread (bebas data race lintas thread).
+        let main_he_addr = he.addr();
+        let peer_he_addr = core::sync::atomic::AtomicUsize::new(0);
+        extern "win64" fn hostent_worker(arg: *mut u8) -> u32 {
+            let p = ws2_gethostbyname(c"127.0.0.2".as_ptr().cast::<u8>());
+            // SAFETY: `arg` menunjuk `AtomicUsize` valid pada stack caller yang menunggu selesai.
+            unsafe {
+                (*arg.cast::<core::sync::atomic::AtomicUsize>())
+                    .store(p.addr(), core::sync::atomic::Ordering::Release);
+            }
+            0
+        }
+        // Gunakan `ActiveRuntimeGuard` kecil untuk menjalankan satu worker OS via `win64_create_thread`.
+        {
+            let _serial = crate::win64_api::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
+            let state = crate::win64_api::tests::make_test_state_for_sibling();
+            let lock = crate::sync_primitives::FutexLock::new(state);
+            let _guard = crate::win64_api::ActiveRuntimeGuard::install(&lock);
+            let th = crate::win64_api::win64_create_thread(
+                core::ptr::null_mut(),
+                0,
+                Some(hostent_worker),
+                core::ptr::from_ref(&peer_he_addr).cast::<u8>().cast_mut(),
+                0,
+                core::ptr::null_mut(),
+            );
+            assert_ne!(th, 0);
+            assert_eq!(crate::win64_api::win64_wait_for_single_object(th, 5000), 0);
+            let _ = crate::win64_api::win64_close_handle(th);
+        }
+        let other_addr = peer_he_addr.load(core::sync::atomic::Ordering::Acquire);
+        assert_ne!(other_addr, 0);
+        assert_ne!(
+            main_he_addr, other_addr,
+            "gethostbyname must return distinct per-thread HOSTENT pointers"
+        );
 
         let _ = ws2_closesocket(accepted);
         let _ = ws2_closesocket(client);

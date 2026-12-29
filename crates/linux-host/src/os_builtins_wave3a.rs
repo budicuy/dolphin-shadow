@@ -588,15 +588,20 @@ extern "win64" fn advapi32_convert_sid_to_string_sid_w(
         return 0;
     }
     // SAFETY: Struktur `SID` biner minimal 8 byte (revision, sub_auth_count, 6-byte BE authority).
-    let (revision, sub_count, auth) = unsafe {
+    let (revision, raw_sub_count, auth) = unsafe {
         let rev = sid.read();
-        let cnt = usize::from(sid.add(1).read()).min(15);
+        let cnt = usize::from(sid.add(1).read());
         let mut auth_val = 0u64;
         for idx in 0..6usize {
             auth_val = (auth_val << 8) | u64::from(sid.add(2 + idx).read());
         }
         (rev, cnt, auth_val)
     };
+    if raw_sub_count > 15 {
+        crate::win64_api::set_current_last_error(1337); // ERROR_INVALID_SID
+        return 0;
+    }
+    let sub_count = raw_sub_count;
     let mut text = SmallVec::<[u8; 96]>::new();
     let _ = core::fmt::Write::write_fmt(
         &mut crate::win64_api::StackFmtBuf(&mut text),
@@ -1402,8 +1407,10 @@ struct IpAdapterUnicastAddressLayout {
     length: u32,
     flags: u32,
     next: u64,
+    // `SOCKET_ADDRESS` Win64 berukuran 16 byte (`align(8)`): `lpSockaddr` (8B) + `iSockaddrLength` (4B) + 4B padding.
     sockaddr_ptr: u64,
     sockaddr_len: i32,
+    address_pad: u32,
     prefix_origin: u32,
     suffix_origin: u32,
     dad_state: u32,
@@ -1415,7 +1422,10 @@ struct IpAdapterUnicastAddressLayout {
 }
 
 const _: () = assert!(core::mem::size_of::<IpAdapterUnicastAddressLayout>() == 64);
-const _: () = assert!(core::mem::offset_of!(IpAdapterUnicastAddressLayout, sockaddr_ptr) == 16);
+const _: () = assert!(core::mem::offset_of!(IpAdapterUnicastAddressLayout, sockaddr_ptr) == 0x10);
+const _: () = assert!(core::mem::offset_of!(IpAdapterUnicastAddressLayout, prefix_origin) == 0x20);
+const _: () =
+    assert!(core::mem::offset_of!(IpAdapterUnicastAddressLayout, on_link_prefix_length) == 0x38);
 
 extern "win64" fn iphlpapi_get_adapters_addresses(
     _family: u32,
@@ -1484,6 +1494,7 @@ extern "win64" fn iphlpapi_get_adapters_addresses(
             next: 0,
             sockaddr_ptr: sockaddr_addr,
             sockaddr_len: 16,
+            address_pad: 0,
             prefix_origin: 1,
             suffix_origin: 1,
             dad_state: 4, // IpDadStatePreferred
@@ -2002,6 +2013,31 @@ mod tests {
             let utf8 = windows_runtime::unicode::utf16le_to_utf8(&units);
             assert_eq!(core::str::from_utf8(&utf8).ok(), Some("S-1-5-21-100-200-300-1001"));
             assert_eq!(convert_sid(core::ptr::null(), &mut out_wstr), 0);
+
+            // SID dengan SubAuthorityCount > 15 wajib ditolak dengan ERROR_INVALID_SID (1337).
+            let mut thread_ctx = match crate::thread_context::ThreadContext::allocate(
+                0x1_4000_0000,
+                0x7FFF_1000,
+                0x7FFF_0000,
+            ) {
+                Ok(c) => c,
+                Err(err) => panic!("ThreadContext failed: {err:?}"),
+            };
+            let self_ptr = core::ptr::from_mut(&mut thread_ctx);
+            thread_ctx.set_host_context_ptr(self_ptr);
+            assert_eq!(thread_ctx.install_gs(), Ok(()));
+            let mut bad_sid = [0u8; 16];
+            bad_sid[0] = 1;
+            bad_sid[1] = 16;
+            assert_eq!(convert_sid(bad_sid.as_ptr(), &mut out_wstr), 0);
+            assert_eq!(crate::win64_api::try_get_current_last_error(), Some(1337));
+
+            // Verifikasi offset ABI `IP_ADAPTER_UNICAST_ADDRESS_LH` Win64 (SOCKET_ADDRESS 16B padded).
+            assert_eq!(core::mem::offset_of!(IpAdapterUnicastAddressLayout, prefix_origin), 0x20);
+            assert_eq!(
+                core::mem::offset_of!(IpAdapterUnicastAddressLayout, on_link_prefix_length),
+                0x38
+            );
 
             let get_adapters: extern "win64" fn(u32, u32, u64, *mut u8, *mut u32) -> u32 =
                 core::mem::transmute(core::ptr::with_exposed_provenance::<()>(

@@ -211,6 +211,62 @@ pub(crate) type TpTimerCallbackFn = extern "win64" fn(u64, *mut u8, u64);
 /// Signature callback Threadpool Wait (`PTP_WAIT_CALLBACK`).
 pub(crate) type TpWaitCallbackFn = extern "win64" fn(u64, *mut u8, u64, u32);
 
+struct OwnedNtSyncFd(NtSyncObjectId);
+
+impl Drop for OwnedNtSyncFd {
+    fn drop(&mut self) {
+        if let Ok(raw) = i32::try_from(self.0.0) {
+            let _ = sys_close(FileDescriptor::from_raw(raw));
+        }
+    }
+}
+
+fn dup_ntsync_object(obj: NtSyncObjectId) -> Option<OwnedNtSyncFd> {
+    let raw = i32::try_from(obj.0).ok()?;
+    let dup_fd = crate::syscall::sys_dup(FileDescriptor::from_raw(raw)).ok()?;
+    let dup_id = u32::try_from(dup_fd.as_raw()).ok()?;
+    Some(OwnedNtSyncFd(NtSyncObjectId(dup_id)))
+}
+
+struct WorkerIdleTracker {
+    active_workers: AtomicU32,
+    lock: FutexLock<()>,
+    idle_event: OwnedNtSyncFd,
+}
+
+impl WorkerIdleTracker {
+    fn new(idle_event: NtSyncObjectId) -> Self {
+        Self {
+            active_workers: AtomicU32::new(0),
+            lock: FutexLock::new(()),
+            idle_event: OwnedNtSyncFd(idle_event),
+        }
+    }
+
+    fn begin_worker(&self) {
+        let _g = self.lock.lock();
+        if self.active_workers.fetch_add(1, Ordering::AcqRel) == 0 {
+            let _ = LinuxNtSyncDevice::reset_event_raw(self.idle_event.0);
+        }
+    }
+
+    fn end_worker(&self) {
+        let _g = self.lock.lock();
+        if self.active_workers.fetch_sub(1, Ordering::AcqRel) == 1 {
+            let _ = LinuxNtSyncDevice::set_event_raw(self.idle_event.0);
+        }
+    }
+
+    fn wait_until_idle(&self) {
+        if self.active_workers.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        if let Some(device_fd) = with_runtime(|state| state.ntsync.device_fd()) {
+            let _ = LinuxNtSyncDevice::wait_single_raw(device_fd, self.idle_event.0, INFINITE);
+        }
+    }
+}
+
 struct TpWorkRecord {
     id: u64,
     callback: TpWorkCallbackFn,
@@ -221,15 +277,21 @@ struct TpTimerShared {
     id: u64,
     callback: TpTimerCallbackFn,
     context_addr: usize,
-    stop_event: NtSyncObjectId,
+    active_stop: FutexLock<Option<Arc<OwnedNtSyncFd>>>,
+    tracker: WorkerIdleTracker,
     cancelled: AtomicBool,
     generation: AtomicU32,
 }
 
-impl Drop for TpTimerShared {
-    fn drop(&mut self) {
-        if let Ok(raw) = i32::try_from(self.stop_event.0) {
-            let _ = sys_close(FileDescriptor::from_raw(raw));
+impl TpTimerShared {
+    fn signal_active_stop(&self, replacement: Option<Arc<OwnedNtSyncFd>>) {
+        let prev = {
+            let mut slot = self.active_stop.lock();
+            core::mem::replace(&mut *slot, replacement)
+        };
+        if let Some(ev) = prev {
+            // Event generasi sebelumnya TIDAK pernah di-reset sehingga worker lama pasti terbangun.
+            let _ = LinuxNtSyncDevice::set_event_raw(ev.0);
         }
     }
 }
@@ -244,15 +306,20 @@ struct TpWaitShared {
     id: u64,
     kind: WaitCallbackKind,
     context_addr: usize,
-    stop_event: NtSyncObjectId,
+    active_stop: FutexLock<Option<Arc<OwnedNtSyncFd>>>,
+    tracker: WorkerIdleTracker,
     cancelled: AtomicBool,
     generation: AtomicU32,
 }
 
-impl Drop for TpWaitShared {
-    fn drop(&mut self) {
-        if let Ok(raw) = i32::try_from(self.stop_event.0) {
-            let _ = sys_close(FileDescriptor::from_raw(raw));
+impl TpWaitShared {
+    fn signal_active_stop(&self, replacement: Option<Arc<OwnedNtSyncFd>>) {
+        let prev = {
+            let mut slot = self.active_stop.lock();
+            core::mem::replace(&mut *slot, replacement)
+        };
+        if let Some(ev) = prev {
+            let _ = LinuxNtSyncDevice::set_event_raw(ev.0);
         }
     }
 }
@@ -304,7 +371,7 @@ pub(crate) fn cancel_all_timers() {
     };
     for rec in drained_tp_timers {
         rec.cancelled.store(true, Ordering::Release);
-        let _ = LinuxNtSyncDevice::set_event_raw(rec.stop_event);
+        rec.signal_active_stop(None);
     }
     let drained_tp_waits: Vec<Arc<TpWaitShared>> = {
         let mut guard = TP_WAITS.lock();
@@ -312,7 +379,7 @@ pub(crate) fn cancel_all_timers() {
     };
     for rec in drained_tp_waits {
         rec.cancelled.store(true, Ordering::Release);
-        let _ = LinuxNtSyncDevice::set_event_raw(rec.stop_event);
+        rec.signal_active_stop(None);
     }
     TP_WORKS.lock().clear();
     IOCP_FILE_ASSOCS.lock().clear();
@@ -337,6 +404,7 @@ extern "win64" fn tp_work_worker(raw: *mut u8) -> u32 {
 
 struct TpTimerDispatch {
     shared: Arc<TpTimerShared>,
+    stop_event: Arc<OwnedNtSyncFd>,
     device_fd: FileDescriptor,
     due_ms: u32,
     period_ms: u32,
@@ -346,14 +414,19 @@ struct TpTimerDispatch {
 // SAFETY: `TpTimerDispatch` dikirim satu kali secara eksklusif ke thread worker baru.
 unsafe impl Send for TpTimerDispatch {}
 
+impl Drop for TpTimerDispatch {
+    fn drop(&mut self) {
+        self.shared.tracker.end_worker();
+    }
+}
+
 extern "win64" fn tp_timer_worker(raw: *mut u8) -> u32 {
     if raw.is_null() {
         return 0;
     }
     // SAFETY: `raw` berasal dari `Box::into_raw` pada `k32_set_threadpool_timer`.
     let job = unsafe { Box::from_raw(raw.cast::<TpTimerDispatch>()) };
-    let outcome =
-        LinuxNtSyncDevice::wait_single_raw(job.device_fd, job.shared.stop_event, job.due_ms);
+    let outcome = LinuxNtSyncDevice::wait_single_raw(job.device_fd, job.stop_event.0, job.due_ms);
     if !job.shared.cancelled.load(Ordering::Acquire)
         && job.shared.generation.load(Ordering::Acquire) == job.gen_id
         && !matches!(outcome, Ok(NtSyncWaitOutcome::Signaled))
@@ -366,7 +439,7 @@ extern "win64" fn tp_timer_worker(raw: *mut u8) -> u32 {
         {
             let tick = LinuxNtSyncDevice::wait_single_raw(
                 job.device_fd,
-                job.shared.stop_event,
+                job.stop_event.0,
                 job.period_ms,
             );
             if job.shared.cancelled.load(Ordering::Acquire)
@@ -383,8 +456,9 @@ extern "win64" fn tp_timer_worker(raw: *mut u8) -> u32 {
 
 struct TpWaitDispatch {
     shared: Arc<TpWaitShared>,
+    stop_event: Arc<OwnedNtSyncFd>,
     device_fd: FileDescriptor,
-    target_obj: NtSyncObjectId,
+    target_obj: OwnedNtSyncFd,
     timeout_ms: u32,
     execute_once: bool,
     gen_id: u32,
@@ -393,13 +467,19 @@ struct TpWaitDispatch {
 // SAFETY: `TpWaitDispatch` dikirim satu kali secara eksklusif ke thread worker baru.
 unsafe impl Send for TpWaitDispatch {}
 
+impl Drop for TpWaitDispatch {
+    fn drop(&mut self) {
+        self.shared.tracker.end_worker();
+    }
+}
+
 extern "win64" fn tp_wait_worker(raw: *mut u8) -> u32 {
     if raw.is_null() {
         return 0;
     }
     // SAFETY: `raw` berasal dari `Box::into_raw` pada `k32_set_threadpool_wait` / `k32_register_wait_for_single_object`.
     let job = unsafe { Box::from_raw(raw.cast::<TpWaitDispatch>()) };
-    let objects = [job.target_obj, job.shared.stop_event];
+    let objects = [job.target_obj.0, job.stop_event.0];
     loop {
         if job.shared.cancelled.load(Ordering::Acquire)
             || job.shared.generation.load(Ordering::Acquire) != job.gen_id
@@ -529,10 +609,10 @@ pub(crate) extern "win64" fn k32_create_threadpool_timer(
         set_current_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     };
-    let Some(stop_event) = with_runtime(|state| {
+    let Some(idle_event) = with_runtime(|state| {
         state
             .ntsync
-            .create_event(EventResetMode::Manual, InitialEventState::Nonsignaled)
+            .create_event(EventResetMode::Manual, InitialEventState::Signaled)
             .ok()
     })
     .flatten() else {
@@ -544,7 +624,8 @@ pub(crate) extern "win64" fn k32_create_threadpool_timer(
         id,
         callback: cb,
         context_addr: context.addr(),
-        stop_event,
+        active_stop: FutexLock::new(None),
+        tracker: WorkerIdleTracker::new(idle_event),
         cancelled: AtomicBool::new(false),
         generation: AtomicU32::new(0),
     }));
@@ -567,18 +648,28 @@ pub(crate) extern "win64" fn k32_set_threadpool_timer(
         return;
     };
     let next_gen = shared.generation.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
-    let _ = LinuxNtSyncDevice::set_event_raw(shared.stop_event);
     if pft_due_time.is_null() {
+        shared.signal_active_stop(None);
         trace_named_call("kernel32.dll", "SetThreadpoolTimer", 0);
         return;
     }
-    let Some(device_fd) = with_runtime(|state| state.ntsync.device_fd()) else {
+    let Some((device_fd, stop_id)) = with_runtime(|state| {
+        let stop = state
+            .ntsync
+            .create_event(EventResetMode::Manual, InitialEventState::Nonsignaled)
+            .ok()?;
+        Some((state.ntsync.device_fd(), stop))
+    })
+    .flatten() else {
         return;
     };
-    let _ = LinuxNtSyncDevice::reset_event_raw(shared.stop_event);
+    let stop_event = Arc::new(OwnedNtSyncFd(stop_id));
+    shared.signal_active_stop(Some(Arc::clone(&stop_event)));
     let due_ms = filetime_timeout_to_ms(pft_due_time);
+    shared.tracker.begin_worker();
     let raw = Box::into_raw(Box::new(TpTimerDispatch {
         shared,
+        stop_event,
         device_fd,
         due_ms,
         period_ms: ms_period,
@@ -593,7 +684,7 @@ pub(crate) extern "win64" fn k32_set_threadpool_timer(
         core::ptr::null_mut(),
     );
     if th == 0 {
-        // SAFETY: Thread gagal dibuat sehingga `raw` tetap dimiliki pemanggil.
+        // SAFETY: Thread gagal dibuat sehingga `raw` tetap dimiliki pemanggil (`Drop` mereset tracker).
         unsafe { drop(Box::from_raw(raw)) };
     } else {
         let _ = win64_close_handle(th);
@@ -612,7 +703,7 @@ pub(crate) extern "win64" fn k32_close_threadpool_timer(timer_id: u64) {
     };
     if let Some(rec) = removed {
         rec.cancelled.store(true, Ordering::Release);
-        let _ = LinuxNtSyncDevice::set_event_raw(rec.stop_event);
+        rec.signal_active_stop(None);
     }
     trace_named_call("kernel32.dll", "CloseThreadpoolTimer", 0);
 }
@@ -627,10 +718,10 @@ pub(crate) extern "win64" fn k32_create_threadpool_wait(
         set_current_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     };
-    let Some(stop_event) = with_runtime(|state| {
+    let Some(idle_event) = with_runtime(|state| {
         state
             .ntsync
-            .create_event(EventResetMode::Manual, InitialEventState::Nonsignaled)
+            .create_event(EventResetMode::Manual, InitialEventState::Signaled)
             .ok()
     })
     .flatten() else {
@@ -642,7 +733,8 @@ pub(crate) extern "win64" fn k32_create_threadpool_wait(
         id,
         kind: WaitCallbackKind::TpWait(cb),
         context_addr: context.addr(),
-        stop_event,
+        active_stop: FutexLock::new(None),
+        tracker: WorkerIdleTracker::new(idle_event),
         cancelled: AtomicBool::new(false),
         generation: AtomicU32::new(0),
     }));
@@ -664,22 +756,30 @@ pub(crate) extern "win64" fn k32_set_threadpool_wait(
         return;
     };
     let next_gen = shared.generation.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
-    let _ = LinuxNtSyncDevice::set_event_raw(shared.stop_event);
     if handle == 0 {
+        shared.signal_active_stop(None);
         trace_named_call("kernel32.dll", "SetThreadpoolWait", 0);
         return;
     }
-    let Some((device_fd, target_obj)) = with_runtime(|state| {
+    let Some((device_fd, target_obj, stop_id)) = with_runtime(|state| {
         let obj = resolve_waitable_ntsync(state, Handle(handle))?;
-        Some((state.ntsync.device_fd(), obj))
+        let dup_target = dup_ntsync_object(obj)?;
+        let stop = state
+            .ntsync
+            .create_event(EventResetMode::Manual, InitialEventState::Nonsignaled)
+            .ok()?;
+        Some((state.ntsync.device_fd(), dup_target, stop))
     })
     .flatten() else {
         return;
     };
-    let _ = LinuxNtSyncDevice::reset_event_raw(shared.stop_event);
+    let stop_event = Arc::new(OwnedNtSyncFd(stop_id));
+    shared.signal_active_stop(Some(Arc::clone(&stop_event)));
     let timeout_ms = filetime_timeout_to_ms(pft_timeout);
+    shared.tracker.begin_worker();
     let raw = Box::into_raw(Box::new(TpWaitDispatch {
         shared,
+        stop_event,
         device_fd,
         target_obj,
         timeout_ms,
@@ -714,7 +814,7 @@ pub(crate) extern "win64" fn k32_close_threadpool_wait(wait_id: u64) {
     };
     if let Some(rec) = removed {
         rec.cancelled.store(true, Ordering::Release);
-        let _ = LinuxNtSyncDevice::set_event_raw(rec.stop_event);
+        rec.signal_active_stop(None);
     }
     trace_named_call("kernel32.dll", "CloseThreadpoolWait", 0);
 }
@@ -737,30 +837,45 @@ pub(crate) extern "win64" fn k32_register_wait_for_single_object(
         set_current_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     };
-    let Some((device_fd, target_obj, stop_event)) = with_runtime(|state| {
+    let Some((device_fd, target_obj, stop_id, idle_id)) = with_runtime(|state| {
         let obj = resolve_waitable_ntsync(state, Handle(h_object))?;
+        let dup_target = dup_ntsync_object(obj)?;
         let stop = state
             .ntsync
             .create_event(EventResetMode::Manual, InitialEventState::Nonsignaled)
             .ok()?;
-        Some((state.ntsync.device_fd(), obj, stop))
+        let idle = match state
+            .ntsync
+            .create_event(EventResetMode::Manual, InitialEventState::Signaled)
+        {
+            Ok(id) => id,
+            Err(_) => {
+                let _ = state.ntsync.close_object(stop);
+                return None;
+            }
+        };
+        Some((state.ntsync.device_fd(), dup_target, stop, idle))
     })
     .flatten() else {
         set_current_last_error(Win32Error::ERROR_INVALID_HANDLE.0);
         return 0;
     };
+    let stop_event = Arc::new(OwnedNtSyncFd(stop_id));
     let id = 0x5450_5200_0000_0000u64 | NEXT_TP_OBJECT_ID.fetch_add(1, Ordering::Relaxed);
     let shared = Arc::new(TpWaitShared {
         id,
         kind: WaitCallbackKind::LegacyWait(cb),
         context_addr: context.addr(),
-        stop_event,
+        active_stop: FutexLock::new(Some(Arc::clone(&stop_event))),
+        tracker: WorkerIdleTracker::new(idle_id),
         cancelled: AtomicBool::new(false),
         generation: AtomicU32::new(1),
     });
     TP_WAITS.lock().push(Arc::clone(&shared));
+    shared.tracker.begin_worker();
     let raw = Box::into_raw(Box::new(TpWaitDispatch {
         shared: Arc::clone(&shared),
+        stop_event,
         device_fd,
         target_obj,
         timeout_ms,
@@ -1178,20 +1293,41 @@ extern "win64" fn k32_delete_timer_queue_timer(
     1
 }
 
-extern "win64" fn k32_wait_for_threadpool_timer_callbacks(_pti: u64, _cancel_pending: i32) {
+extern "win64" fn k32_wait_for_threadpool_timer_callbacks(pti: u64, cancel_pending: i32) {
+    let rec = {
+        let guard = TP_TIMERS.lock();
+        guard.iter().find(|r| r.id == pti).cloned()
+    };
+    if let Some(shared) = rec {
+        if cancel_pending != 0 {
+            shared.signal_active_stop(None);
+        }
+        shared.tracker.wait_until_idle();
+    }
     trace_named_call("kernel32.dll", "WaitForThreadpoolTimerCallbacks", 0);
 }
 
 extern "win64" fn k32_unregister_wait(wait_handle: u64) -> i32 {
-    k32_close_threadpool_wait(wait_handle);
-    trace_named_call("kernel32.dll", "UnregisterWait", 1);
-    1
+    k32_unregister_wait_ex(wait_handle, 0)
 }
 
 extern "win64" fn k32_unregister_wait_ex(wait_handle: u64, completion_event: u64) -> i32 {
-    k32_close_threadpool_wait(wait_handle);
-    if completion_event != 0 && completion_event != INVALID_HANDLE_VALUE {
-        let _ = win64_set_event(completion_event);
+    let removed = {
+        let mut guard = TP_WAITS.lock();
+        guard
+            .iter()
+            .position(|r| r.id == wait_handle)
+            .map(|pos| guard.swap_remove(pos))
+    };
+    if let Some(rec) = removed {
+        rec.cancelled.store(true, Ordering::Release);
+        rec.signal_active_stop(None);
+        if completion_event != 0 {
+            rec.tracker.wait_until_idle();
+            if completion_event != INVALID_HANDLE_VALUE {
+                let _ = win64_set_event(completion_event);
+            }
+        }
     }
     trace_named_call("kernel32.dll", "UnregisterWaitEx", 1);
     1
@@ -2208,6 +2344,48 @@ mod tests {
             close_timer(t);
             close_work(w);
             assert_eq!(win64_close_handle(ev_h.0), 1);
+
+            // UnregisterWaitEx(h, INVALID_HANDLE_VALUE) wajib memblokir sampai callback yang sedang
+            // berjalan selesai sebelum kembali, dan closing `h_object` setelah RegisterWait tidak merusak FD.
+            static SLOW_CB_ENTERED: AtomicU32 = AtomicU32::new(0);
+            static SLOW_CB_DONE: AtomicU32 = AtomicU32::new(0);
+            SLOW_CB_ENTERED.store(0, Ordering::Release);
+            SLOW_CB_DONE.store(0, Ordering::Release);
+            extern "win64" fn slow_wait_cb(_ctx: *mut u8, _timed_out: u8) {
+                SLOW_CB_ENTERED.store(1, Ordering::Release);
+                let _ = crate::syscall::sys_nanosleep(30_000_000);
+                SLOW_CB_DONE.store(1, Ordering::Release);
+            }
+            let ev2 = with_runtime(|s| {
+                let id = s
+                    .ntsync
+                    .create_event(EventResetMode::Manual, InitialEventState::Signaled)
+                    .ok()?;
+                s.handles.insert(HandleEntry::NtSyncEvent(id))
+            })
+            .flatten()
+            .unwrap_or(Handle(0));
+            assert_ne!(ev2.0, 0);
+            let mut wait2 = 0u64;
+            assert_eq!(
+                reg_wait(&mut wait2, ev2.0, Some(slow_wait_cb), core::ptr::null_mut(), 2000, 0x8),
+                1
+            );
+            // Tutup handle sumber segera — worker harus tetap memegang dup FD valid!
+            assert_eq!(win64_close_handle(ev2.0), 1);
+            for _ in 0..200 {
+                if SLOW_CB_ENTERED.load(Ordering::Acquire) != 0 {
+                    break;
+                }
+                let _ = crate::syscall::sys_nanosleep(2_000_000);
+            }
+            assert_eq!(SLOW_CB_ENTERED.load(Ordering::Acquire), 1);
+            assert_eq!(unreg_wait(wait2, u64::MAX), 1);
+            assert_eq!(
+                SLOW_CB_DONE.load(Ordering::Acquire),
+                1,
+                "UnregisterWaitEx(INVALID_HANDLE_VALUE) returned before in-flight callback finished"
+            );
         }
         let _ = sys_unlinkat(FileDescriptor::AT_FDCWD, path_nul, 0);
     }
