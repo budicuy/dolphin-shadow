@@ -1504,6 +1504,8 @@ pub fn resolve_ole32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> 
         "CoTaskMemAlloc" => (ole_co_task_mem_alloc as *const ()).addr(),
         "CoTaskMemFree" => (ole_co_task_mem_free as *const ()).addr(),
         "CoUninitialize" => (ole_co_uninit as *const ()).addr(),
+        "OleInitialize" => (ole_co_init as *const ()).addr(),
+        "OleUninitialize" => (ole_co_uninit as *const ()).addr(),
         "PropVariantClear" => (ole_prop_variant_clear as *const ()).addr(),
         "PropVariantCopy" => (ole_prop_variant_copy as *const ()).addr(),
         "StringFromGUID2" => (ole_string_from_guid2 as *const ()).addr(),
@@ -1734,6 +1736,8 @@ mod tests {
         let mut cookie = 0u64;
         assert_eq!(ole_co_register_init_spy(core::ptr::null(), &mut cookie), S_OK);
         assert_eq!(ole_co_revoke_init_spy(cookie), S_OK);
+        assert!(resolve_ole32_symbol(SymbolLookup::Name("OleInitialize")).is_some());
+        assert!(resolve_ole32_symbol(SymbolLookup::Name("OleUninitialize")).is_some());
     }
 
     #[test]

@@ -1744,6 +1744,8 @@ impl SymbolRegistry {
             "advapi32.dll"
         } else if lowercase_library.starts_with("api-ms-win-downlevel-shell32-") {
             "shell32.dll"
+        } else if lowercase_library == "combase.dll" {
+            "ole32.dll"
         } else if lowercase_library.starts_with("ext-ms-win-ntuser-") {
             "user32.dll"
         } else {
@@ -2488,6 +2490,10 @@ mod tests {
         assert_eq!(
             SymbolRegistry::canonicalize_library_name("api-ms-win-downlevel-custom-l1-1-0.dll"),
             "api-ms-win-downlevel-custom-l1-1-0.dll"
+        );
+        assert_eq!(
+            SymbolRegistry::canonicalize_library_name("combase.dll"),
+            "ole32.dll"
         );
     }
 }

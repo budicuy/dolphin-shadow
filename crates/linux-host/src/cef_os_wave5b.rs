@@ -1760,10 +1760,32 @@ extern "win64" fn k32_app_policy_get_process_termination_method(
     0
 }
 
+/// k32_app_policy_get_thread_initialization_type - Mengembalikan `AppPolicyThreadInitializationType_None` (`0`).
+extern "win64" fn k32_app_policy_get_thread_initialization_type(
+    _token: u64,
+    policy_out: *mut u32,
+) -> i32 {
+    if policy_out.is_null() {
+        trace_named_call(
+            "kernel32.dll",
+            "AppPolicyGetThreadInitializationType",
+            u64::from(ERROR_INVALID_PARAMETER),
+        );
+        return i32::try_from(ERROR_INVALID_PARAMETER).unwrap_or(87);
+    }
+    // SAFETY: Pemanggil Win64 menjamin `policy_out` non-null writable 4 byte.
+    unsafe { policy_out.write(0) };
+    trace_named_call("kernel32.dll", "AppPolicyGetThreadInitializationType", 0);
+    0
+}
+
 pub fn resolve_kernel32_wave5b_symbol(name: &str) -> Option<VirtualAddress> {
     let addr = match name {
         "AppPolicyGetProcessTerminationMethod" => {
             (k32_app_policy_get_process_termination_method as *const ()).addr()
+        }
+        "AppPolicyGetThreadInitializationType" => {
+            (k32_app_policy_get_thread_initialization_type as *const ()).addr()
         }
         "AssignProcessToJobObject" => (crate::job_object::k32_assign_process_to_job_object as *const ()).addr(),
         "CancelIoEx" => (os5b_kernel32_001 as *const ()).addr(),
@@ -3305,6 +3327,13 @@ mod tests {
             assert_eq!(app_policy(0, core::ptr::null_mut()), 87);
             assert_eq!(app_policy(0, &mut method), 0);
             assert_eq!(method, 0);
+
+            let thread_policy: extern "win64" fn(u64, *mut u32) -> i32 =
+                core::mem::transmute(resolve("AppPolicyGetThreadInitializationType"));
+            let mut tmethod = 99u32;
+            assert_eq!(thread_policy(0, core::ptr::null_mut()), 87);
+            assert_eq!(thread_policy(0, &mut tmethod), 0);
+            assert_eq!(tmethod, 0);
         }
     }
 }
