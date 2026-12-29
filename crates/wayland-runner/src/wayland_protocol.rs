@@ -338,7 +338,7 @@ pub struct XdgToplevelListener {
 /// ZwpRelativePointerListener - Callback event `zwp_relative_pointer_v1` (1 event = 8 byte).
 #[repr(C)]
 pub struct ZwpRelativePointerListener {
-    /// Event `[0] relative_motion "uuuffff"`.
+    /// Event `[0] relative_motion "uuffff"`.
     pub relative_motion:
         unsafe extern "C" fn(*mut c_void, *mut c_void, u32, u32, i32, i32, i32, i32),
 }
@@ -540,7 +540,7 @@ impl UnstablePointerInterfaces {
             event_count: 1,
             events: leak_messages(vec![WlMessage {
                 name: c"relative_motion".as_ptr(),
-                signature: c"uuuffff".as_ptr(),
+                signature: c"uuffff".as_ptr(),
                 types: null_types,
             }]),
         }));
@@ -1004,7 +1004,7 @@ mod tests {
             assert_eq!((*unstable.relative_pointer).event_count, 1);
             let rel_sig =
                 core::ffi::CStr::from_ptr((*(*unstable.relative_pointer).events).signature);
-            assert_eq!(rel_sig.to_bytes(), b"uuuffff");
+            assert_eq!(rel_sig.to_bytes(), b"uuffff");
 
             assert_eq!((*unstable.pointer_constraints).version, 1);
             assert_eq!((*unstable.pointer_constraints).method_count, 3);
