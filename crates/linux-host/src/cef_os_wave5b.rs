@@ -740,8 +740,8 @@ pub(crate) fn cancel_named_pipe_io(
 }
 
 extern "win64" fn k32_cancel_io_ex(h_file: u64, lp_overlapped: *const OverlappedLayout) -> i32 {
-    // SAFETY: `lp_overlapped` hanya digunakan sebagai kunci alamat di dalam `cancel_hid_overlapped`.
     if let Some(cancelled) =
+        // SAFETY: `lp_overlapped` hanya digunakan sebagai kunci alamat di dalam `cancel_hid_overlapped`.
         unsafe { crate::hid_hook::cancel_hid_overlapped(h_file, lp_overlapped) }
     {
         if cancelled > 0 {

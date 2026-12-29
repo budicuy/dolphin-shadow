@@ -304,12 +304,9 @@ pub unsafe fn poll_hid_overlapped(
     let entry = loop {
         let seq = PENDING_DRAIN_SEQ.load(Ordering::Acquire);
         let mut table = PENDING_HID_READS.lock();
-        let Some(slot) = table
+        let slot = table
             .iter_mut()
-            .find(|e| e.active && e.handle == handle && e.ov_addr == ov_addr)
-        else {
-            return None;
-        };
+            .find(|e| e.active && e.handle == handle && e.ov_addr == ov_addr)?;
         if slot.in_flight {
             drop(table);
             if !wait {
@@ -610,23 +607,23 @@ mod tests {
         let mut buf = [0u8; 16];
         let mut ov = OverlappedLayout::default();
         let mut bytes = 0u32;
-        // SAFETY: `buf`, `bytes`, dan `ov` lokal stack valid selama test.
         assert_eq!(
+            // SAFETY: `buf`, `bytes`, dan `ov` lokal stack valid selama test.
             unsafe {
                 handle_hid_read_file(HID_HANDLE_BASE, buf.as_mut_ptr(), 16, &mut bytes, &mut ov)
             },
             0
         );
         assert_eq!(ov.internal, STATUS_PENDING);
-        // SAFETY: `ov` lokal stack valid.
         assert_eq!(
+            // SAFETY: `ov` lokal stack valid.
             unsafe { poll_hid_overlapped(HID_HANDLE_BASE, &ov, false) },
             Some(false)
         );
 
         MOCK_HOOK.next_mode.store(1, Ordering::Release);
-        // SAFETY: `ov` lokal stack valid.
         assert_eq!(
+            // SAFETY: `ov` lokal stack valid.
             unsafe { poll_hid_overlapped(HID_HANDLE_BASE, &ov, true) },
             Some(true)
         );
@@ -636,8 +633,8 @@ mod tests {
 
         MOCK_HOOK.next_mode.store(0, Ordering::Release);
         let mut ov_cancel = OverlappedLayout::default();
-        // SAFETY: `buf`, `bytes`, dan `ov_cancel` lokal stack valid selama test.
         assert_eq!(
+            // SAFETY: `buf`, `bytes`, dan `ov_cancel` lokal stack valid selama test.
             unsafe {
                 handle_hid_read_file(
                     HID_HANDLE_BASE,
@@ -649,8 +646,8 @@ mod tests {
             },
             0
         );
-        // SAFETY: `ov_cancel` lokal stack valid.
         assert_eq!(
+            // SAFETY: `ov_cancel` lokal stack valid.
             unsafe { cancel_hid_overlapped(HID_HANDLE_BASE, &ov_cancel) },
             Some(1)
         );

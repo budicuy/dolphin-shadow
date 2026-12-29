@@ -4015,9 +4015,7 @@ extern "win64" fn win64_duplicate_handle(
                 trace_named_call("kernel32.dll", "DuplicateHandle", 0);
                 return 0;
             }
-            let new_writable = if same_access {
-                src_writable
-            } else if desired_access == 0 {
+            let new_writable = if same_access || desired_access == 0 {
                 src_writable
             } else {
                 src_writable && req_write

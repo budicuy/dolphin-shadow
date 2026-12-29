@@ -455,6 +455,7 @@ mod tests {
         let get_obj: extern "win64" fn(u64, i32, *mut u8) -> i32 = unsafe {
             core::mem::transmute(core::ptr::with_exposed_provenance::<()>(get_obj_raw))
         };
+        // SAFETY: Alamat berasal dari `resolve_gdi32_wave5b_symbol`.
         let get_tm: extern "win64" fn(u64, *mut u8) -> i32 = unsafe {
             core::mem::transmute(core::ptr::with_exposed_provenance::<()>(get_tm_raw))
         };

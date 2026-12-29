@@ -5291,6 +5291,7 @@ mod tests {
                 usize::try_from(va_a.as_u64()).unwrap_or(0),
             ))
         };
+        // SAFETY: Signature `GetClassNameW(HWND, LPWSTR, int) -> int`.
         let get_w: extern "win64" fn(u64, *mut u16, i32) -> i32 = unsafe {
             core::mem::transmute(core::ptr::with_exposed_provenance::<()>(
                 usize::try_from(va_w.as_u64()).unwrap_or(0),
@@ -5316,10 +5317,13 @@ mod tests {
                 cls_extra: 0,
                 wnd_extra: 0,
             });
-            g.registry
+            let Some(hwnd) = g
+                .registry
                 .create_window(&cls_w[..8], &[], 0, 0, rect, rect, 0, 0)
-                .expect("create window")
-                .0
+            else {
+                panic!("create window failed");
+            };
+            hwnd.0
         };
         let mut buf_a = [0xFFu8; 16];
         assert_eq!(get_a(hwnd, buf_a.as_mut_ptr(), 16), 8);
@@ -6384,8 +6388,12 @@ mod tests {
                 "thread B must not steal message posted to thread A's HWND"
             );
             assert_eq!(user32_get_queue_status(0xFFFF), 0);
-            tx_b_ready.send((tid_b, hwnd_b)).expect("send tid_b");
-            rx_a_done.recv().expect("wait thread A");
+            if tx_b_ready.send((tid_b, hwnd_b)).is_err() {
+                panic!("send tid_b failed");
+            }
+            if rx_a_done.recv().is_err() {
+                panic!("wait thread A failed");
+            }
             let mut got = MsgLayout::default();
             assert_eq!(user32_peek_message_a(&mut got, 0, 0, 0, 1), 1);
             assert_eq!(got.hwnd, 0);
@@ -6394,7 +6402,9 @@ mod tests {
             let _ = user32_destroy_window(hwnd_b);
         });
 
-        let (tid_b, _hwnd_b) = rx_b_ready.recv().expect("recv tid_b");
+        let Ok((tid_b, _hwnd_b)) = rx_b_ready.recv() else {
+            panic!("recv tid_b failed");
+        };
         assert_ne!(tid_a, tid_b);
         // Thread A menerima pesan miliknya sendiri dari Thread B.
         let mut msg_a = MsgLayout::default();
@@ -6404,9 +6414,10 @@ mod tests {
         assert_eq!(msg_a.w_param, 0xAA);
 
         // Thread A mengirim PostThreadMessageW ke Thread B; Thread A tidak boleh mencurinya.
-        let ptm_addr = resolve_user32_symbol(SymbolLookup::Name("PostThreadMessageW"))
-            .expect("PostThreadMessageW must resolve")
-            .as_u64();
+        let Some(ptm_sym) = resolve_user32_symbol(SymbolLookup::Name("PostThreadMessageW")) else {
+            panic!("PostThreadMessageW must resolve");
+        };
+        let ptm_addr = ptm_sym.as_u64();
         // SAFETY: `ptm_addr` adalah pointer fungsi `extern "win64" fn(u32, u32, u64, i64) -> i32`.
         let post_thread_msg: extern "win64" fn(u32, u32, u64, i64) -> i32 = unsafe {
             core::mem::transmute(core::ptr::with_exposed_provenance::<()>(
@@ -6416,8 +6427,12 @@ mod tests {
         assert_eq!(post_thread_msg(tid_b, 0x0411, 0xBB, 0), 1);
         let mut not_mine = MsgLayout::default();
         assert_eq!(user32_peek_message_a(&mut not_mine, 0, 0, 0, 1), 0);
-        tx_a_done.send(()).expect("signal thread B");
-        worker.join().expect("join thread B");
+        if tx_a_done.send(()).is_err() {
+            panic!("signal thread B failed");
+        }
+        if worker.join().is_err() {
+            panic!("join thread B failed");
+        }
         let _ = user32_destroy_window(hwnd_a);
     }
 
@@ -6459,18 +6474,21 @@ mod tests {
             );
             assert_ne!(hwnd, 0);
 
-            let set_addr = resolve_user32_symbol(SymbolLookup::Name("SetTimer"))
-                .expect("SetTimer must resolve")
-                .as_u64();
-            let kill_addr = resolve_user32_symbol(SymbolLookup::Name("KillTimer"))
-                .expect("KillTimer must resolve")
-                .as_u64();
+            let Some(set_sym) = resolve_user32_symbol(SymbolLookup::Name("SetTimer")) else {
+                panic!("SetTimer must resolve");
+            };
+            let set_addr = set_sym.as_u64();
+            let Some(kill_sym) = resolve_user32_symbol(SymbolLookup::Name("KillTimer")) else {
+                panic!("KillTimer must resolve");
+            };
+            let kill_addr = kill_sym.as_u64();
             // SAFETY: `set_addr` dan `kill_addr` adalah pointer fungsi `extern "win64"` dari resolver user32.
             let set_timer: extern "win64" fn(u64, u64, u32, u64) -> u64 = unsafe {
                 core::mem::transmute(core::ptr::with_exposed_provenance::<()>(
                     usize::try_from(set_addr).unwrap_or(0),
                 ))
             };
+            // SAFETY: `kill_addr` adalah pointer fungsi `extern "win64"` dari resolver user32.
             let kill_timer: extern "win64" fn(u64, u64) -> i32 = unsafe {
                 core::mem::transmute(core::ptr::with_exposed_provenance::<()>(
                     usize::try_from(kill_addr).unwrap_or(0),
@@ -6499,7 +6517,9 @@ mod tests {
             assert_eq!(user32_peek_message_a(&mut after_kill, 0, 0, 0, 1), 0);
             let _ = user32_destroy_window(hwnd);
         });
-        handle.join().expect("timer test thread panicked");
+        if handle.join().is_err() {
+            panic!("timer test thread panicked");
+        }
     }
 
     #[test]

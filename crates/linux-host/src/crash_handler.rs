@@ -288,10 +288,7 @@ fn dump_host_map_for_rip(rip: u64, si_addr: u64) {
     let mut raw = [0u8; 4096];
     let mut carry = [0u8; 256];
     let mut carry_len = 0usize;
-    loop {
-        let Ok(n) = sys_read(fd, &mut raw) else {
-            break;
-        };
+    while let Ok(n) = sys_read(fd, &mut raw) {
         if n == 0 {
             break;
         }
@@ -591,7 +588,7 @@ mod tests {
             &hdr[..hdr_len],
             b"[CRASH pid=4242] SIGSEGV at unknown+0xdeadbeef (si_addr=0x1000)\n"
         );
-        let trap_len = format_crash_header(77, b"SIGTRAP", 0x18362_C91C, 0, &mut hdr);
+        let trap_len = format_crash_header(77, b"SIGTRAP", 0x0001_8362_C91C, 0, &mut hdr);
         assert_eq!(
             &hdr[..trap_len],
             b"[CRASH pid=77] SIGTRAP at unknown+0x18362c91c (si_addr=0x0)\n"

@@ -722,8 +722,8 @@ struct CertChainAlloc {
     ctx: CertChainContextLayout,
     _simple: alloc::boxed::Box<CertSimpleChainLayout>,
     _simple_ptrs: alloc::boxed::Box<[*const CertSimpleChainLayout; 1]>,
-    _elements: Vec<alloc::boxed::Box<CertChainElementLayout>>,
-    _element_ptrs: Vec<*const CertChainElementLayout>,
+    _elements: alloc::boxed::Box<[CertChainElementLayout]>,
+    _element_ptrs: alloc::boxed::Box<[*const CertChainElementLayout]>,
     owned_certs: Vec<*const CertContextLayout>,
 }
 
@@ -860,8 +860,7 @@ extern "win64" fn crypt32_get_cert_chain(
     if !chain_out.is_null() {
         let err_status = if verified { 0 } else { 0x0000_0020 }; // CERT_TRUST_IS_UNTRUSTED_ROOT
         let mut owned_certs: Vec<*const CertContextLayout> = Vec::new();
-        let mut elements: Vec<alloc::boxed::Box<CertChainElementLayout>> = Vec::new();
-        let mut element_ptrs: Vec<*const CertChainElementLayout> = Vec::new();
+        let mut elements: Vec<CertChainElementLayout> = Vec::new();
 
         let leaf_dup = crypt32_dup_cert_ctx(ctx);
         let leaf_elem_ctx = if !leaf_dup.is_null() {
@@ -870,7 +869,7 @@ extern "win64" fn crypt32_get_cert_chain(
         } else {
             ctx
         };
-        let leaf_el = alloc::boxed::Box::new(CertChainElementLayout {
+        elements.push(CertChainElementLayout {
             cb_size: u32::try_from(core::mem::size_of::<CertChainElementLayout>()).unwrap_or(56),
             padding0: 0,
             p_cert_context: leaf_elem_ctx,
@@ -881,14 +880,12 @@ extern "win64" fn crypt32_get_cert_chain(
             p_application_usage: core::ptr::null(),
             pwsz_extended_error_info: core::ptr::null(),
         });
-        element_ptrs.push(core::ptr::from_ref(leaf_el.as_ref()));
-        elements.push(leaf_el);
 
         for (idx, arc) in inter_arcs.into_iter().enumerate() {
             let ic = alloc_cert_context_from_arc(0, arc, idx);
             if !ic.is_null() {
                 owned_certs.push(ic);
-                let el = alloc::boxed::Box::new(CertChainElementLayout {
+                elements.push(CertChainElementLayout {
                     cb_size: u32::try_from(core::mem::size_of::<CertChainElementLayout>())
                         .unwrap_or(56),
                     padding0: 0,
@@ -900,10 +897,15 @@ extern "win64" fn crypt32_get_cert_chain(
                     p_application_usage: core::ptr::null(),
                     pwsz_extended_error_info: core::ptr::null(),
                 });
-                element_ptrs.push(core::ptr::from_ref(el.as_ref()));
-                elements.push(el);
             }
         }
+
+        let elements = elements.into_boxed_slice();
+        let element_ptrs: alloc::boxed::Box<[*const CertChainElementLayout]> = elements
+            .iter()
+            .map(core::ptr::from_ref)
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
 
         let simple = alloc::boxed::Box::new(CertSimpleChainLayout {
             cb_size: u32::try_from(core::mem::size_of::<CertSimpleChainLayout>()).unwrap_or(40),

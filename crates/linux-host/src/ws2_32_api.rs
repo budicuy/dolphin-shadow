@@ -898,8 +898,8 @@ extern "win64" fn socket_reactor_worker(raw: *mut u8) -> u32 {
     let args = unsafe { Box::from_raw(raw.cast::<SocketReactorWorkerArgs>()) };
     let mut pollfds: Vec<PollFdLayout> = Vec::new();
     let mut to_signal: SmallVec<[NtSyncObjectId; 8]> = SmallVec::new();
-    let mut done_io: SmallVec<[(u64, usize, Option<NtSyncObjectId>, Result<u32, i32>); 8]> =
-        SmallVec::new();
+    type CompletedSocketIo = (u64, usize, Option<NtSyncObjectId>, Result<u32, i32>);
+    let mut done_io: SmallVec<[CompletedSocketIo; 8]> = SmallVec::new();
 
     while !args.stop.load(Ordering::Acquire) {
         pollfds.clear();

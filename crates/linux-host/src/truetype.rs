@@ -552,12 +552,9 @@ impl<'a> SfntFont<'a> {
         out: &mut Vec<Vec<OutlineSegment>>,
     ) {
         let mut pos = 10usize;
-        loop {
-            let (Some(flags), Some(comp_gid)) =
-                (read_u16_be(g, pos), read_u16_be(g, pos.saturating_add(2)))
-            else {
-                break;
-            };
+        while let (Some(flags), Some(comp_gid)) =
+            (read_u16_be(g, pos), read_u16_be(g, pos.saturating_add(2)))
+        {
             pos = pos.saturating_add(4);
 
             let args_are_words = (flags & 0x0001) != 0;

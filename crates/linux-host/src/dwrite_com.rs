@@ -1416,10 +1416,14 @@ extern "win64" fn dw_face_get_glyph_run_outline(
     ) = unsafe {
         let vtbl = *(geometry_sink as *const *const usize);
         (
-            core::mem::transmute(*vtbl.add(5)),
-            core::mem::transmute(*vtbl.add(6)),
-            core::mem::transmute(*vtbl.add(7)),
-            core::mem::transmute(*vtbl.add(8)),
+            core::mem::transmute::<usize, extern "win64" fn(u64, u64, u32)>(*vtbl.add(5)),
+            core::mem::transmute::<usize, extern "win64" fn(u64, *const D2dPoint2F, u32)>(
+                *vtbl.add(6),
+            ),
+            core::mem::transmute::<usize, extern "win64" fn(u64, *const D2dBezierSegment, u32)>(
+                *vtbl.add(7),
+            ),
+            core::mem::transmute::<usize, extern "win64" fn(u64, u32)>(*vtbl.add(8)),
         )
     };
 
@@ -1655,7 +1659,7 @@ extern "win64" fn dw_local_loader_get_path(
         let bytes = unsafe { core::slice::from_raw_parts(key, len_b) };
         if bytes.len() >= 4 && bytes[bytes.len() - 2] == 0 && bytes[bytes.len() - 1] == 0 {
             let mut u16s = Vec::with_capacity(bytes.len() / 2 - 1);
-            for chunk in bytes[..bytes.len() - 2].chunks_exact(2) {
+            for chunk in bytes[..bytes.len() - 2].as_chunks::<2>().0 {
                 u16s.push(u16::from_le_bytes([chunk[0], chunk[1]]));
             }
             return copy_utf16_out(&u16s, buf, buf_size);
@@ -2569,7 +2573,7 @@ mod tests {
             S_OK
         );
         assert!(a1.iter().any(|&v| v >= 200), "harus ada piksel solid");
-        assert!(a1.iter().any(|&v| v == 0), "harus ada piksel transparan");
+        assert!(a1.contains(&0), "harus ada piksel transparan");
 
         let mut a3 = alloc::vec![0u8; w * h * 3];
         assert_eq!(
