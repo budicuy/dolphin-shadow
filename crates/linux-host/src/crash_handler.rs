@@ -17,6 +17,7 @@ pub const MAX_CRASH_MODULES: usize = 64;
 const CRASH_STACK_SIZE: usize = 64 * 1024;
 const MAX_MOD_NAME_LEN: usize = 64;
 const SIGILL: i32 = 4;
+const SIGTRAP: i32 = 5;
 const SIGBUS: i32 = 7;
 const SIGFPE: i32 = 8;
 const SIGSEGV: i32 = 11;
@@ -257,6 +258,7 @@ extern "C" fn crash_signal_handler(sig: i32, siginfo: *const u8, ucontext: *cons
     let mut buf = [0u8; 512];
     let sig_name: &[u8] = match sig {
         SIGILL => b"SIGILL",
+        SIGTRAP => b"SIGTRAP",
         SIGBUS => b"SIGBUS",
         SIGFPE => b"SIGFPE",
         SIGSEGV => b"SIGSEGV",
@@ -344,7 +346,7 @@ pub fn install_crash_handlers() -> Result<(), HostError> {
         sa_restorer: u64::try_from((signal_restorer as *const ()).addr()).unwrap_or(0),
         sa_mask: 0,
     };
-    for sig in [SIGILL, SIGBUS, SIGFPE, SIGSEGV] {
+    for sig in [SIGILL, SIGTRAP, SIGBUS, SIGFPE, SIGSEGV] {
         // SAFETY: `crash_signal_handler` 100% async-signal-safe dan `signal_restorer` memanggil `rt_sigreturn`.
         unsafe { sys_rt_sigaction(sig, &action, core::ptr::null_mut()) }
             .map_err(HostError::SyscallFailed)?;
@@ -432,6 +434,11 @@ mod tests {
         assert_eq!(
             &hdr[..hdr_len],
             b"[CRASH pid=4242] SIGSEGV at unknown+0xdeadbeef (si_addr=0x1000)\n"
+        );
+        let trap_len = format_crash_header(77, b"SIGTRAP", 0x18362_C91C, 0, &mut hdr);
+        assert_eq!(
+            &hdr[..trap_len],
+            b"[CRASH pid=77] SIGTRAP at unknown+0x18362c91c (si_addr=0x0)\n"
         );
     }
 

@@ -1,6 +1,8 @@
 // Copyright (c) budicuy by dolphin developer 2026
 //! 20 modul builtin tipis baru Wave 5B kelompok Chromium/CEF (`0x2B..0x3E`, 82 bernama + 2 ordinal).
 
+extern crate alloc;
+
 use portable_executable::{SymbolLookup, VirtualAddress};
 use windows_runtime::nt_types::ModuleHandle;
 
@@ -78,16 +80,213 @@ extern "win64" fn d3d9_direct3d_create9_ex(_sdk_version: u32, pp_d3d9: *mut u64)
     E_NOINTERFACE
 }
 
+const IID_IUNKNOWN: [u8; 16] = [
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46,
+];
+const IID_IDWRITE_FACTORY: [u8; 16] = [
+    0x5A, 0xEE, 0x59, 0xB8, 0x38, 0xD8, 0x5B, 0x4B, 0xA2, 0xE8, 0x1A, 0xDC, 0x7D, 0x93, 0xDB, 0x48,
+];
+const IID_IDWRITE_FONT_COLLECTION: [u8; 16] = [
+    0x02, 0xEE, 0x4C, 0xA8, 0xEA, 0x3E, 0xEE, 0x4E, 0xA8, 0x27, 0x87, 0xC1, 0xA0, 0x2A, 0x0F, 0xCC,
+];
+
+fn matches_iid(iid_ptr: *const u8, expected: &[u8; 16]) -> bool {
+    if iid_ptr.is_null() {
+        return false;
+    }
+    // SAFETY: Pemanggil Win64 menjamin `iid_ptr` readable 16 byte bila non-null.
+    let bytes = unsafe { core::slice::from_raw_parts(iid_ptr, 16) };
+    bytes == expected
+}
+
+#[repr(C)]
+struct ComVtblPtr(*const usize);
+// SAFETY: `ComVtblPtr` hanya menunjuk array vtable statis imutabel.
+unsafe impl Sync for ComVtblPtr {}
+
+extern "win64" fn dwrite_add_ref(_this: u64) -> u32 {
+    1
+}
+
+extern "win64" fn dwrite_release(_this: u64) -> u32 {
+    1
+}
+
+extern "win64" fn dwrite_stub_not_impl() -> u32 {
+    E_NOTIMPL
+}
+
+extern "win64" fn dwrite_coll_qi(this: u64, iid: *const u8, ppv: *mut u64) -> u32 {
+    if ppv.is_null() {
+        return 0x8000_4003;
+    }
+    // SAFETY: `ppv` non-null dan writable 8 byte.
+    unsafe { ppv.write(0) };
+    if matches_iid(iid, &IID_IUNKNOWN) || matches_iid(iid, &IID_IDWRITE_FONT_COLLECTION) {
+        // SAFETY: `ppv` non-null dan writable 8 byte.
+        unsafe { ppv.write(this) };
+        S_OK
+    } else {
+        E_NOINTERFACE
+    }
+}
+
+extern "win64" fn dwrite_coll_get_family_count(_this: u64) -> u32 {
+    0
+}
+
+extern "win64" fn dwrite_coll_get_family(_this: u64, _index: u32, pp_family: *mut u64) -> u32 {
+    if !pp_family.is_null() {
+        // SAFETY: `pp_family` non-null writable 8 byte.
+        unsafe { pp_family.write(0) };
+    }
+    0x8007_0057
+}
+
+extern "win64" fn dwrite_coll_find_family(
+    _this: u64,
+    _name: *const u16,
+    index_out: *mut u32,
+    exists_out: *mut i32,
+) -> u32 {
+    if !index_out.is_null() {
+        // SAFETY: `index_out` non-null writable 4 byte.
+        unsafe { index_out.write(0) };
+    }
+    if !exists_out.is_null() {
+        // SAFETY: `exists_out` non-null writable 4 byte.
+        unsafe { exists_out.write(0) };
+    }
+    S_OK
+}
+
+extern "win64" fn dwrite_coll_get_font_from_face(
+    _this: u64,
+    _font_face: u64,
+    pp_font: *mut u64,
+) -> u32 {
+    if !pp_font.is_null() {
+        // SAFETY: `pp_font` non-null writable 8 byte.
+        unsafe { pp_font.write(0) };
+    }
+    0x8000_4005
+}
+
+extern "win64" fn dwrite_factory_qi(this: u64, iid: *const u8, ppv: *mut u64) -> u32 {
+    if ppv.is_null() {
+        return 0x8000_4003;
+    }
+    // SAFETY: `ppv` non-null dan writable 8 byte.
+    unsafe { ppv.write(0) };
+    if matches_iid(iid, &IID_IUNKNOWN) || matches_iid(iid, &IID_IDWRITE_FACTORY) {
+        // SAFETY: `ppv` non-null dan writable 8 byte.
+        unsafe { ppv.write(this) };
+        S_OK
+    } else {
+        E_NOINTERFACE
+    }
+}
+
+extern "win64" fn dwrite_factory_get_system_font_collection(
+    _this: u64,
+    pp_collection: *mut u64,
+    _check_for_updates: i32,
+) -> u32 {
+    if pp_collection.is_null() {
+        return 0x8000_4003;
+    }
+    let (_factory_addr, coll_addr) = dwrite_init_static();
+    // SAFETY: `pp_collection` non-null writable 8 byte; objek statis hidup permanen.
+    unsafe { pp_collection.write(coll_addr) };
+    S_OK
+}
+
+struct InitDwriteVtbls {
+    factory_vtbl: [usize; 24],
+    coll_vtbl: [usize; 7],
+}
+
+fn dwrite_init_static() -> (u64, u64) {
+    use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    static READY: AtomicBool = AtomicBool::new(false);
+    static FACTORY_ADDR: AtomicU64 = AtomicU64::new(0);
+    static COLL_ADDR: AtomicU64 = AtomicU64::new(0);
+    static INIT_LOCK: AtomicBool = AtomicBool::new(false);
+    if READY.load(Ordering::Acquire) {
+        return (
+            FACTORY_ADDR.load(Ordering::Acquire),
+            COLL_ADDR.load(Ordering::Acquire),
+        );
+    }
+    while INIT_LOCK
+        .compare_exchange_weak(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        core::hint::spin_loop();
+    }
+    if !READY.load(Ordering::Acquire) {
+        let stub = (dwrite_stub_not_impl as *const ()).addr();
+        let boxed = alloc::boxed::Box::new(InitDwriteVtbls {
+            factory_vtbl: [
+                (dwrite_factory_qi as *const ()).addr(),
+                (dwrite_add_ref as *const ()).addr(),
+                (dwrite_release as *const ()).addr(),
+                (dwrite_factory_get_system_font_collection as *const ()).addr(),
+                stub, stub, stub, stub, stub, stub, stub, stub, stub, stub,
+                stub, stub, stub, stub, stub, stub, stub, stub, stub, stub,
+            ],
+            coll_vtbl: [
+                (dwrite_coll_qi as *const ()).addr(),
+                (dwrite_add_ref as *const ()).addr(),
+                (dwrite_release as *const ()).addr(),
+                (dwrite_coll_get_family_count as *const ()).addr(),
+                (dwrite_coll_get_family as *const ()).addr(),
+                (dwrite_coll_find_family as *const ()).addr(),
+                (dwrite_coll_get_font_from_face as *const ()).addr(),
+            ],
+        });
+        let leaked = alloc::boxed::Box::leak(boxed);
+        let coll_obj = alloc::boxed::Box::leak(alloc::boxed::Box::new(ComVtblPtr(
+            leaked.coll_vtbl.as_ptr(),
+        )));
+        let factory_obj = alloc::boxed::Box::leak(alloc::boxed::Box::new(ComVtblPtr(
+            leaked.factory_vtbl.as_ptr(),
+        )));
+        COLL_ADDR.store(
+            u64::try_from(core::ptr::from_ref(coll_obj).addr()).unwrap_or(0),
+            Ordering::Release,
+        );
+        FACTORY_ADDR.store(
+            u64::try_from(core::ptr::from_ref(factory_obj).addr()).unwrap_or(0),
+            Ordering::Release,
+        );
+        READY.store(true, Ordering::Release);
+    }
+    INIT_LOCK.store(false, Ordering::Release);
+    (
+        FACTORY_ADDR.load(Ordering::Acquire),
+        COLL_ADDR.load(Ordering::Acquire),
+    )
+}
+
 extern "win64" fn dwrite_create_factory(
     _factory_type: u32,
-    _iid: *const u8,
+    iid: *const u8,
     factory_out: *mut u64,
 ) -> u32 {
-    if !factory_out.is_null() {
-        // SAFETY: `factory_out` non-null dan writable 8 byte.
-        unsafe { factory_out.write(0) };
+    if factory_out.is_null() {
+        return 0x8000_4003;
     }
-    E_NOTIMPL
+    // SAFETY: `factory_out` non-null dan writable 8 byte.
+    unsafe { factory_out.write(0) };
+    if matches_iid(iid, &IID_IUNKNOWN) || matches_iid(iid, &IID_IDWRITE_FACTORY) {
+        let (factory_addr, _coll_addr) = dwrite_init_static();
+        // SAFETY: `factory_out` non-null dan writable 8 byte.
+        unsafe { factory_out.write(factory_addr) };
+        S_OK
+    } else {
+        E_NOTIMPL
+    }
 }
 
 extern "win64" fn dxva2_create_device_manager9(reset_token: *mut u32, manager_out: *mut u64) -> u32 {
@@ -723,6 +922,42 @@ mod tests {
         let mut dw_out = 0xDEAD_BEEFu64;
         assert_eq!(dwrite_create_factory(0, core::ptr::null(), &mut dw_out), 0x8000_4001);
         assert_eq!(dw_out, 0);
+        // IID_IDWriteFactory: b859ee5a-d838-4b5b-a2e8-1adc7d93db48
+        let iid_dwrite_factory: [u8; 16] = [
+            0x5a, 0xee, 0x59, 0xb8, 0x38, 0xd8, 0x5b, 0x4b, 0xa2, 0xe8, 0x1a, 0xdc, 0x7d, 0x93,
+            0xdb, 0x48,
+        ];
+        assert_eq!(
+            dwrite_create_factory(0, iid_dwrite_factory.as_ptr(), &mut dw_out),
+            0
+        );
+        assert_ne!(dw_out, 0);
+        // Verify QueryInterface(IID_IDWriteFactory) and Release work cleanly.
+        let vtbl_ptr = core::ptr::with_exposed_provenance::<*const *const ()>(
+            usize::try_from(dw_out).unwrap_or(0),
+        );
+        // SAFETY: `dw_out` menunjuk objek COM `IDWriteFactory` statis dengan vtable valid.
+        unsafe {
+            let vtbl = *vtbl_ptr;
+            let qi: extern "win64" fn(u64, *const u8, *mut u64) -> u32 =
+                core::mem::transmute(*vtbl);
+            let rel: extern "win64" fn(u64) -> u32 = core::mem::transmute(*vtbl.add(2));
+            let mut qi_out = 0u64;
+            assert_eq!(qi(dw_out, iid_dwrite_factory.as_ptr(), &mut qi_out), 0);
+            assert_eq!(qi_out, dw_out);
+            assert_eq!(rel(qi_out), 1);
+            let get_fonts: extern "win64" fn(u64, *mut u64, i32) -> u32 =
+                core::mem::transmute(*vtbl.add(3));
+            let mut coll = 0u64;
+            assert_eq!(get_fonts(dw_out, &mut coll, 0), 0);
+            assert_ne!(coll, 0);
+            let coll_vtbl = *core::ptr::with_exposed_provenance::<*const *const ()>(
+                usize::try_from(coll).unwrap_or(0),
+            );
+            let get_count: extern "win64" fn(u64) -> u32 =
+                core::mem::transmute(*coll_vtbl.add(3));
+            assert_eq!(get_count(coll), 0);
+        }
         let mut printer_out = 0xDEAD_BEEFu64;
         assert_eq!(winspool_open_printer_w(core::ptr::null(), &mut printer_out, core::ptr::null()), 0);
         assert_eq!(printer_out, 0);

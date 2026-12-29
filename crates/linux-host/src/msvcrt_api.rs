@@ -782,6 +782,21 @@ extern "win64" fn msvcrt_wcsicmp(left: *const u16, right: *const u16) -> i32 {
 
 pub(crate) extern "win64" fn msvcrt_abort() -> ! {
     trace_named_call("msvcrt.dll", "abort", 134);
+    if crate::win64_api::is_loader_trace_enabled() {
+        let pid = crate::syscall::sys_getpid();
+        let mut msg = SmallVec::<[u8; 96]>::new();
+        let _ = core::fmt::Write::write_fmt(
+            &mut crate::win64_api::StackFmtBuf(&mut msg),
+            format_args!("[ABORT pid={pid}] msvcrt!abort() (134)\n"),
+        );
+        let _ = crate::syscall::sys_write(crate::syscall::FileDescriptor::STANDARD_ERROR, &msg);
+        // SAFETY: Membaca `ThreadContext` thread aktif hanya untuk dump diagnostik sebelum `exit_group`.
+        if let Some(ctx) = unsafe { crate::thread_context::ThreadContext::current_thread_context() }
+        {
+            // SAFETY: Eksklusif pada thread yang sedang abort.
+            unsafe { (*ctx).dump_call_ring_to_stderr() };
+        }
+    }
     crate::syscall::sys_exit_group(134)
 }
 
@@ -866,6 +881,21 @@ extern "win64" fn msvcrt_amsg_exit(code: i32) -> ! {
         "_amsg_exit",
         u64::from_ne_bytes(i64::from(code).to_ne_bytes()),
     );
+    if crate::win64_api::is_loader_trace_enabled() {
+        let pid = crate::syscall::sys_getpid();
+        let mut msg = SmallVec::<[u8; 96]>::new();
+        let _ = core::fmt::Write::write_fmt(
+            &mut crate::win64_api::StackFmtBuf(&mut msg),
+            format_args!("[ABORT pid={pid}] msvcrt!_amsg_exit({code})\n"),
+        );
+        let _ = crate::syscall::sys_write(crate::syscall::FileDescriptor::STANDARD_ERROR, &msg);
+        // SAFETY: Membaca `ThreadContext` thread aktif hanya untuk dump diagnostik sebelum `exit_group`.
+        if let Some(ctx) = unsafe { crate::thread_context::ThreadContext::current_thread_context() }
+        {
+            // SAFETY: Eksklusif pada thread yang sedang abort.
+            unsafe { (*ctx).dump_call_ring_to_stderr() };
+        }
+    }
     crate::syscall::sys_exit_group(if code == 0 { 3 } else { code })
 }
 
