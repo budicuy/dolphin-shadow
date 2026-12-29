@@ -187,13 +187,20 @@ pub fn create_dib_section(
         HEAP_ZERO_MEMORY,
         total_u64,
     );
+    #[cfg(test)]
     let (ptr, from_guest_heap) = if !heap_ptr.is_null() {
         (heap_ptr, true)
     } else {
-        // Fallback hanya saat heap proses guest belum terpasang (mis. unit test terisolasi).
+        // Fallback hanya pada unit test terisolasi ketika heap proses guest belum terpasang.
         let boxed = vec![0u8; total].into_boxed_slice();
         let raw = Box::into_raw(boxed).cast::<u8>();
         (raw, false)
+    };
+    #[cfg(not(test))]
+    let (ptr, from_guest_heap) = if !heap_ptr.is_null() {
+        (heap_ptr, true)
+    } else {
+        return 0;
     };
     let hbm = insert_entry(BitmapEntry {
         width,
@@ -404,7 +411,7 @@ pub fn get_dibits(
     }
     // SAFETY: `lpbmi` non-null dan readable minimal 40 byte.
     let hdr = unsafe { lpbmi.cast::<BitmapInfoHeaderLayout>().read_unaligned() };
-    if hdr.bi_bit_count != 0 && hdr.bi_bit_count != entry.bit_count {
+    if hdr.bi_size < 40 || (hdr.bi_bit_count != 0 && hdr.bi_bit_count != entry.bit_count) {
         return 0;
     }
     if start >= abs_h || lines == 0 {
@@ -417,25 +424,35 @@ pub fn get_dibits(
     let Ok(count_usize) = usize::try_from(count) else {
         return 0;
     };
-    let src_off = start_usize.saturating_mul(entry.stride_bytes);
-    let copy_len = count_usize.saturating_mul(entry.stride_bytes);
-    let src_slice = match &entry.backing {
+    let Ok(abs_h_usize) = usize::try_from(abs_h) else {
+        return 0;
+    };
+    let flip = hdr.bi_height != 0 && (hdr.bi_height < 0) != (entry.height < 0);
+    let stride = entry.stride_bytes;
+    let total_src = match &entry.backing {
         BitmapBacking::DibSection { ptr, len, .. } => {
-            if ptr.is_null() || src_off.saturating_add(copy_len) > *len {
+            if ptr.is_null() {
                 return 0;
             }
-            // SAFETY: `GDI_BITMAP_TABLE` terkunci dan rentang telah diverifikasi `<= len`.
-            unsafe { core::slice::from_raw_parts(ptr.add(src_off), copy_len) }
+            // SAFETY: `GDI_BITMAP_TABLE` terkunci sehingga `ptr` masih hidup sepanjang `len`.
+            unsafe { core::slice::from_raw_parts(*ptr, *len) }
         }
-        BitmapBacking::Owned(buf) => {
-            let Some(s) = buf.get(src_off..src_off.saturating_add(copy_len)) else {
-                return 0;
-            };
-            s
-        }
+        BitmapBacking::Owned(buf) => buf.as_slice(),
     };
-    // SAFETY: `lpv_bits` non-null dan pemanggil menjamin kapasitas untuk `count` scanline.
-    unsafe { core::ptr::copy_nonoverlapping(src_slice.as_ptr(), lpv_bits, copy_len) };
+    for i in 0..count_usize {
+        let src_row = if flip {
+            abs_h_usize.saturating_sub(1).saturating_sub(start_usize.saturating_add(i))
+        } else {
+            start_usize.saturating_add(i)
+        };
+        let src_off = src_row.saturating_mul(stride);
+        let Some(row) = total_src.get(src_off..src_off.saturating_add(stride)) else {
+            return 0;
+        };
+        let dst_off = i.saturating_mul(stride);
+        // SAFETY: `lpv_bits` non-null dan pemanggil menjamin kapasitas `count * stride` byte.
+        unsafe { core::ptr::copy_nonoverlapping(row.as_ptr(), lpv_bits.add(dst_off), stride) };
+    }
     i32::try_from(count).unwrap_or(0)
 }
 
@@ -469,6 +486,9 @@ pub fn set_dibits(
     }
     // SAFETY: `lpbmi` non-null dan readable minimal 40 byte (`BITMAPINFOHEADER`).
     let hdr = unsafe { lpbmi.cast::<BitmapInfoHeaderLayout>().read_unaligned() };
+    if hdr.bi_size < 40 {
+        return 0;
+    }
     let mut g = bitmap_table().lock().unwrap_or_else(|e| e.into_inner());
     let Some(entry) = g.get_mut(&hbm) else {
         return 0;
@@ -487,22 +507,38 @@ pub fn set_dibits(
     let Ok(count_usize) = usize::try_from(count) else {
         return 0;
     };
-    let dst_off = start_usize.saturating_mul(entry.stride_bytes);
-    let copy_len = count_usize.saturating_mul(entry.stride_bytes);
-    match &mut entry.backing {
-        BitmapBacking::DibSection { ptr, len, .. } => {
-            if ptr.is_null() || dst_off.saturating_add(copy_len) > *len {
-                return 0;
+    let Ok(abs_h_usize) = usize::try_from(abs_h) else {
+        return 0;
+    };
+    let flip = hdr.bi_height != 0 && (hdr.bi_height < 0) != (entry.height < 0);
+    let stride = entry.stride_bytes;
+    for i in 0..count_usize {
+        let dst_row = if flip {
+            abs_h_usize.saturating_sub(1).saturating_sub(start_usize.saturating_add(i))
+        } else {
+            start_usize.saturating_add(i)
+        };
+        let dst_off = dst_row.saturating_mul(stride);
+        let src_off = i.saturating_mul(stride);
+        match &mut entry.backing {
+            BitmapBacking::DibSection { ptr, len, .. } => {
+                if ptr.is_null() || dst_off.saturating_add(stride) > *len {
+                    return 0;
+                }
+                // SAFETY: `GDI_BITMAP_TABLE` terkunci dan `dst_off + stride <= len`.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(lpv_bits.add(src_off), ptr.add(dst_off), stride);
+                }
             }
-            // SAFETY: `GDI_BITMAP_TABLE` terkunci dan `dst_off + copy_len <= len`.
-            unsafe { core::ptr::copy_nonoverlapping(lpv_bits, ptr.add(dst_off), copy_len) };
-        }
-        BitmapBacking::Owned(buf) => {
-            let Some(dst) = buf.get_mut(dst_off..dst_off.saturating_add(copy_len)) else {
-                return 0;
-            };
-            // SAFETY: `lpv_bits` non-null dan pemanggil menjamin `copy_len` byte readable.
-            unsafe { core::ptr::copy_nonoverlapping(lpv_bits, dst.as_mut_ptr(), copy_len) };
+            BitmapBacking::Owned(buf) => {
+                let Some(dst) = buf.get_mut(dst_off..dst_off.saturating_add(stride)) else {
+                    return 0;
+                };
+                // SAFETY: `lpv_bits` non-null dan pemanggil menjamin `count * stride` byte readable.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(lpv_bits.add(src_off), dst.as_mut_ptr(), stride);
+                }
+            }
         }
     }
     i32::try_from(count).unwrap_or(0)
@@ -614,7 +650,7 @@ mod tests {
         let mut bmi = BitmapInfoHeaderLayout {
             bi_size: 40,
             bi_width: 16,
-            bi_height: -4,
+            bi_height: 4, // cocokkan orientasi bottom-up bitmap
             bi_planes: 1,
             bi_bit_count: 1,
             bi_compression: 0,
@@ -722,5 +758,98 @@ mod tests {
                 .map(|va| va.as_u64()),
             Some((crate::gdi32_api::gdi32_create_dib_section as *const ()).addr() as u64)
         );
+    }
+
+    #[test]
+    fn gdi_bitmap_dibits_validates_bi_size_and_flips_rows_on_sign_mismatch() {
+        // 2×2 32bpp bottom-up: baris 0 tersimpan = BIRU, baris 1 tersimpan = MERAH (atas visual).
+        let init = [
+            255u8, 0, 0, 255, 255, 0, 0, 255, // row 0 (bottom = blue)
+            0, 0, 255, 255, 0, 0, 255, 255, // row 1 (top = red)
+        ];
+        let hbm = create_bitmap(2, 2, 1, 32, init.as_ptr());
+        assert_ne!(hbm, 0);
+
+        let mut bad_bmi = BitmapInfoHeaderLayout {
+            bi_size: 12, // terlalu kecil (< 40)
+            bi_width: 2,
+            bi_height: 2,
+            bi_planes: 1,
+            bi_bit_count: 32,
+            ..BitmapInfoHeaderLayout::default()
+        };
+        let mut buf = [0u8; 16];
+        assert_eq!(
+            get_dibits(
+                0,
+                hbm,
+                0,
+                2,
+                buf.as_mut_ptr(),
+                core::ptr::from_mut(&mut bad_bmi).cast::<u8>(),
+                0,
+            ),
+            0
+        );
+        assert_eq!(
+            set_dibits(
+                0,
+                hbm,
+                0,
+                2,
+                buf.as_ptr(),
+                core::ptr::from_ref(&bad_bmi).cast::<u8>(),
+                0,
+            ),
+            0
+        );
+
+        let mut td_bmi = BitmapInfoHeaderLayout {
+            bi_size: 40,
+            bi_width: 2,
+            bi_height: -2, // top-down melawan bottom-up internal
+            bi_planes: 1,
+            bi_bit_count: 32,
+            ..BitmapInfoHeaderLayout::default()
+        };
+        assert_eq!(
+            get_dibits(
+                0,
+                hbm,
+                0,
+                2,
+                buf.as_mut_ptr(),
+                core::ptr::from_mut(&mut td_bmi).cast::<u8>(),
+                0,
+            ),
+            2
+        );
+        // Baris 0 top-down harus MERAH (bukan BIRU!).
+        assert_eq!(&buf[0..4], &[0, 0, 255, 255]);
+        assert_eq!(&buf[8..12], &[255, 0, 0, 255]);
+
+        // SetDIBits top-down: baris 0 = HIJAU -> tersimpan di row 1 internal (atas visual).
+        let green_top = [
+            0u8, 255, 0, 255, 0, 255, 0, 255, // top-down row 0 = green
+            1, 2, 3, 255, 1, 2, 3, 255, // top-down row 1
+        ];
+        assert_eq!(
+            set_dibits(
+                0,
+                hbm,
+                0,
+                2,
+                green_top.as_ptr(),
+                core::ptr::from_ref(&td_bmi).cast::<u8>(),
+                0,
+            ),
+            2
+        );
+        let Some(snap) = snapshot_bitmap(hbm) else {
+            panic!("snapshot_bitmap missing");
+        };
+        assert_eq!(&snap.pixels[0..4], &[1, 2, 3, 255]);
+        assert_eq!(&snap.pixels[8..12], &[0, 255, 0, 255]);
+        assert_eq!(delete_object(hbm), Some(1));
     }
 }

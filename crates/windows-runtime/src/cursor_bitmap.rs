@@ -381,7 +381,15 @@ pub fn convert_icon_to_argb8888(
         let Some((mh, _)) = abs_height_checked(m.height) else {
             return false;
         };
-        mh >= height && m.stride_bytes >= m_min_stride
+        if mh < height || m.stride_bytes < m_min_stride {
+            return false;
+        }
+        let Ok(mh_usize) = usize::try_from(mh) else {
+            return false;
+        };
+        m.stride_bytes
+            .checked_mul(mh_usize)
+            .is_some_and(|need| m.pixels.len() >= need)
     });
 
     // Cek apakah seluruh piksel 32bpp memiliki alpha == 0 namun ada RGB non-nol.
@@ -670,5 +678,36 @@ mod tests {
         assert_eq!(compute_cursor_logical_size(32, 32, 0, 0, 180), (21, 21, 0, 0));
         assert_eq!(compute_cursor_logical_size(1, 1, 0, 0, 240), (1, 1, 0, 0));
         assert_eq!(compute_cursor_logical_size(32, 32, 10, 12, 0), (32, 32, 10, 12));
+    }
+
+    #[test]
+    fn cursor_bitmap_rejects_truncated_and_mask_with_zero_alpha_color() {
+        let color = [0u8, 0, 255, 0, 255, 0, 0, 0, 0, 255, 0, 0, 255, 255, 0, 0];
+        let truncated_mask = [0u8; 4]; // hanya cukup 1 baris padahal height = 2 (stride = 4 -> butuh 8 byte)
+        let Some(cur) = convert_icon_to_argb8888(
+            0,
+            0,
+            Some(RawBitmapView {
+                width: 2,
+                height: -2,
+                bit_count: 32,
+                stride_bytes: 8,
+                pixels: &color,
+            }),
+            Some(RawBitmapView {
+                width: 2,
+                height: -2,
+                bit_count: 1,
+                stride_bytes: 4,
+                pixels: &truncated_mask,
+            }),
+        ) else {
+            panic!("32bpp conversion with ignored truncated mask should still succeed");
+        };
+        assert_eq!(
+            &cur.pixels_argb8888[0..4],
+            &[0, 0, 0, 0],
+            "mask terpotong tidak boleh mengubah piksel alpha-0 menjadi opak 0xFF"
+        );
     }
 }

@@ -42,7 +42,9 @@ use linux_host::syscall::{
     MAP_SHARED, MFD_CLOEXEC, PROT_READ, PROT_WRITE, sys_close, sys_ftruncate, sys_memfd_create,
     sys_mmap, sys_munmap,
 };
-use windows_runtime::cursor_bitmap::{WL_SHM_FORMAT_ARGB8888, compute_cursor_logical_size};
+use windows_runtime::cursor_bitmap::{
+    MAX_CURSOR_DIM, WL_SHM_FORMAT_ARGB8888, compute_cursor_logical_size,
+};
 use windows_runtime::input_fabric::{
     PointerConstraintMode, ScrollAxisInput, resolve_scroll_delta_120,
 };
@@ -612,6 +614,7 @@ struct RegistryGlobals {
     cursor_cache: CursorLruTable<CursorShmEntry>,
     active_custom_cursor: Option<ActiveCustomCursorState>,
     active_cursor_shape: u32,
+    last_attached_was_custom: bool,
     data_device_manager: *mut c_void,
     data_device: *mut c_void,
     pending_offers: Vec<PendingDataOffer>,
@@ -794,13 +797,37 @@ fn ensure_cursor_surface_with_iface(
     }
 }
 
-fn apply_active_custom_cursor(globals: &RegistryGlobals, active: ActiveCustomCursorState) {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VisibleCursorAction {
+    AttachCustom,
+    SetSystemShape,
+    ClearToNull,
+    NoOp,
+}
+
+fn plan_visible_cursor_action(
+    has_custom: bool,
+    has_cursor_shape_dev: bool,
+    last_attached_was_custom: bool,
+) -> VisibleCursorAction {
+    if has_custom {
+        VisibleCursorAction::AttachCustom
+    } else if has_cursor_shape_dev {
+        VisibleCursorAction::SetSystemShape
+    } else if last_attached_was_custom {
+        VisibleCursorAction::ClearToNull
+    } else {
+        VisibleCursorAction::NoOp
+    }
+}
+
+fn apply_active_custom_cursor(globals: &RegistryGlobals, active: ActiveCustomCursorState) -> bool {
     if globals.pointer.is_null()
         || !globals.pointer_inside
         || globals.cursor_surface.is_null()
         || active.buffer.is_null()
     {
-        return;
+        return false;
     }
     let has_vp = !globals.cursor_viewport.is_null();
     let plan = plan_cursor_commit(
@@ -916,16 +943,17 @@ fn apply_active_custom_cursor(globals: &RegistryGlobals, active: ActiveCustomCur
             cursor_args.as_mut_ptr(),
         );
     }
+    true
 }
 
-fn apply_wayland_cursor_visibility(globals: &RegistryGlobals) {
+fn apply_wayland_cursor_visibility(globals: &mut RegistryGlobals) {
     if globals.pointer.is_null() || !globals.pointer_inside {
         return;
     }
-    if globals.cursor_hidden {
+    let send_null_cursor = |g: &RegistryGlobals| {
         let mut args = [
             WlArgument {
-                u: globals.pointer_enter_serial,
+                u: g.pointer_enter_serial,
             },
             WlArgument {
                 o: core::ptr::null_mut(),
@@ -933,11 +961,11 @@ fn apply_wayland_cursor_visibility(globals: &RegistryGlobals) {
             WlArgument { i: 0 },
             WlArgument { i: 0 },
         ];
-        // SAFETY: `wl_pointer.set_cursor(serial, NULL, 0, 0)` menyembunyikan kursor OS sesuai `wayland.xml`.
+        // SAFETY: `wl_pointer.set_cursor(serial, NULL, 0, 0)` sesuai `wayland.xml`.
         unsafe {
-            let ptr_ver = (globals.proxy_get_version)(globals.pointer);
-            let _ = (globals.proxy_marshal_array_flags)(
-                globals.pointer,
+            let ptr_ver = (g.proxy_get_version)(g.pointer);
+            let _ = (g.proxy_marshal_array_flags)(
+                g.pointer,
                 WL_POINTER_SET_CURSOR,
                 core::ptr::null(),
                 ptr_ver,
@@ -945,31 +973,60 @@ fn apply_wayland_cursor_visibility(globals: &RegistryGlobals) {
                 args.as_mut_ptr(),
             );
         }
-    } else if let Some(active) = globals.active_custom_cursor {
-        apply_active_custom_cursor(globals, active);
-    } else if !globals.cursor_shape_device.is_null() {
-        let shape = if globals.active_cursor_shape == 0 {
-            WP_CURSOR_SHAPE_DEFAULT
-        } else {
-            globals.active_cursor_shape
-        };
-        let mut args = [
-            WlArgument {
-                u: globals.pointer_enter_serial,
-            },
-            WlArgument { u: shape },
-        ];
-        // SAFETY: `wp_cursor_shape_device_v1.set_shape(serial, shape)` memulihkan kursor sistem aktif.
-        unsafe {
-            let _ = (globals.proxy_marshal_array_flags)(
-                globals.cursor_shape_device,
-                WP_CURSOR_SHAPE_DEV_SET_SHAPE,
-                core::ptr::null(),
-                1,
-                0,
-                args.as_mut_ptr(),
-            );
+    };
+    if globals.cursor_hidden {
+        send_null_cursor(globals);
+        globals.last_attached_was_custom = false;
+        return;
+    }
+    match plan_visible_cursor_action(
+        globals.active_custom_cursor.is_some(),
+        !globals.cursor_shape_device.is_null(),
+        globals.last_attached_was_custom,
+    ) {
+        VisibleCursorAction::AttachCustom => {
+            if let Some(active) = globals.active_custom_cursor
+                && apply_active_custom_cursor(globals, active)
+            {
+                globals.last_attached_was_custom = true;
+                for entry in &globals.cursor_cache.entries {
+                    if entry.payload.buffer == active.buffer {
+                        entry.payload.in_use.store(true, Ordering::Release);
+                        break;
+                    }
+                }
+            }
         }
+        VisibleCursorAction::SetSystemShape => {
+            let shape = if globals.active_cursor_shape == 0 {
+                WP_CURSOR_SHAPE_DEFAULT
+            } else {
+                globals.active_cursor_shape
+            };
+            let mut args = [
+                WlArgument {
+                    u: globals.pointer_enter_serial,
+                },
+                WlArgument { u: shape },
+            ];
+            // SAFETY: `wp_cursor_shape_device_v1.set_shape(serial, shape)` memulihkan kursor sistem aktif.
+            unsafe {
+                let _ = (globals.proxy_marshal_array_flags)(
+                    globals.cursor_shape_device,
+                    WP_CURSOR_SHAPE_DEV_SET_SHAPE,
+                    core::ptr::null(),
+                    1,
+                    0,
+                    args.as_mut_ptr(),
+                );
+            }
+            globals.last_attached_was_custom = false;
+        }
+        VisibleCursorAction::ClearToNull => {
+            send_null_cursor(globals);
+            globals.last_attached_was_custom = false;
+        }
+        VisibleCursorAction::NoOp => {}
     }
 }
 
@@ -2266,6 +2323,7 @@ impl WaylandConnection {
             cursor_cache: CursorLruTable::new(CURSOR_CACHE_CAPACITY),
             active_custom_cursor: None,
             active_cursor_shape: WP_CURSOR_SHAPE_DEFAULT,
+            last_attached_was_custom: false,
             data_device_manager: core::ptr::null_mut(),
             data_device: core::ptr::null_mut(),
             pending_offers: Vec::new(),
@@ -3076,6 +3134,8 @@ impl WaylandConnection {
             || self.globals.buffer_iface.is_null()
             || width == 0
             || height == 0
+            || width > MAX_CURSOR_DIM
+            || height > MAX_CURSOR_DIM
         {
             return;
         }
@@ -3085,6 +3145,15 @@ impl WaylandConnection {
             .and_then(|px| px.checked_mul(4))
             .ok_or(())
         else {
+            return;
+        };
+        let Ok(size_i32) = i32::try_from(expected) else {
+            return;
+        };
+        let Some(stride_u32) = width.checked_mul(4) else {
+            return;
+        };
+        let Ok(stride_i32) = i32::try_from(stride_u32) else {
             return;
         };
         if pixels_argb8888.len() != expected {
@@ -3120,14 +3189,11 @@ impl WaylandConnection {
             }
         }
         let buffer = if let Some(hit) = self.globals.cursor_cache.get_hit_mut(hash, width, height) {
-            hit.in_use.store(true, Ordering::Release);
             hit.buffer
         } else {
             let Some(backing) = CursorShmBacking::create(pixels_argb8888) else {
                 return;
             };
-            let size_i32 = i32::try_from(expected).unwrap_or(0);
-            let stride_i32 = i32::try_from(width.saturating_mul(4)).unwrap_or(0);
             let mut pool_args = [
                 WlArgument {
                     o: core::ptr::null_mut(),
@@ -3192,7 +3258,7 @@ impl WaylandConnection {
                 }
                 return;
             }
-            let mut in_use = Box::new(AtomicBool::new(true));
+            let mut in_use = Box::new(AtomicBool::new(false));
             let in_use_ptr = core::ptr::from_mut(in_use.as_mut()).cast::<c_void>();
             // SAFETY: `CURSOR_BUFFER_LISTENER` hidup `'static`; `in_use` baru di-drop setelah `wl_buffer.destroy`.
             let _ = unsafe {
@@ -3217,6 +3283,7 @@ impl WaylandConnection {
             }
             buf
         };
+        self.globals.cursor_hidden = false;
         self.globals.active_custom_cursor = Some(ActiveCustomCursorState {
             buffer,
             phys_w: width,
@@ -3225,7 +3292,7 @@ impl WaylandConnection {
             hotspot_y,
             scale_120: active_scale_120,
         });
-        apply_wayland_cursor_visibility(&self.globals);
+        apply_wayland_cursor_visibility(&mut self.globals);
         if !self.display.is_null() {
             // SAFETY: `self.display` valid selama `WaylandConnection` hidup.
             unsafe {
@@ -3236,13 +3303,14 @@ impl WaylandConnection {
 
     /// set_system_cursor_shape - Mengaktifkan kursor sistem standar melalui `wp_cursor_shape_device_v1`.
     pub fn set_system_cursor_shape(&mut self, shape: u32) {
+        self.globals.cursor_hidden = false;
         self.globals.active_custom_cursor = None;
         self.globals.active_cursor_shape = if shape == 0 {
             WP_CURSOR_SHAPE_DEFAULT
         } else {
             shape
         };
-        apply_wayland_cursor_visibility(&self.globals);
+        apply_wayland_cursor_visibility(&mut self.globals);
         if !self.display.is_null() {
             // SAFETY: `self.display` valid selama `WaylandConnection` hidup.
             unsafe {
@@ -3254,7 +3322,7 @@ impl WaylandConnection {
     /// set_cursor_hidden - Menyembunyikan atau memulihkan kursor sistem Wayland pada jendela aktif.
     pub fn set_cursor_hidden(&mut self, hidden: bool) {
         self.globals.cursor_hidden = hidden;
-        apply_wayland_cursor_visibility(&self.globals);
+        apply_wayland_cursor_visibility(&mut self.globals);
         if !self.display.is_null() {
             // SAFETY: `self.display` valid selama `WaylandConnection` hidup.
             unsafe {
@@ -3925,6 +3993,7 @@ mod tests {
             cursor_cache: CursorLruTable::new(CURSOR_CACHE_CAPACITY),
             active_custom_cursor: None,
             active_cursor_shape: WP_CURSOR_SHAPE_DEFAULT,
+            last_attached_was_custom: false,
             data_device_manager: core::ptr::null_mut(),
             data_device: core::ptr::null_mut(),
             pending_offers: Vec::new(),
@@ -4220,5 +4289,25 @@ mod tests {
         };
         assert_eq!(slice, &pixels);
         drop(backing);
+    }
+
+    #[test]
+    fn wayland_client_visible_cursor_action_clears_custom_without_cursor_shape() {
+        assert_eq!(
+            plan_visible_cursor_action(true, false, false),
+            VisibleCursorAction::AttachCustom
+        );
+        assert_eq!(
+            plan_visible_cursor_action(false, true, true),
+            VisibleCursorAction::SetSystemShape
+        );
+        assert_eq!(
+            plan_visible_cursor_action(false, false, true),
+            VisibleCursorAction::ClearToNull
+        );
+        assert_eq!(
+            plan_visible_cursor_action(false, false, false),
+            VisibleCursorAction::NoOp
+        );
     }
 }

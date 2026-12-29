@@ -440,6 +440,7 @@ struct User32State {
     locked_hwnd: u64,
     next_cursor_handle: u64,
     custom_cursors: std::collections::HashMap<u64, CursorRecord>,
+    last_synced_cursor: Option<(u64, bool, u32)>,
     cursor_pos: PointLayout,
     last_msg_pos: PointLayout,
     last_msg_time: u32,
@@ -470,6 +471,7 @@ impl User32State {
             locked_hwnd: 0,
             next_cursor_handle: CUSTOM_CURSOR_HANDLE_BASE,
             custom_cursors: std::collections::HashMap::new(),
+            last_synced_cursor: None,
             cursor_pos: PointLayout::default(),
             last_msg_pos: PointLayout::default(),
             last_msg_time: 0,
@@ -2361,12 +2363,23 @@ fn should_hide_wayland_cursor(state: &User32State) -> bool {
     state.hub.pointer_fsm.should_hide_os_cursor()
 }
 
+fn should_sync_cursor(prev: Option<(u64, bool, u32)>, next: (u64, bool, u32)) -> bool {
+    prev != Some(next)
+}
+
 fn sync_active_cursor_to_wayland(state: &mut User32State) {
     let hcur = state.hub.pointer_fsm.current_cursor();
     let hide = should_hide_wayland_cursor(state);
     let scale_120 = primary_window_scale_120(state);
+    let next = (hcur, hide, scale_120);
+    if !should_sync_cursor(state.last_synced_cursor, next) {
+        return;
+    }
+    state.last_synced_cursor = Some(next);
     if let Some(conn) = state.wayland.as_mut() {
-        if !hide {
+        if hide {
+            conn.set_cursor_hidden(true);
+        } else {
             match state.custom_cursors.get(&hcur) {
                 Some(CursorRecord::Custom(cur)) => {
                     conn.set_custom_cursor_argb8888(
@@ -2389,7 +2402,6 @@ fn sync_active_cursor_to_wayland(state: &mut User32State) {
                 }
             }
         }
-        conn.set_cursor_hidden(hide);
     }
 }
 
@@ -7383,5 +7395,22 @@ mod tests {
             user32_create_icon_indirect(core::ptr::from_ref(&invalid).cast::<u8>()),
             0
         );
+    }
+
+    #[test]
+    fn user32_cursor_sync_deduplicates_unchanged_state() {
+        assert!(should_sync_cursor(None, (DEFAULT_CURSOR_HANDLE, false, 120)));
+        assert!(!should_sync_cursor(
+            Some((DEFAULT_CURSOR_HANDLE, false, 120)),
+            (DEFAULT_CURSOR_HANDLE, false, 120)
+        ));
+        assert!(should_sync_cursor(
+            Some((DEFAULT_CURSOR_HANDLE, false, 120)),
+            (DEFAULT_CURSOR_HANDLE, true, 120)
+        ));
+        assert!(should_sync_cursor(
+            Some((DEFAULT_CURSOR_HANDLE, false, 120)),
+            (DEFAULT_CURSOR_HANDLE, false, 150)
+        ));
     }
 }
