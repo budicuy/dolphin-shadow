@@ -1361,7 +1361,7 @@ extern "win64" fn win64_get_current_process_id() -> u32 {
 }
 
 extern "win64" fn win64_get_current_thread_id() -> u32 {
-    let tid = ThreadId(sys_gettid());
+    let tid = ThreadId(ThreadContext::fast_current_tid());
     trace_named_call("kernel32.dll", "GetCurrentThreadId", u64::from(tid.0));
     tid.0
 }
@@ -1383,7 +1383,7 @@ extern "win64" fn win64_set_last_error(code: u32) {
 
 extern "win64" fn win64_get_process_heap() -> u64 {
     let handle = Handle::PROCESS_HEAP_HANDLE.0;
-    let _ = with_runtime(|state| trace_call(state, "GetProcessHeap", handle));
+    trace_named_call("kernel32.dll", "GetProcessHeap", handle);
     handle
 }
 
@@ -2749,15 +2749,28 @@ pub fn mark_kuser_shared_data_mapped() {
 /// Diserialisasi dengan `KUSER_UPDATE_LOCK` dan memakai store atomik `Ordering::Release` untuk
 /// `InterruptTime` (`+0x008`), `SystemTime` (`+0x014`), dan `TickCountQuad` (`+0x320`) dengan urutan
 /// `High2Time -> LowPart -> High1Time` agar bebas data race lintas thread.
-pub fn refresh_kuser_shared_data() {
-    static KUSER_UPDATE_LOCK: crate::sync_primitives::FutexLock<()> =
-        crate::sync_primitives::FutexLock::new(());
+static LAST_KUSER_REFRESH_NS: AtomicU64 = AtomicU64::new(0);
+
+fn refresh_kuser_shared_data_with_mono(mono_ns: u64, force: bool) {
     if !KUSER_MAPPED.load(Ordering::Acquire) {
         return;
     }
-    let _guard = KUSER_UPDATE_LOCK.lock();
+    if !force {
+        let prev = LAST_KUSER_REFRESH_NS.load(Ordering::Relaxed);
+        if mono_ns.saturating_sub(prev) < 1_000_000 {
+            return;
+        }
+        if LAST_KUSER_REFRESH_NS
+            .compare_exchange(prev, mono_ns, Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+    } else {
+        LAST_KUSER_REFRESH_NS.store(mono_ns, Ordering::Release);
+    }
     const EPOCH_DIFF_100NS: u128 = 116_444_736_000_000_000;
-    let mono_100ns = sys_clock_gettime_monotonic_ns().unwrap_or(0) / 100;
+    let mono_100ns = mono_ns / 100;
     let real_ns = sys_clock_gettime_realtime_ns().unwrap_or(0);
     let sys_100ns = (u128::try_from(real_ns.max(0)).unwrap_or(0) / 100)
         .saturating_add(EPOCH_DIFF_100NS);
@@ -2787,14 +2800,22 @@ pub fn refresh_kuser_shared_data() {
     }
 }
 
+pub fn refresh_kuser_shared_data() {
+    if !KUSER_MAPPED.load(Ordering::Acquire) {
+        return;
+    }
+    let mono_ns = sys_clock_gettime_monotonic_ns().unwrap_or(0);
+    refresh_kuser_shared_data_with_mono(mono_ns, true);
+}
+
 extern "win64" fn win64_query_performance_counter(out: *mut i64) -> i32 {
     if out.is_null() {
         return 0;
     }
-    refresh_kuser_shared_data();
     let Ok(ns) = sys_clock_gettime_monotonic_ns() else {
         return 0;
     };
+    refresh_kuser_shared_data_with_mono(ns, false);
     let val = i64::try_from(ns).unwrap_or(i64::MAX);
     // SAFETY: `out` sudah dicek non-null dan writable sepanjang 8 byte.
     unsafe { out.write(val) };
@@ -2819,8 +2840,9 @@ pub(crate) extern "win64" fn win64_sleep(milliseconds: u32) {
 }
 
 extern "win64" fn win64_get_tick_count_64() -> u64 {
-    refresh_kuser_shared_data();
-    let ms = sys_clock_gettime_monotonic_ns().unwrap_or(0) / 1_000_000;
+    let mono_ns = sys_clock_gettime_monotonic_ns().unwrap_or(0);
+    refresh_kuser_shared_data_with_mono(mono_ns, false);
+    let ms = mono_ns / 1_000_000;
     trace_named_call("kernel32.dll", "GetTickCount64", ms);
     ms
 }

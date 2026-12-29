@@ -5,16 +5,126 @@ use core::alloc::{GlobalAlloc, Layout};
 use core::arch::asm;
 use core::num::NonZeroUsize;
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use windows_runtime::MAX_STATIC_TLS_SLOTS;
 use windows_runtime::unwind::X64Context;
 
 use crate::HostError;
 use crate::allocator::MmapAllocator;
 use crate::syscall::{
-    ARCH_SET_GS, FileDescriptor, MAP_ANONYMOUS, MAP_PRIVATE, PROT_READ, PROT_WRITE, sys_arch_prctl,
-    sys_arch_prctl_get_gs, sys_getpid, sys_gettid, sys_mmap, sys_munmap, sys_write,
+    ARCH_SET_GS, FileDescriptor, MAP_ANONYMOUS, MAP_PRIVATE, O_CLOEXEC, O_RDONLY, PROT_READ,
+    PROT_WRITE, sys_arch_prctl, sys_arch_prctl_get_gs, sys_close, sys_getpid, sys_gettid,
+    sys_mmap, sys_munmap, sys_openat, sys_read, sys_write,
 };
+
+const AT_HWCAP2: u64 = 26;
+const HWCAP2_FSGSBASE: u64 = 1 << 1;
+static FSGSBASE_STATE: AtomicU8 = AtomicU8::new(0);
+
+fn detect_fsgsbase_support() -> u8 {
+    let Ok(fd) = sys_openat(
+        FileDescriptor::AT_FDCWD,
+        b"/proc/self/auxv\0",
+        O_RDONLY | O_CLOEXEC,
+        0,
+    ) else {
+        return 1;
+    };
+    let mut supported = false;
+    let mut buf = [0u8; 512];
+    let mut carry = [0u8; 16];
+    let mut carry_len = 0usize;
+    while let Ok(n) = sys_read(fd, &mut buf) {
+        if n == 0 {
+            break;
+        }
+        let mut idx = 0usize;
+        if carry_len > 0 {
+            let need = 16usize.saturating_sub(carry_len).min(n);
+            carry[carry_len..carry_len + need].copy_from_slice(&buf[..need]);
+            carry_len += need;
+            idx = need;
+            if carry_len == 16 {
+                let k = u64::from_le_bytes([
+                    carry[0], carry[1], carry[2], carry[3], carry[4], carry[5], carry[6], carry[7],
+                ]);
+                let v = u64::from_le_bytes([
+                    carry[8], carry[9], carry[10], carry[11], carry[12], carry[13], carry[14],
+                    carry[15],
+                ]);
+                if k == AT_HWCAP2 && (v & HWCAP2_FSGSBASE) != 0 {
+                    supported = true;
+                    break;
+                }
+                carry_len = 0;
+            }
+        }
+        while idx + 16 <= n {
+            let k = u64::from_le_bytes([
+                buf[idx],
+                buf[idx + 1],
+                buf[idx + 2],
+                buf[idx + 3],
+                buf[idx + 4],
+                buf[idx + 5],
+                buf[idx + 6],
+                buf[idx + 7],
+            ]);
+            let v = u64::from_le_bytes([
+                buf[idx + 8],
+                buf[idx + 9],
+                buf[idx + 10],
+                buf[idx + 11],
+                buf[idx + 12],
+                buf[idx + 13],
+                buf[idx + 14],
+                buf[idx + 15],
+            ]);
+            if k == 0 {
+                break;
+            }
+            if k == AT_HWCAP2 && (v & HWCAP2_FSGSBASE) != 0 {
+                supported = true;
+                break;
+            }
+            idx += 16;
+        }
+        if supported {
+            break;
+        }
+        if idx < n {
+            let rem = n - idx;
+            carry[..rem].copy_from_slice(&buf[idx..n]);
+            carry_len = rem;
+        }
+    }
+    let _ = sys_close(fd);
+    if supported { 2 } else { 1 }
+}
+
+#[inline]
+fn read_gs_base_fast() -> u64 {
+    let mut state = FSGSBASE_STATE.load(Ordering::Relaxed);
+    if state == 0 {
+        state = detect_fsgsbase_support();
+        FSGSBASE_STATE.store(state, Ordering::Relaxed);
+    }
+    if state == 2 {
+        let gs_base: u64;
+        // SAFETY: `AT_HWCAP2 & HWCAP2_FSGSBASE` memastikan kernel Linux mengaktifkan `CR4.FSGSBASE`
+        // sehingga `rdgsbase` mengeksekusi aman di user-space tanpa syscall dan tanpa `#UD`.
+        unsafe {
+            asm!(
+                "rdgsbase {}",
+                out(reg) gs_base,
+                options(nomem, nostack, preserves_flags),
+            );
+        }
+        gs_base
+    } else {
+        sys_arch_prctl_get_gs().unwrap_or(0)
+    }
+}
 
 const TEB_PAGE_SIZE: usize = 0x2000;
 const PEB_PAGE_SIZE: usize = 0x1000;
@@ -675,14 +785,12 @@ impl ThreadContext {
     /// # Context
     /// Operasi lock-free murni; dipakai agar `Tls*`, `Fls*`, dan `GetLastError` terisolasi per thread.
     pub unsafe fn current_thread_context() -> Option<*mut Self> {
-        let Ok(gs_base) = sys_arch_prctl_get_gs() else {
-            return None;
-        };
+        let gs_base = read_gs_base_fast();
         if gs_base == 0 {
             return None;
         }
         let teb_addr: usize;
-        // SAFETY: `ARCH_GET_GS` baru memastikan basis `GS` non-nol dan menunjuk `HostTebPage` aktif.
+        // SAFETY: `gs_base != 0` baru diverifikasi lewat `rdgsbase`/`ARCH_GET_GS` dan menunjuk `HostTebPage` aktif.
         unsafe {
             asm!(
                 "mov {}, gs:[0x30]",
@@ -701,6 +809,35 @@ impl ThreadContext {
         } else {
             Some(ctx_ptr)
         }
+    }
+
+    /// fast_current_tid - Membaca Linux TID thread aktif dari `gs:[0x48]` tanpa syscall bila TEB terpasang.
+    ///
+    /// # Returns
+    /// Thread ID 32-bit (`u32`) milik thread aktif; jatuh ke `sys_gettid()` bila `GS` belum terpasang.
+    ///
+    /// # Context
+    /// Jalur panas `EnterCriticalSection`/`LeaveCriticalSection`/`GetCurrentThreadId` bebas syscall.
+    #[inline]
+    pub fn fast_current_tid() -> u32 {
+        let gs_base = read_gs_base_fast();
+        if gs_base != 0 {
+            let tid_u64: u64;
+            // SAFETY: `gs_base != 0` menjamin `GS` menunjuk `ThreadEnvironmentBlock` valid dengan `thread_id` di `+0x48`.
+            unsafe {
+                asm!(
+                    "mov {}, gs:[0x48]",
+                    out(reg) tid_u64,
+                    options(nostack, readonly, preserves_flags),
+                );
+            }
+            if let Ok(tid) = u32::try_from(tid_u64)
+                && tid != 0
+            {
+                return tid;
+            }
+        }
+        sys_gettid()
     }
 
     /// set_control_block_ptr - Mengaitkan `ThreadControlBlock` mentah dengan konteks thread ini.
@@ -802,6 +939,11 @@ impl ThreadContext {
     pub fn install_gs(&mut self) -> Result<(), HostError> {
         let teb_addr = u64::try_from(self.teb_mapping.as_ptr().addr())
             .map_err(|_| HostError::IoError("TEB address exceeds 64-bit"))?;
+        let tid = u64::from(sys_gettid());
+        // SAFETY: `teb_mapping` dimiliki eksklusif oleh `self` dan berukuran `TEB_PAGE_SIZE`.
+        unsafe {
+            (*self.teb_mapping.cast::<ThreadEnvironmentBlock>().as_ptr()).thread_id = tid;
+        }
         sys_arch_prctl(ARCH_SET_GS, teb_addr).map_err(HostError::SyscallFailed)?;
         self.gs_installed = true;
         Ok(())
@@ -1857,5 +1999,25 @@ mod tests {
         ctx.prune_exception_dispatch_contexts_below(0x7000_1600);
         let remaining = ctx.pop_exception_dispatch_context();
         assert_eq!(remaining.map(|c| c.rsp), Some(0x7000_1700));
+    }
+
+    #[test]
+    fn thread_context_fast_current_tid_and_rdgsbase_match_os_tid() {
+        let os_tid = crate::syscall::sys_gettid();
+        // Tanpa GS terpasang, fallback `fast_current_tid` tetap mengembalikan TID OS yang benar.
+        assert_eq!(ThreadContext::fast_current_tid(), os_tid);
+
+        let Ok(mut ctx) = ThreadContext::allocate(0x1_4000_0000, 0x7FFF_1000, 0x7FFF_0000) else {
+            panic!("expected TEB/PEB allocation");
+        };
+        let self_ptr = core::ptr::from_mut(&mut ctx);
+        ctx.set_host_context_ptr(self_ptr);
+        assert_eq!(ctx.install_gs(), Ok(()));
+        assert_eq!(ctx.teb().thread_id, u64::from(os_tid));
+        assert_eq!(ThreadContext::fast_current_tid(), os_tid);
+        // SAFETY: `GS` baru dipasang pada thread tes ini.
+        assert_eq!(unsafe { ThreadContext::current_thread_context() }, Some(self_ptr));
+        ctx.clear_host_context_ptr();
+        ctx.reset_gs();
     }
 }

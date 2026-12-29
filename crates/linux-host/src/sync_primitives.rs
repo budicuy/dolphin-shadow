@@ -6,9 +6,8 @@ use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use windows_runtime::INFINITE;
 
-use crate::syscall::{
-    Errno, sys_clock_gettime_monotonic_ns, sys_futex_wait, sys_futex_wake, sys_gettid,
-};
+use crate::syscall::{Errno, sys_clock_gettime_monotonic_ns, sys_futex_wait, sys_futex_wake};
+use crate::thread_context::ThreadContext;
 
 const CS_UNLOCKED: u32 = u32::MAX;
 const CS_LOCKED_UNCONTENDED: u32 = 0;
@@ -87,8 +86,23 @@ impl<T> FutexLock<T> {
             .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
             .is_err()
         {
-            while self.state.swap(2, Ordering::Acquire) != 0 {
-                let _ = sys_futex_wait(&self.state, 2, None);
+            let mut acquired = false;
+            for _ in 0..64 {
+                if self.state.load(Ordering::Relaxed) == 0
+                    && self
+                        .state
+                        .compare_exchange_weak(0, 1, Ordering::Acquire, Ordering::Relaxed)
+                        .is_ok()
+                {
+                    acquired = true;
+                    break;
+                }
+                core::hint::spin_loop();
+            }
+            if !acquired {
+                while self.state.swap(2, Ordering::Acquire) != 0 {
+                    let _ = sys_futex_wait(&self.state, 2, None);
+                }
             }
         }
         FutexLockGuard { lock: self }
@@ -172,7 +186,7 @@ impl CriticalSectionLayout {
         if ptr.is_null() {
             return;
         }
-        let tid = u64::from(sys_gettid());
+        let tid = u64::from(ThreadContext::fast_current_tid());
         // SAFETY: Kontrak fungsi menjamin `ptr` menunjuk `CRITICAL_SECTION` aktif; shared ref mencegah UB aliasing.
         let cs = unsafe { &*ptr };
         if cs.owning_thread.load(Ordering::Relaxed) == tid {
@@ -190,8 +204,28 @@ impl CriticalSectionLayout {
             )
             .is_err()
         {
-            while cs.lock_count.swap(CS_LOCKED_CONTENDED, Ordering::Acquire) != CS_UNLOCKED {
-                let _ = sys_futex_wait(&cs.lock_count, CS_LOCKED_CONTENDED, None);
+            let mut acquired = false;
+            for _ in 0..64 {
+                if cs.lock_count.load(Ordering::Relaxed) == CS_UNLOCKED
+                    && cs
+                        .lock_count
+                        .compare_exchange_weak(
+                            CS_UNLOCKED,
+                            CS_LOCKED_UNCONTENDED,
+                            Ordering::Acquire,
+                            Ordering::Relaxed,
+                        )
+                        .is_ok()
+                {
+                    acquired = true;
+                    break;
+                }
+                core::hint::spin_loop();
+            }
+            if !acquired {
+                while cs.lock_count.swap(CS_LOCKED_CONTENDED, Ordering::Acquire) != CS_UNLOCKED {
+                    let _ = sys_futex_wait(&cs.lock_count, CS_LOCKED_CONTENDED, None);
+                }
             }
         }
         cs.owning_thread.store(tid, Ordering::Relaxed);
@@ -212,7 +246,7 @@ impl CriticalSectionLayout {
         if ptr.is_null() {
             return false;
         }
-        let tid = u64::from(sys_gettid());
+        let tid = u64::from(ThreadContext::fast_current_tid());
         // SAFETY: Kontrak fungsi menjamin `ptr` menunjuk `CRITICAL_SECTION` aktif.
         let cs = unsafe { &*ptr };
         if cs.owning_thread.load(Ordering::Relaxed) == tid {
@@ -252,7 +286,7 @@ impl CriticalSectionLayout {
         if ptr.is_null() {
             return;
         }
-        let tid = u64::from(sys_gettid());
+        let tid = u64::from(ThreadContext::fast_current_tid());
         // SAFETY: Kontrak fungsi menjamin `ptr` menunjuk `CRITICAL_SECTION` aktif; shared ref mencegah UB aliasing.
         let cs = unsafe { &*ptr };
         if cs.owning_thread.load(Ordering::Relaxed) != tid {
