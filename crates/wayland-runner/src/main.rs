@@ -7,12 +7,14 @@ mod ffi;
 mod gdi32_api;
 mod gdi32_wave5b;
 mod gdi_bitmap;
+mod hid_api;
 mod input_hub;
 mod ipc_peer_server;
 mod net_crypto_hooks;
 mod ole_com_api;
 mod pipewire_audio;
 mod posix_spawner;
+mod setupapi_hid_api;
 mod user32_api;
 mod user32_wave5b;
 mod vulkan_bridge;
@@ -544,6 +546,16 @@ fn run_cli() -> Result<i32, String> {
                     name: "dinput8.dll",
                     handle: dinput8_api::BUILTIN_DINPUT8_HANDLE,
                     resolver: dinput8_api::resolve_dinput8_symbol,
+                },
+                BuiltinRegistration {
+                    name: "hid.dll",
+                    handle: hid_api::BUILTIN_HID_HANDLE,
+                    resolver: hid_api::resolve_hid_symbol,
+                },
+                BuiltinRegistration {
+                    name: "setupapi.dll",
+                    handle: setupapi_hid_api::BUILTIN_SETUPAPI_HANDLE,
+                    resolver: setupapi_hid_api::resolve_setupapi_symbol,
                 },
             ];
             let inherited_ntsync_fd = std::env::var("WIN64_NTSYNC_DEVICE_FD")
