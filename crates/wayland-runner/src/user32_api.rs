@@ -454,6 +454,8 @@ struct User32State {
     thread_queues: Vec<(u32, MessageQueue)>,
     timers: Vec<Win32Timer>,
     next_timer_id: u64,
+    dev_notifications: Vec<(u64, u64, [u8; 16], bool)>,
+    next_dev_notif_handle: u64,
 }
 
 impl User32State {
@@ -485,6 +487,8 @@ impl User32State {
             thread_queues: Vec::new(),
             timers: Vec::new(),
             next_timer_id: 1,
+            dev_notifications: Vec::new(),
+            next_dev_notif_handle: 0x5D4E_0000_0000_0001,
         }
     }
 
@@ -974,6 +978,7 @@ extern "win64" fn user32_def_window_proc_w(
 extern "win64" fn user32_destroy_window(hwnd: u64) -> i32 {
     let mut guard = state_lock().lock().unwrap_or_else(|e| e.into_inner());
     release_pointer_lock_for_hwnd(&mut guard, hwnd);
+    guard.dev_notifications.retain(|&(_, h, _, _)| h != hwnd);
     let Some(native_id) = guard.registry.destroy_window(WindowHandle(hwnd)) else {
         linux_host::trace_named_call("user32.dll", "DestroyWindow", 0);
         return 0;
@@ -2945,6 +2950,152 @@ fn apply_wayland_event_to_state(state: &mut User32State, target_hwnd: u64, ev: W
     }
 }
 
+const WM_DEVICECHANGE: u32 = 0x0219;
+const WM_INPUT_DEVICE_CHANGE: u32 = 0x00FE;
+const DBT_DEVNODES_CHANGED: u64 = 0x0007;
+const DBT_DEVICEARRIVAL: u64 = 0x8000;
+const DBT_DEVICEREMOVECOMPLETE: u64 = 0x8004;
+const DBT_DEVTYP_DEVICEINTERFACE: u32 = 0x0000_0005;
+const DEVICE_NOTIFY_ALL_INTERFACE_CLASSES: u32 = 0x0000_0004;
+const GIDC_ARRIVAL: u64 = 1;
+const GIDC_REMOVAL: u64 = 2;
+
+/// DevBroadcastDeviceInterfaceWLayout - Representasi ABI `DEV_BROADCAST_DEVICEINTERFACE_W` (284 byte).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DevBroadcastDeviceInterfaceWLayout {
+    dbcc_size: u32,
+    dbcc_devicetype: u32,
+    dbcc_reserved: u32,
+    dbcc_classguid: [u8; 16],
+    dbcc_name: [u16; 128],
+}
+
+const _: () = assert!(core::mem::size_of::<DevBroadcastDeviceInterfaceWLayout>() == 284);
+const _: () = assert!(core::mem::offset_of!(DevBroadcastDeviceInterfaceWLayout, dbcc_classguid) == 12);
+const _: () = assert!(core::mem::offset_of!(DevBroadcastDeviceInterfaceWLayout, dbcc_name) == 28);
+
+static DEV_BROADCAST_SLOTS: OnceLock<
+    [DevBroadcastDeviceInterfaceWLayout; windows_runtime::hid_gamepad::MAX_GAMEPAD_SLOTS],
+> = OnceLock::new();
+
+fn static_dev_broadcast_ptr(slot: usize) -> i64 {
+    let table = DEV_BROADCAST_SLOTS.get_or_init(|| {
+        core::array::from_fn(|idx| {
+            let mut path_buf = [0u8; 128];
+            let n = windows_runtime::hid_gamepad::format_hid_device_path(idx, &mut path_buf);
+            let s = core::str::from_utf8(&path_buf[..n]).unwrap_or("");
+            let mut dbcc_name = [0u16; 128];
+            for (i, unit) in s.encode_utf16().take(127).enumerate() {
+                dbcc_name[i] = unit;
+            }
+            DevBroadcastDeviceInterfaceWLayout {
+                dbcc_size: 284,
+                dbcc_devicetype: DBT_DEVTYP_DEVICEINTERFACE,
+                dbcc_reserved: 0,
+                dbcc_classguid: windows_runtime::hid_gamepad::GUID_DEVINTERFACE_HID,
+                dbcc_name,
+            }
+        })
+    });
+    let idx = slot.min(windows_runtime::hid_gamepad::MAX_GAMEPAD_SLOTS - 1);
+    let addr = core::ptr::from_ref(&table[idx]).addr();
+    i64::try_from(addr).unwrap_or(0)
+}
+
+fn dispatch_gamepad_hotplug_messages(
+    state: &mut User32State,
+    target_hwnd: u64,
+    hotplug: &[(usize, bool)],
+) {
+    let time = state.last_msg_time;
+    let pt = state.last_msg_pos;
+    let hid_guid = windows_runtime::hid_gamepad::GUID_DEVINTERFACE_HID;
+    for &(slot, connected) in hotplug {
+        let w_arrival = if connected {
+            DBT_DEVICEARRIVAL
+        } else {
+            DBT_DEVICEREMOVECOMPLETE
+        };
+        let l_param = static_dev_broadcast_ptr(slot);
+        let mut notified_any = false;
+        let targets: Vec<u64> = state
+            .dev_notifications
+            .iter()
+            .filter(|&&(_, hwnd, guid, all)| hwnd != 0 && (all || guid == hid_guid))
+            .map(|&(_, hwnd, _, _)| hwnd)
+            .collect();
+        for hwnd in targets {
+            notified_any = true;
+            state.push_msg_for_hwnd(
+                hwnd,
+                MsgLayout {
+                    hwnd,
+                    message: WM_DEVICECHANGE,
+                    padding0: 0,
+                    w_param: w_arrival,
+                    l_param,
+                    time,
+                    pt,
+                    padding1: 0,
+                },
+            );
+            state.push_msg_for_hwnd(
+                hwnd,
+                MsgLayout {
+                    hwnd,
+                    message: WM_DEVICECHANGE,
+                    padding0: 0,
+                    w_param: DBT_DEVNODES_CHANGED,
+                    l_param: 0,
+                    time,
+                    pt,
+                    padding1: 0,
+                },
+            );
+        }
+        if !notified_any && target_hwnd != 0 {
+            state.push_msg_for_hwnd(
+                target_hwnd,
+                MsgLayout {
+                    hwnd: target_hwnd,
+                    message: WM_DEVICECHANGE,
+                    padding0: 0,
+                    w_param: DBT_DEVNODES_CHANGED,
+                    l_param: 0,
+                    time,
+                    pt,
+                    padding1: 0,
+                },
+            );
+        }
+        if state.hub.hid_reg.wants_devnotify() {
+            let ri_hwnd = if state.hub.hid_target_hwnd != 0 {
+                state.hub.hid_target_hwnd
+            } else {
+                target_hwnd
+            };
+            if ri_hwnd != 0 {
+                let h_device = crate::input_hub::RAW_DEVICE_HID_HANDLE_BASE
+                    .saturating_add(u64::try_from(slot).unwrap_or(0));
+                state.push_msg_for_hwnd(
+                    ri_hwnd,
+                    MsgLayout {
+                        hwnd: ri_hwnd,
+                        message: WM_INPUT_DEVICE_CHANGE,
+                        padding0: 0,
+                        w_param: if connected { GIDC_ARRIVAL } else { GIDC_REMOVAL },
+                        l_param: i64::try_from(h_device).unwrap_or(0),
+                        time,
+                        pt,
+                        padding1: 0,
+                    },
+                );
+            }
+        }
+    }
+}
+
 fn pump_wayland_into_state(state: &mut User32State) {
     let events = match state.wayland.as_mut() {
         Some(conn) => conn.pump_events(0),
@@ -2957,11 +3108,25 @@ fn pump_wayland_into_state(state: &mut User32State) {
         }
         apply_wayland_event_to_state(state, target_hwnd, ev);
     }
-    if state.hub.hid_reg.is_registered()
-        && let Ok(mut ev_hub) = crate::evdev_hub::global_evdev_hub().lock()
+    let wants_hid_packets = state.hub.hid_reg.is_registered();
+    let (hotplug, hid_reports) = if let Ok(mut ev_hub) = crate::evdev_hub::global_evdev_hub().lock()
     {
+        let hp = ev_hub.drain_hotplug_events();
+        let reports = if wants_hid_packets {
+            ev_hub.drain_hid_events()
+        } else {
+            Vec::new()
+        };
+        (hp, reports)
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    if !hotplug.is_empty() {
+        dispatch_gamepad_hotplug_messages(state, target_hwnd, &hotplug);
+    }
+    if !hid_reports.is_empty() {
         let time_ms = state.last_msg_time;
-        for (slot, report) in ev_hub.drain_hid_events() {
+        for (slot, report) in hid_reports {
             let h_device = crate::input_hub::RAW_DEVICE_HID_HANDLE_BASE
                 .saturating_add(u64::try_from(slot).unwrap_or(0));
             push_raw_packet(
@@ -4336,15 +4501,49 @@ extern "win64" fn u32_message_box_w(
     1 // IDOK
 }
 
+extern "win64" fn user32_register_device_notification_w(
+    recipient: u64,
+    notification_filter: *const u8,
+    flags: u32,
+) -> u64 {
+    let all_classes = (flags & DEVICE_NOTIFY_ALL_INTERFACE_CLASSES) != 0;
+    let mut guid = windows_runtime::hid_gamepad::GUID_DEVINTERFACE_HID;
+    if !notification_filter.is_null() {
+        // SAFETY: Header `DEV_BROADCAST_HDR` minimal 12 byte; bila `dbch_devicetype == 5`, GUID di offset `+12` (total 28 byte).
+        let dev_type = unsafe { notification_filter.add(4).cast::<u32>().read_unaligned() };
+        if dev_type == DBT_DEVTYP_DEVICEINTERFACE {
+            // SAFETY: `DEV_BROADCAST_DEVICEINTERFACE_W` menjamin GUID 16 byte pada offset `+12`.
+            guid = unsafe {
+                notification_filter
+                    .add(12)
+                    .cast::<[u8; 16]>()
+                    .read_unaligned()
+            };
+        }
+    }
+    let mut guard = state_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let handle = guard.next_dev_notif_handle;
+    guard.next_dev_notif_handle = guard.next_dev_notif_handle.saturating_add(1);
+    guard
+        .dev_notifications
+        .push((handle, recipient, guid, all_classes));
+    handle
+}
+
+extern "win64" fn user32_unregister_device_notification(handle: u64) -> i32 {
+    let mut guard = state_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let before = guard.dev_notifications.len();
+    guard.dev_notifications.retain(|&(h, _, _, _)| h != handle);
+    i32::from(guard.dev_notifications.len() < before)
+}
+
 define_traced_stub!(u32_stub_load_image_w, "user32.dll", "LoadImageW", StubReturnKind::Zero);
-define_traced_stub!(u32_stub_reg_dev_notif, "user32.dll", "RegisterDeviceNotificationW", StubReturnKind::One);
 define_traced_stub!(u32_stub_reg_pwr_notif, "user32.dll", "RegisterPowerSettingNotification", StubReturnKind::One);
 define_traced_stub!(u32_stub_send_dlg_msg, "user32.dll", "SendDlgItemMessageW", StubReturnKind::Zero);
 define_traced_stub!(u32_stub_set_dlg_text_a, "user32.dll", "SetDlgItemTextA", StubReturnKind::One);
 define_traced_stub!(u32_stub_set_dlg_text_w, "user32.dll", "SetDlgItemTextW", StubReturnKind::One);
 define_traced_stub!(u32_stub_set_win_hook, "user32.dll", "SetWindowsHookExW", StubReturnKind::Zero);
 define_traced_stub!(u32_stub_unhook_win_hook, "user32.dll", "UnhookWindowsHookEx", StubReturnKind::One);
-define_traced_stub!(u32_stub_unreg_dev_notif, "user32.dll", "UnregisterDeviceNotification", StubReturnKind::One);
 define_traced_stub!(u32_stub_unreg_pwr_notif, "user32.dll", "UnregisterPowerSettingNotification", StubReturnKind::One);
 
 extern "win64" fn user32_create_window_ex_a(
@@ -4758,7 +4957,7 @@ fn resolve_user32_wave3b(name: &str) -> Option<usize> {
         "PostQuitMessage" => (user32_post_quit_message as *const ()).addr(),
         "PtInRect" => (user32_pt_in_rect as *const ()).addr(),
         "RegisterClassW" => (user32_register_class_w as *const ()).addr(),
-        "RegisterDeviceNotificationW" => (u32_stub_reg_dev_notif as *const ()).addr(),
+        "RegisterDeviceNotificationW" => (user32_register_device_notification_w as *const ()).addr(),
         "RegisterPowerSettingNotification" => (u32_stub_reg_pwr_notif as *const ()).addr(),
         "RegisterWindowMessageA" => (user32_register_window_message_a as *const ()).addr(),
         "ReleaseCapture" => (user32_release_capture as *const ()).addr(),
@@ -4787,7 +4986,7 @@ fn resolve_user32_wave3b(name: &str) -> Option<usize> {
         "TranslateMessage" => (user32_translate_message as *const ()).addr(),
         "UnhookWindowsHookEx" => (u32_stub_unhook_win_hook as *const ()).addr(),
         "UnregisterClassW" => (user32_unregister_class_w as *const ()).addr(),
-        "UnregisterDeviceNotification" => (u32_stub_unreg_dev_notif as *const ()).addr(),
+        "UnregisterDeviceNotification" => (user32_unregister_device_notification as *const ()).addr(),
         "UnregisterPowerSettingNotification" => (u32_stub_unreg_pwr_notif as *const ()).addr(),
         "UpdateWindow" => (user32_update_window as *const ()).addr(),
         "ValidateRect" => (user32_validate_rect as *const ()).addr(),
@@ -7501,5 +7700,36 @@ mod tests {
         assert_eq!(user32_get_system_metrics(14), 32); // SM_CYCURSOR
         assert_eq!(user32_get_system_metrics(49), 16); // SM_CXSMICON
         assert_eq!(user32_get_system_metrics(50), 16); // SM_CYSMICON
+    }
+
+    #[test]
+    fn user32_register_device_notification_dispatches_wm_devicechange_for_hid_hotplug() {
+        let mut st = User32State::new_for_test();
+        let hwnd = 0x5151u64;
+        let filter = DevBroadcastDeviceInterfaceWLayout {
+            dbcc_size: 284,
+            dbcc_devicetype: DBT_DEVTYP_DEVICEINTERFACE,
+            dbcc_reserved: 0,
+            dbcc_classguid: windows_runtime::hid_gamepad::GUID_DEVINTERFACE_HID,
+            dbcc_name: [0; 128],
+        };
+        st.dev_notifications
+            .push((0x999, hwnd, filter.dbcc_classguid, false));
+        let ri = [RawInputDeviceLayout {
+            us_usage_page: 1,
+            us_usage: 5,
+            dw_flags: windows_runtime::input_fabric::RawInputRegFlags::RIDEV_DEVNOTIFY,
+            hwnd_target: hwnd,
+        }];
+        assert_eq!(st.hub.register_raw_devices(&ri), 1);
+        dispatch_gamepad_hotplug_messages(&mut st, hwnd, &[(0, true)]);
+
+        let m1 = st.msg_queue.peek(0, 0, 0, 1);
+        let m2 = st.msg_queue.peek(0, 0, 0, 1);
+        let m3 = st.msg_queue.peek(0, 0, 0, 1);
+        assert_eq!(m1.map(|m| (m.message, m.w_param)), Some((WM_DEVICECHANGE, DBT_DEVICEARRIVAL)));
+        assert_ne!(m1.map(|m| m.l_param), Some(0));
+        assert_eq!(m2.map(|m| (m.message, m.w_param)), Some((WM_DEVICECHANGE, DBT_DEVNODES_CHANGED)));
+        assert_eq!(m3.map(|m| (m.message, m.w_param)), Some((WM_INPUT_DEVICE_CHANGE, GIDC_ARRIVAL)));
     }
 }

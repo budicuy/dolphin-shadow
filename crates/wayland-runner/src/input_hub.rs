@@ -578,6 +578,10 @@ impl InputHub {
                     self.hid_reg.apply_flags(dev.dw_flags);
                     self.hid_target_hwnd = next_target;
                 }
+                0 if (dev.dw_flags & RawInputRegFlags::RIDEV_PAGEONLY) != 0 => {
+                    self.hid_reg.apply_flags(dev.dw_flags);
+                    self.hid_target_hwnd = next_target;
+                }
                 _ => {}
             }
         }

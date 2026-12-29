@@ -631,6 +631,7 @@ pub struct EvdevHub {
     slots: [Option<EvdevDevice>; MAX_GAMEPAD_SLOTS],
     hid_handles: [OpenHidHandle; MAX_HID_OPEN_HANDLES],
     next_hid_handle: u64,
+    hotplug_events: Vec<(usize, bool)>,
 }
 
 impl EvdevHub {
@@ -672,6 +673,7 @@ impl EvdevHub {
             slots: [None, None, None, None, None, None, None, None],
             hid_handles: [const { OpenHidHandle::empty() }; MAX_HID_OPEN_HANDLES],
             next_hid_handle: HID_HANDLE_BASE,
+            hotplug_events: Vec::new(),
         }
     }
 
@@ -692,7 +694,7 @@ impl EvdevHub {
         saw_event
     }
 
-    fn scan_directory(&mut self) {
+    fn scan_directory(&mut self, emit_hotplug: bool) {
         let Ok(entries) = fs::read_dir(&self.watch_dir) else {
             return;
         };
@@ -717,6 +719,9 @@ impl EvdevHub {
             };
             if let Some(dev) = EvdevDevice::try_open(&path, empty_idx) {
                 self.slots[empty_idx] = Some(dev);
+                if emit_hotplug {
+                    self.hotplug_events.push((empty_idx, true));
+                }
             }
         }
     }
@@ -724,19 +729,27 @@ impl EvdevHub {
     /// poll_all - Menguras fd `evdev` aktif terlebih dahulu lalu rescan `inotify` bila ada perubahan/disconnect.
     pub fn poll_all(&mut self) {
         let mut disconnected_any = false;
-        for slot in &mut self.slots {
+        for (idx, slot) in self.slots.iter_mut().enumerate() {
             if let Some(dev) = slot.as_mut()
                 && let Err(errno) = dev.drain_events()
                 && disconnect_evdev_slot(slot, errno)
             {
+                self.hotplug_events.push((idx, false));
                 disconnected_any = true;
             }
         }
-        let need_scan = !self.initial_scan_done || self.drain_inotify() || disconnected_any;
+        let is_initial = !self.initial_scan_done;
+        let need_scan = is_initial || self.drain_inotify() || disconnected_any;
         if need_scan {
             self.initial_scan_done = true;
-            self.scan_directory();
+            self.scan_directory(!is_initial);
         }
+    }
+
+    /// drain_hotplug_events - Melakukan `poll_all` lalu menguras transisi `(slot, connected)`.
+    pub fn drain_hotplug_events(&mut self) -> Vec<(usize, bool)> {
+        self.poll_all();
+        core::mem::take(&mut self.hotplug_events)
     }
 
     /// snapshot_slot - Mengembalikan salinan `CanonicalGamepadState` untuk `slot` bila terhubung.
@@ -770,6 +783,7 @@ impl EvdevHub {
         if let Err(errno) = dev.set_rumble(left, right)
             && disconnect_evdev_slot(&mut self.slots[slot], errno)
         {
+            self.hotplug_events.push((slot, false));
             return Err(1167);
         }
         Ok(())
@@ -967,6 +981,7 @@ impl HidDeviceHook for EvdevHidHook {
                             .is_some_and(|d| d.dev_gen == dev_gen)
                         {
                             disconnect_evdev_slot(&mut hub.slots[slot], ERRNO_ENODEV);
+                            hub.hotplug_events.push((slot, false));
                         }
                         return HidReadOutcome::Disconnected;
                     }
@@ -1135,6 +1150,21 @@ mod tests {
         let h2 = hub.allocate_next_hid_handle();
         assert_eq!(h1, Some(HID_HANDLE_END));
         assert_eq!(h2, Some(HID_HANDLE_BASE));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn evdev_hub_tracks_hotplug_events_and_clears_on_drain() {
+        let dir = std::env::temp_dir().join(format!("evdev-hub-hp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let Ok(()) = std::fs::create_dir_all(&dir) else {
+            panic!("create temp dir failed");
+        };
+        let mut hub = EvdevHub::new_for_dir(&dir);
+        hub.hotplug_events.push((0, true));
+        hub.hotplug_events.push((0, false));
+        assert_eq!(hub.drain_hotplug_events(), vec![(0, true), (0, false)]);
+        assert!(hub.drain_hotplug_events().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

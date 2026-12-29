@@ -220,10 +220,19 @@ pub struct RawInputRegFlags {
 impl RawInputRegFlags {
     /// Flag pencabutan pendaftaran perangkat (`RIDEV_REMOVE`).
     pub const RIDEV_REMOVE: u32 = 0x0000_0001;
+    /// Flag penerimaan semua usage dalam satu usage page (`RIDEV_PAGEONLY`).
+    pub const RIDEV_PAGEONLY: u32 = 0x0000_0020;
     /// Flag penekanan pesan legacy `WM_*` (`RIDEV_NOLEGACY`).
     pub const RIDEV_NOLEGACY: u32 = 0x0000_0030;
     /// Flag penerimaan `WM_INPUT` saat jendela tidak fokus (`RIDEV_INPUTSINK`).
     pub const RIDEV_INPUTSINK: u32 = 0x0000_0100;
+    /// Flag penerimaan `WM_INPUT_DEVICE_CHANGE` saat perangkat tiba/dicabut (`RIDEV_DEVNOTIFY`).
+    pub const RIDEV_DEVNOTIFY: u32 = 0x0000_2000;
+
+    /// wants_devnotify - `true` bila `RIDEV_DEVNOTIFY` aktif pada perangkat terdaftar.
+    pub const fn wants_devnotify(&self) -> bool {
+        self.registered && (self.dw_flags & Self::RIDEV_DEVNOTIFY) != 0
+    }
 
     /// apply_flags - Menerapkan `dw_flags` dari `RegisterRawInputDevices`.
     pub fn apply_flags(&mut self, dw_flags: u32) {
