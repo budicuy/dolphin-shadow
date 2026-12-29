@@ -20,7 +20,10 @@ use windows_runtime::window_types::{
 };
 use windows_runtime::Win32Error;
 
-use crate::wayland_client::{WaylandConnection, WaylandInputEvent, WaylandWindowHandle};
+use crate::wayland_client::{
+    FractionalScale120, WaylandConnection, WaylandInputEvent, WaylandWindowHandle,
+    logical_coord_to_physical,
+};
 
 /// Handle sintetis modul builtin `user32.dll`.
 pub const BUILTIN_USER32_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0006);
@@ -1501,6 +1504,37 @@ fn release_pointer_lock_for_hwnd(state: &mut User32State, hwnd: u64) {
     }
 }
 
+/// primary_output_dimensions - Mengembalikan resolusi fisik monitor utama dari Wayland (fallback `1920x1080`).
+pub(crate) fn primary_output_dimensions() -> (i32, i32) {
+    let guard = state_lock().lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .wayland
+        .as_ref()
+        .map_or((1920, 1080), WaylandConnection::output_dimensions)
+}
+
+fn map_logical_pointer_to_client(
+    x: f64,
+    y: f64,
+    scale: FractionalScale120,
+    client_w: i32,
+    client_h: i32,
+) -> PointLayout {
+    let max_x = client_w.max(1).saturating_sub(1);
+    let max_y = client_h.max(1).saturating_sub(1);
+    PointLayout {
+        x: logical_coord_to_physical(x, scale).clamp(0, max_x),
+        y: logical_coord_to_physical(y, scale).clamp(0, max_y),
+    }
+}
+
+fn pack_point_lparam(pt: PointLayout) -> i64 {
+    i64::from(
+        (u32::from_ne_bytes(pt.y.to_ne_bytes()) & 0xFFFF) << 16
+            | (u32::from_ne_bytes(pt.x.to_ne_bytes()) & 0xFFFF),
+    )
+}
+
 fn apply_wayland_event_to_state(state: &mut User32State, target_hwnd: u64, ev: WaylandInputEvent) {
     match ev {
         WaylandInputEvent::Key {
@@ -1537,14 +1571,31 @@ fn apply_wayland_event_to_state(state: &mut User32State, target_hwnd: u64, ev: W
             }
         }
         WaylandInputEvent::PointerMotion { x, y, time_ms } => {
-            let xi = x as i32;
-            let yi = y as i32;
-            state.cursor_pos = PointLayout { x: xi, y: yi };
+            let scale = state
+                .windows
+                .iter()
+                .find(|(h, _)| *h == target_hwnd)
+                .map_or(FractionalScale120::UNITY, |(_, win)| win.scale_120());
+            let (client_w, client_h) = state
+                .registry
+                .get(WindowHandle(target_hwnd))
+                .map(|r| {
+                    (
+                        r.client_rect.right.saturating_sub(r.client_rect.left),
+                        r.client_rect.bottom.saturating_sub(r.client_rect.top),
+                    )
+                })
+                .filter(|(w, h)| *w > 0 && *h > 0)
+                .unwrap_or_else(|| {
+                    state
+                        .wayland
+                        .as_ref()
+                        .map_or((1920, 1080), WaylandConnection::output_dimensions)
+                });
+            let pt = map_logical_pointer_to_client(x, y, scale, client_w, client_h);
+            state.cursor_pos = pt;
             state.last_msg_time = time_ms;
-            let l_param = i64::from(
-                (u32::from_ne_bytes(yi.to_ne_bytes()) & 0xFFFF) << 16
-                    | (u32::from_ne_bytes(xi.to_ne_bytes()) & 0xFFFF),
-            );
+            let l_param = pack_point_lparam(pt);
             state.msg_queue.push(MsgLayout {
                 hwnd: target_hwnd,
                 message: WM_MOUSEMOVE,
@@ -1574,7 +1625,7 @@ fn apply_wayland_event_to_state(state: &mut User32State, target_hwnd: u64, ev: W
                 message: msg_id,
                 padding0: 0,
                 w_param: 0,
-                l_param: 0,
+                l_param: pack_point_lparam(state.cursor_pos),
                 time: time_ms,
                 pt: state.cursor_pos,
                 padding1: 0,
@@ -1813,10 +1864,11 @@ extern "win64" fn user32_set_window_long_a(hwnd: u64, index: i32, value: u32) ->
         .unwrap_or(0)
 }
 extern "win64" fn user32_get_system_metrics(index: i32) -> i32 {
+    let (w, h) = primary_output_dimensions();
     match index {
-        0 | 78 => 1920,  // SM_CXSCREEN / SM_CXVIRTUALSCREEN
-        1 | 79 => 1080,  // SM_CYSCREEN / SM_CYVIRTUALSCREEN
-        80 => 1,         // SM_CMONITORS
+        0 | 78 => w, // SM_CXSCREEN / SM_CXVIRTUALSCREEN
+        1 | 79 => h, // SM_CYSCREEN / SM_CYVIRTUALSCREEN
+        80 => 1,     // SM_CMONITORS
         _ => 0,
     }
 }
@@ -3536,5 +3588,42 @@ mod tests {
         assert!(SIZE_EVENTS.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
 
         assert_eq!(user32_destroy_window(hwnd), 1);
+    }
+
+    #[test]
+    fn user32_pointer_motion_and_buttons_scale_logical_coords_and_pack_lparam() {
+        let scale_125 = crate::wayland_client::FractionalScale120::from_raw_or_unity(150);
+        // Tengah layar logis 1536x864 @ 1.25x -> tepat tengah fisik 1920x1080 = (960, 540).
+        let mid = map_logical_pointer_to_client(768.0, 432.0, scale_125, 1920, 1080);
+        assert_eq!(mid, PointLayout { x: 960, y: 540 });
+        // Koordinat negatif dan melewati batas tepi harus di-clamp ke [0, w-1] x [0, h-1].
+        let neg = map_logical_pointer_to_client(-10.0, -5.0, scale_125, 1920, 1080);
+        assert_eq!(neg, PointLayout { x: 0, y: 0 });
+        let over = map_logical_pointer_to_client(1600.0, 900.0, scale_125, 1920, 1080);
+        assert_eq!(over, PointLayout { x: 1919, y: 1079 });
+
+        // `WM_LBUTTONDOWN` wajib membawa `l_param = (y << 16) | x` sesuai `cursor_pos`.
+        let mut state = User32State::new_empty();
+        state.cursor_pos = PointLayout { x: 960, y: 540 };
+        apply_wayland_event_to_state(
+            &mut state,
+            0x10010,
+            WaylandInputEvent::PointerButton {
+                button: 0x110,
+                pressed: true,
+                time_ms: 42,
+            },
+        );
+        let Some(msg) = state.msg_queue.peek(0, 0, 0, 1) else {
+            panic!("expected WM_LBUTTONDOWN message");
+        };
+        assert_eq!(msg.message, WM_LBUTTONDOWN);
+        assert_eq!(msg.l_param, (540i64 << 16) | 960i64);
+
+        // `primary_output_dimensions` mengembalikan dimensi positif dan konsisten dengan `GetSystemMetrics`.
+        let (w, h) = primary_output_dimensions();
+        assert!(w > 0 && h > 0);
+        assert_eq!(user32_get_system_metrics(0), w);
+        assert_eq!(user32_get_system_metrics(1), h);
     }
 }

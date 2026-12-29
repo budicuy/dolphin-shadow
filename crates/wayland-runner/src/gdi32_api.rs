@@ -170,16 +170,15 @@ extern "win64" fn gdi32_select_object(_hdc: u64, obj: u64) -> u64 {
     obj
 }
 extern "win64" fn gdi32_get_device_caps(_hdc: u64, index: i32) -> i32 {
+    let (w, h) = crate::user32_api::primary_output_dimensions();
     match index {
-        8 => 1920,   // HORZRES
-        10 => 1080,  // VERTRES
-        12 => 32,    // BITSPIXEL
-        14 => 1,     // PLANES
-        88 => 96,    // LOGPIXELSX
-        90 => 96,    // LOGPIXELSY
-        116 => 60,   // VREFRESH
-        117 => 1080, // DESKTOPVERTRES
-        118 => 1920, // DESKTOPHORZRES
+        8 | 118 => w,  // HORZRES / DESKTOPHORZRES
+        10 | 117 => h, // VERTRES / DESKTOPVERTRES
+        12 => 32,      // BITSPIXEL
+        14 => 1,       // PLANES
+        88 => 96,      // LOGPIXELSX
+        90 => 96,      // LOGPIXELSY
+        116 => 60,     // VREFRESH
         _ => 0,
     }
 }
