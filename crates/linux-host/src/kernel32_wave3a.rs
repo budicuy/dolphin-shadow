@@ -485,7 +485,7 @@ pub(crate) extern "win64" fn k32_init_once_begin_initialize(
     init_once: *mut u64,
     _flags: u32,
     pending_out: *mut i32,
-    _context_out: *mut *mut u8,
+    context_out: *mut *mut u8,
 ) -> i32 {
     if init_once.is_null() || pending_out.is_null() {
         set_current_last_error(ERROR_INVALID_PARAMETER);
@@ -496,6 +496,11 @@ pub(crate) extern "win64" fn k32_init_once_begin_initialize(
     loop {
         let cur = state.load(Ordering::Acquire);
         if (cur & 3) == 2 {
+            if !context_out.is_null() {
+                let ctx_addr = usize::try_from(cur & !3u64).unwrap_or(0);
+                // SAFETY: `context_out` non-null writable; pointer disimpan saat `InitOnceComplete`.
+                unsafe { context_out.write(core::ptr::with_exposed_provenance_mut(ctx_addr)) };
+            }
             // SAFETY: `pending_out` valid.
             unsafe { pending_out.write(0) };
             return 1;
@@ -519,7 +524,7 @@ pub(crate) extern "win64" fn k32_init_once_begin_initialize(
 pub(crate) extern "win64" fn k32_init_once_complete(
     init_once: *mut u64,
     flags: u32,
-    _context: *mut u8,
+    context: *mut u8,
 ) -> i32 {
     if init_once.is_null() {
         return 0;
@@ -529,7 +534,8 @@ pub(crate) extern "win64" fn k32_init_once_complete(
     if (flags & 1) != 0 {
         state.store(0, Ordering::Release);
     } else {
-        state.store(2, Ordering::Release);
+        let ctx_bits = u64::try_from(context.addr()).unwrap_or(0) & !3u64;
+        state.store(ctx_bits | 2, Ordering::Release);
     }
     1
 }

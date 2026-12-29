@@ -1616,6 +1616,11 @@ extern "win64" fn wh_crack_url(
             &mut comp.dw_extra_info_length,
         )
     }) {
+        if err == ERROR_INSUFFICIENT_BUFFER {
+            // Tulis balik panjang yang dibutuhkan (`dw*Length`) agar pemanggil dapat mengalokasikan buffer cukup.
+            // SAFETY: `components_ptr` valid dan writable 104 byte.
+            unsafe { components_ptr.write_unaligned(comp) };
+        }
         set_last_error_code(err);
         return 0;
     }
@@ -1922,6 +1927,19 @@ mod tests {
         let mut bad_uc = [0u8; 104];
         bad_uc[0..4].copy_from_slice(&64u32.to_le_bytes());
         assert_eq!(crack(url.as_ptr(), 0, 0, bad_uc.as_mut_ptr()), 0);
+        // Copy mode with too-small buffer writes back required length (15 + 1 = 16).
+        let mut tiny_host = [0u16; 4];
+        let mut uc_tiny = [0u8; 104];
+        uc_tiny[0..4].copy_from_slice(&104u32.to_le_bytes());
+        uc_tiny[24..32].copy_from_slice(
+            &u64::try_from(tiny_host.as_mut_ptr().addr())
+                .unwrap_or(0)
+                .to_le_bytes(),
+        );
+        uc_tiny[32..36].copy_from_slice(&4u32.to_le_bytes());
+        assert_eq!(crack(url.as_ptr(), 0, 0, uc_tiny.as_mut_ptr()), 0);
+        let required_len = u32::from_le_bytes([uc_tiny[32], uc_tiny[33], uc_tiny[34], uc_tiny[35]]);
+        assert_eq!(required_len, 16);
         let ftp = encode_utf16_nul("ftp://example.com/file");
         assert_eq!(crack(ftp.as_ptr(), 0, 0, uc.as_mut_ptr()), 0);
     }

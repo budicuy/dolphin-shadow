@@ -552,41 +552,72 @@ impl CryptoProvider for OpenSslCryptoProvider {
             }
             CipherChainingMode::Gcm => iv_or_nonce.as_ptr(),
         };
-        // SAFETY: `ctx` dimiliki lokal, seluruh buffer input/output valid sepanjang panggilan.
+        // Validasi seluruh panjang sebelum mengalokasikan `EVP_CIPHER_CTX` agar nol leak.
+        let nonce_len_i32 = if mode == CipherChainingMode::Gcm {
+            if iv_or_nonce.is_empty() {
+                return Err(CryptoProviderError::InvalidParameter);
+            }
+            c_int::try_from(iv_or_nonce.len()).map_err(|_| CryptoProviderError::InvalidParameter)?
+        } else {
+            0
+        };
+        let aad_len_i32 = if mode == CipherChainingMode::Gcm && !aad.is_empty() {
+            c_int::try_from(aad.len()).map_err(|_| CryptoProviderError::InvalidParameter)?
+        } else {
+            0
+        };
+        let pt_len_i32 =
+            c_int::try_from(plaintext.len()).map_err(|_| CryptoProviderError::InvalidParameter)?;
+        let tag_len_i32 = match (mode, tag_out.as_ref()) {
+            (CipherChainingMode::Gcm, Some(t)) => {
+                c_int::try_from(t.len()).map_err(|_| CryptoProviderError::InvalidParameter)?
+            }
+            _ => 0,
+        };
+
+        struct CipherCtxGuard {
+            api: &'static OpenSslEvpApi,
+            ctx: *mut c_void,
+        }
+        impl Drop for CipherCtxGuard {
+            fn drop(&mut self) {
+                if !self.ctx.is_null() {
+                    // SAFETY: `ctx` berasal dari `EVP_CIPHER_CTX_new` dan dilepas tepat sekali.
+                    unsafe { (self.api.cipher_ctx_free)(self.ctx) };
+                }
+            }
+        }
+
+        // SAFETY: `ctx` dimiliki oleh `CipherCtxGuard`, seluruh buffer valid selama pemanggilan.
         unsafe {
             let ctx = (api.cipher_ctx_new)();
             if ctx.is_null() {
                 return Err(CryptoProviderError::BackendFailure);
             }
+            let _guard = CipherCtxGuard { api, ctx };
             let init_ok = if mode == CipherChainingMode::Gcm {
-                let nonce_len =
-                    c_int::try_from(iv_or_nonce.len()).map_err(|_| CryptoProviderError::InvalidParameter)?;
                 (api.encrypt_init_ex)(ctx, cipher, core::ptr::null_mut(), core::ptr::null(), core::ptr::null()) == 1
-                    && (api.cipher_ctx_ctrl)(ctx, EVP_CTRL_GCM_SET_IVLEN, nonce_len, core::ptr::null_mut()) == 1
+                    && (api.cipher_ctx_ctrl)(ctx, EVP_CTRL_GCM_SET_IVLEN, nonce_len_i32, core::ptr::null_mut()) == 1
                     && (api.encrypt_init_ex)(ctx, core::ptr::null(), core::ptr::null_mut(), key.as_ptr(), iv_ptr) == 1
             } else {
                 (api.encrypt_init_ex)(ctx, cipher, core::ptr::null_mut(), key.as_ptr(), iv_ptr) == 1
                     && (api.cipher_ctx_set_padding)(ctx, i32::from(pkcs7_pad)) == 1
             };
             if !init_ok {
-                (api.cipher_ctx_free)(ctx);
                 return Err(CryptoProviderError::BackendFailure);
             }
             let mut tmp_len: c_int = 0;
-            if mode == CipherChainingMode::Gcm && !aad.is_empty() {
-                let aad_len =
-                    c_int::try_from(aad.len()).map_err(|_| CryptoProviderError::InvalidParameter)?;
-                if (api.encrypt_update)(ctx, core::ptr::null_mut(), &mut tmp_len, aad.as_ptr(), aad_len) != 1 {
-                    (api.cipher_ctx_free)(ctx);
-                    return Err(CryptoProviderError::BackendFailure);
-                }
+            if mode == CipherChainingMode::Gcm
+                && !aad.is_empty()
+                && (api.encrypt_update)(ctx, core::ptr::null_mut(), &mut tmp_len, aad.as_ptr(), aad_len_i32) != 1
+            {
+                return Err(CryptoProviderError::BackendFailure);
             }
             let mut out_len1: c_int = 0;
-            let pt_len = c_int::try_from(plaintext.len()).map_err(|_| CryptoProviderError::InvalidParameter)?;
             let upd_ok = if plaintext.is_empty() {
                 true
             } else {
-                (api.encrypt_update)(ctx, out.as_mut_ptr(), &mut out_len1, plaintext.as_ptr(), pt_len) == 1
+                (api.encrypt_update)(ctx, out.as_mut_ptr(), &mut out_len1, plaintext.as_ptr(), pt_len_i32) == 1
             };
             let mut out_len2: c_int = 0;
             let written1 = usize::try_from(out_len1.max(0)).unwrap_or(0);
@@ -597,16 +628,13 @@ impl CryptoProvider for OpenSslCryptoProvider {
                 && mode == CipherChainingMode::Gcm
                 && let Some(tag_slice) = tag_out
             {
-                let tlen = c_int::try_from(tag_slice.len())
-                    .map_err(|_| CryptoProviderError::InvalidParameter)?;
                 tag_ok = (api.cipher_ctx_ctrl)(
                     ctx,
                     EVP_CTRL_GCM_GET_TAG,
-                    tlen,
+                    tag_len_i32,
                     tag_slice.as_mut_ptr().cast::<c_void>(),
                 ) == 1;
             }
-            (api.cipher_ctx_free)(ctx);
             if tag_ok {
                 let written2 = usize::try_from(out_len2.max(0)).unwrap_or(0);
                 Ok(written1.saturating_add(written2))
@@ -739,5 +767,17 @@ mod tests {
         assert_eq!(c3, Ok(11));
         assert_ne!(tag, [0u8; 16]);
         assert_ne!(gcm_ct, *b"secret data");
+
+        let empty_nonce_err = OPENSSL_CRYPTO_PROVIDER.aes_encrypt(
+            CipherChainingMode::Gcm,
+            &aes256_key,
+            &[],
+            b"aad",
+            b"secret data",
+            false,
+            &mut gcm_ct,
+            Some(&mut tag),
+        );
+        assert_eq!(empty_nonce_err, Err(CryptoProviderError::InvalidParameter));
     }
 }

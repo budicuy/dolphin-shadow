@@ -320,6 +320,7 @@ impl RuntimeState {
                 Err(_) => (0, None),
             },
             HandleEntry::Thread(thread_obj_id) => {
+                crate::thread_suspend::clear_cached_handle(handle.0);
                 let cb = self.thread_manager.get(thread_obj_id);
                 (1, cb)
             }
@@ -387,7 +388,8 @@ impl Drop for RuntimeState {
                 }
             }
         }
-        // Tunggu seluruh worker keluar sebelum melepas referensi handle, stack, dan mapped PE code!
+        // Batalkan timer aktif dan tunggu seluruh worker keluar sebelum melepas resource.
+        crate::iocp_threadpool_api::cancel_all_timers();
         self.thread_manager.reap_all();
         for cb in thread_refs {
             // SAFETY: Referensi handle masih hidup sampai `release_raw` dipanggil di sini.

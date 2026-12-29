@@ -516,9 +516,15 @@ extern "win64" fn bcrypt_encrypt(
         if p_padding_info.is_null() {
             return STATUS_INVALID_PARAMETER;
         }
-        // SAFETY: `p_padding_info` menunjuk ke `BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO` (88 byte).
+        // Baca `cb_size` (4 byte) lebih dulu sebelum mendereferensikan struct 88 byte penuh.
+        // SAFETY: `p_padding_info` telah diverifikasi non-null; minimal header 4-byte `cbSize` dibaca lebih dulu.
+        let cb_size = unsafe { p_padding_info.cast::<u32>().read_unaligned() };
+        if cb_size < 88 {
+            return STATUS_INVALID_PARAMETER;
+        }
+        // SAFETY: `cb_size >= 88` menjamin struct `BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO` (88 byte) lengkap.
         let info = unsafe { p_padding_info.cast::<BCryptAuthCipherModeInfoLayout>().read_unaligned() };
-        if info.cb_size < 88 {
+        if info.dw_info_version != 1 || info.pb_nonce == 0 || info.cb_nonce == 0 {
             return STATUS_INVALID_PARAMETER;
         }
         if info.pb_nonce != 0 && info.cb_nonce > 0 {
@@ -841,6 +847,23 @@ mod tests {
                 ..BCryptAuthCipherModeInfoLayout::default()
             };
             let mut gcm_ct = [0u8; 5];
+            // Struct truncated 4 byte (cb_size = 4 < 88) wajib ditolak tanpa membaca 88 byte.
+            let tiny_info = 4u32.to_le_bytes();
+            assert_eq!(
+                encrypt(
+                    kh_gcm,
+                    b"hello".as_ptr(),
+                    5,
+                    tiny_info.as_ptr().cast_mut(),
+                    core::ptr::null_mut(),
+                    0,
+                    gcm_ct.as_mut_ptr(),
+                    5,
+                    &mut cb_out,
+                    0,
+                ),
+                0xC000_000D
+            );
             assert_eq!(
                 encrypt(
                     kh_gcm,

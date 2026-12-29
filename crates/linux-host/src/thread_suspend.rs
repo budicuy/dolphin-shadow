@@ -12,13 +12,18 @@ use crate::syscall::{
     SA_ONSTACK, SA_RESTART, SA_RESTORER, SA_SIGINFO, SigAction, sys_futex_wait, sys_futex_wake,
     sys_getpid, sys_gettid, sys_rt_sigaction, sys_tgkill,
 };
-use crate::win64_api::{set_current_last_error, trace_named_call, win64_rtl_capture_context, with_runtime};
+use crate::win64_api::{
+    set_current_last_error, trace_named_call, win64_rtl_capture_context, with_runtime,
+};
 
 const SIGUSR2: i32 = 12;
 const MAX_SUSPEND_SLOTS: usize = 128;
+const TID_EMPTY: u32 = 0;
+const TID_CLAIMING: u32 = u32::MAX;
 const STATE_RUNNING: u32 = 0;
 const STATE_SUSPEND_REQUESTED: u32 = 1;
 const STATE_SUSPENDED: u32 = 2;
+const STATE_RESUMING: u32 = 3;
 const CURRENT_THREAD_PSEUDO_HANDLE: u64 = 0xFFFF_FFFF_FFFF_FFFE;
 const ERROR_INVALID_PARAMETER: u32 = 87;
 
@@ -46,26 +51,95 @@ struct SuspendSlot {
     tid: AtomicU32,
     state: AtomicU32,
     suspend_count: AtomicU32,
+    in_handler: AtomicBool,
     regs: [AtomicU64; 18],
 }
 
 impl SuspendSlot {
     const fn empty() -> Self {
         Self {
-            tid: AtomicU32::new(0),
+            tid: AtomicU32::new(TID_EMPTY),
             state: AtomicU32::new(STATE_RUNNING),
             suspend_count: AtomicU32::new(0),
+            in_handler: AtomicBool::new(false),
             regs: [const { AtomicU64::new(0) }; 18],
+        }
+    }
+}
+
+struct HandleTidEntry {
+    handle: AtomicU64,
+    tid: AtomicU32,
+}
+
+impl HandleTidEntry {
+    const fn empty() -> Self {
+        Self {
+            handle: AtomicU64::new(0),
+            tid: AtomicU32::new(0),
         }
     }
 }
 
 static SUSPEND_SLOTS: [SuspendSlot; MAX_SUSPEND_SLOTS] =
     [const { SuspendSlot::empty() }; MAX_SUSPEND_SLOTS];
+// Cache lock-free `HANDLE -> tid` agar `GetThreadContext` tidak pernah mengunci `RuntimeState`
+// ketika thread target tersuspensi saat memegang `FutexLock<RuntimeState>`.
+static HANDLE_TID_CACHE: [HandleTidEntry; MAX_SUSPEND_SLOTS] =
+    [const { HandleTidEntry::empty() }; MAX_SUSPEND_SLOTS];
 static HANDLER_INSTALLED: AtomicBool = AtomicBool::new(false);
 
+fn cache_handle_tid(handle: u64, tid: u32) {
+    if handle == 0 || tid == 0 {
+        return;
+    }
+    for entry in &HANDLE_TID_CACHE {
+        if entry.handle.load(Ordering::Acquire) == handle {
+            entry.tid.store(tid, Ordering::Release);
+            return;
+        }
+    }
+    for entry in &HANDLE_TID_CACHE {
+        if entry
+            .handle
+            .compare_exchange(0, handle, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            entry.tid.store(tid, Ordering::Release);
+            return;
+        }
+    }
+}
+
+fn lookup_cached_tid(handle: u64) -> Option<u32> {
+    if handle == 0 {
+        return None;
+    }
+    for entry in &HANDLE_TID_CACHE {
+        if entry.handle.load(Ordering::Acquire) == handle {
+            let tid = entry.tid.load(Ordering::Acquire);
+            if tid != 0 {
+                return Some(tid);
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn clear_cached_handle(handle: u64) {
+    if handle == 0 {
+        return;
+    }
+    for entry in &HANDLE_TID_CACHE {
+        if entry.handle.load(Ordering::Acquire) == handle {
+            entry.tid.store(0, Ordering::Release);
+            entry.handle.store(0, Ordering::Release);
+        }
+    }
+}
+
 fn find_slot(tid: u32) -> Option<&'static SuspendSlot> {
-    if tid == 0 {
+    if tid == TID_EMPTY || tid == TID_CLAIMING {
         return None;
     }
     SUSPEND_SLOTS
@@ -74,17 +148,29 @@ fn find_slot(tid: u32) -> Option<&'static SuspendSlot> {
 }
 
 fn find_or_claim_slot(tid: u32) -> Option<&'static SuspendSlot> {
+    if tid == TID_EMPTY || tid == TID_CLAIMING {
+        return None;
+    }
     if let Some(slot) = find_slot(tid) {
         return Some(slot);
     }
     for slot in &SUSPEND_SLOTS {
+        if slot.in_handler.load(Ordering::Acquire) {
+            continue;
+        }
+        // Gunakan sentinel `TID_CLAIMING` agar `state`/`suspend_count` selalu bersih sebelum `tid` terpublikasi.
         if slot
             .tid
-            .compare_exchange(0, tid, Ordering::AcqRel, Ordering::Acquire)
+            .compare_exchange(TID_EMPTY, TID_CLAIMING, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
         {
+            if slot.in_handler.load(Ordering::Acquire) {
+                slot.tid.store(TID_EMPTY, Ordering::Release);
+                continue;
+            }
             slot.state.store(STATE_RUNNING, Ordering::Release);
             slot.suspend_count.store(0, Ordering::Release);
+            slot.tid.store(tid, Ordering::Release);
             return Some(slot);
         }
     }
@@ -96,7 +182,18 @@ unsafe extern "C" fn suspend_signal_handler(_sig: i32, _info: *const u8, ucontex
     let Some(slot) = find_slot(my_tid) else {
         return;
     };
-    if slot.state.load(Ordering::Acquire) != STATE_SUSPEND_REQUESTED {
+    slot.in_handler.store(true, Ordering::Release);
+    if slot
+        .state
+        .compare_exchange(
+            STATE_SUSPEND_REQUESTED,
+            STATE_SUSPENDED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        )
+        .is_err()
+    {
+        slot.in_handler.store(false, Ordering::Release);
         return;
     }
     if !ucontext.is_null() {
@@ -107,11 +204,14 @@ unsafe extern "C" fn suspend_signal_handler(_sig: i32, _info: *const u8, ucontex
             dst.store(val, Ordering::Relaxed);
         }
     }
-    slot.state.store(STATE_SUSPENDED, Ordering::Release);
     let _ = sys_futex_wake(&slot.state, i32::MAX);
     while slot.state.load(Ordering::Acquire) == STATE_SUSPENDED {
         let _ = sys_futex_wait(&slot.state, STATE_SUSPENDED, None);
     }
+    // Lepaskan `in_handler` sebelum `state` kembali `STATE_RUNNING` agar slot aman dipakai ulang.
+    slot.in_handler.store(false, Ordering::Release);
+    slot.state.store(STATE_RUNNING, Ordering::Release);
+    let _ = sys_futex_wake(&slot.state, i32::MAX);
 }
 
 /// install_suspend_signal_handler - Memasang handler `SIGUSR2` async-signal-safe untuk `SuspendThread`.
@@ -144,6 +244,9 @@ fn thread_tid_for_handle(handle: u64) -> Option<u32> {
     if handle == CURRENT_THREAD_PSEUDO_HANDLE {
         return Some(sys_gettid());
     }
+    if let Some(tid) = lookup_cached_tid(handle) {
+        return Some(tid);
+    }
     with_runtime(|state| {
         let Some(HandleEntry::Thread(obj_id)) = state.handles.get(Handle(handle)) else {
             return None;
@@ -151,9 +254,30 @@ fn thread_tid_for_handle(handle: u64) -> Option<u32> {
         let cb = state.thread_manager.get(obj_id)?;
         // SAFETY: `cb` hidup selama `ThreadManager` menyimpan referensinya.
         let tid = unsafe { cb.as_ref().thread_id().0 };
-        if tid == 0 { None } else { Some(tid) }
+        if tid == 0 {
+            None
+        } else {
+            cache_handle_tid(handle, tid);
+            Some(tid)
+        }
     })
     .flatten()
+}
+
+fn wait_until_suspended(slot: &SuspendSlot) -> bool {
+    for _ in 0..40 {
+        match slot.state.load(Ordering::Acquire) {
+            STATE_SUSPENDED => return true,
+            STATE_RUNNING => return false,
+            STATE_RESUMING => {
+                let _ = sys_futex_wait(&slot.state, STATE_RESUMING, Some(5_000_000));
+            }
+            _ => {
+                let _ = sys_futex_wait(&slot.state, STATE_SUSPEND_REQUESTED, Some(5_000_000));
+            }
+        }
+    }
+    false
 }
 
 /// suspend_thread_by_tid - Menghentikan satu thread target via `SIGUSR2` dan menyimpan register.
@@ -164,34 +288,45 @@ fn thread_tid_for_handle(handle: u64) -> Option<u32> {
 /// # Returns
 /// `Some(prev_suspend_count)` bila berhasil, atau `None` jika gagal/slot penuh/self-suspend.
 pub(crate) fn suspend_thread_by_tid(tid: u32) -> Option<u32> {
-    if tid == 0 || tid == sys_gettid() {
+    if tid == TID_EMPTY || tid == TID_CLAIMING || tid == sys_gettid() {
         return None;
     }
     let _ = install_suspend_signal_handler();
     let slot = find_or_claim_slot(tid)?;
     let prev = slot.suspend_count.fetch_add(1, Ordering::AcqRel);
     if prev > 0 {
-        return Some(prev);
+        // Tunggu hingga pemanggil pertama menyelesaikan handshake suspensi sebelum kembali.
+        return if wait_until_suspended(slot) {
+            Some(prev)
+        } else {
+            None
+        };
+    }
+    // Pastikan handler dari siklus resume sebelumnya benar-benar telah keluar.
+    for _ in 0..20 {
+        if slot.state.load(Ordering::Acquire) == STATE_RUNNING && !slot.in_handler.load(Ordering::Acquire) {
+            break;
+        }
+        let _ = sys_futex_wait(&slot.state, STATE_RESUMING, Some(2_000_000));
     }
     slot.state.store(STATE_SUSPEND_REQUESTED, Ordering::Release);
     if sys_tgkill(sys_getpid(), tid, SIGUSR2).is_err() {
         slot.state.store(STATE_RUNNING, Ordering::Release);
         slot.suspend_count.store(0, Ordering::Release);
-        slot.tid.store(0, Ordering::Release);
+        if !slot.in_handler.load(Ordering::Acquire) {
+            slot.tid.store(TID_EMPTY, Ordering::Release);
+        }
         return None;
     }
-    for _ in 0..40 {
-        match slot.state.load(Ordering::Acquire) {
-            STATE_SUSPENDED => return Some(0),
-            STATE_RUNNING => return None,
-            _ => {
-                let _ = sys_futex_wait(&slot.state, STATE_SUSPEND_REQUESTED, Some(5_000_000));
-            }
-        }
+    if wait_until_suspended(slot) {
+        return Some(0);
     }
     slot.state.store(STATE_RUNNING, Ordering::Release);
     slot.suspend_count.store(0, Ordering::Release);
     let _ = sys_futex_wake(&slot.state, i32::MAX);
+    if !slot.in_handler.load(Ordering::Acquire) {
+        slot.tid.store(TID_EMPTY, Ordering::Release);
+    }
     None
 }
 
@@ -206,16 +341,31 @@ pub(crate) fn resume_thread_by_tid(tid: u32) -> u32 {
     let Some(slot) = find_slot(tid) else {
         return 0;
     };
-    let prev = slot.suspend_count.load(Ordering::Acquire);
-    if prev == 0 {
-        return 0;
-    }
-    let new_count = prev.saturating_sub(1);
-    slot.suspend_count.store(new_count, Ordering::Release);
-    if new_count == 0 {
-        slot.state.store(STATE_RUNNING, Ordering::Release);
+    let prev = loop {
+        let cur = slot.suspend_count.load(Ordering::Acquire);
+        if cur == 0 {
+            return 0;
+        }
+        if slot
+            .suspend_count
+            .compare_exchange_weak(cur, cur - 1, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            break cur;
+        }
+    };
+    if prev == 1 {
+        slot.state.store(STATE_RESUMING, Ordering::Release);
         let _ = sys_futex_wake(&slot.state, i32::MAX);
-        slot.tid.store(0, Ordering::Release);
+        // Jangan pernah melepas `slot.tid` sebelum signal handler target benar-benar keluar.
+        for _ in 0..40 {
+            if !slot.in_handler.load(Ordering::Acquire)
+                && slot.state.load(Ordering::Acquire) == STATE_RUNNING
+            {
+                break;
+            }
+            let _ = sys_futex_wait(&slot.state, STATE_RESUMING, Some(2_000_000));
+        }
     }
     prev
 }
@@ -276,12 +426,20 @@ pub(crate) extern "win64" fn k32_resume_thread(handle: u64) -> u32 {
 }
 
 /// k32_get_thread_context - Handler Win64 `kernel32.dll!GetThreadContext`.
+///
+/// Menggunakan `HANDLE_TID_CACHE` terlebih dahulu agar tidak pernah melakukan lock-inversion
+/// deadlock ketika thread target tersuspensi di dalam `FutexLock<RuntimeState>`.
 pub(crate) extern "win64" fn k32_get_thread_context(handle: u64, ctx_ptr: *mut X64Context) -> i32 {
     if ctx_ptr.is_null() {
         set_current_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    let Some(tid) = thread_tid_for_handle(handle) else {
+    let tid_opt = if handle == CURRENT_THREAD_PSEUDO_HANDLE {
+        Some(sys_gettid())
+    } else {
+        lookup_cached_tid(handle)
+    };
+    let Some(tid) = tid_opt else {
         set_current_last_error(Win32Error::ERROR_INVALID_HANDLE.0);
         return 0;
     };
@@ -303,7 +461,9 @@ pub(crate) extern "win64" fn k32_get_thread_context(handle: u64, ctx_ptr: *mut X
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::syscall::{MAP_ANONYMOUS, MAP_PRIVATE, PROT_READ, PROT_WRITE, sys_mmap, sys_munmap, sys_nanosleep};
+    use crate::syscall::{
+        MAP_ANONYMOUS, MAP_PRIVATE, PROT_READ, PROT_WRITE, sys_mmap, sys_munmap, sys_nanosleep,
+    };
     use core::num::NonZeroUsize;
 
     struct WorkerSync {
@@ -354,7 +514,8 @@ mod tests {
         // SAFETY: Memanggil `clone` Linux x86-64 dengan stack baru yang valid.
         let rc: isize = unsafe {
             let out: isize;
-            let flags: usize = 0x0001_0000 | 0x0000_0100 | 0x0000_0200 | 0x0000_0400 | 0x0000_0800 | 0x0020_0000;
+            let flags: usize =
+                0x0001_0000 | 0x0000_0100 | 0x0000_0200 | 0x0000_0400 | 0x0000_0800 | 0x0020_0000;
             core::arch::asm!(
                 "mov rax, 56",
                 "syscall",
@@ -386,14 +547,21 @@ mod tests {
         let tid = WORKER_SYNC.tid.load(Ordering::Acquire);
         assert_ne!(tid, 0);
 
+        // Uji suspensi rekursif dan pembacaan context melalui cache lock-free.
+        const FAKE_HANDLE: u64 = 0x4444_0004;
+        cache_handle_tid(FAKE_HANDLE, tid);
         assert_eq!(suspend_thread_by_tid(tid), Some(0));
+        assert_eq!(suspend_thread_by_tid(tid), Some(1));
         let mut ctx = X64Context::default();
-        assert!(read_suspended_context_by_tid(tid, &mut ctx));
+        assert_eq!(k32_get_thread_context(FAKE_HANDLE, &mut ctx), 1);
         assert_ne!(ctx.rip, 0);
         assert_ne!(ctx.rsp, 0);
         assert_eq!(ctx.context_flags, CONTEXT_FULL);
 
+        assert_eq!(resume_thread_by_tid(tid), 2);
         assert_eq!(resume_thread_by_tid(tid), 1);
+        clear_cached_handle(FAKE_HANDLE);
+
         WORKER_SYNC.stop.store(true, Ordering::Release);
         for _ in 0..200 {
             if child_done.load(Ordering::Acquire) == 0 {

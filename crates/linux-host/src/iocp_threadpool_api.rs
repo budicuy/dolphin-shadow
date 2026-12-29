@@ -4,6 +4,7 @@
 extern crate alloc;
 
 use alloc::boxed::Box;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, fence};
 use portable_executable::VirtualAddress;
@@ -23,7 +24,8 @@ use crate::kernel32_wave3a::{
 use crate::ntsync_device::LinuxNtSyncDevice;
 use crate::sync_primitives::FutexLock;
 use crate::syscall::{
-    FileDescriptor, sys_clock_gettime_monotonic_ns, sys_renameat, sys_symlinkat, sys_unlinkat,
+    FileDescriptor, sys_clock_gettime_monotonic_ns, sys_close, sys_renameat, sys_symlinkat,
+    sys_unlinkat,
 };
 use crate::thread_manager::GuestThreadStart;
 use crate::win64_api::{
@@ -177,26 +179,43 @@ impl IocpTable {
     }
 }
 
-struct TimerRecord {
+struct TimerShared {
     id: u64,
-    cancelled: &'static AtomicBool,
+    cancelled: AtomicBool,
     stop_event: NtSyncObjectId,
-    due_time_ms: &'static AtomicU32,
-    period_ms: &'static AtomicU32,
+    due_time_ms: AtomicU32,
+    period_ms: AtomicU32,
+}
+
+impl Drop for TimerShared {
+    fn drop(&mut self) {
+        if let Ok(raw) = i32::try_from(self.stop_event.0) {
+            let _ = sys_close(FileDescriptor::from_raw(raw));
+        }
+    }
 }
 
 static NEXT_TIMER_QUEUE_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_TIMER_ID: AtomicU64 = AtomicU64::new(1);
-static TIMER_RECORDS: FutexLock<Vec<TimerRecord>> = FutexLock::new(Vec::new());
+static TIMER_RECORDS: FutexLock<Vec<Arc<TimerShared>>> = FutexLock::new(Vec::new());
+
+/// cancel_all_timers - Membatalkan seluruh timer `TimerQueue` aktif sebelum `reap_all()`.
+pub(crate) fn cancel_all_timers() {
+    let drained: Vec<Arc<TimerShared>> = {
+        let mut guard = TIMER_RECORDS.lock();
+        guard.drain(..).collect()
+    };
+    for rec in drained {
+        rec.cancelled.store(true, Ordering::Release);
+        let _ = LinuxNtSyncDevice::set_event_raw(rec.stop_event);
+    }
+}
 
 struct TimerWorkerArgs {
     callback: WaitOrTimerCallbackFn,
     param: *mut u8,
-    stop_event: NtSyncObjectId,
     device_fd: FileDescriptor,
-    cancelled: &'static AtomicBool,
-    due_time_ms: &'static AtomicU32,
-    period_ms: &'static AtomicU32,
+    shared: Arc<TimerShared>,
 }
 
 // SAFETY: `TimerWorkerArgs` dikirim satu kali secara eksklusif ke thread worker baru.
@@ -208,24 +227,30 @@ extern "win64" fn timer_worker_entry(raw_args: *mut u8) -> u32 {
     }
     // SAFETY: `raw_args` berasal dari `Box::into_raw` di `k32_create_timer_queue_timer`.
     let args = unsafe { Box::from_raw(raw_args.cast::<TimerWorkerArgs>()) };
-    let initial_due = args.due_time_ms.load(Ordering::Acquire);
-    let outcome = LinuxNtSyncDevice::wait_single_raw(args.device_fd, args.stop_event, initial_due);
-    if args.cancelled.load(Ordering::Acquire) || matches!(outcome, Ok(NtSyncWaitOutcome::Signaled)) {
-        return 0;
-    }
-    (args.callback)(args.param, 1);
-
-    loop {
-        let period = args.period_ms.load(Ordering::Acquire);
-        if period == 0 || args.cancelled.load(Ordering::Acquire) {
-            break;
-        }
-        let tick = LinuxNtSyncDevice::wait_single_raw(args.device_fd, args.stop_event, period);
-        if args.cancelled.load(Ordering::Acquire) || matches!(tick, Ok(NtSyncWaitOutcome::Signaled)) {
-            break;
-        }
+    let initial_due = args.shared.due_time_ms.load(Ordering::Acquire);
+    let outcome =
+        LinuxNtSyncDevice::wait_single_raw(args.device_fd, args.shared.stop_event, initial_due);
+    if !args.shared.cancelled.load(Ordering::Acquire)
+        && !matches!(outcome, Ok(NtSyncWaitOutcome::Signaled))
+    {
         (args.callback)(args.param, 1);
+        loop {
+            let period = args.shared.period_ms.load(Ordering::Acquire);
+            if period == 0 || args.shared.cancelled.load(Ordering::Acquire) {
+                break;
+            }
+            let tick =
+                LinuxNtSyncDevice::wait_single_raw(args.device_fd, args.shared.stop_event, period);
+            if args.shared.cancelled.load(Ordering::Acquire)
+                || matches!(tick, Ok(NtSyncWaitOutcome::Signaled))
+            {
+                break;
+            }
+            (args.callback)(args.param, 1);
+        }
     }
+    TIMER_RECORDS.lock().retain(|rec| rec.id != args.shared.id);
+    // `args.shared` di-drop di sini; jika ini referensi terakhir, `stop_event` ditutup otomatis.
     0
 }
 
@@ -483,26 +508,21 @@ extern "win64" fn k32_create_timer_queue_timer(
     };
 
     let timer_id = TIMER_QUEUE_TAG | (1u64 << 40) | NEXT_TIMER_ID.fetch_add(1, Ordering::Relaxed);
-    let cancelled: &'static AtomicBool = Box::leak(Box::new(AtomicBool::new(false)));
-    let due_atomic: &'static AtomicU32 = Box::leak(Box::new(AtomicU32::new(due_time_ms)));
-    let period_atomic: &'static AtomicU32 = Box::leak(Box::new(AtomicU32::new(period_ms)));
-
-    TIMER_RECORDS.lock().push(TimerRecord {
+    let shared = Arc::new(TimerShared {
         id: timer_id,
-        cancelled,
+        cancelled: AtomicBool::new(false),
         stop_event,
-        due_time_ms: due_atomic,
-        period_ms: period_atomic,
+        due_time_ms: AtomicU32::new(due_time_ms),
+        period_ms: AtomicU32::new(period_ms),
     });
+
+    TIMER_RECORDS.lock().push(Arc::clone(&shared));
 
     let args = Box::into_raw(Box::new(TimerWorkerArgs {
         callback: cb,
         param: parameter,
-        stop_event,
         device_fd,
-        cancelled,
-        due_time_ms: due_atomic,
-        period_ms: period_atomic,
+        shared: Arc::clone(&shared),
     }));
     let th = win64_create_thread(
         core::ptr::null_mut(),
@@ -515,10 +535,8 @@ extern "win64" fn k32_create_timer_queue_timer(
     if th == 0 {
         // SAFETY: Thread gagal dijalankan sehingga `args` masih milik pemanggil.
         unsafe { drop(Box::from_raw(args)) };
-        cancelled.store(true, Ordering::Release);
-        let _ = LinuxNtSyncDevice::set_event_raw(stop_event);
+        shared.cancelled.store(true, Ordering::Release);
         TIMER_RECORDS.lock().retain(|rec| rec.id != timer_id);
-        let _ = with_runtime(|state| state.ntsync.close_object(stop_event));
         trace_named_call("kernel32.dll", "CreateTimerQueueTimer", 0);
         return 0;
     }
@@ -1392,11 +1410,13 @@ mod tests {
             );
             assert_eq!(count, 1);
             assert_eq!(out_ctx, count_ptr);
+            out_ctx = core::ptr::null_mut();
             assert_eq!(
                 init_once_exec(&mut once, Some(sample_init_once_cb), count_ptr, &mut out_ctx),
                 1
             );
             assert_eq!(count, 1);
+            assert_eq!(out_ctx, count_ptr);
 
             let create_timer: extern "win64" fn(*mut u8, i32, *const u16) -> u64 =
                 core::mem::transmute(resolve_fn("CreateWaitableTimerW"));
