@@ -3312,11 +3312,220 @@ extern "win64" fn k32_get_native_system_info(out: *mut u8) {
     crate::win64_api::win64_get_system_info(out.cast::<crate::win64_api::SystemInfoLayout>());
 }
 
-extern "win64" fn k32_verify_version_info(_info: u64, _mask: u32, _cond: u64) -> i32 {
-    1
+const VER_MINORVERSION: u32 = 0x0000_0001;
+const VER_MAJORVERSION: u32 = 0x0000_0002;
+const VER_BUILDNUMBER: u32 = 0x0000_0004;
+const VER_PLATFORMID: u32 = 0x0000_0008;
+const VER_SERVICEPACKMINOR: u32 = 0x0000_0010;
+const VER_SERVICEPACKMAJOR: u32 = 0x0000_0020;
+const VER_SUITENAME: u32 = 0x0000_0040;
+const VER_PRODUCT_TYPE: u32 = 0x0000_0080;
+
+const VER_EQUAL: u8 = 1;
+const VER_GREATER: u8 = 2;
+const VER_GREATER_EQUAL: u8 = 3;
+const VER_LESS: u8 = 4;
+const VER_LESS_EQUAL: u8 = 5;
+const VER_AND: u8 = 6;
+const VER_OR: u8 = 7;
+
+const ERROR_OLD_WIN_VERSION: u32 = 1150;
+
+fn extract_ver_cond(cond_mask: u64, bit_index: u32) -> u8 {
+    u8::try_from((cond_mask >> (bit_index * 3)) & 0x7).unwrap_or(0)
 }
 
-extern "win64" fn k32_ver_set_condition_mask(mask: u64, _type_mask: u32, _cond: u8) -> u64 {
+fn eval_u32_ver_cond(actual: u32, required: u32, cond: u8) -> bool {
+    match cond {
+        VER_EQUAL => actual == required,
+        VER_GREATER => actual > required,
+        VER_GREATER_EQUAL => actual >= required,
+        VER_LESS => actual < required,
+        VER_LESS_EQUAL => actual <= required,
+        _ => false,
+    }
+}
+
+/// verify_windows_version_info - Membandingkan `OSVERSIONINFOEX{A,W}` terhadap Windows 10.0.19045.
+///
+/// # Parameters
+/// - `info_ptr`: Pointer ke struktur `OSVERSIONINFOEXA` (156B) atau `OSVERSIONINFOEXW` (284B).
+/// - `type_mask`: Bitmask `VER_*` komponen yang diminta.
+/// - `cond_mask`: Masker kondisi 3-bit per flag dari `VerSetConditionMask`.
+///
+/// # Returns
+/// `true` bila versi sintetis Windows 10.0.19045 memenuhi seluruh kondisi, `false` bila tidak.
+///
+/// # Context
+/// Dipakai bersama oleh `kernel32.dll!VerifyVersionInfo{A,W}` dan `ntdll.dll!RtlVerifyVersionInfo`.
+pub(crate) fn verify_windows_version_info(
+    info_ptr: *const u8,
+    type_mask: u32,
+    cond_mask: u64,
+) -> bool {
+    if info_ptr.is_null() {
+        return false;
+    }
+    // SAFETY: Pemanggil Win32 menjamin `info_ptr` readable minimal 20 byte (`OSVERSIONINFO` header).
+    let (dw_size, req_major, req_minor, req_build, req_platform) = unsafe {
+        (
+            info_ptr.cast::<u32>().read_unaligned(),
+            info_ptr.add(4).cast::<u32>().read_unaligned(),
+            info_ptr.add(8).cast::<u32>().read_unaligned(),
+            info_ptr.add(12).cast::<u32>().read_unaligned(),
+            info_ptr.add(16).cast::<u32>().read_unaligned(),
+        )
+    };
+    let (req_sp_major, req_sp_minor, req_suite, req_product) = if dw_size >= 284 {
+        // OSVERSIONINFOEXW: szCSDVersion[128] u16 berakhir di +0x114.
+        // SAFETY: `dw_size >= 284` menandakan buffer `OSVERSIONINFOEXW` lengkap.
+        unsafe {
+            (
+                u32::from(info_ptr.add(0x114).cast::<u16>().read_unaligned()),
+                u32::from(info_ptr.add(0x116).cast::<u16>().read_unaligned()),
+                info_ptr.add(0x118).cast::<u16>().read_unaligned(),
+                u32::from(info_ptr.add(0x11A).read()),
+            )
+        }
+    } else if dw_size >= 156 {
+        // OSVERSIONINFOEXA: szCSDVersion[128] u8 berakhir di +0x94.
+        // SAFETY: `dw_size >= 156` menandakan buffer `OSVERSIONINFOEXA` lengkap.
+        unsafe {
+            (
+                u32::from(info_ptr.add(0x94).cast::<u16>().read_unaligned()),
+                u32::from(info_ptr.add(0x96).cast::<u16>().read_unaligned()),
+                info_ptr.add(0x98).cast::<u16>().read_unaligned(),
+                u32::from(info_ptr.add(0x9A).read()),
+            )
+        }
+    } else {
+        (0, 0, 0, 1)
+    };
+
+    const HOST_MAJOR: u32 = 10;
+    const HOST_MINOR: u32 = 0;
+    const HOST_BUILD: u32 = 19045;
+    const HOST_PLATFORM: u32 = 2; // VER_PLATFORM_WIN32_NT
+    const HOST_SP_MAJOR: u32 = 0;
+    const HOST_SP_MINOR: u32 = 0;
+    const HOST_SUITE: u16 = 0x0100; // VER_SUITE_SINGLEUSERTS
+    const HOST_PRODUCT: u32 = 1; // VER_NT_WORKSTATION
+
+    // Perbandingan hierarkis tuple (major, minor, sp_major, sp_minor) sesuai semantik `RtlVerifyVersionInfo`.
+    let tuple_fields: [(u32, u32, u32, u32); 4] = [
+        (VER_MAJORVERSION, 1, HOST_MAJOR, req_major),
+        (VER_MINORVERSION, 0, HOST_MINOR, req_minor),
+        (VER_SERVICEPACKMAJOR, 5, HOST_SP_MAJOR, req_sp_major),
+        (VER_SERVICEPACKMINOR, 4, HOST_SP_MINOR, req_sp_minor),
+    ];
+    let mut primary_cond = 0u8;
+    for &(flag, bit, _, _) in &tuple_fields {
+        if (type_mask & flag) != 0 {
+            primary_cond = extract_ver_cond(cond_mask, bit);
+            break;
+        }
+    }
+    if primary_cond != 0 {
+        let mut decided = false;
+        let mut ok = true;
+        for &(flag, bit, actual, req) in &tuple_fields {
+            if (type_mask & flag) == 0 {
+                continue;
+            }
+            let cond = extract_ver_cond(cond_mask, bit);
+            match cond {
+                VER_GREATER | VER_GREATER_EQUAL => {
+                    if actual > req {
+                        decided = true;
+                        ok = true;
+                        break;
+                    }
+                    if actual < req {
+                        decided = true;
+                        ok = false;
+                        break;
+                    }
+                }
+                VER_LESS | VER_LESS_EQUAL => {
+                    if actual < req {
+                        decided = true;
+                        ok = true;
+                        break;
+                    }
+                    if actual > req {
+                        decided = true;
+                        ok = false;
+                        break;
+                    }
+                }
+                _ => {
+                    if !eval_u32_ver_cond(actual, req, cond) {
+                        return false;
+                    }
+                    decided = true;
+                }
+            }
+        }
+        if !decided {
+            ok = !matches!(primary_cond, VER_GREATER | VER_LESS);
+        }
+        if !ok {
+            return false;
+        }
+    }
+
+    if (type_mask & VER_BUILDNUMBER) != 0 {
+        let cond = extract_ver_cond(cond_mask, 2);
+        if !eval_u32_ver_cond(HOST_BUILD, req_build, cond) {
+            return false;
+        }
+    }
+    if (type_mask & VER_PLATFORMID) != 0 {
+        let cond = extract_ver_cond(cond_mask, 3);
+        if !eval_u32_ver_cond(HOST_PLATFORM, req_platform, cond) {
+            return false;
+        }
+    }
+    if (type_mask & VER_PRODUCT_TYPE) != 0 {
+        let cond = extract_ver_cond(cond_mask, 7);
+        if !eval_u32_ver_cond(HOST_PRODUCT, req_product, cond) {
+            return false;
+        }
+    }
+    if (type_mask & VER_SUITENAME) != 0 {
+        let cond = extract_ver_cond(cond_mask, 6);
+        let suite_ok = match cond {
+            VER_AND => (HOST_SUITE & req_suite) == req_suite,
+            VER_OR => (HOST_SUITE & req_suite) != 0,
+            _ => false,
+        };
+        if !suite_ok {
+            return false;
+        }
+    }
+    true
+}
+
+extern "win64" fn k32_verify_version_info(info: u64, mask: u32, cond: u64) -> i32 {
+    let ptr = core::ptr::with_exposed_provenance::<u8>(usize::try_from(info).unwrap_or(0));
+    if verify_windows_version_info(ptr, mask, cond) {
+        1
+    } else {
+        set_last_error_code(ERROR_OLD_WIN_VERSION);
+        0
+    }
+}
+
+extern "win64" fn k32_ver_set_condition_mask(mut mask: u64, type_mask: u32, cond: u8) -> u64 {
+    let cond_bits = u64::from(cond & 0x7);
+    let mut bit = 0u32;
+    while bit < 8 {
+        if (type_mask & (1u32 << bit)) != 0 {
+            let shift = bit * 3;
+            mask = (mask & !(0x7u64 << shift)) | (cond_bits << shift);
+        }
+        bit += 1;
+    }
     mask
 }
 
@@ -4810,5 +5019,74 @@ mod tests {
             assert_eq!(st2tz(core::ptr::null(), &leap, &mut local), 1);
             assert_eq!((local[0], local[1], local[3], local[4]), (2024, 2, 29, 12));
         }
+    }
+
+    #[test]
+    fn kernel32_verify_version_info_evaluates_win10_hierarchical_and_rejects_nt4() {
+        // VER_MINORVERSION=0x01, VER_MAJORVERSION=0x02, VER_BUILDNUMBER=0x04, VER_PLATFORMID=0x08
+        // VER_EQUAL=1, VER_GREATER=2, VER_GREATER_EQUAL=3, VER_LESS_EQUAL=5
+        let nt4_cond = k32_ver_set_condition_mask(
+            k32_ver_set_condition_mask(
+                k32_ver_set_condition_mask(0, 0x02, 1),
+                0x01,
+                1,
+            ),
+            0x08,
+            1,
+        );
+        assert_ne!(nt4_cond, 0, "VerSetConditionMask must encode condition bits");
+
+        // OSVERSIONINFOEXA: size=156, major=4, minor=0, build=0, platform=2 (NT 4.0)
+        let mut nt4_info = [0u8; 156];
+        nt4_info[0..4].copy_from_slice(&156u32.to_le_bytes());
+        nt4_info[4..8].copy_from_slice(&4u32.to_le_bytes());
+        nt4_info[8..12].copy_from_slice(&0u32.to_le_bytes());
+        nt4_info[16..20].copy_from_slice(&2u32.to_le_bytes());
+        assert_eq!(
+            k32_verify_version_info(
+                nt4_info.as_ptr().addr() as u64,
+                0x02 | 0x01 | 0x08,
+                nt4_cond,
+            ),
+            0,
+            "Windows 10.0 must NOT match Windows NT 4.0 equality check"
+        );
+
+        // Windows 7+ check: >= (6, 1) on Windows 10.0 must succeed hierarchically (10 > 6 even though 0 < 1).
+        let win7_cond = k32_ver_set_condition_mask(
+            k32_ver_set_condition_mask(0, 0x02, 3),
+            0x01,
+            3,
+        );
+        let mut win7_info = [0u8; 284];
+        win7_info[0..4].copy_from_slice(&284u32.to_le_bytes());
+        win7_info[4..8].copy_from_slice(&6u32.to_le_bytes());
+        win7_info[8..12].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(
+            k32_verify_version_info(
+                win7_info.as_ptr().addr() as u64,
+                0x02 | 0x01,
+                win7_cond,
+            ),
+            1,
+            "Windows 10.0 must satisfy >= 6.1"
+        );
+
+        // Windows 11 build check: >= (10, 0, build 22000) must return 0 on build 19045.
+        let win11_cond = k32_ver_set_condition_mask(win7_cond, 0x04, 3);
+        let mut win11_info = [0u8; 284];
+        win11_info[0..4].copy_from_slice(&284u32.to_le_bytes());
+        win11_info[4..8].copy_from_slice(&10u32.to_le_bytes());
+        win11_info[8..12].copy_from_slice(&0u32.to_le_bytes());
+        win11_info[12..16].copy_from_slice(&22000u32.to_le_bytes());
+        assert_eq!(
+            k32_verify_version_info(
+                win11_info.as_ptr().addr() as u64,
+                0x02 | 0x01 | 0x04,
+                win11_cond,
+            ),
+            0,
+            "Windows 10.0.19045 must NOT satisfy build >= 22000"
+        );
     }
 }

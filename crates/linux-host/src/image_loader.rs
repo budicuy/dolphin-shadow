@@ -477,6 +477,11 @@ pub fn load_and_run_executable_with_options(
         crate::os_wave5a::resolve_secur32_symbol,
     );
     loader.builtins_mut().register(
+        "security.dll",
+        crate::os_wave5a::BUILTIN_SECURITY_HANDLE,
+        crate::os_wave5a::resolve_secur32_symbol,
+    );
+    loader.builtins_mut().register(
         "userenv.dll",
         crate::os_wave5a::BUILTIN_USERENV_HANDLE,
         crate::os_wave5a::resolve_userenv_symbol,

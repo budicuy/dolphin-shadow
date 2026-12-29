@@ -254,12 +254,21 @@ extern "win64" fn ntdll_rtl_get_nt_version_numbers(
 }
 
 extern "win64" fn ntdll_rtl_verify_version_info(
-    _ver_info: *const u8,
-    _type_mask: u32,
-    _condition_mask: u64,
+    ver_info: *const u8,
+    type_mask: u32,
+    condition_mask: u64,
 ) -> u32 {
-    trace_named_call("ntdll.dll", "RtlVerifyVersionInfo", 0);
-    0
+    let status = if crate::kernel32_wave3a::verify_windows_version_info(
+        ver_info,
+        type_mask,
+        condition_mask,
+    ) {
+        0 // STATUS_SUCCESS
+    } else {
+        0xC000_0059 // STATUS_REVISION_MISMATCH
+    };
+    trace_named_call("ntdll.dll", "RtlVerifyVersionInfo", u64::from(status));
+    status
 }
 
 extern "win64" fn ntdll_nt_delay_execution(_alertable: u8, delay_interval: *const i64) -> u32 {
