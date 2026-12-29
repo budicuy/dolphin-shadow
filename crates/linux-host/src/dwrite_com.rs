@@ -213,17 +213,29 @@ struct FontRecord {
     bytes: Vec<u8>,
     win_path_utf16: Vec<u16>,
     ref_key_bytes: Vec<u8>,
+    is_custom: bool,
 }
 
 impl FontRecord {
     fn new(bytes: Vec<u8>, win_path: &str) -> Self {
+        Self::new_inner(bytes, win_path, false)
+    }
+
+    fn new_custom(bytes: Vec<u8>) -> Self {
+        let id = NEXT_CUSTOM_FONT_ID.fetch_add(1, Ordering::Relaxed);
+        let mut path = alloc::string::String::from(r"C:\windows\Fonts\__custom_");
+        let _ = core::fmt::write(&mut path, format_args!("{id}.ttf"));
+        Self::new_inner(bytes, &path, true)
+    }
+
+    fn new_inner(bytes: Vec<u8>, win_path: &str, is_custom: bool) -> Self {
         let win_path_utf16: Vec<u16> = win_path.encode_utf16().collect();
         let mut ref_key_bytes = Vec::with_capacity(win_path_utf16.len().saturating_add(1) * 2);
         for &u in &win_path_utf16 {
             ref_key_bytes.extend_from_slice(&u.to_le_bytes());
         }
         ref_key_bytes.extend_from_slice(&0u16.to_le_bytes());
-        Self { bytes, win_path_utf16, ref_key_bytes }
+        Self { bytes, win_path_utf16, ref_key_bytes, is_custom }
     }
 
     fn sfnt(&self) -> Option<SfntFont<'_>> {
@@ -274,6 +286,8 @@ enum ComPayload {
         custom_loader: u64,
     },
     LocalLoader,
+    LocalLoaderFor(Arc<FontRecord>),
+    MemoryLoader(Arc<FontRecord>),
     Stream(Arc<FontRecord>),
     Strings(u8),
     RenderingParams(RenderingParamsData),
@@ -311,6 +325,7 @@ struct DWriteVtbls {
     font_face: [usize; 18],
     font_file: [usize; 6],
     loader: [usize; 7],
+    memory_loader: [usize; 4],
     stream: [usize; 7],
     strings: [usize; 9],
     rendering_params: [usize; 8],
@@ -336,6 +351,7 @@ struct DWriteState {
 static INIT_DONE: AtomicBool = AtomicBool::new(false);
 static INIT_LOCK: AtomicBool = AtomicBool::new(false);
 static STATE_PTR: AtomicU64 = AtomicU64::new(0);
+static NEXT_CUSTOM_FONT_ID: AtomicU64 = AtomicU64::new(1);
 
 fn read_host_file(path_nul: &[u8]) -> Option<Vec<u8>> {
     let fd = sys_openat(FileDescriptor::AT_FDCWD, path_nul, O_RDONLY | O_CLOEXEC, 0).ok()?;
@@ -551,6 +567,10 @@ extern "win64" fn dw_loader_qi(this: u64, iid: *const u8, ppv: *mut u64) -> u32 
     qi_helper(this, iid, ppv, &[&IID_IDWRITE_FONT_FILE_LOADER, &IID_IDWRITE_LOCAL_FONT_FILE_LOADER])
 }
 
+extern "win64" fn dw_memory_loader_qi(this: u64, iid: *const u8, ppv: *mut u64) -> u32 {
+    qi_helper(this, iid, ppv, &[&IID_IDWRITE_FONT_FILE_LOADER])
+}
+
 extern "win64" fn dw_rp_qi(this: u64, iid: *const u8, ppv: *mut u64) -> u32 {
     qi_helper(this, iid, ppv, &[&IID_IDWRITE_RENDERING_PARAMS])
 }
@@ -762,9 +782,7 @@ extern "win64" fn dw_factory_create_custom_font_file_reference(
     };
     let s = state_ref();
     let font = match read_stream_from_loader(font_file_loader, key, key_size) {
-        Some(bytes) if SfntFont::parse(&bytes).is_some() => {
-            Arc::new(FontRecord::new(bytes, r"C:\windows\Fonts\custom.ttf"))
-        }
+        Some(bytes) if SfntFont::parse(&bytes).is_some() => Arc::new(FontRecord::new_custom(bytes)),
         _ => Arc::clone(&s.system_font),
     };
     com_external_add_ref(font_file_loader);
@@ -1568,15 +1586,33 @@ extern "win64" fn dw_file_get_loader(this: u64, pp_loader: *mut u64) -> u32 {
     if !write_out_u64(pp_loader, 0) {
         return E_POINTER;
     }
+    let s = state_ref();
     if let Some(obj) = com_obj_from_addr(this)
-        && let ComPayload::FontFile { custom_loader, .. } = &obj.payload
-        && *custom_loader != 0
+        && let ComPayload::FontFile { custom_loader, font, .. } = &obj.payload
     {
-        com_external_add_ref(*custom_loader);
-        write_out_u64(pp_loader, *custom_loader);
-        return S_OK;
+        if *custom_loader != 0 {
+            com_external_add_ref(*custom_loader);
+            write_out_u64(pp_loader, *custom_loader);
+            return S_OK;
+        }
+        if font.is_custom {
+            let loader = alloc_com_obj(
+                s.vtbls.memory_loader.as_ptr(),
+                ComPayload::MemoryLoader(Arc::clone(font)),
+            );
+            write_out_u64(pp_loader, loader);
+            return S_OK;
+        }
+        if !Arc::ptr_eq(font, &s.system_font) {
+            let loader = alloc_com_obj(
+                s.vtbls.loader.as_ptr(),
+                ComPayload::LocalLoaderFor(Arc::clone(font)),
+            );
+            write_out_u64(pp_loader, loader);
+            return S_OK;
+        }
     }
-    write_out_u64(pp_loader, addr_of_static_obj(&state_ref().loader));
+    write_out_u64(pp_loader, addr_of_static_obj(&s.loader));
     S_OK
 }
 
@@ -1608,19 +1644,28 @@ extern "win64" fn dw_file_analyze(
 }
 
 extern "win64" fn dw_loader_create_stream(
-    _this: u64,
+    this: u64,
     _key: *const u8,
     _key_size: u32,
     pp_stream: *mut u64,
 ) -> u32 {
-    if !write_out_u64(pp_stream, addr_of_static_obj(&state_ref().stream)) {
+    if !write_out_u64(pp_stream, 0) {
         return E_POINTER;
     }
+    let s = state_ref();
+    if let Some(obj) = com_obj_from_addr(this)
+        && let ComPayload::MemoryLoader(rec) | ComPayload::LocalLoaderFor(rec) = &obj.payload
+    {
+        let stream = alloc_com_obj(s.vtbls.stream.as_ptr(), ComPayload::Stream(Arc::clone(rec)));
+        write_out_u64(pp_stream, stream);
+        return S_OK;
+    }
+    write_out_u64(pp_stream, addr_of_static_obj(&s.stream));
     S_OK
 }
 
 extern "win64" fn dw_local_loader_get_path_len(
-    _this: u64,
+    this: u64,
     key: *const u8,
     key_size: u32,
     len_out: *mut u32,
@@ -1640,14 +1685,20 @@ extern "win64" fn dw_local_loader_get_path_len(
             return S_OK;
         }
     }
-    let path_len = u32::try_from(state_ref().system_font.win_path_utf16.len()).unwrap_or(0);
+    let path_len = if let Some(obj) = com_obj_from_addr(this)
+        && let ComPayload::LocalLoaderFor(rec) = &obj.payload
+    {
+        u32::try_from(rec.win_path_utf16.len()).unwrap_or(0)
+    } else {
+        u32::try_from(state_ref().system_font.win_path_utf16.len()).unwrap_or(0)
+    };
     // SAFETY: `len_out` non-null writable 4 byte.
     unsafe { len_out.write(path_len) };
     S_OK
 }
 
 extern "win64" fn dw_local_loader_get_path(
-    _this: u64,
+    this: u64,
     key: *const u8,
     key_size: u32,
     buf: *mut u16,
@@ -1664,6 +1715,11 @@ extern "win64" fn dw_local_loader_get_path(
             }
             return copy_utf16_out(&u16s, buf, buf_size);
         }
+    }
+    if let Some(obj) = com_obj_from_addr(this)
+        && let ComPayload::LocalLoaderFor(rec) = &obj.payload
+    {
+        return copy_utf16_out(&rec.win_path_utf16, buf, buf_size);
     }
     copy_utf16_out(&state_ref().system_font.win_path_utf16, buf, buf_size)
 }
@@ -2118,6 +2174,12 @@ fn init_dwrite_state() -> (u64, u64) {
                 (dw_local_loader_get_path_len as *const ()).addr(),
                 (dw_local_loader_get_path as *const ()).addr(),
                 (dw_local_loader_get_last_write_time as *const ()).addr(),
+            ],
+            memory_loader: [
+                (dw_memory_loader_qi as *const ()).addr(),
+                add,
+                rel,
+                (dw_loader_create_stream as *const ()).addr(),
             ],
             stream: [
                 qi,
@@ -2813,5 +2875,158 @@ mod tests {
         let _ = rel_fam(fam_out);
         let _ = rel_fam(custom_fam);
         let _ = rel_coll(custom_coll);
+    }
+
+    #[repr(C)]
+    struct MockMemStream {
+        vtbl: *const usize,
+        bytes: Vec<u8>,
+    }
+
+    extern "win64" fn mock_mem_stream_read(
+        this: u64,
+        frag_start: *mut u64,
+        off: u64,
+        sz: u64,
+        frag_ctx: *mut u64,
+    ) -> u32 {
+        // SAFETY: `this` adalah `MockMemStream` lokal test.
+        let m = unsafe { &*(this as *const MockMemStream) };
+        let Ok(o) = usize::try_from(off) else { return E_INVALIDARG };
+        let Ok(s) = usize::try_from(sz) else { return E_INVALIDARG };
+        let Some(end) = o.checked_add(s) else { return E_INVALIDARG };
+        if end > m.bytes.len() {
+            return E_INVALIDARG;
+        }
+        // SAFETY: `o <= m.bytes.len()` sudah divalidasi di atas.
+        let ptr = unsafe { m.bytes.as_ptr().add(o) };
+        write_out_u64(frag_start, u64::try_from(ptr.addr()).unwrap_or(0));
+        write_out_u64(frag_ctx, 1);
+        S_OK
+    }
+
+    extern "win64" fn mock_mem_stream_rel(_this: u64, _ctx: u64) {}
+
+    extern "win64" fn mock_mem_stream_size(this: u64, out_sz: *mut u64) -> u32 {
+        // SAFETY: `this` adalah `MockMemStream` lokal test.
+        let m = unsafe { &*(this as *const MockMemStream) };
+        write_out_u64(out_sz, u64::try_from(m.bytes.len()).unwrap_or(0));
+        S_OK
+    }
+
+    extern "win64" fn mock_mem_stream_time(_this: u64, out_t: *mut u64) -> u32 {
+        write_out_u64(out_t, 0);
+        S_OK
+    }
+
+    #[repr(C)]
+    struct MockMemLoader {
+        vtbl: *const usize,
+        stream_ptr: u64,
+    }
+
+    extern "win64" fn mock_mem_loader_create_stream(
+        this: u64,
+        _key: *const u8,
+        _key_sz: u32,
+        pp_stream: *mut u64,
+    ) -> u32 {
+        // SAFETY: `this` adalah `MockMemLoader` lokal test.
+        let m = unsafe { &*(this as *const MockMemLoader) };
+        write_out_u64(pp_stream, m.stream_ptr);
+        S_OK
+    }
+
+    #[test]
+    fn dwrite_custom_font_face_get_files_stream_matches_custom_font_bytes() {
+        let mut custom_bytes = state_ref().system_font.bytes.clone();
+        assert!(!custom_bytes.is_empty(), "system font must be loaded");
+        // Tambahkan 64 byte padding unik agar ukuran berbeda dari system font.
+        custom_bytes.extend_from_slice(&[0x5Au8; 64]);
+        let expected_len = custom_bytes.len();
+        assert_ne!(expected_len, state_ref().system_font.bytes.len());
+
+        let stream_vtbl: [usize; 7] = [
+            (mock_sink_qi as *const ()).addr(),
+            (mock_sink_add_rel as *const ()).addr(),
+            (mock_sink_add_rel as *const ()).addr(),
+            (mock_mem_stream_read as *const ()).addr(),
+            (mock_mem_stream_rel as *const ()).addr(),
+            (mock_mem_stream_size as *const ()).addr(),
+            (mock_mem_stream_time as *const ()).addr(),
+        ];
+        let stream_obj = MockMemStream { vtbl: stream_vtbl.as_ptr(), bytes: custom_bytes };
+        let stream_ptr = u64::try_from(core::ptr::from_ref(&stream_obj).addr()).unwrap_or(0);
+
+        let loader_vtbl: [usize; 4] = [
+            (mock_sink_qi as *const ()).addr(),
+            (mock_sink_add_rel as *const ()).addr(),
+            (mock_sink_add_rel as *const ()).addr(),
+            (mock_mem_loader_create_stream as *const ()).addr(),
+        ];
+        let loader_obj = MockMemLoader { vtbl: loader_vtbl.as_ptr(), stream_ptr };
+        let loader_ptr = u64::try_from(core::ptr::from_ref(&loader_obj).addr()).unwrap_or(0);
+
+        let mut factory = 0u64;
+        assert_eq!(dwrite_create_factory_impl(0, IID_IDWRITE_FACTORY.as_ptr(), &mut factory), S_OK);
+
+        let mut custom_file = 0u64;
+        let key = b"web-font-1";
+        assert_eq!(
+            dw_factory_create_custom_font_file_reference(
+                factory,
+                key.as_ptr(),
+                u32::try_from(key.len()).unwrap_or(0),
+                loader_ptr,
+                &mut custom_file,
+            ),
+            S_OK
+        );
+        let mut custom_face = 0u64;
+        assert_eq!(dw_factory_create_font_face(factory, 1, 1, &custom_file, 0, 0, &mut custom_face), S_OK);
+
+        // Jalur yang dipakai HarfBuzz/Skia: face->GetFiles -> file->GetLoader -> loader->CreateStreamFromKey.
+        let mut nfiles = 1u32;
+        let mut face_file = 0u64;
+        assert_eq!(dw_face_get_files(custom_face, &mut nfiles, &mut face_file), S_OK);
+
+        let mut ref_key = 0u64;
+        let mut ref_key_sz = 0u32;
+        assert_eq!(dw_file_get_ref_key(face_file, &mut ref_key, &mut ref_key_sz), S_OK);
+
+        let mut face_loader = 0u64;
+        assert_eq!(dw_file_get_loader(face_file, &mut face_loader), S_OK);
+
+        // Custom font dalam memori tidak boleh mengaku sebagai local disk loader.
+        // SAFETY: Slot 0 = QueryInterface pada IDWriteFontFileLoader valid.
+        let loader_qi: extern "win64" fn(u64, *const u8, *mut u64) -> u32 =
+            unsafe { core::mem::transmute(vtbl_slot(face_loader, 0)) };
+        let mut local_out = 0u64;
+        assert_eq!(
+            loader_qi(face_loader, IID_IDWRITE_LOCAL_FONT_FILE_LOADER.as_ptr(), &mut local_out),
+            E_NOINTERFACE
+        );
+
+        // CreateStreamFromKey harus mengembalikan byte font kustom, bukan system_font.
+        // SAFETY: Slot 3 = CreateStreamFromKey pada IDWriteFontFileLoader valid.
+        let create_stream: extern "win64" fn(u64, *const u8, u32, *mut u64) -> u32 =
+            unsafe { core::mem::transmute(vtbl_slot(face_loader, 3)) };
+        let mut out_stream = 0u64;
+        let ref_key_ptr =
+            core::ptr::with_exposed_provenance::<u8>(usize::try_from(ref_key).unwrap_or(0));
+        assert_eq!(create_stream(face_loader, ref_key_ptr, ref_key_sz, &mut out_stream), S_OK);
+        let mut out_size = 0u64;
+        assert_eq!(dw_stream_get_file_size(out_stream, &mut out_size), S_OK);
+        assert_eq!(
+            out_size,
+            u64::try_from(expected_len).unwrap_or(0),
+            "CreateStreamFromKey from face->GetFiles MUST serve custom font bytes, not system_font"
+        );
+
+        let _ = dw_release(out_stream);
+        let _ = dw_release(face_loader);
+        let _ = dw_release(face_file);
+        let _ = dw_release(custom_face);
+        let _ = dw_release(custom_file);
     }
 }
