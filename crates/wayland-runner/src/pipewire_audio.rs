@@ -160,6 +160,7 @@ unsafe impl Send for PipeWireApi {}
 unsafe impl Sync for PipeWireApi {}
 
 static PIPEWIRE_API: OnceLock<Result<PipeWireApi, String>> = OnceLock::new();
+static PIPEWIRE_OPEN_LOCK: Mutex<()> = Mutex::new(());
 
 fn load_pipewire_api() -> Result<&'static PipeWireApi, &'static str> {
     let res = PIPEWIRE_API.get_or_init(|| {
@@ -463,8 +464,12 @@ impl PipeWireSink {
 
     fn try_open_pipewire(rate: u32, ch: u32, ring: Arc<SpscAudioRing>) -> Option<PipeWireLive> {
         let api = load_pipewire_api().ok()?;
-        // SAFETY: `pw_init(NULL, NULL)` aman dipanggil idempoten oleh `libpipewire`.
-        unsafe { (api.pw_init)(core::ptr::null_mut(), core::ptr::null_mut()) };
+        let _open_guard = PIPEWIRE_OPEN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        static PW_INIT_ONCE: OnceLock<()> = OnceLock::new();
+        PW_INIT_ONCE.get_or_init(|| {
+            // SAFETY: `pw_init(NULL, NULL)` hanya dipanggil sekali di bawah `OnceLock` & `PIPEWIRE_OPEN_LOCK`.
+            unsafe { (api.pw_init)(core::ptr::null_mut(), core::ptr::null_mut()) };
+        });
         let loop_name = CString::new("win64-audio").ok()?;
         // SAFETY: `loop_name` null-terminated valid.
         let thread_loop = unsafe { (api.thread_loop_new)(loop_name.as_ptr(), core::ptr::null()) };
