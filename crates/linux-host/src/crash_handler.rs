@@ -301,6 +301,37 @@ extern "C" fn crash_signal_handler(sig: i32, siginfo: *const u8, ucontext: *cons
     if let Some(ctx_ptr) = unsafe { crate::thread_context::ThreadContext::current_thread_context() }
     {
         // SAFETY: `ctx_ptr` menunjuk `ThreadContext` milik thread yang sedang mengalami crash.
+        let (stack_limit, stack_base) = unsafe { (*ctx_ptr).stack_bounds() };
+        let sp = read_greg(ucontext, REG_RSP);
+        if stack_base > stack_limit && sp >= stack_limit && sp < stack_base {
+            let mut bt_buf = [0u8; 768];
+            let mut bt_pos = 0usize;
+            push_bytes(&mut bt_buf, &mut bt_pos, b"  bt:");
+            let mut frames = 0usize;
+            let mut cur = sp & !7u64;
+            let mut scanned = 0usize;
+            while cur.saturating_add(8) <= stack_base && scanned < 256 && frames < 10 {
+                let slot_ptr = core::ptr::with_exposed_provenance::<u64>(
+                    usize::try_from(cur).unwrap_or(0),
+                );
+                // SAFETY: `cur` berada di dalam `[stack_limit, stack_base)` thread ini dan aligned 8 byte.
+                let val = unsafe { core::ptr::read_unaligned(slot_ptr) };
+                let mut tmp = [0u8; 96];
+                let tlen = format_fault_location(val, &mut tmp);
+                if tlen > 0 && !tmp[..tlen].starts_with(b"unknown+") {
+                    push_bytes(&mut bt_buf, &mut bt_pos, if frames == 0 { b" " } else { b" <- " });
+                    push_bytes(&mut bt_buf, &mut bt_pos, &tmp[..tlen]);
+                    frames += 1;
+                }
+                cur = cur.saturating_add(8);
+                scanned += 1;
+            }
+            if frames > 0 {
+                push_bytes(&mut bt_buf, &mut bt_pos, b"\n");
+                let _ = sys_write(FileDescriptor::STANDARD_ERROR, &bt_buf[..bt_pos]);
+            }
+        }
+        // SAFETY: `ctx_ptr` menunjuk `ThreadContext` milik thread yang sedang mengalami crash.
         unsafe { (*ctx_ptr).dump_call_ring_to_stderr() };
     }
     sys_exit_group(128i32.saturating_add(sig));
