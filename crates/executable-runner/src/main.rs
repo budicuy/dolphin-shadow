@@ -180,7 +180,7 @@ extern "C" fn runner_main(argc: usize, argv: *const *const u8) -> ! {
                 inspect_executable_with_registry(
                     &bytes,
                     FileDescriptor::STANDARD_OUTPUT,
-                    &SymbolRegistry::wave_four_a(),
+                    &SymbolRegistry::wave_four_c(),
                 )
             })
             .map(|()| 0),
@@ -242,7 +242,7 @@ extern "C" fn runner_main(argc: usize, argv: *const *const u8) -> ! {
                 parent_process_name: parent_buf,
                 block_first_net_req,
                 stub_wintrust,
-            driver_mode,
+                driver_mode,
             };
             let options = RunnerOptions {
                 trace_filter,

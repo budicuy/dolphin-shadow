@@ -63,7 +63,7 @@ fn run_cli() -> Result<i32, String> {
             inspect_executable_with_registry(
                 &bytes,
                 FileDescriptor::STANDARD_OUTPUT,
-                &SymbolRegistry::wave_four_a(),
+                &SymbolRegistry::wave_four_c(),
             )
             .map_err(|err| format!("inspect failed: {err:?}"))?;
             Ok(0)
@@ -312,6 +312,7 @@ fn run_cli() -> Result<i32, String> {
                 process_spawner: Some(&posix_spawner::POSIX_PROCESS_SPAWNER),
                 dns_resolver: Some(&net_crypto_hooks::GLIBC_DNS_RESOLVER),
                 crypto_verifier: Some(&net_crypto_hooks::OPENSSL_CRYPTO_VERIFIER),
+                crypto_provider: Some(&net_crypto_hooks::OPENSSL_CRYPTO_PROVIDER),
                 extra_builtins: &extras,
                 compat_options,
                 drive_map: drive_map_opt,

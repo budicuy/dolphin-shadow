@@ -5,8 +5,11 @@ use core::ffi::{c_char, c_int, c_void};
 use std::ffi::CString;
 use std::sync::OnceLock;
 
-use linux_host::{CryptoVerifier, DnsAddressRecord, DnsResolver};
+use linux_host::{
+    CryptoProvider, CryptoProviderError, CryptoVerifier, DnsAddressRecord, DnsResolver,
+};
 use smallvec::SmallVec;
+use windows_runtime::crypto_types::{CipherChainingMode, CryptoAlgorithm};
 
 use crate::ffi::DynamicLibrary;
 
@@ -268,6 +271,352 @@ impl CryptoVerifier for OpenSslCryptoVerifier {
     }
 }
 
+type EvpMdFn = unsafe extern "C" fn() -> *const c_void;
+type EvpMdCtxNewFn = unsafe extern "C" fn() -> *mut c_void;
+type EvpMdCtxFreeFn = unsafe extern "C" fn(*mut c_void);
+type EvpDigestInitExFn =
+    unsafe extern "C" fn(*mut c_void, *const c_void, *mut c_void) -> c_int;
+type EvpDigestUpdateFn = unsafe extern "C" fn(*mut c_void, *const c_void, usize) -> c_int;
+type EvpDigestFinalExFn = unsafe extern "C" fn(*mut c_void, *mut u8, *mut u32) -> c_int;
+type HmacFn = unsafe extern "C" fn(
+    *const c_void,
+    *const c_void,
+    c_int,
+    *const u8,
+    usize,
+    *mut u8,
+    *mut u32,
+) -> *mut u8;
+type EvpCipherFn = unsafe extern "C" fn() -> *const c_void;
+type EvpCipherCtxNewFn = unsafe extern "C" fn() -> *mut c_void;
+type EvpCipherCtxFreeFn = unsafe extern "C" fn(*mut c_void);
+type EvpEncryptInitExFn = unsafe extern "C" fn(
+    *mut c_void,
+    *const c_void,
+    *mut c_void,
+    *const u8,
+    *const u8,
+) -> c_int;
+type EvpCipherCtxSetPaddingFn = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
+type EvpCipherCtxCtrlFn = unsafe extern "C" fn(*mut c_void, c_int, c_int, *mut c_void) -> c_int;
+type EvpEncryptUpdateFn =
+    unsafe extern "C" fn(*mut c_void, *mut u8, *mut c_int, *const u8, c_int) -> c_int;
+type EvpEncryptFinalExFn = unsafe extern "C" fn(*mut c_void, *mut u8, *mut c_int) -> c_int;
+
+const EVP_CTRL_GCM_SET_IVLEN: c_int = 0x9;
+const EVP_CTRL_GCM_GET_TAG: c_int = 0x10;
+
+struct OpenSslEvpApi {
+    _lib: &'static DynamicLibrary,
+    sha256: EvpMdFn,
+    sha384: EvpMdFn,
+    sha512: EvpMdFn,
+    sha1: EvpMdFn,
+    md5: EvpMdFn,
+    md_ctx_new: EvpMdCtxNewFn,
+    md_ctx_free: EvpMdCtxFreeFn,
+    digest_init_ex: EvpDigestInitExFn,
+    digest_update: EvpDigestUpdateFn,
+    digest_final_ex: EvpDigestFinalExFn,
+    hmac: HmacFn,
+    aes_128_cbc: EvpCipherFn,
+    aes_192_cbc: EvpCipherFn,
+    aes_256_cbc: EvpCipherFn,
+    aes_128_gcm: EvpCipherFn,
+    aes_192_gcm: EvpCipherFn,
+    aes_256_gcm: EvpCipherFn,
+    cipher_ctx_new: EvpCipherCtxNewFn,
+    cipher_ctx_free: EvpCipherCtxFreeFn,
+    encrypt_init_ex: EvpEncryptInitExFn,
+    cipher_ctx_set_padding: EvpCipherCtxSetPaddingFn,
+    cipher_ctx_ctrl: EvpCipherCtxCtrlFn,
+    encrypt_update: EvpEncryptUpdateFn,
+    encrypt_final_ex: EvpEncryptFinalExFn,
+}
+
+// SAFETY: Seluruh pointer fungsi berasal dari `libcrypto.so` residen seumur hidup proses.
+unsafe impl Send for OpenSslEvpApi {}
+// SAFETY: Tiap pemanggilan memakai `EVP_MD_CTX`/`EVP_CIPHER_CTX` lokal tersendiri.
+unsafe impl Sync for OpenSslEvpApi {}
+
+static OPENSSL_EVP: OnceLock<Result<OpenSslEvpApi, String>> = OnceLock::new();
+
+fn load_evp_api() -> Result<&'static OpenSslEvpApi, CryptoProviderError> {
+    let res = OPENSSL_EVP.get_or_init(|| {
+        let lib = DynamicLibrary::open("libcrypto.so.3")
+            .or_else(|_| DynamicLibrary::open("libcrypto.so.4"))
+            .or_else(|_| DynamicLibrary::open("libcrypto.so"))?;
+        let leaked: &'static DynamicLibrary = Box::leak(Box::new(lib));
+        let sha256_p = leaked.symbol("EVP_sha256")?;
+        let sha384_p = leaked.symbol("EVP_sha384")?;
+        let sha512_p = leaked.symbol("EVP_sha512")?;
+        let sha1_p = leaked.symbol("EVP_sha1")?;
+        let md5_p = leaked.symbol("EVP_md5")?;
+        let md_new_p = leaked.symbol("EVP_MD_CTX_new")?;
+        let md_free_p = leaked.symbol("EVP_MD_CTX_free")?;
+        let dig_init_p = leaked.symbol("EVP_DigestInit_ex")?;
+        let dig_upd_p = leaked.symbol("EVP_DigestUpdate")?;
+        let dig_fin_p = leaked.symbol("EVP_DigestFinal_ex")?;
+        let hmac_p = leaked.symbol("HMAC")?;
+        let a128c_p = leaked.symbol("EVP_aes_128_cbc")?;
+        let a192c_p = leaked.symbol("EVP_aes_192_cbc")?;
+        let a256c_p = leaked.symbol("EVP_aes_256_cbc")?;
+        let a128g_p = leaked.symbol("EVP_aes_128_gcm")?;
+        let a192g_p = leaked.symbol("EVP_aes_192_gcm")?;
+        let a256g_p = leaked.symbol("EVP_aes_256_gcm")?;
+        let cctx_new_p = leaked.symbol("EVP_CIPHER_CTX_new")?;
+        let cctx_free_p = leaked.symbol("EVP_CIPHER_CTX_free")?;
+        let enc_init_p = leaked.symbol("EVP_EncryptInit_ex")?;
+        let set_pad_p = leaked.symbol("EVP_CIPHER_CTX_set_padding")?;
+        let ctrl_p = leaked.symbol("EVP_CIPHER_CTX_ctrl")?;
+        let enc_upd_p = leaked.symbol("EVP_EncryptUpdate")?;
+        let enc_fin_p = leaked.symbol("EVP_EncryptFinal_ex")?;
+        // SAFETY: Seluruh simbol cocok dengan ABI C OpenSSL 3/4 EVP API.
+        unsafe {
+            Ok(OpenSslEvpApi {
+                _lib: leaked,
+                sha256: core::mem::transmute::<*mut c_void, EvpMdFn>(sha256_p.as_ptr()),
+                sha384: core::mem::transmute::<*mut c_void, EvpMdFn>(sha384_p.as_ptr()),
+                sha512: core::mem::transmute::<*mut c_void, EvpMdFn>(sha512_p.as_ptr()),
+                sha1: core::mem::transmute::<*mut c_void, EvpMdFn>(sha1_p.as_ptr()),
+                md5: core::mem::transmute::<*mut c_void, EvpMdFn>(md5_p.as_ptr()),
+                md_ctx_new: core::mem::transmute::<*mut c_void, EvpMdCtxNewFn>(md_new_p.as_ptr()),
+                md_ctx_free: core::mem::transmute::<*mut c_void, EvpMdCtxFreeFn>(md_free_p.as_ptr()),
+                digest_init_ex: core::mem::transmute::<*mut c_void, EvpDigestInitExFn>(dig_init_p.as_ptr()),
+                digest_update: core::mem::transmute::<*mut c_void, EvpDigestUpdateFn>(dig_upd_p.as_ptr()),
+                digest_final_ex: core::mem::transmute::<*mut c_void, EvpDigestFinalExFn>(dig_fin_p.as_ptr()),
+                hmac: core::mem::transmute::<*mut c_void, HmacFn>(hmac_p.as_ptr()),
+                aes_128_cbc: core::mem::transmute::<*mut c_void, EvpCipherFn>(a128c_p.as_ptr()),
+                aes_192_cbc: core::mem::transmute::<*mut c_void, EvpCipherFn>(a192c_p.as_ptr()),
+                aes_256_cbc: core::mem::transmute::<*mut c_void, EvpCipherFn>(a256c_p.as_ptr()),
+                aes_128_gcm: core::mem::transmute::<*mut c_void, EvpCipherFn>(a128g_p.as_ptr()),
+                aes_192_gcm: core::mem::transmute::<*mut c_void, EvpCipherFn>(a192g_p.as_ptr()),
+                aes_256_gcm: core::mem::transmute::<*mut c_void, EvpCipherFn>(a256g_p.as_ptr()),
+                cipher_ctx_new: core::mem::transmute::<*mut c_void, EvpCipherCtxNewFn>(cctx_new_p.as_ptr()),
+                cipher_ctx_free: core::mem::transmute::<*mut c_void, EvpCipherCtxFreeFn>(cctx_free_p.as_ptr()),
+                encrypt_init_ex: core::mem::transmute::<*mut c_void, EvpEncryptInitExFn>(enc_init_p.as_ptr()),
+                cipher_ctx_set_padding: core::mem::transmute::<*mut c_void, EvpCipherCtxSetPaddingFn>(set_pad_p.as_ptr()),
+                cipher_ctx_ctrl: core::mem::transmute::<*mut c_void, EvpCipherCtxCtrlFn>(ctrl_p.as_ptr()),
+                encrypt_update: core::mem::transmute::<*mut c_void, EvpEncryptUpdateFn>(enc_upd_p.as_ptr()),
+                encrypt_final_ex: core::mem::transmute::<*mut c_void, EvpEncryptFinalExFn>(enc_fin_p.as_ptr()),
+            })
+        }
+    });
+    match res {
+        Ok(api) => Ok(api),
+        Err(_) => Err(CryptoProviderError::Unavailable),
+    }
+}
+
+fn evp_md_for(api: &OpenSslEvpApi, alg: CryptoAlgorithm) -> Option<*const c_void> {
+    // SAFETY: Fungsi `EVP_*` mengembalikan pointer statis `EVP_MD` konstan milik OpenSSL.
+    unsafe {
+        match alg {
+            CryptoAlgorithm::Sha256 => Some((api.sha256)()),
+            CryptoAlgorithm::Sha384 => Some((api.sha384)()),
+            CryptoAlgorithm::Sha512 => Some((api.sha512)()),
+            CryptoAlgorithm::Sha1 => Some((api.sha1)()),
+            CryptoAlgorithm::Md5 => Some((api.md5)()),
+            CryptoAlgorithm::Aes => None,
+        }
+    }
+}
+
+fn evp_cipher_for(
+    api: &OpenSslEvpApi,
+    mode: CipherChainingMode,
+    key_len: usize,
+) -> Option<*const c_void> {
+    // SAFETY: Fungsi `EVP_aes_*` mengembalikan pointer statis `EVP_CIPHER` konstan.
+    unsafe {
+        match (mode, key_len) {
+            (CipherChainingMode::Cbc, 16) => Some((api.aes_128_cbc)()),
+            (CipherChainingMode::Cbc, 24) => Some((api.aes_192_cbc)()),
+            (CipherChainingMode::Cbc, 32) => Some((api.aes_256_cbc)()),
+            (CipherChainingMode::Gcm, 16) => Some((api.aes_128_gcm)()),
+            (CipherChainingMode::Gcm, 24) => Some((api.aes_192_gcm)()),
+            (CipherChainingMode::Gcm, 32) => Some((api.aes_256_gcm)()),
+            _ => None,
+        }
+    }
+}
+
+/// OpenSslCryptoProvider - Implementasi `CryptoProvider` berbasis OpenSSL (`libcrypto.so.3`/`.4`).
+pub struct OpenSslCryptoProvider;
+
+/// Instance statis `OpenSslCryptoProvider`.
+pub static OPENSSL_CRYPTO_PROVIDER: OpenSslCryptoProvider = OpenSslCryptoProvider;
+
+impl CryptoProvider for OpenSslCryptoProvider {
+    fn hash_oneshot(
+        &self,
+        alg: CryptoAlgorithm,
+        data: &[u8],
+        out: &mut [u8],
+    ) -> Result<usize, CryptoProviderError> {
+        let Some(expected_u32) = alg.digest_len() else {
+            return Err(CryptoProviderError::UnsupportedAlgorithm);
+        };
+        let expected = usize::try_from(expected_u32).map_err(|_| CryptoProviderError::BackendFailure)?;
+        if out.len() < expected {
+            return Err(CryptoProviderError::BufferTooSmall);
+        }
+        let api = load_evp_api()?;
+        let md = evp_md_for(api, alg).ok_or(CryptoProviderError::UnsupportedAlgorithm)?;
+        // SAFETY: Mengalokasikan dan melepas `EVP_MD_CTX` lokal dalam fungsi ini.
+        unsafe {
+            let ctx = (api.md_ctx_new)();
+            if ctx.is_null() {
+                return Err(CryptoProviderError::BackendFailure);
+            }
+            let mut out_len = 0u32;
+            let ok = (api.digest_init_ex)(ctx, md, core::ptr::null_mut()) == 1
+                && (data.is_empty()
+                    || (api.digest_update)(ctx, data.as_ptr().cast::<c_void>(), data.len()) == 1)
+                && (api.digest_final_ex)(ctx, out.as_mut_ptr(), &mut out_len) == 1;
+            (api.md_ctx_free)(ctx);
+            if ok {
+                usize::try_from(out_len).map_err(|_| CryptoProviderError::BackendFailure)
+            } else {
+                Err(CryptoProviderError::BackendFailure)
+            }
+        }
+    }
+
+    fn hmac_oneshot(
+        &self,
+        alg: CryptoAlgorithm,
+        key: &[u8],
+        data: &[u8],
+        out: &mut [u8],
+    ) -> Result<usize, CryptoProviderError> {
+        let Some(expected_u32) = alg.digest_len() else {
+            return Err(CryptoProviderError::UnsupportedAlgorithm);
+        };
+        let expected = usize::try_from(expected_u32).map_err(|_| CryptoProviderError::BackendFailure)?;
+        if out.len() < expected {
+            return Err(CryptoProviderError::BufferTooSmall);
+        }
+        let key_len_i32 = c_int::try_from(key.len()).map_err(|_| CryptoProviderError::InvalidParameter)?;
+        let api = load_evp_api()?;
+        let md = evp_md_for(api, alg).ok_or(CryptoProviderError::UnsupportedAlgorithm)?;
+        let mut out_len = 0u32;
+        // SAFETY: Buffer `key`, `data`, dan `out` valid selama panggilan `HMAC`.
+        let ptr = unsafe {
+            (api.hmac)(
+                md,
+                key.as_ptr().cast::<c_void>(),
+                key_len_i32,
+                data.as_ptr(),
+                data.len(),
+                out.as_mut_ptr(),
+                &mut out_len,
+            )
+        };
+        if ptr.is_null() {
+            return Err(CryptoProviderError::BackendFailure);
+        }
+        usize::try_from(out_len).map_err(|_| CryptoProviderError::BackendFailure)
+    }
+
+    fn aes_encrypt(
+        &self,
+        mode: CipherChainingMode,
+        key: &[u8],
+        iv_or_nonce: &[u8],
+        aad: &[u8],
+        plaintext: &[u8],
+        pkcs7_pad: bool,
+        out: &mut [u8],
+        tag_out: Option<&mut [u8]>,
+    ) -> Result<usize, CryptoProviderError> {
+        let api = load_evp_api()?;
+        let cipher = evp_cipher_for(api, mode, key.len())
+            .ok_or(CryptoProviderError::InvalidParameter)?;
+        if mode == CipherChainingMode::Cbc && !pkcs7_pad && !plaintext.len().is_multiple_of(16) {
+            return Err(CryptoProviderError::InvalidBufferSize);
+        }
+        let required = match mode {
+            CipherChainingMode::Cbc if pkcs7_pad => plaintext.len() + (16 - (plaintext.len() % 16)),
+            _ => plaintext.len(),
+        };
+        if out.len() < required {
+            return Err(CryptoProviderError::BufferTooSmall);
+        }
+        let mut iv_buf = [0u8; 16];
+        let iv_ptr = match mode {
+            CipherChainingMode::Cbc => {
+                let copy_n = iv_or_nonce.len().min(16);
+                iv_buf[..copy_n].copy_from_slice(&iv_or_nonce[..copy_n]);
+                iv_buf.as_ptr()
+            }
+            CipherChainingMode::Gcm => iv_or_nonce.as_ptr(),
+        };
+        // SAFETY: `ctx` dimiliki lokal, seluruh buffer input/output valid sepanjang panggilan.
+        unsafe {
+            let ctx = (api.cipher_ctx_new)();
+            if ctx.is_null() {
+                return Err(CryptoProviderError::BackendFailure);
+            }
+            let init_ok = if mode == CipherChainingMode::Gcm {
+                let nonce_len =
+                    c_int::try_from(iv_or_nonce.len()).map_err(|_| CryptoProviderError::InvalidParameter)?;
+                (api.encrypt_init_ex)(ctx, cipher, core::ptr::null_mut(), core::ptr::null(), core::ptr::null()) == 1
+                    && (api.cipher_ctx_ctrl)(ctx, EVP_CTRL_GCM_SET_IVLEN, nonce_len, core::ptr::null_mut()) == 1
+                    && (api.encrypt_init_ex)(ctx, core::ptr::null(), core::ptr::null_mut(), key.as_ptr(), iv_ptr) == 1
+            } else {
+                (api.encrypt_init_ex)(ctx, cipher, core::ptr::null_mut(), key.as_ptr(), iv_ptr) == 1
+                    && (api.cipher_ctx_set_padding)(ctx, i32::from(pkcs7_pad)) == 1
+            };
+            if !init_ok {
+                (api.cipher_ctx_free)(ctx);
+                return Err(CryptoProviderError::BackendFailure);
+            }
+            let mut tmp_len: c_int = 0;
+            if mode == CipherChainingMode::Gcm && !aad.is_empty() {
+                let aad_len =
+                    c_int::try_from(aad.len()).map_err(|_| CryptoProviderError::InvalidParameter)?;
+                if (api.encrypt_update)(ctx, core::ptr::null_mut(), &mut tmp_len, aad.as_ptr(), aad_len) != 1 {
+                    (api.cipher_ctx_free)(ctx);
+                    return Err(CryptoProviderError::BackendFailure);
+                }
+            }
+            let mut out_len1: c_int = 0;
+            let pt_len = c_int::try_from(plaintext.len()).map_err(|_| CryptoProviderError::InvalidParameter)?;
+            let upd_ok = if plaintext.is_empty() {
+                true
+            } else {
+                (api.encrypt_update)(ctx, out.as_mut_ptr(), &mut out_len1, plaintext.as_ptr(), pt_len) == 1
+            };
+            let mut out_len2: c_int = 0;
+            let written1 = usize::try_from(out_len1.max(0)).unwrap_or(0);
+            let fin_ok = upd_ok
+                && (api.encrypt_final_ex)(ctx, out.as_mut_ptr().add(written1), &mut out_len2) == 1;
+            let mut tag_ok = fin_ok;
+            if tag_ok
+                && mode == CipherChainingMode::Gcm
+                && let Some(tag_slice) = tag_out
+            {
+                let tlen = c_int::try_from(tag_slice.len())
+                    .map_err(|_| CryptoProviderError::InvalidParameter)?;
+                tag_ok = (api.cipher_ctx_ctrl)(
+                    ctx,
+                    EVP_CTRL_GCM_GET_TAG,
+                    tlen,
+                    tag_slice.as_mut_ptr().cast::<c_void>(),
+                ) == 1;
+            }
+            (api.cipher_ctx_free)(ctx);
+            if tag_ok {
+                let written2 = usize::try_from(out_len2.max(0)).unwrap_or(0);
+                Ok(written1.saturating_add(written2))
+            } else {
+                Err(CryptoProviderError::BackendFailure)
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -299,5 +648,96 @@ mod tests {
             !OPENSSL_CRYPTO_VERIFIER.verify_der_chain(b"not-a-valid-der-cert", &[]),
             "corrupted DER must be rejected"
         );
+    }
+
+    #[test]
+    fn openssl_crypto_provider_matches_nist_sha256_rfc4231_hmac_and_aes_cbc_gcm() {
+        let mut digest = [0u8; 32];
+        let n = OPENSSL_CRYPTO_PROVIDER.hash_oneshot(CryptoAlgorithm::Sha256, b"abc", &mut digest);
+        assert_eq!(n, Ok(32));
+        let expected_sha256: [u8; 32] = [
+            0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea, 0x41, 0x41, 0x40, 0xde, 0x5d, 0xae,
+            0x22, 0x23, 0xb0, 0x03, 0x61, 0xa3, 0x96, 0x17, 0x7a, 0x9c, 0xb4, 0x10, 0xff, 0x61,
+            0xf2, 0x00, 0x15, 0xad,
+        ];
+        assert_eq!(digest, expected_sha256);
+
+        let key_hmac = [0x0bu8; 20];
+        let mut mac = [0u8; 32];
+        let m = OPENSSL_CRYPTO_PROVIDER.hmac_oneshot(
+            CryptoAlgorithm::Sha256,
+            &key_hmac,
+            b"Hi There",
+            &mut mac,
+        );
+        assert_eq!(m, Ok(32));
+        let expected_hmac: [u8; 32] = [
+            0xb0, 0x34, 0x4c, 0x61, 0xd8, 0xdb, 0x38, 0x53, 0x5c, 0xa8, 0xaf, 0xce, 0xaf, 0x0b,
+            0xf1, 0x2b, 0x88, 0x1d, 0xc2, 0x00, 0xc9, 0x83, 0x3d, 0xa7, 0x26, 0xe9, 0x37, 0x6c,
+            0x2e, 0x32, 0xcf, 0xf7,
+        ];
+        assert_eq!(mac, expected_hmac);
+
+        // AES-128-CBC dengan PKCS7 padding & tanpa padding
+        let aes128_key = [0x2bu8; 16];
+        let iv = [0x01u8; 16];
+        let mut ct_pad = [0u8; 32];
+        let c1 = OPENSSL_CRYPTO_PROVIDER.aes_encrypt(
+            CipherChainingMode::Cbc,
+            &aes128_key,
+            &iv,
+            &[],
+            b"hello world",
+            true,
+            &mut ct_pad,
+            None,
+        );
+        assert_eq!(c1, Ok(16));
+        assert_ne!(&ct_pad[..16], &[0u8; 16]);
+
+        let mut ct_nopad = [0u8; 16];
+        let c2 = OPENSSL_CRYPTO_PROVIDER.aes_encrypt(
+            CipherChainingMode::Cbc,
+            &aes128_key,
+            &iv,
+            &[],
+            b"0123456789abcdef",
+            false,
+            &mut ct_nopad,
+            None,
+        );
+        assert_eq!(c2, Ok(16));
+        assert_ne!(ct_nopad, [0u8; 16]);
+
+        let err_short = OPENSSL_CRYPTO_PROVIDER.aes_encrypt(
+            CipherChainingMode::Cbc,
+            &aes128_key,
+            &iv,
+            &[],
+            b"short",
+            false,
+            &mut ct_nopad,
+            None,
+        );
+        assert_eq!(err_short, Err(CryptoProviderError::InvalidBufferSize));
+
+        // AES-256-GCM dengan auth tag 16 byte non-nol
+        let aes256_key = [0x42u8; 32];
+        let nonce = [0x09u8; 12];
+        let mut gcm_ct = [0u8; 11];
+        let mut tag = [0u8; 16];
+        let c3 = OPENSSL_CRYPTO_PROVIDER.aes_encrypt(
+            CipherChainingMode::Gcm,
+            &aes256_key,
+            &nonce,
+            b"aad",
+            b"secret data",
+            false,
+            &mut gcm_ct,
+            Some(&mut tag),
+        );
+        assert_eq!(c3, Ok(11));
+        assert_ne!(tag, [0u8; 16]);
+        assert_ne!(gcm_ct, *b"secret data");
     }
 }

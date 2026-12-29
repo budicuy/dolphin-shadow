@@ -1436,7 +1436,195 @@ extern "win64" fn wh_get_proxy_for_url(
     wh_get_default_proxy_config(info)
 }
 
-/// resolve_winhttp_symbol - Mencari alamat handler builtin `winhttp.dll` (20 simbol).
+/// UrlComponentsWLayout - Layout ABI Win64 untuk `URL_COMPONENTSW` (104 byte fixed-width).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+struct UrlComponentsWLayout {
+    dw_struct_size: u32,
+    pad0: u32,
+    lpsz_scheme: u64,
+    dw_scheme_length: u32,
+    n_scheme: u32,
+    lpsz_host_name: u64,
+    dw_host_name_length: u32,
+    n_port: u16,
+    pad1: u16,
+    lpsz_user_name: u64,
+    dw_user_name_length: u32,
+    pad2: u32,
+    lpsz_password: u64,
+    dw_password_length: u32,
+    pad3: u32,
+    lpsz_url_path: u64,
+    dw_url_path_length: u32,
+    pad4: u32,
+    lpsz_extra_info: u64,
+    dw_extra_info_length: u32,
+    pad5: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<UrlComponentsWLayout>() == 104);
+const _: () = assert!(core::mem::offset_of!(UrlComponentsWLayout, lpsz_host_name) == 24);
+const _: () = assert!(core::mem::offset_of!(UrlComponentsWLayout, n_port) == 36);
+const _: () = assert!(core::mem::offset_of!(UrlComponentsWLayout, lpsz_url_path) == 72);
+const _: () = assert!(core::mem::offset_of!(UrlComponentsWLayout, dw_url_path_length) == 80);
+
+fn assign_url_component(
+    base_ptr: *const u16,
+    units: &[u16],
+    range: core::ops::Range<usize>,
+    out_ptr: &mut u64,
+    out_len: &mut u32,
+) -> Result<(), u32> {
+    if *out_len == 0 && *out_ptr == 0 {
+        return Ok(());
+    }
+    let slice = &units[range.clone()];
+    let slice_len = u32::try_from(slice.len()).unwrap_or(0);
+    if *out_ptr == 0 {
+        // Mode zero-copy: arahkan pointer langsung ke dalam string URL input.
+        // SAFETY: `range.start <= units.len()` berada di dalam string input.
+        let p = unsafe { base_ptr.add(range.start) };
+        *out_ptr = u64::try_from(p.addr()).unwrap_or(0);
+        *out_len = slice_len;
+        Ok(())
+    } else {
+        // Mode copy: salin UTF-16LE + null terminator ke buffer pemanggil.
+        if *out_len <= slice_len {
+            *out_len = slice_len.saturating_add(1);
+            return Err(ERROR_INSUFFICIENT_BUFFER);
+        }
+        let dst = core::ptr::with_exposed_provenance_mut::<u16>(
+            usize::try_from(*out_ptr).unwrap_or(0),
+        );
+        // SAFETY: Kapasitas `*out_len > slice.len()` menjamin muat bersama null terminator.
+        unsafe {
+            core::ptr::copy_nonoverlapping(slice.as_ptr(), dst, slice.len());
+            dst.add(slice.len()).write_unaligned(0);
+        }
+        *out_len = slice_len;
+        Ok(())
+    }
+}
+
+extern "win64" fn wh_crack_url(
+    url_ptr: *const u16,
+    url_len: u32,
+    _flags: u32,
+    components_ptr: *mut UrlComponentsWLayout,
+) -> i32 {
+    if url_ptr.is_null() || components_ptr.is_null() {
+        set_last_error_code(ERROR_WINHTTP_INVALID_URL);
+        return 0;
+    }
+    // SAFETY: `components_ptr` telah diverifikasi non-null berukuran 104 byte.
+    let mut comp = unsafe { components_ptr.read_unaligned() };
+    if comp.dw_struct_size != 104 {
+        set_last_error_code(ERROR_WINHTTP_INVALID_URL);
+        return 0;
+    }
+    let count = if url_len == 0 {
+        let mut n = 0usize;
+        while n < 4096 {
+            // SAFETY: Membaca UTF-16LE null-terminated hingga batas 4096 code unit.
+            if unsafe { url_ptr.add(n).read_unaligned() } == 0 {
+                break;
+            }
+            n += 1;
+        }
+        n
+    } else {
+        usize::try_from(url_len).unwrap_or(0)
+    };
+    // SAFETY: `url_ptr` valid sepanjang `count` code unit UTF-16LE.
+    let units = unsafe { core::slice::from_raw_parts(url_ptr, count) };
+    let text = String::from_utf16_lossy(units);
+    let Some(scheme_sep) = text.find("://") else {
+        set_last_error_code(ERROR_WINHTTP_INVALID_URL);
+        return 0;
+    };
+    let scheme_str = &text[..scheme_sep];
+    let (n_scheme, default_port) = if scheme_str.eq_ignore_ascii_case("http") {
+        (1u32, 80u16)
+    } else if scheme_str.eq_ignore_ascii_case("https") {
+        (2u32, 443u16)
+    } else {
+        set_last_error_code(ERROR_WINHTTP_INVALID_URL);
+        return 0;
+    };
+    let after_scheme = scheme_sep + 3;
+    let rest = &text[after_scheme..];
+    let auth_end_rel = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..auth_end_rel];
+    if authority.is_empty() {
+        set_last_error_code(ERROR_WINHTTP_INVALID_URL);
+        return 0;
+    }
+    let (host_start, host_end, port) = if let Some(colon) = authority.rfind(':') {
+        let port_str = &authority[colon + 1..];
+        let Ok(parsed_port) = port_str.parse::<u16>() else {
+            set_last_error_code(ERROR_WINHTTP_INVALID_URL);
+            return 0;
+        };
+        (after_scheme, after_scheme + colon, parsed_port)
+    } else {
+        (after_scheme, after_scheme + auth_end_rel, default_port)
+    };
+    let path_abs = after_scheme + auth_end_rel;
+    let extra_abs = text[path_abs..]
+        .find(['?', '#'])
+        .map_or(text.len(), |r| path_abs + r);
+
+    // Pastikan seluruh offset ASCII sesuai indeks code unit UTF-16LE.
+    if !text.is_ascii() {
+        set_last_error_code(ERROR_WINHTTP_INVALID_URL);
+        return 0;
+    }
+    comp.n_scheme = n_scheme;
+    comp.n_port = port;
+    if let Err(err) = assign_url_component(
+        url_ptr,
+        units,
+        0..scheme_sep,
+        &mut comp.lpsz_scheme,
+        &mut comp.dw_scheme_length,
+    )
+    .and_then(|()| {
+        assign_url_component(
+            url_ptr,
+            units,
+            host_start..host_end,
+            &mut comp.lpsz_host_name,
+            &mut comp.dw_host_name_length,
+        )
+    })
+    .and_then(|()| {
+        assign_url_component(
+            url_ptr,
+            units,
+            path_abs..extra_abs,
+            &mut comp.lpsz_url_path,
+            &mut comp.dw_url_path_length,
+        )
+    })
+    .and_then(|()| {
+        assign_url_component(
+            url_ptr,
+            units,
+            extra_abs..units.len(),
+            &mut comp.lpsz_extra_info,
+            &mut comp.dw_extra_info_length,
+        )
+    }) {
+        set_last_error_code(err);
+        return 0;
+    }
+    // SAFETY: `components_ptr` valid dan writable 104 byte.
+    unsafe { components_ptr.write_unaligned(comp) };
+    1
+}
+
+/// resolve_winhttp_symbol - Mencari alamat handler builtin `winhttp.dll` (21 simbol).
 pub fn resolve_winhttp_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> {
     let SymbolLookup::Name(name) = lookup else {
         return None;
@@ -1445,6 +1633,7 @@ pub fn resolve_winhttp_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress
         "WinHttpAddRequestHeaders" => (wh_add_request_headers as *const ()).addr(),
         "WinHttpCloseHandle" => (wh_close_handle as *const ()).addr(),
         "WinHttpConnect" => (wh_connect as *const ()).addr(),
+        "WinHttpCrackUrl" => (wh_crack_url as *const ()).addr(),
         "WinHttpGetDefaultProxyConfiguration" => (wh_get_default_proxy_config as *const ()).addr(),
         "WinHttpGetIEProxyConfigForCurrentUser" => (wh_get_ie_proxy_config as *const ()).addr(),
         "WinHttpGetProxyForUrl" => (wh_get_proxy_for_url as *const ()).addr(),
@@ -1691,5 +1880,49 @@ mod tests {
         assert_eq!(wh_close_handle(req_tls), 1);
         assert_eq!(wh_close_handle(conn), 1);
         assert_eq!(wh_close_handle(sess), 1);
+    }
+
+    #[test]
+    fn winhttp_crack_url_supports_zero_copy_and_copy_modes_and_rejects_bad_urls() {
+        let Some(va) = resolve_winhttp_symbol(SymbolLookup::Name("WinHttpCrackUrl")) else {
+            panic!("missing WinHttpCrackUrl");
+        };
+        // SAFETY: Signature `WinHttpCrackUrl(LPCWSTR, DWORD, DWORD, LPURL_COMPONENTS) -> BOOL`.
+        let crack: extern "win64" fn(*const u16, u32, u32, *mut u8) -> i32 = unsafe {
+            core::mem::transmute(core::ptr::with_exposed_provenance::<()>(
+                usize::try_from(va.as_u64()).unwrap_or(0),
+            ))
+        };
+
+        let url = encode_utf16_nul("https://api.example.com:8443/v1/login?k=1");
+        let mut uc = [0u8; 104];
+        uc[0..4].copy_from_slice(&104u32.to_le_bytes());
+        // Zero-copy host (ptr=0, len=1) + path (ptr=0, len=1)
+        uc[32..36].copy_from_slice(&1u32.to_le_bytes());
+        uc[80..84].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(crack(url.as_ptr(), 0, 0, uc.as_mut_ptr()), 1);
+        let port = u16::from_le_bytes([uc[36], uc[37]]);
+        let host_len = u32::from_le_bytes([uc[32], uc[33], uc[34], uc[35]]);
+        let host_ptr = u64::from_le_bytes([uc[24], uc[25], uc[26], uc[27], uc[28], uc[29], uc[30], uc[31]]);
+        assert_eq!(port, 8443);
+        assert_eq!(host_len, 15);
+        assert_eq!(host_ptr, u64::try_from(url.as_ptr().addr()).unwrap_or(0) + 16);
+
+        // Copy mode
+        let mut host_buf = [0u16; 32];
+        let mut uc_copy = [0u8; 104];
+        uc_copy[0..4].copy_from_slice(&104u32.to_le_bytes());
+        uc_copy[24..32].copy_from_slice(&u64::try_from(host_buf.as_mut_ptr().addr()).unwrap_or(0).to_le_bytes());
+        uc_copy[32..36].copy_from_slice(&32u32.to_le_bytes());
+        assert_eq!(crack(url.as_ptr(), 0, 0, uc_copy.as_mut_ptr()), 1);
+        assert_eq!(&host_buf[..15], &url[8..23]);
+        assert_eq!(host_buf[15], 0);
+
+        // Invalid struct size & invalid scheme
+        let mut bad_uc = [0u8; 104];
+        bad_uc[0..4].copy_from_slice(&64u32.to_le_bytes());
+        assert_eq!(crack(url.as_ptr(), 0, 0, bad_uc.as_mut_ptr()), 0);
+        let ftp = encode_utf16_nul("ftp://example.com/file");
+        assert_eq!(crack(ftp.as_ptr(), 0, 0, uc.as_mut_ptr()), 0);
     }
 }

@@ -864,6 +864,132 @@ extern "win64" fn user32_set_window_pos(
 ///
 /// # Returns
 /// `Some(VirtualAddress)` jika simbol termasuk 25 simbol `user32.dll` Wave 2B.
+extern "win64" fn user32_enum_thread_windows(
+    _thread_id: u32,
+    callback: Option<extern "win64" fn(u64, i64) -> i32>,
+    l_param: i64,
+) -> i32 {
+    let Some(cb) = callback else {
+        return 0;
+    };
+    let mut hwnds = SmallVec::<[u64; 4]>::new();
+    {
+        let g = state_lock().lock().unwrap_or_else(|e| e.into_inner());
+        for candidate in [
+            g.active_hwnd,
+            g.focus_hwnd,
+            g.registry.foreground_window().map(|h| h.0).unwrap_or(0),
+        ] {
+            if candidate != 0 && !hwnds.contains(&candidate) {
+                hwnds.push(candidate);
+            }
+        }
+    }
+    for hwnd in hwnds {
+        if cb(hwnd, l_param) == 0 {
+            return 0;
+        }
+    }
+    1
+}
+
+extern "win64" fn user32_send_message_callback_w(
+    hwnd: u64,
+    msg: u32,
+    w_param: u64,
+    l_param: i64,
+    callback: Option<extern "win64" fn(u64, u32, u64, i64)>,
+    data: u64,
+) -> i32 {
+    let result = user32_send_message_w(hwnd, msg, w_param, l_param);
+    if let Some(cb) = callback {
+        cb(hwnd, msg, data, result);
+    }
+    1
+}
+
+extern "win64" fn user32_wvsprintf_a(
+    out_buf: *mut u8,
+    fmt_ptr: *const u8,
+    args_ptr: *const u64,
+) -> i32 {
+    if out_buf.is_null() || fmt_ptr.is_null() {
+        return 0;
+    }
+    let fmt_str = read_ansi_lossy(fmt_ptr, 1024);
+    let fmt = fmt_str.as_bytes();
+    let mut out = Vec::<u8>::with_capacity(fmt.len().saturating_add(32));
+    let mut idx = 0usize;
+    let mut arg_idx = 0usize;
+    while idx < fmt.len() && out.len() < 1023 {
+        if fmt[idx] == b'%' && idx + 1 < fmt.len() {
+            idx += 1;
+            let spec = fmt[idx];
+            if spec == b'%' {
+                out.push(b'%');
+                idx += 1;
+                continue;
+            }
+            let val = if args_ptr.is_null() {
+                0u64
+            } else {
+                // SAFETY: Mengambil argumen variadik 64-bit berurutan dari slot `va_list`.
+                let v = unsafe { args_ptr.add(arg_idx).read_unaligned() };
+                arg_idx += 1;
+                v
+            };
+            match spec {
+                b'd' | b'i' => {
+                    let s = format!(
+                        "{}",
+                        i32::from_ne_bytes(
+                            u32::try_from(val & 0xFFFF_FFFF).unwrap_or(0).to_ne_bytes()
+                        )
+                    );
+                    out.extend_from_slice(s.as_bytes());
+                }
+                b'u' => {
+                    let s = format!("{}", u32::try_from(val & 0xFFFF_FFFF).unwrap_or(0));
+                    out.extend_from_slice(s.as_bytes());
+                }
+                b'x' => {
+                    let s = format!("{:x}", u32::try_from(val & 0xFFFF_FFFF).unwrap_or(0));
+                    out.extend_from_slice(s.as_bytes());
+                }
+                b'X' => {
+                    let s = format!("{:X}", u32::try_from(val & 0xFFFF_FFFF).unwrap_or(0));
+                    out.extend_from_slice(s.as_bytes());
+                }
+                b's' => {
+                    let sp =
+                        core::ptr::with_exposed_provenance::<u8>(usize::try_from(val).unwrap_or(0));
+                    if !sp.is_null() {
+                        out.extend_from_slice(read_ansi_lossy(sp, 512).as_bytes());
+                    }
+                }
+                b'c' => {
+                    out.push(u8::try_from(val & 0xFF).unwrap_or(b'?'));
+                }
+                other => {
+                    out.push(b'%');
+                    out.push(other);
+                }
+            }
+            idx += 1;
+        } else {
+            out.push(fmt[idx]);
+            idx += 1;
+        }
+    }
+    let write_len = out.len().min(1023);
+    // SAFETY: `out_buf` writable hingga `write_len + 1` byte (batas dokumen `wvsprintfA` 1024 byte).
+    unsafe {
+        core::ptr::copy_nonoverlapping(out.as_ptr(), out_buf, write_len);
+        *out_buf.add(write_len) = 0;
+    }
+    i32::try_from(write_len).unwrap_or(0)
+}
+
 pub fn resolve_user32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> {
     let SymbolLookup::Name(name) = lookup else {
         return None;
@@ -1828,6 +1954,9 @@ fn resolve_user32_wave3b(name: &str) -> Option<usize> {
         "LoadImageW" => (u32_stub_load_image_w as *const ()).addr(),
         "MessageBoxA" => (u32_message_box_a as *const ()).addr(),
         "MessageBoxW" => (u32_message_box_w as *const ()).addr(),
+        "EnumThreadWindows" => (user32_enum_thread_windows as *const ()).addr(),
+        "SendMessageCallbackW" => (user32_send_message_callback_w as *const ()).addr(),
+        "wvsprintfA" => (user32_wvsprintf_a as *const ()).addr(),
         "MonitorFromRect" => (user32_monitor_from_rect as *const ()).addr(),
         "MonitorFromWindow" => (user32_monitor_from_window as *const ()).addr(),
         "MsgWaitForMultipleObjects" => (user32_msg_wait as *const ()).addr(),
@@ -2281,5 +2410,34 @@ mod tests {
         let title = b"Title\0";
         let body = b"Body\0";
         assert_eq!(u32_message_box_a(0, body.as_ptr(), title.as_ptr(), 0), 1);
+    }
+
+    #[test]
+    fn user32_wave4c_enum_thread_windows_send_callback_and_wvsprintf_a() {
+        for sym in ["EnumThreadWindows", "SendMessageCallbackW", "wvsprintfA"] {
+            assert!(
+                resolve_user32_symbol(SymbolLookup::Name(sym)).is_some(),
+                "missing user32 wave4c symbol: {sym}"
+            );
+        }
+        let Some(va) = resolve_user32_symbol(SymbolLookup::Name("wvsprintfA")) else {
+            panic!("missing wvsprintfA");
+        };
+        // SAFETY: Signature `wvsprintfA(LPSTR, LPCSTR, va_list) -> int`.
+        let wvs: extern "win64" fn(*mut u8, *const u8, *const u64) -> i32 = unsafe {
+            core::mem::transmute(core::ptr::with_exposed_provenance::<()>(
+                usize::try_from(va.as_u64()).unwrap_or(0),
+            ))
+        };
+        let mut out = [0u8; 64];
+        let label = c"ok";
+        let args: [u64; 3] = [42, 0xAB, u64::try_from(label.as_ptr().addr()).unwrap_or(0)];
+        let n = wvs(
+            out.as_mut_ptr(),
+            c"id=%d hex=%x str=%s".as_ptr().cast::<u8>(),
+            args.as_ptr(),
+        );
+        assert_eq!(&out[..usize::try_from(n).unwrap_or(0)], b"id=42 hex=ab str=ok");
+        assert_eq!(out[usize::try_from(n).unwrap_or(0)], 0);
     }
 }
