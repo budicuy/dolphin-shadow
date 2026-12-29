@@ -611,7 +611,6 @@ define_traced_stub!(stub_set_file_information_by_handle, "kernel32.dll", "SetFil
 define_traced_stub!(stub_set_thread_context, "kernel32.dll", "SetThreadContext", StubReturnKind::Win32Error(120));
 define_traced_stub!(stub_set_thread_stack_guarantee, "kernel32.dll", "SetThreadStackGuarantee", StubReturnKind::Win32Error(120));
 define_traced_stub!(stub_set_threadpool_thread_maximum, "kernel32.dll", "SetThreadpoolThreadMaximum", StubReturnKind::Zero);
-define_traced_stub!(stub_set_waitable_timer, "kernel32.dll", "SetWaitableTimer", StubReturnKind::Win32Error(120));
 define_traced_stub!(stub_sizeof_resource, "kernel32.dll", "SizeofResource", StubReturnKind::Win32Error(120));
 define_traced_stub!(stub_start_threadpool_io, "kernel32.dll", "StartThreadpoolIo", StubReturnKind::Win32Error(120));
 define_traced_stub!(stub_switch_to_fiber, "kernel32.dll", "SwitchToFiber", StubReturnKind::Win32Error(120));
@@ -719,7 +718,7 @@ pub fn resolve_kernel32_wave3a_stub(name: &str) -> Option<VirtualAddress> {
         "SetThreadpoolThreadMinimum" => (k32_set_threadpool_thread_minimum as *const ()).addr(),
         "SetThreadpoolTimer" => (crate::iocp_threadpool_api::k32_set_threadpool_timer as *const ()).addr(),
         "SetThreadpoolWait" => (crate::iocp_threadpool_api::k32_set_threadpool_wait as *const ()).addr(),
-        "SetWaitableTimer" => (stub_set_waitable_timer as *const ()).addr(),
+        "SetWaitableTimer" => (crate::iocp_threadpool_api::k32_set_waitable_timer as *const ()).addr(),
         "SizeofResource" => (stub_sizeof_resource as *const ()).addr(),
         "StartThreadpoolIo" => (stub_start_threadpool_io as *const ()).addr(),
         "SubmitThreadpoolWork" => (crate::iocp_threadpool_api::k32_submit_threadpool_work as *const ()).addr(),

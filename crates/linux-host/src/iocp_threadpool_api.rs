@@ -1387,6 +1387,191 @@ extern "win64" fn k32_create_waitable_timer_w(
     ret
 }
 
+struct WaitableTimerShared {
+    handle: u64,
+    timer_id: NtSyncObjectId,
+    generation: AtomicU32,
+    stop: FutexLock<Option<Arc<OwnedNtSyncFd>>>,
+}
+
+static WAITABLE_TIMERS: FutexLock<Vec<Arc<WaitableTimerShared>>> = FutexLock::new(Vec::new());
+
+struct WaitableTimerDispatch {
+    shared: Arc<WaitableTimerShared>,
+    stop_event: Arc<OwnedNtSyncFd>,
+    device_fd: FileDescriptor,
+    due_ms: u32,
+    period_ms: u32,
+    gen_id: u32,
+    already_signaled_due: bool,
+}
+
+// SAFETY: `WaitableTimerDispatch` dikirim eksklusif sekali ke worker thread baru.
+unsafe impl Send for WaitableTimerDispatch {}
+
+fn signal_waitable_timer_if_alive(timer_handle: u64, timer_id: NtSyncObjectId) -> bool {
+    with_runtime(|state| match state.handles.get(Handle(timer_handle)) {
+        Some(HandleEntry::NtSyncEvent(id)) if id == timer_id => {
+            state.ntsync.set_event(id).is_ok()
+        }
+        _ => false,
+    })
+    .unwrap_or(false)
+}
+
+extern "win64" fn waitable_timer_worker(raw: *mut u8) -> u32 {
+    if raw.is_null() {
+        return 0;
+    }
+    // SAFETY: `raw` berasal dari `Box::into_raw` pada `k32_set_waitable_timer`.
+    let job = unsafe { Box::from_raw(raw.cast::<WaitableTimerDispatch>()) };
+    if !job.already_signaled_due {
+        let outcome =
+            LinuxNtSyncDevice::wait_single_raw(job.device_fd, job.stop_event.0, job.due_ms);
+        if job.shared.generation.load(Ordering::Acquire) != job.gen_id
+            || matches!(outcome, Ok(NtSyncWaitOutcome::Signaled))
+        {
+            return 0;
+        }
+        if !signal_waitable_timer_if_alive(job.shared.handle, job.shared.timer_id) {
+            return 0;
+        }
+    }
+    if job.period_ms > 0 {
+        loop {
+            let tick =
+                LinuxNtSyncDevice::wait_single_raw(job.device_fd, job.stop_event.0, job.period_ms);
+            if job.shared.generation.load(Ordering::Acquire) != job.gen_id
+                || matches!(tick, Ok(NtSyncWaitOutcome::Signaled))
+            {
+                return 0;
+            }
+            if !signal_waitable_timer_if_alive(job.shared.handle, job.shared.timer_id) {
+                return 0;
+            }
+        }
+    }
+    0
+}
+
+/// k32_set_waitable_timer - Mempersenjatai handle timer NTSync untuk sinyal segera atau tertunda.
+///
+/// # Parameters
+/// - `timer_handle`: Handle timer hasil `CreateWaitableTimerW`.
+/// - `lp_due_time`: Pointer `LARGE_INTEGER` 100-ns (negatif relatif, `0`/masa lalu segera).
+/// - `period_ms`: Interval pengulangan dalam ms (`0` untuk one-shot).
+///
+/// # Returns
+/// `1` jika timer berhasil dipersenjatai, `0` bila handle atau parameter tidak valid.
+pub(crate) extern "win64" fn k32_set_waitable_timer(
+    timer_handle: u64,
+    lp_due_time: *const i64,
+    period_ms: i32,
+    _completion_routine: *mut u8,
+    _completion_arg: *mut u8,
+    _resume: i32,
+) -> i32 {
+    if lp_due_time.is_null() {
+        set_current_last_error(Win32Error::ERROR_INVALID_PARAMETER.0);
+        trace_named_call("kernel32.dll", "SetWaitableTimer", 0);
+        return 0;
+    }
+    let Some((device_fd, timer_id)) = with_runtime(|state| match state.handles.get(Handle(timer_handle)) {
+        Some(HandleEntry::NtSyncEvent(id)) => Some((state.ntsync.device_fd(), id)),
+        _ => None,
+    })
+    .flatten() else {
+        set_current_last_error(Win32Error::ERROR_INVALID_HANDLE.0);
+        trace_named_call("kernel32.dll", "SetWaitableTimer", 0);
+        return 0;
+    };
+
+    let due_ms = filetime_timeout_to_ms(lp_due_time);
+    let repeat_ms = if period_ms > 0 {
+        u32::try_from(period_ms).unwrap_or(0)
+    } else {
+        0
+    };
+
+    let shared = {
+        let mut timers = WAITABLE_TIMERS.lock();
+        if let Some(existing) = timers
+            .iter()
+            .find(|t| t.handle == timer_handle && t.timer_id == timer_id)
+            .cloned()
+        {
+            existing
+        } else {
+            let entry = Arc::new(WaitableTimerShared {
+                handle: timer_handle,
+                timer_id,
+                generation: AtomicU32::new(0),
+                stop: FutexLock::new(None),
+            });
+            timers.push(Arc::clone(&entry));
+            entry
+        }
+    };
+    let next_gen = shared.generation.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+    let prev_stop = {
+        let mut slot = shared.stop.lock();
+        slot.take()
+    };
+    if let Some(old) = prev_stop {
+        let _ = with_runtime(|state| state.ntsync.set_event(old.0));
+    }
+
+    let already_signaled_due = if due_ms == 0 {
+        let _ = signal_waitable_timer_if_alive(timer_handle, timer_id);
+        true
+    } else {
+        false
+    };
+
+    if !already_signaled_due || repeat_ms > 0 {
+        let stop_id = with_runtime(|state| {
+            state
+                .ntsync
+                .create_event(EventResetMode::Manual, InitialEventState::Nonsignaled)
+                .ok()
+        })
+        .flatten();
+        if let Some(sid) = stop_id {
+            let stop_event = Arc::new(OwnedNtSyncFd(sid));
+            {
+                let mut slot = shared.stop.lock();
+                *slot = Some(Arc::clone(&stop_event));
+            }
+            let raw = Box::into_raw(Box::new(WaitableTimerDispatch {
+                shared,
+                stop_event,
+                device_fd,
+                due_ms,
+                period_ms: repeat_ms,
+                gen_id: next_gen,
+                already_signaled_due,
+            }));
+            let th = win64_create_thread(
+                core::ptr::null_mut(),
+                0,
+                Some(waitable_timer_worker),
+                raw.cast::<u8>(),
+                0,
+                core::ptr::null_mut(),
+            );
+            if th == 0 {
+                // SAFETY: Thread gagal dibuat sehingga `raw` tetap dimiliki pemanggil.
+                unsafe { drop(Box::from_raw(raw)) };
+            } else {
+                let _ = win64_close_handle(th);
+            }
+        }
+    }
+
+    trace_named_call("kernel32.dll", "SetWaitableTimer", u64::from(due_ms));
+    1
+}
+
 extern "win64" fn k32_signal_object_and_wait(
     to_signal: u64,
     to_wait: u64,
@@ -2388,5 +2573,53 @@ mod tests {
             );
         }
         let _ = sys_unlinkat(FileDescriptor::AT_FDCWD, path_nul, 0);
+    }
+
+    #[test]
+    fn iocp_waitable_timer_signals_immediately_for_past_due_and_after_delay() {
+        let _serial = ACTIVE_RUNTIME_TEST_LOCK.lock();
+        let lock = FutexLock::new(make_test_state_for_sibling());
+        let _guard = ActiveRuntimeGuard::install(&lock);
+
+        let Some(set_va) =
+            crate::kernel32_wave3a_stubs::resolve_kernel32_wave3a_stub("SetWaitableTimer")
+        else {
+            panic!("missing SetWaitableTimer");
+        };
+        let set_ptr = core::ptr::with_exposed_provenance::<()>(
+            usize::try_from(set_va.as_u64()).unwrap_or(0),
+        );
+        // SAFETY: Alamat berasal dari resolver `kernel32.dll!SetWaitableTimer` ber-ABI `extern "win64"`.
+        let set_timer: extern "win64" fn(u64, *const i64, i32, *mut u8, *mut u8, i32) -> i32 =
+            unsafe { core::mem::transmute(set_ptr) };
+
+        let timer = k32_create_waitable_timer_w(core::ptr::null_mut(), 1, core::ptr::null());
+        assert_ne!(timer, 0);
+        // Handle tidak valid dan lpDueTime null wajib gagal (return 0).
+        let past_due: i64 = 1;
+        assert_eq!(set_timer(0, &past_due, 0, core::ptr::null_mut(), core::ptr::null_mut(), 0), 0);
+        assert_eq!(
+            set_timer(timer, core::ptr::null(), 0, core::ptr::null_mut(), core::ptr::null_mut(), 0),
+            0
+        );
+
+        // `due = 1` (tahun 1601, sudah lewat) wajib langsung memicu event `WAIT_OBJECT_0`.
+        assert_eq!(
+            set_timer(timer, &past_due, 0, core::ptr::null_mut(), core::ptr::null_mut(), 0),
+            1
+        );
+        assert_eq!(win64_wait_for_single_object(timer, 0), WAIT_OBJECT_0);
+        assert_eq!(win64_close_handle(timer), 1);
+
+        // Auto-reset timer dengan delay relatif 20 ms (`-200_000` * 100 ns).
+        let rel_timer = k32_create_waitable_timer_w(core::ptr::null_mut(), 0, core::ptr::null());
+        assert_ne!(rel_timer, 0);
+        let rel_due: i64 = -200_000;
+        assert_eq!(
+            set_timer(rel_timer, &rel_due, 0, core::ptr::null_mut(), core::ptr::null_mut(), 0),
+            1
+        );
+        assert_eq!(win64_wait_for_single_object(rel_timer, 250), WAIT_OBJECT_0);
+        assert_eq!(win64_close_handle(rel_timer), 1);
     }
 }
