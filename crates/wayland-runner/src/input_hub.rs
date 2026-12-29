@@ -915,9 +915,14 @@ impl InputHub {
                 32
             }
             RIDI_PREPARSEDDATA => {
-                if let Some((_, _, _)) = hid_match {
-                    let caps = windows_runtime::hid_gamepad::canonical_hid_caps();
-                    let needed = u32::try_from(core::mem::size_of_val(&caps)).unwrap_or(64);
+                if let Some((h_dev, _, _)) = hid_match {
+                    let slot = usize::try_from(h_dev.saturating_sub(RAW_DEVICE_HID_HANDLE_BASE))
+                        .unwrap_or(0);
+                    let desc =
+                        windows_runtime::hid_gamepad::HidPreparsedDescriptorLayout::new_for_slot(
+                            slot,
+                        );
+                    let needed = u32::try_from(core::mem::size_of_val(&desc)).unwrap_or(80);
                     if data.is_null() {
                         // SAFETY: `size` non-null dan writable 4 byte.
                         unsafe { size.write(needed) };
@@ -933,10 +938,11 @@ impl InputHub {
                     }
                     // SAFETY: `data` non-null dan berkapasitas minimal `needed` byte.
                     unsafe {
-                        data.cast::<windows_runtime::hid_gamepad::HidCapsLayout>()
-                            .write_unaligned(caps);
+                        data.cast::<windows_runtime::hid_gamepad::HidPreparsedDescriptorLayout>()
+                            .write_unaligned(desc);
                         size.write(needed);
                     }
+                    crate::hid_api::register_external_preparsed(data.addr() as u64, slot);
                     return needed;
                 }
                 // SAFETY: `size` non-null dan writable 4 byte.
@@ -1256,8 +1262,8 @@ mod tests {
         assert_eq!(info.payload[1], 0x02FF);
         assert_eq!(info.payload[3], (5u32 << 16) | 1u32);
 
-        let mut pd = [0u8; 64];
-        let mut pdsz = 64u32;
+        let mut pd = [0u8; 80];
+        let mut pdsz = 80u32;
         assert_eq!(
             hub.get_raw_device_info_w(
                 RAW_DEVICE_HID_HANDLE_BASE,
@@ -1266,7 +1272,17 @@ mod tests {
                 &mut pdsz,
                 &hid_devs,
             ),
-            64
+            80
+        );
+        // SAFETY: `pd` berkapasitas 80 byte berisi `HidPreparsedDescriptorLayout`.
+        let parsed = unsafe {
+            pd.as_ptr()
+                .cast::<windows_runtime::hid_gamepad::HidPreparsedDescriptorLayout>()
+                .read_unaligned()
+        };
+        assert_eq!(
+            parsed.magic,
+            windows_runtime::hid_gamepad::HID_PREPARSED_MAGIC
         );
     }
 

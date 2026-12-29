@@ -34,6 +34,13 @@ pub const HIDP_STATUS_BUFFER_TOO_SMALL: u32 = 0xC011_0004;
 pub const HIDP_STATUS_USAGE_NOT_FOUND: u32 = 0xC011_0006;
 /// Kode error `HidP_*` ketika data index tidak ditemukan.
 pub const HIDP_STATUS_DATA_INDEX_NOT_FOUND: u32 = 0xC011_0007;
+/// Kode error `HidP_*` ketika panjang buffer laporan tidak mencukupi.
+pub const HIDP_STATUS_INVALID_REPORT_LENGTH: u32 = 0xC011_000A;
+/// Kode error `HidP_*` ketika nilai usage berada di luar rentang valid.
+pub const HIDP_STATUS_VALUE_OUT_OF_RANGE: u32 = 0xC011_000B;
+
+/// Magic identifier untuk `HidPreparsedDescriptorLayout` yang dipakai bersama `RawInput` & `hid.dll`.
+pub const HID_PREPARSED_MAGIC: u64 = 0x4450_4948_3130_5652;
 
 /// Ukuran penuh `DIDEVICEINSTANCEW` Windows SDK (byte).
 pub const DIDEVICEINSTANCEW_SIZE: u32 = 1100;
@@ -427,6 +434,36 @@ const _: () = assert!(core::mem::offset_of!(HidCapsLayout, input_report_byte_len
 const _: () = assert!(core::mem::offset_of!(HidCapsLayout, number_input_button_caps) == 46);
 const _: () = assert!(core::mem::offset_of!(HidCapsLayout, number_input_value_caps) == 48);
 const _: () = assert!(core::mem::offset_of!(HidCapsLayout, number_input_data_indices) == 50);
+
+/// HidPreparsedDescriptorLayout - Header magic + `HidCapsLayout` untuk `RIDI_PREPARSEDDATA` & `hid.dll` (80 byte).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HidPreparsedDescriptorLayout {
+    /// Magic validator (`HID_PREPARSED_MAGIC`).
+    pub magic: u64,
+    /// Indeks slot gamepad kanonik (`0..8`).
+    pub slot: u32,
+    /// Bidang cadangan penyelarasan 8-byte.
+    pub reserved: u32,
+    /// Kapabilitas laporan kanonik (`HIDP_CAPS`, 64 byte).
+    pub caps: HidCapsLayout,
+}
+
+const _: () = assert!(core::mem::size_of::<HidPreparsedDescriptorLayout>() == 80);
+const _: () = assert!(core::mem::offset_of!(HidPreparsedDescriptorLayout, slot) == 8);
+const _: () = assert!(core::mem::offset_of!(HidPreparsedDescriptorLayout, caps) == 16);
+
+impl HidPreparsedDescriptorLayout {
+    /// new_for_slot - Membangun deskriptor preparsed kanonik untuk `slot`.
+    pub fn new_for_slot(slot: usize) -> Self {
+        Self {
+            magic: HID_PREPARSED_MAGIC,
+            slot: u32::try_from(slot).unwrap_or(0),
+            reserved: 0,
+            caps: canonical_hid_caps(),
+        }
+    }
+}
 
 /// HidButtonCapsLayout - Representasi ABI `HIDP_BUTTON_CAPS` Windows (72 byte fixed-width).
 #[repr(C)]

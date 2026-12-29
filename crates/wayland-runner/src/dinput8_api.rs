@@ -28,11 +28,10 @@ const DIERR_INVALIDPARAM: u32 = 0x8007_0057;
 const DIERR_UNSUPPORTED: u32 = 0x8000_4001;
 const DIERR_DEVICENOTREG: u32 = 0x8004_0154;
 const DIERR_NOTACQUIRED: u32 = 0x8007_000C;
-const DIERR_OBJECTNOTFOUND: u32 = 0x8004_0104;
+const DIERR_OBJECTNOTFOUND: u32 = 0x8007_0002;
 
 const DISCL_EXCLUSIVE: u32 = 0x0000_0001;
 const DIENUM_STOP: i32 = 0;
-const DIENUM_CONTINUE: i32 = 1;
 
 const DI8DEVCLASS_ALL: u32 = 0;
 const DI8DEVCLASS_POINTER: u32 = 2;
@@ -59,6 +58,89 @@ const IID_IDIRECTINPUT8A: [u8; 16] = [
 const IID_IDIRECTINPUT8W: [u8; 16] = [
     0x31, 0x80, 0x79, 0xBF, 0x3A, 0x48, 0xA2, 0x4D, 0xAA, 0x99, 0x5D, 0x64, 0xED, 0x36, 0x97, 0x00,
 ];
+const IID_IDIRECTINPUTDEVICE8A: [u8; 16] = [
+    0x80, 0x10, 0xD4, 0x54, 0x15, 0xDC, 0x33, 0x48, 0xA4, 0x1B, 0x74, 0x8F, 0x73, 0xA3, 0x81, 0x79,
+];
+const IID_IDIRECTINPUTDEVICE8W: [u8; 16] = [
+    0x81, 0x10, 0xD4, 0x54, 0x15, 0xDC, 0x33, 0x48, 0xA4, 0x1B, 0x74, 0x8F, 0x73, 0xA3, 0x81, 0x79,
+];
+const DIDFT_RELAXIS: u32 = 0x0000_0001;
+const DIDFT_ABSAXIS: u32 = 0x0000_0002;
+const DIDFT_PSHBUTTON: u32 = 0x0000_0004;
+const DIDFT_POV: u32 = 0x0000_0010;
+const DIDFT_ALL: u32 = 0x0000_0000;
+const GUID_XAXIS: [u8; 16] = [
+    0x20, 0x36, 0x6D, 0xA3, 0xEB, 0xC9, 0xCF, 0x11, 0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00,
+];
+const GUID_YAXIS: [u8; 16] = [
+    0x21, 0x36, 0x6D, 0xA3, 0xEB, 0xC9, 0xCF, 0x11, 0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00,
+];
+const GUID_ZAXIS: [u8; 16] = [
+    0x22, 0x36, 0x6D, 0xA3, 0xEB, 0xC9, 0xCF, 0x11, 0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00,
+];
+const GUID_RXAXIS: [u8; 16] = [
+    0x23, 0x36, 0x6D, 0xA3, 0xEB, 0xC9, 0xCF, 0x11, 0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00,
+];
+const GUID_RYAXIS: [u8; 16] = [
+    0x24, 0x36, 0x6D, 0xA3, 0xEB, 0xC9, 0xCF, 0x11, 0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00,
+];
+const GUID_RZAXIS: [u8; 16] = [
+    0x25, 0x36, 0x6D, 0xA3, 0xEB, 0xC9, 0xCF, 0x11, 0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00,
+];
+const GUID_POV: [u8; 16] = [
+    0x20, 0x37, 0x6D, 0xA3, 0xEB, 0xC9, 0xCF, 0x11, 0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00,
+];
+const GUID_BUTTON: [u8; 16] = [
+    0x20, 0x38, 0x6D, 0xA3, 0xEB, 0xC9, 0xCF, 0x11, 0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00,
+];
+
+/// DiDeviceObjectInstanceWLayout - Representasi ABI `DIDEVICEOBJECTINSTANCEW` Windows SDK (572 byte).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DiDeviceObjectInstanceWLayout {
+    dw_size: u32,
+    guid_type: [u8; 16],
+    dw_ofs: u32,
+    dw_type: u32,
+    dw_flags: u32,
+    tsz_name: [u16; 260],
+    dw_ff_max_force: u32,
+    dw_ff_force_resolution: u32,
+    w_collection_number: u16,
+    w_designator_index: u16,
+    w_usage_page: u16,
+    w_usage: u16,
+    dw_dimension: u32,
+    w_exponent: u16,
+    w_report_id: u16,
+}
+
+const _: () = assert!(core::mem::size_of::<DiDeviceObjectInstanceWLayout>() == 576);
+
+/// DiDeviceObjectInstanceALayout - Representasi ABI `DIDEVICEOBJECTINSTANCEA` Windows SDK (316 byte).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DiDeviceObjectInstanceALayout {
+    dw_size: u32,
+    guid_type: [u8; 16],
+    dw_ofs: u32,
+    dw_type: u32,
+    dw_flags: u32,
+    tsz_name: [u8; 260],
+    dw_ff_max_force: u32,
+    dw_ff_force_resolution: u32,
+    w_collection_number: u16,
+    w_designator_index: u16,
+    w_usage_page: u16,
+    w_usage: u16,
+    dw_dimension: u32,
+    w_exponent: u16,
+    w_report_id: u16,
+}
+
+const _: () = assert!(core::mem::size_of::<DiDeviceObjectInstanceALayout>() == 316);
+
+static MOUSE_EXCLUSIVE_COUNT: AtomicU32 = AtomicU32::new(0);
 const GUID_SYSMOUSE: [u8; 16] = [
     0x60, 0x2B, 0x1D, 0x6F, 0xA0, 0xD5, 0xCF, 0x11, 0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00,
 ];
@@ -171,14 +253,66 @@ struct DirectInputDevice8Obj {
     kind: DeviceKind,
     acquired: AtomicBool,
     exclusive: AtomicBool,
+    exclusive_held: AtomicBool,
     props: Mutex<DeviceProps>,
 }
 
 impl DirectInputDevice8Obj {
-    fn release_exclusive_if_mouse(&self) {
-        if self.kind == DeviceKind::Mouse && self.exclusive.swap(false, Ordering::AcqRel) {
-            set_directinput_mouse_exclusive(false);
+    fn acquire_exclusive_if_mouse(&self) {
+        if self.kind == DeviceKind::Mouse
+            && self.exclusive.load(Ordering::Acquire)
+            && !self.exclusive_held.swap(true, Ordering::AcqRel)
+            && MOUSE_EXCLUSIVE_COUNT.fetch_add(1, Ordering::AcqRel) == 0
+        {
+            set_directinput_mouse_exclusive(true);
         }
+    }
+
+    fn release_exclusive_if_mouse(&self) {
+        if self.kind == DeviceKind::Mouse && self.exclusive_held.swap(false, Ordering::AcqRel) {
+            let prev = MOUSE_EXCLUSIVE_COUNT.fetch_sub(1, Ordering::AcqRel);
+            if prev == 1 {
+                set_directinput_mouse_exclusive(false);
+            }
+        }
+    }
+}
+
+fn validate_prop_header(pdiph: *const DiPropHeaderLayout, expected_size: u32) -> bool {
+    if pdiph.is_null() {
+        return false;
+    }
+    // SAFETY: `pdiph` non-null readable 16 byte (`DiPropHeaderLayout`).
+    let hdr = unsafe { pdiph.read_unaligned() };
+    hdr.dw_header_size == 16 && hdr.dw_size >= expected_size
+}
+
+fn snapshot_device_objects(kind: DeviceKind) -> Vec<([u8; 16], u32, u32, &'static str)> {
+    match kind {
+        DeviceKind::Mouse => vec![
+            (GUID_XAXIS, 0, DIDFT_RELAXIS, "X Axis"),
+            (GUID_YAXIS, 4, DIDFT_RELAXIS, "Y Axis"),
+            (GUID_ZAXIS, 8, DIDFT_RELAXIS, "Wheel"),
+            (GUID_BUTTON, 12, DIDFT_PSHBUTTON, "Button 0"),
+            (GUID_BUTTON, 13, DIDFT_PSHBUTTON, "Button 1"),
+            (GUID_BUTTON, 14, DIDFT_PSHBUTTON, "Button 2"),
+        ],
+        DeviceKind::Keyboard => vec![
+            (GUID_BUTTON, 0x11, DIDFT_PSHBUTTON, "W"),
+            (GUID_BUTTON, 0x1E, DIDFT_PSHBUTTON, "A"),
+            (GUID_BUTTON, 0x1F, DIDFT_PSHBUTTON, "S"),
+            (GUID_BUTTON, 0x20, DIDFT_PSHBUTTON, "D"),
+        ],
+        DeviceKind::Gamepad(_) => vec![
+            (GUID_XAXIS, 0, DIDFT_ABSAXIS, "X Axis"),
+            (GUID_YAXIS, 4, DIDFT_ABSAXIS, "Y Axis"),
+            (GUID_ZAXIS, 8, DIDFT_ABSAXIS, "Z Axis"),
+            (GUID_RXAXIS, 12, DIDFT_ABSAXIS, "Rx Axis"),
+            (GUID_RYAXIS, 16, DIDFT_ABSAXIS, "Ry Axis"),
+            (GUID_RZAXIS, 20, DIDFT_ABSAXIS, "Rz Axis"),
+            (GUID_POV, 32, DIDFT_POV, "Hat Switch"),
+            (GUID_BUTTON, 48, DIDFT_PSHBUTTON, "Button 0"),
+        ],
     }
 }
 
@@ -271,6 +405,7 @@ fn allocate_device(kind: DeviceKind, is_wide: bool) -> *mut DirectInputDevice8Ob
         kind,
         acquired: AtomicBool::new(false),
         exclusive: AtomicBool::new(false),
+        exclusive_held: AtomicBool::new(false),
         props: Mutex::new(DeviceProps::default()),
     }))
 }
@@ -515,7 +650,10 @@ extern "win64" fn dev_query_interface(
     }
     // SAFETY: `riid` readable 16 byte.
     let iid = unsafe { riid.cast::<[u8; 16]>().read_unaligned() };
-    if iid == IID_IUNKNOWN {
+    if iid == IID_IUNKNOWN
+        || iid == IID_IDIRECTINPUTDEVICE8A
+        || iid == IID_IDIRECTINPUTDEVICE8W
+    {
         // SAFETY: `this` valid `DirectInputDevice8Obj`.
         unsafe { (*this).ref_count.fetch_add(1, Ordering::Relaxed) };
         // SAFETY: `ppv` non-null writable 8 byte.
@@ -587,14 +725,70 @@ extern "win64" fn dev_get_capabilities(
 
 extern "win64" fn dev_enum_objects(
     this: *mut DirectInputDevice8Obj,
-    cb: *const c_void,
-    _pv_ref: *mut c_void,
-    _flags: u32,
+    cb_ptr: *const c_void,
+    pv_ref: *mut c_void,
+    flags: u32,
 ) -> u32 {
-    if this.is_null() || cb.is_null() {
+    if this.is_null() || cb_ptr.is_null() {
         return DIERR_INVALIDPARAM;
     }
-    let _ = DIENUM_CONTINUE;
+    // SAFETY: `this` valid `DirectInputDevice8Obj`.
+    let (kind, is_wide) = unsafe { ((*this).kind, (*this).is_wide) };
+    let objects = snapshot_device_objects(kind);
+    // SAFETY: Kontrak `IDirectInputDevice8::EnumObjects` menjamin `cb_ptr` ber-ABI `extern "win64" fn(*const u8, *mut c_void) -> i32`.
+    let cb: extern "win64" fn(*const u8, *mut c_void) -> i32 =
+        unsafe { core::mem::transmute(cb_ptr) };
+    for (guid_type, dw_ofs, dw_type, name) in objects {
+        if flags != DIDFT_ALL && (flags & dw_type) == 0 {
+            continue;
+        }
+        let cont = if is_wide {
+            let mut tsz_name = [0u16; 260];
+            fill_wide_name(&mut tsz_name, name);
+            let inst = DiDeviceObjectInstanceWLayout {
+                dw_size: 576,
+                guid_type,
+                dw_ofs,
+                dw_type,
+                dw_flags: 0,
+                tsz_name,
+                dw_ff_max_force: 0,
+                dw_ff_force_resolution: 0,
+                w_collection_number: 0,
+                w_designator_index: 0,
+                w_usage_page: 0,
+                w_usage: 0,
+                dw_dimension: 0,
+                w_exponent: 0,
+                w_report_id: 0,
+            };
+            cb(core::ptr::from_ref(&inst).cast::<u8>(), pv_ref)
+        } else {
+            let mut tsz_name = [0u8; 260];
+            fill_ansi_name(&mut tsz_name, name);
+            let inst = DiDeviceObjectInstanceALayout {
+                dw_size: 316,
+                guid_type,
+                dw_ofs,
+                dw_type,
+                dw_flags: 0,
+                tsz_name,
+                dw_ff_max_force: 0,
+                dw_ff_force_resolution: 0,
+                w_collection_number: 0,
+                w_designator_index: 0,
+                w_usage_page: 0,
+                w_usage: 0,
+                dw_dimension: 0,
+                w_exponent: 0,
+                w_report_id: 0,
+            };
+            cb(core::ptr::from_ref(&inst).cast::<u8>(), pv_ref)
+        };
+        if cont == DIENUM_STOP {
+            break;
+        }
+    }
     DI_OK
 }
 
@@ -610,9 +804,12 @@ extern "win64" fn dev_get_property(
     let dev = unsafe { &*this };
     match rguid_prop {
         DIPROP_RANGE => {
+            if !validate_prop_header(pdiph, 24) {
+                return DIERR_INVALIDPARAM;
+            }
             let props = dev.props.lock().unwrap_or_else(|e| e.into_inner());
             let out = pdiph.cast::<DiPropRangeLayout>();
-            // SAFETY: Kontrak `DIPROP_RANGE` menjamin struct 24 byte valid.
+            // SAFETY: `validate_prop_header` memverifikasi `dw_size >= 24` dan `dw_header_size == 16`.
             unsafe {
                 (*out).l_min = props.range_min;
                 (*out).l_max = props.range_max;
@@ -620,13 +817,19 @@ extern "win64" fn dev_get_property(
             DI_OK
         }
         DIPROP_DEADZONE => {
+            if !validate_prop_header(pdiph, 20) {
+                return DIERR_INVALIDPARAM;
+            }
             let props = dev.props.lock().unwrap_or_else(|e| e.into_inner());
             let out = pdiph.cast::<DiPropDwordLayout>();
-            // SAFETY: Kontrak `DIPROP_DEADZONE` menjamin struct 20 byte valid.
+            // SAFETY: `validate_prop_header` memverifikasi `dw_size >= 20` dan `dw_header_size == 16`.
             unsafe { (*out).dw_data = props.deadzone_10k };
             DI_OK
         }
         DIPROP_VIDPID => {
+            if !validate_prop_header(pdiph, 20) {
+                return DIERR_INVALIDPARAM;
+            }
             let (vid, pid) = match dev.kind {
                 DeviceKind::Gamepad(slot) => {
                     let (v, p, _) = assign_universal_hid_ids(slot);
@@ -635,11 +838,14 @@ extern "win64" fn dev_get_property(
                 _ => (0, 0),
             };
             let out = pdiph.cast::<DiPropDwordLayout>();
-            // SAFETY: Kontrak `DIPROP_VIDPID` menjamin struct 20 byte valid.
+            // SAFETY: `validate_prop_header` memverifikasi `dw_size >= 20` dan `dw_header_size == 16`.
             unsafe { (*out).dw_data = (u32::from(pid) << 16) | u32::from(vid) };
             DI_OK
         }
         DIPROP_GUIDANDPATH => {
+            if !validate_prop_header(pdiph, 552) {
+                return DIERR_INVALIDPARAM;
+            }
             let DeviceKind::Gamepad(slot) = dev.kind else {
                 return DIERR_OBJECTNOTFOUND;
             };
@@ -647,7 +853,7 @@ extern "win64" fn dev_get_property(
             let n = format_hid_device_path(slot, &mut pbuf);
             let path_str = core::str::from_utf8(&pbuf[..n]).unwrap_or("");
             let out = pdiph.cast::<DiPropGuidAndPathLayout>();
-            // SAFETY: Kontrak `DIPROP_GUIDANDPATH` menjamin struct 552 byte valid.
+            // SAFETY: `validate_prop_header` memverifikasi `dw_size >= 552` dan `dw_header_size == 16`.
             unsafe {
                 (*out).guid_class = windows_runtime::hid_gamepad::GUID_DEVINTERFACE_HID;
                 fill_wide_name(&mut (*out).wsz_path, path_str);
@@ -670,7 +876,10 @@ extern "win64" fn dev_set_property(
     let dev = unsafe { &*this };
     match rguid_prop {
         DIPROP_RANGE => {
-            // SAFETY: Kontrak `DIPROP_RANGE` menjamin struct 24 byte readable.
+            if !validate_prop_header(pdiph, 24) {
+                return DIERR_INVALIDPARAM;
+            }
+            // SAFETY: `validate_prop_header` memverifikasi `dw_size >= 24` dan `dw_header_size == 16`.
             let r = unsafe { &*pdiph.cast::<DiPropRangeLayout>() };
             if r.l_max < r.l_min {
                 return DIERR_INVALIDPARAM;
@@ -681,7 +890,10 @@ extern "win64" fn dev_set_property(
             DI_OK
         }
         DIPROP_DEADZONE => {
-            // SAFETY: Kontrak `DIPROP_DEADZONE` menjamin struct 20 byte readable.
+            if !validate_prop_header(pdiph, 20) {
+                return DIERR_INVALIDPARAM;
+            }
+            // SAFETY: `validate_prop_header` memverifikasi `dw_size >= 20` dan `dw_header_size == 16`.
             let d = unsafe { &*pdiph.cast::<DiPropDwordLayout>() };
             if d.dw_data > 10_000 {
                 return DIERR_INVALIDPARAM;
@@ -701,9 +913,7 @@ extern "win64" fn dev_acquire(this: *mut DirectInputDevice8Obj) -> u32 {
     // SAFETY: `this` valid `DirectInputDevice8Obj`.
     let dev = unsafe { &*this };
     dev.acquired.store(true, Ordering::Release);
-    if dev.kind == DeviceKind::Mouse && dev.exclusive.load(Ordering::Acquire) {
-        set_directinput_mouse_exclusive(true);
-    }
+    dev.acquire_exclusive_if_mouse();
     DI_OK
 }
 
@@ -831,7 +1041,11 @@ extern "win64" fn dev_set_cooperative_level(
     let is_excl = (dw_flags & DISCL_EXCLUSIVE) != 0;
     dev.exclusive.store(is_excl, Ordering::Release);
     if dev.kind == DeviceKind::Mouse {
-        set_directinput_mouse_exclusive(is_excl && dev.acquired.load(Ordering::Acquire));
+        if is_excl && dev.acquired.load(Ordering::Acquire) {
+            dev.acquire_exclusive_if_mouse();
+        } else {
+            dev.release_exclusive_if_mouse();
+        }
     }
     DI_OK
 }
@@ -1003,17 +1217,20 @@ mod tests {
     use super::*;
     use core::sync::atomic::AtomicUsize;
 
+    const DIENUM_CONTINUE: i32 = 1;
+
     static CB_REENTRANT_OK: AtomicBool = AtomicBool::new(false);
     static CB_COUNT: AtomicUsize = AtomicUsize::new(0);
 
     extern "win64" fn enum_cb(inst: *const u8, pv_ref: *mut c_void) -> i32 {
         CB_COUNT.fetch_add(1, Ordering::Relaxed);
         let di = pv_ref.cast::<DirectInput8Obj>();
-        let status = di8_get_device_status(di, unsafe { inst.add(4) });
+        // SAFETY: `enum_cb` selalu menerima `DiDeviceInstanceWLayout` (>= 20 byte) dengan `guid_instance` pada offset `+4`.
+        let guid_ptr = unsafe { inst.add(4) };
+        let status = di8_get_device_status(di, guid_ptr);
         if status == DI_OK {
             let mut dev: *mut c_void = core::ptr::null_mut();
-            if di8_create_device(di, unsafe { inst.add(4) }, &mut dev, 0) == DI_OK && !dev.is_null()
-            {
+            if di8_create_device(di, guid_ptr, &mut dev, 0) == DI_OK && !dev.is_null() {
                 CB_REENTRANT_OK.store(true, Ordering::Release);
                 let _ = dev_release(dev.cast::<DirectInputDevice8Obj>());
             }
@@ -1127,8 +1344,10 @@ mod tests {
             dev_get_device_info(mouse, core::ptr::from_mut(&mut inst_ok).cast::<u8>()),
             DI_OK
         );
-        let mut inst_dx3 = DiDeviceInstanceWLayout::default();
-        inst_dx3.dw_size = 1080;
+        let mut inst_dx3 = DiDeviceInstanceWLayout {
+            dw_size: 1080,
+            ..DiDeviceInstanceWLayout::default()
+        };
         assert_eq!(
             dev_get_device_info(mouse, core::ptr::from_mut(&mut inst_dx3).cast::<u8>()),
             DI_OK
@@ -1209,6 +1428,35 @@ mod tests {
             dev_get_device_state(dev, 272, core::ptr::from_mut(&mut j2).cast::<u8>()),
             DI_OK
         );
+        let bad_hdr = DiPropHeaderLayout {
+            dw_size: 16,
+            dw_header_size: 16,
+            dw_obj: 0,
+            dw_how: 0,
+        };
+        assert_eq!(
+            dev_set_property(dev, DIPROP_RANGE, core::ptr::from_ref(&bad_hdr)),
+            DIERR_INVALIDPARAM
+        );
+        let mut qi_out: *mut c_void = core::ptr::null_mut();
+        assert_eq!(
+            dev_query_interface(dev, IID_IDIRECTINPUTDEVICE8W.as_ptr(), &mut qi_out),
+            DI_OK
+        );
+        assert_eq!(dev_release(qi_out.cast::<DirectInputDevice8Obj>()), 1);
+
+        static OBJ_COUNT: AtomicUsize = AtomicUsize::new(0);
+        extern "win64" fn obj_cb(_inst: *const u8, _pv: *mut c_void) -> i32 {
+            OBJ_COUNT.fetch_add(1, Ordering::Relaxed);
+            DIENUM_CONTINUE
+        }
+        OBJ_COUNT.store(0, Ordering::Relaxed);
+        assert_eq!(
+            dev_enum_objects(dev, obj_cb as *const c_void, core::ptr::null_mut(), DIDFT_ALL),
+            DI_OK
+        );
+        assert_eq!(OBJ_COUNT.load(Ordering::Relaxed), 8);
+
         assert_eq!(dev_release(dev), 0);
     }
 }

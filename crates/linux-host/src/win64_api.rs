@@ -1248,13 +1248,16 @@ extern "win64" fn win64_write_file(
         return 0;
     }
     if crate::hid_hook::is_hid_handle(handle) {
-        let ok = crate::hid_hook::handle_hid_write_file(
-            handle,
-            buffer,
-            bytes_to_write,
-            bytes_written,
-            overlapped.cast::<OverlappedLayout>(),
-        );
+        // SAFETY: `WriteFile` menerima pointer buffer, `bytes_written`, dan `overlapped` valid dari pemanggil Win64.
+        let ok = unsafe {
+            crate::hid_hook::handle_hid_write_file(
+                handle,
+                buffer,
+                bytes_to_write,
+                bytes_written,
+                overlapped.cast::<OverlappedLayout>(),
+            )
+        };
         trace_named_call("kernel32.dll", "WriteFile", u64::try_from(ok).unwrap_or(0));
         return ok;
     }
@@ -3197,13 +3200,16 @@ extern "win64" fn win64_read_file(
         return 0;
     }
     if crate::hid_hook::is_hid_handle(handle) {
-        let ok = crate::hid_hook::handle_hid_read_file(
-            handle,
-            buffer,
-            bytes_to_read,
-            bytes_read,
-            overlapped.cast::<OverlappedLayout>(),
-        );
+        // SAFETY: `ReadFile` menerima pointer buffer, `bytes_read`, dan `overlapped` valid dari pemanggil Win64.
+        let ok = unsafe {
+            crate::hid_hook::handle_hid_read_file(
+                handle,
+                buffer,
+                bytes_to_read,
+                bytes_read,
+                overlapped.cast::<OverlappedLayout>(),
+            )
+        };
         trace_named_call("kernel32.dll", "ReadFile", u64::try_from(ok).unwrap_or(0));
         return ok;
     }

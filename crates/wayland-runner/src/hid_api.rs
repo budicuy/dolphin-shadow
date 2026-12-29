@@ -1,7 +1,9 @@
 // Copyright (c) budicuy by dolphin developer 2026
 //! Modul builtin `hid.dll` lengkap (19 simbol) di atas model kanonik `hid_gamepad` & `HidDeviceHook`.
 
-use core::ffi::c_void;
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::sync::{Mutex, OnceLock};
 
 use linux_host::hid_hook::active_hid_hook;
 use linux_host::media_stubs_wave3b;
@@ -10,9 +12,10 @@ use portable_executable::{SymbolLookup, VirtualAddress};
 use windows_runtime::hid_gamepad::{
     GUID_DEVINTERFACE_HID, HID_INPUT_REPORT_LEN, HID_OUTPUT_REPORT_LEN, HID_REPORT_ID,
     HID_USAGE_PAGE_BUTTON, HID_USAGE_PAGE_GENERIC, HIDP_STATUS_BUFFER_TOO_SMALL,
-    HIDP_STATUS_INVALID_PREPARSED_DATA, HIDP_STATUS_SUCCESS, HIDP_STATUS_USAGE_NOT_FOUND,
-    HidAttributesLayout, HidButtonCapsLayout, HidCapsLayout, HidDataLayout, HidUsageAndPageLayout,
-    HidValueCapsLayout, MAX_GAMEPAD_SLOTS, assign_universal_hid_ids, canonical_hid_button_caps,
+    HIDP_STATUS_INVALID_PREPARSED_DATA, HIDP_STATUS_INVALID_REPORT_LENGTH, HIDP_STATUS_SUCCESS,
+    HIDP_STATUS_USAGE_NOT_FOUND, HIDP_STATUS_VALUE_OUT_OF_RANGE, HidAttributesLayout,
+    HidButtonCapsLayout, HidCapsLayout, HidDataLayout, HidPreparsedDescriptorLayout,
+    HidUsageAndPageLayout, HidValueCapsLayout, assign_universal_hid_ids, canonical_hid_button_caps,
     canonical_hid_caps, canonical_hid_value_caps, decode_hid_data, decode_hid_output_rumble,
     decode_hid_scaled_usage_value, decode_hid_usage_value, decode_hid_usages_ex,
 };
@@ -24,26 +27,60 @@ use crate::evdev_hub::global_evdev_hub;
 /// Handle modul builtin `hid.dll` (berbagi slot dengan stub `linux-host`).
 pub const BUILTIN_HID_HANDLE: ModuleHandle = media_stubs_wave3b::BUILTIN_HID_HANDLE;
 
-const PREPARSED_TOKEN_BASE: u64 = 0x5044_0000_0000_0001;
 const HIDP_INPUT: u32 = 0;
 const ERROR_INVALID_HANDLE: u32 = 6;
 const ERROR_INVALID_PARAMETER: u32 = 87;
 const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 const ERROR_DEVICE_NOT_CONNECTED: u32 = 1167;
 
-const fn slot_to_preparsed_token(slot: usize) -> u64 {
-    PREPARSED_TOKEN_BASE + (slot as u64)
+static REGISTERED_PPD: OnceLock<Mutex<HashMap<u64, (usize, bool)>>> = OnceLock::new();
+
+fn ppd_registry() -> &'static Mutex<HashMap<u64, (usize, bool)>> {
+    REGISTERED_PPD.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-const fn preparsed_token_to_slot(token: u64) -> Option<usize> {
-    if token < PREPARSED_TOKEN_BASE {
+/// register_external_preparsed - Mendaftarkan buffer `RIDI_PREPARSEDDATA` agar diterima `HidP_*`.
+pub fn register_external_preparsed(addr: u64, slot: usize) {
+    if addr == 0 {
+        return;
+    }
+    if let Ok(mut map) = ppd_registry().lock() {
+        map.entry(addr).or_insert((slot, false));
+    }
+}
+
+fn alloc_preparsed_for_slot(slot: usize) -> u64 {
+    let raw = Box::into_raw(Box::new(HidPreparsedDescriptorLayout::new_for_slot(slot)));
+    let addr = raw.addr() as u64;
+    if let Ok(mut map) = ppd_registry().lock() {
+        map.insert(addr, (slot, true));
+    }
+    addr
+}
+
+fn preparsed_token_to_slot(token: u64) -> Option<usize> {
+    if token == 0 {
         return None;
     }
-    let off = token - PREPARSED_TOKEN_BASE;
-    if off >= MAX_GAMEPAD_SLOTS as u64 {
-        return None;
+    ppd_registry().lock().ok()?.get(&token).map(|&(slot, _)| slot)
+}
+
+fn free_preparsed_token(token: u64) -> bool {
+    let entry = ppd_registry()
+        .lock()
+        .ok()
+        .and_then(|mut map| map.remove(&token));
+    let Some((_, owned)) = entry else {
+        return false;
+    };
+    if owned {
+        let ptr = core::ptr::with_exposed_provenance_mut::<HidPreparsedDescriptorLayout>(
+            usize::try_from(token).unwrap_or(0),
+        );
+        // SAFETY: `token` dialokasikan via `Box::into_raw` oleh `alloc_preparsed_for_slot` dan baru dihapus dari tabel.
+        unsafe { drop(Box::from_raw(ptr)) };
     }
-    Some(off as usize)
+    true
 }
 
 fn handle_to_slot(handle: u64) -> Option<usize> {
@@ -212,12 +249,12 @@ extern "win64" fn hid_d_get_preparsed_data(handle: u64, preparsed_data: *mut u64
         return 0;
     };
     // SAFETY: `preparsed_data` non-null writable 8 byte.
-    unsafe { preparsed_data.write_unaligned(slot_to_preparsed_token(slot)) };
+    unsafe { preparsed_data.write_unaligned(alloc_preparsed_for_slot(slot)) };
     1
 }
 
 extern "win64" fn hid_d_free_preparsed_data(preparsed_data: u64) -> u32 {
-    u32::from(preparsed_token_to_slot(preparsed_data).is_some())
+    u32::from(free_preparsed_token(preparsed_data))
 }
 
 extern "win64" fn hid_p_get_caps(preparsed_data: u64, capabilities: *mut HidCapsLayout) -> u32 {
@@ -456,7 +493,7 @@ extern "win64" fn hid_p_set_usages(
     }
     let rep_len = usize::try_from(report_length).unwrap_or(0);
     if rep_len < HID_INPUT_REPORT_LEN {
-        return HIDP_STATUS_INVALID_PREPARSED_DATA;
+        return HIDP_STATUS_INVALID_REPORT_LENGTH;
     }
     // SAFETY: `usage_length` readable 4 byte.
     let count = usize::try_from(unsafe { usage_length.read_unaligned() }).unwrap_or(0);
@@ -467,14 +504,23 @@ extern "win64" fn hid_p_set_usages(
     let dst = unsafe { core::slice::from_raw_parts_mut(report, HID_INPUT_REPORT_LEN) };
     dst[0] = HID_REPORT_ID;
     let mut buttons = u16::from_le_bytes([dst[1], dst[2]]);
+    let mut applied = 0u32;
     for i in 0..count {
         // SAFETY: `usage_list` readable minimal `count` elemen.
         let usage = unsafe { usage_list.add(i).read_unaligned() };
         if (1..=16).contains(&usage) {
             buttons |= 1u16 << (usage - 1);
+            applied = applied.saturating_add(1);
+        } else {
+            dst[1..3].copy_from_slice(&buttons.to_le_bytes());
+            // SAFETY: `usage_length` non-null writable 4 byte.
+            unsafe { usage_length.write_unaligned(applied) };
+            return HIDP_STATUS_USAGE_NOT_FOUND;
         }
     }
     dst[1..3].copy_from_slice(&buttons.to_le_bytes());
+    // SAFETY: `usage_length` non-null writable 4 byte.
+    unsafe { usage_length.write_unaligned(applied) };
     HIDP_STATUS_SUCCESS
 }
 
@@ -496,19 +542,54 @@ extern "win64" fn hid_p_set_usage_value(
     }
     let rep_len = usize::try_from(report_length).unwrap_or(0);
     if rep_len < HID_INPUT_REPORT_LEN {
-        return HIDP_STATUS_INVALID_PREPARSED_DATA;
+        return HIDP_STATUS_INVALID_REPORT_LENGTH;
     }
     // SAFETY: `report` writable sepanjang `HID_INPUT_REPORT_LEN <= rep_len`.
     let dst = unsafe { core::slice::from_raw_parts_mut(report, HID_INPUT_REPORT_LEN) };
     dst[0] = HID_REPORT_ID;
     match usage {
-        0x30 => dst[3..5].copy_from_slice(&(usage_value as u16).to_le_bytes()),
-        0x31 => dst[5..7].copy_from_slice(&(usage_value as u16).to_le_bytes()),
-        0x32 => dst[11] = usage_value as u8,
-        0x33 => dst[7..9].copy_from_slice(&(usage_value as u16).to_le_bytes()),
-        0x34 => dst[9..11].copy_from_slice(&(usage_value as u16).to_le_bytes()),
-        0x35 => dst[12] = usage_value as u8,
-        0x39 => dst[13] = (usage_value as u8).min(8),
+        0x30 => {
+            let Ok(v) = u16::try_from(usage_value) else {
+                return HIDP_STATUS_VALUE_OUT_OF_RANGE;
+            };
+            dst[3..5].copy_from_slice(&v.to_le_bytes());
+        }
+        0x31 => {
+            let Ok(v) = u16::try_from(usage_value) else {
+                return HIDP_STATUS_VALUE_OUT_OF_RANGE;
+            };
+            dst[5..7].copy_from_slice(&v.to_le_bytes());
+        }
+        0x32 => {
+            let Ok(v) = u8::try_from(usage_value) else {
+                return HIDP_STATUS_VALUE_OUT_OF_RANGE;
+            };
+            dst[11] = v;
+        }
+        0x33 => {
+            let Ok(v) = u16::try_from(usage_value) else {
+                return HIDP_STATUS_VALUE_OUT_OF_RANGE;
+            };
+            dst[7..9].copy_from_slice(&v.to_le_bytes());
+        }
+        0x34 => {
+            let Ok(v) = u16::try_from(usage_value) else {
+                return HIDP_STATUS_VALUE_OUT_OF_RANGE;
+            };
+            dst[9..11].copy_from_slice(&v.to_le_bytes());
+        }
+        0x35 => {
+            let Ok(v) = u8::try_from(usage_value) else {
+                return HIDP_STATUS_VALUE_OUT_OF_RANGE;
+            };
+            dst[12] = v;
+        }
+        0x39 => {
+            if usage_value > 8 {
+                return HIDP_STATUS_VALUE_OUT_OF_RANGE;
+            }
+            dst[13] = u8::try_from(usage_value).unwrap_or(8);
+        }
         _ => return HIDP_STATUS_USAGE_NOT_FOUND,
     }
     HIDP_STATUS_SUCCESS
@@ -825,5 +906,57 @@ mod tests {
             hid_p_get_caps(0xDEAD_BEEF, &mut caps),
             HIDP_STATUS_INVALID_PREPARSED_DATA
         );
+
+        let ext_buf = HidPreparsedDescriptorLayout::new_for_slot(0);
+        let ext_addr = core::ptr::from_ref(&ext_buf).addr() as u64;
+        register_external_preparsed(ext_addr, 0);
+        assert_eq!(hid_p_get_caps(ext_addr, &mut caps), HIDP_STATUS_SUCCESS);
+        let _ = free_preparsed_token(ext_addr);
+
+        let ppd = alloc_preparsed_for_slot(0);
+        let mut rep = [0u8; 16];
+        let mut short_len = 1u32;
+        let bad_usage = 99u16;
+        assert_eq!(
+            hid_p_set_usages(
+                HIDP_INPUT,
+                HID_USAGE_PAGE_BUTTON,
+                0,
+                &bad_usage,
+                &mut short_len,
+                ppd,
+                rep.as_mut_ptr(),
+                8,
+            ),
+            HIDP_STATUS_INVALID_REPORT_LENGTH
+        );
+        assert_eq!(
+            hid_p_set_usages(
+                HIDP_INPUT,
+                HID_USAGE_PAGE_BUTTON,
+                0,
+                &bad_usage,
+                &mut short_len,
+                ppd,
+                rep.as_mut_ptr(),
+                16,
+            ),
+            HIDP_STATUS_USAGE_NOT_FOUND
+        );
+        assert_eq!(short_len, 0);
+        assert_eq!(
+            hid_p_set_usage_value(
+                HIDP_INPUT,
+                HID_USAGE_PAGE_GENERIC,
+                0,
+                0x39,
+                256,
+                ppd,
+                rep.as_mut_ptr(),
+                16,
+            ),
+            HIDP_STATUS_VALUE_OUT_OF_RANGE
+        );
+        assert_eq!(hid_d_free_preparsed_data(ppd), 1);
     }
 }

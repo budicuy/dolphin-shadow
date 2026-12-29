@@ -1,7 +1,10 @@
 // Copyright (c) budicuy by dolphin developer 2026
 //! Seam `#![no_std]` `HidDeviceHook` untuk routing `CreateFile`/`ReadFile`/`WriteFile`/`OVERLAPPED` perangkat HID.
 
+use core::sync::atomic::{AtomicU32, Ordering};
+
 use crate::sync_primitives::FutexLock;
+use crate::syscall::{sys_futex_wait, sys_futex_wake};
 use crate::win64_api::{
     OverlappedLayout, complete_overlapped_io, complete_overlapped_io_error, set_current_last_error,
 };
@@ -18,6 +21,7 @@ const ERROR_INVALID_HANDLE: u32 = 6;
 const ERROR_IO_PENDING: u32 = 997;
 const ERROR_DEVICE_NOT_CONNECTED: u32 = 1167;
 const ERROR_OPERATION_ABORTED: u32 = 995;
+const ERROR_NO_SYSTEM_RESOURCES: u32 = 1450;
 const MAX_PENDING_HID_READS: usize = 64;
 
 /// HidReadOutcome - Hasil satu operasi baca laporan HID dari backend host.
@@ -56,6 +60,8 @@ pub trait HidDeviceHook: Send + Sync {
 #[derive(Clone, Copy)]
 struct PendingHidRead {
     active: bool,
+    in_flight: bool,
+    cancelled: bool,
     handle: u64,
     ov_addr: usize,
     buf_addr: usize,
@@ -66,6 +72,8 @@ impl PendingHidRead {
     const fn empty() -> Self {
         Self {
             active: false,
+            in_flight: false,
+            cancelled: false,
             handle: 0,
             ov_addr: 0,
             buf_addr: 0,
@@ -77,6 +85,7 @@ impl PendingHidRead {
 static ACTIVE_HID_HOOK: FutexLock<Option<&'static dyn HidDeviceHook>> = FutexLock::new(None);
 static PENDING_HID_READS: FutexLock<[PendingHidRead; MAX_PENDING_HID_READS]> =
     FutexLock::new([PendingHidRead::empty(); MAX_PENDING_HID_READS]);
+static PENDING_DRAIN_SEQ: AtomicU32 = AtomicU32::new(0);
 
 /// is_hid_handle - Mengembalikan `true` jika `handle` berada dalam rentang handle perangkat HID.
 pub const fn is_hid_handle(handle: u64) -> bool {
@@ -118,33 +127,57 @@ pub fn open_hid_if_matching(path_utf8: &[u8], overlapped: bool) -> Option<u64> {
     hook.open_device(path_utf8, overlapped)
 }
 
-fn record_pending_read(handle: u64, ov_addr: usize, buf_addr: usize, buf_len: usize) {
+fn notify_pending_drain() {
+    PENDING_DRAIN_SEQ.fetch_add(1, Ordering::Release);
+    let _ = sys_futex_wake(&PENDING_DRAIN_SEQ, i32::MAX);
+}
+
+fn record_pending_read(handle: u64, ov_addr: usize, buf_addr: usize, buf_len: usize) -> bool {
     let mut table = PENDING_HID_READS.lock();
     for slot in table.iter_mut() {
-        if !slot.active {
+        if slot.active && slot.handle == handle && slot.ov_addr == ov_addr {
+            if slot.in_flight {
+                return false;
+            }
+            slot.cancelled = false;
+            slot.buf_addr = buf_addr;
+            slot.buf_len = buf_len;
+            return true;
+        }
+    }
+    for slot in table.iter_mut() {
+        if !slot.active && !slot.in_flight {
             *slot = PendingHidRead {
                 active: true,
+                in_flight: false,
+                cancelled: false,
                 handle,
                 ov_addr,
                 buf_addr,
                 buf_len,
             };
-            return;
+            return true;
         }
     }
+    false
 }
 
 #[cfg(test)]
-static LAST_HID_ERROR_TEST: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+static LAST_HID_ERROR_TEST: AtomicU32 = AtomicU32::new(0);
 
 fn set_hid_error(code: u32) {
     #[cfg(test)]
-    LAST_HID_ERROR_TEST.store(code, core::sync::atomic::Ordering::Release);
+    LAST_HID_ERROR_TEST.store(code, Ordering::Release);
     set_current_last_error(code);
 }
 
 /// handle_hid_read_file - Melayani `ReadFile` untuk handle perangkat HID (sinkron & `OVERLAPPED`).
-pub fn handle_hid_read_file(
+///
+/// # Safety
+/// - Bila `buffer` non-null, pemanggil wajib menjamin writable minimal `bytes_to_read` byte.
+/// - Bila `bytes_read` non-null, wajib writable 4 byte.
+/// - Bila `overlapped` non-null, wajib writable 32 byte dan tetap hidup hingga I/O selesai/dibatalkan.
+pub unsafe fn handle_hid_read_file(
     handle: u64,
     buffer: *mut u8,
     bytes_to_read: u32,
@@ -178,12 +211,16 @@ pub fn handle_hid_read_file(
         }
         HidReadOutcome::Pending => {
             if is_ov {
+                if !record_pending_read(handle, overlapped.addr(), buffer.addr(), len) {
+                    complete_overlapped_io_error(handle, overlapped, STATUS_UNSUCCESSFUL);
+                    set_hid_error(ERROR_NO_SYSTEM_RESOURCES);
+                    return 0;
+                }
                 // SAFETY: `overlapped` non-null 32 byte valid sesuai kontrak `ReadFile`.
                 unsafe {
                     (*overlapped).internal = STATUS_PENDING;
                     (*overlapped).internal_high = 0;
                 }
-                record_pending_read(handle, overlapped.addr(), buffer.addr(), len);
             }
             set_hid_error(ERROR_IO_PENDING);
             0
@@ -206,7 +243,12 @@ pub fn handle_hid_read_file(
 }
 
 /// handle_hid_write_file - Melayani `WriteFile` (laporan rumble/output) untuk handle perangkat HID.
-pub fn handle_hid_write_file(
+///
+/// # Safety
+/// - Bila `buffer` non-null, pemanggil wajib menjamin readable minimal `bytes_to_write` byte.
+/// - Bila `bytes_written` non-null, wajib writable 4 byte.
+/// - Bila `overlapped` non-null, wajib writable 32 byte.
+pub unsafe fn handle_hid_write_file(
     handle: u64,
     buffer: *const u8,
     bytes_to_write: u32,
@@ -247,7 +289,10 @@ pub fn handle_hid_write_file(
 /// poll_hid_overlapped - Memeriksa/menunggu penyelesaian pembacaan HID `OVERLAPPED` tertunda.
 ///
 /// Mengembalikan `None` bila `handle` bukan handle HID, `Some(true)` bila selesai, `Some(false)` bila masih `Pending`.
-pub fn poll_hid_overlapped(
+///
+/// # Safety
+/// - Bila `lp_overlapped` non-null, wajib menunjuk `OverlappedLayout` 32 byte valid yang dimiliki pemanggil.
+pub unsafe fn poll_hid_overlapped(
     handle: u64,
     lp_overlapped: *const OverlappedLayout,
     wait: bool,
@@ -256,55 +301,111 @@ pub fn poll_hid_overlapped(
         return None;
     }
     let ov_addr = lp_overlapped.addr();
-    let entry = {
-        let table = PENDING_HID_READS.lock();
-        table
-            .iter()
-            .copied()
+    let entry = loop {
+        let seq = PENDING_DRAIN_SEQ.load(Ordering::Acquire);
+        let mut table = PENDING_HID_READS.lock();
+        let Some(slot) = table
+            .iter_mut()
             .find(|e| e.active && e.handle == handle && e.ov_addr == ov_addr)
-    }?;
-    let hook = active_hid_hook()?;
+        else {
+            return None;
+        };
+        if slot.in_flight {
+            drop(table);
+            if !wait {
+                return Some(false);
+            }
+            let _ = sys_futex_wait(&PENDING_DRAIN_SEQ, seq, Some(5_000_000));
+            continue;
+        }
+        slot.in_flight = true;
+        break *slot;
+    };
+    let ov_mut = lp_overlapped.cast_mut();
+    if entry.cancelled {
+        let mut table = PENDING_HID_READS.lock();
+        for slot in table.iter_mut() {
+            if slot.handle == handle && slot.ov_addr == ov_addr && slot.in_flight {
+                *slot = PendingHidRead::empty();
+                break;
+            }
+        }
+        drop(table);
+        complete_overlapped_io_error(handle, ov_mut, STATUS_CANCELLED);
+        notify_pending_drain();
+        return Some(true);
+    }
+    let Some(hook) = active_hid_hook() else {
+        let mut table = PENDING_HID_READS.lock();
+        for slot in table.iter_mut() {
+            if slot.handle == handle && slot.ov_addr == ov_addr && slot.in_flight {
+                *slot = PendingHidRead::empty();
+                break;
+            }
+        }
+        drop(table);
+        complete_overlapped_io_error(handle, ov_mut, STATUS_UNSUCCESSFUL);
+        notify_pending_drain();
+        return Some(true);
+    };
     let dst = if entry.buf_len == 0 || entry.buf_addr == 0 {
         &mut []
     } else {
         let ptr = core::ptr::with_exposed_provenance_mut::<u8>(entry.buf_addr);
-        // SAFETY: Buffer tetap dimiliki caller hingga `GetOverlappedResult` menyelesaikan `OVERLAPPED`.
+        // SAFETY: Flag `in_flight` menjamin kepemilikan eksklusif atas buffer & `cancel`/`close` menunggu hingga selesai.
         unsafe { core::slice::from_raw_parts_mut(ptr, entry.buf_len) }
     };
     let outcome = hook.poll_overlapped(handle, wait, dst);
-    let ov_mut = lp_overlapped.cast_mut();
-    match outcome {
-        HidReadOutcome::Pending => Some(false),
-        HidReadOutcome::Ready(n) => {
-            let mut table = PENDING_HID_READS.lock();
-            for slot in table.iter_mut() {
-                if slot.active && slot.handle == handle && slot.ov_addr == ov_addr {
-                    slot.active = false;
-                    break;
-                }
+    let mut table = PENDING_HID_READS.lock();
+    let mut was_cancelled = false;
+    let mut completed = false;
+    for slot in table.iter_mut() {
+        if slot.handle == handle && slot.ov_addr == ov_addr && slot.in_flight {
+            was_cancelled = slot.cancelled;
+            if was_cancelled || !matches!(outcome, HidReadOutcome::Pending) {
+                *slot = PendingHidRead::empty();
+                completed = true;
+            } else {
+                slot.in_flight = false;
             }
-            drop(table);
-            let count = u32::try_from(n).unwrap_or(u32::MAX);
-            complete_overlapped_io(handle, ov_mut, count);
+            break;
+        }
+    }
+    drop(table);
+    if was_cancelled {
+        complete_overlapped_io_error(handle, ov_mut, STATUS_CANCELLED);
+        notify_pending_drain();
+        return Some(true);
+    }
+    match outcome {
+        HidReadOutcome::Pending => {
+            notify_pending_drain();
+            Some(false)
+        }
+        HidReadOutcome::Ready(n) => {
+            if completed {
+                let count = u32::try_from(n).unwrap_or(u32::MAX);
+                complete_overlapped_io(handle, ov_mut, count);
+            }
+            notify_pending_drain();
             Some(true)
         }
         HidReadOutcome::Disconnected | HidReadOutcome::Error(_) => {
-            let mut table = PENDING_HID_READS.lock();
-            for slot in table.iter_mut() {
-                if slot.active && slot.handle == handle && slot.ov_addr == ov_addr {
-                    slot.active = false;
-                    break;
-                }
+            if completed {
+                complete_overlapped_io_error(handle, ov_mut, STATUS_UNSUCCESSFUL);
             }
-            drop(table);
-            complete_overlapped_io_error(handle, ov_mut, STATUS_UNSUCCESSFUL);
+            notify_pending_drain();
             Some(true)
         }
     }
 }
 
 /// cancel_hid_overlapped - Membatalkan operasi baca HID `OVERLAPPED` tertunda pada `handle`.
-pub fn cancel_hid_overlapped(
+///
+/// # Safety
+/// - Bila `lp_overlapped` non-null, hanya dipakai sebagai kunci alamat (tidak di-dereference langsung).
+/// - Setiap `OVERLAPPED` yang tercatat pada `handle` wajib tetap valid hingga fungsi ini selesai menunggu `in_flight`.
+pub unsafe fn cancel_hid_overlapped(
     handle: u64,
     lp_overlapped: *const OverlappedLayout,
 ) -> Option<usize> {
@@ -318,6 +419,7 @@ pub fn cancel_hid_overlapped(
     };
     let mut cancelled_addrs = [0usize; MAX_PENDING_HID_READS];
     let mut cancelled_count = 0usize;
+    let mut waited_in_flight = false;
     {
         let mut table = PENDING_HID_READS.lock();
         for slot in table.iter_mut() {
@@ -325,10 +427,16 @@ pub fn cancel_hid_overlapped(
                 && slot.handle == handle
                 && filter_addr.is_none_or(|a| a == slot.ov_addr)
             {
-                slot.active = false;
-                if cancelled_count < MAX_PENDING_HID_READS {
-                    cancelled_addrs[cancelled_count] = slot.ov_addr;
-                    cancelled_count += 1;
+                if slot.in_flight {
+                    slot.cancelled = true;
+                    waited_in_flight = true;
+                } else {
+                    let addr = slot.ov_addr;
+                    *slot = PendingHidRead::empty();
+                    if cancelled_count < MAX_PENDING_HID_READS {
+                        cancelled_addrs[cancelled_count] = addr;
+                        cancelled_count += 1;
+                    }
                 }
             }
         }
@@ -340,12 +448,29 @@ pub fn cancel_hid_overlapped(
     if let Some(hook) = active_hid_hook() {
         let _ = hook.cancel_io(handle);
     }
-    set_current_last_error(if cancelled_count > 0 {
+    if waited_in_flight {
+        loop {
+            let seq = PENDING_DRAIN_SEQ.load(Ordering::Acquire);
+            let still_busy = {
+                let table = PENDING_HID_READS.lock();
+                table.iter().any(|s| {
+                    s.in_flight
+                        && s.handle == handle
+                        && filter_addr.is_none_or(|a| a == s.ov_addr)
+                })
+            };
+            if !still_busy {
+                break;
+            }
+            let _ = sys_futex_wait(&PENDING_DRAIN_SEQ, seq, Some(5_000_000));
+        }
+    }
+    set_current_last_error(if cancelled_count > 0 || waited_in_flight {
         0
     } else {
         ERROR_OPERATION_ABORTED
     });
-    Some(cancelled_count)
+    Some(cancelled_count + usize::from(waited_in_flight))
 }
 
 /// close_hid_handle - Membatalkan pending I/O dan menutup handle perangkat HID.
@@ -353,7 +478,8 @@ pub fn close_hid_handle(handle: u64) -> Option<i32> {
     if !is_hid_handle(handle) {
         return None;
     }
-    let _ = cancel_hid_overlapped(handle, core::ptr::null());
+    // SAFETY: Membatalkan seluruh operasi tertunda pada `handle` sebelum `close_device`.
+    let _ = unsafe { cancel_hid_overlapped(handle, core::ptr::null()) };
     let ok = active_hid_hook().is_some_and(|hook| hook.close_device(handle));
     set_current_last_error(if ok { 0 } else { ERROR_INVALID_HANDLE });
     Some(i32::from(ok))
@@ -484,33 +610,48 @@ mod tests {
         let mut buf = [0u8; 16];
         let mut ov = OverlappedLayout::default();
         let mut bytes = 0u32;
+        // SAFETY: `buf`, `bytes`, dan `ov` lokal stack valid selama test.
         assert_eq!(
-            handle_hid_read_file(HID_HANDLE_BASE, buf.as_mut_ptr(), 16, &mut bytes, &mut ov),
+            unsafe {
+                handle_hid_read_file(HID_HANDLE_BASE, buf.as_mut_ptr(), 16, &mut bytes, &mut ov)
+            },
             0
         );
         assert_eq!(ov.internal, STATUS_PENDING);
-        assert_eq!(poll_hid_overlapped(HID_HANDLE_BASE, &ov, false), Some(false));
+        // SAFETY: `ov` lokal stack valid.
+        assert_eq!(
+            unsafe { poll_hid_overlapped(HID_HANDLE_BASE, &ov, false) },
+            Some(false)
+        );
 
         MOCK_HOOK.next_mode.store(1, Ordering::Release);
-        assert_eq!(poll_hid_overlapped(HID_HANDLE_BASE, &ov, true), Some(true));
+        // SAFETY: `ov` lokal stack valid.
+        assert_eq!(
+            unsafe { poll_hid_overlapped(HID_HANDLE_BASE, &ov, true) },
+            Some(true)
+        );
         assert_eq!(ov.internal, 0);
         assert_eq!(ov.internal_high, 16);
         assert_eq!(buf[0], 1);
 
         MOCK_HOOK.next_mode.store(0, Ordering::Release);
         let mut ov_cancel = OverlappedLayout::default();
+        // SAFETY: `buf`, `bytes`, dan `ov_cancel` lokal stack valid selama test.
         assert_eq!(
-            handle_hid_read_file(
-                HID_HANDLE_BASE,
-                buf.as_mut_ptr(),
-                16,
-                &mut bytes,
-                &mut ov_cancel
-            ),
+            unsafe {
+                handle_hid_read_file(
+                    HID_HANDLE_BASE,
+                    buf.as_mut_ptr(),
+                    16,
+                    &mut bytes,
+                    &mut ov_cancel,
+                )
+            },
             0
         );
+        // SAFETY: `ov_cancel` lokal stack valid.
         assert_eq!(
-            cancel_hid_overlapped(HID_HANDLE_BASE, &ov_cancel),
+            unsafe { cancel_hid_overlapped(HID_HANDLE_BASE, &ov_cancel) },
             Some(1)
         );
         assert_eq!(ov_cancel.internal, STATUS_CANCELLED);
@@ -527,15 +668,51 @@ mod tests {
         MOCK_HOOK.next_mode.store(2, Ordering::Release);
         let mut buf = [0u8; 16];
         let mut bytes = 0u32;
-        let rc = handle_hid_read_file(
-            HID_HANDLE_BASE,
-            buf.as_mut_ptr(),
-            16,
-            &mut bytes,
-            core::ptr::null_mut(),
-        );
+        // SAFETY: `buf` dan `bytes` lokal stack valid selama test.
+        let rc = unsafe {
+            handle_hid_read_file(
+                HID_HANDLE_BASE,
+                buf.as_mut_ptr(),
+                16,
+                &mut bytes,
+                core::ptr::null_mut(),
+            )
+        };
         assert_eq!(rc, 0);
         assert_eq!(last_hid_error_for_test(), ERROR_DEVICE_NOT_CONNECTED);
+        set_active_hid_hook(None);
+    }
+
+    #[test]
+    fn hid_hook_pending_table_full_fails_with_no_system_resources() {
+        let _guard = TEST_LOCK.lock();
+        set_active_hid_hook(Some(&MOCK_HOOK));
+        MOCK_HOOK.next_mode.store(0, Ordering::Release);
+        let mut buf = [0u8; 16];
+        let mut bytes = 0u32;
+        let mut ovs = [OverlappedLayout::default(); MAX_PENDING_HID_READS + 1];
+        for ov in &mut ovs[..MAX_PENDING_HID_READS] {
+            // SAFETY: `buf`, `bytes`, dan `ov` lokal stack valid selama test.
+            let rc = unsafe {
+                handle_hid_read_file(HID_HANDLE_BASE, buf.as_mut_ptr(), 16, &mut bytes, ov)
+            };
+            assert_eq!(rc, 0);
+            assert_eq!(last_hid_error_for_test(), ERROR_IO_PENDING);
+        }
+        // SAFETY: slot ke-65 harus gagal dengan `ERROR_NO_SYSTEM_RESOURCES`.
+        let rc_full = unsafe {
+            handle_hid_read_file(
+                HID_HANDLE_BASE,
+                buf.as_mut_ptr(),
+                16,
+                &mut bytes,
+                &mut ovs[MAX_PENDING_HID_READS],
+            )
+        };
+        assert_eq!(rc_full, 0);
+        assert_eq!(last_hid_error_for_test(), ERROR_NO_SYSTEM_RESOURCES);
+        // SAFETY: bersihkan seluruh slot tertunda.
+        let _ = unsafe { cancel_hid_overlapped(HID_HANDLE_BASE, core::ptr::null()) };
         set_active_hid_hook(None);
     }
 }

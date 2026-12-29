@@ -10,7 +10,7 @@ use std::os::unix::io::{AsRawFd, FromRawFd};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
-use linux_host::hid_hook::{HID_HANDLE_BASE, HidDeviceHook, HidReadOutcome};
+use linux_host::hid_hook::{HID_HANDLE_BASE, HID_HANDLE_END, HidDeviceHook, HidReadOutcome};
 use linux_host::syscall::{PollFdLayout, sys_poll};
 use windows_runtime::hid_gamepad::{
     CanonicalGamepadState, HID_INPUT_REPORT_LEN, MAX_GAMEPAD_SLOTS, POV_CENTERED,
@@ -28,6 +28,7 @@ const IN_CREATE: u32 = 0x0000_0100;
 const IN_DELETE: u32 = 0x0000_0200;
 const IN_ATTRIB: u32 = 0x0000_0004;
 
+const ERRNO_EINTR: i32 = 4;
 const ERRNO_EIO: i32 = 5;
 const ERRNO_ENODEV: i32 = 19;
 const POLLIN: i16 = 0x0001;
@@ -65,6 +66,7 @@ const MAX_HID_OPEN_HANDLES: usize = 64;
 const SYNC_POLL_SLICE_MS: i32 = 50;
 
 unsafe extern "C" {
+    fn dup(oldfd: c_int) -> c_int;
     fn ioctl(fd: c_int, request: u64, ...) -> c_int;
     fn inotify_init1(flags: c_int) -> c_int;
     fn inotify_add_watch(fd: c_int, pathname: *const c_char, mask: u32) -> c_int;
@@ -236,11 +238,8 @@ fn evdev_key_to_generic_bit(code: u16) -> Option<u32> {
         0x13C => 10, // BTN_MODE
         0x138 => 11, // BTN_TL2
         0x139 => 12, // BTN_TR2
-        0x220 => 13, // BTN_DPAD_UP
-        0x221 => 14, // BTN_DPAD_DOWN
-        0x222 => 15, // BTN_DPAD_LEFT
-        0x223 => 16, // BTN_DPAD_RIGHT
-        0x120..=0x12F => u32::from(code - 0x120),
+        // Joystick klasik (`BTN_TRIGGER..=BTN_DEAD`) dipetakan ke bit `16..=31` agar tidak bentrok dengan gamepad.
+        0x120..=0x12F => 16 + u32::from(code - 0x120),
         _ => return None,
     };
     Some(1u32 << idx)
@@ -249,12 +248,14 @@ fn evdev_key_to_generic_bit(code: u16) -> Option<u32> {
 struct EvdevDevice {
     file: File,
     path: PathBuf,
+    dev_gen: u64,
     writable: bool,
     supports_ff: bool,
     ff_effect_id: i16,
     ranges: AxisRanges,
     hat_x: i32,
     hat_y: i32,
+    dpad_mask: u8,
     xinput_state: GamepadButtonState,
     canonical: CanonicalGamepadState,
     last_hid_gen: u32,
@@ -268,12 +269,14 @@ impl EvdevDevice {
         Self {
             file,
             path: PathBuf::from(path),
+            dev_gen: 1,
             writable: false,
             supports_ff: false,
             ff_effect_id: -1,
             ranges: AxisRanges::default(),
             hat_x: 0,
             hat_y: 0,
+            dpad_mask: 0,
             xinput_state: GamepadButtonState::new(),
             canonical,
             last_hid_gen: 0,
@@ -366,15 +369,20 @@ impl EvdevDevice {
         canonical.version = if id.version == 0 { 0x0100 } else { id.version };
         canonical.name_utf8 = name_buf;
 
+        static NEXT_DEV_GEN: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(1);
+        let dev_gen = NEXT_DEV_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Some(Self {
             file,
             path: path.to_path_buf(),
+            dev_gen,
             writable,
             supports_ff: has_ff,
             ff_effect_id: -1,
             ranges,
             hat_x: 0,
             hat_y: 0,
+            dpad_mask: 0,
             xinput_state: GamepadButtonState::new(),
             canonical,
             last_hid_gen: 0,
@@ -395,6 +403,28 @@ impl EvdevDevice {
                             let pressed = value != 0;
                             if self.xinput_state.apply_evdev_key(code, pressed) {
                                 changed = true;
+                            }
+                            if let Some(dpad_bit) = match code {
+                                0x220 => Some(0x01u8), // BTN_DPAD_UP
+                                0x221 => Some(0x02u8), // BTN_DPAD_DOWN
+                                0x222 => Some(0x04u8), // BTN_DPAD_LEFT
+                                0x223 => Some(0x08u8), // BTN_DPAD_RIGHT
+                                _ => None,
+                            } {
+                                let prev = self.dpad_mask;
+                                if pressed {
+                                    self.dpad_mask |= dpad_bit;
+                                } else {
+                                    self.dpad_mask &= !dpad_bit;
+                                }
+                                if self.dpad_mask != prev {
+                                    let dx = i32::from((self.dpad_mask & 0x08) != 0)
+                                        - i32::from((self.dpad_mask & 0x04) != 0);
+                                    let dy = i32::from((self.dpad_mask & 0x02) != 0)
+                                        - i32::from((self.dpad_mask & 0x01) != 0);
+                                    self.canonical.pov_hundredths_deg = hat_xy_to_pov(dx, dy);
+                                    changed = true;
+                                }
                             }
                             if let Some(bit) = evdev_key_to_generic_bit(code) {
                                 let prev = self.canonical.buttons_mask;
@@ -576,6 +606,7 @@ struct OpenHidHandle {
     handle: u64,
     slot: usize,
     last_read_gen: u32,
+    sync_waiters: u32,
     cancelled: bool,
 }
 
@@ -586,6 +617,7 @@ impl OpenHidHandle {
             handle: 0,
             slot: 0,
             last_read_gen: 0,
+            sync_waiters: 0,
             cancelled: false,
         }
     }
@@ -689,19 +721,21 @@ impl EvdevHub {
         }
     }
 
-    /// poll_all - Memproses event `inotify` (rescan hanya bila ada perubahan) lalu menguras seluruh fd `evdev`.
+    /// poll_all - Menguras fd `evdev` aktif terlebih dahulu lalu rescan `inotify` bila ada perubahan/disconnect.
     pub fn poll_all(&mut self) {
-        let need_scan = !self.initial_scan_done || self.drain_inotify();
-        if need_scan {
-            self.initial_scan_done = true;
-            self.scan_directory();
-        }
+        let mut disconnected_any = false;
         for slot in &mut self.slots {
             if let Some(dev) = slot.as_mut()
                 && let Err(errno) = dev.drain_events()
+                && disconnect_evdev_slot(slot, errno)
             {
-                disconnect_evdev_slot(slot, errno);
+                disconnected_any = true;
             }
+        }
+        let need_scan = !self.initial_scan_done || self.drain_inotify() || disconnected_any;
+        if need_scan {
+            self.initial_scan_done = true;
+            self.scan_directory();
         }
     }
 
@@ -773,23 +807,47 @@ impl EvdevHub {
         None
     }
 
+    fn allocate_next_hid_handle(&mut self) -> Option<u64> {
+        let span = HID_HANDLE_END.saturating_sub(HID_HANDLE_BASE).saturating_add(1);
+        for _ in 0..span {
+            let candidate = self.next_hid_handle;
+            self.next_hid_handle = if candidate >= HID_HANDLE_END {
+                HID_HANDLE_BASE
+            } else {
+                candidate + 1
+            };
+            if !self.hid_handles.iter().any(|h| h.active && h.handle == candidate) {
+                return Some(candidate);
+            }
+        }
+        None
+    }
+
     fn open_hid_handle(&mut self, path_utf8: &[u8]) -> Option<u64> {
         self.poll_all();
         let slot = self.find_slot_by_path(path_utf8)?;
+        if !self.hid_handles.iter().any(|h| !h.active) {
+            return None;
+        }
+        let handle = self.allocate_next_hid_handle()?;
         let entry = self.hid_handles.iter_mut().find(|h| !h.active)?;
-        let handle = self.next_hid_handle;
-        self.next_hid_handle = self.next_hid_handle.saturating_add(1);
         *entry = OpenHidHandle {
             active: true,
             handle,
             slot,
             last_read_gen: 0,
+            sync_waiters: 0,
             cancelled: false,
         };
         Some(handle)
     }
 
-    fn try_read_hid_nonblocking(&mut self, handle: u64, dst: &mut [u8]) -> (HidReadOutcome, Option<i32>) {
+    fn try_read_hid_nonblocking(
+        &mut self,
+        handle: u64,
+        dst: &mut [u8],
+        dup_fd_on_pending: bool,
+    ) -> (HidReadOutcome, Option<(usize, u64, File)>) {
         self.poll_all();
         let Some(pos) = self.hid_handles.iter().position(|h| h.active && h.handle == handle) else {
             return (HidReadOutcome::Disconnected, None);
@@ -809,7 +867,17 @@ impl EvdevHub {
             self.hid_handles[pos].last_read_gen = dev.canonical.generation;
             return (HidReadOutcome::Ready(n), None);
         }
-        (HidReadOutcome::Pending, Some(dev.file.as_raw_fd()))
+        if !dup_fd_on_pending {
+            return (HidReadOutcome::Pending, None);
+        }
+        // SAFETY: `dev.file` adalah descriptor valid yang sedang ditahan mutex; `dup` mencegah race reuse FD.
+        let cloned = unsafe { dup(dev.file.as_raw_fd()) };
+        if cloned < 0 {
+            return (HidReadOutcome::Disconnected, None);
+        }
+        // SAFETY: Kepemilikan FD hasil `dup` diserahkan ke `File` sementara.
+        let poll_file = unsafe { File::from_raw_fd(cloned) };
+        (HidReadOutcome::Pending, Some((slot, dev.dev_gen, poll_file)))
     }
 }
 
@@ -837,35 +905,66 @@ impl HidDeviceHook for EvdevHidHook {
             let Ok(mut hub) = global_evdev_hub().lock() else {
                 return HidReadOutcome::Disconnected;
             };
-            return hub.try_read_hid_nonblocking(handle, dst).0;
+            return hub.try_read_hid_nonblocking(handle, dst, false).0;
         }
+        struct SyncWaitGuard(u64);
+        impl Drop for SyncWaitGuard {
+            fn drop(&mut self) {
+                if let Ok(mut hub) = global_evdev_hub().lock()
+                    && let Some(entry) =
+                        hub.hid_handles.iter_mut().find(|h| h.active && h.handle == self.0)
+                {
+                    entry.sync_waiters = entry.sync_waiters.saturating_sub(1);
+                    if entry.sync_waiters == 0 {
+                        entry.cancelled = false;
+                    }
+                }
+            }
+        }
+        {
+            let Ok(mut hub) = global_evdev_hub().lock() else {
+                return HidReadOutcome::Disconnected;
+            };
+            if let Some(entry) = hub.hid_handles.iter_mut().find(|h| h.active && h.handle == handle)
+            {
+                entry.sync_waiters = entry.sync_waiters.saturating_add(1);
+            } else {
+                return HidReadOutcome::Disconnected;
+            }
+        }
+        let _wait_guard = SyncWaitGuard(handle);
         loop {
-            let (outcome, fd_opt) = {
+            let (outcome, poll_ctx) = {
                 let Ok(mut hub) = global_evdev_hub().lock() else {
                     return HidReadOutcome::Disconnected;
                 };
-                hub.try_read_hid_nonblocking(handle, dst)
+                hub.try_read_hid_nonblocking(handle, dst, true)
             };
             match outcome {
                 HidReadOutcome::Pending => {
-                    let Some(fd) = fd_opt else {
+                    let Some((slot, dev_gen, poll_file)) = poll_ctx else {
                         return HidReadOutcome::Disconnected;
                     };
                     let mut pfd = [PollFdLayout {
-                        fd,
+                        fd: poll_file.as_raw_fd(),
                         events: POLLIN,
                         revents: 0,
                     }];
-                    let _ = sys_poll(&mut pfd, SYNC_POLL_SLICE_MS);
-                    if (pfd[0].revents & (POLLERR | POLLHUP)) != 0 {
+                    let poll_res = sys_poll(&mut pfd, SYNC_POLL_SLICE_MS);
+                    drop(poll_file);
+                    let fatal_err = match poll_res {
+                        Err(errno) => errno.0 != ERRNO_EINTR,
+                        Ok(_) => (pfd[0].revents & (POLLERR | POLLHUP)) != 0,
+                    };
+                    if fatal_err {
                         let Ok(mut hub) = global_evdev_hub().lock() else {
                             return HidReadOutcome::Disconnected;
                         };
-                        if let Some(slot) = hub
-                            .hid_handles
-                            .iter()
-                            .find(|h| h.active && h.handle == handle)
-                            .map(|h| h.slot)
+                        if hub
+                            .slots
+                            .get(slot)
+                            .and_then(Option::as_ref)
+                            .is_some_and(|d| d.dev_gen == dev_gen)
                         {
                             disconnect_evdev_slot(&mut hub.slots[slot], ERRNO_ENODEV);
                         }
@@ -882,7 +981,7 @@ impl HidDeviceHook for EvdevHidHook {
             let Ok(mut hub) = global_evdev_hub().lock() else {
                 return HidReadOutcome::Disconnected;
             };
-            return hub.try_read_hid_nonblocking(handle, dst).0;
+            return hub.try_read_hid_nonblocking(handle, dst, false).0;
         }
         self.read_report(handle, dst, false)
     }
@@ -904,7 +1003,9 @@ impl HidDeviceHook for EvdevHidHook {
             return false;
         };
         if let Some(entry) = hub.hid_handles.iter_mut().find(|h| h.active && h.handle == handle) {
-            entry.cancelled = true;
+            if entry.sync_waiters > 0 {
+                entry.cancelled = true;
+            }
             return true;
         }
         false
@@ -949,7 +1050,9 @@ mod tests {
     fn evdev_hub_isolated_dir_ignores_host_controllers() {
         let dir = std::env::temp_dir().join(format!("evdev-hub-empty-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let Ok(()) = std::fs::create_dir_all(&dir) else {
+            panic!("create temp dir failed");
+        };
         let mut hub = EvdevHub::new_for_dir(&dir);
         hub.poll_all();
         assert!(hub.active_slots().is_empty());
@@ -986,11 +1089,10 @@ mod tests {
         assert!(is_disconnect_errno(ERRNO_ENODEV));
         assert!(is_disconnect_errno(ERRNO_EIO));
 
-        let mut slot = Some(EvdevDevice::dummy_for_test(
-            std::fs::File::open("/dev/null").expect("open /dev/null"),
-            "/dev/null",
-            0,
-        ));
+        let Ok(null_file) = std::fs::File::open("/dev/null") else {
+            panic!("open /dev/null failed");
+        };
+        let mut slot = Some(EvdevDevice::dummy_for_test(null_file, "/dev/null", 0));
         assert!(!disconnect_evdev_slot(&mut slot, 11));
         assert!(slot.is_some());
         assert!(disconnect_evdev_slot(&mut slot, ERRNO_ENODEV));
@@ -1001,12 +1103,38 @@ mod tests {
     fn evdev_hub_inotify_hotplug_detects_new_file_without_polling_scan() {
         let dir = std::env::temp_dir().join(format!("evdev-hub-inotify-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let Ok(()) = std::fs::create_dir_all(&dir) else {
+            panic!("create temp dir failed");
+        };
         let mut hub = EvdevHub::new_for_dir(&dir);
         assert!(!hub.drain_inotify());
         let marker = dir.join("event999");
-        std::fs::write(&marker, b"").expect("create event file");
+        let Ok(()) = std::fs::write(&marker, b"") else {
+            panic!("create event file failed");
+        };
         assert!(hub.drain_inotify());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn evdev_hub_key_bits_and_handle_wrap_have_no_collisions() {
+        assert_ne!(
+            evdev_key_to_generic_bit(0x130),
+            evdev_key_to_generic_bit(0x120)
+        );
+        assert_eq!(evdev_key_to_generic_bit(0x223), None);
+
+        let dir = std::env::temp_dir().join(format!("evdev-hub-wrap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let Ok(()) = std::fs::create_dir_all(&dir) else {
+            panic!("create temp dir failed");
+        };
+        let mut hub = EvdevHub::new_for_dir(&dir);
+        hub.next_hid_handle = HID_HANDLE_END;
+        let h1 = hub.allocate_next_hid_handle();
+        let h2 = hub.allocate_next_hid_handle();
+        assert_eq!(h1, Some(HID_HANDLE_END));
+        assert_eq!(h2, Some(HID_HANDLE_BASE));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
