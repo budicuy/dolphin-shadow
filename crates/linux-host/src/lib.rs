@@ -4,6 +4,7 @@
 #![no_std]
 
 pub mod allocator;
+pub mod cef_thin_modules_wave5b;
 pub mod crash_handler;
 pub mod crt_wave5a;
 pub mod crypto_provider;

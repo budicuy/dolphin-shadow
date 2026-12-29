@@ -511,7 +511,13 @@ fn split_forwarder(text: &str) -> Option<(&str, SymbolLookup<'_>)> {
 
 fn ensure_dll_extension(stem: &str) -> SmallVec<[u8; 64]> {
     let mut name = normalize_ascii_lower(stem);
-    if !name.ends_with(b".dll") {
+    let has_known_ext = name.ends_with(b".dll")
+        || name.ends_with(b".drv")
+        || name.ends_with(b".exe")
+        || name.ends_with(b".sys")
+        || name.ends_with(b".ocx")
+        || name.ends_with(b".cpl");
+    if !has_known_ext {
         name.extend_from_slice(b".dll");
     }
     name
@@ -2215,6 +2221,49 @@ mod tests {
             crate::syscall::FileDescriptor::AT_FDCWD,
             &dir_nul,
             0x200, // AT_REMOVEDIR
+        );
+    }
+
+    #[test]
+    fn module_loader_preserves_drv_extension_for_winspool_builtin_and_ordinal_lookup() {
+        let fs = HostFilesystem::new(b"/tmp");
+        let mut loader = ModuleLoader::new(fs, VirtualAddress::new(0x1000));
+        let spool_handle = ModuleHandle(0xFFFF_0000_0000_003D);
+        loader.builtins_mut().register(
+            "winspool.drv",
+            spool_handle,
+            crate::cef_thin_modules_wave5b::resolve_winspool_symbol,
+        );
+        assert_eq!(
+            core::str::from_utf8(&ensure_dll_extension("WINSPOOL.DRV")).ok(),
+            Some("winspool.drv")
+        );
+        assert_eq!(
+            core::str::from_utf8(&ensure_dll_extension("driver.sys")).ok(),
+            Some("driver.sys")
+        );
+        assert_eq!(
+            core::str::from_utf8(&ensure_dll_extension("kernel32")).ok(),
+            Some("kernel32.dll")
+        );
+        let mut ctx = match ThreadContext::allocate(4, 0x7FFF_0000, 0x7FFE_0000) {
+            Ok(c) => c,
+            Err(err) => panic!("thread ctx failed: {err:?}"),
+        };
+        assert_eq!(loader.load_library("WINSPOOL.DRV", &mut ctx), Ok(spool_handle));
+        assert_eq!(
+            loader.get_module_handle_by_name("winspool.drv"),
+            Some(spool_handle)
+        );
+        assert!(
+            loader
+                .get_proc_address(spool_handle, SymbolLookup::Ordinal(203))
+                .is_some()
+        );
+        assert!(
+            loader
+                .get_proc_address(spool_handle, SymbolLookup::Name("OpenPrinterW"))
+                .is_some()
         );
     }
 }

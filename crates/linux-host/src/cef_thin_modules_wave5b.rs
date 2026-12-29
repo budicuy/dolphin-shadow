@@ -1,0 +1,764 @@
+// Copyright (c) budicuy by dolphin developer 2026
+//! 20 modul builtin tipis baru Wave 5B kelompok Chromium/CEF (`0x2B..0x3E`, 82 bernama + 2 ordinal).
+
+use portable_executable::{SymbolLookup, VirtualAddress};
+use windows_runtime::nt_types::ModuleHandle;
+
+use crate::define_traced_stub;
+use crate::traced_stub::StubReturnKind;
+
+const S_OK: u32 = 0;
+const E_INVALIDARG: u32 = 0x8007_0057;
+const E_NOTIMPL: u32 = 0x8000_4001;
+const E_NOINTERFACE: u32 = 0x8000_4002;
+const NTE_NOT_SUPPORTED: u32 = 0x8009_0029;
+const ERROR_CALL_NOT_IMPLEMENTED: u32 = 120;
+
+/// Handle sintetis modul builtin `comctl32.dll`.
+pub const BUILTIN_COMCTL32_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_002B);
+/// Handle sintetis modul builtin `comdlg32.dll`.
+pub const BUILTIN_COMDLG32_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_002C);
+/// Handle sintetis modul builtin `credui.dll`.
+pub const BUILTIN_CREDUI_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_002D);
+/// Handle sintetis modul builtin `cryptui.dll`.
+pub const BUILTIN_CRYPTUI_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_002E);
+/// Handle sintetis modul builtin `d3d9.dll`.
+pub const BUILTIN_D3D9_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_002F);
+/// Handle sintetis modul builtin `dhcpcsvc.dll`.
+pub const BUILTIN_DHCPCSVC_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0030);
+/// Handle sintetis modul builtin `dwmapi.dll`.
+pub const BUILTIN_DWMAPI_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0031);
+/// Handle sintetis modul builtin `dwrite.dll`.
+pub const BUILTIN_DWRITE_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0032);
+/// Handle sintetis modul builtin `dxva2.dll`.
+pub const BUILTIN_DXVA2_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0033);
+/// Handle sintetis modul builtin `esent.dll`.
+pub const BUILTIN_ESENT_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0034);
+/// Handle sintetis modul builtin `ncrypt.dll`.
+pub const BUILTIN_NCRYPT_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0035);
+/// Handle sintetis modul builtin `netapi32.dll`.
+pub const BUILTIN_NETAPI32_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0036);
+/// Handle sintetis modul builtin `oleacc.dll`.
+pub const BUILTIN_OLEACC_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0037);
+/// Handle sintetis modul builtin `uiautomationcore.dll`.
+pub const BUILTIN_UIAUTOMATIONCORE_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0038);
+/// Handle sintetis modul builtin `urlmon.dll`.
+pub const BUILTIN_URLMON_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0039);
+/// Handle sintetis modul builtin `usp10.dll`.
+pub const BUILTIN_USP10_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_003A);
+/// Handle sintetis modul builtin `uxtheme.dll`.
+pub const BUILTIN_UXTHEME_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_003B);
+/// Handle sintetis modul builtin `wevtapi.dll`.
+pub const BUILTIN_WEVTAPI_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_003C);
+/// Handle sintetis modul builtin `winspool.drv`.
+pub const BUILTIN_WINSPOOL_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_003D);
+/// Handle sintetis modul builtin `wtsapi32.dll`.
+pub const BUILTIN_WTSAPI32_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_003E);
+
+extern "win64" fn comctl32_init_common_controls_ex(_icce: *const u8) -> i32 {
+    1
+}
+
+extern "win64" fn dwm_is_composition_enabled(pf_enabled: *mut i32) -> u32 {
+    if pf_enabled.is_null() {
+        return E_INVALIDARG;
+    }
+    // SAFETY: Pemanggil `DwmIsCompositionEnabled` menjamin `pf_enabled` writable 4 byte.
+    unsafe { pf_enabled.write(0) };
+    S_OK
+}
+
+extern "win64" fn d3d9_direct3d_create9_ex(_sdk_version: u32, pp_d3d9: *mut u64) -> u32 {
+    if !pp_d3d9.is_null() {
+        // SAFETY: `pp_d3d9` non-null dan writable 8 byte.
+        unsafe { pp_d3d9.write(0) };
+    }
+    E_NOINTERFACE
+}
+
+extern "win64" fn dwrite_create_factory(
+    _factory_type: u32,
+    _iid: *const u8,
+    factory_out: *mut u64,
+) -> u32 {
+    if !factory_out.is_null() {
+        // SAFETY: `factory_out` non-null dan writable 8 byte.
+        unsafe { factory_out.write(0) };
+    }
+    E_NOTIMPL
+}
+
+extern "win64" fn dxva2_create_device_manager9(reset_token: *mut u32, manager_out: *mut u64) -> u32 {
+    if !reset_token.is_null() {
+        // SAFETY: `reset_token` non-null dan writable 4 byte.
+        unsafe { reset_token.write(0) };
+    }
+    if !manager_out.is_null() {
+        // SAFETY: `manager_out` non-null dan writable 8 byte.
+        unsafe { manager_out.write(0) };
+    }
+    E_NOTIMPL
+}
+
+extern "win64" fn dxva2_create_video_service(
+    _device: u64,
+    _riid: *const u8,
+    service_out: *mut u64,
+) -> u32 {
+    if !service_out.is_null() {
+        // SAFETY: `service_out` non-null dan writable 8 byte.
+        unsafe { service_out.write(0) };
+    }
+    E_NOTIMPL
+}
+
+extern "win64" fn urlmon_create_security_manager(
+    _site: u64,
+    manager_out: *mut u64,
+    _reserved: u32,
+) -> u32 {
+    if !manager_out.is_null() {
+        // SAFETY: `manager_out` non-null dan writable 8 byte.
+        unsafe { manager_out.write(0) };
+    }
+    E_NOTIMPL
+}
+
+extern "win64" fn oleacc_accessible_object_from_window(
+    _hwnd: u64,
+    _dw_id: u32,
+    _riid: *const u8,
+    object_out: *mut u64,
+) -> u32 {
+    if !object_out.is_null() {
+        // SAFETY: `object_out` non-null dan writable 8 byte.
+        unsafe { object_out.write(0) };
+    }
+    E_NOTIMPL
+}
+
+extern "win64" fn oleacc_create_std_accessible_object(
+    _hwnd: u64,
+    _id_object: i32,
+    _riid: *const u8,
+    object_out: *mut u64,
+) -> u32 {
+    if !object_out.is_null() {
+        // SAFETY: `object_out` non-null dan writable 8 byte.
+        unsafe { object_out.write(0) };
+    }
+    E_NOTIMPL
+}
+
+extern "win64" fn winspool_open_printer_w(
+    _name: *const u16,
+    printer_out: *mut u64,
+    _defaults: *const u8,
+) -> i32 {
+    if !printer_out.is_null() {
+        // SAFETY: `printer_out` non-null dan writable 8 byte.
+        unsafe { printer_out.write(0) };
+    }
+    crate::win64_api::set_last_error_code(ERROR_CALL_NOT_IMPLEMENTED);
+    0
+}
+
+// --- `comctl32.dll` (1 bernama, 0 ordinal) ---
+
+/// resolve_comctl32_symbol - Resolver modul builtin `comctl32.dll`.
+///
+/// # Parameters
+/// - `lookup`: Nama atau ordinal simbol yang diminta.
+///
+/// # Returns
+/// `Some(VirtualAddress)` jika simbol didukung oleh modul builtin ini.
+///
+/// # Context
+/// Dipanggil oleh `ModuleLoader` untuk impor statis maupun `GetProcAddress`.
+pub fn resolve_comctl32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> {
+    let addr = match lookup {
+        SymbolLookup::Name("InitCommonControlsEx") => (comctl32_init_common_controls_ex as *const ()).addr(),
+        _ => return None,
+    };
+    Some(VirtualAddress::new(u64::try_from(addr).ok()?))
+}
+
+// --- `comdlg32.dll` (3 bernama, 0 ordinal) ---
+define_traced_stub!(thin5b_comdlg32_000, "comdlg32.dll", "GetOpenFileNameW", StubReturnKind::Zero);
+define_traced_stub!(thin5b_comdlg32_001, "comdlg32.dll", "GetSaveFileNameW", StubReturnKind::Zero);
+define_traced_stub!(thin5b_comdlg32_002, "comdlg32.dll", "PrintDlgExW", StubReturnKind::Zero);
+
+/// resolve_comdlg32_symbol - Resolver modul builtin `comdlg32.dll`.
+///
+/// # Parameters
+/// - `lookup`: Nama atau ordinal simbol yang diminta.
+///
+/// # Returns
+/// `Some(VirtualAddress)` jika simbol didukung oleh modul builtin ini.
+///
+/// # Context
+/// Dipanggil oleh `ModuleLoader` untuk impor statis maupun `GetProcAddress`.
+pub fn resolve_comdlg32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> {
+    let addr = match lookup {
+        SymbolLookup::Name("GetOpenFileNameW") => (thin5b_comdlg32_000 as *const ()).addr(),
+        SymbolLookup::Name("GetSaveFileNameW") => (thin5b_comdlg32_001 as *const ()).addr(),
+        SymbolLookup::Name("PrintDlgExW") => (thin5b_comdlg32_002 as *const ()).addr(),
+        _ => return None,
+    };
+    Some(VirtualAddress::new(u64::try_from(addr).ok()?))
+}
+
+// --- `credui.dll` (1 bernama, 0 ordinal) ---
+define_traced_stub!(thin5b_credui_003, "credui.dll", "CredUIPromptForWindowsCredentialsW", StubReturnKind::Zero);
+
+/// resolve_credui_symbol - Resolver modul builtin `credui.dll`.
+///
+/// # Parameters
+/// - `lookup`: Nama atau ordinal simbol yang diminta.
+///
+/// # Returns
+/// `Some(VirtualAddress)` jika simbol didukung oleh modul builtin ini.
+///
+/// # Context
+/// Dipanggil oleh `ModuleLoader` untuk impor statis maupun `GetProcAddress`.
+pub fn resolve_credui_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> {
+    let addr = match lookup {
+        SymbolLookup::Name("CredUIPromptForWindowsCredentialsW") => (thin5b_credui_003 as *const ()).addr(),
+        _ => return None,
+    };
+    Some(VirtualAddress::new(u64::try_from(addr).ok()?))
+}
+
+// --- `cryptui.dll` (2 bernama, 0 ordinal) ---
+define_traced_stub!(thin5b_cryptui_004, "cryptui.dll", "CryptUIDlgCertMgr", StubReturnKind::Zero);
+define_traced_stub!(thin5b_cryptui_005, "cryptui.dll", "CryptUIDlgViewCertificateW", StubReturnKind::Zero);
+
+/// resolve_cryptui_symbol - Resolver modul builtin `cryptui.dll`.
+///
+/// # Parameters
+/// - `lookup`: Nama atau ordinal simbol yang diminta.
+///
+/// # Returns
+/// `Some(VirtualAddress)` jika simbol didukung oleh modul builtin ini.
+///
+/// # Context
+/// Dipanggil oleh `ModuleLoader` untuk impor statis maupun `GetProcAddress`.
+pub fn resolve_cryptui_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> {
+    let addr = match lookup {
+        SymbolLookup::Name("CryptUIDlgCertMgr") => (thin5b_cryptui_004 as *const ()).addr(),
+        SymbolLookup::Name("CryptUIDlgViewCertificateW") => (thin5b_cryptui_005 as *const ()).addr(),
+        _ => return None,
+    };
+    Some(VirtualAddress::new(u64::try_from(addr).ok()?))
+}
+
+// --- `d3d9.dll` (1 bernama, 0 ordinal) ---
+
+/// resolve_d3d9_symbol - Resolver modul builtin `d3d9.dll`.
+///
+/// # Parameters
+/// - `lookup`: Nama atau ordinal simbol yang diminta.
+///
+/// # Returns
+/// `Some(VirtualAddress)` jika simbol didukung oleh modul builtin ini.
+///
+/// # Context
+/// Dipanggil oleh `ModuleLoader` untuk impor statis maupun `GetProcAddress`.
+pub fn resolve_d3d9_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> {
+    let addr = match lookup {
+        SymbolLookup::Name("Direct3DCreate9Ex") => (d3d9_direct3d_create9_ex as *const ()).addr(),
+        _ => return None,
+    };
+    Some(VirtualAddress::new(u64::try_from(addr).ok()?))
+}
+
+// --- `dhcpcsvc.dll` (2 bernama, 0 ordinal) ---
+define_traced_stub!(thin5b_dhcpcsvc_006, "dhcpcsvc.dll", "DhcpCApiInitialize", StubReturnKind::Hresult(ERROR_CALL_NOT_IMPLEMENTED));
+define_traced_stub!(thin5b_dhcpcsvc_007, "dhcpcsvc.dll", "DhcpRequestParams", StubReturnKind::Hresult(ERROR_CALL_NOT_IMPLEMENTED));
+
+/// resolve_dhcpcsvc_symbol - Resolver modul builtin `dhcpcsvc.dll`.
+///
+/// # Parameters
+/// - `lookup`: Nama atau ordinal simbol yang diminta.
+///
+/// # Returns
+/// `Some(VirtualAddress)` jika simbol didukung oleh modul builtin ini.
+///
+/// # Context
+/// Dipanggil oleh `ModuleLoader` untuk impor statis maupun `GetProcAddress`.
+pub fn resolve_dhcpcsvc_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> {
+    let addr = match lookup {
+        SymbolLookup::Name("DhcpCApiInitialize") => (thin5b_dhcpcsvc_006 as *const ()).addr(),
+        SymbolLookup::Name("DhcpRequestParams") => (thin5b_dhcpcsvc_007 as *const ()).addr(),
+        _ => return None,
+    };
+    Some(VirtualAddress::new(u64::try_from(addr).ok()?))
+}
+
+// --- `dwmapi.dll` (6 bernama, 0 ordinal) ---
+define_traced_stub!(thin5b_dwmapi_008, "dwmapi.dll", "DwmDefWindowProc", StubReturnKind::Hresult(E_NOTIMPL));
+define_traced_stub!(thin5b_dwmapi_009, "dwmapi.dll", "DwmExtendFrameIntoClientArea", StubReturnKind::Hresult(E_NOTIMPL));
+define_traced_stub!(thin5b_dwmapi_010, "dwmapi.dll", "DwmGetCompositionTimingInfo", StubReturnKind::Hresult(E_NOTIMPL));
+define_traced_stub!(thin5b_dwmapi_011, "dwmapi.dll", "DwmGetWindowAttribute", StubReturnKind::Hresult(E_NOTIMPL));
+define_traced_stub!(thin5b_dwmapi_012, "dwmapi.dll", "DwmSetWindowAttribute", StubReturnKind::Hresult(E_NOTIMPL));
+
+/// resolve_dwmapi_symbol - Resolver modul builtin `dwmapi.dll`.
+///
+/// # Parameters
+/// - `lookup`: Nama atau ordinal simbol yang diminta.
+///
+/// # Returns
+/// `Some(VirtualAddress)` jika simbol didukung oleh modul builtin ini.
+///
+/// # Context
+/// Dipanggil oleh `ModuleLoader` untuk impor statis maupun `GetProcAddress`.
+pub fn resolve_dwmapi_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> {
+    let addr = match lookup {
+        SymbolLookup::Name("DwmDefWindowProc") => (thin5b_dwmapi_008 as *const ()).addr(),
+        SymbolLookup::Name("DwmExtendFrameIntoClientArea") => (thin5b_dwmapi_009 as *const ()).addr(),
+        SymbolLookup::Name("DwmGetCompositionTimingInfo") => (thin5b_dwmapi_010 as *const ()).addr(),
+        SymbolLookup::Name("DwmGetWindowAttribute") => (thin5b_dwmapi_011 as *const ()).addr(),
+        SymbolLookup::Name("DwmIsCompositionEnabled") => (dwm_is_composition_enabled as *const ()).addr(),
+        SymbolLookup::Name("DwmSetWindowAttribute") => (thin5b_dwmapi_012 as *const ()).addr(),
+        _ => return None,
+    };
+    Some(VirtualAddress::new(u64::try_from(addr).ok()?))
+}
+
+// --- `dwrite.dll` (1 bernama, 0 ordinal) ---
+
+/// resolve_dwrite_symbol - Resolver modul builtin `dwrite.dll`.
+///
+/// # Parameters
+/// - `lookup`: Nama atau ordinal simbol yang diminta.
+///
+/// # Returns
+/// `Some(VirtualAddress)` jika simbol didukung oleh modul builtin ini.
+///
+/// # Context
+/// Dipanggil oleh `ModuleLoader` untuk impor statis maupun `GetProcAddress`.
+pub fn resolve_dwrite_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> {
+    let addr = match lookup {
+        SymbolLookup::Name("DWriteCreateFactory") => (dwrite_create_factory as *const ()).addr(),
+        _ => return None,
+    };
+    Some(VirtualAddress::new(u64::try_from(addr).ok()?))
+}
+
+// --- `dxva2.dll` (2 bernama, 0 ordinal) ---
+
+/// resolve_dxva2_symbol - Resolver modul builtin `dxva2.dll`.
+///
+/// # Parameters
+/// - `lookup`: Nama atau ordinal simbol yang diminta.
+///
+/// # Returns
+/// `Some(VirtualAddress)` jika simbol didukung oleh modul builtin ini.
+///
+/// # Context
+/// Dipanggil oleh `ModuleLoader` untuk impor statis maupun `GetProcAddress`.
+pub fn resolve_dxva2_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> {
+    let addr = match lookup {
+        SymbolLookup::Name("DXVA2CreateDirect3DDeviceManager9") => (dxva2_create_device_manager9 as *const ()).addr(),
+        SymbolLookup::Name("DXVA2CreateVideoService") => (dxva2_create_video_service as *const ()).addr(),
+        _ => return None,
+    };
+    Some(VirtualAddress::new(u64::try_from(addr).ok()?))
+}
+
+// --- `esent.dll` (12 bernama, 0 ordinal) ---
+define_traced_stub!(thin5b_esent_013, "esent.dll", "JetAttachDatabase2W", StubReturnKind::Win32Error(ERROR_CALL_NOT_IMPLEMENTED));
+define_traced_stub!(thin5b_esent_014, "esent.dll", "JetBeginSessionW", StubReturnKind::Win32Error(ERROR_CALL_NOT_IMPLEMENTED));
+define_traced_stub!(thin5b_esent_015, "esent.dll", "JetCloseTable", StubReturnKind::Win32Error(ERROR_CALL_NOT_IMPLEMENTED));
+define_traced_stub!(thin5b_esent_016, "esent.dll", "JetCreateInstanceW", StubReturnKind::Win32Error(ERROR_CALL_NOT_IMPLEMENTED));
+define_traced_stub!(thin5b_esent_017, "esent.dll", "JetGetTableColumnInfoW", StubReturnKind::Win32Error(ERROR_CALL_NOT_IMPLEMENTED));
+define_traced_stub!(thin5b_esent_018, "esent.dll", "JetInit", StubReturnKind::Win32Error(ERROR_CALL_NOT_IMPLEMENTED));
+define_traced_stub!(thin5b_esent_019, "esent.dll", "JetMove", StubReturnKind::Win32Error(ERROR_CALL_NOT_IMPLEMENTED));
+define_traced_stub!(thin5b_esent_020, "esent.dll", "JetOpenDatabaseW", StubReturnKind::Win32Error(ERROR_CALL_NOT_IMPLEMENTED));
+define_traced_stub!(thin5b_esent_021, "esent.dll", "JetOpenTableW", StubReturnKind::Win32Error(ERROR_CALL_NOT_IMPLEMENTED));
+define_traced_stub!(thin5b_esent_022, "esent.dll", "JetRetrieveColumn", StubReturnKind::Win32Error(ERROR_CALL_NOT_IMPLEMENTED));
+define_traced_stub!(thin5b_esent_023, "esent.dll", "JetSetSystemParameterW", StubReturnKind::Win32Error(ERROR_CALL_NOT_IMPLEMENTED));
+define_traced_stub!(thin5b_esent_024, "esent.dll", "JetTerm", StubReturnKind::Win32Error(ERROR_CALL_NOT_IMPLEMENTED));
+
+/// resolve_esent_symbol - Resolver modul builtin `esent.dll`.
+///
+/// # Parameters
+/// - `lookup`: Nama atau ordinal simbol yang diminta.
+///
+/// # Returns
+/// `Some(VirtualAddress)` jika simbol didukung oleh modul builtin ini.
+///
+/// # Context
+/// Dipanggil oleh `ModuleLoader` untuk impor statis maupun `GetProcAddress`.
+pub fn resolve_esent_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> {
+    let addr = match lookup {
+        SymbolLookup::Name("JetAttachDatabase2W") => (thin5b_esent_013 as *const ()).addr(),
+        SymbolLookup::Name("JetBeginSessionW") => (thin5b_esent_014 as *const ()).addr(),
+        SymbolLookup::Name("JetCloseTable") => (thin5b_esent_015 as *const ()).addr(),
+        SymbolLookup::Name("JetCreateInstanceW") => (thin5b_esent_016 as *const ()).addr(),
+        SymbolLookup::Name("JetGetTableColumnInfoW") => (thin5b_esent_017 as *const ()).addr(),
+        SymbolLookup::Name("JetInit") => (thin5b_esent_018 as *const ()).addr(),
+        SymbolLookup::Name("JetMove") => (thin5b_esent_019 as *const ()).addr(),
+        SymbolLookup::Name("JetOpenDatabaseW") => (thin5b_esent_020 as *const ()).addr(),
+        SymbolLookup::Name("JetOpenTableW") => (thin5b_esent_021 as *const ()).addr(),
+        SymbolLookup::Name("JetRetrieveColumn") => (thin5b_esent_022 as *const ()).addr(),
+        SymbolLookup::Name("JetSetSystemParameterW") => (thin5b_esent_023 as *const ()).addr(),
+        SymbolLookup::Name("JetTerm") => (thin5b_esent_024 as *const ()).addr(),
+        _ => return None,
+    };
+    Some(VirtualAddress::new(u64::try_from(addr).ok()?))
+}
+
+// --- `ncrypt.dll` (9 bernama, 0 ordinal) ---
+define_traced_stub!(thin5b_ncrypt_025, "ncrypt.dll", "NCryptCreatePersistedKey", StubReturnKind::Hresult(NTE_NOT_SUPPORTED));
+define_traced_stub!(thin5b_ncrypt_026, "ncrypt.dll", "NCryptExportKey", StubReturnKind::Hresult(NTE_NOT_SUPPORTED));
+define_traced_stub!(thin5b_ncrypt_027, "ncrypt.dll", "NCryptFinalizeKey", StubReturnKind::Hresult(NTE_NOT_SUPPORTED));
+define_traced_stub!(thin5b_ncrypt_028, "ncrypt.dll", "NCryptFreeObject", StubReturnKind::Hresult(NTE_NOT_SUPPORTED));
+define_traced_stub!(thin5b_ncrypt_029, "ncrypt.dll", "NCryptGetProperty", StubReturnKind::Hresult(NTE_NOT_SUPPORTED));
+define_traced_stub!(thin5b_ncrypt_030, "ncrypt.dll", "NCryptImportKey", StubReturnKind::Hresult(NTE_NOT_SUPPORTED));
+define_traced_stub!(thin5b_ncrypt_031, "ncrypt.dll", "NCryptIsAlgSupported", StubReturnKind::Hresult(NTE_NOT_SUPPORTED));
+define_traced_stub!(thin5b_ncrypt_032, "ncrypt.dll", "NCryptOpenStorageProvider", StubReturnKind::Hresult(NTE_NOT_SUPPORTED));
+define_traced_stub!(thin5b_ncrypt_033, "ncrypt.dll", "NCryptSignHash", StubReturnKind::Hresult(NTE_NOT_SUPPORTED));
+
+/// resolve_ncrypt_symbol - Resolver modul builtin `ncrypt.dll`.
+///
+/// # Parameters
+/// - `lookup`: Nama atau ordinal simbol yang diminta.
+///
+/// # Returns
+/// `Some(VirtualAddress)` jika simbol didukung oleh modul builtin ini.
+///
+/// # Context
+/// Dipanggil oleh `ModuleLoader` untuk impor statis maupun `GetProcAddress`.
+pub fn resolve_ncrypt_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> {
+    let addr = match lookup {
+        SymbolLookup::Name("NCryptCreatePersistedKey") => (thin5b_ncrypt_025 as *const ()).addr(),
+        SymbolLookup::Name("NCryptExportKey") => (thin5b_ncrypt_026 as *const ()).addr(),
+        SymbolLookup::Name("NCryptFinalizeKey") => (thin5b_ncrypt_027 as *const ()).addr(),
+        SymbolLookup::Name("NCryptFreeObject") => (thin5b_ncrypt_028 as *const ()).addr(),
+        SymbolLookup::Name("NCryptGetProperty") => (thin5b_ncrypt_029 as *const ()).addr(),
+        SymbolLookup::Name("NCryptImportKey") => (thin5b_ncrypt_030 as *const ()).addr(),
+        SymbolLookup::Name("NCryptIsAlgSupported") => (thin5b_ncrypt_031 as *const ()).addr(),
+        SymbolLookup::Name("NCryptOpenStorageProvider") => (thin5b_ncrypt_032 as *const ()).addr(),
+        SymbolLookup::Name("NCryptSignHash") => (thin5b_ncrypt_033 as *const ()).addr(),
+        _ => return None,
+    };
+    Some(VirtualAddress::new(u64::try_from(addr).ok()?))
+}
+
+// --- `netapi32.dll` (5 bernama, 0 ordinal) ---
+define_traced_stub!(thin5b_netapi32_034, "netapi32.dll", "DsRoleFreeMemory", StubReturnKind::Zero);
+define_traced_stub!(thin5b_netapi32_035, "netapi32.dll", "DsRoleGetPrimaryDomainInformation", StubReturnKind::Hresult(ERROR_CALL_NOT_IMPLEMENTED));
+define_traced_stub!(thin5b_netapi32_036, "netapi32.dll", "NetApiBufferFree", StubReturnKind::Zero);
+define_traced_stub!(thin5b_netapi32_037, "netapi32.dll", "NetGetJoinInformation", StubReturnKind::Hresult(ERROR_CALL_NOT_IMPLEMENTED));
+define_traced_stub!(thin5b_netapi32_038, "netapi32.dll", "NetUserGetInfo", StubReturnKind::Hresult(ERROR_CALL_NOT_IMPLEMENTED));
+
+/// resolve_netapi32_symbol - Resolver modul builtin `netapi32.dll`.
+///
+/// # Parameters
+/// - `lookup`: Nama atau ordinal simbol yang diminta.
+///
+/// # Returns
+/// `Some(VirtualAddress)` jika simbol didukung oleh modul builtin ini.
+///
+/// # Context
+/// Dipanggil oleh `ModuleLoader` untuk impor statis maupun `GetProcAddress`.
+pub fn resolve_netapi32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> {
+    let addr = match lookup {
+        SymbolLookup::Name("DsRoleFreeMemory") => (thin5b_netapi32_034 as *const ()).addr(),
+        SymbolLookup::Name("DsRoleGetPrimaryDomainInformation") => (thin5b_netapi32_035 as *const ()).addr(),
+        SymbolLookup::Name("NetApiBufferFree") => (thin5b_netapi32_036 as *const ()).addr(),
+        SymbolLookup::Name("NetGetJoinInformation") => (thin5b_netapi32_037 as *const ()).addr(),
+        SymbolLookup::Name("NetUserGetInfo") => (thin5b_netapi32_038 as *const ()).addr(),
+        _ => return None,
+    };
+    Some(VirtualAddress::new(u64::try_from(addr).ok()?))
+}
+
+// --- `oleacc.dll` (5 bernama, 0 ordinal) ---
+define_traced_stub!(thin5b_oleacc_039, "oleacc.dll", "AccessibleChildren", StubReturnKind::Hresult(E_NOTIMPL));
+define_traced_stub!(thin5b_oleacc_040, "oleacc.dll", "LresultFromObject", StubReturnKind::Hresult(E_NOTIMPL));
+define_traced_stub!(thin5b_oleacc_041, "oleacc.dll", "WindowFromAccessibleObject", StubReturnKind::Hresult(E_NOTIMPL));
+
+/// resolve_oleacc_symbol - Resolver modul builtin `oleacc.dll`.
+///
+/// # Parameters
+/// - `lookup`: Nama atau ordinal simbol yang diminta.
+///
+/// # Returns
+/// `Some(VirtualAddress)` jika simbol didukung oleh modul builtin ini.
+///
+/// # Context
+/// Dipanggil oleh `ModuleLoader` untuk impor statis maupun `GetProcAddress`.
+pub fn resolve_oleacc_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> {
+    let addr = match lookup {
+        SymbolLookup::Name("AccessibleChildren") => (thin5b_oleacc_039 as *const ()).addr(),
+        SymbolLookup::Name("AccessibleObjectFromWindow") => (oleacc_accessible_object_from_window as *const ()).addr(),
+        SymbolLookup::Name("CreateStdAccessibleObject") => (oleacc_create_std_accessible_object as *const ()).addr(),
+        SymbolLookup::Name("LresultFromObject") => (thin5b_oleacc_040 as *const ()).addr(),
+        SymbolLookup::Name("WindowFromAccessibleObject") => (thin5b_oleacc_041 as *const ()).addr(),
+        _ => return None,
+    };
+    Some(VirtualAddress::new(u64::try_from(addr).ok()?))
+}
+
+// --- `uiautomationcore.dll` (7 bernama, 0 ordinal) ---
+define_traced_stub!(thin5b_uiautomationcore_042, "uiautomationcore.dll", "UiaGetReservedMixedAttributeValue", StubReturnKind::Hresult(E_NOTIMPL));
+define_traced_stub!(thin5b_uiautomationcore_043, "uiautomationcore.dll", "UiaGetReservedNotSupportedValue", StubReturnKind::Hresult(E_NOTIMPL));
+define_traced_stub!(thin5b_uiautomationcore_044, "uiautomationcore.dll", "UiaHostProviderFromHwnd", StubReturnKind::Hresult(E_NOTIMPL));
+define_traced_stub!(thin5b_uiautomationcore_045, "uiautomationcore.dll", "UiaRaiseAutomationEvent", StubReturnKind::Hresult(E_NOTIMPL));
+define_traced_stub!(thin5b_uiautomationcore_046, "uiautomationcore.dll", "UiaRaiseAutomationPropertyChangedEvent", StubReturnKind::Hresult(E_NOTIMPL));
+define_traced_stub!(thin5b_uiautomationcore_047, "uiautomationcore.dll", "UiaRaiseStructureChangedEvent", StubReturnKind::Hresult(E_NOTIMPL));
+define_traced_stub!(thin5b_uiautomationcore_048, "uiautomationcore.dll", "UiaReturnRawElementProvider", StubReturnKind::Hresult(E_NOTIMPL));
+
+/// resolve_uiautomationcore_symbol - Resolver modul builtin `uiautomationcore.dll`.
+///
+/// # Parameters
+/// - `lookup`: Nama atau ordinal simbol yang diminta.
+///
+/// # Returns
+/// `Some(VirtualAddress)` jika simbol didukung oleh modul builtin ini.
+///
+/// # Context
+/// Dipanggil oleh `ModuleLoader` untuk impor statis maupun `GetProcAddress`.
+pub fn resolve_uiautomationcore_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> {
+    let addr = match lookup {
+        SymbolLookup::Name("UiaGetReservedMixedAttributeValue") => (thin5b_uiautomationcore_042 as *const ()).addr(),
+        SymbolLookup::Name("UiaGetReservedNotSupportedValue") => (thin5b_uiautomationcore_043 as *const ()).addr(),
+        SymbolLookup::Name("UiaHostProviderFromHwnd") => (thin5b_uiautomationcore_044 as *const ()).addr(),
+        SymbolLookup::Name("UiaRaiseAutomationEvent") => (thin5b_uiautomationcore_045 as *const ()).addr(),
+        SymbolLookup::Name("UiaRaiseAutomationPropertyChangedEvent") => (thin5b_uiautomationcore_046 as *const ()).addr(),
+        SymbolLookup::Name("UiaRaiseStructureChangedEvent") => (thin5b_uiautomationcore_047 as *const ()).addr(),
+        SymbolLookup::Name("UiaReturnRawElementProvider") => (thin5b_uiautomationcore_048 as *const ()).addr(),
+        _ => return None,
+    };
+    Some(VirtualAddress::new(u64::try_from(addr).ok()?))
+}
+
+// --- `urlmon.dll` (1 bernama, 0 ordinal) ---
+
+/// resolve_urlmon_symbol - Resolver modul builtin `urlmon.dll`.
+///
+/// # Parameters
+/// - `lookup`: Nama atau ordinal simbol yang diminta.
+///
+/// # Returns
+/// `Some(VirtualAddress)` jika simbol didukung oleh modul builtin ini.
+///
+/// # Context
+/// Dipanggil oleh `ModuleLoader` untuk impor statis maupun `GetProcAddress`.
+pub fn resolve_urlmon_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> {
+    let addr = match lookup {
+        SymbolLookup::Name("CoInternetCreateSecurityManager") => (urlmon_create_security_manager as *const ()).addr(),
+        _ => return None,
+    };
+    Some(VirtualAddress::new(u64::try_from(addr).ok()?))
+}
+
+// --- `usp10.dll` (3 bernama, 0 ordinal) ---
+define_traced_stub!(thin5b_usp10_049, "usp10.dll", "ScriptFreeCache", StubReturnKind::Hresult(E_NOTIMPL));
+define_traced_stub!(thin5b_usp10_050, "usp10.dll", "ScriptItemize", StubReturnKind::Hresult(E_NOTIMPL));
+define_traced_stub!(thin5b_usp10_051, "usp10.dll", "ScriptShape", StubReturnKind::Hresult(E_NOTIMPL));
+
+/// resolve_usp10_symbol - Resolver modul builtin `usp10.dll`.
+///
+/// # Parameters
+/// - `lookup`: Nama atau ordinal simbol yang diminta.
+///
+/// # Returns
+/// `Some(VirtualAddress)` jika simbol didukung oleh modul builtin ini.
+///
+/// # Context
+/// Dipanggil oleh `ModuleLoader` untuk impor statis maupun `GetProcAddress`.
+pub fn resolve_usp10_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> {
+    let addr = match lookup {
+        SymbolLookup::Name("ScriptFreeCache") => (thin5b_usp10_049 as *const ()).addr(),
+        SymbolLookup::Name("ScriptItemize") => (thin5b_usp10_050 as *const ()).addr(),
+        SymbolLookup::Name("ScriptShape") => (thin5b_usp10_051 as *const ()).addr(),
+        _ => return None,
+    };
+    Some(VirtualAddress::new(u64::try_from(addr).ok()?))
+}
+
+// --- `uxtheme.dll` (5 bernama, 1 ordinal) ---
+define_traced_stub!(thin5b_uxtheme_052, "uxtheme.dll", "CloseThemeData", StubReturnKind::Zero);
+define_traced_stub!(thin5b_uxtheme_053, "uxtheme.dll", "DrawThemeBackground", StubReturnKind::Zero);
+define_traced_stub!(thin5b_uxtheme_054, "uxtheme.dll", "GetThemeBackgroundContentRect", StubReturnKind::Zero);
+define_traced_stub!(thin5b_uxtheme_055, "uxtheme.dll", "GetThemePartSize", StubReturnKind::Zero);
+define_traced_stub!(thin5b_uxtheme_056, "uxtheme.dll", "OpenThemeData", StubReturnKind::Zero);
+define_traced_stub!(thin5b_uxtheme_ord_47, "uxtheme.dll", "#47", StubReturnKind::Hresult(E_NOTIMPL));
+
+/// resolve_uxtheme_symbol - Resolver modul builtin `uxtheme.dll`.
+///
+/// # Parameters
+/// - `lookup`: Nama atau ordinal simbol yang diminta.
+///
+/// # Returns
+/// `Some(VirtualAddress)` jika simbol didukung oleh modul builtin ini.
+///
+/// # Context
+/// Dipanggil oleh `ModuleLoader` untuk impor statis maupun `GetProcAddress`.
+pub fn resolve_uxtheme_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> {
+    let addr = match lookup {
+        SymbolLookup::Name("CloseThemeData") => (thin5b_uxtheme_052 as *const ()).addr(),
+        SymbolLookup::Name("DrawThemeBackground") => (thin5b_uxtheme_053 as *const ()).addr(),
+        SymbolLookup::Name("GetThemeBackgroundContentRect") => (thin5b_uxtheme_054 as *const ()).addr(),
+        SymbolLookup::Name("GetThemePartSize") => (thin5b_uxtheme_055 as *const ()).addr(),
+        SymbolLookup::Name("OpenThemeData") => (thin5b_uxtheme_056 as *const ()).addr(),
+        SymbolLookup::Ordinal(47) => (thin5b_uxtheme_ord_47 as *const ()).addr(),
+        _ => return None,
+    };
+    Some(VirtualAddress::new(u64::try_from(addr).ok()?))
+}
+
+// --- `wevtapi.dll` (5 bernama, 0 ordinal) ---
+define_traced_stub!(thin5b_wevtapi_057, "wevtapi.dll", "EvtClose", StubReturnKind::Zero);
+define_traced_stub!(thin5b_wevtapi_058, "wevtapi.dll", "EvtCreateRenderContext", StubReturnKind::Zero);
+define_traced_stub!(thin5b_wevtapi_059, "wevtapi.dll", "EvtNext", StubReturnKind::Zero);
+define_traced_stub!(thin5b_wevtapi_060, "wevtapi.dll", "EvtQuery", StubReturnKind::Zero);
+define_traced_stub!(thin5b_wevtapi_061, "wevtapi.dll", "EvtRender", StubReturnKind::Zero);
+
+/// resolve_wevtapi_symbol - Resolver modul builtin `wevtapi.dll`.
+///
+/// # Parameters
+/// - `lookup`: Nama atau ordinal simbol yang diminta.
+///
+/// # Returns
+/// `Some(VirtualAddress)` jika simbol didukung oleh modul builtin ini.
+///
+/// # Context
+/// Dipanggil oleh `ModuleLoader` untuk impor statis maupun `GetProcAddress`.
+pub fn resolve_wevtapi_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> {
+    let addr = match lookup {
+        SymbolLookup::Name("EvtClose") => (thin5b_wevtapi_057 as *const ()).addr(),
+        SymbolLookup::Name("EvtCreateRenderContext") => (thin5b_wevtapi_058 as *const ()).addr(),
+        SymbolLookup::Name("EvtNext") => (thin5b_wevtapi_059 as *const ()).addr(),
+        SymbolLookup::Name("EvtQuery") => (thin5b_wevtapi_060 as *const ()).addr(),
+        SymbolLookup::Name("EvtRender") => (thin5b_wevtapi_061 as *const ()).addr(),
+        _ => return None,
+    };
+    Some(VirtualAddress::new(u64::try_from(addr).ok()?))
+}
+
+// --- `winspool.drv` (7 bernama, 1 ordinal) ---
+define_traced_stub!(thin5b_winspool_062, "winspool.drv", "ClosePrinter", StubReturnKind::Zero);
+define_traced_stub!(thin5b_winspool_063, "winspool.drv", "DeviceCapabilitiesW", StubReturnKind::Zero);
+define_traced_stub!(thin5b_winspool_064, "winspool.drv", "DocumentPropertiesW", StubReturnKind::Zero);
+define_traced_stub!(thin5b_winspool_065, "winspool.drv", "EnumPrintersW", StubReturnKind::Zero);
+define_traced_stub!(thin5b_winspool_066, "winspool.drv", "GetPrinterDriverW", StubReturnKind::Zero);
+define_traced_stub!(thin5b_winspool_067, "winspool.drv", "GetPrinterW", StubReturnKind::Zero);
+define_traced_stub!(thin5b_winspool_ord_203, "winspool.drv", "#203", StubReturnKind::Hresult(E_NOTIMPL));
+
+/// resolve_winspool_symbol - Resolver modul builtin `winspool.drv`.
+///
+/// # Parameters
+/// - `lookup`: Nama atau ordinal simbol yang diminta.
+///
+/// # Returns
+/// `Some(VirtualAddress)` jika simbol didukung oleh modul builtin ini.
+///
+/// # Context
+/// Dipanggil oleh `ModuleLoader` untuk impor statis maupun `GetProcAddress`.
+pub fn resolve_winspool_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> {
+    let addr = match lookup {
+        SymbolLookup::Name("ClosePrinter") => (thin5b_winspool_062 as *const ()).addr(),
+        SymbolLookup::Name("DeviceCapabilitiesW") => (thin5b_winspool_063 as *const ()).addr(),
+        SymbolLookup::Name("DocumentPropertiesW") => (thin5b_winspool_064 as *const ()).addr(),
+        SymbolLookup::Name("EnumPrintersW") => (thin5b_winspool_065 as *const ()).addr(),
+        SymbolLookup::Name("GetPrinterDriverW") => (thin5b_winspool_066 as *const ()).addr(),
+        SymbolLookup::Name("GetPrinterW") => (thin5b_winspool_067 as *const ()).addr(),
+        SymbolLookup::Name("OpenPrinterW") => (winspool_open_printer_w as *const ()).addr(),
+        SymbolLookup::Ordinal(203) => (thin5b_winspool_ord_203 as *const ()).addr(),
+        _ => return None,
+    };
+    Some(VirtualAddress::new(u64::try_from(addr).ok()?))
+}
+
+// --- `wtsapi32.dll` (4 bernama, 0 ordinal) ---
+define_traced_stub!(thin5b_wtsapi32_068, "wtsapi32.dll", "WTSFreeMemory", StubReturnKind::Zero);
+define_traced_stub!(thin5b_wtsapi32_069, "wtsapi32.dll", "WTSQuerySessionInformationW", StubReturnKind::Zero);
+define_traced_stub!(thin5b_wtsapi32_070, "wtsapi32.dll", "WTSRegisterSessionNotification", StubReturnKind::Zero);
+define_traced_stub!(thin5b_wtsapi32_071, "wtsapi32.dll", "WTSUnRegisterSessionNotification", StubReturnKind::Zero);
+
+/// resolve_wtsapi32_symbol - Resolver modul builtin `wtsapi32.dll`.
+///
+/// # Parameters
+/// - `lookup`: Nama atau ordinal simbol yang diminta.
+///
+/// # Returns
+/// `Some(VirtualAddress)` jika simbol didukung oleh modul builtin ini.
+///
+/// # Context
+/// Dipanggil oleh `ModuleLoader` untuk impor statis maupun `GetProcAddress`.
+pub fn resolve_wtsapi32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> {
+    let addr = match lookup {
+        SymbolLookup::Name("WTSFreeMemory") => (thin5b_wtsapi32_068 as *const ()).addr(),
+        SymbolLookup::Name("WTSQuerySessionInformationW") => (thin5b_wtsapi32_069 as *const ()).addr(),
+        SymbolLookup::Name("WTSRegisterSessionNotification") => (thin5b_wtsapi32_070 as *const ()).addr(),
+        SymbolLookup::Name("WTSUnRegisterSessionNotification") => (thin5b_wtsapi32_071 as *const ()).addr(),
+        _ => return None,
+    };
+    Some(VirtualAddress::new(u64::try_from(addr).ok()?))
+}
+
+#[cfg(test)]
+mod tests {
+    use portable_executable::SymbolLookup;
+    use windows_runtime::symbol_registry::SymbolRegistry;
+
+    use super::*;
+
+    #[test]
+    fn cef_thin_modules_wave5b_resolves_all_82_named_and_2_ordinals_with_safe_out_params() {
+        let mut enabled = 1i32;
+        assert_eq!(dwm_is_composition_enabled(&mut enabled), 0);
+        assert_eq!(enabled, 0);
+        assert_eq!(dwm_is_composition_enabled(core::ptr::null_mut()), 0x8007_0057);
+        assert_eq!(comctl32_init_common_controls_ex(core::ptr::null()), 1);
+        let mut d3d9_out = 0xDEAD_BEEFu64;
+        assert_eq!(d3d9_direct3d_create9_ex(32, &mut d3d9_out), 0x8000_4002);
+        assert_eq!(d3d9_out, 0);
+        let mut dw_out = 0xDEAD_BEEFu64;
+        assert_eq!(dwrite_create_factory(0, core::ptr::null(), &mut dw_out), 0x8000_4001);
+        assert_eq!(dw_out, 0);
+        let mut printer_out = 0xDEAD_BEEFu64;
+        assert_eq!(winspool_open_printer_w(core::ptr::null(), &mut printer_out, core::ptr::null()), 0);
+        assert_eq!(printer_out, 0);
+
+        let reg = SymbolRegistry::wave_five_b();
+        let mut named_count = 0usize;
+        for entry in reg.entries() {
+            let va = match entry.library {
+                "comctl32.dll" => resolve_comctl32_symbol(SymbolLookup::Name(entry.name)),
+                "comdlg32.dll" => resolve_comdlg32_symbol(SymbolLookup::Name(entry.name)),
+                "credui.dll" => resolve_credui_symbol(SymbolLookup::Name(entry.name)),
+                "cryptui.dll" => resolve_cryptui_symbol(SymbolLookup::Name(entry.name)),
+                "d3d9.dll" => resolve_d3d9_symbol(SymbolLookup::Name(entry.name)),
+                "dhcpcsvc.dll" => resolve_dhcpcsvc_symbol(SymbolLookup::Name(entry.name)),
+                "dwmapi.dll" => resolve_dwmapi_symbol(SymbolLookup::Name(entry.name)),
+                "dwrite.dll" => resolve_dwrite_symbol(SymbolLookup::Name(entry.name)),
+                "dxva2.dll" => resolve_dxva2_symbol(SymbolLookup::Name(entry.name)),
+                "esent.dll" => resolve_esent_symbol(SymbolLookup::Name(entry.name)),
+                "ncrypt.dll" => resolve_ncrypt_symbol(SymbolLookup::Name(entry.name)),
+                "netapi32.dll" => resolve_netapi32_symbol(SymbolLookup::Name(entry.name)),
+                "oleacc.dll" => resolve_oleacc_symbol(SymbolLookup::Name(entry.name)),
+                "uiautomationcore.dll" => resolve_uiautomationcore_symbol(SymbolLookup::Name(entry.name)),
+                "urlmon.dll" => resolve_urlmon_symbol(SymbolLookup::Name(entry.name)),
+                "usp10.dll" => resolve_usp10_symbol(SymbolLookup::Name(entry.name)),
+                "uxtheme.dll" => resolve_uxtheme_symbol(SymbolLookup::Name(entry.name)),
+                "wevtapi.dll" => resolve_wevtapi_symbol(SymbolLookup::Name(entry.name)),
+                "winspool.drv" => resolve_winspool_symbol(SymbolLookup::Name(entry.name)),
+                "wtsapi32.dll" => resolve_wtsapi32_symbol(SymbolLookup::Name(entry.name)),
+                _ => continue,
+            };
+            let Some(addr) = va else {
+                panic!("missing thin module symbol {}!{}", entry.library, entry.name);
+            };
+            assert_ne!(addr.as_u64(), 0);
+            named_count += 1;
+        }
+        assert_eq!(named_count, 82);
+        assert!(resolve_uxtheme_symbol(SymbolLookup::Ordinal(47)).is_some());
+        assert!(resolve_winspool_symbol(SymbolLookup::Ordinal(203)).is_some());
+    }
+}
