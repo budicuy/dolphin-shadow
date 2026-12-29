@@ -1,12 +1,16 @@
 // Copyright (c) budicuy by dolphin developer 2026
 //! Modul builtin host minimal Wave 2A untuk `ADVAPI32.dll` (6), `SETUPAPI.dll` (4), dan `VERSION.dll` (3).
 
+extern crate alloc;
+
+use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 use portable_executable::{SymbolLookup, VirtualAddress};
 use smallvec::SmallVec;
 use windows_runtime::nt_types::ModuleHandle;
 use windows_runtime::symbol_registry::{SymbolId, SymbolRegistry};
 
+use crate::sync_primitives::FutexLock;
 use crate::win64_api::trace_named_call;
 
 /// Handle sintetis modul builtin `advapi32.dll`.
@@ -23,6 +27,16 @@ static PROCESS_SHUTDOWN_IN_PROGRESS: core::sync::atomic::AtomicBool =
 static HIDDEN_DEBUGGER_TIDS: [core::sync::atomic::AtomicU32; 64] =
     [const { core::sync::atomic::AtomicU32::new(0) }; 64];
 static NEXT_LDR_COOKIE: AtomicU64 = AtomicU64::new(0x4C44_5200_0000_0001);
+static NEXT_GROWABLE_FT_HANDLE: AtomicU64 = AtomicU64::new(0x4746_5400_0000_0001);
+
+struct GrowableFunctionTableRecord {
+    handle: u64,
+    entry_count: u32,
+    max_entry_count: u32,
+}
+
+static GROWABLE_FUNCTION_TABLES: FutexLock<Vec<GrowableFunctionTableRecord>> =
+    FutexLock::new(Vec::new());
 
 fn mark_current_thread_hidden_from_debugger() {
     let tid = crate::syscall::sys_gettid();
@@ -559,6 +573,65 @@ extern "win64" fn ntdll_rtl_free_unicode_string(unicode_string: *mut u8) {
     trace_named_call("ntdll.dll", "RtlFreeUnicodeString", 0);
 }
 
+extern "win64" fn ntdll_rtl_add_growable_function_table(
+    dynamic_table_out: *mut u64,
+    function_table: *const u8,
+    entry_count: u32,
+    max_entry_count: u32,
+    range_base: u64,
+    range_end: u64,
+) -> u32 {
+    const STATUS_SUCCESS: u32 = 0;
+    const STATUS_INVALID_PARAMETER: u32 = 0xC000_000D;
+    if dynamic_table_out.is_null()
+        || function_table.is_null()
+        || max_entry_count == 0
+        || entry_count > max_entry_count
+        || range_end <= range_base
+    {
+        trace_named_call(
+            "ntdll.dll",
+            "RtlAddGrowableFunctionTable",
+            u64::from(STATUS_INVALID_PARAMETER),
+        );
+        return STATUS_INVALID_PARAMETER;
+    }
+    let handle = NEXT_GROWABLE_FT_HANDLE.fetch_add(1, Ordering::Relaxed);
+    GROWABLE_FUNCTION_TABLES
+        .lock()
+        .push(GrowableFunctionTableRecord {
+            handle,
+            entry_count,
+            max_entry_count,
+        });
+    // SAFETY: `dynamic_table_out` telah diverifikasi non-null 8 byte writable.
+    unsafe { dynamic_table_out.write(handle) };
+    trace_named_call(
+        "ntdll.dll",
+        "RtlAddGrowableFunctionTable",
+        u64::from(STATUS_SUCCESS),
+    );
+    STATUS_SUCCESS
+}
+
+extern "win64" fn ntdll_rtl_grow_function_table(dynamic_table: u64, new_entry_count: u32) {
+    let mut guard = GROWABLE_FUNCTION_TABLES.lock();
+    if let Some(rec) = guard.iter_mut().find(|r| r.handle == dynamic_table) {
+        let clamped = new_entry_count.min(rec.max_entry_count);
+        if clamped > rec.entry_count {
+            rec.entry_count = clamped;
+        }
+    }
+    trace_named_call("ntdll.dll", "RtlGrowFunctionTable", 0);
+}
+
+extern "win64" fn ntdll_rtl_delete_growable_function_table(dynamic_table: u64) {
+    GROWABLE_FUNCTION_TABLES
+        .lock()
+        .retain(|r| r.handle != dynamic_table);
+    trace_named_call("ntdll.dll", "RtlDeleteGrowableFunctionTable", 0);
+}
+
 /// resolve_ntdll_symbol - Resolver modul builtin `ntdll.dll` (DXVK + Wave 3A).
 pub fn resolve_ntdll_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> {
     let SymbolLookup::Name(name) = lookup else {
@@ -585,10 +658,16 @@ pub fn resolve_ntdll_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> 
         "NtQueryValueKey" => (ntdll_nt_query_value_key as *const ()).addr(),
         "NtSetInformationThread" => (ntdll_nt_set_information_thread as *const ()).addr(),
         "NtSetValueKey" => (ntdll_nt_set_value_key as *const ()).addr(),
+        "RtlAddGrowableFunctionTable" => {
+            (ntdll_rtl_add_growable_function_table as *const ()).addr()
+        }
         "RtlAddVectoredExceptionHandler" => {
             (crate::win64_api::win64_add_vectored_exception_handler as *const ()).addr()
         }
         "RtlCaptureStackBackTrace" => (ntdll_rtl_capture_stack_back_trace as *const ()).addr(),
+        "RtlDeleteGrowableFunctionTable" => {
+            (ntdll_rtl_delete_growable_function_table as *const ()).addr()
+        }
         "RtlFormatCurrentUserKeyPath" => {
             (ntdll_rtl_format_current_user_key_path as *const ()).addr()
         }
@@ -596,6 +675,7 @@ pub fn resolve_ntdll_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> 
         "RtlDllShutdownInProgress" => (ntdll_rtl_dll_shutdown_in_progress as *const ()).addr(),
         "RtlGetNtVersionNumbers" => (ntdll_rtl_get_nt_version_numbers as *const ()).addr(),
         "RtlGetVersion" => (ntdll_rtl_get_version as *const ()).addr(),
+        "RtlGrowFunctionTable" => (ntdll_rtl_grow_function_table as *const ()).addr(),
         "RtlInitUnicodeString" => (ntdll_rtl_init_unicode_string as *const ()).addr(),
         "RtlPcToFileHeader" => (ntdll_rtl_pc_to_file_header as *const ()).addr(),
         "RtlRemoveVectoredExceptionHandler" => {
@@ -1607,6 +1687,59 @@ mod tests {
                 8192
             );
             let _ = crate::win64_api::win64_close_handle(h_shm);
+        }
+    }
+
+    #[test]
+    fn ntdll_growable_function_table_lifecycle_succeeds() {
+        let Some(add_va) = resolve_ntdll_symbol(SymbolLookup::Name("RtlAddGrowableFunctionTable"))
+        else {
+            panic!("missing ntdll.dll!RtlAddGrowableFunctionTable");
+        };
+        let Some(grow_va) = resolve_ntdll_symbol(SymbolLookup::Name("RtlGrowFunctionTable")) else {
+            panic!("missing ntdll.dll!RtlGrowFunctionTable");
+        };
+        let Some(del_va) =
+            resolve_ntdll_symbol(SymbolLookup::Name("RtlDeleteGrowableFunctionTable"))
+        else {
+            panic!("missing ntdll.dll!RtlDeleteGrowableFunctionTable");
+        };
+        // SAFETY: Ketiga alamat berasal dari `resolve_ntdll_symbol` ber-ABI `extern "win64"`.
+        unsafe {
+            let add_fn: extern "win64" fn(*mut u64, *const u8, u32, u32, u64, u64) -> u32 =
+                core::mem::transmute(core::ptr::with_exposed_provenance::<()>(
+                    usize::try_from(add_va.as_u64()).unwrap_or(0),
+                ));
+            let grow_fn: extern "win64" fn(u64, u32) =
+                core::mem::transmute(core::ptr::with_exposed_provenance::<()>(
+                    usize::try_from(grow_va.as_u64()).unwrap_or(0),
+                ));
+            let del_fn: extern "win64" fn(u64) =
+                core::mem::transmute(core::ptr::with_exposed_provenance::<()>(
+                    usize::try_from(del_va.as_u64()).unwrap_or(0),
+                ));
+
+            let dummy_rf = [0u8; 24];
+            let mut handle = 0u64;
+            assert_eq!(
+                add_fn(core::ptr::null_mut(), dummy_rf.as_ptr(), 1, 2, 0x1000, 0x2000),
+                0xC000_000D
+            );
+            assert_eq!(
+                add_fn(&mut handle, dummy_rf.as_ptr(), 3, 2, 0x1000, 0x2000),
+                0xC000_000D
+            );
+            assert_eq!(
+                add_fn(&mut handle, dummy_rf.as_ptr(), 1, 2, 0x2000, 0x1000),
+                0xC000_000D
+            );
+            assert_eq!(
+                add_fn(&mut handle, dummy_rf.as_ptr(), 1, 2, 0x1000, 0x2000),
+                0
+            );
+            assert_ne!(handle, 0);
+            grow_fn(handle, 2);
+            del_fn(handle);
         }
     }
 }
