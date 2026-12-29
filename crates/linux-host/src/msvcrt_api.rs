@@ -1992,6 +1992,7 @@ mod tests {
         );
         let _ = ctx;
         let lock = crate::sync_primitives::FutexLock::new(state);
+        let _serial = crate::win64_api::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
         let _guard = crate::win64_api::ActiveRuntimeGuard::install(&lock);
 
         let ptr = msvcrt_aligned_malloc(128, 64);

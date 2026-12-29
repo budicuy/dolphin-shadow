@@ -513,21 +513,23 @@ pub(crate) extern "win64" fn advapi32_enum_services_status_ex_w(
         return 0;
     }
 
-    let mut str_cursor = cap_usize;
+    // Tulis string UTF-16LE secara maju tepat setelah array struct (kelipatan 8 byte),
+    // sehingga pointer LPWSTR selalu selaras 2 byte bahkan saat `buf_size` ganjil.
     let entry_size = core::mem::size_of::<EnumServiceStatusProcessWLayout>();
+    let mut str_cursor = owned.len().saturating_mul(entry_size);
     for (idx, (nw, dw, status)) in owned.iter().enumerate() {
         let name_bytes = nw.len().saturating_mul(2);
         let disp_bytes = dw.len().saturating_mul(2);
-        str_cursor = str_cursor.saturating_sub(name_bytes);
-        // SAFETY: `services_buf` memiliki kapasitas `cap_usize >= needed_usize`.
+        // SAFETY: `str_cursor + name_bytes <= needed_usize <= cap_usize`.
         let name_dst = unsafe { services_buf.add(str_cursor) };
         // SAFETY: Rentang tujuan valid dan tidak tumpang tindih dengan `nw`.
         unsafe { core::ptr::copy_nonoverlapping(nw.as_ptr().cast::<u8>(), name_dst, name_bytes) };
-        str_cursor = str_cursor.saturating_sub(disp_bytes);
-        // SAFETY: `str_cursor` tetap berada setelah seluruh array struct `EnumServiceStatusProcessWLayout`.
+        str_cursor = str_cursor.saturating_add(name_bytes);
+        // SAFETY: `str_cursor + disp_bytes <= needed_usize <= cap_usize`.
         let disp_dst = unsafe { services_buf.add(str_cursor) };
         // SAFETY: Rentang tujuan valid dan tidak tumpang tindih dengan `dw`.
         unsafe { core::ptr::copy_nonoverlapping(dw.as_ptr().cast::<u8>(), disp_dst, disp_bytes) };
+        str_cursor = str_cursor.saturating_add(disp_bytes);
 
         let rec = EnumServiceStatusProcessWLayout {
             service_name: u64::try_from(name_dst.addr()).unwrap_or(0),
@@ -535,7 +537,7 @@ pub(crate) extern "win64" fn advapi32_enum_services_status_ex_w(
             service_status_process: *status,
             padding0: 0,
         };
-        // SAFETY: `idx * entry_size + entry_size <= str_cursor`.
+        // SAFETY: `(idx + 1) * entry_size <= owned.len() * entry_size`.
         unsafe {
             core::ptr::write_unaligned(
                 services_buf.add(idx * entry_size).cast::<EnumServiceStatusProcessWLayout>(),
@@ -601,6 +603,7 @@ mod tests {
         thread_ctx.set_host_context_ptr(self_ptr);
         assert_eq!(thread_ctx.install_gs(), Ok(()));
 
+        let _serial = crate::win64_api::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
         let state = make_test_state_for_sibling();
         let lock = FutexLock::new(state);
         let _guard = ActiveRuntimeGuard::install(&lock);
@@ -667,6 +670,31 @@ mod tests {
             1
         );
         assert_eq!(returned, 1);
+
+        // Buffer ukuran ganjil (511 byte) wajib tetap menghasilkan LPWSTR 2-byte aligned.
+        let mut odd_buf = [0u8; 512];
+        assert_eq!(
+            advapi32_enum_services_status_ex_w(
+                scm,
+                0,
+                SERVICE_KERNEL_DRIVER,
+                3,
+                odd_buf.as_mut_ptr(),
+                511,
+                &mut needed,
+                &mut returned,
+                &mut resume,
+                core::ptr::null(),
+            ),
+            1
+        );
+        assert_eq!(returned, 1);
+        // SAFETY: `odd_buf` berisi satu `EnumServiceStatusProcessWLayout` valid dari panggilan di atas.
+        let entry = unsafe {
+            core::ptr::read_unaligned(odd_buf.as_ptr().cast::<EnumServiceStatusProcessWLayout>())
+        };
+        assert_eq!(entry.service_name % 2, 0, "service_name LPWSTR must be 2-byte aligned");
+        assert_eq!(entry.display_name % 2, 0, "display_name LPWSTR must be 2-byte aligned");
 
         // Buka perangkat virtual `\\.\Wave4BTestDrv` lalu kirim DeviceIoControl.
         let dev_path = encode_utf16_nul(r"\\.\Wave4BTestDrv");

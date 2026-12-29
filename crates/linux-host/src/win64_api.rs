@@ -3504,6 +3504,69 @@ unsafe extern "win64" fn restore_and_jump_x64_context(context_record: *const X64
     );
 }
 
+#[unsafe(naked)]
+unsafe extern "win64" fn resume_full_x64_context(context_record: *const X64Context) -> ! {
+    // Memulihkan seluruh register GPR (termasuk volatil), XMM0..XMM15, MXCSR, EFlags, dan RSP,
+    // lalu kembali ke RIP melalui `[target_rsp - 8]` + `ret` agar `rcx` dan `r11` tetap utuh.
+    core::arch::naked_asm!(
+        "ldmxcsr [rcx + 0x34]",
+        "movdqu xmm0,  [rcx + 0x1A0]",
+        "movdqu xmm1,  [rcx + 0x1B0]",
+        "movdqu xmm2,  [rcx + 0x1C0]",
+        "movdqu xmm3,  [rcx + 0x1D0]",
+        "movdqu xmm4,  [rcx + 0x1E0]",
+        "movdqu xmm5,  [rcx + 0x1F0]",
+        "movdqu xmm6,  [rcx + 0x200]",
+        "movdqu xmm7,  [rcx + 0x210]",
+        "movdqu xmm8,  [rcx + 0x220]",
+        "movdqu xmm9,  [rcx + 0x230]",
+        "movdqu xmm10, [rcx + 0x240]",
+        "movdqu xmm11, [rcx + 0x250]",
+        "movdqu xmm12, [rcx + 0x260]",
+        "movdqu xmm13, [rcx + 0x270]",
+        "movdqu xmm14, [rcx + 0x280]",
+        "movdqu xmm15, [rcx + 0x290]",
+        "mov rbx, [rcx + 0x90]",
+        "mov rbp, [rcx + 0xA0]",
+        "mov rsi, [rcx + 0xA8]",
+        "mov rdi, [rcx + 0xB0]",
+        "mov r12, [rcx + 0xD8]",
+        "mov r13, [rcx + 0xE0]",
+        "mov r14, [rcx + 0xE8]",
+        "mov r15, [rcx + 0xF0]",
+        "mov rax, [rcx + 0x98]",
+        "mov rdx, [rcx + 0xF8]",
+        "mov [rax - 8], rdx",
+        "mov rdx, [rcx + 0x88]",
+        "mov r8,  [rcx + 0xB8]",
+        "mov r9,  [rcx + 0xC0]",
+        "mov r10, [rcx + 0xC8]",
+        "mov r11, [rcx + 0xD0]",
+        "mov eax, dword ptr [rcx + 0x44]",
+        "push rax",
+        "popfq",
+        "mov rax, [rcx + 0x98]",
+        "lea rsp, [rax - 8]",
+        "mov rax, [rcx + 0x78]",
+        "mov rcx, [rcx + 0x80]",
+        "ret",
+    );
+}
+
+fn lookup_function_entry_for_pc(
+    control_pc: u64,
+    is_return_address: bool,
+    image_base_out: *mut u64,
+    history_table: *mut u8,
+) -> *const RuntimeFunction {
+    let probe_pc = if is_return_address {
+        control_pc.saturating_sub(1)
+    } else {
+        control_pc
+    };
+    win64_rtl_lookup_function_entry(probe_pc, image_base_out, history_table)
+}
+
 extern "win64" fn win64_rtl_unwind_ex(
     target_frame: u64,
     target_ip: u64,
@@ -3537,11 +3600,13 @@ extern "win64" fn win64_rtl_unwind_ex(
         copy
     };
 
-    for _ in 0..MAX_SEH_WALK_FRAMES {
+    for frame_idx in 0..MAX_SEH_WALK_FRAMES {
         let mut image_base = 0u64;
         let control_pc = ctx.rip;
-        let fn_entry = win64_rtl_lookup_function_entry(
+        let is_return_addr = frame_idx > 0 || original_context.is_null();
+        let fn_entry = lookup_function_entry_for_pc(
             control_pc,
+            is_return_addr,
             core::ptr::from_mut(&mut image_base),
             history_table,
         );
@@ -3693,8 +3758,9 @@ extern "win64" fn raise_exception_impl(
     for _ in 0..MAX_SEH_WALK_FRAMES {
         let mut image_base = 0u64;
         let control_pc = walk_ctx.rip;
-        let fn_entry = win64_rtl_lookup_function_entry(
+        let fn_entry = lookup_function_entry_for_pc(
             control_pc,
+            true,
             core::ptr::from_mut(&mut image_base),
             core::ptr::null_mut(),
         );
@@ -3742,8 +3808,8 @@ extern "win64" fn raise_exception_impl(
             if h_disp == EXCEPTION_DISPOSITION_CONTINUE_EXECUTION
                 && (exception_flags & EXCEPTION_NONCONTINUABLE) == 0
             {
-                // SAFETY: Handler meminta lanjut pada `context_ptr` yang telah diperbarui.
-                unsafe { restore_and_jump_x64_context(context_ptr.cast_const()) };
+                // SAFETY: Handler meminta lanjut pada `context_ptr` penuh termasuk register volatil.
+                unsafe { resume_full_x64_context(context_ptr.cast_const()) };
             }
         }
         if walk_ctx.rip == prev_ctx.rip && walk_ctx.rsp == prev_ctx.rsp {
@@ -4274,6 +4340,8 @@ extern "win64" fn win64_wide_char_to_multi_byte(
 
 #[cfg(test)]
 pub(crate) mod tests {
+    /// Serializes unit tests that install global `ACTIVE_RUNTIME` or assert closed FD numbers.
+    pub(crate) static ACTIVE_RUNTIME_TEST_LOCK: FutexLock<()> = FutexLock::new(());
     use super::*;
     use crate::filesystem::HostFilesystem;
     use windows_runtime::symbol_registry::WAVE_ONE_A_SYMBOLS;
@@ -4351,6 +4419,7 @@ pub(crate) mod tests {
 
     #[test]
     fn win64_api_runtime_drop_closes_remaining_ntsync_events() {
+        let _serial = ACTIVE_RUNTIME_TEST_LOCK.lock();
         let mut state = make_test_state();
         let object_id = match state
             .ntsync
@@ -4720,6 +4789,7 @@ pub(crate) mod tests {
         }
         assert!(win64_local_free(core::ptr::null_mut()).is_null());
 
+        let _serial = ACTIVE_RUNTIME_TEST_LOCK.lock();
         let state = make_test_state();
         let lock = FutexLock::new(state);
         let _guard = ActiveRuntimeGuard::install(&lock);
@@ -4815,6 +4885,7 @@ pub(crate) mod tests {
             spans,
         );
 
+        let _serial = ACTIVE_RUNTIME_TEST_LOCK.lock();
         let lock = FutexLock::new(state);
         let _guard = ActiveRuntimeGuard::install(&lock);
         let mut ctx = X64Context {
@@ -4859,5 +4930,152 @@ pub(crate) mod tests {
         assert_eq!(handler_data_e, base_u64 + 0x308);
         assert_eq!(got_u, 0);
         assert_eq!(handler_data, 0);
+    }
+
+    #[test]
+    fn win64_api_lookup_function_entry_for_return_addr_hits_exact_end_address() {
+        let mut state = make_test_state();
+        let Some(page_len) = NonZeroUsize::new(4096) else {
+            panic!("constant page size");
+        };
+        let Ok(base) = crate::syscall::sys_mmap(
+            None,
+            page_len,
+            crate::syscall::PROT_READ | crate::syscall::PROT_WRITE,
+            crate::syscall::MAP_PRIVATE | crate::syscall::MAP_ANONYMOUS,
+            None,
+            0,
+        ) else {
+            panic!("mmap failed");
+        };
+        let base_u64 = u64::try_from(base.as_ptr().addr()).unwrap_or(0);
+        let handle = ModuleHandle(base_u64);
+        // Tulis satu entri `.pdata` `[0x100, 0x200)` di offset `0x400`.
+        // SAFETY: `base` berukuran 4096 byte writable.
+        unsafe {
+            let p = base.byte_add(0x400).as_ptr();
+            core::ptr::copy_nonoverlapping(0x100u32.to_le_bytes().as_ptr(), p, 4);
+            core::ptr::copy_nonoverlapping(0x200u32.to_le_bytes().as_ptr(), p.add(4), 4);
+            core::ptr::copy_nonoverlapping(0x300u32.to_le_bytes().as_ptr(), p.add(8), 4);
+        }
+        let mut spans = SmallVec::new();
+        spans.push((0x400u32, 0x800u32));
+        state.module_loader.insert_mapped_image_for_test(
+            handle,
+            base,
+            page_len,
+            portable_executable::RelativeVirtualAddress::new(0x100),
+            Some((portable_executable::RelativeVirtualAddress::new(0x400), 1)),
+            spans,
+        );
+        let _serial = ACTIVE_RUNTIME_TEST_LOCK.lock();
+        let lock = FutexLock::new(state);
+        let _guard = ActiveRuntimeGuard::install(&lock);
+        let mut img_base = 0u64;
+        assert!(
+            lookup_function_entry_for_pc(base_u64 + 0x200, false, &mut img_base, core::ptr::null_mut())
+                .is_null()
+        );
+        assert!(
+            !lookup_function_entry_for_pc(base_u64 + 0x200, true, &mut img_base, core::ptr::null_mut())
+                .is_null()
+        );
+        assert_eq!(img_base, base_u64);
+    }
+
+    #[test]
+    fn win64_api_resume_full_x64_context_restores_volatile_regs_and_eflags() {
+        #[repr(C)]
+        struct CaptureOut {
+            _return_slot: [u64; 2],
+            rax: u64,
+            rcx: u64,
+            rdx: u64,
+            r8: u64,
+            r9: u64,
+            r10: u64,
+            r11: u64,
+            eflags: u64,
+        }
+        // Trampoline simpan register hasil restore ke stack lalu kembali ke caller via `r12` (`jmp r12`).
+        #[unsafe(naked)]
+        extern "C" fn capture_and_return() {
+            core::arch::naked_asm!(
+                "mov [rsp], rax",
+                "mov [rsp + 8], rcx",
+                "mov [rsp + 16], rdx",
+                "mov [rsp + 24], r8",
+                "mov [rsp + 32], r9",
+                "mov [rsp + 40], r10",
+                "mov [rsp + 48], r11",
+                "pushfq",
+                "pop rax",
+                "mov [rsp + 56], rax",
+                "mov rsp, r13",
+                "jmp r12",
+            );
+        }
+        let mut out = CaptureOut {
+            _return_slot: [0; 2],
+            rax: 0,
+            rcx: 0,
+            rdx: 0,
+            r8: 0,
+            r9: 0,
+            r10: 0,
+            r11: 0,
+            eflags: 0,
+        };
+        let target_rsp = u64::try_from(core::ptr::from_mut(&mut out.rax).addr()).unwrap_or(0);
+        let mut ctx = X64Context {
+            rax: 0x1111_2222_3333_4444,
+            rcx: 0x2222_3333_4444_5555,
+            rdx: 0x3333_4444_5555_6666,
+            r8: 0x4444_5555_6666_7777,
+            r9: 0x5555_6666_7777_8888,
+            r10: 0x6666_7777_8888_9999,
+            r11: 0x7777_8888_9999_AAAA,
+            rsp: target_rsp,
+            rip: u64::try_from((capture_and_return as *const ()).addr()).unwrap_or(0),
+            eflags: 0x0246,
+            ..X64Context::default()
+        };
+        // SAFETY: Memanggil `resume_full_x64_context` lalu melompat kembali ke label lokal `2:`.
+        // `ctx.r12` diisi alamat label `2:` dan `ctx.r13` diisi `rsp` host sebelum melompat.
+        unsafe {
+            core::arch::asm!(
+                "push rbp",
+                "push rbx",
+                "push r12",
+                "push r13",
+                "push r14",
+                "push r15",
+                "lea r12, [rip + 2f]",
+                "mov [{ctx_ptr} + 0xD8], r12",
+                "mov [{ctx_ptr} + 0xE0], rsp",
+                "mov rcx, {ctx_ptr}",
+                "call {resume}",
+                "2:",
+                "pop r15",
+                "pop r14",
+                "pop r13",
+                "pop r12",
+                "pop rbx",
+                "pop rbp",
+                ctx_ptr = in(reg) core::ptr::from_mut(&mut ctx),
+                resume = sym resume_full_x64_context,
+                out("rax") _, out("rcx") _, out("rdx") _,
+                out("rsi") _, out("rdi") _,
+                out("r8") _, out("r9") _, out("r10") _, out("r11") _,
+            );
+        }
+        assert_eq!(out.rax, 0x1111_2222_3333_4444);
+        assert_eq!(out.rcx, 0x2222_3333_4444_5555);
+        assert_eq!(out.rdx, 0x3333_4444_5555_6666);
+        assert_eq!(out.r8, 0x4444_5555_6666_7777);
+        assert_eq!(out.r9, 0x5555_6666_7777_8888);
+        assert_eq!(out.r10, 0x6666_7777_8888_9999);
+        assert_eq!(out.r11, 0x7777_8888_9999_AAAA);
+        assert_eq!(out.eflags & 0x0040, 0x0040); // ZF preserved
     }
 }

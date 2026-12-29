@@ -3145,6 +3145,7 @@ mod tests {
             smallvec::SmallVec::new(),
         );
 
+        let _serial = crate::win64_api::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
         let lock = crate::sync_primitives::FutexLock::new(state);
         let _guard = crate::win64_api::ActiveRuntimeGuard::install(&lock);
         let to_ptr = |va: VirtualAddress| {
