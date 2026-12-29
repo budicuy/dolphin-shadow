@@ -2812,7 +2812,7 @@ pub fn resolve_wininet_wave5b_symbol(name: &str) -> Option<VirtualAddress> {
 #[cfg(test)]
 mod tests {
     use portable_executable::SymbolLookup;
-    use windows_runtime::symbol_registry::SymbolRegistry;
+    use windows_runtime::symbols::SymbolRegistry;
 
     use super::*;
 
@@ -2877,7 +2877,7 @@ mod tests {
 
         assert_eq!(sh32_ord_680(), 0);
 
-        let reg = SymbolRegistry::wave_five_b();
+        let reg = SymbolRegistry::full();
         let mut named_ok = 0usize;
         for entry in reg.entries() {
             let va = match entry.library {

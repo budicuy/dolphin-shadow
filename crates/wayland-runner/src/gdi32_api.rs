@@ -8,7 +8,7 @@ use linux_host::define_traced_stub;
 use linux_host::traced_stub::StubReturnKind;
 use portable_executable::{SymbolLookup, VirtualAddress};
 use windows_runtime::core::nt_types::ModuleHandle;
-use windows_runtime::symbol_registry::{SymbolId, SymbolRegistry};
+use windows_runtime::symbols::{SymbolId, SymbolRegistry};
 
 /// Handle sintetis modul builtin `gdi32.dll`.
 pub const BUILTIN_GDI32_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0007);
@@ -254,7 +254,7 @@ pub fn resolve_gdi32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> 
     if let Some(raw) = wave3b {
         return Some(VirtualAddress::new(u64::try_from(raw).ok()?));
     }
-    let id = SymbolRegistry::wave_two_b().resolve("gdi32.dll", name)?;
+    let id = SymbolRegistry::graphics_base().resolve("gdi32.dll", name)?;
     let raw = match id {
         SymbolId::CreateCompatibleDC => (gdi32_create_compatible_dc as *const ()).addr(),
         SymbolId::D3DKMTCloseAdapter => (gdi32_d3dkmt_close_adapter as *const ()).addr(),
@@ -309,12 +309,12 @@ pub fn resolve_gdi32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows_runtime::symbol_registry::WAVE_TWO_B_SYMBOLS;
+    use windows_runtime::symbols::GRAPHICS_BASE_SYMBOLS;
 
     #[test]
     fn gdi32_resolves_all_twenty_one_wave_two_b_symbols() {
         let mut count = 0usize;
-        for entry in &WAVE_TWO_B_SYMBOLS {
+        for entry in &GRAPHICS_BASE_SYMBOLS {
             if entry.library == "gdi32.dll" {
                 let resolved = resolve_gdi32_symbol(SymbolLookup::Name(entry.name));
                 assert!(resolved.is_some(), "missing gdi32 symbol: {}", entry.name);

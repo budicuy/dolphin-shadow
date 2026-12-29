@@ -10,7 +10,7 @@ use windows_runtime::net_crypto::crt_helpers::{
     ascii_to_lower_u16, ascii_to_upper_u16, is_wctype_match, ldexp_f64, parse_u64_base,
 };
 use windows_runtime::core::nt_types::{FileAccessMode, FileCreationDisposition};
-use windows_runtime::symbol_registry::{SymbolId, SymbolRegistry};
+use windows_runtime::symbols::{SymbolId, SymbolRegistry};
 use windows_runtime::core::unicode::utf16le_to_utf8;
 
 use crate::syscall::{
@@ -1986,7 +1986,7 @@ pub fn resolve_msvcrt_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress>
     let SymbolLookup::Name(name) = lookup else {
         return None;
     };
-    if let Some(id) = SymbolRegistry::wave_two_a().resolve("msvcrt.dll", name) {
+    if let Some(id) = SymbolRegistry::dxvk_prep().resolve("msvcrt.dll", name) {
         return handler_address(id);
     }
     crate::crt_wave5a::resolve_ucrt_wave5a_symbol(name)
@@ -2062,7 +2062,7 @@ mod tests {
     fn msvcrt_api_handler_address_covers_all_seventy_six_msvcrt_symbols_uniquely() {
         extern crate alloc;
         let mut seen = alloc::vec::Vec::new();
-        for entry in SymbolRegistry::wave_two_a().entries() {
+        for entry in SymbolRegistry::dxvk_prep().entries() {
             if entry.library == "msvcrt.dll" {
                 let Some(addr) = handler_address(entry.id) else {
                     panic!("missing msvcrt handler for {}", entry.name);

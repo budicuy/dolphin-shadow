@@ -594,7 +594,7 @@ pub fn resolve_user32_wave5b_symbol(name: &str) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use portable_executable::SymbolLookup;
-    use windows_runtime::symbol_registry::SymbolRegistry;
+    use windows_runtime::symbols::SymbolRegistry;
     use windows_runtime::input::window_types::RectLayout;
 
     use super::*;
@@ -642,7 +642,7 @@ mod tests {
         assert_eq!(u32_enum_display_settings_ex_w(core::ptr::null(), u32::MAX, &mut dm, 0), 1);
         assert_eq!(u32_enum_display_settings_ex_w(core::ptr::null(), 1, &mut dm, 0), 0);
 
-        let reg = SymbolRegistry::wave_five_b();
+        let reg = SymbolRegistry::full();
         let mut resolved = 0usize;
         for entry in reg.entries() {
             if entry.library == "user32.dll" {

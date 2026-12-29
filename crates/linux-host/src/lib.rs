@@ -100,7 +100,7 @@ pub use windows_runtime::core::compat_config::{
     CompatOptions, DriverMode, PrefixMode, parse_drive_spec, parse_driver_mode,
 };
 pub use windows_runtime::core::path::{DriveLetter, DriveMap};
-pub use windows_runtime::symbol_registry::SymbolRegistry;
+pub use windows_runtime::symbols::SymbolRegistry;
 pub use windows_runtime::core::trace_filter::{LoaderTraceMode, TraceFilter};
 
 /// HostError - Kesalahan pada lapisan host Linux x86-64.

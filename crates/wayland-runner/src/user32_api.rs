@@ -11,7 +11,7 @@ use portable_executable::{SymbolLookup, VirtualAddress};
 use smallvec::SmallVec;
 use windows_runtime::input::input_fabric::PointerConstraintMode;
 use windows_runtime::core::nt_types::ModuleHandle;
-use windows_runtime::symbol_registry::{SymbolId, SymbolRegistry};
+use windows_runtime::symbols::{SymbolId, SymbolRegistry};
 use windows_runtime::core::unicode::utf16le_to_utf8;
 use windows_runtime::input::window_types::{
     KeyStateTable, MessageQueue, MsgLayout, PointLayout, RectLayout, WM_CHAR, WM_INPUT, WM_KEYDOWN,
@@ -1835,7 +1835,7 @@ pub fn resolve_user32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress>
     if let Some(raw) = resolve_user32_wave3b(name) {
         return Some(VirtualAddress::new(u64::try_from(raw).ok()?));
     }
-    let id = SymbolRegistry::wave_two_b().resolve("user32.dll", name)?;
+    let id = SymbolRegistry::graphics_base().resolve("user32.dll", name)?;
     let raw = match id {
         SymbolId::AdjustWindowRectEx => (user32_adjust_window_rect_ex as *const ()).addr(),
         SymbolId::ChangeDisplaySettingsExW => {
@@ -5113,7 +5113,7 @@ pub(crate) fn create_and_destroy_test_window<F: FnOnce(u64)>(run: F) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows_runtime::symbol_registry::WAVE_TWO_B_SYMBOLS;
+    use windows_runtime::symbols::GRAPHICS_BASE_SYMBOLS;
 
     #[test]
     fn user32_handles_null_invalid_destroyed_hwnd_and_rect_edges() {
@@ -5171,7 +5171,7 @@ mod tests {
     #[test]
     fn user32_resolves_all_twenty_five_wave_two_b_symbols() {
         let mut count = 0usize;
-        for entry in &WAVE_TWO_B_SYMBOLS {
+        for entry in &GRAPHICS_BASE_SYMBOLS {
             if entry.library == "user32.dll" {
                 let resolved = resolve_user32_symbol(SymbolLookup::Name(entry.name));
                 assert!(resolved.is_some(), "missing user32 symbol: {}", entry.name);
@@ -5223,10 +5223,10 @@ mod tests {
 
     #[test]
     fn user32_and_gdi32_resolve_every_wave_three_b_symbol() {
-        let reg = SymbolRegistry::wave_three_b();
+        let reg = SymbolRegistry::net_media();
         let mut u32_count = 0usize;
         let mut g32_count = 0usize;
-        for entry in &windows_runtime::symbol_registry::WAVE_THREE_B_SYMBOLS {
+        for entry in &windows_runtime::symbols::NET_MEDIA_SYMBOLS {
             if entry.library == "user32.dll" {
                 assert!(
                     resolve_user32_symbol(SymbolLookup::Name(entry.name)).is_some(),

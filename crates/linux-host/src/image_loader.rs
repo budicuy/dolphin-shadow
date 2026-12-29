@@ -7,7 +7,7 @@ use smallvec::SmallVec;
 use windows_runtime::core::diagnostics::format_inspect_report;
 use windows_runtime::core::module_table::BuiltinSymbolResolver;
 use windows_runtime::core::nt_types::ModuleHandle;
-use windows_runtime::symbol_registry::SymbolRegistry;
+use windows_runtime::symbols::SymbolRegistry;
 use windows_runtime::core::trace_filter::TraceFilter;
 
 use crate::HostError;
@@ -144,7 +144,7 @@ impl Default for RunnerOptions<'_> {
 /// # Context
 /// Operasi statis murni: tidak memetakan memori eksekusi dan tidak membuka `/dev/ntsync`.
 pub fn inspect_executable(pe_bytes: &[u8], out_fd: FileDescriptor) -> Result<(), HostError> {
-    inspect_executable_with_registry(pe_bytes, out_fd, &SymbolRegistry::wave_two_a())
+    inspect_executable_with_registry(pe_bytes, out_fd, &SymbolRegistry::dxvk_prep())
 }
 
 /// inspect_executable_with_registry - Mem-parse PE32+ dan mengaudit impor terhadap `registry`.
@@ -152,7 +152,7 @@ pub fn inspect_executable(pe_bytes: &[u8], out_fd: FileDescriptor) -> Result<(),
 /// # Parameters
 /// - `pe_bytes`: Isi mentah berkas PE32+.
 /// - `out_fd`: File descriptor tujuan laporan.
-/// - `registry`: Registri simbol target (mis. `SymbolRegistry::wave_two_b()`).
+/// - `registry`: Registri simbol target (mis. `SymbolRegistry::graphics_base()`).
 ///
 /// # Returns
 /// `Ok(())` bila inspeksi dan penulisan laporan berhasil.

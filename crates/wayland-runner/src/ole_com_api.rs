@@ -1756,7 +1756,7 @@ mod tests {
 
     #[test]
     fn oleaut32_wave5b_resolves_all_22_ordinals_without_collision() {
-        let reg = windows_runtime::symbol_registry::SymbolRegistry::wave_five_b();
+        let reg = windows_runtime::symbols::SymbolRegistry::full();
         let mut seen = Vec::new();
         let mut count = 0usize;
         for entry in reg.ordinal_entries() {

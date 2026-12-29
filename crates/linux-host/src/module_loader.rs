@@ -20,7 +20,7 @@ use windows_runtime::core::module_table::{
     extract_module_basename, normalize_ascii_lower,
 };
 use windows_runtime::core::nt_types::ModuleHandle;
-use windows_runtime::symbol_registry::SymbolRegistry;
+use windows_runtime::symbols::SymbolRegistry;
 use windows_runtime::core::unicode::utf8_to_utf16le;
 
 use crate::HostError;

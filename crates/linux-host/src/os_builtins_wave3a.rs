@@ -2208,13 +2208,13 @@ pub fn resolve_wldap32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress
 #[cfg(test)]
 mod tests {
     use portable_executable::SymbolLookup;
-    use windows_runtime::symbol_registry::SymbolRegistry;
+    use windows_runtime::symbols::SymbolRegistry;
 
     use super::*;
 
     #[test]
     fn os_builtins_wave3a_resolve_all_registered_names_and_wldap32_ordinals() {
-        let registry = SymbolRegistry::wave_three_a();
+        let registry = SymbolRegistry::os_core();
         let resolve = |lib: &str, name: &str| match lib {
             "advapi32.dll" => {
                 crate::dxvk_support_api::resolve_advapi32_symbol(SymbolLookup::Name(name))

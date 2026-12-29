@@ -7,14 +7,7 @@ pub mod core;
 pub mod net_crypto;
 pub mod sync;
 pub mod input;
-pub mod symbol_registry;
-pub mod wave3a_symbols;
-pub mod wave3b_symbols;
-pub mod wave3c_symbols;
-pub mod wave4a_symbols;
-pub mod wave4c_symbols;
-pub mod wave5a_symbols;
-pub mod wave5b_symbols;
+pub mod symbols;
 
 pub use net_crypto::cert_pem::{PemError, parse_pem_certificates};
 pub use core::compat_config::{
@@ -71,12 +64,12 @@ pub use core::path::{
     DriveLetter, DriveMap, DriveMapping, PathError, RelativePathSegments, ResolvedWindowsPath,
     host_path_to_windows_path, resolve_windows_path_with_drives, translate_windows_path,
 };
-pub use symbol_registry::{
-    AuditedSymbol, ImportAuditReport, OrdinalSymbolEntry, SymbolEntry, SymbolId, SymbolRegistry,
-    SymbolStatus, WAVE_FIVE_A_SYMBOLS, WAVE_FIVE_B_ALL_ORDINALS, WAVE_FIVE_B_SYMBOLS,
-    WAVE_FOUR_A_SYMBOLS, WAVE_FOUR_C_ALL_ORDINALS, WAVE_FOUR_C_SYMBOLS, WAVE_ONE_A_SYMBOLS,
-    WAVE_ONE_B_SYMBOLS, WAVE_ONE_C_SYMBOLS, WAVE_THREE_A_SYMBOLS, WAVE_THREE_C_SYMBOLS,
-    WAVE_TWO_A_SYMBOLS, WAVE_TWO_B_SYMBOLS,
+pub use symbols::{
+    AuditedSymbol, CRT_CORE_SYMBOLS, CRT_PLUGINS_SYMBOLS, DXVK_PREP_SYMBOLS, FULL_ALL_ORDINALS,
+    FULL_SYMBOLS, GRAPHICS_BASE_SYMBOLS, INPUT_XINPUT_SYMBOLS, ImportAuditReport,
+    LOADER_EXT_SYMBOLS, MINIMAL_SYMBOLS, NET_MEDIA_SYMBOLS, OS_CORE_SYMBOLS, OrdinalSymbolEntry,
+    SDK_CRYPTO_ALL_ORDINALS, SDK_CRYPTO_SYMBOLS, SEH_CORE_SYMBOLS, SymbolEntry, SymbolId,
+    SymbolRegistry, SymbolStatus, THREADS_VM_SYMBOLS,
 };
 pub use core::trace_filter::{LoaderTraceMode, TraceFilter};
 pub use core::unicode::{utf8_to_utf16le, utf16le_to_utf8};

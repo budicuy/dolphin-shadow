@@ -37,7 +37,7 @@ use windows_runtime::core::compat_config::{
     CompatOptions, DriverMode, PrefixMode, parse_drive_spec, parse_driver_mode,
 };
 use windows_runtime::core::path::{DriveLetter, DriveMap};
-use windows_runtime::symbol_registry::SymbolRegistry;
+use windows_runtime::symbols::SymbolRegistry;
 
 const USAGE: &str = "usage: win64-wayland-runner <inspect <file> | run [--prefix=<dir>] [--drive=<L>=<path>] [--emulate-parent-process=<name>] [--block-first-net-req] [--stub-wintrust] [--driver-mode=safe|host] [--trace-loader] [--trace-symbols | --trace-module=<csv>] [--] <exe> [guest-args...] | --wayland-check>\n";
 
@@ -314,7 +314,7 @@ fn run_cli() -> Result<i32, String> {
             inspect_executable_with_registry(
                 &bytes,
                 FileDescriptor::STANDARD_OUTPUT,
-                &SymbolRegistry::wave_five_b(),
+                &SymbolRegistry::full(),
             )
             .map_err(|err| format!("inspect failed: {err:?}"))?;
             Ok(0)

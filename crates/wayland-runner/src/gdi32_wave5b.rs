@@ -418,7 +418,7 @@ pub fn resolve_gdi32_wave5b_symbol(name: &str) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use portable_executable::SymbolLookup;
-    use windows_runtime::symbol_registry::SymbolRegistry;
+    use windows_runtime::symbols::SymbolRegistry;
 
     use super::*;
 
@@ -429,7 +429,7 @@ mod tests {
         assert_ne!(gdi_create_rect_rgn(0, 0, 10, 10), 0);
         assert_ne!(gdi_create_font_indirect_w(core::ptr::null()), 0);
 
-        let reg = SymbolRegistry::wave_five_b();
+        let reg = SymbolRegistry::full();
         let mut resolved = 0usize;
         for entry in reg.entries() {
             if entry.library == "gdi32.dll" {

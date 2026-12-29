@@ -4157,13 +4157,13 @@ pub fn resolve_kernel32_wave3a_symbol(name: &str) -> Option<VirtualAddress> {
 #[cfg(test)]
 mod tests {
     use portable_executable::SymbolLookup;
-    use windows_runtime::symbol_registry::SymbolRegistry;
+    use windows_runtime::symbols::SymbolRegistry;
 
     use super::*;
 
     #[test]
     fn kernel32_and_ntdll_resolve_every_wave_three_a_registry_symbol() {
-        let registry = SymbolRegistry::wave_three_a();
+        let registry = SymbolRegistry::os_core();
         let mut checked_k32 = 0usize;
         let mut checked_nt = 0usize;
         for entry in registry.entries() {

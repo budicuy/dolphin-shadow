@@ -21,7 +21,7 @@ use windows_runtime::sync::ntsync::{
     EventResetMode, InitialEventState, NtSyncBackend, NtSyncError, NtSyncObjectId,
     NtSyncWaitMultipleOutcome, NtSyncWaitOutcome,
 };
-use windows_runtime::symbol_registry::{SymbolId, SymbolRegistry};
+use windows_runtime::symbols::{SymbolId, SymbolRegistry};
 use windows_runtime::core::trace_filter::TraceFilter;
 use windows_runtime::core::unicode::{utf8_to_utf16le, utf16le_to_utf8};
 use windows_runtime::core::unwind::{
@@ -3421,7 +3421,7 @@ pub fn resolve_kernel32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddres
     let SymbolLookup::Name(name) = lookup else {
         return None;
     };
-    if let Some(id) = SymbolRegistry::wave_two_a().resolve("kernel32.dll", name) {
+    if let Some(id) = SymbolRegistry::dxvk_prep().resolve("kernel32.dll", name) {
         return Some(handler_address(id));
     }
     crate::kernel32_wave3a::resolve_kernel32_wave3a_symbol(name)
@@ -5842,12 +5842,12 @@ pub(crate) mod tests {
     pub(crate) static ACTIVE_RUNTIME_TEST_LOCK: FutexLock<()> = FutexLock::new(());
     use super::*;
     use crate::filesystem::HostFilesystem;
-    use windows_runtime::symbol_registry::WAVE_ONE_A_SYMBOLS;
+    use windows_runtime::symbols::CRT_CORE_SYMBOLS;
 
     #[test]
     fn win64_api_handler_address_covers_all_registered_wave_one_a_symbols_uniquely() {
         let mut seen = SmallVec::<[VirtualAddress; 64]>::new();
-        for entry in WAVE_ONE_A_SYMBOLS {
+        for entry in CRT_CORE_SYMBOLS {
             let addr = handler_address(entry.id);
             assert_ne!(addr.as_u64(), 0, "zero handler for {}", entry.name);
             assert!(!seen.contains(&addr), "duplicate handler for {}", entry.name);
@@ -5942,7 +5942,7 @@ pub(crate) mod tests {
     fn win64_api_handler_address_covers_all_ninety_eight_wave_one_b_symbols_uniquely() {
         extern crate alloc;
         let mut seen = alloc::vec::Vec::new();
-        for entry in windows_runtime::symbol_registry::WAVE_ONE_B_SYMBOLS {
+        for entry in windows_runtime::symbols::THREADS_VM_SYMBOLS {
             let addr = handler_address(entry.id);
             assert_ne!(addr.as_u64(), 0, "zero handler for {}", entry.name);
             assert!(!seen.contains(&addr), "duplicate handler for {}", entry.name);
@@ -5955,7 +5955,7 @@ pub(crate) mod tests {
     fn win64_api_handler_address_covers_all_one_hundred_four_wave_one_c_symbols_uniquely() {
         extern crate alloc;
         let mut seen = alloc::vec::Vec::new();
-        for entry in windows_runtime::symbol_registry::WAVE_ONE_C_SYMBOLS {
+        for entry in windows_runtime::symbols::SEH_CORE_SYMBOLS {
             let addr = handler_address(entry.id);
             assert_ne!(addr.as_u64(), 0, "zero handler for {}", entry.name);
             assert!(!seen.contains(&addr), "duplicate handler for {}", entry.name);
@@ -6230,7 +6230,7 @@ pub(crate) mod tests {
     fn win64_api_handler_address_covers_all_one_hundred_ninety_five_wave_two_a_symbols_uniquely() {
         extern crate alloc;
         let mut seen = alloc::vec::Vec::new();
-        for entry in windows_runtime::symbol_registry::WAVE_TWO_A_SYMBOLS {
+        for entry in windows_runtime::symbols::DXVK_PREP_SYMBOLS {
             let addr = handler_address(entry.id);
             assert_ne!(addr.as_u64(), 0, "zero handler for {}!{}", entry.library, entry.name);
             assert!(

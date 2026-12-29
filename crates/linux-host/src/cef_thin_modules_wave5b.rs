@@ -741,7 +741,7 @@ pub fn resolve_wtsapi32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddres
 #[cfg(test)]
 mod tests {
     use portable_executable::SymbolLookup;
-    use windows_runtime::symbol_registry::SymbolRegistry;
+    use windows_runtime::symbols::SymbolRegistry;
 
     use super::*;
 
@@ -798,7 +798,7 @@ mod tests {
         assert_eq!(winspool_open_printer_w(core::ptr::null(), &mut printer_out, core::ptr::null()), 0);
         assert_eq!(printer_out, 0);
 
-        let reg = SymbolRegistry::wave_five_b();
+        let reg = SymbolRegistry::full();
         let mut named_count = 0usize;
         for entry in reg.entries() {
             let va = match entry.library {

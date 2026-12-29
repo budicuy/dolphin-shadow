@@ -825,7 +825,7 @@ pub fn resolve_ws2_32_wave5a_symbol(name: &str) -> Option<VirtualAddress> {
 
 #[cfg(test)]
 mod tests {
-    use windows_runtime::symbol_registry::SymbolRegistry;
+    use windows_runtime::symbols::SymbolRegistry;
 
     use super::*;
 
@@ -885,7 +885,7 @@ mod tests {
         assert_eq!(userenv_get_user_profile_directory_w(0, buf.as_mut_ptr(), &mut len), 1);
         assert!(len > 10);
 
-        let reg = SymbolRegistry::wave_five_a();
+        let reg = SymbolRegistry::crt_plugins();
         let mut resolved = 0usize;
         for entry in reg.entries() {
             let va = match entry.library {

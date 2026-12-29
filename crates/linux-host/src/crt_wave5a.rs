@@ -1048,7 +1048,7 @@ pub fn resolve_concrt140_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddre
 #[cfg(test)]
 mod tests {
     use core::sync::atomic::{AtomicU32, Ordering};
-    use windows_runtime::symbol_registry::SymbolRegistry;
+    use windows_runtime::symbols::SymbolRegistry;
 
     use super::*;
 
@@ -1066,7 +1066,7 @@ mod tests {
 
     #[test]
     fn crt_wave5a_resolves_all_ucrt_vcruntime_msvcp_concrt_and_executes_math_onexit() {
-        let reg = SymbolRegistry::wave_five_a();
+        let reg = SymbolRegistry::crt_plugins();
         let mut ucrt_count = 0usize;
         let mut vcr_count = 0usize;
         let mut msvcp_count = 0usize;

@@ -181,13 +181,13 @@ pub fn resolve_opengl32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddres
 #[cfg(test)]
 mod tests {
     use portable_executable::SymbolLookup;
-    use windows_runtime::symbol_registry::SymbolRegistry;
+    use windows_runtime::symbols::SymbolRegistry;
 
     use super::*;
 
     #[test]
     fn media_stubs_wave3b_resolve_all_winmm_hid_imm32_opengl32_and_time_get_time_monotonic() {
-        let registry = SymbolRegistry::wave_three_b();
+        let registry = SymbolRegistry::net_media();
         let mut count = 0usize;
         for entry in registry.entries() {
             let found = match entry.library {

@@ -4,7 +4,7 @@
 use core::fmt::Write;
 use portable_executable::{PortableExecutable, SymbolLookup, VirtualAddress};
 
-use crate::symbol_registry::ImportAuditReport;
+use crate::symbols::ImportAuditReport;
 
 /// format_inspect_report - Menulis ringkasan header PE32+ dan tabel audit impor.
 ///
@@ -39,8 +39,8 @@ pub fn format_inspect_report<W: Write>(
     writeln!(writer, "Imports:")?;
     for entry in &report.entries {
         let label = match entry.status {
-            crate::symbol_registry::SymbolStatus::Ready(_) => "READY",
-            crate::symbol_registry::SymbolStatus::Missing => "MISSING",
+            crate::symbols::SymbolStatus::Ready(_) => "READY",
+            crate::symbols::SymbolStatus::Missing => "MISSING",
         };
         match entry.lookup {
             SymbolLookup::Name(name) => {
@@ -129,7 +129,7 @@ mod tests {
     use smallvec::SmallVec;
 
     use super::*;
-    use crate::symbol_registry::{AuditedSymbol, SymbolId, SymbolStatus};
+    use crate::symbols::{AuditedSymbol, SymbolId, SymbolStatus};
 
     fn minimal_pe_bytes() -> alloc::vec::Vec<u8> {
         let mut buf = vec![0u8; 0x400];

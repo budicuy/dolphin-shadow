@@ -8,7 +8,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use portable_executable::{SymbolLookup, VirtualAddress};
 use smallvec::SmallVec;
 use windows_runtime::core::nt_types::ModuleHandle;
-use windows_runtime::symbol_registry::{SymbolId, SymbolRegistry};
+use windows_runtime::symbols::{SymbolId, SymbolRegistry};
 
 use crate::sync_primitives::FutexLock;
 use crate::win64_api::trace_named_call;
@@ -1320,7 +1320,7 @@ pub fn resolve_advapi32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddres
     if let Some(addr) = crate::os_builtins_wave3a::resolve_advapi32_wave3a_symbol(name) {
         return Some(addr);
     }
-    let id = SymbolRegistry::wave_two_a().resolve("advapi32.dll", name)?;
+    let id = SymbolRegistry::dxvk_prep().resolve("advapi32.dll", name)?;
     handler_address(id)
 }
 
@@ -1338,7 +1338,7 @@ pub fn resolve_setupapi_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddres
     let SymbolLookup::Name(name) = lookup else {
         return None;
     };
-    if let Some(id) = SymbolRegistry::wave_two_a().resolve("setupapi.dll", name) {
+    if let Some(id) = SymbolRegistry::dxvk_prep().resolve("setupapi.dll", name) {
         return handler_address(id);
     }
     crate::os_builtins_wave3a::resolve_setupapi_wave3a_symbol(name)
@@ -1358,7 +1358,7 @@ pub fn resolve_version_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress
     let SymbolLookup::Name(name) = lookup else {
         return None;
     };
-    if let Some(id) = SymbolRegistry::wave_two_a().resolve("version.dll", name) {
+    if let Some(id) = SymbolRegistry::dxvk_prep().resolve("version.dll", name) {
         return handler_address(id);
     }
     crate::os_builtins_wave3a::resolve_version_wave3a_symbol(name)
@@ -1373,7 +1373,7 @@ mod tests {
     #[test]
     fn dxvk_support_api_covers_all_thirteen_advapi_setupapi_version_symbols_uniquely() {
         let mut seen = SmallVec::<[VirtualAddress; 16]>::new();
-        for entry in SymbolRegistry::wave_two_a().entries() {
+        for entry in SymbolRegistry::dxvk_prep().entries() {
             if matches!(entry.library, "advapi32.dll" | "setupapi.dll" | "version.dll") {
                 let Some(addr) = handler_address(entry.id) else {
                     panic!("missing handler for {}!{}", entry.library, entry.name);

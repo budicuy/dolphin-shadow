@@ -1545,13 +1545,13 @@ pub fn resolve_wintrust_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddres
 #[cfg(test)]
 mod tests {
     use portable_executable::SymbolLookup;
-    use windows_runtime::symbol_registry::SymbolRegistry;
+    use windows_runtime::symbols::SymbolRegistry;
 
     use super::*;
 
     #[test]
     fn crypt32_loads_system_ca_bundle_and_wintrust_honors_opt_in_flag() {
-        let registry = SymbolRegistry::wave_three_b();
+        let registry = SymbolRegistry::net_media();
         for entry in registry.entries() {
             if entry.library == "crypt32.dll" {
                 assert!(

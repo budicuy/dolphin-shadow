@@ -2832,7 +2832,7 @@ pub fn resolve_ws2_32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress>
 #[cfg(test)]
 mod tests {
     use portable_executable::SymbolLookup;
-    use windows_runtime::symbol_registry::SymbolRegistry;
+    use windows_runtime::symbols::SymbolRegistry;
 
     use super::*;
 
@@ -2840,7 +2840,7 @@ mod tests {
 
     #[test]
     fn ws2_32_resolves_all_wave_three_b_names_and_thirty_five_ordinals() {
-        let registry = SymbolRegistry::wave_three_b();
+        let registry = SymbolRegistry::net_media();
         let mut named = 0usize;
         for entry in registry.entries() {
             if entry.library == "ws2_32.dll" {
