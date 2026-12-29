@@ -1256,9 +1256,10 @@ fn exit_stack_slot_in_bounds(addr: u64, stack_limit: u64, stack_base: u64) -> bo
 extern "win64" fn win64_exit_process(exit_code: u32) -> ! {
     if is_loader_trace_enabled() {
         let mut msg = SmallVec::<[u8; 96]>::new();
+        let pid = crate::syscall::sys_getpid();
         let _ = core::fmt::Write::write_fmt(
             &mut StackFmtBuf(&mut msg),
-            format_args!("[EXIT] ExitProcess(0x{exit_code:x})"),
+            format_args!("[EXIT pid={pid}] ExitProcess(0x{exit_code:x})"),
         );
         let mut sp: u64 = 0;
         // SAFETY: Membaca register `rsp` hanya untuk diagnostik caller saat `--trace-loader` aktif.

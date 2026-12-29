@@ -2070,6 +2070,41 @@ fn release_exported_dup_fds(specs: &[crate::ipc_handle_passing::InheritedHandleS
     }
 }
 
+fn truncate_utf8_boundary(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+fn log_proc_spawn_trace(inherit: bool, child_pid: Option<u32>, cmd: &str, err_code: u32) {
+    if !crate::win64_api::is_loader_trace_enabled() {
+        return;
+    }
+    let pid = crate::syscall::sys_getpid();
+    let short_cmd = truncate_utf8_boundary(cmd, 256);
+    let mut buf = alloc::string::String::with_capacity(short_cmd.len().saturating_add(96));
+    let _ = match child_pid {
+        Some(cpid) => core::fmt::Write::write_fmt(
+            &mut buf,
+            format_args!(
+                "[PROC pid={pid}] CreateProcessW(inherit={inherit}, child_pid={cpid}, cmd=\"{short_cmd}\")\n"
+            ),
+        ),
+        None => core::fmt::Write::write_fmt(
+            &mut buf,
+            format_args!(
+                "[PROC pid={pid}] CreateProcessW(inherit={inherit}, FAILED err={err_code}, cmd=\"{short_cmd}\")\n"
+            ),
+        ),
+    };
+    let _ = crate::syscall::sys_write(crate::syscall::FileDescriptor::STANDARD_ERROR, buf.as_bytes());
+}
+
 pub(crate) extern "win64" fn k32_create_process_w(
     app_name: *const u16,
     cmd_line: *mut u16,
@@ -2185,11 +2220,13 @@ pub(crate) extern "win64" fn k32_create_process_w(
                     thread_id: pid,
                 });
             }
+            log_proc_spawn_trace(inherit_handles != 0, Some(pid), cmd_str, 0);
             trace_named_call("kernel32.dll", "CreateProcessW", u64::from(pid));
             1
         }
         _ => {
             set_current_last_error(ERROR_FILE_NOT_FOUND);
+            log_proc_spawn_trace(inherit_handles != 0, None, cmd_str, ERROR_FILE_NOT_FOUND);
             trace_named_call("kernel32.dll", "CreateProcessW", 0);
             0
         }

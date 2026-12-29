@@ -691,6 +691,20 @@ extern "win64" fn async_accept_worker(raw: *mut u8) -> u32 {
     0
 }
 
+fn log_pipe_event(action: &str, name: &str, is_message_mode: bool, result: &str) {
+    if !crate::win64_api::is_loader_trace_enabled() {
+        return;
+    }
+    let pid = crate::syscall::sys_getpid();
+    let mode = if is_message_mode { "msg" } else { "byte" };
+    let mut buf = alloc::string::String::with_capacity(name.len().saturating_add(80));
+    let _ = core::fmt::Write::write_fmt(
+        &mut buf,
+        format_args!("[PIPE pid={pid}] {action} name=\"{name}\" mode={mode} res={result}\n"),
+    );
+    let _ = crate::syscall::sys_write(FileDescriptor::STANDARD_ERROR, buf.as_bytes());
+}
+
 fn create_named_pipe_inner(
     name_opt: Option<&str>,
     _open_mode: u32,
@@ -748,6 +762,7 @@ fn create_named_pipe_inner(
     if !bound_ok || sys_listen(listener_fd, 8).is_err() {
         let _ = sys_close(listener_fd);
         set_last_error_code(ERROR_PIPE_BUSY);
+        log_pipe_event("create", name, is_message_mode, "err_busy");
         trace_named_call("kernel32.dll", api_name, INVALID_HANDLE_VALUE);
         return INVALID_HANDLE_VALUE;
     }
@@ -810,6 +825,7 @@ fn create_named_pipe_inner(
     };
     NAMED_PIPES.lock().push(record);
     set_last_error_code(Win32Error::ERROR_SUCCESS.0);
+    log_pipe_event("create", name, is_message_mode, "ok");
     trace_named_call("kernel32.dll", api_name, handle);
     handle
 }
@@ -921,6 +937,7 @@ pub(crate) fn open_named_pipe_client_with_inherit(
                         stream_fd,
                     ) {
                         let _ = sys_close(stream_fd);
+                        log_pipe_event("open", win_path, false, "err_stream_connect");
                         set_last_error_code(match err {
                             Errno::ENOENT | Errno::ECONNREFUSED => ERROR_FILE_NOT_FOUND,
                             _ => ERROR_PIPE_BUSY,
@@ -931,6 +948,7 @@ pub(crate) fn open_named_pipe_client_with_inherit(
                 }
                 Err(err) => {
                     let _ = sys_close(fd);
+                    log_pipe_event("open", win_path, true, "err_connect");
                     set_last_error_code(match err {
                         Errno::ENOENT | Errno::ECONNREFUSED => ERROR_FILE_NOT_FOUND,
                         _ => ERROR_PIPE_BUSY,
@@ -1008,6 +1026,7 @@ pub(crate) fn open_named_pipe_client_with_inherit(
     };
     NAMED_PIPES.lock().push(record);
     set_last_error_code(Win32Error::ERROR_SUCCESS.0);
+    log_pipe_event("open", win_path, is_message_mode, "ok");
     Some(handle)
 }
 
@@ -1070,18 +1089,33 @@ extern "win64" fn k32_connect_named_pipe(h_pipe: u64, lp_overlapped: *mut Overla
         }
         *pipe.active_accept_thread.lock() = Some(th);
         set_last_error_code(ERROR_IO_PENDING);
+        let sock_label = core::str::from_utf8(
+            pipe.pipe_file_nul
+                .strip_suffix(&[0])
+                .unwrap_or(&pipe.pipe_file_nul),
+        )
+        .unwrap_or("?");
+        log_pipe_event("connect", sock_label, pipe.is_message_mode, "pending");
         trace_named_call("kernel32.dll", "ConnectNamedPipe", 0);
         return 0;
     }
+    let sock_label = core::str::from_utf8(
+        pipe.pipe_file_nul
+            .strip_suffix(&[0])
+            .unwrap_or(&pipe.pipe_file_nul),
+    )
+    .unwrap_or("?");
     match wait_and_accept_connection(&pipe) {
         Ok(client_fd) => {
             *pipe.connected_fd.lock() = Some(Arc::new(OwnedSocketFd(client_fd)));
             set_last_error_code(Win32Error::ERROR_SUCCESS.0);
+            log_pipe_event("connect", sock_label, pipe.is_message_mode, "ok");
             trace_named_call("kernel32.dll", "ConnectNamedPipe", 1);
             1
         }
         Err(err) => {
             set_last_error_code(err);
+            log_pipe_event("connect", sock_label, pipe.is_message_mode, "err");
             trace_named_call("kernel32.dll", "ConnectNamedPipe", 0);
             0
         }

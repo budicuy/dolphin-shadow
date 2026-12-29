@@ -201,6 +201,41 @@ fn push_hex_u64(out: &mut [u8], pos: &mut usize, mut value: u64) {
     }
 }
 
+fn push_dec_u32(out: &mut [u8], pos: &mut usize, mut value: u32) {
+    let mut digits = [0u8; 10];
+    let mut len = 0usize;
+    if value == 0 {
+        digits[0] = b'0';
+        len = 1;
+    } else {
+        while value != 0 && len < 10 {
+            let digit = u8::try_from(value % 10).unwrap_or(0);
+            digits[len] = b'0' + digit;
+            len += 1;
+            value /= 10;
+        }
+    }
+    while len > 0 {
+        len -= 1;
+        push_bytes(out, pos, &digits[len..len + 1]);
+    }
+}
+
+fn format_crash_header(pid: u32, sig_name: &[u8], rip: u64, si_addr: u64, out: &mut [u8]) -> usize {
+    let mut pos = 0usize;
+    push_bytes(out, &mut pos, b"[CRASH pid=");
+    push_dec_u32(out, &mut pos, pid);
+    push_bytes(out, &mut pos, b"] ");
+    push_bytes(out, &mut pos, sig_name);
+    push_bytes(out, &mut pos, b" at ");
+    let loc_len = format_fault_location(rip, &mut out[pos..]);
+    pos = pos.saturating_add(loc_len);
+    push_bytes(out, &mut pos, b" (si_addr=0x");
+    push_hex_u64(out, &mut pos, si_addr);
+    push_bytes(out, &mut pos, b")\n");
+    pos
+}
+
 fn read_greg(ucontext: *const u8, index: usize) -> u64 {
     if ucontext.is_null() {
         return 0;
@@ -220,7 +255,6 @@ fn read_si_addr(siginfo: *const u8) -> u64 {
 
 extern "C" fn crash_signal_handler(sig: i32, siginfo: *const u8, ucontext: *const u8) {
     let mut buf = [0u8; 512];
-    let mut pos = 0usize;
     let sig_name: &[u8] = match sig {
         SIGILL => b"SIGILL",
         SIGBUS => b"SIGBUS",
@@ -228,15 +262,9 @@ extern "C" fn crash_signal_handler(sig: i32, siginfo: *const u8, ucontext: *cons
         SIGSEGV => b"SIGSEGV",
         _ => b"SIGNAL",
     };
-    push_bytes(&mut buf, &mut pos, b"[CRASH] ");
-    push_bytes(&mut buf, &mut pos, sig_name);
-    push_bytes(&mut buf, &mut pos, b" at ");
+    let pid = crate::syscall::sys_getpid();
     let rip = read_greg(ucontext, REG_RIP);
-    let loc_len = format_fault_location(rip, &mut buf[pos..]);
-    pos = pos.saturating_add(loc_len);
-    push_bytes(&mut buf, &mut pos, b" (si_addr=0x");
-    push_hex_u64(&mut buf, &mut pos, read_si_addr(siginfo));
-    push_bytes(&mut buf, &mut pos, b")\n");
+    let mut pos = format_crash_header(pid, sig_name, rip, read_si_addr(siginfo), &mut buf);
 
     let regs: [(&[u8], usize); 16] = [
         (b"rax", REG_RAX),
@@ -398,6 +426,13 @@ mod tests {
         remove_module_snapshot(0x1_8000_0000);
         let len_removed = format_fault_location(0x1_8000_1234, &mut out);
         assert_eq!(&out[..len_removed], b"unknown+0x180001234");
+
+        let mut hdr = [0u8; 256];
+        let hdr_len = format_crash_header(4242, b"SIGSEGV", 0xDEAD_BEEF, 0x1000, &mut hdr);
+        assert_eq!(
+            &hdr[..hdr_len],
+            b"[CRASH pid=4242] SIGSEGV at unknown+0xdeadbeef (si_addr=0x1000)\n"
+        );
     }
 
     #[test]
