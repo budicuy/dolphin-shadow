@@ -435,7 +435,7 @@ fn wide_to_utf8_string(units: &[u16]) -> String {
 /// `Some((wl_display, wl_surface))` bila jendela Wayland masih hidup.
 pub fn lookup_wayland_window_ptrs(hwnd: u64) -> Option<(*mut u8, *mut u8)> {
     let guard = state_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let native_id = guard.registry.get(WindowHandle(hwnd))?.native_handle;
+    let native_id = lookup_native_window_id(&guard.registry, hwnd)?;
     let (_, wl_win) = guard.windows.iter().find(|(id, _)| *id == native_id)?;
     Some((wl_win.display, wl_win.surface))
 }
@@ -1535,6 +1535,10 @@ fn pack_point_lparam(pt: PointLayout) -> i64 {
     )
 }
 
+fn lookup_native_window_id(registry: &WindowRegistry, target_hwnd: u64) -> Option<u64> {
+    registry.get(WindowHandle(target_hwnd)).map(|r| r.native_handle)
+}
+
 fn apply_wayland_event_to_state(state: &mut User32State, target_hwnd: u64, ev: WaylandInputEvent) {
     match ev {
         WaylandInputEvent::Key {
@@ -1571,10 +1575,8 @@ fn apply_wayland_event_to_state(state: &mut User32State, target_hwnd: u64, ev: W
             }
         }
         WaylandInputEvent::PointerMotion { x, y, time_ms } => {
-            let scale = state
-                .windows
-                .iter()
-                .find(|(h, _)| *h == target_hwnd)
+            let scale = lookup_native_window_id(&state.registry, target_hwnd)
+                .and_then(|native_id| state.windows.iter().find(|(id, _)| *id == native_id))
                 .map_or(FractionalScale120::UNITY, |(_, win)| win.scale_120());
             let (client_w, client_h) = state
                 .registry
@@ -3625,5 +3627,93 @@ mod tests {
         assert!(w > 0 && h > 0);
         assert_eq!(user32_get_system_metrics(0), w);
         assert_eq!(user32_get_system_metrics(1), h);
+    }
+
+    #[test]
+    fn user32_pointer_motion_resolves_scale_via_native_id_not_hwnd() {
+        let mut registry = WindowRegistry::new();
+        let rect = RectLayout {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        let cls_utf16: Vec<u16> = "ScaleTestCls".encode_utf16().collect();
+        let title_utf16: Vec<u16> = "Test".encode_utf16().collect();
+        let cls_rec = windows_runtime::window_types::WindowClassRecord {
+            class_name: smallvec::SmallVec::from_slice(&cls_utf16),
+            window_proc: 0,
+            instance: 0,
+            style: 0,
+            cls_extra: 0,
+            wnd_extra: 0,
+        };
+        assert_ne!(registry.register_class(cls_rec), 0);
+        let Some(hwnd) = registry.create_window(
+            &cls_utf16,
+            &title_utf16,
+            0,
+            0,
+            rect,
+            rect,
+            0,
+            7,
+        ) else {
+            panic!("failed to register test window");
+        };
+        assert_ne!(hwnd.0, 7);
+        // `windows` di-key oleh `native_id` (7), bukan `hwnd` (0x10010+).
+        assert_eq!(lookup_native_window_id(&registry, hwnd.0), Some(7));
+        assert_eq!(lookup_native_window_id(&registry, 0xDEAD), None);
+
+        // Integrasi end-to-end dengan jendela Wayland live jika tersedia.
+        if std::env::var_os("WAYLAND_DISPLAY").is_some()
+            && let Ok(mut conn) = WaylandConnection::connect()
+            && let Ok(wl_win) = conn.create_window("ptr-scale-test", 1920, 1080)
+        {
+            let expected_scale = wl_win.scale_120();
+            let mut state = User32State::new_empty();
+            let live_cls: Vec<u16> = "PtrLiveCls".encode_utf16().collect();
+            let live_title: Vec<u16> = "Live".encode_utf16().collect();
+            let live_rec = windows_runtime::window_types::WindowClassRecord {
+                class_name: smallvec::SmallVec::from_slice(&live_cls),
+                window_proc: 0,
+                instance: 0,
+                style: 0,
+                cls_extra: 0,
+                wnd_extra: 0,
+            };
+            assert_ne!(state.registry.register_class(live_rec), 0);
+            let Some(live_hwnd) =
+                state
+                    .registry
+                    .create_window(&live_cls, &live_title, 0, 0, rect, rect, 0, 42)
+            else {
+                conn.destroy_window(wl_win);
+                panic!("failed to register live window");
+            };
+            state.windows.push((42, wl_win));
+            apply_wayland_event_to_state(
+                &mut state,
+                live_hwnd.0,
+                WaylandInputEvent::PointerMotion {
+                    x: 768.0,
+                    y: 432.0,
+                    time_ms: 99,
+                },
+            );
+            let expected_x = logical_coord_to_physical(768.0, expected_scale).clamp(0, 1919);
+            let expected_y = logical_coord_to_physical(432.0, expected_scale).clamp(0, 1079);
+            assert_eq!(
+                state.cursor_pos,
+                PointLayout {
+                    x: expected_x,
+                    y: expected_y,
+                }
+            );
+            if let Some((_, win)) = state.windows.pop() {
+                conn.destroy_window(win);
+            }
+        }
     }
 }

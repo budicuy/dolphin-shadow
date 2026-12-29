@@ -58,6 +58,8 @@ pub const XDG_TOPLEVEL_SET_APP_ID: u32 = 3;
 pub const XDG_TOPLEVEL_SET_FULLSCREEN: u32 = 11;
 /// Opcode `xdg_toplevel.unset_fullscreen`.
 pub const XDG_TOPLEVEL_UNSET_FULLSCREEN: u32 = 12;
+/// Nilai enum `xdg_toplevel.state::fullscreen` dari `xdg-shell.xml`.
+pub const XDG_TOPLEVEL_STATE_FULLSCREEN: u32 = 2;
 
 // Opcode terverifikasi dari `/usr/share/wayland-protocols/stable/viewporter/viewporter.xml` (v1).
 /// Opcode `wp_viewporter.destroy`.
@@ -156,6 +158,21 @@ pub union WlArgument {
 }
 
 const _: () = assert!(core::mem::size_of::<WlArgument>() == 8);
+
+/// WlArray - Layout ABI `struct wl_array` pada `libwayland-client` x86-64 (24 byte).
+#[repr(C)]
+pub struct WlArray {
+    /// Ukuran data terpakai dalam byte.
+    pub size: u64,
+    /// Kapasitas alokasi buffer dalam byte.
+    pub alloc: u64,
+    /// Pointer ke array data mentah (mungkin null bila `size == 0`).
+    pub data: *mut c_void,
+}
+
+const _: () = assert!(core::mem::size_of::<WlArray>() == 24);
+const _: () = assert!(core::mem::offset_of!(WlArray, alloc) == 8);
+const _: () = assert!(core::mem::offset_of!(WlArray, data) == 16);
 
 /// WlRegistryListener - Callback event `wl_registry` (`global`, `global_remove`).
 #[repr(C)]

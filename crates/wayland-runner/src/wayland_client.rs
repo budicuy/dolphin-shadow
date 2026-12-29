@@ -13,12 +13,12 @@ use crate::wayland_protocol::{
     WL_SEAT_GET_KEYBOARD, WL_SEAT_GET_POINTER, WL_SEAT_MAX_VERSION, WL_SURFACE_COMMIT,
     WL_SURFACE_DESTROY, WP_FRACTIONAL_SCALE_DESTROY, WP_FRACTIONAL_SCALE_MGR_DESTROY,
     WP_FRACTIONAL_SCALE_MGR_GET, WP_VIEWPORT_DESTROY, WP_VIEWPORT_SET_DESTINATION,
-    WP_VIEWPORTER_DESTROY, WP_VIEWPORTER_GET_VIEWPORT, WlArgument, WlInterface, WlKeyboardListener,
-    WlOutputListener, WlPointerListener, WlRegistryListener, WlSeatListener,
+    WP_VIEWPORTER_DESTROY, WP_VIEWPORTER_GET_VIEWPORT, WlArgument, WlArray, WlInterface,
+    WlKeyboardListener, WlOutputListener, WlPointerListener, WlRegistryListener, WlSeatListener,
     WpFractionalScaleListener, XDG_SHELL_VERSION, XDG_SURFACE_ACK_CONFIGURE, XDG_SURFACE_DESTROY,
     XDG_SURFACE_GET_TOPLEVEL, XDG_SURFACE_SET_WINDOW_GEOMETRY, XDG_TOPLEVEL_DESTROY,
     XDG_TOPLEVEL_SET_APP_ID, XDG_TOPLEVEL_SET_FULLSCREEN, XDG_TOPLEVEL_SET_TITLE,
-    XDG_TOPLEVEL_UNSET_FULLSCREEN, XDG_WM_BASE_DESTROY, XDG_WM_BASE_GET_XDG_SURFACE,
+    XDG_TOPLEVEL_STATE_FULLSCREEN, XDG_TOPLEVEL_UNSET_FULLSCREEN, XDG_WM_BASE_DESTROY, XDG_WM_BASE_GET_XDG_SURFACE,
     XDG_WM_BASE_PONG, XdgShellInterfaces, XdgSurfaceListener, XdgToplevelListener,
     XdgWmBaseListener, ZWP_LOCKED_PTR_DESTROY, ZWP_PTR_CONSTRAINTS_LIFETIME_PERSISTENT,
     ZWP_PTR_CONSTRAINTS_LOCK_POINTER, ZWP_REL_PTR_DESTROY, ZWP_REL_PTR_MGR_GET_RELATIVE_POINTER,
@@ -105,6 +105,35 @@ pub fn logical_coord_to_physical(coord: f64, scale: FractionalScale120) -> i32 {
     } else {
         scaled as i32
     }
+}
+
+/// effective_scale_120 - Mengembalikan skala efektif permukaan (`UNITY` bila `wp_viewport` tidak tersedia).
+fn effective_scale_120(scale: FractionalScale120, viewport: *mut c_void) -> FractionalScale120 {
+    if viewport.is_null() {
+        FractionalScale120::UNITY
+    } else {
+        scale
+    }
+}
+
+/// parse_toplevel_fullscreen_state - Membaca apakah `XDG_TOPLEVEL_STATE_FULLSCREEN` ada di `wl_array`.
+fn parse_toplevel_fullscreen_state(states: *mut c_void) -> Option<bool> {
+    if states.is_null() {
+        return None;
+    }
+    // SAFETY: `states` dikirim oleh `libwayland-client` sebagai pointer `struct wl_array` valid.
+    let arr = unsafe { &*states.cast::<WlArray>() };
+    let size = usize::try_from(arr.size).ok()?;
+    if size == 0 {
+        return Some(false);
+    }
+    if arr.data.is_null() || size % core::mem::size_of::<u32>() != 0 {
+        return None;
+    }
+    let count = size / core::mem::size_of::<u32>();
+    // SAFETY: `arr.data` non-null dan memuat `count` elemen `u32` (4 byte, align 4 dari alokasi `wl_array`).
+    let slice = unsafe { core::slice::from_raw_parts(arr.data.cast::<u32>(), count) };
+    Some(slice.contains(&XDG_TOPLEVEL_STATE_FULLSCREEN))
 }
 
 fn should_be_fullscreen(phys_w: i32, phys_h: i32, out_w: i32, out_h: i32) -> bool {
@@ -800,10 +829,15 @@ static REGISTRY_LISTENER: WlRegistryListener = WlRegistryListener {
 struct WindowCallbackCtx {
     proxy_marshal_array_flags: WlProxyMarshalArrayFlagsFn,
     proxy_get_version: WlProxyGetVersionFn,
+    display_flush: WlDisplayFlushFn,
+    display: *mut c_void,
+    wl_surface: *mut c_void,
     phys_width: i32,
     phys_height: i32,
     logical_width: i32,
     logical_height: i32,
+    configured_max_width: i32,
+    configured_max_height: i32,
     scale_120: FractionalScale120,
     fullscreen: bool,
     configured: bool,
@@ -813,8 +847,9 @@ struct WindowCallbackCtx {
 }
 
 fn apply_surface_geometry(ctx: &mut WindowCallbackCtx) {
-    let lw = physical_to_logical_dim(ctx.phys_width, ctx.scale_120);
-    let lh = physical_to_logical_dim(ctx.phys_height, ctx.scale_120);
+    let eff_scale = effective_scale_120(ctx.scale_120, ctx.viewport);
+    let lw = physical_to_logical_dim(ctx.phys_width, eff_scale);
+    let lh = physical_to_logical_dim(ctx.phys_height, eff_scale);
     ctx.logical_width = lw;
     ctx.logical_height = lh;
     if !ctx.viewport.is_null() {
@@ -833,11 +868,22 @@ fn apply_surface_geometry(ctx: &mut WindowCallbackCtx) {
         }
     }
     if !ctx.xdg_surface.is_null() {
+        // Saat fullscreen, `xdg-shell.xml` melarang window geometry melebihi batas configure.
+        let geom_w = if ctx.fullscreen && ctx.configured_max_width > 0 {
+            lw.min(ctx.configured_max_width)
+        } else {
+            lw
+        };
+        let geom_h = if ctx.fullscreen && ctx.configured_max_height > 0 {
+            lh.min(ctx.configured_max_height)
+        } else {
+            lh
+        };
         let mut geom_args = [
             WlArgument { i: 0 },
             WlArgument { i: 0 },
-            WlArgument { i: lw },
-            WlArgument { i: lh },
+            WlArgument { i: geom_w },
+            WlArgument { i: geom_h },
         ];
         // SAFETY: `ctx.xdg_surface` adalah proxy `xdg_surface` valid milik jendela aktif.
         unsafe {
@@ -862,6 +908,25 @@ unsafe extern "C" fn on_preferred_scale(data: *mut c_void, _fs: *mut c_void, sca
     let ctx = unsafe { &mut *data.cast::<WindowCallbackCtx>() };
     ctx.scale_120 = FractionalScale120::from_raw_or_unity(scale);
     apply_surface_geometry(ctx);
+    // Commit & flush segera bila jendela sudah ter-configure agar skala dinamis berlaku
+    // meski tidak ada frame Vulkan baru pada jendela statis/idle.
+    if ctx.configured && !ctx.wl_surface.is_null() {
+        // SAFETY: `ctx.wl_surface` dan `ctx.display` valid selama jendela hidup.
+        unsafe {
+            let surf_ver = (ctx.proxy_get_version)(ctx.wl_surface);
+            let _ = (ctx.proxy_marshal_array_flags)(
+                ctx.wl_surface,
+                WL_SURFACE_COMMIT,
+                core::ptr::null(),
+                surf_ver,
+                0,
+                core::ptr::null_mut(),
+            );
+            if !ctx.display.is_null() {
+                let _ = (ctx.display_flush)(ctx.display);
+            }
+        }
+    }
 }
 
 static FRACTIONAL_SCALE_LISTENER: WpFractionalScaleListener = WpFractionalScaleListener {
@@ -904,7 +969,7 @@ unsafe extern "C" fn on_xdg_toplevel_configure(
     _toplevel: *mut c_void,
     width: i32,
     height: i32,
-    _states: *mut c_void,
+    states: *mut c_void,
 ) {
     if data.is_null() {
         return;
@@ -914,6 +979,14 @@ unsafe extern "C" fn on_xdg_toplevel_configure(
     if width > 0 && height > 0 {
         ctx.logical_width = width;
         ctx.logical_height = height;
+        ctx.configured_max_width = width;
+        ctx.configured_max_height = height;
+    } else {
+        ctx.configured_max_width = 0;
+        ctx.configured_max_height = 0;
+    }
+    if let Some(is_fs) = parse_toplevel_fullscreen_state(states) {
+        ctx.fullscreen = is_fs;
     }
 }
 
@@ -981,9 +1054,9 @@ impl WaylandWindowHandle {
         (self.callback_ctx.phys_width, self.callback_ctx.phys_height)
     }
 
-    /// scale_120 - Mengembalikan faktor skala permukaan terbaru (`pembilang / 120`).
+    /// scale_120 - Mengembalikan faktor skala efektif permukaan (`UNITY` bila `wp_viewport` tidak tersedia).
     pub fn scale_120(&self) -> FractionalScale120 {
-        self.callback_ctx.scale_120
+        effective_scale_120(self.callback_ctx.scale_120, self.viewport.cast::<c_void>())
     }
 
     /// is_fullscreen - Mengembalikan `true` bila `xdg_toplevel` sedang dalam mode fullscreen.
@@ -1015,6 +1088,77 @@ pub struct WaylandConnection {
 
 // SAFETY: Koneksi diakses secara eksklusif melalui `&mut self` atau `std::sync::Mutex`.
 unsafe impl Send for WaylandConnection {}
+
+fn destroy_window_proxies(
+    lib: &WaylandLibrary,
+    display: *mut c_void,
+    fractional_scale: *mut c_void,
+    viewport: *mut c_void,
+    xdg_toplevel: *mut c_void,
+    xdg_surface: *mut c_void,
+    wl_surface: *mut c_void,
+) {
+    // SAFETY: Menghancurkan child terlebih dahulu (`fractional_scale`/`viewport` -> `toplevel` ->
+    // `xdg_surface` -> `wl_surface`) sehingga tidak ada listener dengan pointer context dangling.
+    unsafe {
+        if !fractional_scale.is_null() {
+            let _ = (lib.proxy_marshal_array_flags)(
+                fractional_scale,
+                WP_FRACTIONAL_SCALE_DESTROY,
+                core::ptr::null(),
+                1,
+                WL_MARSHAL_FLAG_DESTROY,
+                core::ptr::null_mut(),
+            );
+        }
+        if !viewport.is_null() {
+            let _ = (lib.proxy_marshal_array_flags)(
+                viewport,
+                WP_VIEWPORT_DESTROY,
+                core::ptr::null(),
+                1,
+                WL_MARSHAL_FLAG_DESTROY,
+                core::ptr::null_mut(),
+            );
+        }
+        if !xdg_toplevel.is_null() {
+            let ver = (lib.proxy_get_version)(xdg_toplevel);
+            let _ = (lib.proxy_marshal_array_flags)(
+                xdg_toplevel,
+                XDG_TOPLEVEL_DESTROY,
+                core::ptr::null(),
+                ver,
+                WL_MARSHAL_FLAG_DESTROY,
+                core::ptr::null_mut(),
+            );
+        }
+        if !xdg_surface.is_null() {
+            let ver = (lib.proxy_get_version)(xdg_surface);
+            let _ = (lib.proxy_marshal_array_flags)(
+                xdg_surface,
+                XDG_SURFACE_DESTROY,
+                core::ptr::null(),
+                ver,
+                WL_MARSHAL_FLAG_DESTROY,
+                core::ptr::null_mut(),
+            );
+        }
+        if !wl_surface.is_null() {
+            let ver = (lib.proxy_get_version)(wl_surface);
+            let _ = (lib.proxy_marshal_array_flags)(
+                wl_surface,
+                WL_SURFACE_DESTROY,
+                core::ptr::null(),
+                ver,
+                WL_MARSHAL_FLAG_DESTROY,
+                core::ptr::null_mut(),
+            );
+        }
+        if !display.is_null() {
+            let _ = (lib.display_flush)(display);
+        }
+    }
+}
 
 fn should_unlock_on_destroy(locked_surface: *mut c_void, destroyed_surface: *mut c_void) -> bool {
     !locked_surface.is_null() && locked_surface == destroyed_surface
@@ -1283,10 +1427,15 @@ impl WaylandConnection {
         let mut callback_ctx = Box::new(WindowCallbackCtx {
             proxy_marshal_array_flags: self.lib.proxy_marshal_array_flags,
             proxy_get_version: self.lib.proxy_get_version,
+            display_flush: self.lib.display_flush,
+            display: self.display,
+            wl_surface,
             phys_width: w,
             phys_height: h,
             logical_width: initial_lw,
             logical_height: initial_lh,
+            configured_max_width: 0,
+            configured_max_height: 0,
             scale_120: initial_scale,
             fullscreen: false,
             configured: false,
@@ -1472,7 +1621,18 @@ impl WaylandConnection {
         };
 
         for _ in 0..4 {
-            self.roundtrip()?;
+            if let Err(err) = self.roundtrip() {
+                destroy_window_proxies(
+                    self.lib,
+                    self.display,
+                    fractional_scale,
+                    viewport,
+                    xdg_toplevel,
+                    xdg_surface,
+                    wl_surface,
+                );
+                return Err(err);
+            }
             if callback_ctx.configured {
                 break;
             }
@@ -1710,69 +1870,15 @@ impl WaylandConnection {
         ) {
             self.unlock_pointer();
         }
-        // SAFETY: Menghancurkan child terlebih dahulu (`fractional_scale`/`viewport` -> `toplevel` ->
-        // `xdg_surface` -> `wl_surface`) sebelum `window.callback_ctx` dilepas saat akhir fungsi.
-        unsafe {
-            if !window.fractional_scale.is_null() {
-                let p = window.fractional_scale.cast::<c_void>();
-                let _ = (self.lib.proxy_marshal_array_flags)(
-                    p,
-                    WP_FRACTIONAL_SCALE_DESTROY,
-                    core::ptr::null(),
-                    1,
-                    WL_MARSHAL_FLAG_DESTROY,
-                    core::ptr::null_mut(),
-                );
-            }
-            if !window.viewport.is_null() {
-                let p = window.viewport.cast::<c_void>();
-                let _ = (self.lib.proxy_marshal_array_flags)(
-                    p,
-                    WP_VIEWPORT_DESTROY,
-                    core::ptr::null(),
-                    1,
-                    WL_MARSHAL_FLAG_DESTROY,
-                    core::ptr::null_mut(),
-                );
-            }
-            if !window.xdg_toplevel.is_null() {
-                let p = window.xdg_toplevel.cast::<c_void>();
-                let ver = (self.lib.proxy_get_version)(p);
-                let _ = (self.lib.proxy_marshal_array_flags)(
-                    p,
-                    XDG_TOPLEVEL_DESTROY,
-                    core::ptr::null(),
-                    ver,
-                    WL_MARSHAL_FLAG_DESTROY,
-                    core::ptr::null_mut(),
-                );
-            }
-            if !window.xdg_surface.is_null() {
-                let p = window.xdg_surface.cast::<c_void>();
-                let ver = (self.lib.proxy_get_version)(p);
-                let _ = (self.lib.proxy_marshal_array_flags)(
-                    p,
-                    XDG_SURFACE_DESTROY,
-                    core::ptr::null(),
-                    ver,
-                    WL_MARSHAL_FLAG_DESTROY,
-                    core::ptr::null_mut(),
-                );
-            }
-            if !window.surface.is_null() {
-                let p = window.surface.cast::<c_void>();
-                let ver = (self.lib.proxy_get_version)(p);
-                let _ = (self.lib.proxy_marshal_array_flags)(
-                    p,
-                    WL_SURFACE_DESTROY,
-                    core::ptr::null(),
-                    ver,
-                    WL_MARSHAL_FLAG_DESTROY,
-                    core::ptr::null_mut(),
-                );
-            }
-            let _ = (self.lib.display_flush)(self.display);
-        }
+        destroy_window_proxies(
+            self.lib,
+            self.display,
+            window.fractional_scale.cast::<c_void>(),
+            window.viewport.cast::<c_void>(),
+            window.xdg_toplevel.cast::<c_void>(),
+            window.xdg_surface.cast::<c_void>(),
+            window.surface.cast::<c_void>(),
+        );
         drop(window);
     }
 
@@ -2042,13 +2148,18 @@ mod tests {
         let mut ctx = WindowCallbackCtx {
             proxy_marshal_array_flags: lib.proxy_marshal_array_flags,
             proxy_get_version: lib.proxy_get_version,
+            display_flush: lib.display_flush,
+            display: core::ptr::null_mut(),
+            wl_surface: core::ptr::null_mut(),
             phys_width: 1920,
             phys_height: 1080,
             logical_width: 1920,
             logical_height: 1080,
+            configured_max_width: 0,
+            configured_max_height: 0,
             scale_120: FractionalScale120::UNITY,
             fullscreen: false,
-            configured: true,
+            configured: false,
             closed: false,
             viewport: core::ptr::null_mut(),
             xdg_surface: core::ptr::null_mut(),
@@ -2061,8 +2172,16 @@ mod tests {
         assert_eq!(ctx.scale_120.raw(), 180);
         assert_eq!(ctx.phys_width, 1920);
         assert_eq!(ctx.phys_height, 1080);
-        assert_eq!(ctx.logical_width, 1280);
-        assert_eq!(ctx.logical_height, 720);
+        // Tanpa `wp_viewport`, `logical_width`/`logical_height` tetap ukuran fisik agar tidak terpotong.
+        assert_eq!(ctx.logical_width, 1920);
+        assert_eq!(ctx.logical_height, 1080);
+        // Dengan `wp_viewport`, `effective_scale_120` memakai `ctx.scale_120` (180 -> 1280x720).
+        let eff_with_vp = effective_scale_120(
+            ctx.scale_120,
+            core::ptr::without_provenance_mut::<c_void>(0x4000),
+        );
+        assert_eq!(physical_to_logical_dim(ctx.phys_width, eff_with_vp), 1280);
+        assert_eq!(physical_to_logical_dim(ctx.phys_height, eff_with_vp), 720);
 
         // `preferred_scale(0)` wajib fallback ke 120 (1.0x), bukan divide-by-zero.
         // SAFETY: `ctx_ptr` valid dan seluruh proxy null.
@@ -2072,6 +2191,86 @@ mod tests {
         assert_eq!(ctx.scale_120, FractionalScale120::UNITY);
         assert_eq!(ctx.logical_width, 1920);
         assert_eq!(ctx.logical_height, 1080);
+    }
+
+    #[test]
+    fn wayland_review_fixes_no_viewporter_fallback_and_fullscreen_state_parsing() {
+        // Important #3: tanpa `wp_viewporter`, skala efektif adalah `UNITY` (tidak mengecilkan geometry).
+        let scale_150 = FractionalScale120::from_raw_or_unity(180);
+        assert_eq!(
+            effective_scale_120(scale_150, core::ptr::null_mut()),
+            FractionalScale120::UNITY
+        );
+        let fake_vp = core::ptr::without_provenance_mut::<c_void>(0x4000);
+        assert_eq!(effective_scale_120(scale_150, fake_vp), scale_150);
+
+        let lib = match WaylandLibrary::get() {
+            Ok(l) => l,
+            Err(err) => panic!("expected libwayland-client.so.0: {err}"),
+        };
+        let mut ctx_no_vp = WindowCallbackCtx {
+            proxy_marshal_array_flags: lib.proxy_marshal_array_flags,
+            proxy_get_version: lib.proxy_get_version,
+            display_flush: lib.display_flush,
+            display: core::ptr::null_mut(),
+            wl_surface: core::ptr::null_mut(),
+            phys_width: 1920,
+            phys_height: 1080,
+            logical_width: 1920,
+            logical_height: 1080,
+            configured_max_width: 0,
+            configured_max_height: 0,
+            scale_120: scale_150,
+            fullscreen: false,
+            configured: false,
+            closed: false,
+            viewport: core::ptr::null_mut(),
+            xdg_surface: core::ptr::null_mut(),
+        };
+        apply_surface_geometry(&mut ctx_no_vp);
+        // Karena `viewport` null, ukuran logis tetap ukuran buffer fisik (1920x1080), bukan 1280x720.
+        assert_eq!(ctx_no_vp.logical_width, 1920);
+        assert_eq!(ctx_no_vp.logical_height, 1080);
+
+        // Important #5: `parse_toplevel_fullscreen_state` membaca `wl_array` dan tidak panik pada null.
+        assert_eq!(parse_toplevel_fullscreen_state(core::ptr::null_mut()), None);
+        let states_fs: [u32; 2] = [4, XDG_TOPLEVEL_STATE_FULLSCREEN];
+        let arr_fs = WlArray {
+            size: u64::try_from(core::mem::size_of_val(&states_fs)).unwrap_or(0),
+            alloc: u64::try_from(core::mem::size_of_val(&states_fs)).unwrap_or(0),
+            data: states_fs.as_ptr().cast_mut().cast::<c_void>(),
+        };
+        assert_eq!(
+            parse_toplevel_fullscreen_state(core::ptr::from_ref(&arr_fs).cast_mut().cast()),
+            Some(true)
+        );
+        let states_win: [u32; 1] = [4];
+        let arr_win = WlArray {
+            size: u64::try_from(core::mem::size_of_val(&states_win)).unwrap_or(0),
+            alloc: u64::try_from(core::mem::size_of_val(&states_win)).unwrap_or(0),
+            data: states_win.as_ptr().cast_mut().cast::<c_void>(),
+        };
+        assert_eq!(
+            parse_toplevel_fullscreen_state(core::ptr::from_ref(&arr_win).cast_mut().cast()),
+            Some(false)
+        );
+        // `on_xdg_toplevel_configure` tidak menimpa `phys_width`/`phys_height` dan memperbarui `fullscreen`.
+        let ctx_ptr = core::ptr::from_mut(&mut ctx_no_vp).cast::<c_void>();
+        // SAFETY: `ctx_ptr` dan `arr_fs` valid sepanjang panggilan.
+        unsafe {
+            on_xdg_toplevel_configure(
+                ctx_ptr,
+                core::ptr::null_mut(),
+                1536,
+                864,
+                core::ptr::from_ref(&arr_fs).cast_mut().cast(),
+            );
+        }
+        assert_eq!(ctx_no_vp.phys_width, 1920);
+        assert_eq!(ctx_no_vp.phys_height, 1080);
+        assert!(ctx_no_vp.fullscreen);
+        assert_eq!(ctx_no_vp.configured_max_width, 1536);
+        assert_eq!(ctx_no_vp.configured_max_height, 864);
     }
 
     #[test]
