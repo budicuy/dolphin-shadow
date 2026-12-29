@@ -189,6 +189,18 @@ extern "win64" fn gdi32_set_text_align(_hdc: u64, _align: u32) -> u32 {
 extern "win64" fn gdi32_set_text_color(_hdc: u64, _color: u32) -> u32 {
     0
 }
+extern "win64" fn gdi32_get_pixel_format(_hdc: u64) -> i32 {
+    1
+}
+extern "win64" fn gdi32_describe_pixel_format(
+    _hdc: u64,
+    _fmt: i32,
+    _n_bytes: u32,
+    _pfd: *mut u8,
+) -> i32 {
+    0
+}
+define_traced_stub!(gdi_stub_stretch_dibits, "gdi32.dll", "StretchDIBits", StubReturnKind::Zero);
 define_traced_stub!(gdi_stub_create_bitmap, "gdi32.dll", "CreateBitmap", StubReturnKind::Zero);
 define_traced_stub!(gdi_stub_create_dib, "gdi32.dll", "CreateDIBSection", StubReturnKind::Zero);
 define_traced_stub!(gdi_stub_create_font_a, "gdi32.dll", "CreateFontA", StubReturnKind::Zero);
@@ -211,11 +223,14 @@ pub fn resolve_gdi32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> 
         "CreateDIBSection" => Some((gdi_stub_create_dib as *const ()).addr()),
         "CreateFontA" => Some((gdi_stub_create_font_a as *const ()).addr()),
         "DeleteObject" => Some((gdi32_delete_object as *const ()).addr()),
+        "DescribePixelFormat" => Some((gdi32_describe_pixel_format as *const ()).addr()),
         "GetDeviceCaps" => Some((gdi32_get_device_caps as *const ()).addr()),
+        "GetPixelFormat" => Some((gdi32_get_pixel_format as *const ()).addr()),
         "SelectObject" => Some((gdi32_select_object as *const ()).addr()),
         "SetPixelFormat" => Some((gdi32_set_pixel_format as *const ()).addr()),
         "SetTextAlign" => Some((gdi32_set_text_align as *const ()).addr()),
         "SetTextColor" => Some((gdi32_set_text_color as *const ()).addr()),
+        "StretchDIBits" => Some((gdi_stub_stretch_dibits as *const ()).addr()),
         "SwapBuffers" => Some((gdi32_swap_buffers as *const ()).addr()),
         "TextOutA" => Some((gdi_stub_text_out_a as *const ()).addr()),
         _ => None,
@@ -304,5 +319,18 @@ mod tests {
             STATUS_NOT_SUPPORTED
         );
         assert_eq!(gdi32_d3dkmt_close_adapter(core::ptr::null()), STATUS_SUCCESS);
+    }
+
+    #[test]
+    fn gdi32_wave5a_pixel_format_and_stretch_dibits_resolve() {
+        for sym in ["DescribePixelFormat", "GetPixelFormat", "StretchDIBits"] {
+            assert!(
+                resolve_gdi32_symbol(SymbolLookup::Name(sym)).is_some(),
+                "missing gdi32 wave5a symbol: {sym}"
+            );
+        }
+        assert_eq!(gdi32_get_pixel_format(0), 1);
+        assert_eq!(gdi32_describe_pixel_format(0, 1, 0, core::ptr::null_mut()), 0);
+        assert_eq!(gdi_stub_stretch_dibits(), 0);
     }
 }

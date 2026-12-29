@@ -63,7 +63,7 @@ fn run_cli() -> Result<i32, String> {
             inspect_executable_with_registry(
                 &bytes,
                 FileDescriptor::STANDARD_OUTPUT,
-                &SymbolRegistry::wave_four_c(),
+                &SymbolRegistry::wave_five_a(),
             )
             .map_err(|err| format!("inspect failed: {err:?}"))?;
             Ok(0)

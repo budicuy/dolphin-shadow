@@ -906,7 +906,19 @@ extern "win64" fn oa_safearray_unaccess_data(_psa: *mut u8) -> u32 {
     S_OK
 }
 
-/// resolve_ole32_symbol - Resolver builtin `ole32.dll` (14 simbol).
+extern "win64" fn ole_co_register_init_spy(_spy: *const u8, cookie: *mut u64) -> u32 {
+    if !cookie.is_null() {
+        // SAFETY: `cookie` non-null dan writable 8 byte.
+        unsafe { cookie.write(1) };
+    }
+    S_OK
+}
+
+extern "win64" fn ole_co_revoke_init_spy(_cookie: u64) -> u32 {
+    S_OK
+}
+
+/// resolve_ole32_symbol - Resolver builtin `ole32.dll` (16 simbol).
 pub fn resolve_ole32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> {
     let SymbolLookup::Name(name) = lookup else {
         return None;
@@ -919,6 +931,8 @@ pub fn resolve_ole32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> 
         "CoInitialize" => (ole_co_init as *const ()).addr(),
         "CoInitializeEx" => (ole_co_init_ex as *const ()).addr(),
         "CoInitializeSecurity" => (ole_co_init_security as *const ()).addr(),
+        "CoRegisterInitializeSpy" => (ole_co_register_init_spy as *const ()).addr(),
+        "CoRevokeInitializeSpy" => (ole_co_revoke_init_spy as *const ()).addr(),
         "CoSetProxyBlanket" => (ole_co_set_proxy_blanket as *const ()).addr(),
         "CoTaskMemAlloc" => (ole_co_task_mem_alloc as *const ()).addr(),
         "CoTaskMemFree" => (ole_co_task_mem_free as *const ()).addr(),
@@ -1113,5 +1127,18 @@ mod tests {
         let hr = ole_co_get_context_token(&mut token);
         assert_eq!(hr, 0x8004_01F0, "CoGetContextToken must not fabricate S_OK with fake pointer");
         assert_eq!(token, 0);
+    }
+
+    #[test]
+    fn ole32_wave5a_initialize_spy_symbols_resolve() {
+        for sym in ["CoRegisterInitializeSpy", "CoRevokeInitializeSpy"] {
+            assert!(
+                resolve_ole32_symbol(SymbolLookup::Name(sym)).is_some(),
+                "missing ole32 wave5a symbol: {sym}"
+            );
+        }
+        let mut cookie = 0u64;
+        assert_eq!(ole_co_register_init_spy(core::ptr::null(), &mut cookie), S_OK);
+        assert_eq!(ole_co_revoke_init_spy(cookie), S_OK);
     }
 }

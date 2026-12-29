@@ -1895,8 +1895,175 @@ define_traced_stub!(u32_stub_unhook_win_hook, "user32.dll", "UnhookWindowsHookEx
 define_traced_stub!(u32_stub_unreg_dev_notif, "user32.dll", "UnregisterDeviceNotification", StubReturnKind::One);
 define_traced_stub!(u32_stub_unreg_pwr_notif, "user32.dll", "UnregisterPowerSettingNotification", StubReturnKind::One);
 
+extern "win64" fn user32_create_window_ex_a(
+    ex_style: u32,
+    class_name_a: *const u8,
+    window_name_a: *const u8,
+    style: u32,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    parent: u64,
+    menu: u64,
+    instance: u64,
+    param: *mut u8,
+) -> u64 {
+    let class_w = if class_name_a.is_null() {
+        SmallVec::<[u16; 128]>::new()
+    } else if class_name_a.addr() <= 0xFFFF {
+        SmallVec::new()
+    } else {
+        let s = read_ansi_lossy(class_name_a, 256);
+        let mut w = windows_runtime::unicode::utf8_to_utf16le(&s);
+        w.push(0);
+        w
+    };
+    let title_w = if window_name_a.is_null() {
+        SmallVec::<[u16; 128]>::new()
+    } else {
+        let s = read_ansi_lossy(window_name_a, 256);
+        let mut w = windows_runtime::unicode::utf8_to_utf16le(&s);
+        w.push(0);
+        w
+    };
+    let class_ptr = if class_name_a.is_null() {
+        core::ptr::null()
+    } else if class_name_a.addr() <= 0xFFFF {
+        core::ptr::with_exposed_provenance::<u16>(class_name_a.addr())
+    } else {
+        class_w.as_ptr()
+    };
+    let title_ptr = if window_name_a.is_null() {
+        core::ptr::null()
+    } else {
+        title_w.as_ptr()
+    };
+    user32_create_window_ex_w(
+        ex_style,
+        class_ptr,
+        title_ptr,
+        style,
+        x,
+        y,
+        width,
+        height,
+        parent,
+        menu,
+        instance,
+        param,
+    )
+}
+
+extern "win64" fn user32_get_class_info_w(
+    _instance: u64,
+    _class_name: *const u16,
+    _out_class: *mut u8,
+) -> i32 {
+    0
+}
+
+extern "win64" fn user32_get_queue_status(flags: u32) -> u32 {
+    let has_msg = !state_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .msg_queue
+        .is_empty();
+    if has_msg {
+        let qs_post_message = 0x0008u32;
+        let bits = qs_post_message & flags;
+        (bits << 16) | bits
+    } else {
+        0
+    }
+}
+
+extern "win64" fn user32_invalidate_rect(_hwnd: u64, _rect: *const RectLayout, _erase: i32) -> i32 {
+    1
+}
+
+extern "win64" fn user32_load_cursor_w(_instance: u64, _cursor_name: u64) -> u64 {
+    0x0001_0001
+}
+
+extern "win64" fn user32_msg_wait_for_multiple_objects_ex(
+    count: u32,
+    handles: *const u64,
+    milliseconds: u32,
+    _wake_mask: u32,
+    _flags: u32,
+) -> u32 {
+    if count == 0 || handles.is_null() {
+        let has_msg = !state_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .msg_queue
+            .is_empty();
+        if has_msg {
+            return 0; // WAIT_OBJECT_0 + count (count == 0)
+        }
+        if milliseconds > 0 && milliseconds != u32::MAX {
+            std::thread::sleep(std::time::Duration::from_millis(u64::from(milliseconds.min(10))));
+        }
+        return 0x0000_0102; // WAIT_TIMEOUT
+    }
+    0x0000_0102
+}
+
+extern "win64" fn user32_post_message_w(
+    hwnd: u64,
+    msg: u32,
+    w_param: u64,
+    l_param: i64,
+) -> i32 {
+    let mut g = state_lock().lock().unwrap_or_else(|e| e.into_inner());
+    g.msg_queue.push(MsgLayout {
+        hwnd,
+        message: msg,
+        padding0: 0,
+        w_param,
+        l_param,
+        time: 0,
+        pt: PointLayout { x: 0, y: 0 },
+        padding1: 0,
+    });
+    1
+}
+
+extern "win64" fn user32_send_input(_count: u32, _inputs: *const u8, _size: i32) -> u32 {
+    0
+}
+
+extern "win64" fn user32_set_process_dpi_aware() -> i32 {
+    1
+}
+
+extern "win64" fn user32_unregister_class_a(_class_name: *const u8, _instance: u64) -> i32 {
+    1
+}
+
+extern "win64" fn user32_window_from_dc(_hdc: u64) -> u64 {
+    state_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .active_hwnd
+}
+
 fn resolve_user32_wave3b(name: &str) -> Option<usize> {
     let raw = match name {
+        "CreateWindowExA" => (user32_create_window_ex_a as *const ()).addr(),
+        "GetClassInfoW" => (user32_get_class_info_w as *const ()).addr(),
+        "GetQueueStatus" => (user32_get_queue_status as *const ()).addr(),
+        "InvalidateRect" => (user32_invalidate_rect as *const ()).addr(),
+        "LoadCursorW" => (user32_load_cursor_w as *const ()).addr(),
+        "MsgWaitForMultipleObjectsEx" => {
+            (user32_msg_wait_for_multiple_objects_ex as *const ()).addr()
+        }
+        "PostMessageW" => (user32_post_message_w as *const ()).addr(),
+        "SendInput" => (user32_send_input as *const ()).addr(),
+        "SetProcessDPIAware" => (user32_set_process_dpi_aware as *const ()).addr(),
+        "UnregisterClassA" => (user32_unregister_class_a as *const ()).addr(),
+        "WindowFromDC" => (user32_window_from_dc as *const ()).addr(),
         "AllowSetForegroundWindow" | "DestroyCursor" | "DestroyIcon" | "KillTimer"
         | "SetWindowTextW" | "SystemParametersInfoW" | "TrackMouseEvent" | "SetTimer" => {
             (user32_ret_one as *const ()).addr()
@@ -2439,5 +2606,37 @@ mod tests {
         );
         assert_eq!(&out[..usize::try_from(n).unwrap_or(0)], b"id=42 hex=ab str=ok");
         assert_eq!(out[usize::try_from(n).unwrap_or(0)], 0);
+    }
+
+    #[test]
+    fn user32_wave5a_post_message_queue_status_load_cursor_and_all_11_symbols_resolve() {
+        for sym in [
+            "CreateWindowExA",
+            "GetClassInfoW",
+            "GetQueueStatus",
+            "InvalidateRect",
+            "LoadCursorW",
+            "MsgWaitForMultipleObjectsEx",
+            "PostMessageW",
+            "SendInput",
+            "SetProcessDPIAware",
+            "UnregisterClassA",
+            "WindowFromDC",
+        ] {
+            assert!(
+                resolve_user32_symbol(SymbolLookup::Name(sym)).is_some(),
+                "missing user32 wave5a symbol: {sym}"
+            );
+        }
+        let cursor = user32_load_cursor_w(0, 32512);
+        assert_ne!(cursor, 0);
+        assert_eq!(user32_set_process_dpi_aware(), 1);
+        assert_eq!(user32_post_message_w(0x100, 0x0401, 7, 9), 1);
+        assert_ne!(user32_get_queue_status(0xFFFF) & 0x0008, 0);
+        let mut msg = MsgLayout::default();
+        assert_eq!(peek_message_inner(&mut msg, 0x100, 0x0401, 0x0401, 1), 1);
+        assert_eq!(msg.message, 0x0401);
+        assert_eq!(msg.w_param, 7);
+        assert_eq!(msg.l_param, 9);
     }
 }
