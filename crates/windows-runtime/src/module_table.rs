@@ -367,6 +367,17 @@ impl BuiltinModuleRegistry {
         });
     }
 
+    /// entries - Mengembalikan seluruh entri modul builtin terdaftar.
+    ///
+    /// # Returns
+    /// Irisan `&[BuiltinModuleEntry]`.
+    ///
+    /// # Context
+    /// Fungsi `no_std` murni tanpa alokasi heap; dipakai oleh `K32EnumProcessModules*`.
+    pub fn entries(&self) -> &[BuiltinModuleEntry] {
+        &self.entries
+    }
+
     /// find_by_path_or_name - Mengekstrak basename lalu mencari modul builtin case-insensitive.
     ///
     /// # Parameters
@@ -566,5 +577,18 @@ mod tests {
             registry.find("vcruntime140.dll").map(|entry| entry.priority),
             Some(BuiltinPriority::OverrideDisk)
         );
+    }
+
+    #[test]
+    fn builtin_module_registry_entries_exposes_all_registered_builtins() {
+        let mut registry = BuiltinModuleRegistry::new();
+        assert!(registry.entries().is_empty());
+        let h1 = ModuleHandle(0xFFFF_0000_0000_0001);
+        let h2 = ModuleHandle(0xFFFF_0000_0000_0002);
+        registry.register("kernel32.dll", h1, sample_resolver);
+        registry.register("ntdll.dll", h2, sample_resolver);
+        assert_eq!(registry.entries().len(), 2);
+        assert_eq!(registry.entries()[0].handle, h1);
+        assert_eq!(registry.entries()[1].handle, h2);
     }
 }

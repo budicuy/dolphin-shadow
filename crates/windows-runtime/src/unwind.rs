@@ -217,6 +217,7 @@ impl UnwindCode {
             3 => UnwindOp::SetFrameReg,
             4 => UnwindOp::SaveNonVol,
             5 => UnwindOp::SaveNonVolFar,
+            6 => UnwindOp::Epilog,
             8 => UnwindOp::SaveXmm128,
             9 => UnwindOp::SaveXmm128Far,
             10 => UnwindOp::PushMachFrame,
@@ -251,6 +252,8 @@ pub enum UnwindOp {
     SaveNonVol,
     /// `UWOP_SAVE_NONVOL_FAR` (5): simpan register non-volatil ke offset 32-bit.
     SaveNonVolFar,
+    /// `UWOP_EPILOG` (6): deskriptor epilog `UNWIND_INFO` versi 2 (diabaikan saat unwind prolog).
+    Epilog,
     /// `UWOP_SAVE_XMM128` (8): simpan register XMM128 (dilewati oleh subset GPR).
     SaveXmm128,
     /// `UWOP_SAVE_XMM128_FAR` (9): simpan register XMM128 offset jauh (dilewati).
@@ -607,7 +610,7 @@ fn find_set_fpreg_offset(codes_bytes: &[u8], code_count: usize) -> Result<Option
         };
         let step = match code.op() {
             UnwindOp::SetFrameReg => return Ok(Some(code.code_offset)),
-            UnwindOp::PushNonVol | UnwindOp::AllocSmall | UnwindOp::PushMachFrame => 1usize,
+            UnwindOp::PushNonVol | UnwindOp::AllocSmall | UnwindOp::Epilog | UnwindOp::PushMachFrame => 1usize,
             UnwindOp::SaveNonVol | UnwindOp::SaveXmm128 => 2usize,
             UnwindOp::SaveNonVolFar | UnwindOp::SaveXmm128Far => 3usize,
             UnwindOp::AllocLarge => {
@@ -793,6 +796,10 @@ pub fn unwind_frame_at_offset(
                     write_register(context, info, value)?;
                 }
                 index = index.checked_add(3).ok_or(UnwindError::TruncatedInfo)?;
+            }
+            UnwindOp::Epilog => {
+                // `UWOP_EPILOG` versi 2 memakai 1 slot metadata epilog tanpa efek pada frame prolog.
+                index = index.checked_add(1).ok_or(UnwindError::TruncatedInfo)?;
             }
             UnwindOp::SaveXmm128 => {
                 let _ = read_u16_slot(
@@ -1156,5 +1163,40 @@ mod tests {
             parse_unwind_handler(&bytes[..10]),
             Err(UnwindError::TruncatedInfo)
         );
+    }
+
+    #[test]
+    fn unwind_epilog_opcode_version_two_skips_slots_and_unwinds_caller() {
+        // UNWIND_INFO versi 2 dengan 2 slot UWOP_EPILOG (kode 6) + 1 UWOP_ALLOC_SMALL (32 byte).
+        let unwind_info: [u8; 10] = [
+            0x02, // version=2, flags=0
+            0x08, // size_of_prolog=8
+            0x03, // count_of_codes=3
+            0x00, // frame_register=0
+            0x04, 0x06, // UWOP_EPILOG (size=4, flags=0)
+            0x10, 0x06, // UWOP_EPILOG (offset=0x10)
+            0x04, 0x32, // UWOP_ALLOC_SMALL (info=3 => (3+1)*8 = 32 byte)
+        ];
+        let mut ctx = X64Context {
+            rip: 0x1_4000_1020,
+            rsp: 0x7000_1000,
+            ..X64Context::default()
+        };
+        let expected_ret = 0x1_4000_9999u64;
+        let res = unwind_frame_at_offset(
+            &unwind_info,
+            None,
+            |addr| {
+                if addr == 0x7000_1020 {
+                    Some(expected_ret)
+                } else {
+                    None
+                }
+            },
+            &mut ctx,
+        );
+        assert_eq!(res, Ok((VirtualAddress::new(0x7000_1000), None)));
+        assert_eq!(ctx.rip, expected_ret);
+        assert_eq!(ctx.rsp, 0x7000_1028);
     }
 }

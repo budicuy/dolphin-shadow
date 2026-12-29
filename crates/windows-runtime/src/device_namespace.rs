@@ -61,9 +61,17 @@ fn lower_bytes(s: &str) -> SmallVec<[u8; 64]> {
 /// # Context
 /// Fungsi `no_std` murni tanpa alokasi heap.
 pub fn parse_device_path(raw_path: &str) -> Option<&str> {
-    let rest = raw_path
+    let mut rest = raw_path
         .strip_prefix(r"\\.\")
         .or_else(|| raw_path.strip_prefix(r"\\?\"))?;
+    // Beberapa pemanggil Win32 menumpuk prefiks lokal seperti `\\.\.\<nama>` (nested device namespace).
+    while let Some(stripped) = rest
+        .strip_prefix(r".\")
+        .or_else(|| rest.strip_prefix(r"\\.\"))
+        .or_else(|| rest.strip_prefix(r"\\?\"))
+    {
+        rest = stripped;
+    }
     if rest.is_empty() || rest == "." || rest.contains("..") {
         return None;
     }
@@ -207,5 +215,15 @@ mod tests {
         assert!(ns.close(dev_id));
         assert!(!ns.close(dev_id));
         assert!(ns.get(dev_id).is_none());
+    }
+
+    #[test]
+    fn device_namespace_parse_strips_nested_win32_device_prefixes() {
+        assert_eq!(parse_device_path(r"\\.\.\DriverDev"), Some("DriverDev"));
+        assert_eq!(parse_device_path(r"\\?\.\DriverDev"), Some("DriverDev"));
+        assert_eq!(parse_device_path(r"\\.\.\.\DriverDev"), Some("DriverDev"));
+        assert_eq!(parse_device_path(r"\\.\.\"), None);
+        assert_eq!(parse_device_path(r"\\.\.\C:\bad"), None);
+        assert_eq!(parse_device_path(r"\\.\.\..\escape"), None);
     }
 }
