@@ -11,6 +11,7 @@ pub mod cursor_bitmap;
 pub mod device_namespace;
 pub mod diagnostics;
 pub mod handle_table;
+pub mod hid_gamepad;
 pub mod input_fabric;
 pub mod iocp_types;
 pub mod module_table;
