@@ -602,7 +602,95 @@ extern "win64" fn advapi32_crypt_destroy_hash(h_hash: u64) -> i32 {
     1
 }
 
-/// resolve_token_crypto_wave5c_symbol - Meresolusi 9 simbol token & legacy CryptoAPI Wave 5C.
+/// advapi32_impersonate_anonymous_token - Mengaktifkan impersonasi token anonim pada thread target.
+///
+/// # Parameters
+/// - `thread_handle`: Handle thread (mis. pseudo-handle `GetCurrentThread()` = `-2`).
+///
+/// # Returns
+/// `1` (`TRUE`) bila handle thread non-nol, atau `0` (`FALSE`) dengan `ERROR_INVALID_HANDLE`.
+///
+/// # Context
+/// Dipakai oleh `ScopedClipboard::Release` Chromium sebelum `CloseClipboard` dan diikuti `RevertToSelf`.
+extern "win64" fn advapi32_impersonate_anonymous_token(thread_handle: u64) -> i32 {
+    if thread_handle == 0 {
+        set_last_error_code(ERROR_INVALID_HANDLE);
+        trace_named_call("advapi32.dll", "ImpersonateAnonymousToken", 0);
+        return 0;
+    }
+    trace_named_call("advapi32.dll", "ImpersonateAnonymousToken", 1);
+    1
+}
+
+/// advapi32_revert_to_self - Menghentikan impersonasi klien pada thread pemanggil.
+///
+/// # Returns
+/// Selalu `1` (`TRUE`) karena sandbox host tidak mengubah kredensial kernel Linux.
+///
+/// # Context
+/// ABI `extern "win64"` untuk `advapi32.dll!RevertToSelf`.
+extern "win64" fn advapi32_revert_to_self() -> i32 {
+    trace_named_call("advapi32.dll", "RevertToSelf", 1);
+    1
+}
+
+/// advapi32_set_thread_token - Menetapkan atau mencabut token impersonasi pada thread.
+///
+/// # Parameters
+/// - `_thread`: Pointer opsional ke handle thread (`NULL` = thread saat ini).
+/// - `_token`: Handle token impersonasi (`0` = cabut impersonasi).
+///
+/// # Returns
+/// `1` (`TRUE`).
+///
+/// # Context
+/// ABI `extern "win64"` untuk `advapi32.dll!SetThreadToken`.
+extern "win64" fn advapi32_set_thread_token(_thread: *const u64, _token: u64) -> i32 {
+    trace_named_call("advapi32.dll", "SetThreadToken", 1);
+    1
+}
+
+/// advapi32_impersonate_logged_on_user - Mengaktifkan impersonasi konteks keamanan token pengguna.
+///
+/// # Parameters
+/// - `token_handle`: Handle token non-nol.
+///
+/// # Returns
+/// `1` (`TRUE`) bila `token_handle != 0`, atau `0` (`FALSE`) dengan `ERROR_INVALID_HANDLE`.
+///
+/// # Context
+/// ABI `extern "win64"` untuk `advapi32.dll!ImpersonateLoggedOnUser`.
+extern "win64" fn advapi32_impersonate_logged_on_user(token_handle: u64) -> i32 {
+    if token_handle == 0 {
+        set_last_error_code(ERROR_INVALID_HANDLE);
+        trace_named_call("advapi32.dll", "ImpersonateLoggedOnUser", 0);
+        return 0;
+    }
+    trace_named_call("advapi32.dll", "ImpersonateLoggedOnUser", 1);
+    1
+}
+
+/// advapi32_impersonate_named_pipe_client - Mengaktifkan impersonasi klien named pipe.
+///
+/// # Parameters
+/// - `pipe_handle`: Handle named pipe non-nol.
+///
+/// # Returns
+/// `1` (`TRUE`) bila `pipe_handle != 0`, atau `0` (`FALSE`) dengan `ERROR_INVALID_HANDLE`.
+///
+/// # Context
+/// ABI `extern "win64"` untuk `advapi32.dll!ImpersonateNamedPipeClient`.
+extern "win64" fn advapi32_impersonate_named_pipe_client(pipe_handle: u64) -> i32 {
+    if pipe_handle == 0 {
+        set_last_error_code(ERROR_INVALID_HANDLE);
+        trace_named_call("advapi32.dll", "ImpersonateNamedPipeClient", 0);
+        return 0;
+    }
+    trace_named_call("advapi32.dll", "ImpersonateNamedPipeClient", 1);
+    1
+}
+
+/// resolve_token_crypto_wave5c_symbol - Meresolusi simbol token, impersonasi, & legacy CryptoAPI Wave 5C.
 ///
 /// # Parameters
 /// - `name`: Nama ekspor `advapi32.dll`.
@@ -616,6 +704,13 @@ pub fn resolve_token_crypto_wave5c_symbol(name: &str) -> Option<VirtualAddress> 
     let addr = match name {
         "OpenProcessToken" => (advapi32_open_process_token as *const ()).addr(),
         "GetTokenInformation" => (advapi32_get_token_information as *const ()).addr(),
+        "ImpersonateAnonymousToken" => (advapi32_impersonate_anonymous_token as *const ()).addr(),
+        "RevertToSelf" => (advapi32_revert_to_self as *const ()).addr(),
+        "SetThreadToken" => (advapi32_set_thread_token as *const ()).addr(),
+        "ImpersonateLoggedOnUser" => (advapi32_impersonate_logged_on_user as *const ()).addr(),
+        "ImpersonateNamedPipeClient" => {
+            (advapi32_impersonate_named_pipe_client as *const ()).addr()
+        }
         "CryptAcquireContextA" => (advapi32_crypt_acquire_context_a as *const ()).addr(),
         "CryptAcquireContextW" => (advapi32_crypt_acquire_context_w as *const ()).addr(),
         "CryptReleaseContext" => (advapi32_crypt_release_context as *const ()).addr(),
@@ -841,5 +936,83 @@ mod tests {
 
         assert_eq!(advapi32_crypt_release_context(prov, 0), 1);
         assert_eq!(advapi32_crypt_release_context(prov, 0), 0);
+    }
+
+    #[test]
+    fn token_wave5c_impersonation_apis_resolve_and_validate_handles() {
+        let _gs = TestGsGuard::install();
+        use portable_executable::SymbolLookup;
+
+        let Some(imp_anon_va) = crate::dxvk_support_api::resolve_advapi32_symbol(
+            SymbolLookup::Name("ImpersonateAnonymousToken"),
+        ) else {
+            panic!("ImpersonateAnonymousToken must resolve via advapi32.dll");
+        };
+        let Some(revert_va) = crate::dxvk_support_api::resolve_advapi32_symbol(
+            SymbolLookup::Name("RevertToSelf"),
+        ) else {
+            panic!("RevertToSelf must resolve via advapi32.dll");
+        };
+        let Some(set_tt_va) = crate::dxvk_support_api::resolve_advapi32_symbol(
+            SymbolLookup::Name("SetThreadToken"),
+        ) else {
+            panic!("SetThreadToken must resolve via advapi32.dll");
+        };
+        let Some(imp_user_va) = crate::dxvk_support_api::resolve_advapi32_symbol(
+            SymbolLookup::Name("ImpersonateLoggedOnUser"),
+        ) else {
+            panic!("ImpersonateLoggedOnUser must resolve via advapi32.dll");
+        };
+        let Some(imp_pipe_va) = crate::dxvk_support_api::resolve_advapi32_symbol(
+            SymbolLookup::Name("ImpersonateNamedPipeClient"),
+        ) else {
+            panic!("ImpersonateNamedPipeClient must resolve via advapi32.dll");
+        };
+
+        // SAFETY: Seluruh alamat berasal dari resolver `advapi32.dll` ber-ABI `extern "win64"`.
+        let (imp_anon, revert, set_tt, imp_user, imp_pipe) = unsafe {
+            (
+                core::mem::transmute::<*const (), extern "win64" fn(u64) -> i32>(
+                    core::ptr::with_exposed_provenance::<()>(
+                        usize::try_from(imp_anon_va.as_u64()).unwrap_or(0),
+                    ),
+                ),
+                core::mem::transmute::<*const (), extern "win64" fn() -> i32>(
+                    core::ptr::with_exposed_provenance::<()>(
+                        usize::try_from(revert_va.as_u64()).unwrap_or(0),
+                    ),
+                ),
+                core::mem::transmute::<*const (), extern "win64" fn(*const u64, u64) -> i32>(
+                    core::ptr::with_exposed_provenance::<()>(
+                        usize::try_from(set_tt_va.as_u64()).unwrap_or(0),
+                    ),
+                ),
+                core::mem::transmute::<*const (), extern "win64" fn(u64) -> i32>(
+                    core::ptr::with_exposed_provenance::<()>(
+                        usize::try_from(imp_user_va.as_u64()).unwrap_or(0),
+                    ),
+                ),
+                core::mem::transmute::<*const (), extern "win64" fn(u64) -> i32>(
+                    core::ptr::with_exposed_provenance::<()>(
+                        usize::try_from(imp_pipe_va.as_u64()).unwrap_or(0),
+                    ),
+                ),
+            )
+        };
+
+        // Handle pseudo GetCurrentThread() = -2 (0xFFFF_FFFF_FFFF_FFFE)
+        assert_eq!(imp_anon(u64::MAX - 1), 1);
+        assert_eq!(revert(), 1);
+        assert_eq!(imp_anon(0), 0);
+        assert_eq!(win64_get_last_error(), ERROR_INVALID_HANDLE);
+
+        assert_eq!(set_tt(core::ptr::null(), 0), 1);
+        assert_eq!(imp_user(0), 0);
+        assert_eq!(win64_get_last_error(), ERROR_INVALID_HANDLE);
+        assert_eq!(imp_user(0x100), 1);
+
+        assert_eq!(imp_pipe(0), 0);
+        assert_eq!(win64_get_last_error(), ERROR_INVALID_HANDLE);
+        assert_eq!(imp_pipe(0x200), 1);
     }
 }
