@@ -142,6 +142,9 @@ type X509StoreCtxFreeFn = unsafe extern "C" fn(*mut c_void);
 type X509StoreCtxInitFn =
     unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *mut c_void) -> c_int;
 type X509VerifyCertFn = unsafe extern "C" fn(*mut c_void) -> c_int;
+type OpenSslSkNewNullFn = unsafe extern "C" fn() -> *mut c_void;
+type OpenSslSkPushFn = unsafe extern "C" fn(*mut c_void, *const c_void) -> c_int;
+type OpenSslSkFreeFn = unsafe extern "C" fn(*mut c_void);
 
 struct OpenSslCryptoApi {
     _lib: &'static DynamicLibrary,
@@ -154,6 +157,9 @@ struct OpenSslCryptoApi {
     ctx_free: X509StoreCtxFreeFn,
     ctx_init: X509StoreCtxInitFn,
     verify_cert: X509VerifyCertFn,
+    sk_new_null: OpenSslSkNewNullFn,
+    sk_push: OpenSslSkPushFn,
+    sk_free: OpenSslSkFreeFn,
 }
 
 // SAFETY: Seluruh function pointer berasal dari `libcrypto.so` residen seumur proses.
@@ -178,6 +184,9 @@ fn load_crypto_api() -> Result<&'static OpenSslCryptoApi, &'static str> {
         let ctx_free_ptr = leaked.symbol("X509_STORE_CTX_free")?;
         let ctx_init_ptr = leaked.symbol("X509_STORE_CTX_init")?;
         let verify_ptr = leaked.symbol("X509_verify_cert")?;
+        let sk_new_ptr = leaked.symbol("OPENSSL_sk_new_null")?;
+        let sk_push_ptr = leaked.symbol("OPENSSL_sk_push")?;
+        let sk_free_ptr = leaked.symbol("OPENSSL_sk_free")?;
         // SAFETY: Seluruh pointer simbol diresolve dari `libcrypto.so` dengan signature ABI C OpenSSL 3/4.
         unsafe {
             Ok(OpenSslCryptoApi {
@@ -191,6 +200,9 @@ fn load_crypto_api() -> Result<&'static OpenSslCryptoApi, &'static str> {
                 ctx_free: core::mem::transmute::<*mut c_void, X509StoreCtxFreeFn>(ctx_free_ptr.as_ptr()),
                 ctx_init: core::mem::transmute::<*mut c_void, X509StoreCtxInitFn>(ctx_init_ptr.as_ptr()),
                 verify_cert: core::mem::transmute::<*mut c_void, X509VerifyCertFn>(verify_ptr.as_ptr()),
+                sk_new_null: core::mem::transmute::<*mut c_void, OpenSslSkNewNullFn>(sk_new_ptr.as_ptr()),
+                sk_push: core::mem::transmute::<*mut c_void, OpenSslSkPushFn>(sk_push_ptr.as_ptr()),
+                sk_free: core::mem::transmute::<*mut c_void, OpenSslSkFreeFn>(sk_free_ptr.as_ptr()),
             })
         }
     });
@@ -208,6 +220,15 @@ pub static OPENSSL_CRYPTO_VERIFIER: OpenSslCryptoVerifier = OpenSslCryptoVerifie
 
 impl CryptoVerifier for OpenSslCryptoVerifier {
     fn verify_der_chain(&self, leaf_der: &[u8], roots_der: &[Vec<u8>]) -> bool {
+        self.verify_der_chain_with_intermediates(leaf_der, &[], roots_der)
+    }
+
+    fn verify_der_chain_with_intermediates(
+        &self,
+        leaf_der: &[u8],
+        intermediates_der: &[Vec<u8>],
+        roots_der: &[Vec<u8>],
+    ) -> bool {
         if leaf_der.is_empty() {
             return false;
         }
@@ -245,13 +266,41 @@ impl CryptoVerifier for OpenSslCryptoVerifier {
                 unsafe { (api.x509_free)(root_cert) };
             }
         }
+
+        // Bangun `STACK_OF(X509)` untrusted untuk sertifikat intermediate (mis. CA perantara TLS).
+        let mut inter_certs: Vec<*mut c_void> = Vec::new();
+        let untrusted_stack = if intermediates_der.is_empty() {
+            core::ptr::null_mut()
+        } else {
+            // SAFETY: Mengalokasikan stack OpenSSL baru via `OPENSSL_sk_new_null`.
+            let sk = unsafe { (api.sk_new_null)() };
+            if !sk.is_null() {
+                for inter_der in intermediates_der {
+                    let Ok(inter_len) = isize::try_from(inter_der.len()) else {
+                        continue;
+                    };
+                    let mut inter_cursor = inter_der.as_ptr();
+                    // SAFETY: `inter_cursor` menunjuk `inter_der` valid sepanjang `inter_len` byte.
+                    let cert = unsafe {
+                        (api.d2i_x509)(core::ptr::null_mut(), &mut inter_cursor, inter_len)
+                    };
+                    if !cert.is_null() {
+                        // SAFETY: `sk` dan `cert` valid non-null.
+                        let _ = unsafe { (api.sk_push)(sk, cert.cast_const()) };
+                        inter_certs.push(cert);
+                    }
+                }
+            }
+            sk
+        };
+
         // SAFETY: Mengalokasikan `X509_STORE_CTX` baru.
         let ctx = unsafe { (api.ctx_new)() };
         let verified = if ctx.is_null() {
             false
         } else {
-            // SAFETY: `ctx`, `store`, dan `leaf_cert` semuanya valid non-null.
-            let init_ok = unsafe { (api.ctx_init)(ctx, store, leaf_cert, core::ptr::null_mut()) };
+            // SAFETY: `ctx`, `store`, `leaf_cert`, dan `untrusted_stack` (atau null) valid selama verifikasi.
+            let init_ok = unsafe { (api.ctx_init)(ctx, store, leaf_cert, untrusted_stack) };
             let ok = if init_ok == 1 {
                 // SAFETY: `ctx` telah berhasil diinisialisasi.
                 unsafe { (api.verify_cert)(ctx) == 1 }
@@ -262,8 +311,14 @@ impl CryptoVerifier for OpenSslCryptoVerifier {
             unsafe { (api.ctx_free)(ctx) };
             ok
         };
-        // SAFETY: `store` dan `leaf_cert` valid non-null dan dilepas tepat sekali.
+        // SAFETY: Lepas stack untrusted, setiap `X509*` intermediate, `store`, dan `leaf_cert` tepat sekali.
         unsafe {
+            if !untrusted_stack.is_null() {
+                (api.sk_free)(untrusted_stack);
+            }
+            for cert in inter_certs {
+                (api.x509_free)(cert);
+            }
             (api.store_free)(store);
             (api.x509_free)(leaf_cert);
         }
@@ -675,6 +730,14 @@ mod tests {
         assert!(
             !OPENSSL_CRYPTO_VERIFIER.verify_der_chain(b"not-a-valid-der-cert", &[]),
             "corrupted DER must be rejected"
+        );
+        assert!(
+            !OPENSSL_CRYPTO_VERIFIER.verify_der_chain_with_intermediates(
+                b"not-a-valid-der-cert",
+                &[b"not-a-valid-intermediate".to_vec()],
+                &[],
+            ),
+            "corrupted DER with intermediate stack must be rejected cleanly"
         );
     }
 

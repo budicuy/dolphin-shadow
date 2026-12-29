@@ -25,6 +25,17 @@ pub const BUILTIN_WINTRUST_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_
 pub trait CryptoVerifier: Send + Sync {
     /// verify_der_chain - Memvalidasi sertifikat leaf DER terhadap root CA DER sistem.
     fn verify_der_chain(&self, leaf_der: &[u8], roots_der: &[Vec<u8>]) -> bool;
+
+    /// verify_der_chain_with_intermediates - Memvalidasi leaf DER dengan rantai intermediate + root CA sistem.
+    fn verify_der_chain_with_intermediates(
+        &self,
+        leaf_der: &[u8],
+        intermediates_der: &[Vec<u8>],
+        roots_der: &[Vec<u8>],
+    ) -> bool {
+        let _ = intermediates_der;
+        self.verify_der_chain(leaf_der, roots_der)
+    }
 }
 
 /// CatalogInfoLayout - Struct ABI `CATALOG_INFO` Win64 (524 byte fixed-width).
@@ -52,6 +63,245 @@ static STUB_WINTRUST_ENABLED: AtomicBool = AtomicBool::new(false);
 static CRYPTO_VERIFIER: FutexLock<Option<&'static dyn CryptoVerifier>> = FutexLock::new(None);
 static CACHED_CA_CERTS: FutexLock<Option<Vec<Arc<[u8]>>>> = FutexLock::new(None);
 static NEXT_STORE_HANDLE: AtomicU64 = AtomicU64::new(0xA000_0001);
+static NEXT_MSG_HANDLE: AtomicU64 = AtomicU64::new(0xA100_0001);
+
+struct CryptMsgState {
+    handle: u64,
+    certs: Vec<Arc<[u8]>>,
+    signer_issuer: Vec<u8>,
+    signer_serial: Vec<u8>,
+}
+
+static CRYPT_MSGS: FutexLock<Vec<CryptMsgState>> = FutexLock::new(Vec::new());
+
+/// der_read_tlv - Membaca satu elemen DER `(tag, value, rest)` dengan panjang bentuk pasti.
+fn der_read_tlv(data: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+    let &tag = data.first()?;
+    let &len_byte = data.get(1)?;
+    let (content_start, len) = if (len_byte & 0x80) == 0 {
+        (2usize, usize::from(len_byte))
+    } else {
+        let count = usize::from(len_byte & 0x7F);
+        if count == 0 || count > 4 {
+            return None;
+        }
+        let len_slice = data.get(2..2 + count)?;
+        let mut acc = 0usize;
+        for &b in len_slice {
+            acc = (acc << 8) | usize::from(b);
+        }
+        (2 + count, acc)
+    };
+    let end = content_start.checked_add(len)?;
+    let value = data.get(content_start..end)?;
+    let rest = data.get(end..)?;
+    Some((tag, value, rest))
+}
+
+struct DerTlv<'a> {
+    tag: u8,
+    raw: &'a [u8],
+    rest: &'a [u8],
+}
+
+/// der_read_tlv_full - Membaca satu elemen DER lengkap beserta slice mentah TLV.
+fn der_read_tlv_full(data: &[u8]) -> Option<DerTlv<'_>> {
+    let (tag, _value, rest) = der_read_tlv(data)?;
+    let total = data.len().checked_sub(rest.len())?;
+    let raw = data.get(..total)?;
+    Some(DerTlv { tag, raw, rest })
+}
+
+fn extract_pkcs7_certificates(pkcs7_der: &[u8]) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    let Some((0x30, ci_body, _)) = der_read_tlv(pkcs7_der) else {
+        return out;
+    };
+    // ContentInfo: OID (0x06) + [0] EXPLICIT SignedData (0xA0).
+    let Some((0x06, _oid, after_oid)) = der_read_tlv(ci_body) else {
+        return out;
+    };
+    let Some((0xA0, explicit_sd, _)) = der_read_tlv(after_oid) else {
+        return out;
+    };
+    let Some((0x30, mut sd_cursor, _)) = der_read_tlv(explicit_sd) else {
+        return out;
+    };
+    // Lewati version, digestAlgorithms, encapContentInfo (3 elemen wajib), lalu cari tag `[0]` (0xA0).
+    for _ in 0..3 {
+        let Some((_, _, next)) = der_read_tlv(sd_cursor) else {
+            return out;
+        };
+        sd_cursor = next;
+    }
+    while !sd_cursor.is_empty() {
+        let Some((tag, val, next)) = der_read_tlv(sd_cursor) else {
+            break;
+        };
+        if tag == 0xA0 {
+            let mut cert_cur = val;
+            while !cert_cur.is_empty() {
+                let Some(tlv) = der_read_tlv_full(cert_cur) else {
+                    break;
+                };
+                if tlv.tag == 0x30 {
+                    out.push(tlv.raw.to_vec());
+                }
+                cert_cur = tlv.rest;
+            }
+            break;
+        }
+        sd_cursor = next;
+    }
+    out
+}
+
+fn extract_pe_authenticode_pkcs7(pe_bytes: &[u8]) -> Option<Vec<u8>> {
+    if pe_bytes.len() < 0x40 || pe_bytes.get(0..2) != Some(b"MZ") {
+        return None;
+    }
+    let pe_off = usize::try_from(u32::from_le_bytes([
+        pe_bytes[0x3C],
+        pe_bytes[0x3D],
+        pe_bytes[0x3E],
+        pe_bytes[0x3F],
+    ]))
+    .ok()?;
+    if pe_bytes.get(pe_off..pe_off + 4) != Some(b"PE\0\0") {
+        return None;
+    }
+    let opt_off = pe_off.checked_add(24)?;
+    let magic = u16::from_le_bytes([*pe_bytes.get(opt_off)?, *pe_bytes.get(opt_off + 1)?]);
+    // Security Directory berada pada DataDirectory[4]: offset 128 (PE32) atau 144 (PE32+) dari OptionalHeader.
+    let sec_dir_rel = match magic {
+        0x010B => 96 + 4 * 8,
+        0x020B => 112 + 4 * 8,
+        _ => return None,
+    };
+    let sec_off = opt_off.checked_add(sec_dir_rel)?;
+    let cert_file_off = usize::try_from(u32::from_le_bytes([
+        *pe_bytes.get(sec_off)?,
+        *pe_bytes.get(sec_off + 1)?,
+        *pe_bytes.get(sec_off + 2)?,
+        *pe_bytes.get(sec_off + 3)?,
+    ]))
+    .ok()?;
+    let cert_size = usize::try_from(u32::from_le_bytes([
+        *pe_bytes.get(sec_off + 4)?,
+        *pe_bytes.get(sec_off + 5)?,
+        *pe_bytes.get(sec_off + 6)?,
+        *pe_bytes.get(sec_off + 7)?,
+    ]))
+    .ok()?;
+    if cert_file_off == 0 || cert_size <= 8 {
+        return None;
+    }
+    let end = cert_file_off.checked_add(cert_size)?;
+    let win_cert = pe_bytes.get(cert_file_off..end)?;
+    let dw_len = usize::try_from(u32::from_le_bytes([
+        win_cert[0],
+        win_cert[1],
+        win_cert[2],
+        win_cert[3],
+    ]))
+    .ok()?;
+    if dw_len <= 8 || dw_len > win_cert.len() {
+        return None;
+    }
+    Some(win_cert[8..dw_len].to_vec())
+}
+
+fn decode_der_string_to_utf8(tag: u8, val: &[u8]) -> Option<Vec<u8>> {
+    if tag == 0x1E {
+        // BMPString: UTF-16BE
+        if !val.len().is_multiple_of(2) {
+            return None;
+        }
+        let mut units = Vec::with_capacity(val.len() / 2);
+        for chunk in val.as_chunks::<2>().0 {
+            units.push(u16::from_be_bytes(*chunk));
+        }
+        Some(windows_runtime::unicode::utf16le_to_utf8(&units).into_vec())
+    } else {
+        Some(val.to_vec())
+    }
+}
+
+fn parse_tbs_fields(cert_der: &[u8]) -> Option<(&[u8], &[u8], &[u8])> {
+    // Certificate ::= SEQUENCE { tbsCertificate, signatureAlgorithm, signatureValue }
+    let (0x30, cert_body, _) = der_read_tlv(cert_der)? else {
+        return None;
+    };
+    let (0x30, mut cur, _) = der_read_tlv(cert_body)? else {
+        return None;
+    };
+    // Optional [0] EXPLICIT version
+    if cur.first() == Some(&0xA0) {
+        let (_, _, next) = der_read_tlv(cur)?;
+        cur = next;
+    }
+    // serialNumber (INTEGER)
+    let (0x02, serial_val, next) = der_read_tlv(cur)? else {
+        return None;
+    };
+    // signature (AlgorithmIdentifier)
+    let (_, _, next) = der_read_tlv(next)?;
+    // issuer (Name SEQUENCE)
+    let issuer_tlv = der_read_tlv_full(next)?;
+    if issuer_tlv.tag != 0x30 {
+        return None;
+    }
+    let issuer_raw = issuer_tlv.raw;
+    let next = issuer_tlv.rest;
+    // validity (Validity SEQUENCE)
+    let (_, _, next) = der_read_tlv(next)?;
+    // subject (Name SEQUENCE)
+    let (0x30, subject_val, _) = der_read_tlv(next)? else {
+        return None;
+    };
+    Some((issuer_raw, serial_val, subject_val))
+}
+
+fn extract_x509_subject_cn_or_org(cert_der: &[u8]) -> Option<Vec<u8>> {
+    const OID_CN: &[u8] = &[0x55, 0x04, 0x03];
+    const OID_O: &[u8] = &[0x55, 0x04, 0x0A];
+    const OID_OU: &[u8] = &[0x55, 0x04, 0x0B];
+    let (_, _, mut subject_cur) = parse_tbs_fields(cert_der)?;
+    let mut fallback_org: Option<Vec<u8>> = None;
+    while !subject_cur.is_empty() {
+        let (0x31, mut rdn_cur, next_rdn) = der_read_tlv(subject_cur)? else {
+            break;
+        };
+        subject_cur = next_rdn;
+        while !rdn_cur.is_empty() {
+            let (0x30, atv_body, next_atv) = der_read_tlv(rdn_cur)? else {
+                break;
+            };
+            rdn_cur = next_atv;
+            let Some((0x06, oid, after_oid)) = der_read_tlv(atv_body) else {
+                continue;
+            };
+            let Some((val_tag, val_bytes, _)) = der_read_tlv(after_oid) else {
+                continue;
+            };
+            if oid == OID_CN {
+                return decode_der_string_to_utf8(val_tag, val_bytes);
+            }
+            if (oid == OID_O || oid == OID_OU) && fallback_org.is_none() {
+                fallback_org = decode_der_string_to_utf8(val_tag, val_bytes);
+            }
+        }
+    }
+    fallback_org
+}
+
+fn extract_x509_issuer_and_serial(cert_der: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    let (issuer_raw, serial_val, _) = parse_tbs_fields(cert_der)?;
+    // Windows CryptoAPI menyimpan SerialNumber dalam urutan byte terbalik (little-endian).
+    let mut serial_le = serial_val.to_vec();
+    serial_le.reverse();
+    Some((issuer_raw.to_vec(), serial_le))
+}
 
 /// set_stub_wintrust_enabled - Mengaktifkan/menonaktifkan flag opt-in `STUB_WINTRUST=1`.
 pub fn set_stub_wintrust_enabled(enabled: bool) {
@@ -141,23 +391,80 @@ extern "win64" fn crypt32_open_system_store_a(_prov: u64, _name: *const u8) -> u
 }
 
 extern "win64" fn crypt32_open_store(
-    _provider: u64,
+    provider: u64,
     _encoding: u32,
     _crypt_prov: u64,
     _flags: u32,
     _para: u64,
 ) -> u64 {
     let handle = NEXT_STORE_HANDLE.fetch_add(1, Ordering::Relaxed);
-    CERT_STORES.lock().push(CertStoreState {
-        handle,
-        certs: Vec::new(),
-    });
+    // Provider sistem/registry Win32 (7, 9, 10, 12, 13, 14) otomatis memuat CA root Linux.
+    let certs = match provider {
+        7 | 9 | 10 | 12 | 13 | 14 => cached_system_ca_arcs(),
+        _ => Vec::new(),
+    };
+    CERT_STORES.lock().push(CertStoreState { handle, certs });
     handle
+}
+
+/// crypt32_add_store_to_collection - Menyalin sertifikat dari `sibling_store` ke `collection_store`.
+pub(crate) extern "win64" fn crypt32_add_store_to_collection(
+    collection_store: u64,
+    sibling_store: u64,
+    _update_flags: u32,
+    _priority: u32,
+) -> i32 {
+    if collection_store == 0 || sibling_store == 0 {
+        return 0;
+    }
+    let mut stores = CERT_STORES.lock();
+    let Some(sibling_certs) = stores
+        .iter()
+        .find(|s| s.handle == sibling_store)
+        .map(|s| s.certs.clone())
+    else {
+        return 0;
+    };
+    let Some(coll) = stores.iter_mut().find(|s| s.handle == collection_store) else {
+        return 0;
+    };
+    for cert in sibling_certs {
+        if !coll.certs.iter().any(|existing| existing.as_ref() == cert.as_ref()) {
+            coll.certs.push(cert);
+        }
+    }
+    1
 }
 
 extern "win64" fn crypt32_close_store(store: u64, _flags: u32) -> i32 {
     CERT_STORES.lock().retain(|s| s.handle != store);
     1
+}
+
+fn alloc_cert_context_from_arc(store: u64, cert_arc: Arc<[u8]>, index: usize) -> *const CertContextLayout {
+    let der_ptr = cert_arc.as_ptr();
+    let der_len = u32::try_from(cert_arc.len()).unwrap_or(0);
+    let raw = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(CertContextAlloc {
+        ctx: CertContextLayout {
+            dw_cert_encoding_type: 1, // X509_ASN_ENCODING
+            padding0: 0,
+            pb_cert_encoded: der_ptr,
+            cb_cert_encoded: der_len,
+            padding1: 0,
+            p_cert_info: core::ptr::null_mut(),
+            h_cert_store: store,
+        },
+        _der_owner: cert_arc,
+        index,
+        refs: 1,
+    }));
+    let Some(nn) = core::ptr::NonNull::new(raw) else {
+        return core::ptr::null();
+    };
+    // SAFETY: `nn` baru dialokasikan dari `Box::into_raw` dan tetap stabil di heap.
+    let out_ptr: *const CertContextLayout = unsafe { &raw const (*nn.as_ptr()).ctx };
+    CERT_CONTEXTS.lock().push(CertContextPtr(nn));
+    out_ptr
 }
 
 extern "win64" fn crypt32_add_encoded_cert(
@@ -166,7 +473,7 @@ extern "win64" fn crypt32_add_encoded_cert(
     pb_encoded: *const u8,
     cb_encoded: u32,
     _disp: u32,
-    _ctx_out: *mut u64,
+    ctx_out: *mut u64,
 ) -> i32 {
     if pb_encoded.is_null() || cb_encoded == 0 {
         return 0;
@@ -174,11 +481,21 @@ extern "win64" fn crypt32_add_encoded_cert(
     let len = usize::try_from(cb_encoded).unwrap_or(0);
     // SAFETY: `pb_encoded` readable sepanjang `len` byte.
     let slice = unsafe { core::slice::from_raw_parts(pb_encoded, len) };
-    let mut stores = CERT_STORES.lock();
-    let Some(st) = stores.iter_mut().find(|s| s.handle == store) else {
-        return 0;
+    let arc = Arc::<[u8]>::from(slice);
+    let inserted_idx = {
+        let mut stores = CERT_STORES.lock();
+        let Some(st) = stores.iter_mut().find(|s| s.handle == store) else {
+            return 0;
+        };
+        let idx = st.certs.len();
+        st.certs.push(Arc::clone(&arc));
+        idx
     };
-    st.certs.push(Arc::<[u8]>::from(slice));
+    if !ctx_out.is_null() {
+        let ptr = alloc_cert_context_from_arc(store, arc, inserted_idx);
+        // SAFETY: `ctx_out` diverifikasi non-null dan writable 8 byte.
+        unsafe { ctx_out.write_unaligned(u64::try_from(ptr.addr()).unwrap_or(0)) };
+    }
     1
 }
 
@@ -280,29 +597,7 @@ extern "win64" fn crypt32_enum_certs_in_store(
         };
         Arc::clone(cert)
     };
-    let der_ptr = cert_arc.as_ptr();
-    let der_len = u32::try_from(cert_arc.len()).unwrap_or(0);
-    let raw = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(CertContextAlloc {
-        ctx: CertContextLayout {
-            dw_cert_encoding_type: 1, // X509_ASN_ENCODING
-            padding0: 0,
-            pb_cert_encoded: der_ptr,
-            cb_cert_encoded: der_len,
-            padding1: 0,
-            p_cert_info: core::ptr::null_mut(),
-            h_cert_store: store,
-        },
-        _der_owner: cert_arc,
-        index: next_idx,
-        refs: 1,
-    }));
-    let Some(nn) = core::ptr::NonNull::new(raw) else {
-        return core::ptr::null();
-    };
-    // SAFETY: `nn` baru dialokasikan dari `Box::into_raw` dan tetap stabil di heap.
-    let out_ptr: *const CertContextLayout = unsafe { &raw const (*nn.as_ptr()).ctx };
-    CERT_CONTEXTS.lock().push(CertContextPtr(nn));
-    out_ptr
+    alloc_cert_context_from_arc(store, cert_arc, next_idx)
 }
 
 extern "win64" fn crypt32_dup_cert_ctx(ctx: *const CertContextLayout) -> *const CertContextLayout {
@@ -349,7 +644,7 @@ extern "win64" fn crypt32_get_cert_chain(
     _engine: u64,
     ctx: *const CertContextLayout,
     _time: u64,
-    _additional: u64,
+    additional: u64,
     _para: u64,
     _flags: u32,
     _res: u64,
@@ -357,18 +652,37 @@ extern "win64" fn crypt32_get_cert_chain(
 ) -> i32 {
     let verified = if !ctx.is_null() {
         // SAFETY: `ctx` menunjuk `CertContextLayout` valid yang dihasilkan store.
-        let (pb, cb) = unsafe { ((*ctx).pb_cert_encoded, (*ctx).cb_cert_encoded) };
+        let (pb, cb, ctx_store) =
+            unsafe { ((*ctx).pb_cert_encoded, (*ctx).cb_cert_encoded, (*ctx).h_cert_store) };
         if !pb.is_null() && cb > 0 {
             let len = usize::try_from(cb).unwrap_or(0);
             // SAFETY: `pb` valid sepanjang `len` byte.
             let leaf = unsafe { core::slice::from_raw_parts(pb, len) };
             let verifier = *CRYPTO_VERIFIER.lock();
             if let Some(v) = verifier {
+                let mut intermediates: Vec<Vec<u8>> = Vec::new();
+                {
+                    let stores = CERT_STORES.lock();
+                    for store_h in [additional, ctx_store] {
+                        if store_h == 0 {
+                            continue;
+                        }
+                        if let Some(st) = stores.iter().find(|s| s.handle == store_h) {
+                            for cert in &st.certs {
+                                if cert.as_ref() != leaf
+                                    && !intermediates.iter().any(|c| c.as_slice() == cert.as_ref())
+                                {
+                                    intermediates.push(cert.to_vec());
+                                }
+                            }
+                        }
+                    }
+                }
                 let roots: Vec<Vec<u8>> = cached_system_ca_arcs()
                     .into_iter()
                     .map(|arc| arc.to_vec())
                     .collect();
-                v.verify_der_chain(leaf, &roots)
+                v.verify_der_chain_with_intermediates(leaf, &intermediates, &roots)
             } else {
                 false
             }
@@ -442,18 +756,387 @@ extern "win64" fn crypt32_verify_chain_policy(
     1
 }
 
-define_traced_stub!(c32_stub_find, "crypt32.dll", "CertFindCertificateInStore", StubReturnKind::Zero);
+extern "win64" fn crypt32_query_object(
+    obj_type: u32,
+    obj_ptr: *const u8,
+    _expected_content_type_flags: u32,
+    _expected_format_type_flags: u32,
+    _flags: u32,
+    msg_and_cert_encoding_out: *mut u32,
+    content_type_out: *mut u32,
+    format_type_out: *mut u32,
+    cert_store_out: *mut u64,
+    msg_out: *mut u64,
+    ctx_out: *mut *const u8,
+) -> i32 {
+    const CERT_QUERY_OBJECT_FILE: u32 = 1;
+    const CERT_QUERY_OBJECT_BLOB: u32 = 2;
+    const CERT_QUERY_CONTENT_PKCS7_SIGNED_EMBED: u32 = 10;
+    const CERT_QUERY_FORMAT_BINARY: u32 = 1;
+    if obj_ptr.is_null() {
+        return 0;
+    }
+    let raw_bytes: Vec<u8> = match obj_type {
+        CERT_QUERY_OBJECT_FILE => {
+            let Some(path_utf8) = crate::win64_api::read_wide_c_str(obj_ptr.cast::<u16>()) else {
+                return 0;
+            };
+            let Ok(path_str) = core::str::from_utf8(&path_utf8) else {
+                return 0;
+            };
+            let host_path = crate::win64_api::with_active_runtime(|state| {
+                state
+                    .module_loader
+                    .filesystem()
+                    .resolve_existing_path(path_str)
+                    .ok()
+            })
+            .flatten();
+            let Some(resolved) = host_path else {
+                return 0;
+            };
+            let mut nul = resolved;
+            if nul.last() != Some(&0) {
+                nul.push(0);
+            }
+            let Some(file_bytes) = read_file_raw(&nul) else {
+                return 0;
+            };
+            extract_pe_authenticode_pkcs7(&file_bytes).unwrap_or(file_bytes)
+        }
+        CERT_QUERY_OBJECT_BLOB => {
+            // SAFETY: `CRYPTOAPI_BLOB` Win64: `cbData: u32` @0, `pbData: *const u8` @8.
+            let (cb, pb) = unsafe {
+                (
+                    obj_ptr.cast::<u32>().read_unaligned(),
+                    obj_ptr.add(8).cast::<*const u8>().read_unaligned(),
+                )
+            };
+            if pb.is_null() || cb == 0 {
+                return 0;
+            }
+            let len = usize::try_from(cb).unwrap_or(0);
+            // SAFETY: `pb` valid sepanjang `len` byte.
+            unsafe { core::slice::from_raw_parts(pb, len) }.to_vec()
+        }
+        _ => return 0,
+    };
+
+    let mut extracted = extract_pkcs7_certificates(&raw_bytes);
+    if extracted.is_empty() && raw_bytes.first() == Some(&0x30) {
+        extracted.push(raw_bytes);
+    }
+    if extracted.is_empty() {
+        return 0;
+    }
+    let cert_arcs: Vec<Arc<[u8]>> = extracted.into_iter().map(Arc::<[u8]>::from).collect();
+    let (signer_issuer, signer_serial) = cert_arcs
+        .first()
+        .and_then(|c| extract_x509_issuer_and_serial(c))
+        .unwrap_or_default();
+
+    // SAFETY: Setiap pointer output diperiksa non-null sebelum ditulis.
+    unsafe {
+        if !msg_and_cert_encoding_out.is_null() {
+            msg_and_cert_encoding_out.write_unaligned(0x0001_0001); // X509_ASN_ENCODING | PKCS_7_ASN_ENCODING
+        }
+        if !content_type_out.is_null() {
+            content_type_out.write_unaligned(CERT_QUERY_CONTENT_PKCS7_SIGNED_EMBED);
+        }
+        if !format_type_out.is_null() {
+            format_type_out.write_unaligned(CERT_QUERY_FORMAT_BINARY);
+        }
+        if !cert_store_out.is_null() {
+            let store_h = NEXT_STORE_HANDLE.fetch_add(1, Ordering::Relaxed);
+            CERT_STORES.lock().push(CertStoreState {
+                handle: store_h,
+                certs: cert_arcs.clone(),
+            });
+            cert_store_out.write_unaligned(store_h);
+        }
+        if !msg_out.is_null() {
+            let msg_h = NEXT_MSG_HANDLE.fetch_add(1, Ordering::Relaxed);
+            CRYPT_MSGS.lock().push(CryptMsgState {
+                handle: msg_h,
+                certs: cert_arcs,
+                signer_issuer,
+                signer_serial,
+            });
+            msg_out.write_unaligned(msg_h);
+        }
+        if !ctx_out.is_null() {
+            ctx_out.write_unaligned(core::ptr::null());
+        }
+    }
+    1
+}
+
+extern "win64" fn crypt32_msg_get_param(
+    h_msg: u64,
+    param_type: u32,
+    _index: u32,
+    data_out: *mut u8,
+    data_len_out: *mut u32,
+) -> i32 {
+    const CMSG_SIGNER_COUNT_PARAM: u32 = 5;
+    const CMSG_SIGNER_INFO_PARAM: u32 = 6;
+    const CMSG_CERT_COUNT_PARAM: u32 = 11;
+    const ERROR_MORE_DATA: u32 = 234;
+    if data_len_out.is_null() {
+        return 0;
+    }
+    let snapshot = {
+        let msgs = CRYPT_MSGS.lock();
+        msgs.iter()
+            .find(|m| m.handle == h_msg)
+            .map(|m| (m.certs.len(), m.signer_issuer.clone(), m.signer_serial.clone()))
+    };
+    let Some((cert_count, issuer, serial)) = snapshot else {
+        return 0;
+    };
+    // SAFETY: `data_len_out` diverifikasi non-null dan readable 4 byte.
+    let provided = unsafe { data_len_out.read_unaligned() };
+    match param_type {
+        CMSG_SIGNER_COUNT_PARAM | CMSG_CERT_COUNT_PARAM => {
+            let needed = 4u32;
+            // SAFETY: `data_len_out` writable 4 byte.
+            unsafe { data_len_out.write_unaligned(needed) };
+            if data_out.is_null() {
+                return 1;
+            }
+            if provided < needed {
+                crate::win64_api::set_current_last_error(ERROR_MORE_DATA);
+                return 0;
+            }
+            let val = if param_type == CMSG_SIGNER_COUNT_PARAM {
+                1u32
+            } else {
+                u32::try_from(cert_count).unwrap_or(0)
+            };
+            // SAFETY: `provided >= 4`.
+            unsafe { data_out.cast::<u32>().write_unaligned(val) };
+            1
+        }
+        CMSG_SIGNER_INFO_PARAM => {
+            // Layout ABI `CMSG_SIGNER_INFO` Windows x64 (120 byte header):
+            // +0x00 dwVersion(4), +0x08 Issuer(CRYPTOAPI_BLOB: cb@8, pb@16),
+            // +0x18 SerialNumber(CRYPTOAPI_BLOB: cb@24, pb@32).
+            const SIGNER_INFO_HDR: usize = 120;
+            let total = SIGNER_INFO_HDR
+                .saturating_add(issuer.len())
+                .saturating_add(serial.len());
+            let needed = u32::try_from(total).unwrap_or(u32::MAX);
+            // SAFETY: `data_len_out` writable 4 byte.
+            unsafe { data_len_out.write_unaligned(needed) };
+            if data_out.is_null() {
+                return 1;
+            }
+            if provided < needed {
+                crate::win64_api::set_current_last_error(ERROR_MORE_DATA);
+                return 0;
+            }
+            // SAFETY: `provided >= total` menjamin `data_out` writable sepanjang `total` byte.
+            unsafe {
+                core::ptr::write_bytes(data_out, 0, total);
+                data_out.cast::<u32>().write_unaligned(1); // dwVersion = 1
+                let issuer_dst = data_out.add(SIGNER_INFO_HDR);
+                let serial_dst = issuer_dst.add(issuer.len());
+                if !issuer.is_empty() {
+                    core::ptr::copy_nonoverlapping(issuer.as_ptr(), issuer_dst, issuer.len());
+                }
+                if !serial.is_empty() {
+                    core::ptr::copy_nonoverlapping(serial.as_ptr(), serial_dst, serial.len());
+                }
+                data_out
+                    .add(8)
+                    .cast::<u32>()
+                    .write_unaligned(u32::try_from(issuer.len()).unwrap_or(0));
+                data_out
+                    .add(16)
+                    .cast::<u64>()
+                    .write_unaligned(u64::try_from(issuer_dst.addr()).unwrap_or(0));
+                data_out
+                    .add(24)
+                    .cast::<u32>()
+                    .write_unaligned(u32::try_from(serial.len()).unwrap_or(0));
+                data_out
+                    .add(32)
+                    .cast::<u64>()
+                    .write_unaligned(u64::try_from(serial_dst.addr()).unwrap_or(0));
+            }
+            1
+        }
+        _ => 0,
+    }
+}
+
+extern "win64" fn crypt32_msg_close(h_msg: u64) -> i32 {
+    CRYPT_MSGS.lock().retain(|m| m.handle != h_msg);
+    1
+}
+
+extern "win64" fn crypt32_find_cert_in_store(
+    store: u64,
+    _encoding: u32,
+    _find_flags: u32,
+    find_type: u32,
+    find_para: *const u8,
+    prev_ctx: *const CertContextLayout,
+) -> *const CertContextLayout {
+    const CERT_FIND_ANY: u32 = 0;
+    const CERT_FIND_SUBJECT_CERT: u32 = 0x000B_0000;
+    let start_idx = if prev_ctx.is_null() {
+        0usize
+    } else {
+        let mut next = 0usize;
+        {
+            let ctxs = CERT_CONTEXTS.lock();
+            for slot in ctxs.iter() {
+                // SAFETY: `slot.0` valid selama tersimpan di `CERT_CONTEXTS`.
+                let entry = unsafe { slot.0.as_ref() };
+                if core::ptr::addr_eq(&entry.ctx, prev_ctx) {
+                    next = entry.index.saturating_add(1);
+                    break;
+                }
+            }
+        }
+        let _ = crypt32_free_cert_ctx(prev_ctx);
+        next
+    };
+
+    let certs_snapshot = {
+        let stores = CERT_STORES.lock();
+        stores
+            .iter()
+            .find(|s| s.handle == store)
+            .map(|s| s.certs.clone())
+    };
+    let Some(certs) = certs_snapshot else {
+        return core::ptr::null();
+    };
+    if start_idx >= certs.len() {
+        return core::ptr::null();
+    }
+
+    if find_type == CERT_FIND_SUBJECT_CERT && !find_para.is_null() {
+        // Pemanggil dapat mengoper `CERT_INFO` (`SerialNumber` @8, `Issuer` @48) maupun `CMSG_SIGNER_INFO` (`Issuer` @8, `SerialNumber` @24).
+        let read_blob = |base: *const u8, off: usize| -> Option<&[u8]> {
+            // SAFETY: Pemanggil menjamin struktur parameter valid dibaca pada offset ABI-nya.
+            let (cb, pb) = unsafe {
+                (
+                    base.add(off).cast::<u32>().read_unaligned(),
+                    base.add(off + 8).cast::<*const u8>().read_unaligned(),
+                )
+            };
+            if pb.is_null() || cb == 0 {
+                return None;
+            }
+            // SAFETY: `pb` valid sepanjang `cb` byte.
+            Some(unsafe { core::slice::from_raw_parts(pb, usize::try_from(cb).unwrap_or(0)) })
+        };
+        let target_serial_a = read_blob(find_para, 8);
+        let target_issuer_a = read_blob(find_para, 48);
+        let target_issuer_b = read_blob(find_para, 8);
+        let target_serial_b = read_blob(find_para, 24);
+        for (idx, cert) in certs.iter().enumerate().skip(start_idx) {
+            if let Some((iss, ser)) = extract_x509_issuer_and_serial(cert) {
+                let match_a = target_serial_a == Some(ser.as_slice())
+                    && target_issuer_a == Some(iss.as_slice());
+                let match_b = target_serial_b == Some(ser.as_slice())
+                    && target_issuer_b == Some(iss.as_slice());
+                if match_a || match_b {
+                    return alloc_cert_context_from_arc(store, Arc::clone(cert), idx);
+                }
+            }
+        }
+        // Fallback aman: kembalikan sertifikat leaf pertama jika parameter tidak mencantumkan keduanya.
+        return alloc_cert_context_from_arc(store, Arc::clone(&certs[start_idx]), start_idx);
+    }
+
+    if find_type == CERT_FIND_ANY || find_para.is_null() {
+        return alloc_cert_context_from_arc(store, Arc::clone(&certs[start_idx]), start_idx);
+    }
+    alloc_cert_context_from_arc(store, Arc::clone(&certs[start_idx]), start_idx)
+}
+
+extern "win64" fn crypt32_get_name_string_w(
+    ctx: *const CertContextLayout,
+    _name_type: u32,
+    _flags: u32,
+    _type_para: u64,
+    name_str: *mut u16,
+    cch_name: u32,
+) -> u32 {
+    if ctx.is_null() {
+        return 0;
+    }
+    // SAFETY: `ctx` menunjuk `CertContextLayout` valid.
+    let (pb, cb) = unsafe { ((*ctx).pb_cert_encoded, (*ctx).cb_cert_encoded) };
+    if pb.is_null() || cb == 0 {
+        return 0;
+    }
+    // SAFETY: `pb` valid sepanjang `cb` byte.
+    let der = unsafe { core::slice::from_raw_parts(pb, usize::try_from(cb).unwrap_or(0)) };
+    let name_bytes = extract_x509_subject_cn_or_org(der).unwrap_or_default();
+    let name_str_utf8 = core::str::from_utf8(&name_bytes).unwrap_or("");
+    let wide = utf8_to_utf16le(name_str_utf8);
+    let total_with_nul = u32::try_from(wide.len().saturating_add(1)).unwrap_or(1);
+    if name_str.is_null() || cch_name == 0 {
+        return total_with_nul;
+    }
+    let cap = usize::try_from(cch_name).unwrap_or(1);
+    let copy_n = wide.len().min(cap.saturating_sub(1));
+    // SAFETY: `name_str` writable minimal `cap` unit UTF-16.
+    unsafe {
+        if copy_n > 0 {
+            core::ptr::copy_nonoverlapping(wide.as_ptr(), name_str, copy_n);
+        }
+        name_str.add(copy_n).write_unaligned(0);
+    }
+    u32::try_from(copy_n.saturating_add(1)).unwrap_or(1)
+}
+
+extern "win64" fn crypt32_get_name_string_a(
+    ctx: *const CertContextLayout,
+    _name_type: u32,
+    _flags: u32,
+    _type_para: u64,
+    name_str: *mut u8,
+    cch_name: u32,
+) -> u32 {
+    if ctx.is_null() {
+        return 0;
+    }
+    // SAFETY: `ctx` menunjuk `CertContextLayout` valid.
+    let (pb, cb) = unsafe { ((*ctx).pb_cert_encoded, (*ctx).cb_cert_encoded) };
+    if pb.is_null() || cb == 0 {
+        return 0;
+    }
+    // SAFETY: `pb` valid sepanjang `cb` byte.
+    let der = unsafe { core::slice::from_raw_parts(pb, usize::try_from(cb).unwrap_or(0)) };
+    let name_bytes = extract_x509_subject_cn_or_org(der).unwrap_or_default();
+    let total_with_nul = u32::try_from(name_bytes.len().saturating_add(1)).unwrap_or(1);
+    if name_str.is_null() || cch_name == 0 {
+        return total_with_nul;
+    }
+    let cap = usize::try_from(cch_name).unwrap_or(1);
+    let copy_n = name_bytes.len().min(cap.saturating_sub(1));
+    // SAFETY: `name_str` writable minimal `cap` byte.
+    unsafe {
+        if copy_n > 0 {
+            core::ptr::copy_nonoverlapping(name_bytes.as_ptr(), name_str, copy_n);
+        }
+        name_str.add(copy_n).write(0);
+    }
+    u32::try_from(copy_n.saturating_add(1)).unwrap_or(1)
+}
+
 define_traced_stub!(c32_stub_prop, "crypt32.dll", "CertGetCertificateContextProperty", StubReturnKind::Zero);
 define_traced_stub!(c32_stub_eku, "crypt32.dll", "CertGetEnhancedKeyUsage", StubReturnKind::Zero);
 define_traced_stub!(c32_stub_iku, "crypt32.dll", "CertGetIntendedKeyUsage", StubReturnKind::Zero);
-define_traced_stub!(c32_stub_name_a, "crypt32.dll", "CertGetNameStringA", StubReturnKind::Zero);
-define_traced_stub!(c32_stub_name_w, "crypt32.dll", "CertGetNameStringW", StubReturnKind::Zero);
 define_traced_stub!(c32_stub_subj, "crypt32.dll", "CertGetSubjectCertificateFromStore", StubReturnKind::Zero);
 define_traced_stub!(c32_stub_name_str, "crypt32.dll", "CertNameToStrW", StubReturnKind::Zero);
 define_traced_stub!(c32_stub_decode, "crypt32.dll", "CryptDecodeObject", StubReturnKind::Zero);
-define_traced_stub!(c32_stub_msg_close, "crypt32.dll", "CryptMsgClose", StubReturnKind::One);
-define_traced_stub!(c32_stub_msg_param, "crypt32.dll", "CryptMsgGetParam", StubReturnKind::Zero);
-define_traced_stub!(c32_stub_query_obj, "crypt32.dll", "CryptQueryObject", StubReturnKind::Zero);
 define_traced_stub!(c32_stub_unprot, "crypt32.dll", "CryptUnprotectMemory", StubReturnKind::Zero);
 
 /// resolve_crypt32_symbol - Resolver modul builtin `crypt32.dll` (24 simbol).
@@ -470,21 +1153,21 @@ pub fn resolve_crypt32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress
         "CertGetCertificateChain" => (crypt32_get_cert_chain as *const ()).addr(),
         "CertDuplicateCertificateContext" => (crypt32_dup_cert_ctx as *const ()).addr(),
         "CertEnumCertificatesInStore" => (crypt32_enum_certs_in_store as *const ()).addr(),
-        "CertFindCertificateInStore" => (c32_stub_find as *const ()).addr(),
+        "CertFindCertificateInStore" => (crypt32_find_cert_in_store as *const ()).addr(),
         "CertFreeCertificateChain" => (crypt32_free_cert_chain as *const ()).addr(),
         "CertFreeCertificateContext" => (crypt32_free_cert_ctx as *const ()).addr(),
         "CertGetCertificateContextProperty" => (c32_stub_prop as *const ()).addr(),
         "CertGetEnhancedKeyUsage" => (c32_stub_eku as *const ()).addr(),
         "CertGetIntendedKeyUsage" => (c32_stub_iku as *const ()).addr(),
-        "CertGetNameStringA" => (c32_stub_name_a as *const ()).addr(),
-        "CertGetNameStringW" => (c32_stub_name_w as *const ()).addr(),
+        "CertGetNameStringA" => (crypt32_get_name_string_a as *const ()).addr(),
+        "CertGetNameStringW" => (crypt32_get_name_string_w as *const ()).addr(),
         "CertGetSubjectCertificateFromStore" => (c32_stub_subj as *const ()).addr(),
         "CertNameToStrW" => (c32_stub_name_str as *const ()).addr(),
         "CertVerifyCertificateChainPolicy" => (crypt32_verify_chain_policy as *const ()).addr(),
         "CryptDecodeObject" => (c32_stub_decode as *const ()).addr(),
-        "CryptMsgClose" => (c32_stub_msg_close as *const ()).addr(),
-        "CryptMsgGetParam" => (c32_stub_msg_param as *const ()).addr(),
-        "CryptQueryObject" => (c32_stub_query_obj as *const ()).addr(),
+        "CryptMsgClose" => (crypt32_msg_close as *const ()).addr(),
+        "CryptMsgGetParam" => (crypt32_msg_get_param as *const ()).addr(),
+        "CryptQueryObject" => (crypt32_query_object as *const ()).addr(),
         "CryptUnprotectMemory" => (c32_stub_unprot as *const ()).addr(),
         _ => {
             return crate::os_wave5a::resolve_crypt32_wave5a_symbol(name)
@@ -577,9 +1260,16 @@ extern "win64" fn wintrust_calc_hash(
     1
 }
 
+extern "win64" fn wintrust_win_verify_trust(_hwnd: u64, _action_guid: u64, _data: u64) -> u32 {
+    if STUB_WINTRUST_ENABLED.load(Ordering::Acquire) {
+        0 // ERROR_SUCCESS
+    } else {
+        0x800B_0100 // TRUST_E_NOSIGNATURE
+    }
+}
+
 define_traced_stub!(wt_stub_signer, "wintrust.dll", "WTHelperGetProvSignerFromChain", StubReturnKind::Zero);
 define_traced_stub!(wt_stub_prov_data, "wintrust.dll", "WTHelperProvDataFromStateData", StubReturnKind::Zero);
-define_traced_stub!(wt_stub_verify_trust, "wintrust.dll", "WinVerifyTrust", StubReturnKind::Hresult(0x800B_0100));
 
 /// resolve_wintrust_symbol - Resolver modul builtin `wintrust.dll` (9 simbol).
 pub fn resolve_wintrust_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> {
@@ -595,7 +1285,7 @@ pub fn resolve_wintrust_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddres
         "CryptCATAdminCalcHashFromFileHandle" => (wintrust_calc_hash as *const ()).addr(),
         "WTHelperGetProvSignerFromChain" => (wt_stub_signer as *const ()).addr(),
         "WTHelperProvDataFromStateData" => (wt_stub_prov_data as *const ()).addr(),
-        "WinVerifyTrust" => (wt_stub_verify_trust as *const ()).addr(),
+        "WinVerifyTrust" => (wintrust_win_verify_trust as *const ()).addr(),
         _ => return None,
     };
     Some(VirtualAddress::new(u64::try_from(addr).ok()?))
@@ -681,6 +1371,230 @@ mod tests {
         let mut len = 8u32;
         let mut small_buf = [0u8; 8];
         assert_eq!(wintrust_calc_hash(0, &mut len, small_buf.as_mut_ptr(), 0), 0);
+        set_stub_wintrust_enabled(false);
+    }
+
+    fn der_tlv(tag: u8, content: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.push(tag);
+        if content.len() < 128 {
+            out.push(u8::try_from(content.len()).unwrap_or(0));
+        } else {
+            let len_bytes = content.len().to_be_bytes();
+            let first_nz = len_bytes.iter().position(|&b| b != 0).unwrap_or(len_bytes.len() - 1);
+            let n = len_bytes.len() - first_nz;
+            out.push(0x80 | u8::try_from(n).unwrap_or(1));
+            out.extend_from_slice(&len_bytes[first_nz..]);
+        }
+        out.extend_from_slice(content);
+        out
+    }
+
+    fn build_synthetic_x509_der(cn: &[u8], serial: &[u8]) -> Vec<u8> {
+        // OID 2.5.4.3 (CN)
+        let oid_cn = der_tlv(0x06, &[0x55, 0x04, 0x03]);
+        let val_cn = der_tlv(0x0C, cn); // UTF8String
+        let mut atv = Vec::new();
+        atv.extend_from_slice(&oid_cn);
+        atv.extend_from_slice(&val_cn);
+        let rdn = der_tlv(0x31, &der_tlv(0x30, &atv));
+        let name = der_tlv(0x30, &rdn);
+        let version = der_tlv(0xA0, &der_tlv(0x02, &[2]));
+        let serial_tlv = der_tlv(0x02, serial);
+        let alg_id = der_tlv(0x30, &der_tlv(0x06, &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0B]));
+        let validity = der_tlv(0x30, &[]);
+        let spki = der_tlv(0x30, &[]);
+        let mut tbs_body = Vec::new();
+        tbs_body.extend_from_slice(&version);
+        tbs_body.extend_from_slice(&serial_tlv);
+        tbs_body.extend_from_slice(&alg_id);
+        tbs_body.extend_from_slice(&name); // issuer
+        tbs_body.extend_from_slice(&validity);
+        tbs_body.extend_from_slice(&name); // subject
+        tbs_body.extend_from_slice(&spki);
+        let tbs = der_tlv(0x30, &tbs_body);
+        let sig_bits = der_tlv(0x03, &[0x00, 0xAA]);
+        let mut cert_body = Vec::new();
+        cert_body.extend_from_slice(&tbs);
+        cert_body.extend_from_slice(&alg_id);
+        cert_body.extend_from_slice(&sig_bits);
+        der_tlv(0x30, &cert_body)
+    }
+
+    fn build_synthetic_pkcs7_der(cert_der: &[u8]) -> Vec<u8> {
+        let mut sd_body = Vec::new();
+        sd_body.extend_from_slice(&der_tlv(0x02, &[1])); // version
+        sd_body.extend_from_slice(&der_tlv(0x31, &[])); // digestAlgorithms
+        sd_body.extend_from_slice(&der_tlv(0x30, &[])); // encapContentInfo
+        sd_body.extend_from_slice(&der_tlv(0xA0, cert_der)); // [0] certificates
+        sd_body.extend_from_slice(&der_tlv(0x31, &[])); // signerInfos
+        let signed_data = der_tlv(0x30, &sd_body);
+        let oid_sd = der_tlv(0x06, &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x07, 0x02]);
+        let explicit_sd = der_tlv(0xA0, &signed_data);
+        let mut ci_body = Vec::new();
+        ci_body.extend_from_slice(&oid_sd);
+        ci_body.extend_from_slice(&explicit_sd);
+        der_tlv(0x30, &ci_body)
+    }
+
+    struct RecordingVerifier;
+    static VERIFIER_INTERMEDIATE_COUNT: core::sync::atomic::AtomicUsize =
+        core::sync::atomic::AtomicUsize::new(0);
+
+    impl CryptoVerifier for RecordingVerifier {
+        fn verify_der_chain(&self, _leaf_der: &[u8], _roots_der: &[Vec<u8>]) -> bool {
+            false
+        }
+
+        fn verify_der_chain_with_intermediates(
+            &self,
+            _leaf_der: &[u8],
+            intermediates_der: &[Vec<u8>],
+            _roots_der: &[Vec<u8>],
+        ) -> bool {
+            VERIFIER_INTERMEDIATE_COUNT.store(intermediates_der.len(), Ordering::Release);
+            !intermediates_der.is_empty()
+        }
+    }
+
+    static RECORDING_VERIFIER: RecordingVerifier = RecordingVerifier;
+
+    #[test]
+    fn crypt32_authenticode_der_parser_intermediates_collection_and_wintrust_verify() {
+        let leaf_der = build_synthetic_x509_der(b"Test Signer Corp", &[0x01, 0x02, 0x03]);
+        let inter_der = build_synthetic_x509_der(b"Intermediate CA", &[0x09, 0x0A]);
+        let pkcs7 = build_synthetic_pkcs7_der(&leaf_der);
+
+        // 1. CryptQueryObject(BLOB) + CryptMsgGetParam(CMSG_SIGNER_INFO_PARAM) + CertFindCertificateInStore + CertGetNameStringW/A
+        #[repr(C)]
+        struct CryptoBlob {
+            cb: u32,
+            pad: u32,
+            pb: *const u8,
+        }
+        let blob = CryptoBlob {
+            cb: u32::try_from(pkcs7.len()).unwrap_or(0),
+            pad: 0,
+            pb: pkcs7.as_ptr(),
+        };
+        let mut h_store = 0u64;
+        let mut h_msg = 0u64;
+        let mut enc_type = 0u32;
+        let mut content_type = 0u32;
+        let mut format_type = 0u32;
+        let ok_query = crypt32_query_object(
+            2, // CERT_QUERY_OBJECT_BLOB
+            core::ptr::from_ref(&blob).cast::<u8>(),
+            0xFFFF,
+            0xFFFF,
+            0,
+            &mut enc_type,
+            &mut content_type,
+            &mut format_type,
+            &mut h_store,
+            &mut h_msg,
+            core::ptr::null_mut(),
+        );
+        assert_eq!(ok_query, 1);
+        assert_ne!(h_store, 0);
+        assert_ne!(h_msg, 0);
+
+        let mut signer_len = 0u32;
+        assert_eq!(crypt32_msg_get_param(h_msg, 6, 0, core::ptr::null_mut(), &mut signer_len), 1);
+        assert!(signer_len >= 120);
+        let mut signer_buf = alloc::vec![0u8; usize::try_from(signer_len).unwrap_or(256)];
+        assert_eq!(
+            crypt32_msg_get_param(h_msg, 6, 0, signer_buf.as_mut_ptr(), &mut signer_len),
+            1
+        );
+
+        let found_ctx = crypt32_find_cert_in_store(
+            h_store,
+            1,
+            0,
+            0x000B_0000, // CERT_FIND_SUBJECT_CERT
+            signer_buf.as_ptr(),
+            core::ptr::null(),
+        );
+        assert!(!found_ctx.is_null());
+
+        let mut name_w = [0u16; 64];
+        let n_w = crypt32_get_name_string_w(found_ctx, 4, 0, 0, name_w.as_mut_ptr(), 64);
+        assert!(n_w > 1);
+        let utf8_w = windows_runtime::unicode::utf16le_to_utf8(
+            &name_w[..usize::try_from(n_w - 1).unwrap_or(0)],
+        );
+        assert_eq!(core::str::from_utf8(&utf8_w).ok(), Some("Test Signer Corp"));
+
+        let mut name_a = [0u8; 64];
+        let n_a = crypt32_get_name_string_a(found_ctx, 4, 0, 0, name_a.as_mut_ptr(), 64);
+        assert!(n_a > 1);
+        assert_eq!(&name_a[..usize::try_from(n_a - 1).unwrap_or(0)], b"Test Signer Corp");
+
+        assert_eq!(crypt32_free_cert_ctx(found_ctx), 1);
+        assert_eq!(crypt32_msg_close(h_msg), 1);
+        assert_eq!(crypt32_close_store(h_store, 0), 1);
+
+        // 2. CertOpenStore(10) memuat CA sistem, CertAddEncodedCertificateToStore mengisi ctx_out,
+        // CertAddStoreToCollection menggabungkan store, dan CertGetCertificateChain mengirim intermediates.
+        let sys_store = crypt32_open_store(10, 0, 0, 0, 0);
+        let first_sys = crypt32_enum_certs_in_store(sys_store, core::ptr::null());
+        assert!(!first_sys.is_null());
+        assert_eq!(crypt32_free_cert_ctx(first_sys), 1);
+        assert_eq!(crypt32_close_store(sys_store, 0), 1);
+
+        let leaf_store = crypt32_open_store(2, 0, 0, 0, 0);
+        let inter_store = crypt32_open_store(2, 0, 0, 0, 0);
+        let coll_store = crypt32_open_store(11, 0, 0, 0, 0);
+        let mut leaf_ctx_raw = 0u64;
+        assert_eq!(
+            crypt32_add_encoded_cert(
+                leaf_store,
+                1,
+                leaf_der.as_ptr(),
+                u32::try_from(leaf_der.len()).unwrap_or(0),
+                0,
+                &mut leaf_ctx_raw
+            ),
+            1
+        );
+        assert_ne!(leaf_ctx_raw, 0);
+        assert_eq!(
+            crypt32_add_encoded_cert(
+                inter_store,
+                1,
+                inter_der.as_ptr(),
+                u32::try_from(inter_der.len()).unwrap_or(0),
+                0,
+                core::ptr::null_mut()
+            ),
+            1
+        );
+        assert_eq!(crypt32_add_store_to_collection(coll_store, inter_store, 0, 0), 1);
+
+        VERIFIER_INTERMEDIATE_COUNT.store(0, Ordering::Release);
+        set_crypto_verifier(Some(&RECORDING_VERIFIER));
+        let mut chain_out = 0u64;
+        let leaf_ctx_ptr = core::ptr::with_exposed_provenance::<CertContextLayout>(
+            usize::try_from(leaf_ctx_raw).unwrap_or(0),
+        );
+        assert_eq!(
+            crypt32_get_cert_chain(0, leaf_ctx_ptr, 0, coll_store, 0, 0, 0, &mut chain_out),
+            1
+        );
+        assert_eq!(VERIFIER_INTERMEDIATE_COUNT.load(Ordering::Acquire), 1);
+        set_crypto_verifier(None);
+        crypt32_free_cert_chain(chain_out);
+        assert_eq!(crypt32_free_cert_ctx(leaf_ctx_ptr), 1);
+        assert_eq!(crypt32_close_store(leaf_store, 0), 1);
+        assert_eq!(crypt32_close_store(inter_store, 0), 1);
+        assert_eq!(crypt32_close_store(coll_store, 0), 1);
+
+        // 3. WinVerifyTrust menghormati STUB_WINTRUST=1.
+        set_stub_wintrust_enabled(false);
+        assert_eq!(wintrust_win_verify_trust(0, 0, 0), 0x800B_0100);
+        set_stub_wintrust_enabled(true);
+        assert_eq!(wintrust_win_verify_trust(0, 0, 0), 0);
         set_stub_wintrust_enabled(false);
     }
 }

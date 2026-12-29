@@ -348,7 +348,6 @@ pub fn resolve_bcrypt_wave5a_symbol(name: &str) -> Option<VirtualAddress> {
     Some(VirtualAddress::new(u64::try_from(addr).ok()?))
 }
 
-define_traced_stub!(c32_add_store_coll, "crypt32.dll", "CertAddStoreToCollection", StubReturnKind::Zero);
 define_traced_stub!(c32_cmp_cert_name, "crypt32.dll", "CertCompareCertificateName", StubReturnKind::Zero);
 define_traced_stub!(c32_control_store, "crypt32.dll", "CertControlStore", StubReturnKind::One);
 define_traced_stub!(c32_create_ctl, "crypt32.dll", "CertCreateCTLContext", StubReturnKind::Zero);
@@ -365,7 +364,7 @@ define_traced_stub!(c32_verify_sig_ex, "crypt32.dll", "CryptVerifyCertificateSig
 /// resolve_crypt32_wave5a_symbol - Resolver 13 simbol tambahan `crypt32.dll` Wave 5A.
 pub fn resolve_crypt32_wave5a_symbol(name: &str) -> Option<VirtualAddress> {
     let addr = match name {
-        "CertAddStoreToCollection" => (c32_add_store_coll as *const ()).addr(),
+        "CertAddStoreToCollection" => (crate::crypto_wintrust_api::crypt32_add_store_to_collection as *const ()).addr(),
         "CertCompareCertificateName" => (c32_cmp_cert_name as *const ()).addr(),
         "CertControlStore" => (c32_control_store as *const ()).addr(),
         "CertCreateCTLContext" => (c32_create_ctl as *const ()).addr(),

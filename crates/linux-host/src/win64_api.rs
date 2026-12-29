@@ -1241,6 +1241,10 @@ extern "win64" fn win64_get_current_thread_id() -> u32 {
     tid.0
 }
 
+pub(crate) fn try_get_current_last_error() -> Option<u32> {
+    with_current_thread(|ctx| ctx.get_last_error())
+}
+
 pub(crate) extern "win64" fn win64_get_last_error() -> u32 {
     let err = get_current_last_error();
     trace_named_call("kernel32.dll", "GetLastError", u64::from(err));
