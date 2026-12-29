@@ -308,16 +308,17 @@ extern "win64" fn u32_is_child(_parent: u64, _hwnd: u64) -> i32 {
     0
 }
 
-fn kbd_state_buf() -> &'static Mutex<[u8; 256]> {
-    static KBD: OnceLock<Mutex<[u8; 256]>> = OnceLock::new();
-    KBD.get_or_init(|| Mutex::new([0u8; 256]))
+extern "win64" fn u32_get_keyboard_layout(_thread_id: u32) -> u64 {
+    // US English (0x0409) HKL standar Windows / Wine.
+    0x0409_0409
 }
 
 extern "win64" fn u32_get_keyboard_state(out_buf: *mut u8) -> i32 {
     if out_buf.is_null() {
         return 0;
     }
-    let state = kbd_state_buf().lock().unwrap_or_else(|e| e.into_inner());
+    let mut state = [0u8; 256];
+    crate::user32_api::copy_keyboard_state(&mut state);
     // SAFETY: Kontrak `GetKeyboardState` menjamin `out_buf` writable 256 byte.
     unsafe { core::ptr::copy_nonoverlapping(state.as_ptr(), out_buf, 256) };
     1
@@ -327,23 +328,31 @@ extern "win64" fn u32_set_keyboard_state(in_buf: *const u8) -> i32 {
     if in_buf.is_null() {
         return 0;
     }
-    let mut state = kbd_state_buf().lock().unwrap_or_else(|e| e.into_inner());
+    let mut state = [0u8; 256];
     // SAFETY: Kontrak `SetKeyboardState` menjamin `in_buf` readable 256 byte.
     unsafe { core::ptr::copy_nonoverlapping(in_buf, state.as_mut_ptr(), 256) };
+    crate::user32_api::apply_keyboard_state(&state);
     1
 }
 
 extern "win64" fn u32_map_virtual_key_w(code: u32, map_type: u32) -> u32 {
-    match map_type {
-        // MAPVK_VK_TO_CHAR (2): ASCII huruf/angka langsung dipetakan ke kode karakter.
-        2 if (0x30..=0x5A).contains(&code) => code,
-        // MAPVK_VK_TO_VSC (0) / fallback: 0 untuk kode yang tidak dipetakan.
-        _ => 0,
-    }
+    crate::user32_api::map_virtual_key(code, map_type)
 }
 
 extern "win64" fn u32_map_virtual_key_ex_w(code: u32, map_type: u32, _hkl: u64) -> u32 {
-    u32_map_virtual_key_w(code, map_type)
+    crate::user32_api::map_virtual_key(code, map_type)
+}
+
+extern "win64" fn u32_to_unicode_ex(
+    vk: u32,
+    _scan_code: u32,
+    key_state: *const u8,
+    out_buf: *mut u16,
+    out_cap: i32,
+    _flags: u32,
+    _hkl: u64,
+) -> i32 {
+    crate::user32_api::translate_vk_to_unicode(vk, key_state, out_buf, out_cap)
 }
 
 extern "win64" fn u32_get_ancestor(hwnd: u64, _flags: u32) -> u64 {
@@ -395,7 +404,6 @@ define_traced_stub!(u32_5b_stub_049, "user32.dll", "GetDlgItem", StubReturnKind:
 define_traced_stub!(u32_5b_stub_050, "user32.dll", "GetDlgItemTextW", StubReturnKind::Zero);
 define_traced_stub!(u32_5b_stub_051, "user32.dll", "GetGuiResources", StubReturnKind::Zero);
 define_traced_stub!(u32_5b_stub_052, "user32.dll", "GetIconInfo", StubReturnKind::Zero);
-define_traced_stub!(u32_5b_stub_053, "user32.dll", "GetKeyboardLayout", StubReturnKind::Zero);
 define_traced_stub!(u32_5b_stub_054, "user32.dll", "GetKeyboardLayoutList", StubReturnKind::Zero);
 define_traced_stub!(u32_5b_stub_056, "user32.dll", "GetLayeredWindowAttributes", StubReturnKind::Zero);
 define_traced_stub!(u32_5b_stub_057, "user32.dll", "GetMenuInfo", StubReturnKind::Zero);
@@ -433,7 +441,6 @@ define_traced_stub!(u32_5b_stub_108, "user32.dll", "SetThreadDesktop", StubRetur
 define_traced_stub!(u32_5b_stub_109, "user32.dll", "SetWinEventHook", StubReturnKind::Zero);
 define_traced_stub!(u32_5b_stub_110, "user32.dll", "SetWindowPlacement", StubReturnKind::Zero);
 define_traced_stub!(u32_5b_stub_111, "user32.dll", "SetWindowRgn", StubReturnKind::Zero);
-define_traced_stub!(u32_5b_stub_112, "user32.dll", "ToUnicodeEx", StubReturnKind::Zero);
 define_traced_stub!(u32_5b_stub_113, "user32.dll", "TrackPopupMenu", StubReturnKind::Zero);
 define_traced_stub!(u32_5b_stub_114, "user32.dll", "UnhookWinEvent", StubReturnKind::Zero);
 define_traced_stub!(u32_5b_stub_115, "user32.dll", "UnregisterHotKey", StubReturnKind::Zero);
@@ -505,7 +512,7 @@ pub fn resolve_user32_wave5b_symbol(name: &str) -> Option<usize> {
         "GetDlgItemTextW" => (u32_5b_stub_050 as *const ()).addr(),
         "GetGuiResources" => (u32_5b_stub_051 as *const ()).addr(),
         "GetIconInfo" => (u32_5b_stub_052 as *const ()).addr(),
-        "GetKeyboardLayout" => (u32_5b_stub_053 as *const ()).addr(),
+        "GetKeyboardLayout" => (u32_get_keyboard_layout as *const ()).addr(),
         "GetKeyboardLayoutList" => (u32_5b_stub_054 as *const ()).addr(),
         "GetKeyboardState" => (u32_get_keyboard_state as *const ()).addr(),
         "GetLayeredWindowAttributes" => (u32_5b_stub_056 as *const ()).addr(),
@@ -564,7 +571,7 @@ pub fn resolve_user32_wave5b_symbol(name: &str) -> Option<usize> {
         "SetWinEventHook" => (u32_5b_stub_109 as *const ()).addr(),
         "SetWindowPlacement" => (u32_5b_stub_110 as *const ()).addr(),
         "SetWindowRgn" => (u32_5b_stub_111 as *const ()).addr(),
-        "ToUnicodeEx" => (u32_5b_stub_112 as *const ()).addr(),
+        "ToUnicodeEx" => (u32_to_unicode_ex as *const ()).addr(),
         "TrackPopupMenu" => (u32_5b_stub_113 as *const ()).addr(),
         "UnhookWinEvent" => (u32_5b_stub_114 as *const ()).addr(),
         "UnregisterHotKey" => (u32_5b_stub_115 as *const ()).addr(),
