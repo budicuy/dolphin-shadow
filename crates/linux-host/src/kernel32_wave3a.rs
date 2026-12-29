@@ -107,6 +107,12 @@ pub(crate) fn register_inherited_file_mapping(fd: FileDescriptor, size: usize) -
     id
 }
 
+/// file_mapping_size_for_id - Mengembalikan ukuran byte mapping berdasarkan ID internal.
+pub(crate) fn file_mapping_size_for_id(id: u32) -> Option<usize> {
+    let guard = FILE_MAPPINGS.lock();
+    guard.iter().find(|r| r.id == id).map(|r| r.size)
+}
+
 /// file_mapping_export_info - Mengekspor `(dup_fd, size)` untuk pewarisan / `SCM_RIGHTS`.
 pub(crate) fn file_mapping_export_info(id: u32) -> Option<(FileDescriptor, usize)> {
     let (fd, size) = {

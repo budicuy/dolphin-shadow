@@ -457,6 +457,76 @@ extern "win64" fn ntdll_nt_set_value_key(
     STATUS_INVALID_HANDLE
 }
 
+/// SectionBasicInformationLayout - Struktur ABI `SECTION_BASIC_INFORMATION` Windows (24 byte).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+struct SectionBasicInformationLayout {
+    base_address: u64,
+    allocation_attributes: u32,
+    padding0: u32,
+    maximum_size: i64,
+}
+
+const _: () = assert!(core::mem::size_of::<SectionBasicInformationLayout>() == 24);
+const _: () = assert!(core::mem::offset_of!(SectionBasicInformationLayout, maximum_size) == 16);
+
+extern "win64" fn ntdll_nt_query_section(
+    section_handle: u64,
+    info_class: u32,
+    info_out: *mut u8,
+    info_len: usize,
+    return_len: *mut usize,
+) -> u32 {
+    const STATUS_INFO_LENGTH_MISMATCH: u32 = 0xC000_0004;
+    const STATUS_INVALID_INFO_CLASS: u32 = 0xC000_0003;
+    const SEC_COMMIT: u32 = 0x0800_0000;
+    if info_class != 0 {
+        if !return_len.is_null() {
+            // SAFETY: Pemanggil Win64 menjamin `return_len` writable bila non-null.
+            unsafe { return_len.write(0) };
+        }
+        trace_named_call("ntdll.dll", "NtQuerySection", u64::from(STATUS_INVALID_INFO_CLASS));
+        return STATUS_INVALID_INFO_CLASS;
+    }
+    if info_out.is_null() || info_len < core::mem::size_of::<SectionBasicInformationLayout>() {
+        if !return_len.is_null() {
+            // SAFETY: Pemanggil Win64 menjamin `return_len` writable bila non-null.
+            unsafe { return_len.write(core::mem::size_of::<SectionBasicInformationLayout>()) };
+        }
+        trace_named_call("ntdll.dll", "NtQuerySection", u64::from(STATUS_INFO_LENGTH_MISMATCH));
+        return STATUS_INFO_LENGTH_MISMATCH;
+    }
+    let mid_opt = crate::win64_api::with_active_runtime(|state| {
+        match state.handles.get(windows_runtime::nt_types::Handle(section_handle)) {
+            Some(windows_runtime::handle_table::HandleEntry::FileMapping(mid)) => Some(mid.0),
+            _ => None,
+        }
+    })
+    .flatten();
+    let Some(size) = mid_opt.and_then(crate::kernel32_wave3a::file_mapping_size_for_id) else {
+        trace_named_call("ntdll.dll", "NtQuerySection", u64::from(STATUS_INVALID_HANDLE));
+        return STATUS_INVALID_HANDLE;
+    };
+    let basic = SectionBasicInformationLayout {
+        base_address: 0,
+        allocation_attributes: SEC_COMMIT,
+        padding0: 0,
+        maximum_size: i64::try_from(size).unwrap_or(i64::MAX),
+    };
+    // SAFETY: `info_out` non-null dan `info_len >= 24`.
+    unsafe {
+        info_out
+            .cast::<SectionBasicInformationLayout>()
+            .write_unaligned(basic);
+    }
+    if !return_len.is_null() {
+        // SAFETY: Pemanggil Win64 menjamin `return_len` writable bila non-null.
+        unsafe { return_len.write(core::mem::size_of::<SectionBasicInformationLayout>()) };
+    }
+    trace_named_call("ntdll.dll", "NtQuerySection", u64::from(STATUS_SUCCESS));
+    STATUS_SUCCESS
+}
+
 extern "win64" fn ntdll_nt_close(handle: u64) -> u32 {
     let status = if crate::win64_api::win64_close_handle(handle) == 1 {
         STATUS_SUCCESS
@@ -510,6 +580,7 @@ pub fn resolve_ntdll_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> 
         "NtOpenKeyEx" => (ntdll_nt_open_key_ex as *const ()).addr(),
         "NtQueryInformationThread" => (ntdll_nt_query_information_thread as *const ()).addr(),
         "NtQueryKey" => (ntdll_nt_query_key as *const ()).addr(),
+        "NtQuerySection" => (ntdll_nt_query_section as *const ()).addr(),
         "NtQuerySystemInformation" => (ntdll_nt_query_system_information as *const ()).addr(),
         "NtQueryValueKey" => (ntdll_nt_query_value_key as *const ()).addr(),
         "NtSetInformationThread" => (ntdll_nt_set_information_thread as *const ()).addr(),
@@ -1242,6 +1313,63 @@ mod tests {
             let sid = [1u8, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 0x20, 2, 0, 0];
             assert_eq!(get_sid_len(core::ptr::null()), 0);
             assert_eq!(get_sid_len(sid.as_ptr()), 16);
+        }
+    }
+
+    #[test]
+    fn chromium_wave_c_ntdll_query_section_reports_real_mapping_size() {
+        let _serial = crate::win64_api::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
+        let lock = crate::sync_primitives::FutexLock::new(
+            crate::win64_api::tests::make_test_state_for_sibling(),
+        );
+        let _guard = crate::win64_api::ActiveRuntimeGuard::install(&lock);
+
+        let Some(va) = resolve_ntdll_symbol(SymbolLookup::Name("NtQuerySection")) else {
+            panic!("missing ntdll.dll!NtQuerySection");
+        };
+        // SAFETY: Alamat berasal dari `resolve_ntdll_symbol` ber-ABI `extern "win64"`.
+        unsafe {
+            let nt_query_section: extern "win64" fn(u64, u32, *mut u8, usize, *mut usize) -> u32 =
+                core::mem::transmute(core::ptr::with_exposed_provenance::<()>(
+                    usize::try_from(va.as_u64()).unwrap_or(0),
+                ));
+            let h_shm = crate::kernel32_wave3a::k32_create_file_mapping_w(
+                u64::MAX,
+                0,
+                0x04,
+                0,
+                8192,
+                core::ptr::null(),
+            );
+            assert_ne!(h_shm, 0);
+            let mut buf = [0xFFu8; 24];
+            let mut ret_len = 0usize;
+            // Buffer too small -> STATUS_INFO_LENGTH_MISMATCH (0xC000_0004).
+            assert_eq!(
+                nt_query_section(h_shm, 0, buf.as_mut_ptr(), 8, &mut ret_len),
+                0xC000_0004
+            );
+            // Invalid handle -> STATUS_INVALID_HANDLE (0xC000_0008).
+            assert_eq!(
+                nt_query_section(0, 0, buf.as_mut_ptr(), 24, &mut ret_len),
+                0xC000_0008
+            );
+            // Valid SectionBasicInformation -> BaseAddress=0, Attributes=SEC_COMMIT, MaximumSize=8192.
+            assert_eq!(
+                nt_query_section(h_shm, 0, buf.as_mut_ptr(), 24, &mut ret_len),
+                0
+            );
+            assert_eq!(ret_len, 24);
+            assert_eq!(u64::from_le_bytes(buf[0..8].try_into().unwrap_or([0; 8])), 0);
+            assert_eq!(
+                u32::from_le_bytes(buf[8..12].try_into().unwrap_or([0; 4])),
+                0x0800_0000
+            );
+            assert_eq!(
+                i64::from_le_bytes(buf[16..24].try_into().unwrap_or([0; 8])),
+                8192
+            );
+            let _ = crate::win64_api::win64_close_handle(h_shm);
         }
     }
 }
