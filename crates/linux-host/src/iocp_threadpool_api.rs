@@ -27,8 +27,9 @@ use crate::kernel32_wave3a::{
 use crate::ntsync_device::LinuxNtSyncDevice;
 use crate::sync_primitives::FutexLock;
 use crate::syscall::{
-    FileDescriptor, sys_clock_gettime_monotonic_ns, sys_close, sys_renameat, sys_symlinkat,
-    sys_unlinkat,
+    Errno, FileDescriptor, O_CLOEXEC, O_CREAT, O_PATH, O_RDONLY, O_TRUNC, O_WRONLY,
+    sys_clock_gettime_monotonic_ns, sys_close, sys_openat, sys_read, sys_renameat, sys_symlinkat,
+    sys_unlinkat, sys_write,
 };
 use crate::thread_manager::GuestThreadStart;
 use crate::win64_api::{
@@ -42,8 +43,13 @@ const INVALID_HANDLE_VALUE: u64 = u64::MAX;
 const TIMER_QUEUE_TAG: u64 = 0x5451_0000_0000_0000;
 const ERROR_FILE_NOT_FOUND: u32 = 2;
 const ERROR_ACCESS_DENIED: u32 = 5;
+const ERROR_FILE_EXISTS: u32 = 80;
 const ERROR_INVALID_PARAMETER: u32 = 87;
 const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+const ERROR_ALREADY_EXISTS: u32 = 183;
+const MOVEFILE_REPLACE_EXISTING: u32 = 0x0000_0001;
+const MOVEFILE_COPY_ALLOWED: u32 = 0x0000_0002;
+const MOVEFILE_DELAY_UNTIL_REBOOT: u32 = 0x0000_0004;
 const MAX_ANSI_PATH_BYTES: usize = 4096;
 
 /// WaitOrTimerCallbackFn - Signature `WAITORTIMERCALLBACK` Win64.
@@ -1019,27 +1025,130 @@ fn ansi_to_wide_nul(ansi: &[u8]) -> SmallVec<[u16; 128]> {
     wide
 }
 
-fn translate_to_host_nul(ansi: &[u8]) -> Option<SmallVec<[u8; 256]>> {
-    let text = core::str::from_utf8(ansi).ok()?;
+fn translate_str_to_host_existing_nul(text: &str) -> SmallVec<[u8; 256]> {
     let host_path = with_runtime(|state| {
-        state.module_loader.filesystem().resolve_existing_path(text)
+        state
+            .module_loader
+            .filesystem()
+            .resolve_existing_path(text)
+            .or_else(|_| state.module_loader.filesystem().resolve_path_for_create(text))
     })
     .and_then(Result::ok);
     let mut nul = SmallVec::<[u8; 256]>::new();
     match host_path {
         Some(resolved) => nul.extend_from_slice(&resolved),
-        None => nul.extend_from_slice(ansi),
+        None => nul.extend_from_slice(text.as_bytes()),
     }
     if nul.last() != Some(&0) {
         nul.push(0);
     }
-    Some(nul)
+    nul
 }
 
-fn win32_err_from_errno(err: crate::syscall::Errno) -> u32 {
+fn translate_str_to_host_dest_nul(text: &str) -> SmallVec<[u8; 256]> {
+    let host_path = with_runtime(|state| {
+        state
+            .module_loader
+            .filesystem()
+            .resolve_path_for_create(text)
+    })
+    .and_then(Result::ok);
+    let mut nul = SmallVec::<[u8; 256]>::new();
+    match host_path {
+        Some(resolved) => nul.extend_from_slice(&resolved),
+        None => nul.extend_from_slice(text.as_bytes()),
+    }
+    if nul.last() != Some(&0) {
+        nul.push(0);
+    }
+    nul
+}
+
+fn translate_to_host_nul(ansi: &[u8]) -> Option<SmallVec<[u8; 256]>> {
+    let text = core::str::from_utf8(ansi).ok()?;
+    Some(translate_str_to_host_existing_nul(text))
+}
+
+fn host_path_exists(path_nul: &[u8]) -> bool {
+    match sys_openat(FileDescriptor::AT_FDCWD, path_nul, O_PATH | O_CLOEXEC, 0) {
+        Ok(fd) => {
+            let _ = sys_close(fd);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+fn copy_host_file(src_nul: &[u8], dst_nul: &[u8]) -> Result<(), Errno> {
+    let src_fd = sys_openat(FileDescriptor::AT_FDCWD, src_nul, O_RDONLY | O_CLOEXEC, 0)?;
+    let dst_fd = match sys_openat(
+        FileDescriptor::AT_FDCWD,
+        dst_nul,
+        O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC,
+        0o644,
+    ) {
+        Ok(fd) => fd,
+        Err(err) => {
+            let _ = sys_close(src_fd);
+            return Err(err);
+        }
+    };
+    let mut buf = [0u8; 8192];
+    let mut result = Ok(());
+    loop {
+        match sys_read(src_fd, &mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                let mut written = 0usize;
+                while written < n {
+                    match sys_write(dst_fd, &buf[written..n]) {
+                        Ok(0) => {
+                            result = Err(Errno(5)); // EIO
+                            break;
+                        }
+                        Ok(w) => written = written.saturating_add(w),
+                        Err(err) => {
+                            result = Err(err);
+                            break;
+                        }
+                    }
+                }
+                if result.is_err() {
+                    break;
+                }
+            }
+            Err(err) => {
+                result = Err(err);
+                break;
+            }
+        }
+    }
+    let _ = sys_close(dst_fd);
+    let _ = sys_close(src_fd);
+    result
+}
+
+fn rename_or_copy_host_file(src_nul: &[u8], dst_nul: &[u8], allow_copy: bool) -> Result<(), Errno> {
+    match sys_renameat(
+        FileDescriptor::AT_FDCWD,
+        src_nul,
+        FileDescriptor::AT_FDCWD,
+        dst_nul,
+    ) {
+        Ok(()) => Ok(()),
+        Err(Errno(18)) if allow_copy => {
+            copy_host_file(src_nul, dst_nul)?;
+            sys_unlinkat(FileDescriptor::AT_FDCWD, src_nul, 0)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn win32_err_from_errno(err: Errno) -> u32 {
     match err.0 {
         2 => ERROR_FILE_NOT_FOUND,
         13 => ERROR_ACCESS_DENIED,
+        17 => ERROR_ALREADY_EXISTS,
         _ => ERROR_INVALID_PARAMETER,
     }
 }
@@ -1743,46 +1852,234 @@ extern "win64" fn k32_delete_file_a(path_ptr: *const u8) -> i32 {
     ret
 }
 
-extern "win64" fn k32_move_file_ex_a(existing_ptr: *const u8, new_ptr: *const u8, _flags: u32) -> i32 {
-    let (Some(src_ansi), Some(dst_ansi)) = (read_ansi_bytes(existing_ptr), read_ansi_bytes(new_ptr))
-    else {
+fn move_utf8_paths(src_utf8: &str, dst_utf8: Option<&str>, flags: u32) -> i32 {
+    if src_utf8.is_empty() {
         set_current_last_error(ERROR_INVALID_PARAMETER);
         return 0;
-    };
-    let (Some(src_nul), Some(dst_nul)) =
-        (translate_to_host_nul(&src_ansi), translate_to_host_nul(&dst_ansi))
-    else {
-        set_current_last_error(ERROR_INVALID_PARAMETER);
-        return 0;
-    };
-    let ret = if dst_nul.len() <= 1 {
-        match sys_unlinkat(FileDescriptor::AT_FDCWD, &src_nul, 0) {
+    }
+    let src_nul = translate_str_to_host_existing_nul(src_utf8);
+    let Some(dst_str) = dst_utf8.filter(|s| !s.is_empty()) else {
+        if (flags & MOVEFILE_DELAY_UNTIL_REBOOT) != 0 {
+            return 1;
+        }
+        return match sys_unlinkat(FileDescriptor::AT_FDCWD, &src_nul, 0) {
             Ok(()) => 1,
             Err(err) => {
                 set_current_last_error(win32_err_from_errno(err));
                 0
             }
-        }
-    } else {
-        match sys_renameat(
-            FileDescriptor::AT_FDCWD,
-            &src_nul,
-            FileDescriptor::AT_FDCWD,
-            &dst_nul,
-        ) {
-            Ok(()) => 1,
-            Err(err) => {
-                set_current_last_error(win32_err_from_errno(err));
-                0
-            }
-        }
+        };
     };
+    let dst_nul = translate_str_to_host_dest_nul(dst_str);
+    if (flags & MOVEFILE_REPLACE_EXISTING) == 0 && host_path_exists(&dst_nul) {
+        set_current_last_error(ERROR_ALREADY_EXISTS);
+        return 0;
+    }
+    let allow_copy = (flags & MOVEFILE_COPY_ALLOWED) != 0;
+    match rename_or_copy_host_file(&src_nul, &dst_nul, allow_copy) {
+        Ok(()) => 1,
+        Err(err) => {
+            set_current_last_error(win32_err_from_errno(err));
+            0
+        }
+    }
+}
+
+extern "win64" fn k32_move_file_ex_a(existing_ptr: *const u8, new_ptr: *const u8, flags: u32) -> i32 {
+    let Some(src_ansi) = read_ansi_bytes(existing_ptr) else {
+        set_current_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    let Ok(src_str) = core::str::from_utf8(&src_ansi) else {
+        set_current_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    let dst_ansi = read_ansi_bytes(new_ptr);
+    let dst_str = dst_ansi.as_deref().and_then(|b| core::str::from_utf8(b).ok());
+    let ret = move_utf8_paths(src_str, dst_str, flags);
     trace_named_call("kernel32.dll", "MoveFileExA", u64::try_from(ret).unwrap_or(0));
     ret
 }
 
 extern "win64" fn k32_move_file_a(existing_ptr: *const u8, new_ptr: *const u8) -> i32 {
-    k32_move_file_ex_a(existing_ptr, new_ptr, 0)
+    k32_move_file_ex_a(existing_ptr, new_ptr, MOVEFILE_COPY_ALLOWED)
+}
+
+/// k32_move_file_ex_w - Memindahkan atau mengganti nama berkas UTF-16 secara atomik.
+///
+/// # Parameters
+/// - `existing_ptr`: Path sumber UTF-16LE null-terminated.
+/// - `new_ptr`: Path tujuan UTF-16LE null-terminated (boleh null bila `MOVEFILE_DELAY_UNTIL_REBOOT`).
+/// - `flags`: Bitmask `MOVEFILE_REPLACE_EXISTING` (`0x1`), `MOVEFILE_COPY_ALLOWED` (`0x2`), dsb.
+///
+/// # Returns
+/// `1` (`TRUE`) bila berhasil, atau `0` (`FALSE`) dengan kode error Win32 di `GetLastError`.
+///
+/// # Context
+/// ABI `extern "win64"` untuk `kernel32.dll!MoveFileExW`.
+pub(crate) extern "win64" fn k32_move_file_ex_w(
+    existing_ptr: *const u16,
+    new_ptr: *const u16,
+    flags: u32,
+) -> i32 {
+    let Some(src_bytes) = read_wide_c_str(existing_ptr) else {
+        set_current_last_error(ERROR_INVALID_PARAMETER);
+        trace_named_call("kernel32.dll", "MoveFileExW", 0);
+        return 0;
+    };
+    let Ok(src_utf8) = core::str::from_utf8(&src_bytes) else {
+        set_current_last_error(ERROR_INVALID_PARAMETER);
+        trace_named_call("kernel32.dll", "MoveFileExW", 0);
+        return 0;
+    };
+    let dst_bytes = read_wide_c_str(new_ptr);
+    let dst_utf8 = dst_bytes
+        .as_deref()
+        .and_then(|b| core::str::from_utf8(b).ok());
+    let ret = move_utf8_paths(src_utf8, dst_utf8, flags);
+    trace_named_call("kernel32.dll", "MoveFileExW", u64::try_from(ret).unwrap_or(0));
+    ret
+}
+
+/// k32_move_file_w - Memindahkan berkas UTF-16 tanpa menimpa tujuan yang sudah ada.
+///
+/// # Parameters
+/// - `existing_ptr`: Path sumber UTF-16LE null-terminated.
+/// - `new_ptr`: Path tujuan UTF-16LE null-terminated.
+///
+/// # Returns
+/// `1` (`TRUE`) bila berhasil, atau `0` (`FALSE`) bila gagal (mis. `ERROR_ALREADY_EXISTS`).
+///
+/// # Context
+/// ABI `extern "win64"` untuk `kernel32.dll!MoveFileW`.
+pub(crate) extern "win64" fn k32_move_file_w(existing_ptr: *const u16, new_ptr: *const u16) -> i32 {
+    k32_move_file_ex_w(existing_ptr, new_ptr, MOVEFILE_COPY_ALLOWED)
+}
+
+/// k32_replace_file_w - Mengganti satu berkas dengan berkas lain secara atomik dengan backup opsional.
+///
+/// # Parameters
+/// - `replaced_ptr`: Path berkas target yang akan diganti.
+/// - `replacement_ptr`: Path berkas baru pengganti.
+/// - `backup_ptr`: Path backup opsional untuk berkas lama (boleh null).
+/// - `_flags`, `_exclude`, `_reserved`: Parameter opsional Win32.
+///
+/// # Returns
+/// `1` (`TRUE`) bila berhasil, atau `0` (`FALSE`) dengan `SetLastError`.
+///
+/// # Context
+/// ABI `extern "win64"` untuk `kernel32.dll!ReplaceFileW`.
+pub(crate) extern "win64" fn k32_replace_file_w(
+    replaced_ptr: *const u16,
+    replacement_ptr: *const u16,
+    backup_ptr: *const u16,
+    _flags: u32,
+    _exclude: u64,
+    _reserved: u64,
+) -> i32 {
+    let (Some(dst_bytes), Some(src_bytes)) =
+        (read_wide_c_str(replaced_ptr), read_wide_c_str(replacement_ptr))
+    else {
+        set_current_last_error(ERROR_INVALID_PARAMETER);
+        trace_named_call("kernel32.dll", "ReplaceFileW", 0);
+        return 0;
+    };
+    let (Ok(dst_utf8), Ok(src_utf8)) = (
+        core::str::from_utf8(&dst_bytes),
+        core::str::from_utf8(&src_bytes),
+    ) else {
+        set_current_last_error(ERROR_INVALID_PARAMETER);
+        trace_named_call("kernel32.dll", "ReplaceFileW", 0);
+        return 0;
+    };
+    if dst_utf8.is_empty() || src_utf8.is_empty() {
+        set_current_last_error(ERROR_INVALID_PARAMETER);
+        trace_named_call("kernel32.dll", "ReplaceFileW", 0);
+        return 0;
+    }
+    let src_nul = translate_str_to_host_existing_nul(src_utf8);
+    let dst_nul = translate_str_to_host_dest_nul(dst_utf8);
+    if !host_path_exists(&src_nul) {
+        set_current_last_error(ERROR_FILE_NOT_FOUND);
+        trace_named_call("kernel32.dll", "ReplaceFileW", 0);
+        return 0;
+    }
+    if let Some(bak_bytes) = read_wide_c_str(backup_ptr)
+        && let Ok(bak_utf8) = core::str::from_utf8(&bak_bytes)
+        && !bak_utf8.is_empty()
+        && host_path_exists(&dst_nul)
+    {
+        let bak_nul = translate_str_to_host_dest_nul(bak_utf8);
+        let _ = rename_or_copy_host_file(&dst_nul, &bak_nul, true);
+    }
+    let ret = match rename_or_copy_host_file(&src_nul, &dst_nul, true) {
+        Ok(()) => 1,
+        Err(err) => {
+            set_current_last_error(win32_err_from_errno(err));
+            0
+        }
+    };
+    trace_named_call("kernel32.dll", "ReplaceFileW", u64::try_from(ret).unwrap_or(0));
+    ret
+}
+
+/// k32_copy_file_w - Menyalin isi berkas UTF-16 dari sumber ke tujuan.
+///
+/// # Parameters
+/// - `existing_ptr`: Path sumber UTF-16LE null-terminated.
+/// - `new_ptr`: Path tujuan UTF-16LE null-terminated.
+/// - `fail_if_exists`: Non-nol untuk gagal dengan `ERROR_FILE_EXISTS` (80) bila tujuan sudah ada.
+///
+/// # Returns
+/// `1` (`TRUE`) bila berhasil, atau `0` (`FALSE`) dengan `SetLastError`.
+///
+/// # Context
+/// ABI `extern "win64"` untuk `kernel32.dll!CopyFileW`.
+pub(crate) extern "win64" fn k32_copy_file_w(
+    existing_ptr: *const u16,
+    new_ptr: *const u16,
+    fail_if_exists: i32,
+) -> i32 {
+    let (Some(src_bytes), Some(dst_bytes)) =
+        (read_wide_c_str(existing_ptr), read_wide_c_str(new_ptr))
+    else {
+        set_current_last_error(ERROR_INVALID_PARAMETER);
+        trace_named_call("kernel32.dll", "CopyFileW", 0);
+        return 0;
+    };
+    let (Ok(src_utf8), Ok(dst_utf8)) = (
+        core::str::from_utf8(&src_bytes),
+        core::str::from_utf8(&dst_bytes),
+    ) else {
+        set_current_last_error(ERROR_INVALID_PARAMETER);
+        trace_named_call("kernel32.dll", "CopyFileW", 0);
+        return 0;
+    };
+    if src_utf8.is_empty() || dst_utf8.is_empty() {
+        set_current_last_error(ERROR_INVALID_PARAMETER);
+        trace_named_call("kernel32.dll", "CopyFileW", 0);
+        return 0;
+    }
+    let src_nul = translate_str_to_host_existing_nul(src_utf8);
+    let dst_nul = translate_str_to_host_dest_nul(dst_utf8);
+    if fail_if_exists != 0 && host_path_exists(&dst_nul) {
+        set_current_last_error(ERROR_FILE_EXISTS);
+        trace_named_call("kernel32.dll", "CopyFileW", 0);
+        return 0;
+    }
+    if src_nul == dst_nul {
+        trace_named_call("kernel32.dll", "CopyFileW", 1);
+        return 1;
+    }
+    let ret = match copy_host_file(&src_nul, &dst_nul) {
+        Ok(()) => 1,
+        Err(err) => {
+            set_current_last_error(win32_err_from_errno(err));
+            0
+        }
+    };
+    trace_named_call("kernel32.dll", "CopyFileW", u64::try_from(ret).unwrap_or(0));
+    ret
 }
 
 extern "win64" fn k32_get_full_path_name_a(
@@ -2844,5 +3141,166 @@ mod tests {
             final_rc, 1,
             "ref_count must be decremented after threadpool callback returns"
         );
+    }
+
+    #[test]
+    fn iocp_move_file_w_ex_replace_and_copy_file_w_work_on_real_files() {
+        use crate::syscall::{O_CLOEXEC, O_CREAT, O_RDONLY, O_RDWR, O_TRUNC, sys_mkdirat, sys_openat, sys_read, sys_write};
+        use crate::thread_context::ThreadContext;
+        use crate::win64_api::win64_get_last_error;
+
+        struct MoveTestGsGuard(ThreadContext);
+        impl Drop for MoveTestGsGuard {
+            fn drop(&mut self) {
+                self.0.clear_host_context_ptr();
+                self.0.reset_gs();
+            }
+        }
+        let Ok(ctx) = ThreadContext::allocate(0x1_4000_0000, 0x7FFF_1000, 0x7FFF_0000) else {
+            panic!("failed to allocate ThreadContext");
+        };
+        let mut gs_guard = MoveTestGsGuard(ctx);
+        let self_ptr = core::ptr::from_mut(&mut gs_guard.0);
+        gs_guard.0.set_host_context_ptr(self_ptr);
+        assert_eq!(gs_guard.0.install_gs(), Ok(()));
+
+        let Some(move_w_va) =
+            crate::kernel32_wave3a::resolve_kernel32_wave3a_symbol("MoveFileW")
+        else {
+            panic!("MoveFileW must resolve");
+        };
+        let Some(move_ex_va) =
+            crate::kernel32_wave3a::resolve_kernel32_wave3a_symbol("MoveFileExW")
+        else {
+            panic!("MoveFileExW must resolve");
+        };
+        let Some(replace_va) =
+            crate::kernel32_wave3a::resolve_kernel32_wave3a_symbol("ReplaceFileW")
+        else {
+            panic!("ReplaceFileW must resolve");
+        };
+        let Some(copy_va) =
+            crate::kernel32_wave3a::resolve_kernel32_wave3a_symbol("CopyFileW")
+        else {
+            panic!("CopyFileW must resolve");
+        };
+
+        // SAFETY: Keempat alamat berasal dari resolver `kernel32.dll` ber-ABI `extern "win64"`.
+        let (move_w, move_ex_w, replace_w, copy_w) = unsafe {
+            (
+                core::mem::transmute::<*const (), extern "win64" fn(*const u16, *const u16) -> i32>(
+                    core::ptr::with_exposed_provenance::<()>(
+                        usize::try_from(move_w_va.as_u64()).unwrap_or(0),
+                    ),
+                ),
+                core::mem::transmute::<
+                    *const (),
+                    extern "win64" fn(*const u16, *const u16, u32) -> i32,
+                >(core::ptr::with_exposed_provenance::<()>(
+                    usize::try_from(move_ex_va.as_u64()).unwrap_or(0),
+                )),
+                core::mem::transmute::<
+                    *const (),
+                    extern "win64" fn(*const u16, *const u16, *const u16, u32, u64, u64) -> i32,
+                >(core::ptr::with_exposed_provenance::<()>(
+                    usize::try_from(replace_va.as_u64()).unwrap_or(0),
+                )),
+                core::mem::transmute::<
+                    *const (),
+                    extern "win64" fn(*const u16, *const u16, i32) -> i32,
+                >(core::ptr::with_exposed_provenance::<()>(
+                    usize::try_from(copy_va.as_u64()).unwrap_or(0),
+                )),
+            )
+        };
+
+        let pid = crate::syscall::sys_getpid();
+        let dir = alloc::format!("/tmp/win64_movefile_test_{pid}");
+        let mut dir_nul = dir.as_bytes().to_vec();
+        dir_nul.push(0);
+        let _ = sys_mkdirat(FileDescriptor::AT_FDCWD, &dir_nul, 0o755);
+
+        let write_all = |path: &str, data: &[u8]| {
+            let mut nul = path.as_bytes().to_vec();
+            nul.push(0);
+            let Ok(fd) = sys_openat(
+                FileDescriptor::AT_FDCWD,
+                &nul,
+                O_CREAT | O_RDWR | O_TRUNC | O_CLOEXEC,
+                0o644,
+            ) else {
+                panic!("failed to create test file {path}");
+            };
+            assert_eq!(sys_write(fd, data).ok(), Some(data.len()));
+            let _ = sys_close(fd);
+        };
+        let read_all = |path: &str| -> Vec<u8> {
+            let mut nul = path.as_bytes().to_vec();
+            nul.push(0);
+            let Ok(fd) = sys_openat(FileDescriptor::AT_FDCWD, &nul, O_RDONLY | O_CLOEXEC, 0) else {
+                panic!("failed to open test file {path}");
+            };
+            let mut buf = alloc::vec![0u8; 64];
+            let n = sys_read(fd, &mut buf).unwrap_or(0);
+            let _ = sys_close(fd);
+            buf.truncate(n);
+            buf
+        };
+        let to_w = |path: &str| {
+            let mut w = utf8_to_utf16le(path);
+            w.push(0);
+            w
+        };
+
+        let p_a = alloc::format!("{dir}/a.tmp");
+        let p_b = alloc::format!("{dir}/b.cache");
+        let p_c = alloc::format!("{dir}/c.tmp");
+        let p_bak = alloc::format!("{dir}/b.bak");
+        let p_copy = alloc::format!("{dir}/b.copy");
+        write_all(&p_a, b"first");
+        write_all(&p_c, b"second");
+
+        // 1. MoveFileW a.tmp -> b.cache
+        assert_eq!(move_w(to_w(&p_a).as_ptr(), to_w(&p_b).as_ptr()), 1, "MoveFileW must succeed");
+        assert_eq!(read_all(&p_b), b"first");
+
+        // 2. MoveFileExW without MOVEFILE_REPLACE_EXISTING must fail with ERROR_ALREADY_EXISTS (183)
+        assert_eq!(move_ex_w(to_w(&p_c).as_ptr(), to_w(&p_b).as_ptr(), 0), 0);
+        assert_eq!(win64_get_last_error(), 183);
+
+        // 3. MoveFileExW with MOVEFILE_REPLACE_EXISTING (0x1) overwrites b.cache
+        assert_eq!(move_ex_w(to_w(&p_c).as_ptr(), to_w(&p_b).as_ptr(), 0x1), 1);
+        assert_eq!(read_all(&p_b), b"second");
+
+        // 4. CopyFileW fail_if_exists=1 fails with ERROR_FILE_EXISTS (80); fail_if_exists=0 copies
+        assert_eq!(copy_w(to_w(&p_b).as_ptr(), to_w(&p_b).as_ptr(), 1), 0);
+        assert_eq!(win64_get_last_error(), 80);
+        assert_eq!(copy_w(to_w(&p_b).as_ptr(), to_w(&p_copy).as_ptr(), 0), 1);
+        assert_eq!(read_all(&p_copy), b"second");
+
+        // 5. ReplaceFileW moves old target -> backup and replacement -> target
+        write_all(&p_a, b"third");
+        assert_eq!(
+            replace_w(
+                to_w(&p_b).as_ptr(),
+                to_w(&p_a).as_ptr(),
+                to_w(&p_bak).as_ptr(),
+                0,
+                0,
+                0,
+            ),
+            1
+        );
+        assert_eq!(read_all(&p_b), b"third");
+        assert_eq!(read_all(&p_bak), b"second");
+
+        // Cleanup
+        for p in [&p_a, &p_b, &p_c, &p_bak, &p_copy] {
+            let mut nul = p.as_bytes().to_vec();
+            nul.push(0);
+            let _ = sys_unlinkat(FileDescriptor::AT_FDCWD, &nul, 0);
+        }
+        let _ = sys_unlinkat(FileDescriptor::AT_FDCWD, &dir_nul, 0x200);
+        drop(gs_guard);
     }
 }

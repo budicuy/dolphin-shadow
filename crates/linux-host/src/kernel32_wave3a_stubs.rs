@@ -591,7 +591,6 @@ define_traced_stub!(stub_close_threadpool_cleanup_group_members, "kernel32.dll",
 define_traced_stub!(stub_close_threadpool_io, "kernel32.dll", "CloseThreadpoolIo", StubReturnKind::Zero);
 define_traced_stub!(stub_convert_fiber_to_thread, "kernel32.dll", "ConvertFiberToThread", StubReturnKind::Win32Error(120));
 define_traced_stub!(stub_convert_thread_to_fiber, "kernel32.dll", "ConvertThreadToFiber", StubReturnKind::Win32Error(120));
-define_traced_stub!(stub_copy_file_w, "kernel32.dll", "CopyFileW", StubReturnKind::Win32Error(120));
 define_traced_stub!(stub_create_fiber, "kernel32.dll", "CreateFiber", StubReturnKind::Win32Error(120));
 define_traced_stub!(stub_create_threadpool_io, "kernel32.dll", "CreateThreadpoolIo", StubReturnKind::Win32Error(120));
 define_traced_stub!(stub_create_waitable_timer_a, "kernel32.dll", "CreateWaitableTimerA", StubReturnKind::Win32Error(120));
@@ -666,8 +665,6 @@ define_traced_stub!(stub_k32_query_working_set, "kernel32.dll", "K32QueryWorking
 define_traced_stub!(stub_load_resource, "kernel32.dll", "LoadResource", StubReturnKind::Win32Error(120));
 define_traced_stub!(stub_lock_resource, "kernel32.dll", "LockResource", StubReturnKind::Win32Error(120));
 define_traced_stub!(stub_module32_next_w, "kernel32.dll", "Module32NextW", StubReturnKind::Win32Error(120));
-define_traced_stub!(stub_move_file_ex_w, "kernel32.dll", "MoveFileExW", StubReturnKind::Win32Error(120));
-define_traced_stub!(stub_move_file_w, "kernel32.dll", "MoveFileW", StubReturnKind::Win32Error(120));
 define_traced_stub!(stub_open_event_a, "kernel32.dll", "OpenEventA", StubReturnKind::Win32Error(120));
 define_traced_stub!(stub_open_event_w, "kernel32.dll", "OpenEventW", StubReturnKind::Win32Error(120));
 define_traced_stub!(stub_open_file_by_id, "kernel32.dll", "OpenFileById", StubReturnKind::Win32Error(120));
@@ -678,7 +675,6 @@ define_traced_stub!(stub_read_console_input_a, "kernel32.dll", "ReadConsoleInput
 define_traced_stub!(stub_read_console_input_w, "kernel32.dll", "ReadConsoleInputW", StubReturnKind::Win32Error(120));
 define_traced_stub!(stub_read_console_w, "kernel32.dll", "ReadConsoleW", StubReturnKind::Win32Error(120));
 define_traced_stub!(stub_read_process_memory, "kernel32.dll", "ReadProcessMemory", StubReturnKind::Win32Error(120));
-define_traced_stub!(stub_replace_file_w, "kernel32.dll", "ReplaceFileW", StubReturnKind::Win32Error(120));
 define_traced_stub!(stub_rtl_add_function_table, "kernel32.dll", "RtlAddFunctionTable", StubReturnKind::Win32Error(120));
 define_traced_stub!(stub_rtl_capture_stack_back_trace, "kernel32.dll", "RtlCaptureStackBackTrace", StubReturnKind::Win32Error(120));
 define_traced_stub!(stub_rtl_unwind, "kernel32.dll", "RtlUnwind", StubReturnKind::Win32Error(120));
@@ -712,7 +708,7 @@ pub fn resolve_kernel32_wave3a_stub(name: &str) -> Option<VirtualAddress> {
         "CloseThreadpoolWork" => (crate::iocp_threadpool_api::k32_close_threadpool_work as *const ()).addr(),
         "ConvertFiberToThread" => (stub_convert_fiber_to_thread as *const ()).addr(),
         "ConvertThreadToFiber" => (stub_convert_thread_to_fiber as *const ()).addr(),
-        "CopyFileW" => (stub_copy_file_w as *const ()).addr(),
+        "CopyFileW" => (crate::iocp_threadpool_api::k32_copy_file_w as *const ()).addr(),
         "CreateFiber" => (stub_create_fiber as *const ()).addr(),
         "CreateThreadpool" => (k32_create_threadpool as *const ()).addr(),
         "CreateThreadpoolCleanupGroup" => (k32_create_threadpool_cleanup_group as *const ()).addr(),
@@ -762,8 +758,8 @@ pub fn resolve_kernel32_wave3a_stub(name: &str) -> Option<VirtualAddress> {
         "LoadResource" => (stub_load_resource as *const ()).addr(),
         "LockResource" => (stub_lock_resource as *const ()).addr(),
         "Module32NextW" => (stub_module32_next_w as *const ()).addr(),
-        "MoveFileExW" => (stub_move_file_ex_w as *const ()).addr(),
-        "MoveFileW" => (stub_move_file_w as *const ()).addr(),
+        "MoveFileExW" => (crate::iocp_threadpool_api::k32_move_file_ex_w as *const ()).addr(),
+        "MoveFileW" => (crate::iocp_threadpool_api::k32_move_file_w as *const ()).addr(),
         "OpenEventA" => (stub_open_event_a as *const ()).addr(),
         "OpenEventW" => (stub_open_event_w as *const ()).addr(),
         "OpenFileById" => (stub_open_file_by_id as *const ()).addr(),
@@ -778,7 +774,7 @@ pub fn resolve_kernel32_wave3a_stub(name: &str) -> Option<VirtualAddress> {
         "ReadConsoleW" => (stub_read_console_w as *const ()).addr(),
         "ReadProcessMemory" => (stub_read_process_memory as *const ()).addr(),
         "RegisterWaitForSingleObject" => (crate::iocp_threadpool_api::k32_register_wait_for_single_object as *const ()).addr(),
-        "ReplaceFileW" => (stub_replace_file_w as *const ()).addr(),
+        "ReplaceFileW" => (crate::iocp_threadpool_api::k32_replace_file_w as *const ()).addr(),
         "RtlAddFunctionTable" => (stub_rtl_add_function_table as *const ()).addr(),
         "RtlCaptureStackBackTrace" => (stub_rtl_capture_stack_back_trace as *const ()).addr(),
         "RtlUnwind" => (stub_rtl_unwind as *const ()).addr(),
