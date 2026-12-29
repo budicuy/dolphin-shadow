@@ -1078,8 +1078,41 @@ extern "win64" fn win64_exit_process(exit_code: u32) -> ! {
         let mut msg = SmallVec::<[u8; 96]>::new();
         let _ = core::fmt::Write::write_fmt(
             &mut StackFmtBuf(&mut msg),
-            format_args!("[EXIT] ExitProcess(0x{exit_code:x})\n"),
+            format_args!("[EXIT] ExitProcess(0x{exit_code:x})"),
         );
+        let mut sp: u64 = 0;
+        // SAFETY: Membaca register `rsp` hanya untuk diagnostik caller saat `--trace-loader` aktif.
+        unsafe {
+            core::arch::asm!("mov {}, rsp", out(reg) sp, options(nomem, nostack, preserves_flags));
+        }
+        let mut loc_buf = [0u8; 96];
+        let mut found = 0usize;
+        for slot in 0..64usize {
+            let Some(addr) = sp.checked_add(u64::try_from(slot * 8).unwrap_or(0)) else {
+                break;
+            };
+            let Ok(ptr_usize) = usize::try_from(addr) else {
+                break;
+            };
+            let ptr = core::ptr::with_exposed_provenance::<u64>(ptr_usize);
+            // SAFETY: Membaca slot stack aktif di atas `rsp` thread ini untuk pencetakan backtrace.
+            let candidate = unsafe { ptr.read_unaligned() };
+            let n = crate::crash_handler::format_fault_location(candidate, &mut loc_buf);
+            if n > 0
+                && !loc_buf[..n].starts_with(b"unknown")
+                && let Ok(loc) = core::str::from_utf8(&loc_buf[..n])
+            {
+                let _ = core::fmt::Write::write_fmt(
+                    &mut StackFmtBuf(&mut msg),
+                    format_args!(" <- {loc}"),
+                );
+                found += 1;
+                if found >= 4 {
+                    break;
+                }
+            }
+        }
+        msg.push(b'\n');
         let _ = sys_write(FileDescriptor::from_raw(2), &msg);
     }
     crate::dxvk_support_api::set_process_shutdown_in_progress(true);
