@@ -2749,6 +2749,16 @@ extern "win64" fn user32_get_active_window() -> u64 {
         g.registry.foreground_window().map(|h| h.0).unwrap_or(0)
     }
 }
+extern "win64" fn user32_set_active_window(hwnd: u64) -> u64 {
+    let mut g = state_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let prev = if g.active_hwnd != 0 {
+        g.active_hwnd
+    } else {
+        g.registry.foreground_window().map(|h| h.0).unwrap_or(0)
+    };
+    g.active_hwnd = hwnd;
+    prev
+}
 extern "win64" fn user32_get_focus() -> u64 {
     let g = state_lock().lock().unwrap_or_else(|e| e.into_inner());
     pick_primary_hwnd(&g)
@@ -3764,6 +3774,7 @@ fn resolve_user32_wave3b(name: &str) -> Option<usize> {
         "SendMessageTimeoutA" | "SendMessageTimeoutW" => {
             (user32_send_message_timeout_w as *const ()).addr()
         }
+        "SetActiveWindow" => (user32_set_active_window as *const ()).addr(),
         "SetCapture" => (user32_set_capture as *const ()).addr(),
         "SetClipboardData" => (u32_stub_set_cb_data as *const ()).addr(),
         "SetCursorPos" => (user32_set_cursor_pos as *const ()).addr(),
@@ -5452,5 +5463,24 @@ mod tests {
             let _ = user32_destroy_window(hwnd);
         });
         handle.join().expect("timer test thread panicked");
+    }
+
+    #[test]
+    fn user32_set_active_window_updates_active_hwnd_and_returns_previous() {
+        let Some(va) = resolve_user32_symbol(SymbolLookup::Name("SetActiveWindow")) else {
+            panic!("user32.dll!SetActiveWindow must resolve");
+        };
+        let ptr = core::ptr::with_exposed_provenance::<()>(
+            usize::try_from(va.as_u64()).unwrap_or(0),
+        );
+        // SAFETY: `va` berasal dari resolver `user32.dll!SetActiveWindow` ber-ABI `extern "win64"`.
+        let set_active: extern "win64" fn(u64) -> u64 = unsafe { core::mem::transmute(ptr) };
+
+        let _prev0 = set_active(0x10010);
+        assert_eq!(user32_get_active_window(), 0x10010);
+        let prev1 = set_active(0x10020);
+        assert_eq!(prev1, 0x10010);
+        assert_eq!(user32_get_active_window(), 0x10020);
+        let _ = set_active(0);
     }
 }
