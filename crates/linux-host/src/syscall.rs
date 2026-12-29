@@ -154,6 +154,8 @@ const SYS_MMAP: usize = 9;
 const SYS_MPROTECT: usize = 10;
 const SYS_MUNMAP: usize = 11;
 const SYS_IOCTL: usize = 16;
+const SYS_PREAD64: usize = 17;
+const SYS_PWRITE64: usize = 18;
 const SYS_DUP: usize = 32;
 const SYS_RT_SIGACTION: usize = 13;
 const SYS_SCHED_YIELD: usize = 24;
@@ -529,6 +531,64 @@ pub fn sys_write(fd: FileDescriptor, buf: &[u8]) -> Result<usize, Errno> {
             usize::from_ne_bytes(i64::from(fd.as_raw()).to_ne_bytes()),
             buf.as_ptr().addr(),
             buf.len(),
+        )
+    };
+    decode_result(raw)
+}
+
+/// sys_pread64 - Membaca byte dari `fd` pada `offset` tanpa mengubah posisi cursor berkas.
+///
+/// # Parameters
+/// - `fd`: File descriptor sumber.
+/// - `buf`: Buffer tujuan writable.
+/// - `offset`: Offset absolut non-negatif dalam byte.
+///
+/// # Returns
+/// Jumlah byte yang berhasil dibaca.
+///
+/// # Errors
+/// Mengembalikan `Errno` bila syscall gagal.
+///
+/// # Context
+/// Syscall Linux x86-64 `pread64` (`SYS_PREAD64 = 17`).
+pub fn sys_pread64(fd: FileDescriptor, buf: &mut [u8], offset: i64) -> Result<usize, Errno> {
+    // SAFETY: `buf.as_mut_ptr()` valid dan writable sepanjang `buf.len()` byte.
+    let raw = unsafe {
+        syscall4(
+            SYS_PREAD64,
+            usize::from_ne_bytes(i64::from(fd.as_raw()).to_ne_bytes()),
+            buf.as_mut_ptr().addr(),
+            buf.len(),
+            usize::from_ne_bytes(offset.to_ne_bytes()),
+        )
+    };
+    decode_result(raw)
+}
+
+/// sys_pwrite64 - Menulis byte ke `fd` pada `offset` tanpa mengubah posisi cursor berkas.
+///
+/// # Parameters
+/// - `fd`: File descriptor tujuan.
+/// - `buf`: Data sumber yang akan ditulis.
+/// - `offset`: Offset absolut non-negatif dalam byte.
+///
+/// # Returns
+/// Jumlah byte yang berhasil ditulis.
+///
+/// # Errors
+/// Mengembalikan `Errno` bila syscall gagal.
+///
+/// # Context
+/// Syscall Linux x86-64 `pwrite64` (`SYS_PWRITE64 = 18`).
+pub fn sys_pwrite64(fd: FileDescriptor, buf: &[u8], offset: i64) -> Result<usize, Errno> {
+    // SAFETY: `buf.as_ptr()` valid dan readable sepanjang `buf.len()` byte.
+    let raw = unsafe {
+        syscall4(
+            SYS_PWRITE64,
+            usize::from_ne_bytes(i64::from(fd.as_raw()).to_ne_bytes()),
+            buf.as_ptr().addr(),
+            buf.len(),
+            usize::from_ne_bytes(offset.to_ne_bytes()),
         )
     };
     decode_result(raw)
@@ -2007,5 +2067,29 @@ mod tests {
             Err(err) => panic!("expected realtime clock read: {err:?}"),
         };
         assert!(now > 1_700_000_000_000_000_000i128);
+    }
+
+    #[test]
+    fn syscall_pread64_and_pwrite64_read_write_at_offset_without_moving_cursor() {
+        let path = b"/tmp/win64_m5_pread_pwrite_test.bin\0";
+        let _ = sys_unlinkat(FileDescriptor::AT_FDCWD, path, 0);
+        let Ok(fd) = sys_openat(
+            FileDescriptor::AT_FDCWD,
+            path,
+            O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC,
+            0o600,
+        ) else {
+            panic!("openat temp file failed");
+        };
+        assert_eq!(sys_write(fd, b"abcdef"), Ok(6));
+        assert_eq!(sys_lseek(fd, 1, SEEK_SET), Ok(1));
+        assert_eq!(sys_pwrite64(fd, b"XY", 2), Ok(2));
+        let mut out = [0u8; 6];
+        assert_eq!(sys_pread64(fd, &mut out, 0), Ok(6));
+        assert_eq!(&out, b"abXYef");
+        // Cursor file wajib tetap berada di posisi 1.
+        assert_eq!(sys_lseek(fd, 0, SEEK_CUR), Ok(1));
+        let _ = sys_close(fd);
+        let _ = sys_unlinkat(FileDescriptor::AT_FDCWD, path, 0);
     }
 }

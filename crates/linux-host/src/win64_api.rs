@@ -392,10 +392,13 @@ impl RuntimeState {
                 let cb = self.thread_manager.get(thread_obj_id);
                 (1, cb)
             }
-            HandleEntry::File(raw_fd) => match sys_close(FileDescriptor::from_raw(raw_fd.0)) {
-                Ok(()) => (1, None),
-                Err(_) => (0, None),
-            },
+            HandleEntry::File(raw_fd) => {
+                crate::iocp_threadpool_api::clear_iocp_assoc(handle.0);
+                match sys_close(FileDescriptor::from_raw(raw_fd.0)) {
+                    Ok(()) => (1, None),
+                    Err(_) => (0, None),
+                }
+            }
             HandleEntry::ChildProcess(proc_id) => {
                 self.process_manager.release_handle(proc_id, &mut self.ntsync);
                 (1, None)
@@ -865,12 +868,83 @@ fn win32_protect_to_linux(protect: u32) -> i32 {
 }
 
 fn parse_win32_access(desired_access: u32) -> FileAccessMode {
-    let read = (desired_access & GENERIC_READ) != 0;
-    let write = (desired_access & GENERIC_WRITE) != 0;
+    const GENERIC_ALL: u32 = 0x1000_0000;
+    const FILE_READ_DATA: u32 = 0x0000_0001;
+    const FILE_WRITE_DATA: u32 = 0x0000_0002;
+    const FILE_APPEND_DATA: u32 = 0x0000_0004;
+    if (desired_access & GENERIC_ALL) != 0 {
+        return FileAccessMode::ReadWrite;
+    }
+    let read = (desired_access & (GENERIC_READ | FILE_READ_DATA)) != 0;
+    let write = (desired_access & (GENERIC_WRITE | FILE_WRITE_DATA | FILE_APPEND_DATA)) != 0;
     match (read, write) {
         (true, true) => FileAccessMode::ReadWrite,
         (false, true) => FileAccessMode::WriteOnly,
         _ => FileAccessMode::ReadOnly,
+    }
+}
+
+/// OverlappedLayout - Layout ABI `OVERLAPPED` Windows x64 (32 byte fixed-width).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OverlappedLayout {
+    /// Status penyelesaian I/O (`0` = `STATUS_SUCCESS`, `+0x00`).
+    pub internal: u64,
+    /// Jumlah byte ditransfer (`+0x08`).
+    pub internal_high: u64,
+    /// 32-bit bawah offset berkas (`+0x10`).
+    pub offset_low: u32,
+    /// 32-bit atas offset berkas (`+0x14`).
+    pub offset_high: u32,
+    /// Handle event opsional (`+0x18`; bit 0 = lewati notifikasi IOCP).
+    pub h_event: u64,
+}
+
+const _: () = assert!(core::mem::size_of::<OverlappedLayout>() == 32);
+const _: () = assert!(core::mem::offset_of!(OverlappedLayout, internal_high) == 0x08);
+const _: () = assert!(core::mem::offset_of!(OverlappedLayout, offset_low) == 0x10);
+const _: () = assert!(core::mem::offset_of!(OverlappedLayout, h_event) == 0x18);
+
+fn pwrite64_all(fd: FileDescriptor, data: &[u8], base_offset: i64) -> Result<usize, ()> {
+    let mut written = 0usize;
+    while written < data.len() {
+        let Some(off) = i64::try_from(written).ok().and_then(|d| base_offset.checked_add(d)) else {
+            return Err(());
+        };
+        let Some(tail) = data.get(written..) else {
+            return Err(());
+        };
+        match crate::syscall::sys_pwrite64(fd, tail, off) {
+            Ok(0) => return Err(()),
+            Ok(n) => {
+                written = written.checked_add(n).ok_or(())?;
+            }
+            Err(crate::syscall::Errno::EINTR) => {}
+            Err(_) => return Err(()),
+        }
+    }
+    Ok(written)
+}
+
+fn complete_overlapped_io(
+    handle: u64,
+    overlapped: *mut OverlappedLayout,
+    transferred: u32,
+) {
+    // SAFETY: Pemanggil menjamin `overlapped` non-null dan menunjuk `OVERLAPPED` 32 byte writable.
+    let h_event = unsafe {
+        (*overlapped).internal = 0;
+        (*overlapped).internal_high = u64::from(transferred);
+        (*overlapped).h_event
+    };
+    let clean_event = h_event & !1u64;
+    if clean_event != 0 {
+        let _ = win64_set_event(clean_event);
+    }
+    // Bit 0 pada `hEvent` menandakan penekanan notifikasi IOCP sesuai spesifikasi Win32.
+    if (h_event & 1u64) == 0 {
+        let ov_addr = u64::try_from(overlapped.addr()).unwrap_or(0);
+        crate::iocp_threadpool_api::notify_iocp_for_overlapped_io(handle, transferred, ov_addr);
     }
 }
 
@@ -965,7 +1039,7 @@ extern "win64" fn win64_write_file(
     buffer: *const u8,
     bytes_to_write: u32,
     bytes_written: *mut u32,
-    _overlapped: *mut u8,
+    overlapped: *mut u8,
 ) -> i32 {
     if buffer.is_null() && bytes_to_write > 0 {
         set_current_last_error(Win32Error::ERROR_INVALID_PARAMETER.0);
@@ -984,14 +1058,28 @@ extern "win64" fn win64_write_file(
         // SAFETY: Pemanggil Win64 menjamin `buffer` valid sepanjang `bytes_to_write` byte.
         unsafe { core::slice::from_raw_parts(buffer, len) }
     };
-    // Lock sudah dilepas sebelum syscall blocking `write_all`.
-    let ok = match write_all(fd, slice) {
+    // Lock sudah dilepas sebelum syscall blocking `pwrite64_all`/`write_all`.
+    let write_res = if !overlapped.is_null() {
+        let ov = overlapped.cast::<OverlappedLayout>();
+        // SAFETY: `overlapped` non-null dan menunjuk `OVERLAPPED` 32 byte valid.
+        let (off_lo, off_hi) = unsafe { ((*ov).offset_low, (*ov).offset_high) };
+        let offset_u64 = (u64::from(off_hi) << 32) | u64::from(off_lo);
+        match i64::try_from(offset_u64) {
+            Ok(off_i64) => pwrite64_all(fd, slice, off_i64),
+            Err(_) => Err(()),
+        }
+    } else {
+        write_all(fd, slice)
+    };
+    let ok = match write_res {
         Ok(written) => {
+            let written_u32 = u32::try_from(written).unwrap_or(bytes_to_write);
             if !bytes_written.is_null() {
                 // SAFETY: Pemanggil Win64 menjamin `bytes_written` writable bila non-null.
-                unsafe {
-                    bytes_written.write(u32::try_from(written).unwrap_or(bytes_to_write));
-                }
+                unsafe { bytes_written.write(written_u32) };
+            }
+            if !overlapped.is_null() {
+                complete_overlapped_io(handle, overlapped.cast::<OverlappedLayout>(), written_u32);
             }
             1
         }
@@ -2258,7 +2346,7 @@ extern "win64" fn win64_fls_alloc(callback: FlsCallbackFn) -> u32 {
     index
 }
 
-extern "win64" fn win64_fls_get_value(index: u32) -> *mut u8 {
+pub(crate) extern "win64" fn win64_fls_get_value(index: u32) -> *mut u8 {
     let meta = with_runtime(|state| state.fls_table.get_allocated(index)).flatten();
     let ptr = match meta {
         Some((slot_gen, _)) => with_current_thread(|ctx| match ctx.fls_get_value_gen(index, slot_gen) {
@@ -2614,7 +2702,7 @@ extern "win64" fn win64_read_file(
     buffer: *mut u8,
     bytes_to_read: u32,
     bytes_read: *mut u32,
-    _overlapped: *mut u8,
+    overlapped: *mut u8,
 ) -> i32 {
     if buffer.is_null() && bytes_to_read > 0 {
         set_current_last_error(Win32Error::ERROR_INVALID_PARAMETER.0);
@@ -2633,16 +2721,32 @@ extern "win64" fn win64_read_file(
         // SAFETY: Pemanggil Win64 menjamin `buffer` writable sepanjang `len` byte.
         unsafe { core::slice::from_raw_parts_mut(buffer, len) }
     };
-    // Lock sudah dilepas sebelum syscall blocking `sys_read`.
-    let ok = match sys_read(fd, slice) {
+    // Lock sudah dilepas sebelum syscall blocking `sys_pread64`/`sys_read`.
+    let read_res = if !overlapped.is_null() {
+        let ov = overlapped.cast::<OverlappedLayout>();
+        // SAFETY: `overlapped` non-null dan menunjuk `OVERLAPPED` 32 byte valid.
+        let (off_lo, off_hi) = unsafe { ((*ov).offset_low, (*ov).offset_high) };
+        let offset_u64 = (u64::from(off_hi) << 32) | u64::from(off_lo);
+        match i64::try_from(offset_u64) {
+            Ok(off_i64) => crate::syscall::sys_pread64(fd, slice, off_i64).map_err(|_| ()),
+            Err(_) => Err(()),
+        }
+    } else {
+        sys_read(fd, slice).map_err(|_| ())
+    };
+    let ok = match read_res {
         Ok(read_count) => {
+            let count_u32 = u32::try_from(read_count).unwrap_or(0);
             if !bytes_read.is_null() {
                 // SAFETY: Pemanggil Win64 menjamin `bytes_read` writable bila non-null.
-                unsafe { bytes_read.write(u32::try_from(read_count).unwrap_or(0)) };
+                unsafe { bytes_read.write(count_u32) };
+            }
+            if !overlapped.is_null() {
+                complete_overlapped_io(handle, overlapped.cast::<OverlappedLayout>(), count_u32);
             }
             1
         }
-        Err(_) => 0,
+        Err(()) => 0,
     };
     trace_named_call("kernel32.dll", "ReadFile", u64::try_from(ok).unwrap_or(0));
     ok
@@ -4711,7 +4815,7 @@ extern "win64" fn win64_get_system_info(out: *mut SystemInfoLayout) {
     trace_named_call("kernel32.dll", "GetSystemInfo", 0);
 }
 
-extern "win64" fn win64_get_system_time_as_file_time(out: *mut FileTimeLayout) {
+pub(crate) extern "win64" fn win64_get_system_time_as_file_time(out: *mut FileTimeLayout) {
     if out.is_null() {
         return;
     }

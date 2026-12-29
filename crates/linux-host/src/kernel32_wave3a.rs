@@ -1039,6 +1039,15 @@ extern "win64" fn k32_get_disk_free_space_ex_w(
     1
 }
 
+extern "win64" fn k32_get_disk_free_space_ex_a(
+    _dir: *const u8,
+    avail: *mut u64,
+    total: *mut u64,
+    free: *mut u64,
+) -> i32 {
+    k32_get_disk_free_space_ex_w(core::ptr::null(), avail, total, free)
+}
+
 fn fill_find_data_w(dst: *mut Win32FindDataWLayout, entry: &crate::filesystem::DirectoryEntryInfo) {
     let ft = unix_sec_to_filetime(entry.mtime_sec);
     let mut data = Win32FindDataWLayout {
@@ -1507,11 +1516,14 @@ extern "win64" fn k32_create_file_mapping_a(
 
 pub(crate) extern "win64" fn k32_map_view_of_file(
     mapping_handle: u64,
-    _access: u32,
+    desired_access: u32,
     offset_high: u32,
     offset_low: u32,
     bytes_to_map: u64,
 ) -> *mut u8 {
+    const FILE_MAP_COPY: u32 = 0x0001;
+    const FILE_MAP_WRITE: u32 = 0x0002;
+    const FILE_MAP_ALL_ACCESS: u32 = 0x000F_001F;
     let map_id = with_active_runtime(|state| match state.handles.get(Handle(mapping_handle)) {
         Some(windows_runtime::handle_table::HandleEntry::FileMapping(mid)) => Some(mid.0),
         _ => None,
@@ -1527,22 +1539,32 @@ pub(crate) extern "win64" fn k32_map_view_of_file(
         };
         (rec.fd, rec.size)
     };
-    let off = i64::from_ne_bytes(((u64::from(offset_high) << 32) | u64::from(offset_low)).to_ne_bytes());
+    let offset_u64 = (u64::from(offset_high) << 32) | u64::from(offset_low);
+    let off = i64::from_ne_bytes(offset_u64.to_ne_bytes());
+    let off_usize = usize::try_from(offset_u64).unwrap_or(0);
+    let default_len = total_size.saturating_sub(off_usize);
     let req_len = if bytes_to_map == 0 {
-        total_size
+        default_len
     } else {
-        usize::try_from(bytes_to_map).unwrap_or(total_size)
+        usize::try_from(bytes_to_map).unwrap_or(default_len)
     };
     let page_len = ((req_len.max(1) + 4095) & !4095).max(4096);
     let Some(nz) = core::num::NonZeroUsize::new(page_len) else {
         return core::ptr::null_mut();
     };
-    let flags = if fd_opt.is_some() {
-        MAP_SHARED
+    let is_copy = (desired_access & FILE_MAP_COPY) != 0;
+    let is_write = (desired_access & FILE_MAP_WRITE) != 0 || desired_access == FILE_MAP_ALL_ACCESS;
+    let prot = if is_copy || is_write || fd_opt.is_none() {
+        PROT_READ | PROT_WRITE
     } else {
-        MAP_PRIVATE | MAP_ANONYMOUS
+        PROT_READ
     };
-    let Ok(ptr) = sys_mmap(None, nz, PROT_READ | PROT_WRITE, flags, fd_opt, off) else {
+    let flags = match (fd_opt.is_some(), is_copy) {
+        (true, true) => MAP_PRIVATE,
+        (true, false) => MAP_SHARED,
+        (false, _) => MAP_PRIVATE | MAP_ANONYMOUS,
+    };
+    let Ok(ptr) = sys_mmap(None, nz, prot, flags, fd_opt, off) else {
         return core::ptr::null_mut();
     };
     MAPPED_VIEWS.lock().push(MappedViewRecord {
@@ -2002,10 +2024,61 @@ extern "win64" fn k32_get_tick_count() -> u32 {
     u32::try_from((ns / 1_000_000) & 0xFFFF_FFFF).unwrap_or(0)
 }
 
+/// filetime_to_system_time_fields - Mengonversi `FILETIME` (100ns sejak 1601-01-01 UTC) ke `SYSTEMTIME`.
+///
+/// # Parameters
+/// - `ft_100ns`: Jumlah tick 100-nanodetik sejak 1 Januari 1601 UTC.
+///
+/// # Returns
+/// Array `[year, month, day_of_week, day, hour, minute, second, millisecond]` fixed-width.
+///
+/// # Context
+/// Memakai algoritma sipil-dari-hari murni integer bebas `std` dengan dukungan tahun kabisat Gregorian.
+pub(crate) fn filetime_to_system_time_fields(ft_100ns: u64) -> [u16; 8] {
+    const EPOCH_DIFF_SECS: i64 = 11_644_473_600;
+    let total_ms = ft_100ns / 10_000;
+    let ms = u16::try_from(total_ms % 1000).unwrap_or(0);
+    let total_secs = i64::try_from(total_ms / 1000).unwrap_or(0);
+    let unix_secs = total_secs.saturating_sub(EPOCH_DIFF_SECS);
+    let days = unix_secs.div_euclid(86_400);
+    let sec_of_day = unix_secs.rem_euclid(86_400);
+    let hour = u16::try_from(sec_of_day / 3600).unwrap_or(0);
+    let minute = u16::try_from((sec_of_day % 3600) / 60).unwrap_or(0);
+    let second = u16::try_from(sec_of_day % 60).unwrap_or(0);
+    // 1970-01-01 adalah Kamis (4; Minggu = 0 .. Sabtu = 6).
+    let dow = u16::try_from((days + 4).rem_euclid(7)).unwrap_or(0);
+    // Algoritma Howard Hinnant `civil_from_days`.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    [
+        u16::try_from(year.clamp(1601, 30827)).unwrap_or(1970),
+        u16::try_from(m).unwrap_or(1),
+        dow,
+        u16::try_from(d).unwrap_or(1),
+        hour,
+        minute,
+        second,
+        ms,
+    ]
+}
+
 extern "win64" fn k32_get_system_time(out: *mut [u16; 8]) {
     if !out.is_null() {
-        // SAFETY: `SYSTEMTIME` = 16 byte.
-        unsafe { out.write([2026, 12, 29, 2, 0, 0, 0, 0]) };
+        const EPOCH_DIFF_100NS: u128 = 116_444_736_000_000_000;
+        let unix_ns = crate::syscall::sys_clock_gettime_realtime_ns().unwrap_or(0);
+        let unix_100ns = u128::try_from(unix_ns.max(0)).unwrap_or(0) / 100;
+        let ft = u64::try_from(unix_100ns.saturating_add(EPOCH_DIFF_100NS)).unwrap_or(0);
+        let fields = filetime_to_system_time_fields(ft);
+        // SAFETY: `SYSTEMTIME` = 16 byte dan `out` diverifikasi non-null.
+        unsafe { out.write(fields) };
     }
 }
 
@@ -2951,6 +3024,7 @@ pub fn resolve_kernel32_wave3a_symbol(name: &str) -> Option<VirtualAddress> {
         "GetVolumeInformationW" => (k32_get_volume_info_w as *const ()).addr(),
         "GetVolumePathNameW" => (k32_get_volume_path_name_w as *const ()).addr(),
         "GetDiskFreeSpaceExW" => (k32_get_disk_free_space_ex_w as *const ()).addr(),
+        "GetDiskFreeSpaceExA" => (k32_get_disk_free_space_ex_a as *const ()).addr(),
         "FindFirstFileW" => (k32_find_first_file_w as *const ()).addr(),
         "FindFirstFileExW" => (k32_find_first_file_ex_w as *const ()).addr(),
         "FindFirstFileA" => (k32_find_first_file_a as *const ()).addr(),
@@ -3404,6 +3478,109 @@ mod tests {
             assert_eq!(out[0], crate::win64_api::BUILTIN_KERNEL32_HANDLE.0);
             assert_eq!(enum_ex_fn(u64::MAX, out.as_mut_ptr(), 32, &mut needed, 3), 1);
             assert_eq!(enum_fn(u64::MAX, out.as_mut_ptr(), 32, core::ptr::null_mut()), 0);
+        }
+    }
+
+    #[test]
+    fn kernel32_cpu_topology_file_info_time_map_view_and_modern_apis_succeed() {
+        let _serial = crate::win64_api::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
+        let state = crate::win64_api::tests::make_test_state_for_sibling();
+        let lock = crate::sync_primitives::FutexLock::new(state);
+        let _guard = crate::win64_api::ActiveRuntimeGuard::install(&lock);
+
+        let resolve_k32 = |name: &str| {
+            let Some(va) =
+                crate::win64_api::resolve_kernel32_symbol(portable_executable::SymbolLookup::Name(name))
+            else {
+                panic!("missing kernel32!{name}");
+            };
+            core::ptr::with_exposed_provenance::<()>(usize::try_from(va.as_u64()).unwrap_or(0))
+        };
+
+        // SAFETY: Memanggil handler `extern "win64"` yang baru diresolusi.
+        unsafe {
+            // 1. GetLogicalProcessorInformationEx (RelationGroup=4, RelationProcessorCore=0, RelationAll=0xFFFF)
+            let get_lpi_ex: extern "win64" fn(u32, *mut u8, *mut u32) -> i32 =
+                core::mem::transmute(resolve_k32("GetLogicalProcessorInformationEx"));
+            let mut len = 0u32;
+            assert_eq!(get_lpi_ex(4, core::ptr::null_mut(), &mut len), 0);
+            assert_eq!(len, 80);
+            let mut grp_buf = [0u8; 80];
+            assert_eq!(get_lpi_ex(4, grp_buf.as_mut_ptr(), &mut len), 1);
+            assert_eq!(u32::from_le_bytes([grp_buf[0], grp_buf[1], grp_buf[2], grp_buf[3]]), 4);
+            assert_eq!(u32::from_le_bytes([grp_buf[4], grp_buf[5], grp_buf[6], grp_buf[7]]), 80);
+            assert_eq!(grp_buf[33], 8); // ActiveProcessorCount == 8
+            assert_eq!(u64::from_le_bytes([grp_buf[72], grp_buf[73], grp_buf[74], grp_buf[75], grp_buf[76], grp_buf[77], grp_buf[78], grp_buf[79]]), 0xFF);
+
+            let mut core_len = 0u32;
+            assert_eq!(get_lpi_ex(0, core::ptr::null_mut(), &mut core_len), 0);
+            assert_eq!(core_len, 8 * 48);
+            let mut core_buf = [0u8; 8 * 48];
+            assert_eq!(get_lpi_ex(0, core_buf.as_mut_ptr(), &mut core_len), 1);
+
+            let mut all_len = 0u32;
+            assert_eq!(get_lpi_ex(0xFFFF, core::ptr::null_mut(), &mut all_len), 0);
+            assert!(all_len >= 8 * 48 + 48 + 48 + 80);
+
+            // 2. FileTimeToSystemTime + GetSystemTime live UTC + GetDynamicTimeZoneInformation
+            let ft_to_st: extern "win64" fn(*const [u32; 2], *mut [u16; 8]) -> i32 =
+                core::mem::transmute(resolve_k32("FileTimeToSystemTime"));
+            let unix_epoch_ft: u64 = 116_444_736_000_000_000;
+            let ft_in = [
+                u32::try_from(unix_epoch_ft & 0xFFFF_FFFF).unwrap_or(0),
+                u32::try_from(unix_epoch_ft >> 32).unwrap_or(0),
+            ];
+            let mut st = [0u16; 8];
+            assert_eq!(ft_to_st(&ft_in, &mut st), 1);
+            assert_eq!((st[0], st[1], st[2], st[3], st[4], st[5], st[6]), (1970, 1, 4, 1, 0, 0, 0));
+
+            let mut live_st = [0u16; 8];
+            k32_get_system_time(&mut live_st);
+            assert!(live_st[0] >= 2024 && (1..=12).contains(&live_st[1]));
+
+            let get_dtzi: extern "win64" fn(*mut u8) -> u32 =
+                core::mem::transmute(resolve_k32("GetDynamicTimeZoneInformation"));
+            let mut tz = [0xFFu8; 432];
+            assert_eq!(get_dtzi(tz.as_mut_ptr()), 0);
+            assert_eq!(i32::from_le_bytes([tz[0], tz[1], tz[2], tz[3]]), 0); // Bias == 0 (UTC)
+
+            // 3. GlobalMemoryStatus (56 byte) + GetDiskFreeSpaceExA + modern helpers
+            let global_mem: extern "win64" fn(*mut u8) =
+                core::mem::transmute(resolve_k32("GlobalMemoryStatus"));
+            let mut ms = [0u8; 56];
+            global_mem(ms.as_mut_ptr());
+            assert_eq!(u32::from_le_bytes([ms[0], ms[1], ms[2], ms[3]]), 56);
+            let total_phys = u64::from_le_bytes([ms[8], ms[9], ms[10], ms[11], ms[12], ms[13], ms[14], ms[15]]);
+            assert!(total_phys > 0);
+
+            let disk_ex_a: extern "win64" fn(*const u8, *mut u64, *mut u64, *mut u64) -> i32 =
+                core::mem::transmute(resolve_k32("GetDiskFreeSpaceExA"));
+            let (mut av, mut tot, mut fr) = (0u64, 0u64, 0u64);
+            assert_eq!(disk_ex_a(c"C:\\".as_ptr().cast::<u8>(), &mut av, &mut tot, &mut fr), 1);
+            assert!(av > 0 && tot > 0 && fr > 0);
+
+            // 4. Threadpool/Thread/Process modern symbols resolve dan berfungsi.
+            for sym in [
+                "CreateThreadpool",
+                "CreateThreadpoolCleanupGroup",
+                "SetThreadpoolThreadMinimum",
+                "SetThreadInformation",
+                "GetThreadInformation",
+                "SetProcessInformation",
+                "GetProcessInformation",
+                "SetThreadDescription",
+                "GetThreadDescription",
+                "FlsGetValue2",
+                "GetSystemTimePreciseAsFileTime",
+                "GetTempPath2W",
+                "GetFileInformationByHandle",
+                "FileTimeToLocalFileTime",
+            ] {
+                let _ = resolve_k32(sym);
+            }
+            let set_tp_min: extern "win64" fn(u64, u32) -> i32 =
+                core::mem::transmute(resolve_k32("SetThreadpoolThreadMinimum"));
+            assert_eq!(set_tp_min(1, 2), 1);
         }
     }
 }

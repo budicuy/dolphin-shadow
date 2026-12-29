@@ -658,7 +658,7 @@ pub fn resolve_ucrt_wave5a_symbol(name: &str) -> Option<VirtualAddress> {
 
 // --- 15 handler `vcruntime140.dll` (`FallbackAfterDisk`) ---
 
-extern "win64" fn vcr_c_specific_handler(
+pub(crate) extern "win64" fn vcr_c_specific_handler(
     _record: *const u8,
     _frame: u64,
     _ctx: *mut u8,

@@ -1,10 +1,491 @@
 // Copyright (c) budicuy by dolphin developer 2026
 //! Stub terinstrumentasi `define_traced_stub!` untuk sisa simbol dingin `kernel32.dll` Wave 3A.
 
+use core::sync::atomic::{AtomicU64, Ordering};
 use portable_executable::VirtualAddress;
 
 use crate::define_traced_stub;
 use crate::traced_stub::StubReturnKind;
+
+const ERROR_INVALID_PARAMETER: u32 = 87;
+const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+const LOGICAL_CPU_COUNT: usize = 8;
+
+/// GroupAffinityLayout - Layout ABI `GROUP_AFFINITY` Windows x64 (16 byte fixed-width).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct GroupAffinityLayout {
+    mask: u64,
+    group: u16,
+    reserved: [u16; 3],
+}
+
+const _: () = assert!(core::mem::size_of::<GroupAffinityLayout>() == 16);
+
+/// ProcessorRelationshipEntry - Layout ABI `SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX` (Core/Package, 48 byte).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ProcessorRelationshipEntry {
+    relationship: u32,
+    size: u32,
+    flags: u8,
+    efficiency_class: u8,
+    reserved: [u8; 20],
+    group_count: u16,
+    group_mask: GroupAffinityLayout,
+}
+
+const _: () = assert!(core::mem::size_of::<ProcessorRelationshipEntry>() == 48);
+const _: () = assert!(core::mem::offset_of!(ProcessorRelationshipEntry, group_count) == 30);
+const _: () = assert!(core::mem::offset_of!(ProcessorRelationshipEntry, group_mask) == 32);
+
+/// NumaNodeRelationshipEntry - Layout ABI `SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX` (NUMA, 48 byte).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct NumaNodeRelationshipEntry {
+    relationship: u32,
+    size: u32,
+    node_number: u32,
+    reserved: [u8; 18],
+    group_count: u16,
+    group_mask: GroupAffinityLayout,
+}
+
+const _: () = assert!(core::mem::size_of::<NumaNodeRelationshipEntry>() == 48);
+const _: () = assert!(core::mem::offset_of!(NumaNodeRelationshipEntry, group_mask) == 32);
+
+/// ProcessorGroupInfoLayout - Layout ABI `PROCESSOR_GROUP_INFO` Windows x64 (48 byte fixed-width).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ProcessorGroupInfoLayout {
+    maximum_processor_count: u8,
+    active_processor_count: u8,
+    reserved: [u8; 38],
+    active_processor_mask: u64,
+}
+
+const _: () = assert!(core::mem::size_of::<ProcessorGroupInfoLayout>() == 48);
+const _: () = assert!(core::mem::offset_of!(ProcessorGroupInfoLayout, active_processor_mask) == 40);
+
+/// GroupRelationshipEntry - Layout ABI `SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX` (`RelationGroup`, 80 byte).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct GroupRelationshipEntry {
+    relationship: u32,
+    size: u32,
+    maximum_group_count: u16,
+    active_group_count: u16,
+    reserved: [u8; 20],
+    group_info: ProcessorGroupInfoLayout,
+}
+
+const _: () = assert!(core::mem::size_of::<GroupRelationshipEntry>() == 80);
+const _: () = assert!(core::mem::offset_of!(GroupRelationshipEntry, group_info) == 32);
+
+/// ByHandleFileInformationLayout - Layout ABI `BY_HANDLE_FILE_INFORMATION` Windows x64 (52 byte).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct ByHandleFileInformationLayout {
+    dw_file_attributes: u32,
+    ft_creation_low: u32,
+    ft_creation_high: u32,
+    ft_last_access_low: u32,
+    ft_last_access_high: u32,
+    ft_last_write_low: u32,
+    ft_last_write_high: u32,
+    dw_volume_serial_number: u32,
+    n_file_size_high: u32,
+    n_file_size_low: u32,
+    n_number_of_links: u32,
+    n_file_index_high: u32,
+    n_file_index_low: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<ByHandleFileInformationLayout>() == 52);
+
+/// MemoryStatusLayout - Layout ABI `MEMORYSTATUS` Windows x64 (56 byte fixed-width).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct MemoryStatusLayout {
+    dw_length: u32,
+    dw_memory_load: u32,
+    dw_total_phys: u64,
+    dw_avail_phys: u64,
+    dw_total_page_file: u64,
+    dw_avail_page_file: u64,
+    dw_total_virtual: u64,
+    dw_avail_virtual: u64,
+}
+
+const _: () = assert!(core::mem::size_of::<MemoryStatusLayout>() == 56);
+const _: () = assert!(core::mem::offset_of!(MemoryStatusLayout, dw_total_phys) == 8);
+
+static NEXT_POOL_HANDLE: AtomicU64 = AtomicU64::new(0x5450_5000_0000_0001);
+static NEXT_CLEANUP_HANDLE: AtomicU64 = AtomicU64::new(0x5450_4300_0000_0001);
+
+extern "win64" fn k32_create_threadpool(_reserved: *mut u8) -> u64 {
+    let h = NEXT_POOL_HANDLE.fetch_add(1, Ordering::Relaxed);
+    crate::win64_api::trace_named_call("kernel32.dll", "CreateThreadpool", h);
+    h
+}
+
+extern "win64" fn k32_create_threadpool_cleanup_group() -> u64 {
+    let h = NEXT_CLEANUP_HANDLE.fetch_add(1, Ordering::Relaxed);
+    crate::win64_api::trace_named_call("kernel32.dll", "CreateThreadpoolCleanupGroup", h);
+    h
+}
+
+extern "win64" fn k32_set_threadpool_thread_minimum(_ptpp: u64, _cthrd_mic: u32) -> i32 {
+    crate::win64_api::trace_named_call("kernel32.dll", "SetThreadpoolThreadMinimum", 1);
+    1
+}
+
+extern "win64" fn k32_get_logical_processor_information_ex(
+    relationship: u32,
+    buffer: *mut u8,
+    returned_length: *mut u32,
+) -> i32 {
+    if returned_length.is_null() {
+        crate::win64_api::set_current_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let core_sz = u32::try_from(core::mem::size_of::<ProcessorRelationshipEntry>()).unwrap_or(48);
+    let numa_sz = u32::try_from(core::mem::size_of::<NumaNodeRelationshipEntry>()).unwrap_or(48);
+    let grp_sz = u32::try_from(core::mem::size_of::<GroupRelationshipEntry>()).unwrap_or(80);
+    let cores_total = core_sz.saturating_mul(u32::try_from(LOGICAL_CPU_COUNT).unwrap_or(8));
+
+    let needed = match relationship {
+        0 => cores_total,
+        1 => numa_sz,
+        3 => core_sz,
+        4 => grp_sz,
+        0xFFFF => cores_total
+            .saturating_add(numa_sz)
+            .saturating_add(core_sz)
+            .saturating_add(grp_sz),
+        _ => 0,
+    };
+    // SAFETY: `returned_length` telah diverifikasi non-null.
+    let provided = unsafe { returned_length.read_unaligned() };
+    // SAFETY: `returned_length` non-null dan writable 4 byte.
+    unsafe { returned_length.write_unaligned(needed) };
+    if needed == 0 {
+        return 1;
+    }
+    if buffer.is_null() || provided < needed {
+        crate::win64_api::set_current_last_error(ERROR_INSUFFICIENT_BUFFER);
+        crate::win64_api::trace_named_call(
+            "kernel32.dll",
+            "GetLogicalProcessorInformationEx",
+            0,
+        );
+        return 0;
+    }
+    let mut offset = 0usize;
+    let include_cores = relationship == 0 || relationship == 0xFFFF;
+    let include_numa = relationship == 1 || relationship == 0xFFFF;
+    let include_pkg = relationship == 3 || relationship == 0xFFFF;
+    let include_group = relationship == 4 || relationship == 0xFFFF;
+
+    if include_cores {
+        for idx in 0..LOGICAL_CPU_COUNT {
+            let entry = ProcessorRelationshipEntry {
+                relationship: 0,
+                size: core_sz,
+                flags: 0,
+                efficiency_class: 0,
+                reserved: [0; 20],
+                group_count: 1,
+                group_mask: GroupAffinityLayout {
+                    mask: 1u64 << idx,
+                    group: 0,
+                    reserved: [0; 3],
+                },
+            };
+            // SAFETY: `provided >= needed` menjamin `offset + size_of::<ProcessorRelationshipEntry>() <= provided`.
+            unsafe {
+                buffer
+                    .add(offset)
+                    .cast::<ProcessorRelationshipEntry>()
+                    .write_unaligned(entry);
+            }
+            offset = offset.saturating_add(core::mem::size_of::<ProcessorRelationshipEntry>());
+        }
+    }
+    if include_numa {
+        let entry = NumaNodeRelationshipEntry {
+            relationship: 1,
+            size: numa_sz,
+            node_number: 0,
+            reserved: [0; 18],
+            group_count: 0,
+            group_mask: GroupAffinityLayout {
+                mask: 0xFF,
+                group: 0,
+                reserved: [0; 3],
+            },
+        };
+        // SAFETY: `provided >= needed` menjamin kapasitas cukup untuk `NumaNodeRelationshipEntry`.
+        unsafe {
+            buffer
+                .add(offset)
+                .cast::<NumaNodeRelationshipEntry>()
+                .write_unaligned(entry);
+        }
+        offset = offset.saturating_add(core::mem::size_of::<NumaNodeRelationshipEntry>());
+    }
+    if include_pkg {
+        let entry = ProcessorRelationshipEntry {
+            relationship: 3,
+            size: core_sz,
+            flags: 0,
+            efficiency_class: 0,
+            reserved: [0; 20],
+            group_count: 1,
+            group_mask: GroupAffinityLayout {
+                mask: 0xFF,
+                group: 0,
+                reserved: [0; 3],
+            },
+        };
+        // SAFETY: `provided >= needed` menjamin kapasitas cukup untuk `ProcessorRelationshipEntry`.
+        unsafe {
+            buffer
+                .add(offset)
+                .cast::<ProcessorRelationshipEntry>()
+                .write_unaligned(entry);
+        }
+        offset = offset.saturating_add(core::mem::size_of::<ProcessorRelationshipEntry>());
+    }
+    if include_group {
+        let entry = GroupRelationshipEntry {
+            relationship: 4,
+            size: grp_sz,
+            maximum_group_count: 1,
+            active_group_count: 1,
+            reserved: [0; 20],
+            group_info: ProcessorGroupInfoLayout {
+                maximum_processor_count: u8::try_from(LOGICAL_CPU_COUNT).unwrap_or(8),
+                active_processor_count: u8::try_from(LOGICAL_CPU_COUNT).unwrap_or(8),
+                reserved: [0; 38],
+                active_processor_mask: 0xFF,
+            },
+        };
+        // SAFETY: `provided >= needed` menjamin kapasitas cukup untuk `GroupRelationshipEntry`.
+        unsafe {
+            buffer
+                .add(offset)
+                .cast::<GroupRelationshipEntry>()
+                .write_unaligned(entry);
+        }
+    }
+    crate::win64_api::trace_named_call("kernel32.dll", "GetLogicalProcessorInformationEx", 1);
+    1
+}
+
+extern "win64" fn k32_get_overlapped_result(
+    _h_file: u64,
+    lp_overlapped: *const crate::win64_api::OverlappedLayout,
+    lp_bytes_transferred: *mut u32,
+    _b_wait: i32,
+) -> i32 {
+    if lp_overlapped.is_null() || lp_bytes_transferred.is_null() {
+        crate::win64_api::set_current_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    // SAFETY: `lp_overlapped` dan `lp_bytes_transferred` diverifikasi non-null.
+    unsafe {
+        let transferred = u32::try_from((*lp_overlapped).internal_high).unwrap_or(0);
+        lp_bytes_transferred.write_unaligned(transferred);
+    }
+    crate::win64_api::trace_named_call("kernel32.dll", "GetOverlappedResult", 1);
+    1
+}
+
+extern "win64" fn k32_get_file_information_by_handle(
+    h_file: u64,
+    lp_info: *mut ByHandleFileInformationLayout,
+) -> i32 {
+    if lp_info.is_null() {
+        crate::win64_api::set_current_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let Some(fd) = crate::win64_api::file_fd_for_handle(windows_runtime::nt_types::Handle(h_file))
+    else {
+        crate::win64_api::set_current_last_error(
+            windows_runtime::nt_types::Win32Error::ERROR_INVALID_HANDLE.0,
+        );
+        return 0;
+    };
+    let Ok(st) = crate::syscall::sys_fstat_info(fd) else {
+        crate::win64_api::set_current_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    const EPOCH_DIFF_SECS: i64 = 11_644_473_600;
+    let to_ft = |sec: i64| -> (u32, u32) {
+        let ticks = u64::try_from(sec.saturating_add(EPOCH_DIFF_SECS).max(0))
+            .unwrap_or(0)
+            .saturating_mul(10_000_000);
+        (
+            u32::try_from(ticks & 0xFFFF_FFFF).unwrap_or(0),
+            u32::try_from(ticks >> 32).unwrap_or(0),
+        )
+    };
+    let (c_lo, c_hi) = to_ft(st.st_ctime_sec);
+    let (a_lo, a_hi) = to_ft(st.st_atime_sec);
+    let (w_lo, w_hi) = to_ft(st.st_mtime_sec);
+    let size_u64 = u64::try_from(st.st_size.max(0)).unwrap_or(0);
+    let is_dir = (st.st_mode & crate::syscall::S_IFMT) == crate::syscall::S_IFDIR;
+    let out = ByHandleFileInformationLayout {
+        dw_file_attributes: if is_dir { 0x10 } else { 0x80 },
+        ft_creation_low: c_lo,
+        ft_creation_high: c_hi,
+        ft_last_access_low: a_lo,
+        ft_last_access_high: a_hi,
+        ft_last_write_low: w_lo,
+        ft_last_write_high: w_hi,
+        dw_volume_serial_number: u32::try_from(st.st_dev & 0xFFFF_FFFF).unwrap_or(1),
+        n_file_size_high: u32::try_from(size_u64 >> 32).unwrap_or(0),
+        n_file_size_low: u32::try_from(size_u64 & 0xFFFF_FFFF).unwrap_or(0),
+        n_number_of_links: u32::try_from(st.st_nlink.min(u64::from(u32::MAX))).unwrap_or(1),
+        n_file_index_high: u32::try_from(st.st_ino >> 32).unwrap_or(0),
+        n_file_index_low: u32::try_from(st.st_ino & 0xFFFF_FFFF).unwrap_or(0),
+    };
+    // SAFETY: `lp_info` non-null dan writable 52 byte.
+    unsafe { lp_info.write_unaligned(out) };
+    crate::win64_api::trace_named_call("kernel32.dll", "GetFileInformationByHandle", 1);
+    1
+}
+
+extern "win64" fn k32_file_time_to_local_file_time(
+    src: *const [u32; 2],
+    dst: *mut [u32; 2],
+) -> i32 {
+    if src.is_null() || dst.is_null() {
+        crate::win64_api::set_current_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    // SAFETY: Kedua pointer `FILETIME` 8 byte diverifikasi non-null.
+    unsafe { dst.write_unaligned(src.read_unaligned()) };
+    1
+}
+
+extern "win64" fn k32_file_time_to_system_time(src: *const [u32; 2], dst: *mut [u16; 8]) -> i32 {
+    if src.is_null() || dst.is_null() {
+        crate::win64_api::set_current_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    // SAFETY: `src` menunjuk 8 byte `FILETIME` dan `dst` menunjuk 16 byte `SYSTEMTIME`.
+    unsafe {
+        let raw = src.read_unaligned();
+        let ft = (u64::from(raw[1]) << 32) | u64::from(raw[0]);
+        dst.write_unaligned(crate::kernel32_wave3a::filetime_to_system_time_fields(ft));
+    }
+    1
+}
+
+extern "win64" fn k32_global_memory_status(lp_buf: *mut MemoryStatusLayout) {
+    if lp_buf.is_null() {
+        return;
+    }
+    let total_phys: u64 = 16 * 1024 * 1024 * 1024;
+    let avail_phys: u64 = 8 * 1024 * 1024 * 1024;
+    let total_virt: u64 = 128 * 1024 * 1024 * 1024;
+    // SAFETY: `lp_buf` non-null dan writable 56 byte.
+    unsafe {
+        lp_buf.write_unaligned(MemoryStatusLayout {
+            dw_length: u32::try_from(core::mem::size_of::<MemoryStatusLayout>()).unwrap_or(56),
+            dw_memory_load: 50,
+            dw_total_phys: total_phys,
+            dw_avail_phys: avail_phys,
+            dw_total_page_file: total_phys.saturating_mul(2),
+            dw_avail_page_file: avail_phys.saturating_mul(2),
+            dw_total_virtual: total_virt,
+            dw_avail_virtual: total_virt / 2,
+        });
+    }
+}
+
+extern "win64" fn k32_get_dynamic_time_zone_information(lp_tz: *mut u8) -> u32 {
+    const DTZI_SIZE: usize = 432;
+    if lp_tz.is_null() {
+        return u32::MAX;
+    }
+    // SAFETY: `DYNAMIC_TIME_ZONE_INFORMATION` berukuran tepat 432 byte di Windows x64.
+    unsafe {
+        core::ptr::write_bytes(lp_tz, 0, DTZI_SIZE);
+        // StandardName (+4), DaylightName (+88), TimeZoneKeyName (+172) = "UTC\0".
+        let utc: [u16; 4] = [u16::from(b'U'), u16::from(b'T'), u16::from(b'C'), 0];
+        for off in [4usize, 88, 172] {
+            for (i, &ch) in utc.iter().enumerate() {
+                lp_tz.add(off + i * 2).cast::<u16>().write_unaligned(ch);
+            }
+        }
+    }
+    0 // TIME_ZONE_ID_UNKNOWN (UTC)
+}
+
+extern "win64" fn k32_set_thread_information(
+    _thread: u64,
+    _info_class: u32,
+    _info: *const u8,
+    _size: u32,
+) -> i32 {
+    1
+}
+
+extern "win64" fn k32_get_thread_information(
+    _thread: u64,
+    _info_class: u32,
+    info: *mut u8,
+    size: u32,
+) -> i32 {
+    if !info.is_null() && size > 0 {
+        // SAFETY: `info` non-null dan writable sepanjang `size` byte.
+        unsafe { core::ptr::write_bytes(info, 0, usize::try_from(size).unwrap_or(0)) };
+    }
+    1
+}
+
+extern "win64" fn k32_set_process_information(
+    _process: u64,
+    _info_class: u32,
+    _info: *const u8,
+    _size: u32,
+) -> i32 {
+    1
+}
+
+extern "win64" fn k32_get_process_information(
+    _process: u64,
+    _info_class: u32,
+    info: *mut u8,
+    size: u32,
+) -> i32 {
+    if !info.is_null() && size > 0 {
+        // SAFETY: `info` non-null dan writable sepanjang `size` byte.
+        unsafe { core::ptr::write_bytes(info, 0, usize::try_from(size).unwrap_or(0)) };
+    }
+    1
+}
+
+extern "win64" fn k32_set_thread_description(_thread: u64, _desc: *const u16) -> u32 {
+    0 // S_OK
+}
+
+extern "win64" fn k32_get_thread_description(_thread: u64, desc_out: *mut *mut u16) -> u32 {
+    if desc_out.is_null() {
+        return 0x8007_0057; // E_INVALIDARG
+    }
+    let buf = crate::win64_api::win64_heap_alloc(
+        windows_runtime::nt_types::Handle::PROCESS_HEAP_HANDLE.0,
+        0x0000_0008, // HEAP_ZERO_MEMORY
+        2,
+    );
+    // SAFETY: `desc_out` diverifikasi non-null dan writable 8 byte.
+    unsafe { desc_out.write_unaligned(buf.cast::<u16>()) };
+    0 // S_OK
+}
 
 define_traced_stub!(stub_attach_console, "kernel32.dll", "AttachConsole", StubReturnKind::Win32Error(120));
 define_traced_stub!(stub_cancel_io, "kernel32.dll", "CancelIo", StubReturnKind::Win32Error(120));
@@ -12,45 +493,30 @@ define_traced_stub!(stub_close_threadpool, "kernel32.dll", "CloseThreadpool", St
 define_traced_stub!(stub_close_threadpool_cleanup_group, "kernel32.dll", "CloseThreadpoolCleanupGroup", StubReturnKind::Zero);
 define_traced_stub!(stub_close_threadpool_cleanup_group_members, "kernel32.dll", "CloseThreadpoolCleanupGroupMembers", StubReturnKind::Zero);
 define_traced_stub!(stub_close_threadpool_io, "kernel32.dll", "CloseThreadpoolIo", StubReturnKind::Zero);
-define_traced_stub!(stub_close_threadpool_timer, "kernel32.dll", "CloseThreadpoolTimer", StubReturnKind::Zero);
-define_traced_stub!(stub_close_threadpool_wait, "kernel32.dll", "CloseThreadpoolWait", StubReturnKind::Zero);
-define_traced_stub!(stub_close_threadpool_work, "kernel32.dll", "CloseThreadpoolWork", StubReturnKind::Zero);
 define_traced_stub!(stub_convert_fiber_to_thread, "kernel32.dll", "ConvertFiberToThread", StubReturnKind::Win32Error(120));
 define_traced_stub!(stub_convert_thread_to_fiber, "kernel32.dll", "ConvertThreadToFiber", StubReturnKind::Win32Error(120));
 define_traced_stub!(stub_copy_file_w, "kernel32.dll", "CopyFileW", StubReturnKind::Win32Error(120));
 define_traced_stub!(stub_create_fiber, "kernel32.dll", "CreateFiber", StubReturnKind::Win32Error(120));
-define_traced_stub!(stub_create_threadpool, "kernel32.dll", "CreateThreadpool", StubReturnKind::Win32Error(120));
-define_traced_stub!(stub_create_threadpool_cleanup_group, "kernel32.dll", "CreateThreadpoolCleanupGroup", StubReturnKind::Win32Error(120));
 define_traced_stub!(stub_create_threadpool_io, "kernel32.dll", "CreateThreadpoolIo", StubReturnKind::Win32Error(120));
-define_traced_stub!(stub_create_threadpool_timer, "kernel32.dll", "CreateThreadpoolTimer", StubReturnKind::Win32Error(120));
-define_traced_stub!(stub_create_threadpool_wait, "kernel32.dll", "CreateThreadpoolWait", StubReturnKind::Win32Error(120));
-define_traced_stub!(stub_create_threadpool_work, "kernel32.dll", "CreateThreadpoolWork", StubReturnKind::Win32Error(120));
 define_traced_stub!(stub_create_waitable_timer_a, "kernel32.dll", "CreateWaitableTimerA", StubReturnKind::Win32Error(120));
 define_traced_stub!(stub_debug_break, "kernel32.dll", "DebugBreak", StubReturnKind::Win32Error(120));
 define_traced_stub!(stub_delete_fiber, "kernel32.dll", "DeleteFiber", StubReturnKind::Win32Error(120));
 define_traced_stub!(stub_enum_resource_names_w, "kernel32.dll", "EnumResourceNamesW", StubReturnKind::Win32Error(120));
 define_traced_stub!(stub_enum_system_firmware_tables, "kernel32.dll", "EnumSystemFirmwareTables", StubReturnKind::Win32Error(120));
 define_traced_stub!(stub_enum_system_locales_w, "kernel32.dll", "EnumSystemLocalesW", StubReturnKind::Win32Error(120));
-define_traced_stub!(stub_file_time_to_local_file_time, "kernel32.dll", "FileTimeToLocalFileTime", StubReturnKind::Win32Error(120));
-define_traced_stub!(stub_file_time_to_system_time, "kernel32.dll", "FileTimeToSystemTime", StubReturnKind::Win32Error(120));
 define_traced_stub!(stub_find_resource_w, "kernel32.dll", "FindResourceW", StubReturnKind::Win32Error(120));
 define_traced_stub!(stub_flush_console_input_buffer, "kernel32.dll", "FlushConsoleInputBuffer", StubReturnKind::Win32Error(120));
 define_traced_stub!(stub_format_message_w, "kernel32.dll", "FormatMessageW", StubReturnKind::Win32Error(120));
 define_traced_stub!(stub_get_console_screen_buffer_info, "kernel32.dll", "GetConsoleScreenBufferInfo", StubReturnKind::Win32Error(120));
 define_traced_stub!(stub_get_date_format_w, "kernel32.dll", "GetDateFormatW", StubReturnKind::Win32Error(120));
-define_traced_stub!(stub_get_dynamic_time_zone_information, "kernel32.dll", "GetDynamicTimeZoneInformation", StubReturnKind::Win32Error(120));
-define_traced_stub!(stub_get_file_information_by_handle, "kernel32.dll", "GetFileInformationByHandle", StubReturnKind::Win32Error(120));
 define_traced_stub!(stub_get_final_path_name_by_handle_a, "kernel32.dll", "GetFinalPathNameByHandleA", StubReturnKind::Win32Error(120));
 define_traced_stub!(stub_get_final_path_name_by_handle_w, "kernel32.dll", "GetFinalPathNameByHandleW", StubReturnKind::Win32Error(120));
 define_traced_stub!(stub_get_locale_info_w, "kernel32.dll", "GetLocaleInfoW", StubReturnKind::Win32Error(120));
 define_traced_stub!(stub_get_logical_processor_information, "kernel32.dll", "GetLogicalProcessorInformation", StubReturnKind::Win32Error(120));
-define_traced_stub!(stub_get_logical_processor_information_ex, "kernel32.dll", "GetLogicalProcessorInformationEx", StubReturnKind::Win32Error(120));
-define_traced_stub!(stub_get_overlapped_result, "kernel32.dll", "GetOverlappedResult", StubReturnKind::Win32Error(120));
 define_traced_stub!(stub_get_system_firmware_table, "kernel32.dll", "GetSystemFirmwareTable", StubReturnKind::Win32Error(120));
 define_traced_stub!(stub_get_system_power_status, "kernel32.dll", "GetSystemPowerStatus", StubReturnKind::Win32Error(120));
 define_traced_stub!(stub_get_system_times, "kernel32.dll", "GetSystemTimes", StubReturnKind::Win32Error(120));
 define_traced_stub!(stub_get_time_format_w, "kernel32.dll", "GetTimeFormatW", StubReturnKind::Win32Error(120));
-define_traced_stub!(stub_global_memory_status, "kernel32.dll", "GlobalMemoryStatus", StubReturnKind::Win32Error(120));
 define_traced_stub!(stub_heap_query_information, "kernel32.dll", "HeapQueryInformation", StubReturnKind::Win32Error(120));
 extern "win64" fn k32_enum_process_modules(
     _process: u64,
@@ -118,7 +584,6 @@ define_traced_stub!(stub_read_console_input_a, "kernel32.dll", "ReadConsoleInput
 define_traced_stub!(stub_read_console_input_w, "kernel32.dll", "ReadConsoleInputW", StubReturnKind::Win32Error(120));
 define_traced_stub!(stub_read_console_w, "kernel32.dll", "ReadConsoleW", StubReturnKind::Win32Error(120));
 define_traced_stub!(stub_read_process_memory, "kernel32.dll", "ReadProcessMemory", StubReturnKind::Win32Error(120));
-define_traced_stub!(stub_register_wait_for_single_object, "kernel32.dll", "RegisterWaitForSingleObject", StubReturnKind::Win32Error(120));
 define_traced_stub!(stub_replace_file_w, "kernel32.dll", "ReplaceFileW", StubReturnKind::Win32Error(120));
 define_traced_stub!(stub_rtl_add_function_table, "kernel32.dll", "RtlAddFunctionTable", StubReturnKind::Win32Error(120));
 define_traced_stub!(stub_rtl_capture_stack_back_trace, "kernel32.dll", "RtlCaptureStackBackTrace", StubReturnKind::Win32Error(120));
@@ -128,13 +593,9 @@ define_traced_stub!(stub_set_file_information_by_handle, "kernel32.dll", "SetFil
 define_traced_stub!(stub_set_thread_context, "kernel32.dll", "SetThreadContext", StubReturnKind::Win32Error(120));
 define_traced_stub!(stub_set_thread_stack_guarantee, "kernel32.dll", "SetThreadStackGuarantee", StubReturnKind::Win32Error(120));
 define_traced_stub!(stub_set_threadpool_thread_maximum, "kernel32.dll", "SetThreadpoolThreadMaximum", StubReturnKind::Zero);
-define_traced_stub!(stub_set_threadpool_thread_minimum, "kernel32.dll", "SetThreadpoolThreadMinimum", StubReturnKind::Zero);
-define_traced_stub!(stub_set_threadpool_timer, "kernel32.dll", "SetThreadpoolTimer", StubReturnKind::Zero);
-define_traced_stub!(stub_set_threadpool_wait, "kernel32.dll", "SetThreadpoolWait", StubReturnKind::Zero);
 define_traced_stub!(stub_set_waitable_timer, "kernel32.dll", "SetWaitableTimer", StubReturnKind::Win32Error(120));
 define_traced_stub!(stub_sizeof_resource, "kernel32.dll", "SizeofResource", StubReturnKind::Win32Error(120));
 define_traced_stub!(stub_start_threadpool_io, "kernel32.dll", "StartThreadpoolIo", StubReturnKind::Win32Error(120));
-define_traced_stub!(stub_submit_threadpool_work, "kernel32.dll", "SubmitThreadpoolWork", StubReturnKind::Win32Error(120));
 define_traced_stub!(stub_switch_to_fiber, "kernel32.dll", "SwitchToFiber", StubReturnKind::Win32Error(120));
 define_traced_stub!(stub_system_time_to_file_time, "kernel32.dll", "SystemTimeToFileTime", StubReturnKind::Win32Error(120));
 define_traced_stub!(stub_system_time_to_tz_specific_local_time, "kernel32.dll", "SystemTimeToTzSpecificLocalTime", StubReturnKind::Win32Error(120));
@@ -154,46 +615,52 @@ pub fn resolve_kernel32_wave3a_stub(name: &str) -> Option<VirtualAddress> {
         "CloseThreadpoolCleanupGroup" => (stub_close_threadpool_cleanup_group as *const ()).addr(),
         "CloseThreadpoolCleanupGroupMembers" => (stub_close_threadpool_cleanup_group_members as *const ()).addr(),
         "CloseThreadpoolIo" => (stub_close_threadpool_io as *const ()).addr(),
-        "CloseThreadpoolTimer" => (stub_close_threadpool_timer as *const ()).addr(),
-        "CloseThreadpoolWait" => (stub_close_threadpool_wait as *const ()).addr(),
-        "CloseThreadpoolWork" => (stub_close_threadpool_work as *const ()).addr(),
+        "CloseThreadpoolTimer" => (crate::iocp_threadpool_api::k32_close_threadpool_timer as *const ()).addr(),
+        "CloseThreadpoolWait" => (crate::iocp_threadpool_api::k32_close_threadpool_wait as *const ()).addr(),
+        "CloseThreadpoolWork" => (crate::iocp_threadpool_api::k32_close_threadpool_work as *const ()).addr(),
         "ConvertFiberToThread" => (stub_convert_fiber_to_thread as *const ()).addr(),
         "ConvertThreadToFiber" => (stub_convert_thread_to_fiber as *const ()).addr(),
         "CopyFileW" => (stub_copy_file_w as *const ()).addr(),
         "CreateFiber" => (stub_create_fiber as *const ()).addr(),
-        "CreateThreadpool" => (stub_create_threadpool as *const ()).addr(),
-        "CreateThreadpoolCleanupGroup" => (stub_create_threadpool_cleanup_group as *const ()).addr(),
+        "CreateThreadpool" => (k32_create_threadpool as *const ()).addr(),
+        "CreateThreadpoolCleanupGroup" => (k32_create_threadpool_cleanup_group as *const ()).addr(),
         "CreateThreadpoolIo" => (stub_create_threadpool_io as *const ()).addr(),
-        "CreateThreadpoolTimer" => (stub_create_threadpool_timer as *const ()).addr(),
-        "CreateThreadpoolWait" => (stub_create_threadpool_wait as *const ()).addr(),
-        "CreateThreadpoolWork" => (stub_create_threadpool_work as *const ()).addr(),
+        "CreateThreadpoolTimer" => (crate::iocp_threadpool_api::k32_create_threadpool_timer as *const ()).addr(),
+        "CreateThreadpoolWait" => (crate::iocp_threadpool_api::k32_create_threadpool_wait as *const ()).addr(),
+        "CreateThreadpoolWork" => (crate::iocp_threadpool_api::k32_create_threadpool_work as *const ()).addr(),
         "CreateWaitableTimerA" => (stub_create_waitable_timer_a as *const ()).addr(),
         "DebugBreak" => (stub_debug_break as *const ()).addr(),
         "DeleteFiber" => (stub_delete_fiber as *const ()).addr(),
         "EnumResourceNamesW" => (stub_enum_resource_names_w as *const ()).addr(),
         "EnumSystemFirmwareTables" => (stub_enum_system_firmware_tables as *const ()).addr(),
         "EnumSystemLocalesW" => (stub_enum_system_locales_w as *const ()).addr(),
-        "FileTimeToLocalFileTime" => (stub_file_time_to_local_file_time as *const ()).addr(),
-        "FileTimeToSystemTime" => (stub_file_time_to_system_time as *const ()).addr(),
+        "FileTimeToLocalFileTime" => (k32_file_time_to_local_file_time as *const ()).addr(),
+        "FileTimeToSystemTime" => (k32_file_time_to_system_time as *const ()).addr(),
         "FindResourceW" => (stub_find_resource_w as *const ()).addr(),
+        "FlsGetValue2" => (crate::win64_api::win64_fls_get_value as *const ()).addr(),
         "FlushConsoleInputBuffer" => (stub_flush_console_input_buffer as *const ()).addr(),
         "FormatMessageW" => (stub_format_message_w as *const ()).addr(),
         "GetConsoleScreenBufferInfo" => (stub_get_console_screen_buffer_info as *const ()).addr(),
         "GetDateFormatW" => (stub_get_date_format_w as *const ()).addr(),
-        "GetDynamicTimeZoneInformation" => (stub_get_dynamic_time_zone_information as *const ()).addr(),
-        "GetFileInformationByHandle" => (stub_get_file_information_by_handle as *const ()).addr(),
+        "GetDynamicTimeZoneInformation" => (k32_get_dynamic_time_zone_information as *const ()).addr(),
+        "GetFileInformationByHandle" => (k32_get_file_information_by_handle as *const ()).addr(),
         "GetFinalPathNameByHandleA" => (stub_get_final_path_name_by_handle_a as *const ()).addr(),
         "GetFinalPathNameByHandleW" => (stub_get_final_path_name_by_handle_w as *const ()).addr(),
         "GetLocaleInfoW" => (stub_get_locale_info_w as *const ()).addr(),
         "GetLogicalProcessorInformation" => (stub_get_logical_processor_information as *const ()).addr(),
-        "GetLogicalProcessorInformationEx" => (stub_get_logical_processor_information_ex as *const ()).addr(),
-        "GetOverlappedResult" => (stub_get_overlapped_result as *const ()).addr(),
+        "GetLogicalProcessorInformationEx" => (k32_get_logical_processor_information_ex as *const ()).addr(),
+        "GetOverlappedResult" => (k32_get_overlapped_result as *const ()).addr(),
+        "GetProcessInformation" => (k32_get_process_information as *const ()).addr(),
         "GetSystemFirmwareTable" => (stub_get_system_firmware_table as *const ()).addr(),
         "GetSystemPowerStatus" => (stub_get_system_power_status as *const ()).addr(),
+        "GetSystemTimePreciseAsFileTime" => (crate::win64_api::win64_get_system_time_as_file_time as *const ()).addr(),
         "GetSystemTimes" => (stub_get_system_times as *const ()).addr(),
+        "GetTempPath2W" => (crate::win64_api::win64_get_temp_path_w as *const ()).addr(),
         "GetThreadContext" => (crate::thread_suspend::k32_get_thread_context as *const ()).addr(),
+        "GetThreadDescription" => (k32_get_thread_description as *const ()).addr(),
+        "GetThreadInformation" => (k32_get_thread_information as *const ()).addr(),
         "GetTimeFormatW" => (stub_get_time_format_w as *const ()).addr(),
-        "GlobalMemoryStatus" => (stub_global_memory_status as *const ()).addr(),
+        "GlobalMemoryStatus" => (k32_global_memory_status as *const ()).addr(),
         "HeapQueryInformation" => (stub_heap_query_information as *const ()).addr(),
         "K32EnumProcessModules" => (k32_enum_process_modules as *const ()).addr(),
         "K32EnumProcessModulesEx" => (k32_enum_process_modules_ex as *const ()).addr(),
@@ -218,23 +685,26 @@ pub fn resolve_kernel32_wave3a_stub(name: &str) -> Option<VirtualAddress> {
         "ReadConsoleInputW" => (stub_read_console_input_w as *const ()).addr(),
         "ReadConsoleW" => (stub_read_console_w as *const ()).addr(),
         "ReadProcessMemory" => (stub_read_process_memory as *const ()).addr(),
-        "RegisterWaitForSingleObject" => (stub_register_wait_for_single_object as *const ()).addr(),
+        "RegisterWaitForSingleObject" => (crate::iocp_threadpool_api::k32_register_wait_for_single_object as *const ()).addr(),
         "ReplaceFileW" => (stub_replace_file_w as *const ()).addr(),
         "RtlAddFunctionTable" => (stub_rtl_add_function_table as *const ()).addr(),
         "RtlCaptureStackBackTrace" => (stub_rtl_capture_stack_back_trace as *const ()).addr(),
         "RtlUnwind" => (stub_rtl_unwind as *const ()).addr(),
         "SetConsoleTextAttribute" => (stub_set_console_text_attribute as *const ()).addr(),
         "SetFileInformationByHandle" => (stub_set_file_information_by_handle as *const ()).addr(),
+        "SetProcessInformation" => (k32_set_process_information as *const ()).addr(),
         "SetThreadContext" => (stub_set_thread_context as *const ()).addr(),
+        "SetThreadDescription" => (k32_set_thread_description as *const ()).addr(),
+        "SetThreadInformation" => (k32_set_thread_information as *const ()).addr(),
         "SetThreadStackGuarantee" => (stub_set_thread_stack_guarantee as *const ()).addr(),
         "SetThreadpoolThreadMaximum" => (stub_set_threadpool_thread_maximum as *const ()).addr(),
-        "SetThreadpoolThreadMinimum" => (stub_set_threadpool_thread_minimum as *const ()).addr(),
-        "SetThreadpoolTimer" => (stub_set_threadpool_timer as *const ()).addr(),
-        "SetThreadpoolWait" => (stub_set_threadpool_wait as *const ()).addr(),
+        "SetThreadpoolThreadMinimum" => (k32_set_threadpool_thread_minimum as *const ()).addr(),
+        "SetThreadpoolTimer" => (crate::iocp_threadpool_api::k32_set_threadpool_timer as *const ()).addr(),
+        "SetThreadpoolWait" => (crate::iocp_threadpool_api::k32_set_threadpool_wait as *const ()).addr(),
         "SetWaitableTimer" => (stub_set_waitable_timer as *const ()).addr(),
         "SizeofResource" => (stub_sizeof_resource as *const ()).addr(),
         "StartThreadpoolIo" => (stub_start_threadpool_io as *const ()).addr(),
-        "SubmitThreadpoolWork" => (stub_submit_threadpool_work as *const ()).addr(),
+        "SubmitThreadpoolWork" => (crate::iocp_threadpool_api::k32_submit_threadpool_work as *const ()).addr(),
         "SuspendThread" => (crate::thread_suspend::k32_suspend_thread as *const ()).addr(),
         "SwitchToFiber" => (stub_switch_to_fiber as *const ()).addr(),
         "SystemTimeToFileTime" => (stub_system_time_to_file_time as *const ()).addr(),

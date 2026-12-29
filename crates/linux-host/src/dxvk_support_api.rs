@@ -20,6 +20,37 @@ pub const BUILTIN_NTDLL_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_000
 
 static PROCESS_SHUTDOWN_IN_PROGRESS: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
+static HIDDEN_DEBUGGER_TIDS: [core::sync::atomic::AtomicU32; 64] =
+    [const { core::sync::atomic::AtomicU32::new(0) }; 64];
+static NEXT_LDR_COOKIE: AtomicU64 = AtomicU64::new(0x4C44_5200_0000_0001);
+
+fn mark_current_thread_hidden_from_debugger() {
+    let tid = crate::syscall::sys_gettid();
+    if tid == 0 {
+        return;
+    }
+    for slot in &HIDDEN_DEBUGGER_TIDS {
+        if slot.load(Ordering::Acquire) == tid {
+            return;
+        }
+    }
+    for slot in &HIDDEN_DEBUGGER_TIDS {
+        if slot
+            .compare_exchange(0, tid, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            return;
+        }
+    }
+}
+
+fn is_current_thread_hidden_from_debugger() -> bool {
+    let tid = crate::syscall::sys_gettid();
+    tid != 0
+        && HIDDEN_DEBUGGER_TIDS
+            .iter()
+            .any(|slot| slot.load(Ordering::Acquire) == tid)
+}
 
 /// set_process_shutdown_in_progress - Menandai fase pelepasan modul saat proses keluar.
 pub fn set_process_shutdown_in_progress(active: bool) {
@@ -92,16 +123,32 @@ extern "win64" fn ntdll_nt_query_information_thread(
     info_len: u32,
     ret_len: *mut u32,
 ) -> u32 {
+    if info_class == 17 {
+        // ThreadHideFromDebugger (17): wajib menolak `info_len != 1` (termasuk `> 1`)
+        // dengan `STATUS_INFO_LENGTH_MISMATCH` sesuai perilaku kernel Windows NT.
+        if !ret_len.is_null() {
+            // SAFETY: `ret_len` non-null writable 4 byte.
+            unsafe { ret_len.write_unaligned(1) };
+        }
+        if info_buf.is_null() || info_len != 1 {
+            let status = 0xC000_0004u32; // STATUS_INFO_LENGTH_MISMATCH
+            trace_named_call("ntdll.dll", "NtQueryInformationThread", u64::from(status));
+            return status;
+        }
+        let hidden = u8::from(is_current_thread_hidden_from_debugger());
+        // SAFETY: `info_buf` non-null dan `info_len == 1`.
+        unsafe { info_buf.write(hidden) };
+        trace_named_call("ntdll.dll", "NtQueryInformationThread", 0);
+        return 0;
+    }
     let needed: Option<u32> = match info_class {
         // ThreadBasicInformation (0)
         0 => Some(48),
         // ThreadQuerySetWin32StartAddress (9)
         9 => Some(8),
-        // ThreadAmILastThread (12), ThreadIsIoPending (16), ThreadBreakOnTermination (22),
-        // ThreadSuspendCount (35/40)
-        12 | 16 | 22 | 35 | 40 => Some(4),
-        // ThreadHideFromDebugger (17) — Windows BOOLEAN (1 byte, 0 = tidak disembunyikan).
-        17 => Some(1),
+        // ThreadAmILastThread (12), ThreadIsIoPending (16), ThreadPriority/Legacy (20),
+        // ThreadBreakOnTermination (22), ThreadSuspendCount (35/40)
+        12 | 16 | 20 | 22 | 35 | 40 => Some(4),
         _ => None,
     };
     if let Some(req) = needed {
@@ -134,6 +181,111 @@ extern "win64" fn ntdll_nt_query_information_thread(
     }
     trace_named_call("ntdll.dll", "NtQueryInformationThread", u64::from(status));
     status
+}
+
+extern "win64" fn ntdll_nt_set_information_thread(
+    _thread_handle: u64,
+    info_class: u32,
+    info_buf: *const u8,
+    info_len: u32,
+) -> u32 {
+    if info_class == 17 {
+        // ThreadHideFromDebugger wajib menerima buffer null dan panjang tepat 0.
+        if info_len != 0 || !info_buf.is_null() {
+            let status = 0xC000_0004u32; // STATUS_INFO_LENGTH_MISMATCH
+            trace_named_call("ntdll.dll", "NtSetInformationThread", u64::from(status));
+            return status;
+        }
+        mark_current_thread_hidden_from_debugger();
+    }
+    trace_named_call("ntdll.dll", "NtSetInformationThread", 0);
+    0
+}
+
+extern "win64" fn ntdll_rtl_get_version(ver_info: *mut u8) -> u32 {
+    if ver_info.is_null() {
+        return 0xC000_000D; // STATUS_INVALID_PARAMETER
+    }
+    // SAFETY: `RTL_OSVERSIONINFOW` minimal 276 byte; field versi berada di offset 4..20.
+    unsafe {
+        ver_info.add(4).cast::<u32>().write_unaligned(10); // dwMajorVersion
+        ver_info.add(8).cast::<u32>().write_unaligned(0); // dwMinorVersion
+        ver_info.add(12).cast::<u32>().write_unaligned(19045); // dwBuildNumber
+        ver_info.add(16).cast::<u32>().write_unaligned(2); // VER_PLATFORM_WIN32_NT
+        ver_info.add(20).cast::<u16>().write_unaligned(0); // szCSDVersion[0]
+    }
+    trace_named_call("ntdll.dll", "RtlGetVersion", 0);
+    0
+}
+
+extern "win64" fn ntdll_rtl_get_nt_version_numbers(
+    major_out: *mut u32,
+    minor_out: *mut u32,
+    build_out: *mut u32,
+) {
+    // SAFETY: Setiap pointer output diperiksa non-null sebelum ditulis.
+    unsafe {
+        if !major_out.is_null() {
+            major_out.write_unaligned(10);
+        }
+        if !minor_out.is_null() {
+            minor_out.write_unaligned(0);
+        }
+        if !build_out.is_null() {
+            // Bit 28..31 = 0xF menandakan build rilis free/retail pada Windows NT.
+            build_out.write_unaligned(0xF000_0000 | 19045);
+        }
+    }
+    trace_named_call("ntdll.dll", "RtlGetNtVersionNumbers", 0);
+}
+
+extern "win64" fn ntdll_rtl_verify_version_info(
+    _ver_info: *const u8,
+    _type_mask: u32,
+    _condition_mask: u64,
+) -> u32 {
+    trace_named_call("ntdll.dll", "RtlVerifyVersionInfo", 0);
+    0
+}
+
+extern "win64" fn ntdll_nt_delay_execution(_alertable: u8, delay_interval: *const i64) -> u32 {
+    if !delay_interval.is_null() {
+        // SAFETY: `delay_interval` non-null menunjuk `LARGE_INTEGER` 8 byte.
+        let interval = unsafe { delay_interval.read_unaligned() };
+        if interval < 0 {
+            let rel_ns = interval.unsigned_abs().saturating_mul(100);
+            if rel_ns > 0 {
+                let _ = crate::syscall::sys_nanosleep(rel_ns);
+            }
+        }
+    }
+    trace_named_call("ntdll.dll", "NtDelayExecution", 0);
+    0
+}
+
+extern "win64" fn ntdll_ldr_register_dll_notification(
+    _flags: u32,
+    _callback: u64,
+    _context: u64,
+    cookie_out: *mut u64,
+) -> u32 {
+    if cookie_out.is_null() {
+        return 0xC000_000D;
+    }
+    let cookie = NEXT_LDR_COOKIE.fetch_add(1, Ordering::Relaxed);
+    // SAFETY: `cookie_out` diverifikasi non-null dan writable 8 byte.
+    unsafe { cookie_out.write_unaligned(cookie) };
+    trace_named_call("ntdll.dll", "LdrRegisterDllNotification", cookie);
+    0
+}
+
+extern "win64" fn ntdll_ldr_unregister_dll_notification(_cookie: u64) -> u32 {
+    trace_named_call("ntdll.dll", "LdrUnregisterDllNotification", 0);
+    0
+}
+
+extern "win64" fn ntdll_dbg_break_point() {
+    trace_named_call("ntdll.dll", "DbgBreakPoint", 0);
 }
 
 extern "win64" fn ntdll_nt_query_system_information(
@@ -197,12 +349,31 @@ pub fn resolve_ntdll_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> 
     let SymbolLookup::Name(name) = lookup else {
         return None;
     };
+    // CATATAN KRITIS: Jangan mengekspor `RtlDecodePointer` di `ntdll.dll` agar modul tamu
+    // tidak mencoba memindai header PE (`e_lfanew`) dari handle sintetis `BUILTIN_NTDLL_HANDLE`.
     let addr = match name {
-        "RtlDllShutdownInProgress" => (ntdll_rtl_dll_shutdown_in_progress as *const ()).addr(),
-        "RtlInitUnicodeString" => (ntdll_rtl_init_unicode_string as *const ()).addr(),
-        "RtlPcToFileHeader" => (ntdll_rtl_pc_to_file_header as *const ()).addr(),
+        "DbgBreakPoint" => (ntdll_dbg_break_point as *const ()).addr(),
+        "LdrRegisterDllNotification" => (ntdll_ldr_register_dll_notification as *const ()).addr(),
+        "LdrUnregisterDllNotification" => {
+            (ntdll_ldr_unregister_dll_notification as *const ()).addr()
+        }
+        "NtDelayExecution" => (ntdll_nt_delay_execution as *const ()).addr(),
         "NtQueryInformationThread" => (ntdll_nt_query_information_thread as *const ()).addr(),
         "NtQuerySystemInformation" => (ntdll_nt_query_system_information as *const ()).addr(),
+        "NtSetInformationThread" => (ntdll_nt_set_information_thread as *const ()).addr(),
+        "RtlAddVectoredExceptionHandler" => {
+            (crate::win64_api::win64_add_vectored_exception_handler as *const ()).addr()
+        }
+        "RtlDllShutdownInProgress" => (ntdll_rtl_dll_shutdown_in_progress as *const ()).addr(),
+        "RtlGetNtVersionNumbers" => (ntdll_rtl_get_nt_version_numbers as *const ()).addr(),
+        "RtlGetVersion" => (ntdll_rtl_get_version as *const ()).addr(),
+        "RtlInitUnicodeString" => (ntdll_rtl_init_unicode_string as *const ()).addr(),
+        "RtlPcToFileHeader" => (ntdll_rtl_pc_to_file_header as *const ()).addr(),
+        "RtlRemoveVectoredExceptionHandler" => {
+            (crate::win64_api::win64_remove_vectored_exception_handler as *const ()).addr()
+        }
+        "RtlVerifyVersionInfo" => (ntdll_rtl_verify_version_info as *const ()).addr(),
+        "__C_specific_handler" => (crate::crt_wave5a::vcr_c_specific_handler as *const ()).addr(),
         _ => return None,
     };
     Some(VirtualAddress::new(u64::try_from(addr).ok()?))
@@ -604,5 +775,81 @@ mod tests {
             ntdll_nt_query_information_thread(u64::MAX - 1, 999, buf.as_mut_ptr(), 8, &mut ret_len),
             0xC000_0003
         );
+    }
+
+    #[test]
+    fn dxvk_support_api_ntdll_anti_emulation_version_delay_and_no_rtl_decode_pointer() {
+        // KRITIS: `RtlDecodePointer` TIDAK boleh diekspor di `ntdll.dll`.
+        assert!(resolve_ntdll_symbol(SymbolLookup::Name("RtlDecodePointer")).is_none());
+
+        let resolve_nt = |name: &str| {
+            let Some(va) = resolve_ntdll_symbol(SymbolLookup::Name(name)) else {
+                panic!("missing ntdll.dll!{name}");
+            };
+            core::ptr::with_exposed_provenance::<()>(usize::try_from(va.as_u64()).unwrap_or(0))
+        };
+
+        // SAFETY: Memanggil fungsi `extern "win64"` dari `resolve_ntdll_symbol`.
+        unsafe {
+            let set_qit: extern "win64" fn(u64, u32, *const u8, u32) -> u32 =
+                core::mem::transmute(resolve_nt("NtSetInformationThread"));
+            // Class 17 menolak panjang non-nol (`STATUS_INFO_LENGTH_MISMATCH`) dan menerima (null, 0).
+            assert_eq!(set_qit(u64::MAX - 1, 17, core::ptr::null(), 4), 0xC000_0004);
+            assert_eq!(set_qit(u64::MAX - 1, 17, core::ptr::null(), 0), 0);
+
+            let mut buf = [0u8; 8];
+            let mut ret_len = 0u32;
+            // Class 17 pada NtQueryInformationThread wajib menolak len != 1 (bukan hanya len < 1).
+            assert_eq!(
+                ntdll_nt_query_information_thread(u64::MAX - 1, 17, buf.as_mut_ptr(), 4, &mut ret_len),
+                0xC000_0004
+            );
+            assert_eq!(
+                ntdll_nt_query_information_thread(u64::MAX - 1, 17, buf.as_mut_ptr(), 1, &mut ret_len),
+                0
+            );
+            assert_eq!(buf[0], 1);
+            assert_eq!(
+                ntdll_nt_query_information_thread(u64::MAX - 1, 20, buf.as_mut_ptr(), 4, &mut ret_len),
+                0
+            );
+
+            let rtl_get_ver: extern "win64" fn(*mut u8) -> u32 =
+                core::mem::transmute(resolve_nt("RtlGetVersion"));
+            let mut ver_buf = [0u8; 284];
+            ver_buf[0..4].copy_from_slice(&284u32.to_le_bytes());
+            assert_eq!(rtl_get_ver(ver_buf.as_mut_ptr()), 0);
+            assert_eq!(u32::from_le_bytes([ver_buf[4], ver_buf[5], ver_buf[6], ver_buf[7]]), 10);
+
+            let rtl_nums: extern "win64" fn(*mut u32, *mut u32, *mut u32) =
+                core::mem::transmute(resolve_nt("RtlGetNtVersionNumbers"));
+            let (mut maj, mut min, mut bld) = (0u32, 0u32, 0u32);
+            rtl_nums(&mut maj, &mut min, &mut bld);
+            assert_eq!((maj, min, bld & 0xFFFF), (10, 0, 19045));
+
+            let nt_delay: extern "win64" fn(u8, *const i64) -> u32 =
+                core::mem::transmute(resolve_nt("NtDelayExecution"));
+            let one_ms = -10_000i64;
+            assert_eq!(nt_delay(0, &one_ms), 0);
+
+            let ldr_reg: extern "win64" fn(u32, u64, u64, *mut u64) -> u32 =
+                core::mem::transmute(resolve_nt("LdrRegisterDllNotification"));
+            let ldr_unreg: extern "win64" fn(u64) -> u32 =
+                core::mem::transmute(resolve_nt("LdrUnregisterDllNotification"));
+            let mut cookie = 0u64;
+            assert_eq!(ldr_reg(0, 0, 0, &mut cookie), 0);
+            assert_ne!(cookie, 0);
+            assert_eq!(ldr_unreg(cookie), 0);
+
+            for sym in [
+                "RtlVerifyVersionInfo",
+                "DbgBreakPoint",
+                "__C_specific_handler",
+                "RtlAddVectoredExceptionHandler",
+                "RtlRemoveVectoredExceptionHandler",
+            ] {
+                let _ = resolve_nt(sym);
+            }
+        }
     }
 }

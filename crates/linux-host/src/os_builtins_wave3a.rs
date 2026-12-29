@@ -578,7 +578,58 @@ extern "win64" fn advapi32_system_function_036(buf: *mut u8, len: u32) -> u8 {
 
 // Stubs dingin advapi32 (SCM, CryptoAPI legacy, Token/SID, EventLog)
 define_traced_stub!(adv_stub_adj_tok, "advapi32.dll", "AdjustTokenPrivileges", StubReturnKind::One);
-define_traced_stub!(adv_stub_sid_str, "advapi32.dll", "ConvertSidToStringSidW", StubReturnKind::Win32Error(120));
+
+extern "win64" fn advapi32_convert_sid_to_string_sid_w(
+    sid: *const u8,
+    string_sid_out: *mut *mut u16,
+) -> i32 {
+    if sid.is_null() || string_sid_out.is_null() {
+        crate::win64_api::set_current_last_error(87); // ERROR_INVALID_PARAMETER
+        return 0;
+    }
+    // SAFETY: Struktur `SID` biner minimal 8 byte (revision, sub_auth_count, 6-byte BE authority).
+    let (revision, sub_count, auth) = unsafe {
+        let rev = sid.read();
+        let cnt = usize::from(sid.add(1).read()).min(15);
+        let mut auth_val = 0u64;
+        for idx in 0..6usize {
+            auth_val = (auth_val << 8) | u64::from(sid.add(2 + idx).read());
+        }
+        (rev, cnt, auth_val)
+    };
+    let mut text = SmallVec::<[u8; 96]>::new();
+    let _ = core::fmt::Write::write_fmt(
+        &mut crate::win64_api::StackFmtBuf(&mut text),
+        format_args!("S-{revision}-{auth}"),
+    );
+    for idx in 0..sub_count {
+        // SAFETY: Pemanggil menjamin `sid` memuat `sub_count` sub-authority `u32` mulai offset 8.
+        let sub = unsafe { sid.add(8 + idx * 4).cast::<u32>().read_unaligned() };
+        let _ = core::fmt::Write::write_fmt(
+            &mut crate::win64_api::StackFmtBuf(&mut text),
+            format_args!("-{sub}"),
+        );
+    }
+    let text_str = core::str::from_utf8(&text).unwrap_or("S-1-5-18");
+    let mut wide = windows_runtime::unicode::utf8_to_utf16le(text_str);
+    wide.push(0);
+    let bytes_needed = u64::try_from(wide.len().saturating_mul(2)).unwrap_or(2);
+    let alloc_ptr = crate::win64_api::win64_heap_alloc(
+        windows_runtime::nt_types::Handle::PROCESS_HEAP_HANDLE.0,
+        0x0000_0008,
+        bytes_needed,
+    );
+    if alloc_ptr.is_null() {
+        return 0;
+    }
+    let dst = alloc_ptr.cast::<u16>();
+    // SAFETY: `dst` baru dialokasikan sepanjang `wide.len() * 2` byte.
+    unsafe {
+        core::ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
+        string_sid_out.write_unaligned(dst);
+    }
+    1
+}
 define_traced_stub!(adv_stub_crypt_dec, "advapi32.dll", "CryptDecrypt", StubReturnKind::Win32Error(120));
 define_traced_stub!(adv_stub_crypt_der, "advapi32.dll", "CryptDeriveKey", StubReturnKind::Win32Error(120));
 define_traced_stub!(adv_stub_crypt_dk, "advapi32.dll", "CryptDestroyKey", StubReturnKind::One);
@@ -679,7 +730,7 @@ pub fn resolve_advapi32_wave3a_symbol(name: &str) -> Option<VirtualAddress> {
         "ChangeServiceConfigW" => (crate::scm_device_api::advapi32_change_service_config_w as *const ()).addr(),
         "CloseServiceHandle" => (crate::scm_device_api::advapi32_close_service_handle as *const ()).addr(),
         "ControlService" => (crate::scm_device_api::advapi32_control_service as *const ()).addr(),
-        "ConvertSidToStringSidW" => (adv_stub_sid_str as *const ()).addr(),
+        "ConvertSidToStringSidW" => (advapi32_convert_sid_to_string_sid_w as *const ()).addr(),
         "CreateServiceW" => (crate::scm_device_api::advapi32_create_service_w as *const ()).addr(),
         "CryptDecrypt" => (adv_stub_crypt_dec as *const ()).addr(),
         "CryptDeriveKey" => (adv_stub_crypt_der as *const ()).addr(),
@@ -1332,7 +1383,160 @@ pub fn resolve_wlanapi_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress
     Some(VirtualAddress::new(u64::try_from(addr).ok()?))
 }
 
-define_traced_stub!(iphlp_stub_addrs, "iphlpapi.dll", "GetAdaptersAddresses", StubReturnKind::Win32Error(111));
+/// SockAddrInLayout - Layout ABI `SOCKADDR_IN` IPv4 (16 byte fixed-width).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct SockAddrInLayout {
+    sin_family: u16,
+    sin_port: u16,
+    sin_addr: [u8; 4],
+    sin_zero: [u8; 8],
+}
+
+const _: () = assert!(core::mem::size_of::<SockAddrInLayout>() == 16);
+
+/// IpAdapterUnicastAddressLayout - Layout ABI `IP_ADAPTER_UNICAST_ADDRESS_LH` Win64 (64 byte).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct IpAdapterUnicastAddressLayout {
+    length: u32,
+    flags: u32,
+    next: u64,
+    sockaddr_ptr: u64,
+    sockaddr_len: i32,
+    prefix_origin: u32,
+    suffix_origin: u32,
+    dad_state: u32,
+    valid_lifetime: u32,
+    preferred_lifetime: u32,
+    lease_lifetime: u32,
+    on_link_prefix_length: u8,
+    padding0: [u8; 7],
+}
+
+const _: () = assert!(core::mem::size_of::<IpAdapterUnicastAddressLayout>() == 64);
+const _: () = assert!(core::mem::offset_of!(IpAdapterUnicastAddressLayout, sockaddr_ptr) == 16);
+
+extern "win64" fn iphlpapi_get_adapters_addresses(
+    _family: u32,
+    _flags: u32,
+    _reserved: u64,
+    adapter_addresses: *mut u8,
+    size_pointer: *mut u32,
+) -> u32 {
+    const ERROR_BUFFER_OVERFLOW: u32 = 111;
+    const ERROR_INVALID_PARAMETER: u32 = 87;
+    const ADAPTER_HDR_SIZE: usize = 448;
+    const UNICAST_OFF: usize = ADAPTER_HDR_SIZE;
+    const SOCKADDR_OFF: usize = UNICAST_OFF + core::mem::size_of::<IpAdapterUnicastAddressLayout>();
+    const NAME_OFF: usize = SOCKADDR_OFF + core::mem::size_of::<SockAddrInLayout>();
+    const FRIENDLY_OFF: usize = NAME_OFF + 16;
+    const TOTAL_NEEDED: usize = FRIENDLY_OFF + 32;
+
+    if size_pointer.is_null() {
+        return ERROR_INVALID_PARAMETER;
+    }
+    let needed_u32 = u32::try_from(TOTAL_NEEDED).unwrap_or(576);
+    // SAFETY: `size_pointer` diverifikasi non-null dan readable 4 byte.
+    let cap = unsafe { size_pointer.read_unaligned() };
+    if adapter_addresses.is_null() || cap < needed_u32 {
+        // SAFETY: `size_pointer` diverifikasi non-null dan writable 4 byte.
+        unsafe { size_pointer.write_unaligned(needed_u32) };
+        return ERROR_BUFFER_OVERFLOW;
+    }
+    let base_addr = u64::try_from(adapter_addresses.addr()).unwrap_or(0);
+    let unicast_addr = base_addr.saturating_add(u64::try_from(UNICAST_OFF).unwrap_or(448));
+    let sockaddr_addr = base_addr.saturating_add(u64::try_from(SOCKADDR_OFF).unwrap_or(512));
+    let name_addr = base_addr.saturating_add(u64::try_from(NAME_OFF).unwrap_or(528));
+    let friendly_addr = base_addr.saturating_add(u64::try_from(FRIENDLY_OFF).unwrap_or(544));
+
+    // SAFETY: `cap >= TOTAL_NEEDED` menjamin `adapter_addresses` writable sepanjang `TOTAL_NEEDED` byte.
+    unsafe {
+        core::ptr::write_bytes(adapter_addresses, 0, TOTAL_NEEDED);
+        // `IP_ADAPTER_ADDRESSES_LH` field ABI x64:
+        // +0x00 Length = 448, +0x04 IfIndex = 1, +0x10 AdapterName, +0x18 FirstUnicastAddress,
+        // +0x40 Description, +0x48 FriendlyName, +0x50 PhysicalAddress[6], +0x58 PhysicalAddressLength = 6,
+        // +0x60 Mtu = 1500, +0x64 IfType = 6 (Ethernet), +0x68 OperStatus = 1 (IfOperStatusUp),
+        // juga tulis +0x64/+0x68 dengan tepat:
+        // Verifikasi offset standar Windows x64 `IP_ADAPTER_ADDRESSES_LH`:
+        // +0x00 Length(4), +0x04 IfIndex(4), +0x08 Next(8), +0x10 AdapterName(8), +0x18 FirstUnicastAddress(8),
+        // +0x20 FirstAnycast(8), +0x28 FirstMulticast(8), +0x30 FirstDnsServer(8), +0x38 DnsSuffix(8),
+        // +0x40 Description(8), +0x48 FriendlyName(8), +0x50 PhysicalAddress[8], +0x58 PhysicalAddressLength(4),
+        // +0x5C Flags(4), +0x60 Mtu(4), +0x64 OperStatus? (IfType=+0x64, OperStatus=+0x68; beberapa SDK memetakan +0x64=IfType/OperStatus).
+        adapter_addresses
+            .cast::<u32>()
+            .write_unaligned(u32::try_from(ADAPTER_HDR_SIZE).unwrap_or(448));
+        adapter_addresses.add(4).cast::<u32>().write_unaligned(1); // IfIndex
+        adapter_addresses.add(16).cast::<u64>().write_unaligned(name_addr); // AdapterName
+        adapter_addresses.add(24).cast::<u64>().write_unaligned(unicast_addr); // FirstUnicastAddress
+        adapter_addresses.add(64).cast::<u64>().write_unaligned(friendly_addr); // Description
+        adapter_addresses.add(72).cast::<u64>().write_unaligned(friendly_addr); // FriendlyName
+        let mac: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x01];
+        core::ptr::copy_nonoverlapping(mac.as_ptr(), adapter_addresses.add(80), mac.len());
+        adapter_addresses.add(88).cast::<u32>().write_unaligned(6); // PhysicalAddressLength
+        adapter_addresses.add(96).cast::<u32>().write_unaligned(1500); // Mtu
+        adapter_addresses.add(100).cast::<u32>().write_unaligned(6); // IfType = IF_TYPE_ETHERNET_CSMACD
+        adapter_addresses.add(104).cast::<u32>().write_unaligned(1); // OperStatus = IfOperStatusUp
+
+        let unicast = IpAdapterUnicastAddressLayout {
+            length: u32::try_from(core::mem::size_of::<IpAdapterUnicastAddressLayout>()).unwrap_or(64),
+            flags: 0,
+            next: 0,
+            sockaddr_ptr: sockaddr_addr,
+            sockaddr_len: 16,
+            prefix_origin: 1,
+            suffix_origin: 1,
+            dad_state: 4, // IpDadStatePreferred
+            valid_lifetime: 0xFFFF_FFFF,
+            preferred_lifetime: 0xFFFF_FFFF,
+            lease_lifetime: 0xFFFF_FFFF,
+            on_link_prefix_length: 8,
+            padding0: [0; 7],
+        };
+        adapter_addresses
+            .add(UNICAST_OFF)
+            .cast::<IpAdapterUnicastAddressLayout>()
+            .write_unaligned(unicast);
+
+        let sockaddr = SockAddrInLayout {
+            sin_family: 2, // AF_INET
+            sin_port: 0,
+            sin_addr: [127, 0, 0, 1],
+            sin_zero: [0; 8],
+        };
+        adapter_addresses
+            .add(SOCKADDR_OFF)
+            .cast::<SockAddrInLayout>()
+            .write_unaligned(sockaddr);
+
+        let name_bytes = b"eth0\0";
+        core::ptr::copy_nonoverlapping(
+            name_bytes.as_ptr(),
+            adapter_addresses.add(NAME_OFF),
+            name_bytes.len(),
+        );
+        let friendly_w: [u16; 9] = [
+            u16::from(b'E'),
+            u16::from(b't'),
+            u16::from(b'h'),
+            u16::from(b'e'),
+            u16::from(b'r'),
+            u16::from(b'n'),
+            u16::from(b'e'),
+            u16::from(b't'),
+            0,
+        ];
+        for (idx, &ch) in friendly_w.iter().enumerate() {
+            adapter_addresses
+                .add(FRIENDLY_OFF + idx * 2)
+                .cast::<u16>()
+                .write_unaligned(ch);
+        }
+        size_pointer.write_unaligned(needed_u32);
+    }
+    0 // ERROR_SUCCESS
+}
+
 define_traced_stub!(iphlp_stub_info, "iphlpapi.dll", "GetAdaptersInfo", StubReturnKind::Win32Error(232));
 define_traced_stub!(iphlp_stub_tcp, "iphlpapi.dll", "GetExtendedTcpTable", StubReturnKind::Win32Error(120));
 define_traced_stub!(iphlp_stub_udp, "iphlpapi.dll", "GetExtendedUdpTable", StubReturnKind::Win32Error(120));
@@ -1353,7 +1557,7 @@ pub fn resolve_iphlpapi_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddres
         return None;
     };
     let addr = match name {
-        "GetAdaptersAddresses" => (iphlp_stub_addrs as *const ()).addr(),
+        "GetAdaptersAddresses" => (iphlpapi_get_adapters_addresses as *const ()).addr(),
         "GetAdaptersInfo" => (iphlp_stub_info as *const ()).addr(),
         "GetExtendedTcpTable" => (iphlp_stub_tcp as *const ()).addr(),
         "GetExtendedUdpTable" => (iphlp_stub_udp as *const ()).addr(),
@@ -1744,6 +1948,79 @@ mod tests {
                 resolve_wldap32_symbol(SymbolLookup::Ordinal(ord)).is_some(),
                 "missing wldap32.dll!#{ord}"
             );
+        }
+    }
+
+    #[test]
+    fn os_builtins_wave3a_convert_sid_to_string_and_get_adapters_addresses_succeed() {
+        let _serial = crate::win64_api::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
+        let lock = crate::sync_primitives::FutexLock::new(
+            crate::win64_api::tests::make_test_state_for_sibling(),
+        );
+        let _guard = crate::win64_api::ActiveRuntimeGuard::install(&lock);
+
+        let Some(sid_va) = crate::dxvk_support_api::resolve_advapi32_symbol(SymbolLookup::Name(
+            "ConvertSidToStringSidW",
+        )) else {
+            panic!("missing ConvertSidToStringSidW");
+        };
+        let Some(addr_va) =
+            resolve_iphlpapi_symbol(SymbolLookup::Name("GetAdaptersAddresses"))
+        else {
+            panic!("missing GetAdaptersAddresses");
+        };
+
+        // SAFETY: Memanggil fungsi `extern "win64"` yang baru diresolusi.
+        unsafe {
+            let convert_sid: extern "win64" fn(*const u8, *mut *mut u16) -> i32 =
+                core::mem::transmute(core::ptr::with_exposed_provenance::<()>(
+                    usize::try_from(sid_va.as_u64()).unwrap_or(0),
+                ));
+            // SID S-1-5-21-100-200-300-1001
+            let mut sid_bytes = [0u8; 28];
+            sid_bytes[0] = 1; // Revision
+            sid_bytes[1] = 5; // SubAuthorityCount
+            sid_bytes[7] = 5; // NT Authority
+            sid_bytes[8..12].copy_from_slice(&21u32.to_le_bytes());
+            sid_bytes[12..16].copy_from_slice(&100u32.to_le_bytes());
+            sid_bytes[16..20].copy_from_slice(&200u32.to_le_bytes());
+            sid_bytes[20..24].copy_from_slice(&300u32.to_le_bytes());
+            sid_bytes[24..28].copy_from_slice(&1001u32.to_le_bytes());
+            let mut out_wstr: *mut u16 = core::ptr::null_mut();
+            assert_eq!(convert_sid(sid_bytes.as_ptr(), &mut out_wstr), 1);
+            assert!(!out_wstr.is_null());
+            let mut units = SmallVec::<[u16; 64]>::new();
+            let mut idx = 0usize;
+            loop {
+                let u = out_wstr.add(idx).read();
+                if u == 0 {
+                    break;
+                }
+                units.push(u);
+                idx += 1;
+            }
+            let utf8 = windows_runtime::unicode::utf16le_to_utf8(&units);
+            assert_eq!(core::str::from_utf8(&utf8).ok(), Some("S-1-5-21-100-200-300-1001"));
+            assert_eq!(convert_sid(core::ptr::null(), &mut out_wstr), 0);
+
+            let get_adapters: extern "win64" fn(u32, u32, u64, *mut u8, *mut u32) -> u32 =
+                core::mem::transmute(core::ptr::with_exposed_provenance::<()>(
+                    usize::try_from(addr_va.as_u64()).unwrap_or(0),
+                ));
+            assert_eq!(get_adapters(0, 0, 0, core::ptr::null_mut(), core::ptr::null_mut()), 87);
+            let mut buf_len = 0u32;
+            assert_eq!(get_adapters(0, 0, 0, core::ptr::null_mut(), &mut buf_len), 111);
+            assert!(buf_len >= 448);
+            let mut buf = alloc::vec![0u8; usize::try_from(buf_len).unwrap_or(1024)];
+            assert_eq!(get_adapters(0, 0, 0, buf.as_mut_ptr(), &mut buf_len), 0);
+            // IfIndex (+4) == 1, FirstUnicastAddress (+24) != 0, IfType (+100) == 6, OperStatus (+104) == 1.
+            assert_eq!(u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]), 1);
+            let unicast_ptr = u64::from_le_bytes([
+                buf[24], buf[25], buf[26], buf[27], buf[28], buf[29], buf[30], buf[31],
+            ]);
+            assert_ne!(unicast_ptr, 0);
+            assert_eq!(u32::from_le_bytes([buf[100], buf[101], buf[102], buf[103]]), 6);
+            assert_eq!(u32::from_le_bytes([buf[104], buf[105], buf[106], buf[107]]), 1);
         }
     }
 }

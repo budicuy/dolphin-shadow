@@ -12,9 +12,12 @@ use smallvec::SmallVec;
 use windows_runtime::handle_table::HandleEntry;
 use windows_runtime::iocp_types::{CompletionPacket, CompletionQueue, IocpId};
 use windows_runtime::nt_types::{
-    Handle, INFINITE, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT, Win32Error,
+    Handle, INFINITE, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT, WaitMode, Win32Error,
 };
-use windows_runtime::ntsync::{EventResetMode, InitialEventState, NtSyncBackend, NtSyncObjectId, NtSyncWaitOutcome};
+use windows_runtime::ntsync::{
+    EventResetMode, InitialEventState, NtSyncBackend, NtSyncObjectId, NtSyncWaitMultipleOutcome,
+    NtSyncWaitOutcome,
+};
 use windows_runtime::unicode::{utf8_to_utf16le, utf16le_to_utf8};
 
 use crate::kernel32_wave3a::{
@@ -197,18 +200,593 @@ impl Drop for TimerShared {
 
 static NEXT_TIMER_QUEUE_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_TIMER_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_TP_OBJECT_ID: AtomicU64 = AtomicU64::new(1);
 static TIMER_RECORDS: FutexLock<Vec<Arc<TimerShared>>> = FutexLock::new(Vec::new());
+static IOCP_FILE_ASSOCS: FutexLock<Vec<(u64, u64, u64)>> = FutexLock::new(Vec::new());
 
-/// cancel_all_timers - Membatalkan seluruh timer `TimerQueue` aktif sebelum `reap_all()`.
+/// Signature callback Threadpool Work (`PTP_WORK_CALLBACK`).
+pub(crate) type TpWorkCallbackFn = extern "win64" fn(u64, *mut u8, u64);
+/// Signature callback Threadpool Timer (`PTP_TIMER_CALLBACK`).
+pub(crate) type TpTimerCallbackFn = extern "win64" fn(u64, *mut u8, u64);
+/// Signature callback Threadpool Wait (`PTP_WAIT_CALLBACK`).
+pub(crate) type TpWaitCallbackFn = extern "win64" fn(u64, *mut u8, u64, u32);
+
+struct TpWorkRecord {
+    id: u64,
+    callback: TpWorkCallbackFn,
+    context_addr: usize,
+}
+
+struct TpTimerShared {
+    id: u64,
+    callback: TpTimerCallbackFn,
+    context_addr: usize,
+    stop_event: NtSyncObjectId,
+    cancelled: AtomicBool,
+    generation: AtomicU32,
+}
+
+impl Drop for TpTimerShared {
+    fn drop(&mut self) {
+        if let Ok(raw) = i32::try_from(self.stop_event.0) {
+            let _ = sys_close(FileDescriptor::from_raw(raw));
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum WaitCallbackKind {
+    TpWait(TpWaitCallbackFn),
+    LegacyWait(WaitOrTimerCallbackFn),
+}
+
+struct TpWaitShared {
+    id: u64,
+    kind: WaitCallbackKind,
+    context_addr: usize,
+    stop_event: NtSyncObjectId,
+    cancelled: AtomicBool,
+    generation: AtomicU32,
+}
+
+impl Drop for TpWaitShared {
+    fn drop(&mut self) {
+        if let Ok(raw) = i32::try_from(self.stop_event.0) {
+            let _ = sys_close(FileDescriptor::from_raw(raw));
+        }
+    }
+}
+
+static TP_WORKS: FutexLock<Vec<TpWorkRecord>> = FutexLock::new(Vec::new());
+static TP_TIMERS: FutexLock<Vec<Arc<TpTimerShared>>> = FutexLock::new(Vec::new());
+static TP_WAITS: FutexLock<Vec<Arc<TpWaitShared>>> = FutexLock::new(Vec::new());
+
+/// notify_iocp_for_overlapped_io - Mengirim paket penyelesaian IOCP jika `file_handle` terasosiasi.
+///
+/// # Parameters
+/// - `file_handle`: Handle berkas Win32 yang menyelesaikan operasi `OVERLAPPED`.
+/// - `bytes`: Jumlah byte yang berhasil ditransfer.
+/// - `overlapped_addr`: Alamat struktur `OVERLAPPED` pemanggil.
+pub(crate) fn notify_iocp_for_overlapped_io(file_handle: u64, bytes: u32, overlapped_addr: u64) {
+    let assoc = {
+        let guard = IOCP_FILE_ASSOCS.lock();
+        guard
+            .iter()
+            .find(|(fh, _, _)| *fh == file_handle)
+            .map(|&(_, port, key)| (port, key))
+    };
+    if let Some((port_handle, key)) = assoc {
+        let _ = k32_post_queued_completion_status(port_handle, bytes, key, overlapped_addr);
+    }
+}
+
+/// clear_iocp_assoc - Menghapus asosiasi `file_handle` dari tabel IOCP saat `CloseHandle`.
+///
+/// # Parameters
+/// - `file_handle`: Handle berkas yang sedang ditutup.
+pub(crate) fn clear_iocp_assoc(file_handle: u64) {
+    IOCP_FILE_ASSOCS.lock().retain(|(fh, _, _)| *fh != file_handle);
+}
+
+/// cancel_all_timers - Membatalkan seluruh timer & wait threadpool aktif sebelum `reap_all()`.
 pub(crate) fn cancel_all_timers() {
-    let drained: Vec<Arc<TimerShared>> = {
+    let drained_tq: Vec<Arc<TimerShared>> = {
         let mut guard = TIMER_RECORDS.lock();
         guard.drain(..).collect()
     };
-    for rec in drained {
+    for rec in drained_tq {
         rec.cancelled.store(true, Ordering::Release);
         let _ = LinuxNtSyncDevice::set_event_raw(rec.stop_event);
     }
+    let drained_tp_timers: Vec<Arc<TpTimerShared>> = {
+        let mut guard = TP_TIMERS.lock();
+        guard.drain(..).collect()
+    };
+    for rec in drained_tp_timers {
+        rec.cancelled.store(true, Ordering::Release);
+        let _ = LinuxNtSyncDevice::set_event_raw(rec.stop_event);
+    }
+    let drained_tp_waits: Vec<Arc<TpWaitShared>> = {
+        let mut guard = TP_WAITS.lock();
+        guard.drain(..).collect()
+    };
+    for rec in drained_tp_waits {
+        rec.cancelled.store(true, Ordering::Release);
+        let _ = LinuxNtSyncDevice::set_event_raw(rec.stop_event);
+    }
+    TP_WORKS.lock().clear();
+    IOCP_FILE_ASSOCS.lock().clear();
+}
+
+struct TpWorkDispatch {
+    callback: TpWorkCallbackFn,
+    context_addr: usize,
+    work_id: u64,
+}
+
+extern "win64" fn tp_work_worker(raw: *mut u8) -> u32 {
+    if raw.is_null() {
+        return 0;
+    }
+    // SAFETY: `raw` berasal dari `Box::into_raw` pada `k32_submit_threadpool_work`.
+    let job = unsafe { Box::from_raw(raw.cast::<TpWorkDispatch>()) };
+    let ctx_ptr = core::ptr::with_exposed_provenance_mut::<u8>(job.context_addr);
+    (job.callback)(0, ctx_ptr, job.work_id);
+    0
+}
+
+struct TpTimerDispatch {
+    shared: Arc<TpTimerShared>,
+    device_fd: FileDescriptor,
+    due_ms: u32,
+    period_ms: u32,
+    gen_id: u32,
+}
+
+// SAFETY: `TpTimerDispatch` dikirim satu kali secara eksklusif ke thread worker baru.
+unsafe impl Send for TpTimerDispatch {}
+
+extern "win64" fn tp_timer_worker(raw: *mut u8) -> u32 {
+    if raw.is_null() {
+        return 0;
+    }
+    // SAFETY: `raw` berasal dari `Box::into_raw` pada `k32_set_threadpool_timer`.
+    let job = unsafe { Box::from_raw(raw.cast::<TpTimerDispatch>()) };
+    let outcome =
+        LinuxNtSyncDevice::wait_single_raw(job.device_fd, job.shared.stop_event, job.due_ms);
+    if !job.shared.cancelled.load(Ordering::Acquire)
+        && job.shared.generation.load(Ordering::Acquire) == job.gen_id
+        && !matches!(outcome, Ok(NtSyncWaitOutcome::Signaled))
+    {
+        let ctx_ptr = core::ptr::with_exposed_provenance_mut::<u8>(job.shared.context_addr);
+        (job.shared.callback)(0, ctx_ptr, job.shared.id);
+        while job.period_ms > 0
+            && !job.shared.cancelled.load(Ordering::Acquire)
+            && job.shared.generation.load(Ordering::Acquire) == job.gen_id
+        {
+            let tick = LinuxNtSyncDevice::wait_single_raw(
+                job.device_fd,
+                job.shared.stop_event,
+                job.period_ms,
+            );
+            if job.shared.cancelled.load(Ordering::Acquire)
+                || job.shared.generation.load(Ordering::Acquire) != job.gen_id
+                || matches!(tick, Ok(NtSyncWaitOutcome::Signaled))
+            {
+                break;
+            }
+            (job.shared.callback)(0, ctx_ptr, job.shared.id);
+        }
+    }
+    0
+}
+
+struct TpWaitDispatch {
+    shared: Arc<TpWaitShared>,
+    device_fd: FileDescriptor,
+    target_obj: NtSyncObjectId,
+    timeout_ms: u32,
+    execute_once: bool,
+    gen_id: u32,
+}
+
+// SAFETY: `TpWaitDispatch` dikirim satu kali secara eksklusif ke thread worker baru.
+unsafe impl Send for TpWaitDispatch {}
+
+extern "win64" fn tp_wait_worker(raw: *mut u8) -> u32 {
+    if raw.is_null() {
+        return 0;
+    }
+    // SAFETY: `raw` berasal dari `Box::into_raw` pada `k32_set_threadpool_wait` / `k32_register_wait_for_single_object`.
+    let job = unsafe { Box::from_raw(raw.cast::<TpWaitDispatch>()) };
+    let objects = [job.target_obj, job.shared.stop_event];
+    loop {
+        if job.shared.cancelled.load(Ordering::Acquire)
+            || job.shared.generation.load(Ordering::Acquire) != job.gen_id
+        {
+            break;
+        }
+        let outcome = LinuxNtSyncDevice::wait_multiple_raw(
+            job.device_fd,
+            &objects,
+            WaitMode::Any,
+            job.timeout_ms,
+        );
+        if job.shared.cancelled.load(Ordering::Acquire)
+            || job.shared.generation.load(Ordering::Acquire) != job.gen_id
+        {
+            break;
+        }
+        let ctx_ptr = core::ptr::with_exposed_provenance_mut::<u8>(job.shared.context_addr);
+        match outcome {
+            Ok(NtSyncWaitMultipleOutcome::Signaled(0)) => match job.shared.kind {
+                WaitCallbackKind::TpWait(cb) => cb(0, ctx_ptr, job.shared.id, WAIT_OBJECT_0),
+                WaitCallbackKind::LegacyWait(cb) => cb(ctx_ptr, 0),
+            },
+            Ok(NtSyncWaitMultipleOutcome::TimedOut) => match job.shared.kind {
+                WaitCallbackKind::TpWait(cb) => cb(0, ctx_ptr, job.shared.id, WAIT_TIMEOUT),
+                WaitCallbackKind::LegacyWait(cb) => cb(ctx_ptr, 1),
+            },
+            _ => break,
+        }
+        if job.execute_once {
+            break;
+        }
+    }
+    0
+}
+
+fn filetime_timeout_to_ms(pft: *const i64) -> u32 {
+    if pft.is_null() {
+        return INFINITE;
+    }
+    // SAFETY: `pft` non-null dan menunjuk `FILETIME`/`i64` 8 byte valid.
+    let val = unsafe { pft.read_unaligned() };
+    if val == 0 {
+        return 0;
+    }
+    if val < 0 {
+        let rel_100ns = val.unsigned_abs();
+        let ms = rel_100ns / 10_000;
+        u32::try_from(ms).unwrap_or(INFINITE - 1)
+    } else {
+        const EPOCH_DIFF_100NS: u128 = 116_444_736_000_000_000;
+        let unix_ns = crate::syscall::sys_clock_gettime_realtime_ns().unwrap_or(0);
+        let now_100ns = (u128::try_from(unix_ns.max(0)).unwrap_or(0) / 100)
+            .saturating_add(EPOCH_DIFF_100NS);
+        let target_100ns = u128::from(val.unsigned_abs());
+        let delta_ms = target_100ns.saturating_sub(now_100ns) / 10_000;
+        u32::try_from(delta_ms).unwrap_or(INFINITE - 1)
+    }
+}
+
+/// k32_create_threadpool_work - Membuat objek kerja Threadpool berbasis `/dev/ntsync`.
+pub(crate) extern "win64" fn k32_create_threadpool_work(
+    callback: Option<TpWorkCallbackFn>,
+    context: *mut u8,
+    _env: u64,
+) -> u64 {
+    let Some(cb) = callback else {
+        set_current_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    let id = 0x5450_5700_0000_0000u64 | NEXT_TP_OBJECT_ID.fetch_add(1, Ordering::Relaxed);
+    TP_WORKS.lock().push(TpWorkRecord {
+        id,
+        callback: cb,
+        context_addr: context.addr(),
+    });
+    trace_named_call("kernel32.dll", "CreateThreadpoolWork", id);
+    id
+}
+
+/// k32_submit_threadpool_work - Menjadwalkan satu eksekusi callback Threadpool Work.
+pub(crate) extern "win64" fn k32_submit_threadpool_work(work_id: u64) {
+    let found = {
+        let guard = TP_WORKS.lock();
+        guard
+            .iter()
+            .find(|r| r.id == work_id)
+            .map(|r| (r.callback, r.context_addr))
+    };
+    if let Some((callback, context_addr)) = found {
+        let raw = Box::into_raw(Box::new(TpWorkDispatch {
+            callback,
+            context_addr,
+            work_id,
+        }));
+        let th = win64_create_thread(
+            core::ptr::null_mut(),
+            0,
+            Some(tp_work_worker),
+            raw.cast::<u8>(),
+            0,
+            core::ptr::null_mut(),
+        );
+        if th == 0 {
+            // SAFETY: Thread gagal dibuat sehingga `raw` tetap dimiliki pemanggil.
+            unsafe { drop(Box::from_raw(raw)) };
+        } else {
+            let _ = win64_close_handle(th);
+        }
+    }
+    trace_named_call("kernel32.dll", "SubmitThreadpoolWork", work_id);
+}
+
+/// k32_close_threadpool_work - Menghapus objek kerja Threadpool dari registri.
+pub(crate) extern "win64" fn k32_close_threadpool_work(work_id: u64) {
+    TP_WORKS.lock().retain(|r| r.id != work_id);
+    trace_named_call("kernel32.dll", "CloseThreadpoolWork", 0);
+}
+
+/// k32_create_threadpool_timer - Membuat objek timer Threadpool berbasis `/dev/ntsync`.
+pub(crate) extern "win64" fn k32_create_threadpool_timer(
+    callback: Option<TpTimerCallbackFn>,
+    context: *mut u8,
+    _env: u64,
+) -> u64 {
+    let Some(cb) = callback else {
+        set_current_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    let Some(stop_event) = with_runtime(|state| {
+        state
+            .ntsync
+            .create_event(EventResetMode::Manual, InitialEventState::Nonsignaled)
+            .ok()
+    })
+    .flatten() else {
+        set_current_last_error(Win32Error::ERROR_NOT_ENOUGH_MEMORY.0);
+        return 0;
+    };
+    let id = 0x5450_5400_0000_0000u64 | NEXT_TP_OBJECT_ID.fetch_add(1, Ordering::Relaxed);
+    TP_TIMERS.lock().push(Arc::new(TpTimerShared {
+        id,
+        callback: cb,
+        context_addr: context.addr(),
+        stop_event,
+        cancelled: AtomicBool::new(false),
+        generation: AtomicU32::new(0),
+    }));
+    trace_named_call("kernel32.dll", "CreateThreadpoolTimer", id);
+    id
+}
+
+/// k32_set_threadpool_timer - Menjadwalkan atau membatalkan timer Threadpool via `/dev/ntsync`.
+pub(crate) extern "win64" fn k32_set_threadpool_timer(
+    timer_id: u64,
+    pft_due_time: *const i64,
+    ms_period: u32,
+    _ms_window: u32,
+) {
+    let rec = {
+        let guard = TP_TIMERS.lock();
+        guard.iter().find(|r| r.id == timer_id).cloned()
+    };
+    let Some(shared) = rec else {
+        return;
+    };
+    let next_gen = shared.generation.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+    let _ = LinuxNtSyncDevice::set_event_raw(shared.stop_event);
+    if pft_due_time.is_null() {
+        trace_named_call("kernel32.dll", "SetThreadpoolTimer", 0);
+        return;
+    }
+    let Some(device_fd) = with_runtime(|state| state.ntsync.device_fd()) else {
+        return;
+    };
+    let _ = LinuxNtSyncDevice::reset_event_raw(shared.stop_event);
+    let due_ms = filetime_timeout_to_ms(pft_due_time);
+    let raw = Box::into_raw(Box::new(TpTimerDispatch {
+        shared,
+        device_fd,
+        due_ms,
+        period_ms: ms_period,
+        gen_id: next_gen,
+    }));
+    let th = win64_create_thread(
+        core::ptr::null_mut(),
+        0,
+        Some(tp_timer_worker),
+        raw.cast::<u8>(),
+        0,
+        core::ptr::null_mut(),
+    );
+    if th == 0 {
+        // SAFETY: Thread gagal dibuat sehingga `raw` tetap dimiliki pemanggil.
+        unsafe { drop(Box::from_raw(raw)) };
+    } else {
+        let _ = win64_close_handle(th);
+    }
+    trace_named_call("kernel32.dll", "SetThreadpoolTimer", u64::from(due_ms));
+}
+
+/// k32_close_threadpool_timer - Membatalkan dan melepas objek timer Threadpool.
+pub(crate) extern "win64" fn k32_close_threadpool_timer(timer_id: u64) {
+    let removed = {
+        let mut guard = TP_TIMERS.lock();
+        guard
+            .iter()
+            .position(|r| r.id == timer_id)
+            .map(|pos| guard.swap_remove(pos))
+    };
+    if let Some(rec) = removed {
+        rec.cancelled.store(true, Ordering::Release);
+        let _ = LinuxNtSyncDevice::set_event_raw(rec.stop_event);
+    }
+    trace_named_call("kernel32.dll", "CloseThreadpoolTimer", 0);
+}
+
+/// k32_create_threadpool_wait - Membuat objek wait Threadpool berbasis `/dev/ntsync`.
+pub(crate) extern "win64" fn k32_create_threadpool_wait(
+    callback: Option<TpWaitCallbackFn>,
+    context: *mut u8,
+    _env: u64,
+) -> u64 {
+    let Some(cb) = callback else {
+        set_current_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    let Some(stop_event) = with_runtime(|state| {
+        state
+            .ntsync
+            .create_event(EventResetMode::Manual, InitialEventState::Nonsignaled)
+            .ok()
+    })
+    .flatten() else {
+        set_current_last_error(Win32Error::ERROR_NOT_ENOUGH_MEMORY.0);
+        return 0;
+    };
+    let id = 0x5450_5300_0000_0000u64 | NEXT_TP_OBJECT_ID.fetch_add(1, Ordering::Relaxed);
+    TP_WAITS.lock().push(Arc::new(TpWaitShared {
+        id,
+        kind: WaitCallbackKind::TpWait(cb),
+        context_addr: context.addr(),
+        stop_event,
+        cancelled: AtomicBool::new(false),
+        generation: AtomicU32::new(0),
+    }));
+    trace_named_call("kernel32.dll", "CreateThreadpoolWait", id);
+    id
+}
+
+/// k32_set_threadpool_wait - Memasang target handle & timeout untuk objek wait Threadpool.
+pub(crate) extern "win64" fn k32_set_threadpool_wait(
+    wait_id: u64,
+    handle: u64,
+    pft_timeout: *const i64,
+) {
+    let rec = {
+        let guard = TP_WAITS.lock();
+        guard.iter().find(|r| r.id == wait_id).cloned()
+    };
+    let Some(shared) = rec else {
+        return;
+    };
+    let next_gen = shared.generation.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+    let _ = LinuxNtSyncDevice::set_event_raw(shared.stop_event);
+    if handle == 0 {
+        trace_named_call("kernel32.dll", "SetThreadpoolWait", 0);
+        return;
+    }
+    let Some((device_fd, target_obj)) = with_runtime(|state| {
+        let obj = resolve_waitable_ntsync(state, Handle(handle))?;
+        Some((state.ntsync.device_fd(), obj))
+    })
+    .flatten() else {
+        return;
+    };
+    let _ = LinuxNtSyncDevice::reset_event_raw(shared.stop_event);
+    let timeout_ms = filetime_timeout_to_ms(pft_timeout);
+    let raw = Box::into_raw(Box::new(TpWaitDispatch {
+        shared,
+        device_fd,
+        target_obj,
+        timeout_ms,
+        execute_once: true,
+        gen_id: next_gen,
+    }));
+    let th = win64_create_thread(
+        core::ptr::null_mut(),
+        0,
+        Some(tp_wait_worker),
+        raw.cast::<u8>(),
+        0,
+        core::ptr::null_mut(),
+    );
+    if th == 0 {
+        // SAFETY: Thread gagal dibuat sehingga `raw` tetap dimiliki pemanggil.
+        unsafe { drop(Box::from_raw(raw)) };
+    } else {
+        let _ = win64_close_handle(th);
+    }
+    trace_named_call("kernel32.dll", "SetThreadpoolWait", handle);
+}
+
+/// k32_close_threadpool_wait - Membatalkan dan melepas objek wait Threadpool.
+pub(crate) extern "win64" fn k32_close_threadpool_wait(wait_id: u64) {
+    let removed = {
+        let mut guard = TP_WAITS.lock();
+        guard
+            .iter()
+            .position(|r| r.id == wait_id)
+            .map(|pos| guard.swap_remove(pos))
+    };
+    if let Some(rec) = removed {
+        rec.cancelled.store(true, Ordering::Release);
+        let _ = LinuxNtSyncDevice::set_event_raw(rec.stop_event);
+    }
+    trace_named_call("kernel32.dll", "CloseThreadpoolWait", 0);
+}
+
+/// k32_register_wait_for_single_object - Mendaftarkan wait objek `/dev/ntsync` asinkron.
+pub(crate) extern "win64" fn k32_register_wait_for_single_object(
+    ph_new_wait_object: *mut u64,
+    h_object: u64,
+    callback: Option<WaitOrTimerCallbackFn>,
+    context: *mut u8,
+    timeout_ms: u32,
+    flags: u32,
+) -> i32 {
+    const WT_EXECUTEONLYONCE: u32 = 0x0000_0008;
+    if ph_new_wait_object.is_null() {
+        set_current_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let Some(cb) = callback else {
+        set_current_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    let Some((device_fd, target_obj, stop_event)) = with_runtime(|state| {
+        let obj = resolve_waitable_ntsync(state, Handle(h_object))?;
+        let stop = state
+            .ntsync
+            .create_event(EventResetMode::Manual, InitialEventState::Nonsignaled)
+            .ok()?;
+        Some((state.ntsync.device_fd(), obj, stop))
+    })
+    .flatten() else {
+        set_current_last_error(Win32Error::ERROR_INVALID_HANDLE.0);
+        return 0;
+    };
+    let id = 0x5450_5200_0000_0000u64 | NEXT_TP_OBJECT_ID.fetch_add(1, Ordering::Relaxed);
+    let shared = Arc::new(TpWaitShared {
+        id,
+        kind: WaitCallbackKind::LegacyWait(cb),
+        context_addr: context.addr(),
+        stop_event,
+        cancelled: AtomicBool::new(false),
+        generation: AtomicU32::new(1),
+    });
+    TP_WAITS.lock().push(Arc::clone(&shared));
+    let raw = Box::into_raw(Box::new(TpWaitDispatch {
+        shared: Arc::clone(&shared),
+        device_fd,
+        target_obj,
+        timeout_ms,
+        execute_once: (flags & WT_EXECUTEONLYONCE) != 0,
+        gen_id: 1,
+    }));
+    let th = win64_create_thread(
+        core::ptr::null_mut(),
+        0,
+        Some(tp_wait_worker),
+        raw.cast::<u8>(),
+        0,
+        core::ptr::null_mut(),
+    );
+    if th == 0 {
+        // SAFETY: Thread gagal dibuat sehingga `raw` tetap dimiliki pemanggil.
+        unsafe { drop(Box::from_raw(raw)) };
+        shared.cancelled.store(true, Ordering::Release);
+        TP_WAITS.lock().retain(|r| r.id != id);
+        return 0;
+    }
+    let _ = win64_close_handle(th);
+    // SAFETY: `ph_new_wait_object` diverifikasi non-null dan writable 8 byte.
+    unsafe { ph_new_wait_object.write(id) };
+    trace_named_call("kernel32.dll", "RegisterWaitForSingleObject", id);
+    1
 }
 
 struct TimerWorkerArgs {
@@ -305,9 +883,9 @@ fn win32_err_from_errno(err: crate::syscall::Errno) -> u32 {
 // --- IOCP (3 simbol, 100% NTSync-only) ---
 
 extern "win64" fn k32_create_io_completion_port(
-    _file_handle: u64,
+    file_handle: u64,
     existing_port: u64,
-    _completion_key: u64,
+    completion_key: u64,
     _num_concurrent_threads: u32,
 ) -> u64 {
     let result = if existing_port != 0 {
@@ -346,6 +924,15 @@ extern "win64" fn k32_create_io_completion_port(
             }
         }
     };
+    if result != 0 && file_handle != 0 && file_handle != INVALID_HANDLE_VALUE {
+        let mut guard = IOCP_FILE_ASSOCS.lock();
+        if let Some(slot) = guard.iter_mut().find(|(fh, _, _)| *fh == file_handle) {
+            slot.1 = result;
+            slot.2 = completion_key;
+        } else {
+            guard.push((file_handle, result, completion_key));
+        }
+    }
     trace_named_call("kernel32.dll", "CreateIoCompletionPort", result);
     result
 }
@@ -595,12 +1182,14 @@ extern "win64" fn k32_wait_for_threadpool_timer_callbacks(_pti: u64, _cancel_pen
     trace_named_call("kernel32.dll", "WaitForThreadpoolTimerCallbacks", 0);
 }
 
-extern "win64" fn k32_unregister_wait(_wait_handle: u64) -> i32 {
+extern "win64" fn k32_unregister_wait(wait_handle: u64) -> i32 {
+    k32_close_threadpool_wait(wait_handle);
     trace_named_call("kernel32.dll", "UnregisterWait", 1);
     1
 }
 
-extern "win64" fn k32_unregister_wait_ex(_wait_handle: u64, completion_event: u64) -> i32 {
+extern "win64" fn k32_unregister_wait_ex(wait_handle: u64, completion_event: u64) -> i32 {
+    k32_close_threadpool_wait(wait_handle);
     if completion_event != 0 && completion_event != INVALID_HANDLE_VALUE {
         let _ = win64_set_event(completion_event);
     }
@@ -1453,5 +2042,173 @@ mod tests {
             assert_eq!(is_wow64(u64::MAX, &mut wow), 1);
             assert_eq!(wow, 0);
         }
+    }
+
+    static TP_WORK_HIT: AtomicU32 = AtomicU32::new(0);
+    static TP_TIMER_HIT: AtomicU32 = AtomicU32::new(0);
+    static TP_WAIT_HIT: AtomicU32 = AtomicU32::new(0);
+
+    extern "win64" fn test_tp_work_cb(_inst: u64, ctx: *mut u8, _work: u64) {
+        if ctx.addr() == 0x55 {
+            TP_WORK_HIT.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    extern "win64" fn test_tp_timer_cb(_inst: u64, ctx: *mut u8, _timer: u64) {
+        if ctx.addr() == 0x66 {
+            TP_TIMER_HIT.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    extern "win64" fn test_reg_wait_cb(ctx: *mut u8, timed_out: u8) {
+        if ctx.addr() == 0x77 && timed_out == 0 {
+            TP_WAIT_HIT.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    #[test]
+    fn iocp_overlapped_file_io_and_threadpool_work_timer_wait_execute_cleanly() {
+        TP_WORK_HIT.store(0, Ordering::Release);
+        TP_TIMER_HIT.store(0, Ordering::Release);
+        TP_WAIT_HIT.store(0, Ordering::Release);
+
+        let _serial = ACTIVE_RUNTIME_TEST_LOCK.lock();
+        let mut state = make_test_state_for_sibling();
+        let path_nul = b"/tmp/win64_m5_overlapped_iocp.bin\0";
+        let _ = sys_unlinkat(FileDescriptor::AT_FDCWD, path_nul, 0);
+        let Ok(fd) = crate::syscall::sys_openat(
+            FileDescriptor::AT_FDCWD,
+            path_nul,
+            crate::syscall::O_RDWR | crate::syscall::O_CREAT | crate::syscall::O_TRUNC | crate::syscall::O_CLOEXEC,
+            0o600,
+        ) else {
+            panic!("openat temp file failed");
+        };
+        let Some(file_h) = state
+            .handles
+            .insert(HandleEntry::File(windows_runtime::nt_types::FileDescriptorRaw(fd.as_raw())))
+        else {
+            panic!("handle insert failed");
+        };
+        let Ok(ev_obj) = state
+            .ntsync
+            .create_event(EventResetMode::Manual, InitialEventState::Nonsignaled)
+        else {
+            panic!("event create failed");
+        };
+        let Some(ev_h) = state.handles.insert(HandleEntry::NtSyncEvent(ev_obj)) else {
+            panic!("event handle insert failed");
+        };
+
+        let lock = FutexLock::new(state);
+        let _guard = ActiveRuntimeGuard::install(&lock);
+
+        let to_ptr = |name: &str| {
+            let Some(va) =
+                crate::win64_api::resolve_kernel32_symbol(portable_executable::SymbolLookup::Name(name))
+            else {
+                panic!("missing kernel32!{name}");
+            };
+            core::ptr::with_exposed_provenance::<()>(usize::try_from(va.as_u64()).unwrap_or(0))
+        };
+
+        // SAFETY: Memanggil handler `extern "win64"` yang diresolusi di atas.
+        unsafe {
+            let create_iocp: extern "win64" fn(u64, u64, u64, u32) -> u64 =
+                core::mem::transmute(to_ptr("CreateIoCompletionPort"));
+            let get_iocp: extern "win64" fn(u64, *mut u32, *mut u64, *mut u64, u32) -> i32 =
+                core::mem::transmute(to_ptr("GetQueuedCompletionStatus"));
+            let write_file: extern "win64" fn(u64, *const u8, u32, *mut u32, *mut u8) -> i32 =
+                core::mem::transmute(to_ptr("WriteFile"));
+            let read_file: extern "win64" fn(u64, *mut u8, u32, *mut u32, *mut u8) -> i32 =
+                core::mem::transmute(to_ptr("ReadFile"));
+            let get_ov_res: extern "win64" fn(u64, *const u8, *mut u32, i32) -> i32 =
+                core::mem::transmute(to_ptr("GetOverlappedResult"));
+
+            // Asosiasi file handle ke IOCP lalu WriteFile/ReadFile OVERLAPPED.
+            let port = create_iocp(file_h.0, 0, 0xCAFE, 1);
+            assert_ne!(port, 0);
+            let mut ov = [0u8; 32];
+            ov[16..20].copy_from_slice(&4u32.to_le_bytes()); // offset_low = 4
+            let mut written = 0u32;
+            assert_eq!(write_file(file_h.0, b"TEST".as_ptr(), 4, &mut written, ov.as_mut_ptr()), 1);
+            assert_eq!(written, 4);
+            let mut ov_bytes = 0u32;
+            assert_eq!(get_ov_res(file_h.0, ov.as_ptr(), &mut ov_bytes, 1), 1);
+            assert_eq!(ov_bytes, 4);
+
+            let (mut q_bytes, mut q_key, mut q_ov) = (0u32, 0u64, 0u64);
+            assert_eq!(get_iocp(port, &mut q_bytes, &mut q_key, &mut q_ov, 100), 1);
+            assert_eq!((q_bytes, q_key, q_ov), (4, 0xCAFE, u64::try_from(ov.as_ptr().addr()).unwrap_or(0)));
+
+            let mut read_buf = [0u8; 4];
+            let mut read_n = 0u32;
+            assert_eq!(read_file(file_h.0, read_buf.as_mut_ptr(), 4, &mut read_n, ov.as_mut_ptr()), 1);
+            assert_eq!(&read_buf, b"TEST");
+            assert_eq!(win64_close_handle(file_h.0), 1);
+            assert_eq!(win64_close_handle(port), 1);
+
+            // Threadpool Work, Timer, dan RegisterWaitForSingleObject berbasis /dev/ntsync.
+            let create_work: extern "win64" fn(
+                Option<extern "win64" fn(u64, *mut u8, u64)>,
+                *mut u8,
+                u64,
+            ) -> u64 = core::mem::transmute(to_ptr("CreateThreadpoolWork"));
+            let submit_work: extern "win64" fn(u64) = core::mem::transmute(to_ptr("SubmitThreadpoolWork"));
+            let close_work: extern "win64" fn(u64) = core::mem::transmute(to_ptr("CloseThreadpoolWork"));
+            let w = create_work(Some(test_tp_work_cb), core::ptr::without_provenance_mut(0x55), 0);
+            assert_ne!(w, 0);
+            submit_work(w);
+
+            let create_timer: extern "win64" fn(
+                Option<extern "win64" fn(u64, *mut u8, u64)>,
+                *mut u8,
+                u64,
+            ) -> u64 = core::mem::transmute(to_ptr("CreateThreadpoolTimer"));
+            let set_timer: extern "win64" fn(u64, *const i64, u32, u32) =
+                core::mem::transmute(to_ptr("SetThreadpoolTimer"));
+            let close_timer: extern "win64" fn(u64) = core::mem::transmute(to_ptr("CloseThreadpoolTimer"));
+            let t = create_timer(Some(test_tp_timer_cb), core::ptr::without_provenance_mut(0x66), 0);
+            assert_ne!(t, 0);
+            let due_5ms: i64 = -50_000; // 5 ms relatif
+            set_timer(t, &due_5ms, 0, 0);
+
+            let reg_wait: extern "win64" fn(
+                *mut u64,
+                u64,
+                Option<WaitOrTimerCallbackFn>,
+                *mut u8,
+                u32,
+                u32,
+            ) -> i32 = core::mem::transmute(to_ptr("RegisterWaitForSingleObject"));
+            let unreg_wait: extern "win64" fn(u64, u64) -> i32 =
+                core::mem::transmute(to_ptr("UnregisterWaitEx"));
+            let mut wait_h = 0u64;
+            assert_eq!(
+                reg_wait(&mut wait_h, ev_h.0, Some(test_reg_wait_cb), core::ptr::without_provenance_mut(0x77), 2000, 0x8),
+                1
+            );
+            assert_ne!(wait_h, 0);
+            assert_eq!(win64_set_event(ev_h.0), 1);
+
+            for _ in 0..200 {
+                if TP_WORK_HIT.load(Ordering::Acquire) >= 1
+                    && TP_TIMER_HIT.load(Ordering::Acquire) >= 1
+                    && TP_WAIT_HIT.load(Ordering::Acquire) >= 1
+                {
+                    break;
+                }
+                let _ = crate::syscall::sys_nanosleep(2_000_000);
+            }
+            assert!(TP_WORK_HIT.load(Ordering::Acquire) >= 1, "ThreadpoolWork did not run");
+            assert!(TP_TIMER_HIT.load(Ordering::Acquire) >= 1, "ThreadpoolTimer did not fire");
+            assert!(TP_WAIT_HIT.load(Ordering::Acquire) >= 1, "RegisterWait did not fire");
+
+            let _ = unreg_wait(wait_h, 0);
+            close_timer(t);
+            close_work(w);
+            assert_eq!(win64_close_handle(ev_h.0), 1);
+        }
+        let _ = sys_unlinkat(FileDescriptor::AT_FDCWD, path_nul, 0);
     }
 }
