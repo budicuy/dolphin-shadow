@@ -2536,6 +2536,7 @@ impl WaylandConnection {
     }
 
     /// lock_pointer - Mengunci pointer pada `window` melalui unstable pointer v1 bila didukung compositor.
+    #[cfg(test)]
     pub fn lock_pointer(&mut self, window: &WaylandWindowHandle) -> bool {
         self.apply_pointer_constraint(
             window,

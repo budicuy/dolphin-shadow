@@ -4,6 +4,7 @@
 mod ffi;
 mod gdi32_api;
 mod gdi32_wave5b;
+mod input_hub;
 mod ipc_peer_server;
 mod net_crypto_hooks;
 mod ole_com_api;
