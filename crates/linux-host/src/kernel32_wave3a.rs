@@ -1984,8 +1984,10 @@ pub(crate) extern "win64" fn k32_map_view_of_file(
     let Some(nz) = core::num::NonZeroUsize::new(page_len) else {
         return core::ptr::null_mut();
     };
-    let is_copy = (desired_access & FILE_MAP_COPY) != 0;
+    // `FILE_MAP_ALL_ACCESS` (0x000F_001F) mengandung bit 0 (`SECTION_QUERY`), sehingga
+    // copy-on-write (`MAP_PRIVATE`) hanya aktif jika `FILE_MAP_COPY` diminta tanpa `FILE_MAP_WRITE`.
     let is_write = (desired_access & FILE_MAP_WRITE) != 0 || desired_access == FILE_MAP_ALL_ACCESS;
+    let is_copy = (desired_access & FILE_MAP_COPY) != 0 && !is_write;
     let prot = if is_copy || is_write || fd_opt.is_none() {
         PROT_READ | PROT_WRITE
     } else {
@@ -4579,5 +4581,47 @@ mod tests {
         assert_ne!(h_remote, Handle::CURRENT_PROCESS.0);
         assert_eq!(k32_get_process_id(h_remote), remote_pid);
         assert_eq!(crate::win64_api::win64_close_handle(h_remote), 1);
+    }
+
+    #[test]
+    fn k32_map_view_of_file_all_access_is_shared_while_copy_is_private() {
+        let _serial = crate::win64_api::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
+        let state = crate::win64_api::tests::make_test_state_for_sibling();
+        let lock = crate::FutexLock::new(state);
+        let _guard = crate::win64_api::ActiveRuntimeGuard::install(&lock);
+
+        const FILE_MAP_COPY: u32 = 0x0001;
+        const FILE_MAP_READ: u32 = 0x0004;
+        const FILE_MAP_ALL_ACCESS: u32 = 0x000F_001F;
+
+        let h_map = k32_create_file_mapping_w(INVALID_HANDLE_VALUE, 0, 0x04, 0, 4096, core::ptr::null());
+        assert_ne!(h_map, 0);
+
+        let view_all = k32_map_view_of_file(h_map, FILE_MAP_ALL_ACCESS, 0, 0, 4096);
+        let view_ro = k32_map_view_of_file(h_map, FILE_MAP_READ, 0, 0, 4096);
+        let view_cow = k32_map_view_of_file(h_map, FILE_MAP_COPY, 0, 0, 4096);
+        assert!(!view_all.is_null());
+        assert!(!view_ro.is_null());
+        assert!(!view_cow.is_null());
+
+        // Menulis melalui FILE_MAP_ALL_ACCESS wajib tampak di view MAP_SHARED lain.
+        // SAFETY: Ketiga view baru dipetakan sepanjang 4096 byte dari mapping yang sama.
+        unsafe {
+            view_all.cast::<u32>().write(0xCAFE_BABE);
+            assert_eq!(
+                view_ro.cast::<u32>().read(),
+                0xCAFE_BABE,
+                "FILE_MAP_ALL_ACCESS (0xF001F) must use MAP_SHARED, not MAP_PRIVATE"
+            );
+            // Menulis melalui FILE_MAP_COPY wajib bersifat copy-on-write (MAP_PRIVATE).
+            view_cow.cast::<u32>().write(0x1122_3344);
+            assert_eq!(view_cow.cast::<u32>().read(), 0x1122_3344);
+            assert_eq!(view_ro.cast::<u32>().read(), 0xCAFE_BABE);
+        }
+
+        assert_eq!(k32_unmap_view_of_file(view_cow), 1);
+        assert_eq!(k32_unmap_view_of_file(view_ro), 1);
+        assert_eq!(k32_unmap_view_of_file(view_all), 1);
+        assert_eq!(crate::win64_api::win64_close_handle(h_map), 1);
     }
 }
