@@ -467,6 +467,28 @@ extern "win64" fn ntdll_nt_close(handle: u64) -> u32 {
     status
 }
 
+extern "win64" fn ntdll_rtl_format_current_user_key_path(path_out: *mut u8) -> u32 {
+    const STATUS_NOT_IMPLEMENTED: u32 = 0xC000_0002;
+    if !path_out.is_null() {
+        // SAFETY: `UNICODE_STRING` Windows x64 berukuran 16 byte dan writable bila non-null.
+        unsafe { core::ptr::write_bytes(path_out, 0, 16) };
+    }
+    trace_named_call(
+        "ntdll.dll",
+        "RtlFormatCurrentUserKeyPath",
+        u64::from(STATUS_NOT_IMPLEMENTED),
+    );
+    STATUS_NOT_IMPLEMENTED
+}
+
+extern "win64" fn ntdll_rtl_free_unicode_string(unicode_string: *mut u8) {
+    if !unicode_string.is_null() {
+        // SAFETY: Nol-kan `Length` + `MaximumLength` (4 byte) tanpa memanggil allocator asing.
+        unsafe { core::ptr::write_bytes(unicode_string, 0, 4) };
+    }
+    trace_named_call("ntdll.dll", "RtlFreeUnicodeString", 0);
+}
+
 /// resolve_ntdll_symbol - Resolver modul builtin `ntdll.dll` (DXVK + Wave 3A).
 pub fn resolve_ntdll_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> {
     let SymbolLookup::Name(name) = lookup else {
@@ -496,6 +518,10 @@ pub fn resolve_ntdll_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> 
             (crate::win64_api::win64_add_vectored_exception_handler as *const ()).addr()
         }
         "RtlCaptureStackBackTrace" => (ntdll_rtl_capture_stack_back_trace as *const ()).addr(),
+        "RtlFormatCurrentUserKeyPath" => {
+            (ntdll_rtl_format_current_user_key_path as *const ()).addr()
+        }
+        "RtlFreeUnicodeString" => (ntdll_rtl_free_unicode_string as *const ()).addr(),
         "RtlDllShutdownInProgress" => (ntdll_rtl_dll_shutdown_in_progress as *const ()).addr(),
         "RtlGetNtVersionNumbers" => (ntdll_rtl_get_nt_version_numbers as *const ()).addr(),
         "RtlGetVersion" => (ntdll_rtl_get_version as *const ()).addr(),
@@ -1048,6 +1074,18 @@ mod tests {
             let nt_close: extern "win64" fn(u64) -> u32 =
                 core::mem::transmute(resolve_nt("NtClose"));
             assert_eq!(nt_close(0), 0xC000_0008);
+
+            let fmt_key: extern "win64" fn(*mut u8) -> u32 =
+                core::mem::transmute(resolve_nt("RtlFormatCurrentUserKeyPath"));
+            let mut us_buf = [0xAAu8; 16];
+            assert_eq!(fmt_key(us_buf.as_mut_ptr()), 0xC000_0002);
+            assert_eq!(us_buf, [0u8; 16]);
+
+            let free_us: extern "win64" fn(*mut u8) =
+                core::mem::transmute(resolve_nt("RtlFreeUnicodeString"));
+            let mut us_buf2 = [0xBBu8; 16];
+            free_us(us_buf2.as_mut_ptr());
+            assert_eq!(&us_buf2[..4], &[0u8; 4]);
         }
     }
 }

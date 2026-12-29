@@ -1741,8 +1741,30 @@ extern "win64" fn k32_rtl_capture_stack_back_trace(
     0
 }
 
+/// k32_app_policy_get_process_termination_method - Mengembalikan kebijakan terminasi `ExitProcess`.
+extern "win64" fn k32_app_policy_get_process_termination_method(
+    _token: u64,
+    policy_out: *mut u32,
+) -> i32 {
+    if policy_out.is_null() {
+        trace_named_call(
+            "kernel32.dll",
+            "AppPolicyGetProcessTerminationMethod",
+            u64::from(ERROR_INVALID_PARAMETER),
+        );
+        return i32::try_from(ERROR_INVALID_PARAMETER).unwrap_or(87);
+    }
+    // SAFETY: Pemanggil Win64 menjamin `policy_out` non-null writable 4 byte.
+    unsafe { policy_out.write(0) };
+    trace_named_call("kernel32.dll", "AppPolicyGetProcessTerminationMethod", 0);
+    0
+}
+
 pub fn resolve_kernel32_wave5b_symbol(name: &str) -> Option<VirtualAddress> {
     let addr = match name {
+        "AppPolicyGetProcessTerminationMethod" => {
+            (k32_app_policy_get_process_termination_method as *const ()).addr()
+        }
         "AssignProcessToJobObject" => (crate::job_object::k32_assign_process_to_job_object as *const ()).addr(),
         "CancelIoEx" => (os5b_kernel32_001 as *const ()).addr(),
         "CheckRemoteDebuggerPresent" => (k32_check_remote_debugger_present as *const ()).addr(),
@@ -3276,6 +3298,13 @@ mod tests {
             let mut hash = 0xBEEFu32;
             assert_eq!(rtl_bt(0, 4, core::ptr::null_mut(), &mut hash), 0);
             assert_eq!(hash, 0);
+
+            let app_policy: extern "win64" fn(u64, *mut u32) -> i32 =
+                core::mem::transmute(resolve("AppPolicyGetProcessTerminationMethod"));
+            let mut method = 99u32;
+            assert_eq!(app_policy(0, core::ptr::null_mut()), 87);
+            assert_eq!(app_policy(0, &mut method), 0);
+            assert_eq!(method, 0);
         }
     }
 }
