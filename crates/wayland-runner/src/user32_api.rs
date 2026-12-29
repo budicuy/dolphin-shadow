@@ -3171,9 +3171,11 @@ extern "win64" fn user32_set_window_long_a(hwnd: u64, index: i32, value: u32) ->
 extern "win64" fn user32_get_system_metrics(index: i32) -> i32 {
     let (w, h) = primary_output_dimensions();
     match index {
-        0 | 78 => w, // SM_CXSCREEN / SM_CXVIRTUALSCREEN
-        1 | 79 => h, // SM_CYSCREEN / SM_CYVIRTUALSCREEN
-        80 => 1,     // SM_CMONITORS
+        0 | 78 => w,      // SM_CXSCREEN / SM_CXVIRTUALSCREEN
+        1 | 79 => h,      // SM_CYSCREEN / SM_CYVIRTUALSCREEN
+        11..=14 => 32,    // SM_CXICON / SM_CYICON / SM_CXCURSOR / SM_CYCURSOR (96 DPI)
+        49 | 50 => 16,    // SM_CXSMICON / SM_CYSMICON (96 DPI)
+        80 => 1,          // SM_CMONITORS
         _ => 0,
     }
 }
@@ -7412,5 +7414,15 @@ mod tests {
             Some((DEFAULT_CURSOR_HANDLE, false, 120)),
             (DEFAULT_CURSOR_HANDLE, false, 150)
         ));
+    }
+
+    #[test]
+    fn user32_get_system_metrics_reports_standard_cursor_and_icon_sizes() {
+        assert_eq!(user32_get_system_metrics(11), 32); // SM_CXICON
+        assert_eq!(user32_get_system_metrics(12), 32); // SM_CYICON
+        assert_eq!(user32_get_system_metrics(13), 32); // SM_CXCURSOR
+        assert_eq!(user32_get_system_metrics(14), 32); // SM_CYCURSOR
+        assert_eq!(user32_get_system_metrics(49), 16); // SM_CXSMICON
+        assert_eq!(user32_get_system_metrics(50), 16); // SM_CYSMICON
     }
 }
