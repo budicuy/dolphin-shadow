@@ -3143,17 +3143,7 @@ extern "win64" fn k32_get_large_page_minimum() -> u64 {
 }
 
 extern "win64" fn k32_get_native_system_info(out: *mut u8) {
-    if out.is_null() {
-        return;
-    }
-    // SAFETY: `SYSTEM_INFO` 48 byte; set x64 (9), page=4096, cpus=8.
-    unsafe {
-        core::ptr::write_bytes(out, 0, 48);
-        out.cast::<u16>().write_unaligned(9);
-        out.add(4).cast::<u32>().write_unaligned(4096);
-        out.add(32).cast::<u32>().write_unaligned(8);
-        out.add(36).cast::<u32>().write_unaligned(65536);
-    }
+    crate::win64_api::win64_get_system_info(out.cast::<crate::win64_api::SystemInfoLayout>());
 }
 
 extern "win64" fn k32_verify_version_info(_info: u64, _mask: u32, _cond: u64) -> i32 {
@@ -4445,5 +4435,16 @@ mod tests {
             crate::win64_api::try_get_current_last_error(),
             Some(windows_runtime::nt_types::Win32Error::ERROR_INVALID_HANDLE.0)
         );
+    }
+
+    #[test]
+    fn k32_get_native_system_info_sets_allocation_granularity_at_offset_40() {
+        let mut info = [0xAAu8; 48];
+        k32_get_native_system_info(info.as_mut_ptr());
+        assert_eq!(u16::from_le_bytes([info[0], info[1]]), 9);
+        assert_eq!(u32::from_le_bytes([info[4], info[5], info[6], info[7]]), 4096);
+        assert_eq!(u32::from_le_bytes([info[32], info[33], info[34], info[35]]), 8);
+        assert_eq!(u32::from_le_bytes([info[36], info[37], info[38], info[39]]), 8664);
+        assert_eq!(u32::from_le_bytes([info[40], info[41], info[42], info[43]]), 65536);
     }
 }

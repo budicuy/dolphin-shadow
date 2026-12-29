@@ -5199,7 +5199,7 @@ extern "win64" fn win64_get_system_directory_a(buffer: *mut u8, size: u32) -> u3
     len
 }
 
-extern "win64" fn win64_get_system_info(out: *mut SystemInfoLayout) {
+pub(crate) extern "win64" fn win64_get_system_info(out: *mut SystemInfoLayout) {
     if out.is_null() {
         return;
     }
