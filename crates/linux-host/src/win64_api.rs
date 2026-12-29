@@ -4896,14 +4896,25 @@ extern "win64" fn raise_exception_impl(
         }
     }
 
+    let pid = crate::syscall::sys_getpid();
+    let mut loc_buf = [0u8; 128];
+    let loc_len = crate::crash_handler::format_fault_location(caller_rip, &mut loc_buf);
+    let loc_str = core::str::from_utf8(&loc_buf[..loc_len]).unwrap_or("unknown");
     let mut msg = StackWriter::new();
     let _ = core::fmt::Write::write_fmt(
         &mut msg,
         format_args!(
-            "[UNHANDLED] exception 0x{exception_code:08X} at 0x{caller_rip:X}\n"
+            "[UNHANDLED pid={pid}] exception 0x{exception_code:08X} at {loc_str} (rip=0x{caller_rip:X})\n"
         ),
     );
     let _ = sys_write(FileDescriptor::STANDARD_ERROR, msg.as_bytes());
+    // SAFETY: Membaca `ThreadContext` thread aktif hanya untuk dump diagnostik sebelum `exit_group`.
+    if let Some(ctx_ptr) = unsafe { ThreadContext::current_thread_context() } {
+        // SAFETY: Eksklusif pada thread yang sedang keluar karena exception tak tertangani.
+        unsafe { (*ctx_ptr).dump_call_ring_to_stderr() };
+    }
+    crate::job_object::terminate_kill_on_close_jobs_on_exit();
+    crate::ipc_namespace::run_exit_cleanup_hook();
     sys_exit_group(1);
 }
 
