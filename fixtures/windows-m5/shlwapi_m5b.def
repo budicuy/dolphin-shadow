@@ -1,0 +1,5 @@
+; Copyright (c) budicuy by dolphin developer 2026
+LIBRARY shlwapi.dll
+EXPORTS
+    PathFindExtensionW
+    ShlwOrd12 @12 NONAME

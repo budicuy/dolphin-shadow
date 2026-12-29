@@ -1,0 +1,4 @@
+; Copyright (c) budicuy by dolphin developer 2026
+LIBRARY oleaut32.dll
+EXPORTS
+    OaOrd10 @10 NONAME

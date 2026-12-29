@@ -1,0 +1,8 @@
+; Copyright (c) budicuy by dolphin developer 2026
+LIBRARY user32.dll
+EXPORTS
+    EqualRect
+    SetPropW
+    GetPropW
+    RegisterWindowMessageW
+    EnumDisplaySettingsExW

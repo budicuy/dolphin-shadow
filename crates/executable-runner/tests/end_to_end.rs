@@ -1095,3 +1095,105 @@ fn wave_five_a_inspect_all_35_non_cef_plugins_and_starrail_has_zero_os_missing()
         os_missing.join("\n")
     );
 }
+
+#[test]
+fn wave_five_b_cef_modules_and_ordinals_pass_e2e() {
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..");
+    let wayland_bin = repo_root.join("target/release/win64-wayland-runner");
+    let test_exe = repo_root.join("fixtures/windows-m5/build/wave5b_cef_ordinals_test.exe");
+    if !wayland_bin.is_file() || !test_exe.is_file() {
+        return;
+    }
+    let out = match Command::new(&wayland_bin).arg("run").arg(&test_exe).output() {
+        Ok(o) => o,
+        Err(err) => panic!("failed to run wave5b fixture: {err}"),
+    };
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    for marker in [
+        "WINSPOOL_OK=1",
+        "UXTHEME_OK=1",
+        "DWM_OK=1",
+        "ORDINALS_OK=1",
+        "K32_CEF_OK=1",
+        "USER32_CEF_OK=1",
+        "GDI32_CEF_OK=1",
+        "PASS: wave5b-complete",
+    ] {
+        assert!(stdout.contains(marker), "missing {marker} in stdout:\n{stdout}");
+    }
+}
+
+#[test]
+fn wave_five_b_inspect_all_39_plugins_starrail_and_zfgamebrowser_has_zero_os_missing() {
+    let hsr_root = PathBuf::from("/mnt/SSD_Data/GAME/HSR");
+    let hsr_plugins = hsr_root.join("StarRail_Data/Plugins/x86_64");
+    if !hsr_plugins.is_dir() {
+        return;
+    }
+    let mut targets: Vec<PathBuf> = match fs::read_dir(&hsr_plugins) {
+        Ok(iter) => iter
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| {
+                p.extension()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|s| s.eq_ignore_ascii_case("dll"))
+            })
+            .collect(),
+        Err(err) => panic!("failed to read HSR plugins dir: {err}"),
+    };
+    targets.sort();
+    assert_eq!(targets.len(), 39, "expected all 39 HSR plugin DLLs");
+    let starrail_exe = hsr_root.join("StarRail.exe");
+    let zf_browser = hsr_plugins.join("ZFGameBrowser.exe");
+    if starrail_exe.is_file() {
+        targets.push(starrail_exe);
+    }
+    if zf_browser.is_file() {
+        targets.push(zf_browser);
+    }
+    assert_eq!(targets.len(), 41, "expected 39 DLLs + StarRail.exe + ZFGameBrowser.exe");
+
+    let bin = PathBuf::from(runner_binary());
+    let mut os_missing = Vec::new();
+    for path in targets {
+        let label = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("unknown");
+        let out = match Command::new(&bin).args(["inspect"]).arg(&path).output() {
+            Ok(o) => o,
+            Err(err) => panic!("failed to inspect {label}: {err}"),
+        };
+        assert_eq!(out.status.code(), Some(0), "inspect failed on {label}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        for line in stdout.lines() {
+            let trimmed = line.trim_start();
+            if let Some(sym) = trimmed.strip_prefix("[MISSING] ") {
+                let lower = sym.to_ascii_lowercase();
+                let is_external_disk = lower.starts_with("zf_cef.dll!")
+                    || lower.starts_with("chrome_elf.dll!")
+                    || lower == "dxgi.dll!createdxgifactory"
+                    || lower == "dxgi.dll!createdxgifactory1"
+                    || lower == "d3d11.dll!d3d11createdevice"
+                    || lower == "unityplayer.dll!unitymain";
+                if !is_external_disk {
+                    os_missing.push(format!("{label}: {sym}"));
+                }
+            }
+        }
+    }
+    assert!(
+        os_missing.is_empty(),
+        "unexpected missing OS symbols across all 41 HSR binaries:\n{}",
+        os_missing.join("\n")
+    );
+}

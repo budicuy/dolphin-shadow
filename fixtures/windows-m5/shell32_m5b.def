@@ -1,0 +1,4 @@
+; Copyright (c) budicuy by dolphin developer 2026
+LIBRARY shell32.dll
+EXPORTS
+    ShellOrd680 @680 NONAME

@@ -1,0 +1,4 @@
+; Copyright (c) budicuy by dolphin developer 2026
+LIBRARY gdi32.dll
+EXPORTS
+    CreateSolidBrush

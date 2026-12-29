@@ -39,3 +39,33 @@ lld-link /subsystem:console /entry:mainCRTStartup /nodefaultlib /dynamicbase /hi
     "${BUILD_DIR}/vcruntime140_m5.lib"
 
 ls -lh "${BUILD_DIR}/wave5a_plugins_ucrt_test.exe" "${BUILD_DIR}/vcruntime140_override_probe.dll"
+
+llvm-dlltool -m i386:x86-64 -d "${SCRIPT_DIR}/dwmapi_m5b.def" -l "${BUILD_DIR}/dwmapi_m5b.lib"
+llvm-dlltool -m i386:x86-64 -d "${SCRIPT_DIR}/winspool_m5b.def" -l "${BUILD_DIR}/winspool_m5b.lib"
+llvm-dlltool -m i386:x86-64 -d "${SCRIPT_DIR}/uxtheme_m5b.def" -l "${BUILD_DIR}/uxtheme_m5b.lib"
+llvm-dlltool -m i386:x86-64 -d "${SCRIPT_DIR}/shell32_m5b.def" -l "${BUILD_DIR}/shell32_m5b.lib"
+llvm-dlltool -m i386:x86-64 -d "${SCRIPT_DIR}/shlwapi_m5b.def" -l "${BUILD_DIR}/shlwapi_m5b.lib"
+llvm-dlltool -m i386:x86-64 -d "${SCRIPT_DIR}/oleaut32_m5b.def" -l "${BUILD_DIR}/oleaut32_m5b.lib"
+llvm-dlltool -m i386:x86-64 -d "${SCRIPT_DIR}/kernel32_m5b.def" -l "${BUILD_DIR}/kernel32_m5b.lib"
+llvm-dlltool -m i386:x86-64 -d "${SCRIPT_DIR}/user32_m5b.def" -l "${BUILD_DIR}/user32_m5b.lib"
+llvm-dlltool -m i386:x86-64 -d "${SCRIPT_DIR}/gdi32_m5b.def" -l "${BUILD_DIR}/gdi32_m5b.lib"
+
+clang --target=x86_64-pc-windows-msvc \
+    -ffreestanding -fno-stack-protector -mno-stack-arg-probe -O2 \
+    -c "${SCRIPT_DIR}/wave5b_cef_ordinals_test.c" \
+    -o "${BUILD_DIR}/wave5b_cef_ordinals_test.obj"
+
+lld-link /subsystem:console /entry:mainCRTStartup /nodefaultlib /dynamicbase /highentropyva:no \
+    /out:"${BUILD_DIR}/wave5b_cef_ordinals_test.exe" \
+    "${BUILD_DIR}/wave5b_cef_ordinals_test.obj" \
+    "${BUILD_DIR}/kernel32_m5b.lib" \
+    "${BUILD_DIR}/dwmapi_m5b.lib" \
+    "${BUILD_DIR}/winspool_m5b.lib" \
+    "${BUILD_DIR}/uxtheme_m5b.lib" \
+    "${BUILD_DIR}/shell32_m5b.lib" \
+    "${BUILD_DIR}/shlwapi_m5b.lib" \
+    "${BUILD_DIR}/oleaut32_m5b.lib" \
+    "${BUILD_DIR}/user32_m5b.lib" \
+    "${BUILD_DIR}/gdi32_m5b.lib"
+
+ls -lh "${BUILD_DIR}/wave5b_cef_ordinals_test.exe"
