@@ -1567,7 +1567,7 @@ define_traced_stub!(os5b_kernel32_009, "kernel32.dll", "CreateRemoteThread", Stu
 define_traced_stub!(os5b_kernel32_011, "kernel32.dll", "EnumSystemLocalesEx", StubReturnKind::Zero);
 define_traced_stub!(os5b_kernel32_012, "kernel32.dll", "EscapeCommFunction", StubReturnKind::Zero);
 define_traced_stub!(os5b_kernel32_013, "kernel32.dll", "FindCloseChangeNotification", StubReturnKind::Zero);
-define_traced_stub!(os5b_kernel32_014, "kernel32.dll", "FindFirstChangeNotificationW", StubReturnKind::Zero);
+define_traced_stub!(os5b_kernel32_014, "kernel32.dll", "FindFirstChangeNotificationW", StubReturnKind::Raw(INVALID_HANDLE_VALUE));
 define_traced_stub!(os5b_kernel32_015, "kernel32.dll", "FindFirstVolumeW", StubReturnKind::Zero);
 define_traced_stub!(os5b_kernel32_016, "kernel32.dll", "FindNextVolumeW", StubReturnKind::Zero);
 define_traced_stub!(os5b_kernel32_017, "kernel32.dll", "FindVolumeClose", StubReturnKind::Zero);
@@ -3334,6 +3334,10 @@ mod tests {
             assert_eq!(thread_policy(0, core::ptr::null_mut()), 87);
             assert_eq!(thread_policy(0, &mut tmethod), 0);
             assert_eq!(tmethod, 0);
+
+            let find_change: extern "win64" fn(*const u16, i32, u32) -> u64 =
+                core::mem::transmute(resolve("FindFirstChangeNotificationW"));
+            assert_eq!(find_change(core::ptr::null(), 0, 0), INVALID_HANDLE_VALUE);
         }
     }
 }
