@@ -87,7 +87,7 @@ fn read_self_statm_bytes() -> (u64, u64) {
     (rss_pages.saturating_mul(4096), total_pages.saturating_mul(4096))
 }
 
-extern "win64" fn psapi_get_process_memory_info(
+pub(crate) extern "win64" fn psapi_get_process_memory_info(
     _process: u64,
     counters_ptr: *mut ProcessMemoryCountersLayout,
     cb: u32,

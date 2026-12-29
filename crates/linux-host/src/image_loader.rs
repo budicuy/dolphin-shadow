@@ -436,6 +436,31 @@ pub fn load_and_run_executable_with_options(
         crate::crt_wave5a::resolve_concrt140_symbol,
         windows_runtime::module_table::BuiltinPriority::FallbackAfterDisk,
     );
+    loader.builtins_mut().register(
+        "dinput8.dll",
+        crate::os_wave5a::BUILTIN_DINPUT8_HANDLE,
+        crate::os_wave5a::resolve_dinput8_symbol,
+    );
+    loader.builtins_mut().register(
+        "secur32.dll",
+        crate::os_wave5a::BUILTIN_SECUR32_HANDLE,
+        crate::os_wave5a::resolve_secur32_symbol,
+    );
+    loader.builtins_mut().register(
+        "userenv.dll",
+        crate::os_wave5a::BUILTIN_USERENV_HANDLE,
+        crate::os_wave5a::resolve_userenv_symbol,
+    );
+    loader.builtins_mut().register(
+        "wininet.dll",
+        crate::os_wave5a::BUILTIN_WININET_HANDLE,
+        crate::os_wave5a::resolve_wininet_symbol,
+    );
+    loader.builtins_mut().register(
+        "cfgmgr32.dll",
+        crate::os_wave5a::BUILTIN_CFGMGR32_HANDLE,
+        crate::os_wave5a::resolve_cfgmgr32_symbol,
+    );
     crate::ws2_32_api::set_dns_resolver(options.dns_resolver);
     crate::ws2_32_api::set_block_first_req_enabled(options.compat_options.block_first_net_req);
     crate::crypto_wintrust_api::set_crypto_verifier(options.crypto_verifier);

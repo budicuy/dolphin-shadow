@@ -734,7 +734,7 @@ pub fn resolve_advapi32_wave3a_symbol(name: &str) -> Option<VirtualAddress> {
         "CryptImportKey" => (adv_stub_crypt_imp_key as *const ()).addr(),
         "CryptSetHashParam" => (adv_stub_crypt_set_hp as *const ()).addr(),
         "CryptSignHashW" => (adv_stub_crypt_sign_hw as *const ()).addr(),
-        _ => return None,
+        _ => return crate::os_wave5a::resolve_advapi32_wave5a_symbol(name),
     };
     Some(VirtualAddress::new(u64::try_from(addr).ok()?))
 }
@@ -773,6 +773,7 @@ pub fn resolve_bcrypt_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress>
         return Some(VirtualAddress::new(u64::try_from(addr).ok()?));
     }
     crate::crypto_provider::resolve_bcrypt_wave4c_symbol(name)
+        .or_else(|| crate::os_wave5a::resolve_bcrypt_wave5a_symbol(name))
 }
 
 // --- `shell32.dll` ---
@@ -1183,7 +1184,7 @@ pub fn resolve_shlwapi_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress
         "SHEnumKeyExW" => (shlw_stub_enum_key as *const ()).addr(),
         "SHGetValueW" => (shlw_stub_get_val as *const ()).addr(),
         "StrRStrIW" => (shlw_stub_rstriw as *const ()).addr(),
-        _ => return None,
+        _ => return crate::os_wave5a::resolve_shlwapi_wave5a_symbol(name),
     };
     Some(VirtualAddress::new(u64::try_from(addr).ok()?))
 }
@@ -1296,10 +1297,13 @@ pub fn resolve_normaliz_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddres
 define_traced_stub!(dbg_stub_minidump, "dbghelp.dll", "MiniDumpWriteDump", StubReturnKind::Zero);
 /// resolve_dbghelp_symbol - Resolver modul builtin `dbghelp.dll`.
 pub fn resolve_dbghelp_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> {
-    let SymbolLookup::Name("MiniDumpWriteDump") = lookup else {
+    let SymbolLookup::Name(name) = lookup else {
         return None;
     };
-    Some(VirtualAddress::new(u64::try_from((dbg_stub_minidump as *const ()).addr()).ok()?))
+    if name == "MiniDumpWriteDump" {
+        return Some(VirtualAddress::new(u64::try_from((dbg_stub_minidump as *const ()).addr()).ok()?));
+    }
+    crate::os_wave5a::resolve_dbghelp_wave5a_symbol(name)
 }
 
 define_traced_stub!(pwr_stub_call, "powrprof.dll", "CallNtPowerInformation", StubReturnKind::NtStatus(0xC000_0002));

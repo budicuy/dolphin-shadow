@@ -19,6 +19,7 @@ pub mod module_loader;
 pub mod msvcrt_api;
 pub mod ntsync_device;
 pub mod os_builtins_wave3a;
+pub mod os_wave5a;
 pub mod process_heap;
 pub mod process_manager;
 pub mod scm_device_api;

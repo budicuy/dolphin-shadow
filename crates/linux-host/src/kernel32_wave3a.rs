@@ -2951,6 +2951,9 @@ pub fn resolve_kernel32_wave3a_symbol(name: &str) -> Option<VirtualAddress> {
             if let Some(va) = crate::iocp_threadpool_api::resolve_kernel32_wave4c_symbol(name) {
                 return Some(va);
             }
+            if let Some(va) = crate::os_wave5a::resolve_kernel32_wave5a_symbol(name) {
+                return Some(va);
+            }
             return crate::kernel32_wave3a_stubs::resolve_kernel32_wave3a_stub(name);
         }
     };

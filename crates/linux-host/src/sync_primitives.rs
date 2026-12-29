@@ -389,6 +389,47 @@ impl SrwLockLayout {
         }
     }
 
+    /// try_acquire_shared - Mencoba mengunci `SRWLOCK` secara bersama tanpa memblokir.
+    ///
+    /// # Parameters
+    /// - `ptr`: Pointer valid ke `SrwLockLayout`.
+    ///
+    /// # Returns
+    /// `true` bila kunci bersama berhasil diperoleh; `false` bila `ptr` null atau terkunci eksklusif.
+    ///
+    /// # Safety
+    /// Pemanggil menjamin `ptr` null atau menunjuk `SrwLockLayout` hidup selama pemanggilan.
+    ///
+    /// # Context
+    /// Operasi CAS lock-free tanpa syscall.
+    pub unsafe fn try_acquire_shared(ptr: *mut Self) -> bool {
+        if ptr.is_null() {
+            return false;
+        }
+        // SAFETY: Kontrak fungsi menjamin `ptr` menunjuk `SRWLOCK` aktif.
+        let srw = unsafe { &*ptr };
+        let mut current = srw.state.load(Ordering::Acquire);
+        loop {
+            if (current & SRW_EXCLUSIVE_BIT) != 0 {
+                return false;
+            }
+            let readers = current & SRW_READER_MASK;
+            if readers == SRW_READER_MASK {
+                return false;
+            }
+            let next = (current & SRW_WAITING_BIT) | (readers + 1);
+            match srw.state.compare_exchange_weak(
+                current,
+                next,
+                Ordering::Acquire,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
     /// acquire_shared - Mengunci `SRWLOCK` dalam mode reader bersama.
     ///
     /// # Parameters

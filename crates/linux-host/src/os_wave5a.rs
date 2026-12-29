@@ -1,0 +1,590 @@
+// Copyright (c) budicuy by dolphin developer 2026
+//! 5 modul builtin baru (`dinput8`, `secur32`, `userenv`, `wininet`, `cfgmgr32`) dan perluasan OS Wave 5A.
+
+use core::sync::atomic::{AtomicU32, Ordering};
+use portable_executable::{SymbolLookup, VirtualAddress};
+use windows_runtime::nt_types::ModuleHandle;
+
+use crate::define_traced_stub;
+use crate::sync_primitives::SrwLockLayout;
+use crate::thin_modules_wave4c::ProcessMemoryCountersLayout;
+use crate::traced_stub::StubReturnKind;
+
+/// Handle sintetis modul builtin `dinput8.dll`.
+pub const BUILTIN_DINPUT8_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0023);
+/// Handle sintetis modul builtin `secur32.dll`.
+pub const BUILTIN_SECUR32_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0024);
+/// Handle sintetis modul builtin `userenv.dll`.
+pub const BUILTIN_USERENV_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0025);
+/// Handle sintetis modul builtin `wininet.dll`.
+pub const BUILTIN_WININET_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0026);
+/// Handle sintetis modul builtin `cfgmgr32.dll`.
+pub const BUILTIN_CFGMGR32_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_002A);
+
+const E_NOINTERFACE: u32 = 0x8000_4002;
+const ES_CONTINUOUS: u32 = 0x8000_0000;
+const PRODUCT_PROFESSIONAL: u32 = 0x0000_0030;
+const CR_NO_SUCH_DEVNODE: u32 = 13;
+const SEC_E_UNSUPPORTED_FUNCTION: u32 = 0x8009_0302;
+const ERROR_CALL_NOT_IMPLEMENTED: u32 = 120;
+const ERROR_NO_MORE_ITEMS: u32 = 259;
+
+static THREAD_EXECUTION_STATE: AtomicU32 = AtomicU32::new(ES_CONTINUOUS);
+
+// --- `dinput8.dll` (1 simbol) ---
+
+extern "win64" fn dinput8_direct_input8_create(
+    _hinst: u64,
+    _dw_version: u32,
+    _riidltf: *const u8,
+    ppv_out: *mut u64,
+    _punk_outer: u64,
+) -> u32 {
+    if !ppv_out.is_null() {
+        // SAFETY: Kontrak `DirectInput8Create` menjamin `ppv_out` writable 8 byte.
+        unsafe { ppv_out.write(0) };
+    }
+    E_NOINTERFACE
+}
+
+/// resolve_dinput8_symbol - Resolver modul builtin `dinput8.dll` (1 simbol).
+pub fn resolve_dinput8_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> {
+    let SymbolLookup::Name("DirectInput8Create") = lookup else {
+        return None;
+    };
+    let addr = (dinput8_direct_input8_create as *const ()).addr();
+    Some(VirtualAddress::new(u64::try_from(addr).ok()?))
+}
+
+// --- `secur32.dll` (7 traced stubs) ---
+
+define_traced_stub!(sec32_acquire_creds, "secur32.dll", "AcquireCredentialsHandleW", StubReturnKind::Hresult(SEC_E_UNSUPPORTED_FUNCTION));
+define_traced_stub!(sec32_delete_ctx, "secur32.dll", "DeleteSecurityContext", StubReturnKind::Hresult(SEC_E_UNSUPPORTED_FUNCTION));
+define_traced_stub!(sec32_free_buf, "secur32.dll", "FreeContextBuffer", StubReturnKind::Zero);
+define_traced_stub!(sec32_free_creds, "secur32.dll", "FreeCredentialsHandle", StubReturnKind::Hresult(SEC_E_UNSUPPORTED_FUNCTION));
+define_traced_stub!(sec32_init_ctx, "secur32.dll", "InitializeSecurityContextW", StubReturnKind::Hresult(SEC_E_UNSUPPORTED_FUNCTION));
+define_traced_stub!(sec32_query_attr, "secur32.dll", "QueryContextAttributesW", StubReturnKind::Hresult(SEC_E_UNSUPPORTED_FUNCTION));
+define_traced_stub!(sec32_query_pkg, "secur32.dll", "QuerySecurityPackageInfoW", StubReturnKind::Hresult(SEC_E_UNSUPPORTED_FUNCTION));
+
+/// resolve_secur32_symbol - Resolver modul builtin `secur32.dll` (7 traced stubs).
+pub fn resolve_secur32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> {
+    let SymbolLookup::Name(name) = lookup else {
+        return None;
+    };
+    let addr = match name {
+        "AcquireCredentialsHandleW" => (sec32_acquire_creds as *const ()).addr(),
+        "DeleteSecurityContext" => (sec32_delete_ctx as *const ()).addr(),
+        "FreeContextBuffer" => (sec32_free_buf as *const ()).addr(),
+        "FreeCredentialsHandle" => (sec32_free_creds as *const ()).addr(),
+        "InitializeSecurityContextW" => (sec32_init_ctx as *const ()).addr(),
+        "QueryContextAttributesW" => (sec32_query_attr as *const ()).addr(),
+        "QuerySecurityPackageInfoW" => (sec32_query_pkg as *const ()).addr(),
+        _ => return None,
+    };
+    Some(VirtualAddress::new(u64::try_from(addr).ok()?))
+}
+
+// --- `userenv.dll` (1 simbol) ---
+
+extern "win64" fn userenv_get_user_profile_directory_w(
+    _token: u64,
+    out_buf: *mut u16,
+    cch_size: *mut u32,
+) -> i32 {
+    let profile = windows_runtime::unicode::utf8_to_utf16le(r"C:\users\player");
+    let needed = u32::try_from(profile.len().saturating_add(1)).unwrap_or(0);
+    if cch_size.is_null() {
+        return 0;
+    }
+    // SAFETY: `cch_size` non-null dan readable/writable 4 byte.
+    let cap = unsafe { cch_size.read() };
+    // SAFETY: Menulis ukuran buffer yang dibutuhkan.
+    unsafe { cch_size.write(needed) };
+    if out_buf.is_null() || cap < needed {
+        return 0;
+    }
+    // SAFETY: `out_buf` writable sepanjang `needed` unit UTF-16LE.
+    unsafe {
+        core::ptr::copy_nonoverlapping(profile.as_ptr(), out_buf, profile.len());
+        out_buf.add(profile.len()).write(0);
+    }
+    1
+}
+
+/// resolve_userenv_symbol - Resolver modul builtin `userenv.dll` (1 simbol).
+pub fn resolve_userenv_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> {
+    let SymbolLookup::Name("GetUserProfileDirectoryW") = lookup else {
+        return None;
+    };
+    let addr = (userenv_get_user_profile_directory_w as *const ()).addr();
+    Some(VirtualAddress::new(u64::try_from(addr).ok()?))
+}
+
+// --- `wininet.dll` (11 traced stubs) ---
+
+define_traced_stub!(inet_add_hdr, "wininet.dll", "HttpAddRequestHeadersA", StubReturnKind::Zero);
+define_traced_stub!(inet_end_req, "wininet.dll", "HttpEndRequestA", StubReturnKind::Zero);
+define_traced_stub!(inet_open_req, "wininet.dll", "HttpOpenRequestA", StubReturnKind::Win32Error(ERROR_CALL_NOT_IMPLEMENTED));
+define_traced_stub!(inet_query_info, "wininet.dll", "HttpQueryInfoA", StubReturnKind::Zero);
+define_traced_stub!(inet_send_req_ex, "wininet.dll", "HttpSendRequestExA", StubReturnKind::Zero);
+define_traced_stub!(inet_close_h, "wininet.dll", "InternetCloseHandle", StubReturnKind::One);
+define_traced_stub!(inet_connect_a, "wininet.dll", "InternetConnectA", StubReturnKind::Win32Error(ERROR_CALL_NOT_IMPLEMENTED));
+define_traced_stub!(inet_open_a, "wininet.dll", "InternetOpenA", StubReturnKind::Win32Error(ERROR_CALL_NOT_IMPLEMENTED));
+define_traced_stub!(inet_read_file, "wininet.dll", "InternetReadFile", StubReturnKind::Zero);
+define_traced_stub!(inet_set_opt, "wininet.dll", "InternetSetOptionA", StubReturnKind::One);
+define_traced_stub!(inet_write_file, "wininet.dll", "InternetWriteFile", StubReturnKind::Zero);
+
+/// resolve_wininet_symbol - Resolver modul builtin `wininet.dll` (11 traced stubs).
+pub fn resolve_wininet_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> {
+    let SymbolLookup::Name(name) = lookup else {
+        return None;
+    };
+    let addr = match name {
+        "HttpAddRequestHeadersA" => (inet_add_hdr as *const ()).addr(),
+        "HttpEndRequestA" => (inet_end_req as *const ()).addr(),
+        "HttpOpenRequestA" => (inet_open_req as *const ()).addr(),
+        "HttpQueryInfoA" => (inet_query_info as *const ()).addr(),
+        "HttpSendRequestExA" => (inet_send_req_ex as *const ()).addr(),
+        "InternetCloseHandle" => (inet_close_h as *const ()).addr(),
+        "InternetConnectA" => (inet_connect_a as *const ()).addr(),
+        "InternetOpenA" => (inet_open_a as *const ()).addr(),
+        "InternetReadFile" => (inet_read_file as *const ()).addr(),
+        "InternetSetOptionA" => (inet_set_opt as *const ()).addr(),
+        "InternetWriteFile" => (inet_write_file as *const ()).addr(),
+        _ => return None,
+    };
+    Some(VirtualAddress::new(u64::try_from(addr).ok()?))
+}
+
+// --- `cfgmgr32.dll` (9 traced stubs) ---
+
+define_traced_stub!(cm_get_child, "cfgmgr32.dll", "CM_Get_Child", StubReturnKind::Hresult(CR_NO_SUCH_DEVNODE));
+define_traced_stub!(cm_get_devnode_prop_w, "cfgmgr32.dll", "CM_Get_DevNode_Registry_PropertyW", StubReturnKind::Hresult(CR_NO_SUCH_DEVNODE));
+define_traced_stub!(cm_get_devnode_status, "cfgmgr32.dll", "CM_Get_DevNode_Status", StubReturnKind::Hresult(CR_NO_SUCH_DEVNODE));
+define_traced_stub!(cm_get_device_id_w, "cfgmgr32.dll", "CM_Get_Device_IDW", StubReturnKind::Hresult(CR_NO_SUCH_DEVNODE));
+define_traced_stub!(cm_get_device_id_list_w, "cfgmgr32.dll", "CM_Get_Device_ID_ListW", StubReturnKind::Hresult(CR_NO_SUCH_DEVNODE));
+define_traced_stub!(cm_get_device_id_list_size_w, "cfgmgr32.dll", "CM_Get_Device_ID_List_SizeW", StubReturnKind::Hresult(CR_NO_SUCH_DEVNODE));
+define_traced_stub!(cm_get_sibling, "cfgmgr32.dll", "CM_Get_Sibling", StubReturnKind::Hresult(CR_NO_SUCH_DEVNODE));
+define_traced_stub!(cm_locate_devnode_w, "cfgmgr32.dll", "CM_Locate_DevNodeW", StubReturnKind::Hresult(CR_NO_SUCH_DEVNODE));
+define_traced_stub!(cm_open_devnode_key, "cfgmgr32.dll", "CM_Open_DevNode_Key", StubReturnKind::Hresult(CR_NO_SUCH_DEVNODE));
+
+/// resolve_cfgmgr32_symbol - Resolver modul builtin `cfgmgr32.dll` (9 traced stubs).
+pub fn resolve_cfgmgr32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> {
+    let SymbolLookup::Name(name) = lookup else {
+        return None;
+    };
+    let addr = match name {
+        "CM_Get_Child" => (cm_get_child as *const ()).addr(),
+        "CM_Get_DevNode_Registry_PropertyW" => (cm_get_devnode_prop_w as *const ()).addr(),
+        "CM_Get_DevNode_Status" => (cm_get_devnode_status as *const ()).addr(),
+        "CM_Get_Device_IDW" => (cm_get_device_id_w as *const ()).addr(),
+        "CM_Get_Device_ID_ListW" => (cm_get_device_id_list_w as *const ()).addr(),
+        "CM_Get_Device_ID_List_SizeW" => (cm_get_device_id_list_size_w as *const ()).addr(),
+        "CM_Get_Sibling" => (cm_get_sibling as *const ()).addr(),
+        "CM_Locate_DevNodeW" => (cm_locate_devnode_w as *const ()).addr(),
+        "CM_Open_DevNode_Key" => (cm_open_devnode_key as *const ()).addr(),
+        _ => return None,
+    };
+    Some(VirtualAddress::new(u64::try_from(addr).ok()?))
+}
+
+// --- Perluasan `kernel32.dll` (+21 simbol Wave 5A) ---
+
+extern "win64" fn k32_set_thread_execution_state(es_flags: u32) -> u32 {
+    if es_flags == 0 {
+        return THREAD_EXECUTION_STATE.load(Ordering::Acquire);
+    }
+    THREAD_EXECUTION_STATE.swap(es_flags, Ordering::AcqRel)
+}
+
+extern "win64" fn k32_lstrlen_a(text: *const u8) -> i32 {
+    if text.is_null() {
+        return 0;
+    }
+    let mut len = 0usize;
+    // SAFETY: String C berakhir null sesuai kontrak `lstrlenA`.
+    while unsafe { text.add(len).read() } != 0 {
+        len = len.saturating_add(1);
+    }
+    i32::try_from(len).unwrap_or(i32::MAX)
+}
+
+extern "win64" fn k32_get_product_info(
+    _os_major: u32,
+    _os_minor: u32,
+    _sp_major: u32,
+    _sp_minor: u32,
+    returned_product_type: *mut u32,
+) -> i32 {
+    if !returned_product_type.is_null() {
+        // SAFETY: `returned_product_type` writable 4 byte.
+        unsafe { returned_product_type.write(PRODUCT_PROFESSIONAL) };
+    }
+    1
+}
+
+extern "win64" fn k32_try_acquire_srw_lock_shared(srw: *mut SrwLockLayout) -> u8 {
+    // SAFETY: Kontrak Win64 menjamin `srw` null atau menunjuk `SRWLOCK` 8 byte valid.
+    u8::from(unsafe { SrwLockLayout::try_acquire_shared(srw) })
+}
+
+extern "win64" fn k32_k32_get_process_memory_info(
+    process: u64,
+    counters: *mut ProcessMemoryCountersLayout,
+    cb: u32,
+) -> i32 {
+    crate::thin_modules_wave4c::psapi_get_process_memory_info(process, counters, cb)
+}
+
+extern "win64" fn k32_get_process_times(
+    _process: u64,
+    creation: *mut u64,
+    exit: *mut u64,
+    kernel: *mut u64,
+    user: *mut u64,
+) -> i32 {
+    for ptr in [creation, exit, kernel, user] {
+        if !ptr.is_null() {
+            // SAFETY: Setiap pointer `FILETIME` non-null writable 8 byte.
+            unsafe { ptr.write(0) };
+        }
+    }
+    1
+}
+
+extern "win64" fn k32_query_thread_cycle_time(_thread: u64, cycle_time: *mut u64) -> i32 {
+    if cycle_time.is_null() {
+        return 0;
+    }
+    // SAFETY: `cycle_time` non-null writable 8 byte.
+    unsafe { cycle_time.write(1) };
+    1
+}
+
+extern "win64" fn k32_alloc_console() -> i32 {
+    1
+}
+extern "win64" fn k32_callback_may_run_long(_instance: u64) -> i32 {
+    0
+}
+extern "win64" fn k32_set_console_title_a(_title: *const u8) -> i32 {
+    1
+}
+extern "win64" fn k32_wait_for_threadpool_work_callbacks(_wk: u64, _cancel: i32) {}
+extern "win64" fn k32_delete_proc_thread_attribute_list(_list: u64) {}
+
+define_traced_stub!(k32_stub_conv_fiber_ex, "kernel32.dll", "ConvertThreadToFiberEx", StubReturnKind::Zero);
+define_traced_stub!(k32_stub_create_fiber_ex, "kernel32.dll", "CreateFiberEx", StubReturnKind::Zero);
+define_traced_stub!(k32_stub_create_remote_thread_ex, "kernel32.dll", "CreateRemoteThreadEx", StubReturnKind::Win32Error(ERROR_CALL_NOT_IMPLEMENTED));
+define_traced_stub!(k32_stub_get_console_window, "kernel32.dll", "GetConsoleWindow", StubReturnKind::Zero);
+define_traced_stub!(k32_stub_get_temp_file_name_a, "kernel32.dll", "GetTempFileNameA", StubReturnKind::Zero);
+define_traced_stub!(k32_stub_init_proc_attr_list, "kernel32.dll", "InitializeProcThreadAttributeList", StubReturnKind::Zero);
+define_traced_stub!(k32_stub_tz_to_sys, "kernel32.dll", "TzSpecificLocalTimeToSystemTime", StubReturnKind::Zero);
+define_traced_stub!(k32_stub_update_proc_attr, "kernel32.dll", "UpdateProcThreadAttribute", StubReturnKind::Zero);
+define_traced_stub!(k32_stub_wait_named_pipe_w, "kernel32.dll", "WaitNamedPipeW", StubReturnKind::Zero);
+
+/// resolve_kernel32_wave5a_symbol - Resolver 21 simbol tambahan `kernel32.dll` Wave 5A.
+pub fn resolve_kernel32_wave5a_symbol(name: &str) -> Option<VirtualAddress> {
+    let addr = match name {
+        "AllocConsole" => (k32_alloc_console as *const ()).addr(),
+        "CallbackMayRunLong" => (k32_callback_may_run_long as *const ()).addr(),
+        "ConvertThreadToFiberEx" => (k32_stub_conv_fiber_ex as *const ()).addr(),
+        "CreateFiberEx" => (k32_stub_create_fiber_ex as *const ()).addr(),
+        "CreateRemoteThreadEx" => (k32_stub_create_remote_thread_ex as *const ()).addr(),
+        "DeleteProcThreadAttributeList" => (k32_delete_proc_thread_attribute_list as *const ()).addr(),
+        "GetConsoleWindow" => (k32_stub_get_console_window as *const ()).addr(),
+        "GetProcessTimes" => (k32_get_process_times as *const ()).addr(),
+        "GetProductInfo" => (k32_get_product_info as *const ()).addr(),
+        "GetTempFileNameA" => (k32_stub_get_temp_file_name_a as *const ()).addr(),
+        "InitializeProcThreadAttributeList" => (k32_stub_init_proc_attr_list as *const ()).addr(),
+        "K32GetProcessMemoryInfo" => (k32_k32_get_process_memory_info as *const ()).addr(),
+        "QueryThreadCycleTime" => (k32_query_thread_cycle_time as *const ()).addr(),
+        "SetConsoleTitleA" => (k32_set_console_title_a as *const ()).addr(),
+        "SetThreadExecutionState" => (k32_set_thread_execution_state as *const ()).addr(),
+        "TryAcquireSRWLockShared" => (k32_try_acquire_srw_lock_shared as *const ()).addr(),
+        "TzSpecificLocalTimeToSystemTime" => (k32_stub_tz_to_sys as *const ()).addr(),
+        "UpdateProcThreadAttribute" => (k32_stub_update_proc_attr as *const ()).addr(),
+        "WaitForThreadpoolWorkCallbacks" => (k32_wait_for_threadpool_work_callbacks as *const ()).addr(),
+        "WaitNamedPipeW" => (k32_stub_wait_named_pipe_w as *const ()).addr(),
+        "lstrlenA" => (k32_lstrlen_a as *const ()).addr(),
+        _ => return None,
+    };
+    Some(VirtualAddress::new(u64::try_from(addr).ok()?))
+}
+
+// --- Perluasan `advapi32.dll` (+2), `bcrypt.dll` (+3), `crypt32.dll` (+13), `dbghelp.dll` (+7), `shlwapi.dll` (+2), `ws2_32.dll` (+3) ---
+
+define_traced_stub!(adv_stub_get_sid_sub_count, "advapi32.dll", "GetSidSubAuthorityCount", StubReturnKind::Zero);
+
+extern "win64" fn adv_reg_enum_value_a() -> u32 {
+    ERROR_NO_MORE_ITEMS
+}
+
+/// resolve_advapi32_wave5a_symbol - Resolver 2 simbol tambahan `advapi32.dll` Wave 5A.
+pub fn resolve_advapi32_wave5a_symbol(name: &str) -> Option<VirtualAddress> {
+    let addr = match name {
+        "GetSidSubAuthorityCount" => (adv_stub_get_sid_sub_count as *const ()).addr(),
+        "RegEnumValueA" => (adv_reg_enum_value_a as *const ()).addr(),
+        _ => return None,
+    };
+    Some(VirtualAddress::new(u64::try_from(addr).ok()?))
+}
+
+define_traced_stub!(bcrypt_stub_decrypt, "bcrypt.dll", "BCryptDecrypt", StubReturnKind::NtStatus(0xC000_0002));
+define_traced_stub!(bcrypt_stub_export_key, "bcrypt.dll", "BCryptExportKey", StubReturnKind::NtStatus(0xC000_0002));
+define_traced_stub!(bcrypt_stub_import_key, "bcrypt.dll", "BCryptImportKey", StubReturnKind::NtStatus(0xC000_0002));
+
+/// resolve_bcrypt_wave5a_symbol - Resolver 3 simbol tambahan `bcrypt.dll` Wave 5A.
+pub fn resolve_bcrypt_wave5a_symbol(name: &str) -> Option<VirtualAddress> {
+    let addr = match name {
+        "BCryptDecrypt" => (bcrypt_stub_decrypt as *const ()).addr(),
+        "BCryptExportKey" => (bcrypt_stub_export_key as *const ()).addr(),
+        "BCryptImportKey" => (bcrypt_stub_import_key as *const ()).addr(),
+        _ => return None,
+    };
+    Some(VirtualAddress::new(u64::try_from(addr).ok()?))
+}
+
+define_traced_stub!(c32_add_store_coll, "crypt32.dll", "CertAddStoreToCollection", StubReturnKind::Zero);
+define_traced_stub!(c32_cmp_cert_name, "crypt32.dll", "CertCompareCertificateName", StubReturnKind::Zero);
+define_traced_stub!(c32_control_store, "crypt32.dll", "CertControlStore", StubReturnKind::One);
+define_traced_stub!(c32_create_ctl, "crypt32.dll", "CertCreateCTLContext", StubReturnKind::Zero);
+define_traced_stub!(c32_create_chain_eng, "crypt32.dll", "CertCreateCertificateChainEngine", StubReturnKind::Zero);
+define_traced_stub!(c32_find_ext, "crypt32.dll", "CertFindExtension", StubReturnKind::Zero);
+define_traced_stub!(c32_free_ctl, "crypt32.dll", "CertFreeCTLContext", StubReturnKind::One);
+define_traced_stub!(c32_free_chain_eng, "crypt32.dll", "CertFreeCertificateChainEngine", StubReturnKind::Zero);
+define_traced_stub!(c32_get_issuer, "crypt32.dll", "CertGetIssuerCertificateFromStore", StubReturnKind::Zero);
+define_traced_stub!(c32_set_cert_prop, "crypt32.dll", "CertSetCertificateContextProperty", StubReturnKind::One);
+define_traced_stub!(c32_decode_obj_ex, "crypt32.dll", "CryptDecodeObjectEx", StubReturnKind::Zero);
+define_traced_stub!(c32_install_oid, "crypt32.dll", "CryptInstallOIDFunctionAddress", StubReturnKind::Zero);
+define_traced_stub!(c32_verify_sig_ex, "crypt32.dll", "CryptVerifyCertificateSignatureEx", StubReturnKind::Zero);
+
+/// resolve_crypt32_wave5a_symbol - Resolver 13 simbol tambahan `crypt32.dll` Wave 5A.
+pub fn resolve_crypt32_wave5a_symbol(name: &str) -> Option<VirtualAddress> {
+    let addr = match name {
+        "CertAddStoreToCollection" => (c32_add_store_coll as *const ()).addr(),
+        "CertCompareCertificateName" => (c32_cmp_cert_name as *const ()).addr(),
+        "CertControlStore" => (c32_control_store as *const ()).addr(),
+        "CertCreateCTLContext" => (c32_create_ctl as *const ()).addr(),
+        "CertCreateCertificateChainEngine" => (c32_create_chain_eng as *const ()).addr(),
+        "CertFindExtension" => (c32_find_ext as *const ()).addr(),
+        "CertFreeCTLContext" => (c32_free_ctl as *const ()).addr(),
+        "CertFreeCertificateChainEngine" => (c32_free_chain_eng as *const ()).addr(),
+        "CertGetIssuerCertificateFromStore" => (c32_get_issuer as *const ()).addr(),
+        "CertSetCertificateContextProperty" => (c32_set_cert_prop as *const ()).addr(),
+        "CryptDecodeObjectEx" => (c32_decode_obj_ex as *const ()).addr(),
+        "CryptInstallOIDFunctionAddress" => (c32_install_oid as *const ()).addr(),
+        "CryptVerifyCertificateSignatureEx" => (c32_verify_sig_ex as *const ()).addr(),
+        _ => return None,
+    };
+    Some(VirtualAddress::new(u64::try_from(addr).ok()?))
+}
+
+define_traced_stub!(dbg_sym_cleanup, "dbghelp.dll", "SymCleanup", StubReturnKind::One);
+define_traced_stub!(dbg_sym_from_addr, "dbghelp.dll", "SymFromAddr", StubReturnKind::Zero);
+define_traced_stub!(dbg_sym_line_64, "dbghelp.dll", "SymGetLineFromAddr64", StubReturnKind::Zero);
+define_traced_stub!(dbg_sym_get_path_w, "dbghelp.dll", "SymGetSearchPathW", StubReturnKind::Zero);
+define_traced_stub!(dbg_sym_init, "dbghelp.dll", "SymInitialize", StubReturnKind::One);
+define_traced_stub!(dbg_sym_set_opts, "dbghelp.dll", "SymSetOptions", StubReturnKind::Zero);
+define_traced_stub!(dbg_sym_set_path_w, "dbghelp.dll", "SymSetSearchPathW", StubReturnKind::One);
+
+/// resolve_dbghelp_wave5a_symbol - Resolver 7 simbol `Sym*` tambahan `dbghelp.dll` Wave 5A.
+pub fn resolve_dbghelp_wave5a_symbol(name: &str) -> Option<VirtualAddress> {
+    let addr = match name {
+        "SymCleanup" => (dbg_sym_cleanup as *const ()).addr(),
+        "SymFromAddr" => (dbg_sym_from_addr as *const ()).addr(),
+        "SymGetLineFromAddr64" => (dbg_sym_line_64 as *const ()).addr(),
+        "SymGetSearchPathW" => (dbg_sym_get_path_w as *const ()).addr(),
+        "SymInitialize" => (dbg_sym_init as *const ()).addr(),
+        "SymSetOptions" => (dbg_sym_set_opts as *const ()).addr(),
+        "SymSetSearchPathW" => (dbg_sym_set_path_w as *const ()).addr(),
+        _ => return None,
+    };
+    Some(VirtualAddress::new(u64::try_from(addr).ok()?))
+}
+
+fn read_wide_slice(ptr: *const u16) -> &'static [u16] {
+    if ptr.is_null() {
+        return &[];
+    }
+    let mut len = 0usize;
+    // SAFETY: Kontrak string UTF-16LE berakhir dengan `0u16`.
+    while unsafe { ptr.add(len).read() } != 0 {
+        len = len.saturating_add(1);
+    }
+    // SAFETY: Rentang valid dan immutable selama pemanggilan fungsi ini.
+    unsafe { core::slice::from_raw_parts(ptr, len) }
+}
+
+fn wildcard_match_ci_u16(text: &[u16], pattern: &[u16]) -> bool {
+    let (mut ti, mut pi) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
+    while ti < text.len() {
+        if pi < pattern.len() && pattern[pi] == u16::from(b'*') {
+            star_pi = Some(pi);
+            star_ti = ti;
+            pi += 1;
+        } else if pi < pattern.len()
+            && (pattern[pi] == u16::from(b'?')
+                || windows_runtime::crt_helpers::ascii_to_lower_u16(pattern[pi])
+                    == windows_runtime::crt_helpers::ascii_to_lower_u16(text[ti]))
+        {
+            ti += 1;
+            pi += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < pattern.len() && pattern[pi] == u16::from(b'*') {
+        pi += 1;
+    }
+    pi == pattern.len()
+}
+
+extern "win64" fn shlwapi_str_cmp_w(lhs: *const u16, rhs: *const u16) -> i32 {
+    if lhs.is_null() || rhs.is_null() {
+        return 0;
+    }
+    let mut idx = 0usize;
+    loop {
+        // SAFETY: Kedua string UTF-16LE berakhir nol.
+        let (a, b) = unsafe { (lhs.add(idx).read(), rhs.add(idx).read()) };
+        if a != b || a == 0 {
+            return i32::from(a) - i32::from(b);
+        }
+        idx = idx.saturating_add(1);
+    }
+}
+
+extern "win64" fn shlwapi_path_match_spec_w(file: *const u16, spec: *const u16) -> i32 {
+    if file.is_null() || spec.is_null() {
+        return 0;
+    }
+    let text = read_wide_slice(file);
+    let specs = read_wide_slice(spec);
+    for pat in specs.split(|&ch| ch == u16::from(b';')) {
+        if wildcard_match_ci_u16(text, pat) {
+            return 1;
+        }
+    }
+    0
+}
+
+/// resolve_shlwapi_wave5a_symbol - Resolver 2 simbol tambahan `shlwapi.dll` Wave 5A.
+pub fn resolve_shlwapi_wave5a_symbol(name: &str) -> Option<VirtualAddress> {
+    let addr = match name {
+        "PathMatchSpecW" => (shlwapi_path_match_spec_w as *const ()).addr(),
+        "StrCmpW" => (shlwapi_str_cmp_w as *const ()).addr(),
+        _ => return None,
+    };
+    Some(VirtualAddress::new(u64::try_from(addr).ok()?))
+}
+
+define_traced_stub!(ws2_stub_get_overlapped, "ws2_32.dll", "WSAGetOverlappedResult", StubReturnKind::Zero);
+define_traced_stub!(ws2_stub_recv_from, "ws2_32.dll", "WSARecvFrom", StubReturnKind::Win32Error(ERROR_CALL_NOT_IMPLEMENTED));
+define_traced_stub!(ws2_stub_send_to, "ws2_32.dll", "WSASendTo", StubReturnKind::Win32Error(ERROR_CALL_NOT_IMPLEMENTED));
+
+/// resolve_ws2_32_wave5a_symbol - Resolver 3 simbol tambahan `ws2_32.dll` Wave 5A.
+pub fn resolve_ws2_32_wave5a_symbol(name: &str) -> Option<VirtualAddress> {
+    let addr = match name {
+        "WSAGetOverlappedResult" => (ws2_stub_get_overlapped as *const ()).addr(),
+        "WSARecvFrom" => (ws2_stub_recv_from as *const ()).addr(),
+        "WSASendTo" => (ws2_stub_send_to as *const ()).addr(),
+        _ => return None,
+    };
+    Some(VirtualAddress::new(u64::try_from(addr).ok()?))
+}
+
+#[cfg(test)]
+mod tests {
+    use windows_runtime::symbol_registry::SymbolRegistry;
+
+    use super::*;
+
+    #[test]
+    fn os_wave5a_dinput8_execution_state_strcmp_w_and_all_79_os_symbols_resolve() {
+        let mut out_ptr = 0xDEAD_BEEFu64;
+        assert_eq!(
+            dinput8_direct_input8_create(0, 0x0800, core::ptr::null(), &mut out_ptr, 0),
+            0x8000_4002
+        );
+        assert_eq!(out_ptr, 0);
+
+        // Reset dan uji SetThreadExecutionState.
+        let _ = k32_set_thread_execution_state(0x8000_0000);
+        assert_eq!(k32_set_thread_execution_state(0x8000_0003), 0x8000_0000);
+        assert_eq!(k32_set_thread_execution_state(0), 0x8000_0003);
+        assert_eq!(k32_set_thread_execution_state(0x8000_0000), 0x8000_0003);
+
+        let a: [u16; 4] = [b'A'.into(), b'b'.into(), b'c'.into(), 0];
+        let b: [u16; 4] = [b'a'.into(), b'b'.into(), b'c'.into(), 0];
+        assert_eq!(shlwapi_str_cmp_w(a.as_ptr(), a.as_ptr()), 0);
+        assert!(shlwapi_str_cmp_w(a.as_ptr(), b.as_ptr()) < 0);
+
+        let file: [u16; 8] = [
+            b'f'.into(),
+            b'o'.into(),
+            b'o'.into(),
+            b'.'.into(),
+            b'd'.into(),
+            b'l'.into(),
+            b'l'.into(),
+            0,
+        ];
+        let pat: [u16; 6] = [b'*'.into(), b'.'.into(), b'd'.into(), b'l'.into(), b'l'.into(), 0];
+        assert_eq!(shlwapi_path_match_spec_w(file.as_ptr(), pat.as_ptr()), 1);
+
+        assert_eq!(k32_lstrlen_a(c"hello".as_ptr().cast::<u8>()), 5);
+        let mut prod = 0u32;
+        assert_eq!(k32_get_product_info(10, 0, 0, 0, &mut prod), 1);
+        assert_eq!(prod, 0x30);
+
+        let mut srw = SrwLockLayout {
+            state: core::sync::atomic::AtomicU32::new(0),
+            reserved: core::sync::atomic::AtomicU32::new(0),
+        };
+        assert_eq!(k32_try_acquire_srw_lock_shared(&mut srw), 1);
+        // SAFETY: `srw` valid lokal 8 byte.
+        unsafe { SrwLockLayout::release_shared(&mut srw) };
+        // SAFETY: `srw` valid lokal 8 byte.
+        unsafe { SrwLockLayout::acquire_exclusive(&mut srw) };
+        assert_eq!(k32_try_acquire_srw_lock_shared(&mut srw), 0);
+        // SAFETY: `srw` valid lokal 8 byte.
+        unsafe { SrwLockLayout::release_exclusive(&mut srw) };
+
+        let mut buf = [0u16; 64];
+        let mut len = 64u32;
+        assert_eq!(userenv_get_user_profile_directory_w(0, buf.as_mut_ptr(), &mut len), 1);
+        assert!(len > 10);
+
+        let reg = SymbolRegistry::wave_five_a();
+        let mut resolved = 0usize;
+        for entry in reg.entries() {
+            let va = match entry.library {
+                "dinput8.dll" => resolve_dinput8_symbol(SymbolLookup::Name(entry.name)),
+                "secur32.dll" => resolve_secur32_symbol(SymbolLookup::Name(entry.name)),
+                "userenv.dll" => resolve_userenv_symbol(SymbolLookup::Name(entry.name)),
+                "wininet.dll" => resolve_wininet_symbol(SymbolLookup::Name(entry.name)),
+                "cfgmgr32.dll" => resolve_cfgmgr32_symbol(SymbolLookup::Name(entry.name)),
+                "kernel32.dll" => resolve_kernel32_wave5a_symbol(entry.name),
+                "advapi32.dll" => resolve_advapi32_wave5a_symbol(entry.name),
+                "bcrypt.dll" => resolve_bcrypt_wave5a_symbol(entry.name),
+                "crypt32.dll" => resolve_crypt32_wave5a_symbol(entry.name),
+                "dbghelp.dll" => resolve_dbghelp_wave5a_symbol(entry.name),
+                "shlwapi.dll" => resolve_shlwapi_wave5a_symbol(entry.name),
+                "ws2_32.dll" => resolve_ws2_32_wave5a_symbol(entry.name),
+                _ => continue,
+            };
+            if let Some(addr) = va {
+                assert_ne!(addr.as_u64(), 0, "null handler for {}!{}", entry.library, entry.name);
+                resolved += 1;
+            }
+        }
+        assert_eq!(resolved, 80);
+    }
+}
