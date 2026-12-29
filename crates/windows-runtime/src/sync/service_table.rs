@@ -3,7 +3,7 @@
 
 use smallvec::SmallVec;
 
-use crate::nt_types::Win32Error;
+use crate::core::nt_types::Win32Error;
 
 /// Tag bit atas handle SCM agar mustahil bertabrakan dengan `HandleTable` kernel atau `ServiceHandle`.
 const SCM_HANDLE_TAG: u64 = 0x534D_0000_0000_0000;

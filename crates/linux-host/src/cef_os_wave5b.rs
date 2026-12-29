@@ -10,9 +10,9 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use portable_executable::{SymbolLookup, VirtualAddress};
 use smallvec::SmallVec;
-use windows_runtime::handle_table::HandleEntry;
-use windows_runtime::nt_types::{Handle, NamedPipeId, Win32Error};
-use windows_runtime::ntsync::{EventResetMode, InitialEventState, NtSyncBackend, NtSyncObjectId};
+use windows_runtime::core::handle_table::HandleEntry;
+use windows_runtime::core::nt_types::{Handle, NamedPipeId, Win32Error};
+use windows_runtime::sync::ntsync::{EventResetMode, InitialEventState, NtSyncBackend, NtSyncObjectId};
 
 use crate::define_traced_stub;
 use crate::msvcrt_api::msvcrt_abort;
@@ -80,7 +80,7 @@ extern "win64" fn k32_global_size(hmem: u64) -> u64 {
         return 0;
     }
     let sz = crate::win64_api::win64_heap_size(
-        windows_runtime::nt_types::Handle::PROCESS_HEAP_HANDLE.0,
+        windows_runtime::core::nt_types::Handle::PROCESS_HEAP_HANDLE.0,
         0,
         core::ptr::with_exposed_provenance::<u8>(usize::try_from(hmem).unwrap_or(0)),
     );
@@ -174,7 +174,7 @@ extern "win64" fn k32_get_process_handle_count(_process: u64, count_out: *mut u3
 extern "win64" fn k32_get_process_heaps(num_heaps: u32, heaps_out: *mut u64) -> u32 {
     if num_heaps > 0 && !heaps_out.is_null() {
         // SAFETY: `heaps_out` writable minimal 1 elemen `u64`.
-        unsafe { heaps_out.write(windows_runtime::nt_types::Handle::PROCESS_HEAP_HANDLE.0) };
+        unsafe { heaps_out.write(windows_runtime::core::nt_types::Handle::PROCESS_HEAP_HANDLE.0) };
     }
     1
 }
@@ -356,7 +356,7 @@ extern "win64" fn shell32_sh_get_special_folder_path_w(
     if out_buf.is_null() {
         return 0;
     }
-    let fallback = windows_runtime::unicode::utf8_to_utf16le(r"C:\users\player\AppData\Local");
+    let fallback = windows_runtime::core::unicode::utf8_to_utf16le(r"C:\users\player\AppData\Local");
     // SAFETY: Kontrak `SHGetSpecialFolderPathW` menjamin buffer `MAX_PATH` (260 unit UTF-16).
     unsafe {
         core::ptr::copy_nonoverlapping(fallback.as_ptr(), out_buf, fallback.len());
@@ -837,7 +837,7 @@ fn read_wide_pipe_name(ptr: *const u16) -> Option<SmallVec<[u8; 256]>> {
         // SAFETY: `ptr` menunjuk string UTF-16LE berakhiran NUL sesuai kontrak Win64.
         let ch = unsafe { ptr.add(idx).read() };
         if ch == 0 {
-            return Some(windows_runtime::unicode::utf16le_to_utf8(&units));
+            return Some(windows_runtime::core::unicode::utf16le_to_utf8(&units));
         }
         units.push(ch);
     }
@@ -2951,7 +2951,7 @@ mod tests {
         let _guard = crate::win64_api::ActiveRuntimeGuard::install(&lock);
 
         let ptr = crate::win64_api::win64_heap_alloc(
-            windows_runtime::nt_types::Handle::PROCESS_HEAP_HANDLE.0,
+            windows_runtime::core::nt_types::Handle::PROCESS_HEAP_HANDLE.0,
             0,
             64,
         );
@@ -2961,7 +2961,7 @@ mod tests {
         // SAFETY: `ptr` dialokasikan langsung oleh `win64_heap_alloc` pada `PROCESS_HEAP_HANDLE`.
         let _ = unsafe {
             crate::win64_api::win64_heap_free(
-                windows_runtime::nt_types::Handle::PROCESS_HEAP_HANDLE.0,
+                windows_runtime::core::nt_types::Handle::PROCESS_HEAP_HANDLE.0,
                 0,
                 ptr,
             )
@@ -2970,7 +2970,7 @@ mod tests {
         // Important #1: GetProcessHeaps returns PROCESS_HEAP_HANDLE (0x10_0000).
         let mut heap_out = 0u64;
         assert_eq!(k32_get_process_heaps(1, &mut heap_out), 1);
-        assert_eq!(heap_out, windows_runtime::nt_types::Handle::PROCESS_HEAP_HANDLE.0);
+        assert_eq!(heap_out, windows_runtime::core::nt_types::Handle::PROCESS_HEAP_HANDLE.0);
 
         // Important #2: WriteProcessMemory rejects size > isize::MAX.
         let mut dst = [0u8; 4];
@@ -3246,9 +3246,9 @@ mod tests {
                 core::ptr::null(),
             );
             assert_ne!(h_srv, INVALID_HANDLE_VALUE);
-            let mut pipe_w = windows_runtime::unicode::utf8_to_utf16le(r"\\.\pipe\tai-roundtrip");
+            let mut pipe_w = windows_runtime::core::unicode::utf8_to_utf16le(r"\\.\pipe\tai-roundtrip");
             pipe_w.push(0);
-            let mut missing_w = windows_runtime::unicode::utf8_to_utf16le(r"\\.\pipe\missing-pipe");
+            let mut missing_w = windows_runtime::core::unicode::utf8_to_utf16le(r"\\.\pipe\missing-pipe");
             missing_w.push(0);
             assert_eq!(k32_wait_named_pipe_w(pipe_w.as_ptr(), 500), 1);
             assert_eq!(k32_wait_named_pipe_w(missing_w.as_ptr(), 50), 0);
@@ -3781,12 +3781,12 @@ mod tests {
 
             let is_valid_loc: extern "win64" fn(*const u16) -> i32 =
                 core::mem::transmute(resolve("IsValidLocaleName"));
-            let loc_ok = windows_runtime::unicode::utf8_to_utf16le("en-US");
+            let loc_ok = windows_runtime::core::unicode::utf8_to_utf16le("en-US");
             let mut loc_ok_z = loc_ok.to_vec();
             loc_ok_z.push(0);
             let mut loc_empty = [0u16; 1];
             loc_empty[0] = 0;
-            let mut loc_bad = windows_runtime::unicode::utf8_to_utf16le("en_US!").to_vec();
+            let mut loc_bad = windows_runtime::core::unicode::utf8_to_utf16le("en_US!").to_vec();
             loc_bad.push(0);
             assert_eq!(is_valid_loc(loc_ok_z.as_ptr()), 1);
             assert_eq!(is_valid_loc(loc_empty.as_ptr()), 0);

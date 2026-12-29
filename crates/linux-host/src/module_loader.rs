@@ -15,13 +15,13 @@ use portable_executable::{
 };
 use smallvec::SmallVec;
 use windows_runtime::MAX_STATIC_TLS_SLOTS;
-use windows_runtime::module_table::{
+use windows_runtime::core::module_table::{
     BuiltinModuleRegistry, ModuleEntry, ModuleInitState, ModuleOrigin, ModuleTable,
     extract_module_basename, normalize_ascii_lower,
 };
-use windows_runtime::nt_types::ModuleHandle;
+use windows_runtime::core::nt_types::ModuleHandle;
 use windows_runtime::symbol_registry::SymbolRegistry;
-use windows_runtime::unicode::utf8_to_utf16le;
+use windows_runtime::core::unicode::utf8_to_utf16le;
 
 use crate::HostError;
 use crate::filesystem::HostFilesystem;
@@ -759,7 +759,7 @@ impl ModuleLoader {
             .builtins
             .find(canonical_base)
             .or_else(|| self.builtins.find(basename))
-            && builtin.priority == windows_runtime::module_table::BuiltinPriority::OverrideDisk
+            && builtin.priority == windows_runtime::core::module_table::BuiltinPriority::OverrideDisk
         {
             return Some(builtin.handle);
         }
@@ -769,7 +769,7 @@ impl ModuleLoader {
                 .builtins
                 .find(canonical_ext)
                 .or_else(|| self.builtins.find(ext_str))
-                && builtin.priority == windows_runtime::module_table::BuiltinPriority::OverrideDisk
+                && builtin.priority == windows_runtime::core::module_table::BuiltinPriority::OverrideDisk
             {
                 return Some(builtin.handle);
             }
@@ -795,7 +795,7 @@ impl ModuleLoader {
             .find(canonical_base)
             .or_else(|| self.builtins.find(basename))
         {
-            if builtin.priority == windows_runtime::module_table::BuiltinPriority::FallbackAfterDisk
+            if builtin.priority == windows_runtime::core::module_table::BuiltinPriority::FallbackAfterDisk
                 && self.resolve_dll_path_with_fallbacks(name, basename).is_ok()
             {
                 return None;
@@ -810,7 +810,7 @@ impl ModuleLoader {
                 .or_else(|| self.builtins.find(ext_str))
             {
                 if builtin.priority
-                    == windows_runtime::module_table::BuiltinPriority::FallbackAfterDisk
+                    == windows_runtime::core::module_table::BuiltinPriority::FallbackAfterDisk
                     && self.resolve_dll_path_with_fallbacks(name, ext_str).is_ok()
                 {
                     return None;
@@ -900,7 +900,7 @@ impl ModuleLoader {
     pub fn query_module_region(
         &self,
         page_addr: u64,
-    ) -> Option<windows_runtime::virtual_memory::MemoryBasicInformation> {
+    ) -> Option<windows_runtime::core::virtual_memory::MemoryBasicInformation> {
         const PAGE_SIZE_U64: u64 = 0x1000;
         const MEM_COMMIT_FLAG: u32 = 0x1000;
         const MEM_IMAGE_FLAG: u32 = 0x0100_0000;
@@ -932,7 +932,7 @@ impl ModuleLoader {
             };
             cur = next;
         }
-        Some(windows_runtime::virtual_memory::MemoryBasicInformation {
+        Some(windows_runtime::core::virtual_memory::MemoryBasicInformation {
             base_address: page_addr,
             allocation_base: alloc_base,
             allocation_protect: PAGE_EXECUTE_READ_FLAG,
@@ -1310,7 +1310,7 @@ impl ModuleLoader {
             .find(canonical_name)
             .or_else(|| self.builtins.find(normalized_name))
             .map(|entry| (entry.handle, entry.priority));
-        if let Some((handle, windows_runtime::module_table::BuiltinPriority::OverrideDisk)) =
+        if let Some((handle, windows_runtime::core::module_table::BuiltinPriority::OverrideDisk)) =
             matched_builtin
         {
             return Ok(handle);
@@ -1331,7 +1331,7 @@ impl ModuleLoader {
             Err(err) => {
                 if let Some((
                     handle,
-                    windows_runtime::module_table::BuiltinPriority::FallbackAfterDisk,
+                    windows_runtime::core::module_table::BuiltinPriority::FallbackAfterDisk,
                 )) = matched_builtin
                 {
                     return Ok(handle);
@@ -1508,7 +1508,7 @@ impl ModuleLoader {
         for lib in &imports.libraries {
             let canonical_dll = SymbolRegistry::canonicalize_library_name(lib.canonical_str());
             if let Some(builtin) = self.builtins.find(canonical_dll)
-                && builtin.priority == windows_runtime::module_table::BuiltinPriority::OverrideDisk
+                && builtin.priority == windows_runtime::core::module_table::BuiltinPriority::OverrideDisk
             {
                 resolved_libs.push(Some(builtin.handle));
             } else if let Ok(dep_handle) =
@@ -1987,14 +1987,14 @@ mod tests {
             let _ = sys_close(fd);
         }
 
-        let mut map = windows_runtime::path::DriveMap::flat_legacy(&game_dir);
-        let Ok(drive_d) = windows_runtime::path::DriveLetter::new(b'D') else {
+        let mut map = windows_runtime::core::path::DriveMap::flat_legacy(&game_dir);
+        let Ok(drive_d) = windows_runtime::core::path::DriveLetter::new(b'D') else {
             panic!("expected drive D");
         };
         let _ = map.add_drive(drive_d, &game_dir);
         let fs = HostFilesystem::new_with_drives(
             map,
-            windows_runtime::compat_config::PrefixMode::FlatLegacy,
+            windows_runtime::core::compat_config::PrefixMode::FlatLegacy,
         );
         let mut loader = ModuleLoader::new(fs, VirtualAddress::new(0x0000_7000_0000_0000));
         let builtin_handle = ModuleHandle(0xFFFF_0000_0000_00FE);
@@ -2067,11 +2067,11 @@ mod tests {
             let _ = sys_close(fd);
         }
 
-        let mut map = windows_runtime::path::DriveMap::thin_prefix(&pfx_dir);
-        let _ = map.add_drive(windows_runtime::path::DriveLetter::D, &game_dir);
+        let mut map = windows_runtime::core::path::DriveMap::thin_prefix(&pfx_dir);
+        let _ = map.add_drive(windows_runtime::core::path::DriveLetter::D, &game_dir);
         let fs = HostFilesystem::new_with_drives(
             map,
-            windows_runtime::compat_config::PrefixMode::ThinPrefix,
+            windows_runtime::core::compat_config::PrefixMode::ThinPrefix,
         );
         let mut loader = ModuleLoader::new(fs, VirtualAddress::new(0x0000_7000_0000_0000));
         loader.set_exe_directory(Some(r"D:\"));
@@ -2278,13 +2278,13 @@ mod tests {
             "vcruntime140.dll",
             fb_builtin,
             probe_ordinal_builtin_resolver,
-            windows_runtime::module_table::BuiltinPriority::FallbackAfterDisk,
+            windows_runtime::core::module_table::BuiltinPriority::FallbackAfterDisk,
         );
         loader_with.builtins_mut().register_with_priority(
             "dinput8.dll",
             ov_builtin,
             probe_ordinal_builtin_resolver,
-            windows_runtime::module_table::BuiltinPriority::OverrideDisk,
+            windows_runtime::core::module_table::BuiltinPriority::OverrideDisk,
         );
         loader_with
             .builtins_mut()
@@ -2335,7 +2335,7 @@ mod tests {
             "vcruntime140.dll",
             fb_builtin,
             probe_ordinal_builtin_resolver,
-            windows_runtime::module_table::BuiltinPriority::FallbackAfterDisk,
+            windows_runtime::core::module_table::BuiltinPriority::FallbackAfterDisk,
         );
         assert_eq!(
             loader_without.load_library("vcruntime140.dll", &mut ctx),

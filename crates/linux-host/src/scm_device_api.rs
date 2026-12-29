@@ -4,13 +4,13 @@
 use core::fmt::Write as _;
 
 use smallvec::SmallVec;
-use windows_runtime::device_namespace::DeviceId;
-use windows_runtime::nt_types::Win32Error;
-use windows_runtime::service_table::{
+use windows_runtime::sync::device_namespace::DeviceId;
+use windows_runtime::core::nt_types::Win32Error;
+use windows_runtime::sync::service_table::{
     SERVICE_KERNEL_DRIVER, ServiceError, ServiceHandle, ServiceManagerHandle,
     ServiceStatusLayout, ServiceStatusProcessLayout,
 };
-use windows_runtime::unicode::utf8_to_utf16le;
+use windows_runtime::core::unicode::utf8_to_utf16le;
 
 use crate::syscall::{FileDescriptor, sys_getpid, sys_write};
 use crate::win64_api::{
@@ -276,7 +276,7 @@ pub(crate) extern "win64" fn advapi32_control_service(
     let result = with_runtime(|state| {
         let svc_h = ServiceHandle(service);
         let status = state.service_table.control_service(svc_h, control)?;
-        if control == windows_runtime::service_table::SERVICE_CONTROL_STOP
+        if control == windows_runtime::sync::service_table::SERVICE_CONTROL_STOP
             && let Ok(view) = state.service_table.query_service_record(svc_h)
         {
             let mut svc_name = SmallVec::<[u8; 64]>::new();
@@ -578,8 +578,8 @@ pub(crate) extern "win64" fn advapi32_close_service_handle(handle: u64) -> i32 {
 
 #[cfg(test)]
 mod tests {
-    use windows_runtime::nt_types::Handle;
-    use windows_runtime::service_table::{SERVICE_CONTROL_STOP, SERVICE_RUNNING_VALUE};
+    use windows_runtime::core::nt_types::Handle;
+    use windows_runtime::sync::service_table::{SERVICE_CONTROL_STOP, SERVICE_RUNNING_VALUE};
 
     use super::*;
     use crate::sync_primitives::FutexLock;

@@ -7,7 +7,7 @@ extern crate alloc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 use portable_executable::VirtualAddress;
-use windows_runtime::crypto_types::CryptoAlgorithm;
+use windows_runtime::net_crypto::crypto_types::CryptoAlgorithm;
 
 use crate::crypto_provider::compute_hash_oneshot;
 use crate::sync_primitives::FutexLock;
@@ -731,7 +731,7 @@ mod tests {
     };
     use crate::thread_context::ThreadContext;
     use crate::win64_api::win64_get_last_error;
-    use windows_runtime::crypto_types::{CipherChainingMode, CryptoAlgorithm};
+    use windows_runtime::net_crypto::crypto_types::{CipherChainingMode, CryptoAlgorithm};
 
     struct TestGsGuard(ThreadContext);
 

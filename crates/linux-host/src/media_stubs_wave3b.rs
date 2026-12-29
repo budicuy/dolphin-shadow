@@ -2,7 +2,7 @@
 //! Builtin `winmm.dll` (23), `hid.dll` (14), `imm32.dll` (8), dan `opengl32.dll` (6).
 
 use portable_executable::{SymbolLookup, VirtualAddress};
-use windows_runtime::nt_types::ModuleHandle;
+use windows_runtime::core::nt_types::ModuleHandle;
 
 use crate::define_traced_stub;
 use crate::syscall::sys_clock_gettime_monotonic_ns;

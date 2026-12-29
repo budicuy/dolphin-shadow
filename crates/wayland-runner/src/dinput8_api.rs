@@ -12,7 +12,7 @@ use windows_runtime::hid_gamepad::{
     DiMouseStateLayout, MAX_GAMEPAD_SLOTS, assign_universal_hid_ids, format_hid_device_path,
     project_dinput_joystate, project_dinput_joystate2, validate_dinput_instance_size,
 };
-use windows_runtime::nt_types::ModuleHandle;
+use windows_runtime::core::nt_types::ModuleHandle;
 
 use crate::evdev_hub::global_evdev_hub;
 use crate::user32_api::{set_directinput_mouse_exclusive, snapshot_dinput_mouse_keyboard};

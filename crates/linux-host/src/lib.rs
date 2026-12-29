@@ -96,12 +96,12 @@ pub use crypto_wintrust_api::{
     resolve_crypt32_symbol, resolve_wintrust_symbol, set_crypto_verifier,
     set_stub_wintrust_enabled,
 };
-pub use windows_runtime::compat_config::{
+pub use windows_runtime::core::compat_config::{
     CompatOptions, DriverMode, PrefixMode, parse_drive_spec, parse_driver_mode,
 };
-pub use windows_runtime::path::{DriveLetter, DriveMap};
+pub use windows_runtime::core::path::{DriveLetter, DriveMap};
 pub use windows_runtime::symbol_registry::SymbolRegistry;
-pub use windows_runtime::trace_filter::{LoaderTraceMode, TraceFilter};
+pub use windows_runtime::core::trace_filter::{LoaderTraceMode, TraceFilter};
 
 /// HostError - Kesalahan pada lapisan host Linux x86-64.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

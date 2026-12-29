@@ -2,7 +2,7 @@
 //! 20 modul builtin tipis baru Wave 5B kelompok Chromium/CEF (`0x2B..0x3E`, 82 bernama + 2 ordinal).
 
 use portable_executable::{SymbolLookup, VirtualAddress};
-use windows_runtime::nt_types::ModuleHandle;
+use windows_runtime::core::nt_types::ModuleHandle;
 
 use crate::define_traced_stub;
 use crate::traced_stub::StubReturnKind;

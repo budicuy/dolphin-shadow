@@ -18,7 +18,7 @@ use linux_host::{
     finalize_thread_exit_without_os_exit,
 };
 use std::sync::Mutex;
-use windows_runtime::nt_types::ThreadId;
+use windows_runtime::core::nt_types::ThreadId;
 
 use crate::ffi::{
     PthreadT, SigJmpBuf, pthread_current_stack_bounds, pthread_join_raw, pthread_spawn_with_stack,
@@ -421,8 +421,8 @@ mod tests {
     use linux_host::thread_manager::ThreadManager;
     use linux_host::{DllCallReason, module_loader::PendingModuleCallback};
     use smallvec::SmallVec;
-    use windows_runtime::nt_types::WaitMode;
-    use windows_runtime::ntsync::{
+    use windows_runtime::core::nt_types::WaitMode;
+    use windows_runtime::sync::ntsync::{
         EventResetMode, InitialEventState, NtSyncBackend, NtSyncWaitMultipleOutcome,
     };
 
@@ -609,7 +609,7 @@ mod tests {
         let Ok(mut ntsync) = LinuxNtSyncDevice::open() else {
             panic!("expected /dev/ntsync");
         };
-        let mut mgr = linux_host::ProcessManager::new(windows_runtime::compat_config::CompatOptions::default());
+        let mut mgr = linux_host::ProcessManager::new(windows_runtime::core::compat_config::CompatOptions::default());
         mgr.set_spawner(Some(&POSIX_PROCESS_SPAWNER));
         let req = linux_host::ProcessSpawnRequest {
             executable_host_path: b"/bin/sh",
@@ -664,7 +664,7 @@ mod tests {
             panic!("expected /dev/ntsync");
         };
         let mut mgr = linux_host::ProcessManager::new(
-            windows_runtime::compat_config::CompatOptions::default(),
+            windows_runtime::core::compat_config::CompatOptions::default(),
         );
         mgr.set_spawner(Some(&POSIX_PROCESS_SPAWNER));
         let req = linux_host::ProcessSpawnRequest {

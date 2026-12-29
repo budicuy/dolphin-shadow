@@ -2,9 +2,9 @@
 //! Resolver filesystem prefix Linux case-insensitive (`C:\...` -> `<prefix>/...`).
 
 use smallvec::SmallVec;
-use windows_runtime::compat_config::PrefixMode;
-use windows_runtime::nt_types::{FileAccessMode, FileCreationDisposition};
-use windows_runtime::path::{
+use windows_runtime::core::compat_config::PrefixMode;
+use windows_runtime::core::nt_types::{FileAccessMode, FileCreationDisposition};
+use windows_runtime::core::path::{
     DriveLetter, DriveMap, host_path_to_windows_path, resolve_windows_path_with_drives,
 };
 
@@ -886,12 +886,12 @@ mod tests {
             let _ = sys_close(fd);
         }
 
-        let mut map = windows_runtime::path::DriveMap::thin_prefix(&pfx);
-        let Ok(drive_d) = windows_runtime::path::DriveLetter::new(b'D') else {
+        let mut map = windows_runtime::core::path::DriveMap::thin_prefix(&pfx);
+        let Ok(drive_d) = windows_runtime::core::path::DriveLetter::new(b'D') else {
             panic!("expected valid drive D");
         };
         assert_eq!(map.add_drive(drive_d, &game), Ok(()));
-        let fs = HostFilesystem::new_with_drives(map, windows_runtime::compat_config::PrefixMode::ThinPrefix);
+        let fs = HostFilesystem::new_with_drives(map, windows_runtime::core::compat_config::PrefixMode::ThinPrefix);
         assert_eq!(fs.initialize_thin_prefix(), Ok(()));
         let missing_dir = b"/nonexistent_fonts_dir_win64";
         let synced = fs.sync_system_fonts_from_sources(&[font_src.as_slice(), missing_dir]);

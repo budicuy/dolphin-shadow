@@ -3,28 +3,13 @@
 
 #![no_std]
 
-pub mod cert_pem;
-pub mod compat_config;
-pub mod crt_helpers;
-pub mod crypto_types;
+pub mod core;
+pub mod net_crypto;
+pub mod sync;
 pub mod cursor_bitmap;
-pub mod device_namespace;
-pub mod diagnostics;
-pub mod handle_table;
 pub mod hid_gamepad;
 pub mod input_fabric;
-pub mod iocp_types;
-pub mod module_table;
-pub mod net_types;
-pub mod nt_types;
-pub mod ntsync;
-pub mod path;
-pub mod service_table;
 pub mod symbol_registry;
-pub mod trace_filter;
-pub mod unicode;
-pub mod unwind;
-pub mod virtual_memory;
 pub mod wave3a_symbols;
 pub mod wave3b_symbols;
 pub mod wave3c_symbols;
@@ -35,12 +20,12 @@ pub mod wave5b_symbols;
 pub mod window_types;
 pub mod xinput_types;
 
-pub use cert_pem::{PemError, parse_pem_certificates};
-pub use compat_config::{
+pub use net_crypto::cert_pem::{PemError, parse_pem_certificates};
+pub use core::compat_config::{
     CompatConfigError, CompatOptions, DriverMode, PrefixMode, parse_drive_spec, parse_driver_mode,
 };
-pub use device_namespace::{DeviceId, DeviceNamespace, DeviceRecordView, parse_device_path};
-pub use crypto_types::{
+pub use sync::device_namespace::{DeviceId, DeviceNamespace, DeviceRecordView, parse_device_path};
+pub use net_crypto::crypto_types::{
     BCRYPT_ALG_HANDLE_HMAC_FLAG, BCRYPT_ALG_HANDLE_TAG, BCRYPT_BLOCK_PADDING,
     BCRYPT_HASH_HANDLE_TAG, BCRYPT_KEY_HANDLE_TAG, BCryptAlgHandle,
     BCryptAuthCipherModeInfoLayout, BCryptHashHandle, BCryptKeyHandle, CipherChainingMode,
@@ -51,42 +36,42 @@ pub use cursor_bitmap::{
     RawBitmapView, WL_SHM_FORMAT_ARGB8888, compute_cursor_logical_size, convert_icon_to_argb8888,
     fnv1a_cursor_hash, premultiply_bgra_to_argb8888,
 };
-pub use iocp_types::{CompletionPacket, CompletionQueue, IocpId};
-pub use service_table::{
+pub use sync::iocp_types::{CompletionPacket, CompletionQueue, IocpId};
+pub use sync::service_table::{
     SERVICE_ACCEPT_STOP, SERVICE_CONTROL_INTERROGATE, SERVICE_CONTROL_STOP,
     SERVICE_KERNEL_DRIVER, SERVICE_NO_CHANGE, SERVICE_RUNNING_VALUE, SERVICE_START_PENDING_VALUE,
     SERVICE_STOP_PENDING_VALUE, SERVICE_STOPPED_VALUE, SERVICE_WIN32_OWN_PROCESS, ServiceError,
     ServiceHandle, ServiceManagerHandle, ServiceRecordView, ServiceState, ServiceStatusLayout,
     ServiceStatusProcessLayout, ServiceTable,
 };
-pub use net_types::{
+pub use net_crypto::net_types::{
     FirstRequestGate, IpKind, SOCKET_ERROR, SocketProtocol, WSAECONNREFUSED, WSAEINVAL,
     WSAENOTSOCK, WSAEWOULDBLOCK, classify_sockaddr_ipv4, classify_sockaddr_ipv6,
 };
 
-pub use crt_helpers::{
+pub use net_crypto::crt_helpers::{
     WCTYPE_ALPHA, WCTYPE_BLANK, WCTYPE_CONTROL, WCTYPE_DIGIT, WCTYPE_HEX, WCTYPE_LOWER,
     WCTYPE_PUNCT, WCTYPE_SPACE, WCTYPE_UPPER, ascii_to_lower_u16, ascii_to_upper_u16,
     is_wctype_match, ldexp_f64, parse_u64_base,
 };
-pub use diagnostics::{format_inspect_report, format_missing_symbol, format_symbol_call};
-pub use handle_table::{ConsoleStreamKind, HandleEntry, HandleTable};
-pub use module_table::{
+pub use core::diagnostics::{format_inspect_report, format_missing_symbol, format_symbol_call};
+pub use core::handle_table::{ConsoleStreamKind, HandleEntry, HandleTable};
+pub use core::module_table::{
     BuiltinModuleEntry, BuiltinModuleRegistry, BuiltinPriority, BuiltinSymbolResolver,
     ModuleEntry, ModuleInitState, ModuleOrigin, ModuleTable, extract_module_basename,
     normalize_ascii_lower,
 };
-pub use nt_types::{
+pub use core::nt_types::{
     FileAccessMode, FileCreationDisposition, FileDescriptorRaw, FileMappingId, FindSearchId,
     Handle, INFINITE, JobObjectId, MAX_STATIC_TLS_SLOTS, MemoryProtection, MemoryState,
     ModuleHandle, NamedPipeId, NtStatus, ProcessId, ProcessObjectId, ThreadId, ThreadObjectId,
     WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT, WaitMode, Win32Error,
 };
-pub use ntsync::{
+pub use sync::ntsync::{
     EventResetMode, EventSignalState, InitialEventState, NtSyncBackend, NtSyncError,
     NtSyncObjectId, NtSyncWaitMultipleOutcome, NtSyncWaitOutcome,
 };
-pub use path::{
+pub use core::path::{
     DriveLetter, DriveMap, DriveMapping, PathError, RelativePathSegments, ResolvedWindowsPath,
     host_path_to_windows_path, resolve_windows_path_with_drives, translate_windows_path,
 };
@@ -97,15 +82,15 @@ pub use symbol_registry::{
     WAVE_ONE_B_SYMBOLS, WAVE_ONE_C_SYMBOLS, WAVE_THREE_A_SYMBOLS, WAVE_THREE_C_SYMBOLS,
     WAVE_TWO_A_SYMBOLS, WAVE_TWO_B_SYMBOLS,
 };
-pub use trace_filter::{LoaderTraceMode, TraceFilter};
-pub use unicode::{utf8_to_utf16le, utf16le_to_utf8};
-pub use unwind::{
+pub use core::trace_filter::{LoaderTraceMode, TraceFilter};
+pub use core::unicode::{utf8_to_utf16le, utf16le_to_utf8};
+pub use core::unwind::{
     CONTEXT_FULL, DispatcherContext, MAX_UNWIND_CHAIN_DEPTH, UNW_FLAG_CHAININFO,
     UNW_FLAG_EHANDLER, UNW_FLAG_UHANDLER, UnwindCode, UnwindError, UnwindHandlerInfo,
     UnwindHandlerKind, UnwindInfoHeader, UnwindOp, X64Context, parse_unwind_handler,
     parse_unwind_header, unwind_frame, unwind_frame_at_offset,
 };
-pub use virtual_memory::{
+pub use core::virtual_memory::{
     MEM_PRIVATE, MemoryBasicInformation, RegionEntry, VIRTUAL_PAGE_SIZE, VirtualMemoryError,
     VirtualMemoryTracker,
 };

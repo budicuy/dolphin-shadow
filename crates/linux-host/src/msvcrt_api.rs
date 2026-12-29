@@ -6,12 +6,12 @@ use core::ptr::NonNull;
 use core::sync::atomic::{AtomicI32, Ordering};
 use portable_executable::{SymbolLookup, VirtualAddress};
 use smallvec::SmallVec;
-use windows_runtime::crt_helpers::{
+use windows_runtime::net_crypto::crt_helpers::{
     ascii_to_lower_u16, ascii_to_upper_u16, is_wctype_match, ldexp_f64, parse_u64_base,
 };
-use windows_runtime::nt_types::{FileAccessMode, FileCreationDisposition};
+use windows_runtime::core::nt_types::{FileAccessMode, FileCreationDisposition};
 use windows_runtime::symbol_registry::{SymbolId, SymbolRegistry};
-use windows_runtime::unicode::utf16le_to_utf8;
+use windows_runtime::core::unicode::utf16le_to_utf8;
 
 use crate::syscall::{
     FileDescriptor, SEEK_CUR, SEEK_END, SEEK_SET, sys_close, sys_fstat_size, sys_fsync, sys_lseek,

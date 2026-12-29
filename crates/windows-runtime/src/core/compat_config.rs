@@ -3,7 +3,7 @@
 
 use smallvec::SmallVec;
 
-use crate::path::DriveLetter;
+use crate::core::path::DriveLetter;
 
 /// PrefixMode - Mode tata letak prefix filesystem Windows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

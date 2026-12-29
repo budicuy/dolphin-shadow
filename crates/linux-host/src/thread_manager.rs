@@ -9,8 +9,8 @@ use core::num::NonZeroUsize;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use smallvec::SmallVec;
-use windows_runtime::nt_types::{ThreadId, ThreadObjectId};
-use windows_runtime::ntsync::NtSyncObjectId;
+use windows_runtime::core::nt_types::{ThreadId, ThreadObjectId};
+use windows_runtime::sync::ntsync::NtSyncObjectId;
 
 use crate::HostError;
 use crate::allocator::MmapAllocator;
@@ -572,7 +572,7 @@ impl ThreadManager {
     pub fn query_thread_stack_region(
         &self,
         page_addr: u64,
-    ) -> Option<windows_runtime::virtual_memory::MemoryBasicInformation> {
+    ) -> Option<windows_runtime::core::virtual_memory::MemoryBasicInformation> {
         const PAGE_SIZE_U64: u64 = 0x1000;
         const PAGE_MASK_U64: u64 = PAGE_SIZE_U64 - 1;
         const MEM_COMMIT_FLAG: u32 = 0x1000;
@@ -594,7 +594,7 @@ impl ThreadManager {
                 .checked_add(PAGE_MASK_U64)
                 .map_or(high, |v| v & !PAGE_MASK_U64);
             if page_addr >= low_aligned && page_addr < high_aligned {
-                return Some(windows_runtime::virtual_memory::MemoryBasicInformation {
+                return Some(windows_runtime::core::virtual_memory::MemoryBasicInformation {
                     base_address: page_addr,
                     allocation_base: low_aligned,
                     allocation_protect: PAGE_READWRITE_FLAG,
@@ -1134,8 +1134,8 @@ mod tests {
     use crate::ntsync_device::LinuxNtSyncDevice;
     use crate::syscall::sys_exit_thread;
     use crate::thread_context::ThreadContext;
-    use windows_runtime::nt_types::WaitMode;
-    use windows_runtime::ntsync::{EventResetMode, InitialEventState, NtSyncBackend, NtSyncWaitMultipleOutcome};
+    use windows_runtime::core::nt_types::WaitMode;
+    use windows_runtime::sync::ntsync::{EventResetMode, InitialEventState, NtSyncBackend, NtSyncWaitMultipleOutcome};
 
     static THREAD_TLS_SLOT_0_A: AtomicU32 = AtomicU32::new(0);
     static THREAD_TLS_SLOT_0_B: AtomicU32 = AtomicU32::new(0);

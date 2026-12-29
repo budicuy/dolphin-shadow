@@ -1,0 +1,13 @@
+// Copyright (c) budicuy by dolphin developer 2026
+//! Fondasi inti runtime Windows: tipe NT, handle table, memori virtual, path, Unicode, dan unwind x64.
+
+pub mod compat_config;
+pub mod diagnostics;
+pub mod handle_table;
+pub mod module_table;
+pub mod nt_types;
+pub mod path;
+pub mod trace_filter;
+pub mod unicode;
+pub mod unwind;
+pub mod virtual_memory;

@@ -6,8 +6,8 @@ extern crate alloc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
 use smallvec::SmallVec;
-use windows_runtime::handle_table::HandleEntry;
-use windows_runtime::nt_types::{Handle, JobObjectId, Win32Error};
+use windows_runtime::core::handle_table::HandleEntry;
+use windows_runtime::core::nt_types::{Handle, JobObjectId, Win32Error};
 
 use crate::sync_primitives::FutexLock;
 use crate::syscall::{SIGKILL, SIGTERM, sys_kill, sys_poll};

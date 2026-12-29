@@ -7,7 +7,7 @@ use std::ffi::CString;
 use std::sync::{Mutex, OnceLock};
 
 use portable_executable::{SymbolLookup, VirtualAddress};
-use windows_runtime::nt_types::ModuleHandle;
+use windows_runtime::core::nt_types::ModuleHandle;
 
 use crate::ffi::DynamicLibrary;
 use crate::user32_api::{

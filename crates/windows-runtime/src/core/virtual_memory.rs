@@ -3,7 +3,7 @@
 
 use smallvec::SmallVec;
 
-use crate::nt_types::{MemoryProtection, MemoryState};
+use crate::core::nt_types::{MemoryProtection, MemoryState};
 
 /// Ukuran halaman memori virtual standar x86-64 (4 KiB).
 pub const VIRTUAL_PAGE_SIZE: u64 = 0x1000;

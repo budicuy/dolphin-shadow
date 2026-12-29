@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
 use windows_runtime::cursor_bitmap::{BitmapInfoHeaderLayout, BitmapObjectLayout};
-use windows_runtime::nt_types::Handle;
+use windows_runtime::core::nt_types::Handle;
 
 /// Handle awal sintetis `HBITMAP` (terpisah dari `0x0003_xxxx` font/brush dan `0x0040_xxxx` DC).
 pub const HBITMAP_BASE: u64 = 0x0060_0001;

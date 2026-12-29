@@ -24,9 +24,9 @@ use linux_host::syscall::{
     sys_openat, sys_pread64, sys_pwrite64, sys_recvfrom, sys_recvmsg, sys_sendmsg, sys_sendto,
     sys_socket,
 };
-use windows_runtime::handle_table::{HandleEntry, HandleTable};
-use windows_runtime::nt_types::{FileMappingId, Handle};
-use windows_runtime::ntsync::{
+use windows_runtime::core::handle_table::{HandleEntry, HandleTable};
+use windows_runtime::core::nt_types::{FileMappingId, Handle};
+use windows_runtime::sync::ntsync::{
     EventResetMode, InitialEventState, NtSyncBackend, NtSyncObjectId, NtSyncWaitOutcome,
 };
 

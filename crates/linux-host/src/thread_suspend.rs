@@ -2,9 +2,9 @@
 //! Implementasi `SuspendThread`, `ResumeThread`, dan `GetThreadContext` berbasis `SIGUSR2` + `futex`.
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use windows_runtime::handle_table::HandleEntry;
-use windows_runtime::nt_types::{Handle, Win32Error};
-use windows_runtime::unwind::{CONTEXT_FULL, X64Context};
+use windows_runtime::core::handle_table::HandleEntry;
+use windows_runtime::core::nt_types::{Handle, Win32Error};
+use windows_runtime::core::unwind::{CONTEXT_FULL, X64Context};
 
 use crate::HostError;
 use crate::crash_handler::signal_restorer;
@@ -592,7 +592,7 @@ mod tests {
         let h_child = crate::win64_api::with_runtime(|s| {
             s.handles
                 .insert(HandleEntry::ChildProcess(
-                    windows_runtime::nt_types::ProcessObjectId(42),
+                    windows_runtime::core::nt_types::ProcessObjectId(42),
                 ))
                 .map(|h| h.0)
         })

@@ -2,7 +2,7 @@
 //! 5 modul builtin tipis Wave 4C (`avrt`, `psapi`, `rpcrt4`, `propsys`, `mfplat`).
 
 use portable_executable::{SymbolLookup, VirtualAddress};
-use windows_runtime::nt_types::ModuleHandle;
+use windows_runtime::core::nt_types::ModuleHandle;
 
 use crate::define_traced_stub;
 use crate::syscall::{

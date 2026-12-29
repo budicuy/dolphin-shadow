@@ -5,7 +5,7 @@ use core::arch::asm;
 use core::sync::atomic::{AtomicI32, Ordering};
 use portable_executable::{SymbolLookup, VirtualAddress};
 use smallvec::SmallVec;
-use windows_runtime::nt_types::ModuleHandle;
+use windows_runtime::core::nt_types::ModuleHandle;
 
 use crate::define_traced_stub;
 use crate::msvcrt_api::{
@@ -479,9 +479,9 @@ extern "win64" fn ucrt_open_osfhandle(osfhandle: i64, _flags: i32) -> i32 {
         set_crt_errno(CRT_EINVAL);
         return -1;
     }
-    let handle = windows_runtime::nt_types::Handle(u64::from_ne_bytes(osfhandle.to_ne_bytes()));
+    let handle = windows_runtime::core::nt_types::Handle(u64::from_ne_bytes(osfhandle.to_ne_bytes()));
     let owned_fd = with_active_runtime(|state| {
-        let windows_runtime::handle_table::HandleEntry::File(raw_fd) = state.handles.get(handle)?
+        let windows_runtime::core::handle_table::HandleEntry::File(raw_fd) = state.handles.get(handle)?
         else {
             return None;
         };
@@ -1205,8 +1205,8 @@ mod tests {
             Err(err) => panic!("pipe2 failed: {err:?}"),
         };
         let Some(win_handle) = lock.lock().handles.insert(
-            windows_runtime::handle_table::HandleEntry::File(
-                windows_runtime::nt_types::FileDescriptorRaw(p_read.as_raw()),
+            windows_runtime::core::handle_table::HandleEntry::File(
+                windows_runtime::core::nt_types::FileDescriptorRaw(p_read.as_raw()),
             ),
         ) else {
             panic!("failed to insert test handle");

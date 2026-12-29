@@ -19,7 +19,7 @@ use windows_runtime::hid_gamepad::{
     canonical_hid_caps, canonical_hid_value_caps, decode_hid_data, decode_hid_output_rumble,
     decode_hid_scaled_usage_value, decode_hid_usage_value, decode_hid_usages_ex,
 };
-use windows_runtime::nt_types::ModuleHandle;
+use windows_runtime::core::nt_types::ModuleHandle;
 use windows_runtime::utf8_to_utf16le;
 
 use crate::evdev_hub::global_evdev_hub;

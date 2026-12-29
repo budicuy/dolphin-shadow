@@ -3,7 +3,7 @@
 
 use core::sync::atomic::{AtomicU32, Ordering};
 use portable_executable::{SymbolLookup, VirtualAddress};
-use windows_runtime::nt_types::ModuleHandle;
+use windows_runtime::core::nt_types::ModuleHandle;
 
 use crate::define_traced_stub;
 use crate::sync_primitives::SrwLockLayout;
@@ -254,7 +254,7 @@ extern "win64" fn userenv_get_user_profile_directory_w(
     out_buf: *mut u16,
     cch_size: *mut u32,
 ) -> i32 {
-    let profile = windows_runtime::unicode::utf8_to_utf16le(r"C:\users\player");
+    let profile = windows_runtime::core::unicode::utf8_to_utf16le(r"C:\users\player");
     let needed = u32::try_from(profile.len().saturating_add(1)).unwrap_or(0);
     if cch_size.is_null() {
         return 0;
@@ -754,8 +754,8 @@ fn wildcard_match_ci_u16(text: &[u16], pattern: &[u16]) -> bool {
             pi += 1;
         } else if pi < pattern.len()
             && (pattern[pi] == u16::from(b'?')
-                || windows_runtime::crt_helpers::ascii_to_lower_u16(pattern[pi])
-                    == windows_runtime::crt_helpers::ascii_to_lower_u16(text[ti]))
+                || windows_runtime::net_crypto::crt_helpers::ascii_to_lower_u16(pattern[pi])
+                    == windows_runtime::net_crypto::crt_helpers::ascii_to_lower_u16(text[ti]))
         {
             ti += 1;
             pi += 1;

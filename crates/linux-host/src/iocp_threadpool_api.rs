@@ -9,16 +9,16 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, fence};
 use portable_executable::VirtualAddress;
 use smallvec::SmallVec;
-use windows_runtime::handle_table::HandleEntry;
-use windows_runtime::iocp_types::{CompletionPacket, CompletionQueue, IocpId};
-use windows_runtime::nt_types::{
+use windows_runtime::core::handle_table::HandleEntry;
+use windows_runtime::sync::iocp_types::{CompletionPacket, CompletionQueue, IocpId};
+use windows_runtime::core::nt_types::{
     Handle, INFINITE, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT, WaitMode, Win32Error,
 };
-use windows_runtime::ntsync::{
+use windows_runtime::sync::ntsync::{
     EventResetMode, InitialEventState, NtSyncBackend, NtSyncObjectId, NtSyncWaitMultipleOutcome,
     NtSyncWaitOutcome,
 };
-use windows_runtime::unicode::{utf8_to_utf16le, utf16le_to_utf8};
+use windows_runtime::core::unicode::{utf8_to_utf16le, utf16le_to_utf8};
 
 use crate::kernel32_wave3a::{
     SListHeaderLayout, k32_create_process_w, k32_get_full_path_name_w,
@@ -2800,7 +2800,7 @@ mod tests {
         };
         let Some(file_h) = state
             .handles
-            .insert(HandleEntry::File(windows_runtime::nt_types::FileDescriptorRaw(fd.as_raw())))
+            .insert(HandleEntry::File(windows_runtime::core::nt_types::FileDescriptorRaw(fd.as_raw())))
         else {
             panic!("handle insert failed");
         };
@@ -3065,7 +3065,7 @@ mod tests {
         let rc_now = with_runtime(|s| {
             s.module_loader
                 .modules()
-                .find_by_handle(windows_runtime::nt_types::ModuleHandle(mod_h))
+                .find_by_handle(windows_runtime::core::nt_types::ModuleHandle(mod_h))
                 .map(|e| e.ref_count)
         })
         .flatten()
@@ -3077,11 +3077,11 @@ mod tests {
     fn iocp_free_library_when_callback_returns_defers_until_callback_finishes() {
         let _serial = ACTIVE_RUNTIME_TEST_LOCK.lock();
         let mut state = make_test_state_for_sibling();
-        let fake_handle = windows_runtime::nt_types::ModuleHandle(0x7100_0000);
+        let fake_handle = windows_runtime::core::nt_types::ModuleHandle(0x7100_0000);
         let mut cname = smallvec::SmallVec::<[u8; 64]>::new();
         cname.extend_from_slice(b"tp_defer_test.dll");
         let mut wpath = smallvec::SmallVec::<[u16; 128]>::new();
-        wpath.extend_from_slice(&windows_runtime::unicode::utf8_to_utf16le("C:\\tp_defer_test.dll"));
+        wpath.extend_from_slice(&windows_runtime::core::unicode::utf8_to_utf16le("C:\\tp_defer_test.dll"));
         state
             .module_loader
             .modules_mut()

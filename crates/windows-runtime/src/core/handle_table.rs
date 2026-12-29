@@ -3,13 +3,13 @@
 
 use smallvec::SmallVec;
 
-use crate::device_namespace::DeviceId;
-use crate::iocp_types::IocpId;
-use crate::nt_types::{
+use crate::sync::device_namespace::DeviceId;
+use crate::sync::iocp_types::IocpId;
+use crate::core::nt_types::{
     FileDescriptorRaw, FileMappingId, FindSearchId, Handle, JobObjectId, NamedPipeId, ProcessId,
     ProcessObjectId, ThreadObjectId,
 };
-use crate::ntsync::NtSyncObjectId;
+use crate::sync::ntsync::NtSyncObjectId;
 
 /// ConsoleStreamKind - Jenis aliran standar konsol.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -509,7 +509,7 @@ mod tests {
     #[test]
     fn handle_table_stores_and_removes_named_pipe_entry() {
         let mut table = HandleTable::new();
-        let entry = HandleEntry::NamedPipe(crate::nt_types::NamedPipeId(7));
+        let entry = HandleEntry::NamedPipe(crate::core::nt_types::NamedPipeId(7));
         let Some(handle) = table.insert(entry) else {
             panic!("expected named pipe handle allocation");
         };
@@ -530,14 +530,14 @@ mod tests {
         assert!(table.set_inheritable(h_ev, false));
         assert_eq!(table.is_inheritable(h_ev), Some(false));
 
-        let job = HandleEntry::JobObject(crate::nt_types::JobObjectId(2));
+        let job = HandleEntry::JobObject(crate::core::nt_types::JobObjectId(2));
         let Some(h_job) = table.insert_with_inherit(job, false) else {
             panic!("expected job handle");
         };
         assert_eq!(table.get(h_job), Some(job));
         assert_eq!(table.remove(h_job), Some(job));
 
-        let remote = HandleEntry::RemoteProcess(crate::nt_types::ProcessId(1234));
+        let remote = HandleEntry::RemoteProcess(crate::core::nt_types::ProcessId(1234));
         let Some(h_remote) = table.insert_with_inherit(remote, false) else {
             panic!("expected remote process handle");
         };

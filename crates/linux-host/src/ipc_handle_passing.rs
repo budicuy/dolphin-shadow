@@ -419,9 +419,9 @@ pub(crate) fn import_handle_fd(
     meta: u64,
     inheritable: bool,
 ) -> Option<u64> {
-    use windows_runtime::handle_table::HandleEntry;
-    use windows_runtime::nt_types::{FileDescriptorRaw, FileMappingId};
-    use windows_runtime::ntsync::NtSyncObjectId;
+    use windows_runtime::core::handle_table::HandleEntry;
+    use windows_runtime::core::nt_types::{FileDescriptorRaw, FileMappingId};
+    use windows_runtime::sync::ntsync::NtSyncObjectId;
     let entry = match kind {
         InheritedHandleKind::File => HandleEntry::File(FileDescriptorRaw(fd.as_raw())),
         InheritedHandleKind::FileMapping => {
@@ -464,8 +464,8 @@ pub(crate) fn import_handle_fd(
 
 /// export_handle_fd - Menggandakan fd dari `HANDLE` lokal untuk dikirim melalui `SCM_RIGHTS`.
 pub(crate) fn export_handle_fd(handle: u64) -> Option<(InheritedHandleKind, FileDescriptor, u64)> {
-    use windows_runtime::handle_table::HandleEntry;
-    use windows_runtime::nt_types::Handle;
+    use windows_runtime::core::handle_table::HandleEntry;
+    use windows_runtime::core::nt_types::Handle;
     let entry = crate::win64_api::with_runtime(|s| s.handles.get(Handle(handle))).flatten()?;
     match entry {
         HandleEntry::File(raw_fd) => {

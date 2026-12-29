@@ -4,7 +4,7 @@
 use portable_executable::{SymbolLookup, VirtualAddress};
 use smallvec::SmallVec;
 
-use crate::nt_types::ModuleHandle;
+use crate::core::nt_types::ModuleHandle;
 
 /// ModuleOrigin - Asal modul yang terdaftar di `ModuleTable`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

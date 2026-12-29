@@ -6,7 +6,7 @@ extern crate alloc;
 use alloc::boxed::Box;
 use smallvec::SmallVec;
 
-use crate::module_table::normalize_ascii_lower;
+use crate::core::module_table::normalize_ascii_lower;
 
 /// LoaderTraceMode - Kebijakan pencatatan kegagalan `LoadLibrary*` / `GetProcAddress`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

@@ -7,13 +7,13 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 use portable_executable::VirtualAddress;
 use smallvec::SmallVec;
-use windows_runtime::crypto_types::{
+use windows_runtime::net_crypto::crypto_types::{
     BCRYPT_ALG_HANDLE_HMAC_FLAG, BCRYPT_ALG_HANDLE_TAG, BCRYPT_BLOCK_PADDING,
     BCRYPT_HASH_HANDLE_TAG, BCRYPT_KEY_HANDLE_TAG, BCryptAlgHandle,
     BCryptAuthCipherModeInfoLayout, BCryptHashHandle, BCryptKeyHandle, CipherChainingMode,
     CryptoAlgorithm, parse_bcrypt_algorithm, parse_bcrypt_chaining_mode,
 };
-use windows_runtime::unicode::utf16le_to_utf8;
+use windows_runtime::core::unicode::utf16le_to_utf8;
 
 use crate::sync_primitives::FutexLock;
 use crate::win64_api::trace_named_call;
@@ -633,7 +633,7 @@ pub(crate) static CRYPTO_PROVIDER_TEST_LOCK: FutexLock<()> = FutexLock::new(());
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows_runtime::unicode::utf8_to_utf16le;
+    use windows_runtime::core::unicode::utf8_to_utf16le;
 
     struct MockCryptoProvider;
 

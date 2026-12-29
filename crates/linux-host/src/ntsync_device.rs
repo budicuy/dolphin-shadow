@@ -2,8 +2,8 @@
 //! Driver kernel Linux `/dev/ntsync` nyata (NTSync-only, tanpa fallback Fsync/Esync).
 
 use smallvec::SmallVec;
-use windows_runtime::nt_types::{ThreadId, WaitMode};
-use windows_runtime::ntsync::{
+use windows_runtime::core::nt_types::{ThreadId, WaitMode};
+use windows_runtime::sync::ntsync::{
     EventResetMode, EventSignalState, InitialEventState, NtSyncBackend, NtSyncError,
     NtSyncObjectId, NtSyncWaitMultipleOutcome, NtSyncWaitOutcome,
 };

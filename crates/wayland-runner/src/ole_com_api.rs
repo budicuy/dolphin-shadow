@@ -12,7 +12,7 @@ use linux_host::{
     win64_heap_free,
 };
 use portable_executable::{SymbolLookup, VirtualAddress};
-use windows_runtime::nt_types::{Handle, ModuleHandle};
+use windows_runtime::core::nt_types::{Handle, ModuleHandle};
 
 use crate::pipewire_audio::PipeWireSink;
 

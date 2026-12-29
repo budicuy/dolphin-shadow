@@ -7,7 +7,7 @@ use core::num::NonZeroUsize;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use windows_runtime::MAX_STATIC_TLS_SLOTS;
-use windows_runtime::unwind::X64Context;
+use windows_runtime::core::unwind::X64Context;
 
 use crate::HostError;
 use crate::allocator::MmapAllocator;
@@ -1969,15 +1969,15 @@ mod tests {
             Ok(context) => context,
             Err(err) => panic!("expected TEB/PEB allocation: {err:?}"),
         };
-        let outer = windows_runtime::unwind::X64Context {
+        let outer = windows_runtime::core::unwind::X64Context {
             rsp: 0x7000_4000,
             rip: 0x1_4000_1111,
-            ..windows_runtime::unwind::X64Context::default()
+            ..windows_runtime::core::unwind::X64Context::default()
         };
-        let inner = windows_runtime::unwind::X64Context {
+        let inner = windows_runtime::core::unwind::X64Context {
             rsp: 0x7000_2000,
             rip: 0x1_4000_2222,
-            ..windows_runtime::unwind::X64Context::default()
+            ..windows_runtime::core::unwind::X64Context::default()
         };
         assert!(ctx.push_exception_dispatch_context(outer));
         assert!(ctx.push_exception_dispatch_context(inner));
@@ -1988,10 +1988,10 @@ mod tests {
 
         // Uji kapasitas maksimum 8 slot dan pruning konteks basi.
         for idx in 0u64..8 {
-            let item = windows_runtime::unwind::X64Context {
+            let item = windows_runtime::core::unwind::X64Context {
                 rsp: 0x7000_1000 + (8 - idx) * 0x100,
                 rip: 0x1_4000_0000 + idx,
-                ..windows_runtime::unwind::X64Context::default()
+                ..windows_runtime::core::unwind::X64Context::default()
             };
             assert!(ctx.push_exception_dispatch_context(item));
         }

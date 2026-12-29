@@ -10,26 +10,26 @@ use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use portable_executable::{RuntimeFunction, SymbolLookup, VirtualAddress};
 use smallvec::SmallVec;
-use windows_runtime::diagnostics::{format_missing_symbol, format_symbol_call};
-use windows_runtime::handle_table::{ConsoleStreamKind, HandleEntry, HandleTable};
-use windows_runtime::nt_types::{
+use windows_runtime::core::diagnostics::{format_missing_symbol, format_symbol_call};
+use windows_runtime::core::handle_table::{ConsoleStreamKind, HandleEntry, HandleTable};
+use windows_runtime::core::nt_types::{
     FileAccessMode, FileCreationDisposition, FileDescriptorRaw, Handle, MemoryProtection,
     ModuleHandle, ProcessId, ThreadId, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT, WaitMode,
     Win32Error,
 };
-use windows_runtime::ntsync::{
+use windows_runtime::sync::ntsync::{
     EventResetMode, InitialEventState, NtSyncBackend, NtSyncError, NtSyncObjectId,
     NtSyncWaitMultipleOutcome, NtSyncWaitOutcome,
 };
 use windows_runtime::symbol_registry::{SymbolId, SymbolRegistry};
-use windows_runtime::trace_filter::TraceFilter;
-use windows_runtime::unicode::{utf8_to_utf16le, utf16le_to_utf8};
-use windows_runtime::unwind::{
+use windows_runtime::core::trace_filter::TraceFilter;
+use windows_runtime::core::unicode::{utf8_to_utf16le, utf16le_to_utf8};
+use windows_runtime::core::unwind::{
     CONTEXT_FULL, DispatcherContext, MAX_UNWIND_CHAIN_DEPTH, UNW_FLAG_EHANDLER, UNW_FLAG_UHANDLER,
     UnwindHandlerKind, X64Context, parse_unwind_handler, parse_unwind_header,
     unwind_frame_at_offset,
 };
-use windows_runtime::virtual_memory::{
+use windows_runtime::core::virtual_memory::{
     MemoryBasicInformation, VirtualMemoryTracker, WIN64_MAX_USER_ADDRESS,
 };
 
@@ -194,10 +194,10 @@ pub struct RuntimeState {
     propagated_tls_blocks: SmallVec<[(NonNull<u8>, usize); 32]>,
     trace_mode: SymbolTraceMode,
     thread_spawner: Option<&'static dyn crate::thread_manager::ThreadSpawner>,
-    pub(crate) service_table: windows_runtime::service_table::ServiceTable,
-    pub(crate) device_namespace: windows_runtime::device_namespace::DeviceNamespace,
+    pub(crate) service_table: windows_runtime::sync::service_table::ServiceTable,
+    pub(crate) device_namespace: windows_runtime::sync::device_namespace::DeviceNamespace,
     pub(crate) iocp_table: crate::iocp_threadpool_api::IocpTable,
-    pub(crate) driver_mode: windows_runtime::compat_config::DriverMode,
+    pub(crate) driver_mode: windows_runtime::core::compat_config::DriverMode,
     pub(crate) process_manager: crate::process_manager::ProcessManager,
     pub(crate) virtual_memory: VirtualMemoryTracker,
     pub(crate) thread_manager: ThreadManager,
@@ -210,8 +210,8 @@ pub struct RuntimeState {
 pub(crate) struct CloseOutcome {
     pub(crate) ok: i32,
     pub(crate) thread_ref: Option<NonNull<ThreadControlBlock>>,
-    pub(crate) pipe_ref: Option<windows_runtime::nt_types::NamedPipeId>,
-    pub(crate) job_ref: Option<windows_runtime::nt_types::JobObjectId>,
+    pub(crate) pipe_ref: Option<windows_runtime::core::nt_types::NamedPipeId>,
+    pub(crate) job_ref: Option<windows_runtime::core::nt_types::JobObjectId>,
     pub(crate) timer_stop: Option<crate::iocp_threadpool_api::WaitableTimerStop>,
 }
 
@@ -260,12 +260,12 @@ impl RuntimeState {
             propagated_tls_blocks: SmallVec::new(),
             trace_mode,
             thread_spawner: None,
-            service_table: windows_runtime::service_table::ServiceTable::new(),
-            device_namespace: windows_runtime::device_namespace::DeviceNamespace::new(),
+            service_table: windows_runtime::sync::service_table::ServiceTable::new(),
+            device_namespace: windows_runtime::sync::device_namespace::DeviceNamespace::new(),
             iocp_table: crate::iocp_threadpool_api::IocpTable::new(),
-            driver_mode: windows_runtime::compat_config::DriverMode::Safe,
+            driver_mode: windows_runtime::core::compat_config::DriverMode::Safe,
             process_manager: crate::process_manager::ProcessManager::new(
-                windows_runtime::compat_config::CompatOptions::default(),
+                windows_runtime::core::compat_config::CompatOptions::default(),
             ),
             virtual_memory: VirtualMemoryTracker::new(),
             thread_manager: ThreadManager::new(),
@@ -774,7 +774,7 @@ static TRACE_MODULE_CSV_LEN: AtomicUsize = AtomicUsize::new(0);
 static TRACE_MODULE_CSV: [AtomicU8; 256] = [const { AtomicU8::new(0) }; 256];
 
 /// install_loader_trace_mode - Mengaktifkan atau mematikan log `[LOAD-MISS]`/`[PROC-MISS]`.
-pub(crate) fn install_loader_trace_mode(mode: windows_runtime::trace_filter::LoaderTraceMode) {
+pub(crate) fn install_loader_trace_mode(mode: windows_runtime::core::trace_filter::LoaderTraceMode) {
     LOADER_TRACE_ENABLED.store(mode.is_enabled(), Ordering::Release);
 }
 
@@ -883,7 +883,7 @@ fn trace_filter_matches_library(library: &str) -> bool {
     for (idx, dst) in csv_buf.iter_mut().enumerate().take(csv_len) {
         *dst = TRACE_MODULE_CSV[idx].load(Ordering::Relaxed);
     }
-    let target = windows_runtime::module_table::normalize_ascii_lower(library);
+    let target = windows_runtime::core::module_table::normalize_ascii_lower(library);
     let stem = target.strip_suffix(b".dll").unwrap_or(&target);
     csv_buf[..csv_len].split(|&b| b == b',').any(|entry| entry == stem)
 }
@@ -3074,7 +3074,7 @@ fn create_file_common(
         trace_named_call("kernel32.dll", api_name, pipe_handle);
         return pipe_handle;
     }
-    if let Some(dev_name) = windows_runtime::device_namespace::parse_device_path(path) {
+    if let Some(dev_name) = windows_runtime::sync::device_namespace::parse_device_path(path) {
         let dev_res = with_runtime(|state| {
             let dev_id = state
                 .device_namespace
@@ -3877,7 +3877,7 @@ fn duplicate_handle_inner(state: &mut RuntimeState, source: Handle) -> Option<Ha
                 size,
                 src_writable,
             );
-            HandleEntry::FileMapping(windows_runtime::nt_types::FileMappingId(new_mid))
+            HandleEntry::FileMapping(windows_runtime::core::nt_types::FileMappingId(new_mid))
         }
         HandleEntry::RemoteProcess(pid) => HandleEntry::RemoteProcess(pid),
         HandleEntry::ChildProcess(proc_id) => {
@@ -6334,11 +6334,11 @@ pub(crate) mod tests {
             b"[PROC-MISS] GetProcAddress(xinput1_4.dll, #42)\n"
         );
 
-        install_loader_trace_mode(windows_runtime::trace_filter::LoaderTraceMode::Disabled);
+        install_loader_trace_mode(windows_runtime::core::trace_filter::LoaderTraceMode::Disabled);
         assert!(!loader_trace_enabled());
-        install_loader_trace_mode(windows_runtime::trace_filter::LoaderTraceMode::MissesOnly);
+        install_loader_trace_mode(windows_runtime::core::trace_filter::LoaderTraceMode::MissesOnly);
         assert!(loader_trace_enabled());
-        install_loader_trace_mode(windows_runtime::trace_filter::LoaderTraceMode::Disabled);
+        install_loader_trace_mode(windows_runtime::core::trace_filter::LoaderTraceMode::Disabled);
     }
 
     #[test]
@@ -6371,7 +6371,7 @@ pub(crate) mod tests {
         unsafe {
             let p = base.byte_add(0x300).as_ptr();
             // v1 | (UNW_FLAG_EHANDLER << 3), prolog=0, codes=0, frame_reg=0
-            p.write(0x01 | (windows_runtime::unwind::UNW_FLAG_EHANDLER << 3));
+            p.write(0x01 | (windows_runtime::core::unwind::UNW_FLAG_EHANDLER << 3));
             p.add(1).write(0);
             p.add(2).write(0);
             p.add(3).write(0);
@@ -6406,7 +6406,7 @@ pub(crate) mod tests {
         let mut handler_data = 0u64;
         let mut establisher = 0u64;
         let got_e = win64_rtl_virtual_unwind(
-            u32::from(windows_runtime::unwind::UNW_FLAG_EHANDLER),
+            u32::from(windows_runtime::core::unwind::UNW_FLAG_EHANDLER),
             base_u64,
             base_u64 + 0x120,
             core::ptr::from_ref(&rf),
@@ -6417,7 +6417,7 @@ pub(crate) mod tests {
         );
         let handler_data_e = handler_data;
         let got_u = win64_rtl_virtual_unwind(
-            u32::from(windows_runtime::unwind::UNW_FLAG_UHANDLER),
+            u32::from(windows_runtime::core::unwind::UNW_FLAG_UHANDLER),
             base_u64,
             base_u64 + 0x120,
             core::ptr::from_ref(&rf),
@@ -6961,7 +6961,7 @@ pub(crate) mod tests {
 
         let h_remote = with_runtime(|s| {
             s.handles
-                .insert(HandleEntry::RemoteProcess(windows_runtime::nt_types::ProcessId(999_998)))
+                .insert(HandleEntry::RemoteProcess(windows_runtime::core::nt_types::ProcessId(999_998)))
                 .map(|h| h.0)
         })
         .flatten()
@@ -6984,7 +6984,7 @@ pub(crate) mod tests {
         let mut cname = smallvec::SmallVec::<[u8; 64]>::new();
         cname.extend_from_slice(b"hypass_test.dll");
         let mut wpath = smallvec::SmallVec::<[u16; 128]>::new();
-        wpath.extend_from_slice(&windows_runtime::unicode::utf8_to_utf16le("C:\\hypass_test.dll"));
+        wpath.extend_from_slice(&windows_runtime::core::unicode::utf8_to_utf16le("C:\\hypass_test.dll"));
         state
             .module_loader
             .modules_mut()
@@ -7091,7 +7091,7 @@ pub(crate) mod tests {
 
         let h_dead_remote = with_runtime(|s| {
             s.handles
-                .insert(HandleEntry::RemoteProcess(windows_runtime::nt_types::ProcessId(
+                .insert(HandleEntry::RemoteProcess(windows_runtime::core::nt_types::ProcessId(
                     u32::try_from(i32::MAX).unwrap_or(0x7FFF_FFFF),
                 )))
                 .map(|h| h.0)

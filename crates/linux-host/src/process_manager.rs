@@ -6,10 +6,10 @@ extern crate alloc;
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicI32, Ordering};
 use smallvec::SmallVec;
-use windows_runtime::compat_config::CompatOptions;
-use windows_runtime::nt_types::ProcessObjectId;
-use windows_runtime::ntsync::{EventResetMode, InitialEventState, NtSyncBackend, NtSyncObjectId};
-use windows_runtime::unicode::utf8_to_utf16le;
+use windows_runtime::core::compat_config::CompatOptions;
+use windows_runtime::core::nt_types::ProcessObjectId;
+use windows_runtime::sync::ntsync::{EventResetMode, InitialEventState, NtSyncBackend, NtSyncObjectId};
+use windows_runtime::core::unicode::utf8_to_utf16le;
 
 use crate::HostError;
 use crate::ntsync_device::LinuxNtSyncDevice;
@@ -647,7 +647,7 @@ mod tests {
     use alloc::sync::Arc;
     use core::sync::atomic::Ordering;
     use smallvec::SmallVec;
-    use windows_runtime::compat_config::CompatOptions;
+    use windows_runtime::core::compat_config::CompatOptions;
 
     use super::*;
     use crate::ntsync_device::LinuxNtSyncDevice;
@@ -736,11 +736,11 @@ mod tests {
         };
         assert_eq!(
             ntsync.wait_single(event_id, 1000),
-            Ok(windows_runtime::ntsync::NtSyncWaitOutcome::Signaled)
+            Ok(windows_runtime::sync::ntsync::NtSyncWaitOutcome::Signaled)
         );
         assert_eq!(
             ntsync.wait_single(event_id, 0),
-            Ok(windows_runtime::ntsync::NtSyncWaitOutcome::Signaled)
+            Ok(windows_runtime::sync::ntsync::NtSyncWaitOutcome::Signaled)
         );
         assert_eq!(mgr.get_exit_code(proc_id), Some(42));
         mgr.release_handle(proc_id, &mut ntsync);

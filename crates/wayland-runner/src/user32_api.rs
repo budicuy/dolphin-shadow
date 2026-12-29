@@ -10,9 +10,9 @@ use linux_host::traced_stub::StubReturnKind;
 use portable_executable::{SymbolLookup, VirtualAddress};
 use smallvec::SmallVec;
 use windows_runtime::input_fabric::PointerConstraintMode;
-use windows_runtime::nt_types::ModuleHandle;
+use windows_runtime::core::nt_types::ModuleHandle;
 use windows_runtime::symbol_registry::{SymbolId, SymbolRegistry};
-use windows_runtime::unicode::utf16le_to_utf8;
+use windows_runtime::core::unicode::utf16le_to_utf8;
 use windows_runtime::window_types::{
     KeyStateTable, MessageQueue, MsgLayout, PointLayout, RectLayout, WM_CHAR, WM_INPUT, WM_KEYDOWN,
     WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT,
@@ -4639,7 +4639,7 @@ extern "win64" fn user32_create_window_ex_a(
         SmallVec::new()
     } else {
         let s = read_ansi_lossy(class_name_a, 256);
-        let mut w = windows_runtime::unicode::utf8_to_utf16le(&s);
+        let mut w = windows_runtime::core::unicode::utf8_to_utf16le(&s);
         w.push(0);
         w
     };
@@ -4647,7 +4647,7 @@ extern "win64" fn user32_create_window_ex_a(
         SmallVec::<[u16; 128]>::new()
     } else {
         let s = read_ansi_lossy(window_name_a, 256);
-        let mut w = windows_runtime::unicode::utf8_to_utf16le(&s);
+        let mut w = windows_runtime::core::unicode::utf8_to_utf16le(&s);
         w.push(0);
         w
     };

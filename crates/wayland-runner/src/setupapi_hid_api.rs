@@ -10,7 +10,7 @@ use portable_executable::{SymbolLookup, VirtualAddress};
 use windows_runtime::hid_gamepad::{
     CanonicalGamepadState, GUID_DEVINTERFACE_HID, assign_universal_hid_ids, format_hid_device_path,
 };
-use windows_runtime::nt_types::ModuleHandle;
+use windows_runtime::core::nt_types::ModuleHandle;
 use windows_runtime::utf8_to_utf16le;
 
 use crate::evdev_hub::global_evdev_hub;

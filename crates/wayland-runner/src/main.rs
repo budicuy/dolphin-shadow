@@ -33,10 +33,10 @@ use linux_host::{
     BuiltinRegistration, FileDescriptor, HostFilesystem, LoaderTraceMode, RunnerOptions,
     TraceFilter, inspect_executable_with_registry, load_and_run_executable_with_options,
 };
-use windows_runtime::compat_config::{
+use windows_runtime::core::compat_config::{
     CompatOptions, DriverMode, PrefixMode, parse_drive_spec, parse_driver_mode,
 };
-use windows_runtime::path::{DriveLetter, DriveMap};
+use windows_runtime::core::path::{DriveLetter, DriveMap};
 use windows_runtime::symbol_registry::SymbolRegistry;
 
 const USAGE: &str = "usage: win64-wayland-runner <inspect <file> | run [--prefix=<dir>] [--drive=<L>=<path>] [--emulate-parent-process=<name>] [--block-first-net-req] [--stub-wintrust] [--driver-mode=safe|host] [--trace-loader] [--trace-symbols | --trace-module=<csv>] [--] <exe> [guest-args...] | --wayland-check>\n";

@@ -9,8 +9,8 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 use portable_executable::{SymbolLookup, VirtualAddress};
 use smallvec::SmallVec;
-use windows_runtime::nt_types::ModuleHandle;
-use windows_runtime::unicode::{utf8_to_utf16le, utf16le_to_utf8};
+use windows_runtime::core::nt_types::ModuleHandle;
+use windows_runtime::core::unicode::{utf8_to_utf16le, utf16le_to_utf8};
 
 use crate::define_traced_stub;
 use crate::sync_primitives::FutexLock;
@@ -1044,11 +1044,11 @@ extern "win64" fn advapi32_convert_sid_to_string_sid_w(
         );
     }
     let text_str = core::str::from_utf8(&text).unwrap_or("S-1-5-18");
-    let mut wide = windows_runtime::unicode::utf8_to_utf16le(text_str);
+    let mut wide = windows_runtime::core::unicode::utf8_to_utf16le(text_str);
     wide.push(0);
     let bytes_needed = u64::try_from(wide.len().saturating_mul(2)).unwrap_or(2);
     let alloc_ptr = crate::win64_api::win64_heap_alloc(
-        windows_runtime::nt_types::Handle::PROCESS_HEAP_HANDLE.0,
+        windows_runtime::core::nt_types::Handle::PROCESS_HEAP_HANDLE.0,
         0x0000_0008,
         bytes_needed,
     );
@@ -1273,7 +1273,7 @@ extern "win64" fn shell32_sh_get_known_folder_path(
     };
     let wide = utf8_to_utf16le(path_str);
     let byte_len = u64::try_from((wide.len() + 1) * 2).unwrap_or(64);
-    let buf = win64_heap_alloc(windows_runtime::nt_types::Handle::PROCESS_HEAP_HANDLE.0, 8, byte_len)
+    let buf = win64_heap_alloc(windows_runtime::core::nt_types::Handle::PROCESS_HEAP_HANDLE.0, 8, byte_len)
         .cast::<u16>();
     if buf.is_null() {
         return 0x8007_000E;
@@ -1423,7 +1423,7 @@ extern "win64" fn shell32_command_line_to_argv_w(
     let parts = parse_windows_command_line_argv(s);
     let ptr_table_bytes = u64::try_from(parts.len() * 8).unwrap_or(8);
     let table = win64_heap_alloc(
-        windows_runtime::nt_types::Handle::PROCESS_HEAP_HANDLE.0,
+        windows_runtime::core::nt_types::Handle::PROCESS_HEAP_HANDLE.0,
         8,
         ptr_table_bytes,
     )
@@ -1434,7 +1434,7 @@ extern "win64" fn shell32_command_line_to_argv_w(
     for (i, part) in parts.iter().enumerate() {
         let wide = utf8_to_utf16le(part);
         let buf = win64_heap_alloc(
-            windows_runtime::nt_types::Handle::PROCESS_HEAP_HANDLE.0,
+            windows_runtime::core::nt_types::Handle::PROCESS_HEAP_HANDLE.0,
             8,
             u64::try_from((wide.len() + 1) * 2).unwrap_or(2),
         )
@@ -1658,11 +1658,11 @@ extern "win64" fn shlwapi_str_str_iw(haystack: *const u16, needle: *const u16) -
         let mut matched = true;
         for j in 0..n_len {
             // SAFETY: `i + j < h_len` dan `j < n_len`.
-            let hc = windows_runtime::crt_helpers::ascii_to_lower_u16(unsafe {
+            let hc = windows_runtime::net_crypto::crt_helpers::ascii_to_lower_u16(unsafe {
                 haystack.add(i + j).read_unaligned()
             });
             // SAFETY: `j < n_len`.
-            let nc = windows_runtime::crt_helpers::ascii_to_lower_u16(unsafe {
+            let nc = windows_runtime::net_crypto::crt_helpers::ascii_to_lower_u16(unsafe {
                 needle.add(j).read_unaligned()
             });
             if hc != nc {
@@ -2560,7 +2560,7 @@ mod tests {
                 units.push(u);
                 idx += 1;
             }
-            let utf8 = windows_runtime::unicode::utf16le_to_utf8(&units);
+            let utf8 = windows_runtime::core::unicode::utf16le_to_utf8(&units);
             assert_eq!(core::str::from_utf8(&utf8).ok(), Some("S-1-5-21-100-200-300-1001"));
             assert_eq!(convert_sid(core::ptr::null(), &mut out_wstr), 0);
 

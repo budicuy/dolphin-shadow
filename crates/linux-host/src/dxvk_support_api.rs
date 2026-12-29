@@ -7,7 +7,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 use portable_executable::{SymbolLookup, VirtualAddress};
 use smallvec::SmallVec;
-use windows_runtime::nt_types::ModuleHandle;
+use windows_runtime::core::nt_types::ModuleHandle;
 use windows_runtime::symbol_registry::{SymbolId, SymbolRegistry};
 
 use crate::sync_primitives::FutexLock;
@@ -520,8 +520,8 @@ extern "win64" fn ntdll_nt_query_section(
         return STATUS_INFO_LENGTH_MISMATCH;
     }
     let mid_opt = crate::win64_api::with_active_runtime(|state| {
-        match state.handles.get(windows_runtime::nt_types::Handle(section_handle)) {
-            Some(windows_runtime::handle_table::HandleEntry::FileMapping(mid)) => Some(mid.0),
+        match state.handles.get(windows_runtime::core::nt_types::Handle(section_handle)) {
+            Some(windows_runtime::core::handle_table::HandleEntry::FileMapping(mid)) => Some(mid.0),
             _ => None,
         }
     })
@@ -600,7 +600,7 @@ extern "win64" fn ntdll_nt_query_object(
     let granted_opt = crate::win64_api::with_runtime(|state| {
         let entry = state.handles.get(windows_runtime::Handle(handle))?;
         let access = match entry {
-            windows_runtime::handle_table::HandleEntry::File(raw_fd) => {
+            windows_runtime::core::handle_table::HandleEntry::File(raw_fd) => {
                 let fd = crate::syscall::FileDescriptor::from_raw(raw_fd.0);
                 match crate::syscall::sys_fcntl(fd, F_GETFL, 0) {
                     Ok(flags) => match flags & O_ACCMODE {
@@ -611,7 +611,7 @@ extern "win64" fn ntdll_nt_query_object(
                     Err(_) => FILE_GENERIC_READ,
                 }
             }
-            windows_runtime::handle_table::HandleEntry::FileMapping(_) => SECTION_ALL_ACCESS,
+            windows_runtime::core::handle_table::HandleEntry::FileMapping(_) => SECTION_ALL_ACCESS,
             _ => GENERIC_OBJECT_ACCESS,
         };
         Some(access)
@@ -1873,7 +1873,7 @@ mod tests {
                 panic!("gagal membuka /dev/null read-only");
             };
             let h_ro = lock.lock().handles.insert(
-                windows_runtime::handle_table::HandleEntry::File(
+                windows_runtime::core::handle_table::HandleEntry::File(
                     windows_runtime::FileDescriptorRaw(fd_ro.as_raw()),
                 ),
             );
@@ -1905,7 +1905,7 @@ mod tests {
                 panic!("gagal membuka /dev/null read-write");
             };
             let Some(h_rw) = lock.lock().handles.insert(
-                windows_runtime::handle_table::HandleEntry::File(
+                windows_runtime::core::handle_table::HandleEntry::File(
                     windows_runtime::FileDescriptorRaw(fd_rw.as_raw()),
                 ),
             ) else {

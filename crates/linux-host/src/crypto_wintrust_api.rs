@@ -7,9 +7,9 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use portable_executable::{SymbolLookup, VirtualAddress};
-use windows_runtime::cert_pem::parse_pem_certificates;
-use windows_runtime::nt_types::ModuleHandle;
-use windows_runtime::unicode::utf8_to_utf16le;
+use windows_runtime::net_crypto::cert_pem::parse_pem_certificates;
+use windows_runtime::core::nt_types::ModuleHandle;
+use windows_runtime::core::unicode::utf8_to_utf16le;
 
 use crate::define_traced_stub;
 use crate::sync_primitives::FutexLock;
@@ -223,7 +223,7 @@ fn decode_der_string_to_utf8(tag: u8, val: &[u8]) -> Option<Vec<u8>> {
         for chunk in val.as_chunks::<2>().0 {
             units.push(u16::from_be_bytes(*chunk));
         }
-        Some(windows_runtime::unicode::utf16le_to_utf8(&units).into_vec())
+        Some(windows_runtime::core::unicode::utf16le_to_utf8(&units).into_vec())
     } else {
         Some(val.to_vec())
     }
@@ -1817,7 +1817,7 @@ mod tests {
         let mut name_w = [0u16; 64];
         let n_w = crypt32_get_name_string_w(found_ctx, 4, 0, 0, name_w.as_mut_ptr(), 64);
         assert!(n_w > 1);
-        let utf8_w = windows_runtime::unicode::utf16le_to_utf8(
+        let utf8_w = windows_runtime::core::unicode::utf16le_to_utf8(
             &name_w[..usize::try_from(n_w - 1).unwrap_or(0)],
         );
         assert_eq!(core::str::from_utf8(&utf8_w).ok(), Some("Test Signer Corp"));

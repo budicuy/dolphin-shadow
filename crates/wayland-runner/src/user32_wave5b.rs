@@ -207,7 +207,7 @@ extern "win64" fn u32_char_lower_w(ch: *mut u16) -> *mut u16 {
     }
     if ch.addr() <= 0xFFFF {
         let code = u16::try_from(ch.addr()).unwrap_or(0);
-        let lowered = windows_runtime::crt_helpers::ascii_to_lower_u16(code);
+        let lowered = windows_runtime::net_crypto::crt_helpers::ascii_to_lower_u16(code);
         return core::ptr::with_exposed_provenance_mut(usize::from(lowered));
     }
     let mut idx = 0usize;
@@ -217,7 +217,7 @@ extern "win64" fn u32_char_lower_w(ch: *mut u16) -> *mut u16 {
         if u == 0 {
             break;
         }
-        let lowered = windows_runtime::crt_helpers::ascii_to_lower_u16(u);
+        let lowered = windows_runtime::net_crypto::crt_helpers::ascii_to_lower_u16(u);
         // SAFETY: `idx` berada di dalam string input writable.
         unsafe { ch.add(idx).write_unaligned(lowered) };
         idx = idx.saturating_add(1);
@@ -231,7 +231,7 @@ extern "win64" fn u32_char_upper_w(ch: *mut u16) -> *mut u16 {
     }
     if ch.addr() <= 0xFFFF {
         let code = u16::try_from(ch.addr()).unwrap_or(0);
-        let upper = windows_runtime::crt_helpers::ascii_to_upper_u16(code);
+        let upper = windows_runtime::net_crypto::crt_helpers::ascii_to_upper_u16(code);
         return core::ptr::with_exposed_provenance_mut(usize::from(upper));
     }
     let mut idx = 0usize;
@@ -241,7 +241,7 @@ extern "win64" fn u32_char_upper_w(ch: *mut u16) -> *mut u16 {
         if u == 0 {
             break;
         }
-        let upper = windows_runtime::crt_helpers::ascii_to_upper_u16(u);
+        let upper = windows_runtime::net_crypto::crt_helpers::ascii_to_upper_u16(u);
         // SAFETY: `idx` berada di dalam string input writable.
         unsafe { ch.add(idx).write_unaligned(upper) };
         idx = idx.saturating_add(1);

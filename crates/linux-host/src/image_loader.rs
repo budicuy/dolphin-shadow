@@ -4,11 +4,11 @@
 use core::arch::asm;
 use portable_executable::PortableExecutable;
 use smallvec::SmallVec;
-use windows_runtime::diagnostics::format_inspect_report;
-use windows_runtime::module_table::BuiltinSymbolResolver;
-use windows_runtime::nt_types::ModuleHandle;
+use windows_runtime::core::diagnostics::format_inspect_report;
+use windows_runtime::core::module_table::BuiltinSymbolResolver;
+use windows_runtime::core::nt_types::ModuleHandle;
 use windows_runtime::symbol_registry::SymbolRegistry;
-use windows_runtime::trace_filter::TraceFilter;
+use windows_runtime::core::trace_filter::TraceFilter;
 
 use crate::HostError;
 use crate::crash_handler::install_crash_handlers;
@@ -74,7 +74,7 @@ pub struct RunnerOptions<'a> {
     /// Kebijakan pelacakan `[CALL]` per modul.
     pub trace_filter: TraceFilter,
     /// Kebijakan pencatatan kegagalan `LoadLibrary*`/`GetProcAddress`.
-    pub loader_trace: windows_runtime::trace_filter::LoaderTraceMode,
+    pub loader_trace: windows_runtime::core::trace_filter::LoaderTraceMode,
     /// Spawner thread OS kustom (`None` memakai raw `clone()` default).
     pub thread_spawner: Option<&'static dyn crate::thread_manager::ThreadSpawner>,
     /// Spawner proses anak kustom untuk `CreateProcessW` (`None` bila belum diaktifkan).
@@ -90,9 +90,9 @@ pub struct RunnerOptions<'a> {
     /// Daftar modul builtin tambahan di luar builtin inti host.
     pub extra_builtins: &'a [BuiltinRegistration],
     /// Opsi kompatibilitas generik (mode prefix, parent opt-in, dll.).
-    pub compat_options: windows_runtime::compat_config::CompatOptions,
+    pub compat_options: windows_runtime::core::compat_config::CompatOptions,
     /// Peta drive DOS kustom (`None` = `FlatLegacy` di `prefix_dir`).
-    pub drive_map: Option<windows_runtime::path::DriveMap>,
+    pub drive_map: Option<windows_runtime::core::path::DriveMap>,
     /// Path host Linux executable utama (opsional, untuk path Windows asli `GetModuleFileNameW`).
     pub main_exe_host_path: Option<&'a [u8]>,
     /// Command line Windows penuh untuk `GetCommandLineA/W` (opsional, bit-exact dari `WIN64_GUEST_CMDLINE_UTF8`).
@@ -109,7 +109,7 @@ impl Default for RunnerOptions<'_> {
     fn default() -> Self {
         Self {
             trace_filter: TraceFilter::Disabled,
-            loader_trace: windows_runtime::trace_filter::LoaderTraceMode::Disabled,
+            loader_trace: windows_runtime::core::trace_filter::LoaderTraceMode::Disabled,
             thread_spawner: None,
             process_spawner: None,
             dns_resolver: None,
@@ -117,7 +117,7 @@ impl Default for RunnerOptions<'_> {
             crypto_provider: None,
             hid_device_hook: None,
             extra_builtins: &[],
-            compat_options: windows_runtime::compat_config::CompatOptions::default(),
+            compat_options: windows_runtime::core::compat_config::CompatOptions::default(),
             drive_map: None,
             main_exe_host_path: None,
             guest_command_line: None,
@@ -455,19 +455,19 @@ pub fn load_and_run_executable_with_options(
         "vcruntime140.dll",
         crate::crt_wave5a::BUILTIN_VCRUNTIME140_HANDLE,
         crate::crt_wave5a::resolve_vcruntime140_symbol,
-        windows_runtime::module_table::BuiltinPriority::FallbackAfterDisk,
+        windows_runtime::core::module_table::BuiltinPriority::FallbackAfterDisk,
     );
     loader.builtins_mut().register_with_priority(
         "msvcp140.dll",
         crate::crt_wave5a::BUILTIN_MSVCP140_HANDLE,
         crate::crt_wave5a::resolve_msvcp140_symbol,
-        windows_runtime::module_table::BuiltinPriority::FallbackAfterDisk,
+        windows_runtime::core::module_table::BuiltinPriority::FallbackAfterDisk,
     );
     loader.builtins_mut().register_with_priority(
         "concrt140.dll",
         crate::crt_wave5a::BUILTIN_CONCRT140_HANDLE,
         crate::crt_wave5a::resolve_concrt140_symbol,
-        windows_runtime::module_table::BuiltinPriority::FallbackAfterDisk,
+        windows_runtime::core::module_table::BuiltinPriority::FallbackAfterDisk,
     );
     loader.builtins_mut().register(
         "dinput8.dll",
@@ -646,13 +646,13 @@ pub fn load_and_run_executable_with_options(
     main_thread_context.install_gs()?;
 
     let mut state = RuntimeState::new(ntsync, trap_table, loader, trace_mode, 0);
-    if let Ok(main_done_ev) = windows_runtime::ntsync::NtSyncBackend::create_event(
+    if let Ok(main_done_ev) = windows_runtime::sync::ntsync::NtSyncBackend::create_event(
         &mut state.ntsync,
-        windows_runtime::ntsync::EventResetMode::Manual,
-        windows_runtime::ntsync::InitialEventState::Nonsignaled,
+        windows_runtime::sync::ntsync::EventResetMode::Manual,
+        windows_runtime::sync::ntsync::InitialEventState::Nonsignaled,
     ) {
         let main_id = state.thread_manager.allocate_id();
-        let main_tid = windows_runtime::nt_types::ThreadId(crate::syscall::sys_gettid());
+        let main_tid = windows_runtime::core::nt_types::ThreadId(crate::syscall::sys_gettid());
         if let Ok(main_cb) = crate::thread_manager::ThreadControlBlock::new_for_main_thread(
             main_id,
             main_done_ev,
@@ -663,7 +663,7 @@ pub fn load_and_run_executable_with_options(
             state.thread_manager.register(main_cb);
             main_thread_context.set_control_block_ptr(main_cb.cast::<u8>().as_ptr());
         } else {
-            let _ = windows_runtime::ntsync::NtSyncBackend::close_object(
+            let _ = windows_runtime::sync::ntsync::NtSyncBackend::close_object(
                 &mut state.ntsync,
                 main_done_ev,
             );
@@ -679,9 +679,9 @@ pub fn load_and_run_executable_with_options(
 
     for spec in options.inherited_handles {
         use crate::ipc_handle_passing::InheritedHandleKind;
-        use windows_runtime::handle_table::HandleEntry;
-        use windows_runtime::nt_types::{FileDescriptorRaw, FileMappingId, Handle};
-        use windows_runtime::ntsync::NtSyncObjectId;
+        use windows_runtime::core::handle_table::HandleEntry;
+        use windows_runtime::core::nt_types::{FileDescriptorRaw, FileMappingId, Handle};
+        use windows_runtime::sync::ntsync::NtSyncObjectId;
         let entry = match spec.kind {
             InheritedHandleKind::File => {
                 Some(HandleEntry::File(FileDescriptorRaw(spec.fd.as_raw())))

@@ -9,7 +9,7 @@ use linux_host::{
     CryptoProvider, CryptoProviderError, CryptoVerifier, DnsAddressRecord, DnsResolver,
 };
 use smallvec::SmallVec;
-use windows_runtime::crypto_types::{CipherChainingMode, CryptoAlgorithm};
+use windows_runtime::net_crypto::crypto_types::{CipherChainingMode, CryptoAlgorithm};
 
 use crate::ffi::DynamicLibrary;
 

@@ -1,7 +1,7 @@
 // Copyright (c) budicuy by dolphin developer 2026
 //! Kontrak trait backend sinkronisasi NTSync bebas syscall (diverifikasi di bawah Miri).
 
-use crate::nt_types::{ThreadId, WaitMode};
+use crate::core::nt_types::{ThreadId, WaitMode};
 
 /// NtSyncObjectId - Identifikator objek sinkronisasi kernel (mis. file descriptor event).
 #[repr(transparent)]

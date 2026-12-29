@@ -6,9 +6,9 @@ extern crate alloc;
 use core::sync::atomic::{AtomicU64, Ordering};
 use portable_executable::VirtualAddress;
 use smallvec::SmallVec;
-use windows_runtime::nt_types::{FileDescriptorRaw, Handle};
-use windows_runtime::ntsync::{EventResetMode, InitialEventState, NtSyncBackend};
-use windows_runtime::unicode::{utf8_to_utf16le, utf16le_to_utf8};
+use windows_runtime::core::nt_types::{FileDescriptorRaw, Handle};
+use windows_runtime::sync::ntsync::{EventResetMode, InitialEventState, NtSyncBackend};
+use windows_runtime::core::unicode::{utf8_to_utf16le, utf16le_to_utf8};
 
 use crate::filesystem::DirectoryEntryKind;
 use crate::process_manager::{
@@ -673,16 +673,16 @@ extern "win64" fn k32_terminate_process(process: u64, exit_code: u32) -> i32 {
         Some(self_pid)
     } else {
         with_active_runtime(|state| match state.handles.get(Handle(process)) {
-            Some(windows_runtime::handle_table::HandleEntry::ChildProcess(proc_id)) => {
+            Some(windows_runtime::core::handle_table::HandleEntry::ChildProcess(proc_id)) => {
                 state.process_manager.pid_for(proc_id)
             }
-            Some(windows_runtime::handle_table::HandleEntry::RemoteProcess(pid)) => Some(pid.0),
+            Some(windows_runtime::core::handle_table::HandleEntry::RemoteProcess(pid)) => Some(pid.0),
             _ => None,
         })
         .flatten()
     };
     let Some(tpid) = target_pid else {
-        set_current_last_error(windows_runtime::nt_types::Win32Error::ERROR_INVALID_HANDLE.0);
+        set_current_last_error(windows_runtime::core::nt_types::Win32Error::ERROR_INVALID_HANDLE.0);
         trace_named_call("kernel32.dll", "TerminateProcess", 0);
         return 0;
     };
@@ -1284,8 +1284,8 @@ fn begin_find_session(win_path: &str) -> Option<(u64, crate::filesystem::Directo
     let handle = with_active_runtime(|state| {
         state
             .handles
-            .insert(windows_runtime::handle_table::HandleEntry::FindSearch(
-                windows_runtime::nt_types::FindSearchId(id),
+            .insert(windows_runtime::core::handle_table::HandleEntry::FindSearch(
+                windows_runtime::core::nt_types::FindSearchId(id),
             ))
             .map(|h| h.0)
     })
@@ -1295,7 +1295,7 @@ fn begin_find_session(win_path: &str) -> Option<(u64, crate::filesystem::Directo
 
 fn next_find_entry(handle: u64) -> Option<crate::filesystem::DirectoryEntryInfo> {
     let id = with_active_runtime(|state| match state.handles.get(Handle(handle)) {
-        Some(windows_runtime::handle_table::HandleEntry::FindSearch(fid)) => Some(fid.0),
+        Some(windows_runtime::core::handle_table::HandleEntry::FindSearch(fid)) => Some(fid.0),
         _ => None,
     })
     .flatten()?;
@@ -1412,9 +1412,9 @@ extern "win64" fn k32_find_close(handle: u64) -> i32 {
     let removed = with_active_runtime(|state| {
         if matches!(
             state.handles.get(Handle(handle)),
-            Some(windows_runtime::handle_table::HandleEntry::FindSearch(fid))
+            Some(windows_runtime::core::handle_table::HandleEntry::FindSearch(fid))
                 if (fid.0 & SNAP_HANDLE_TAG) == 0
-        ) && let Some(windows_runtime::handle_table::HandleEntry::FindSearch(fid)) =
+        ) && let Some(windows_runtime::core::handle_table::HandleEntry::FindSearch(fid)) =
             state.handles.remove(Handle(handle))
         {
             Some(fid.0)
@@ -1530,7 +1530,7 @@ extern "win64" fn k32_get_file_attributes_ex_a(path: *const u8, _level: u32, out
 
 extern "win64" fn k32_get_file_size(handle: u64, high_out: *mut u32) -> u32 {
     let fd_opt = with_active_runtime(|state| match state.handles.get(Handle(handle)) {
-        Some(windows_runtime::handle_table::HandleEntry::File(fd)) => Some(FileDescriptor::from_raw(fd.0)),
+        Some(windows_runtime::core::handle_table::HandleEntry::File(fd)) => Some(FileDescriptor::from_raw(fd.0)),
         _ => None,
     })
     .flatten();
@@ -1557,7 +1557,7 @@ extern "win64" fn k32_set_file_pointer(
     move_method: u32,
 ) -> u32 {
     let fd_opt = with_active_runtime(|state| match state.handles.get(Handle(handle)) {
-        Some(windows_runtime::handle_table::HandleEntry::File(fd)) => Some(FileDescriptor::from_raw(fd.0)),
+        Some(windows_runtime::core::handle_table::HandleEntry::File(fd)) => Some(FileDescriptor::from_raw(fd.0)),
         _ => None,
     })
     .flatten();
@@ -1592,7 +1592,7 @@ extern "win64" fn k32_set_file_pointer(
 
 extern "win64" fn k32_set_end_of_file(handle: u64) -> i32 {
     let fd_opt = with_active_runtime(|state| match state.handles.get(Handle(handle)) {
-        Some(windows_runtime::handle_table::HandleEntry::File(fd)) => Some(FileDescriptor::from_raw(fd.0)),
+        Some(windows_runtime::core::handle_table::HandleEntry::File(fd)) => Some(FileDescriptor::from_raw(fd.0)),
         _ => None,
     })
     .flatten();
@@ -1771,7 +1771,7 @@ fn create_file_mapping_inner(
             }
         } else {
             let orig_fd = with_active_runtime(|state| match state.handles.get(Handle(file_handle)) {
-                Some(windows_runtime::handle_table::HandleEntry::File(fd)) => {
+                Some(windows_runtime::core::handle_table::HandleEntry::File(fd)) => {
                     Some(FileDescriptor::from_raw(fd.0))
                 }
                 _ => None,
@@ -1808,8 +1808,8 @@ fn create_file_mapping_inner(
         state
             .handles
             .insert_with_inherit(
-                windows_runtime::handle_table::HandleEntry::FileMapping(
-                    windows_runtime::nt_types::FileMappingId(id),
+                windows_runtime::core::handle_table::HandleEntry::FileMapping(
+                    windows_runtime::core::nt_types::FileMappingId(id),
                 ),
                 inheritable,
             )
@@ -1934,8 +1934,8 @@ fn open_file_mapping_inner(desired_access: u32, name_utf8: Option<&str>, inherit
         state
             .handles
             .insert_with_inherit(
-                windows_runtime::handle_table::HandleEntry::FileMapping(
-                    windows_runtime::nt_types::FileMappingId(id),
+                windows_runtime::core::handle_table::HandleEntry::FileMapping(
+                    windows_runtime::core::nt_types::FileMappingId(id),
                 ),
                 inheritable,
             )
@@ -2017,7 +2017,7 @@ pub(crate) extern "win64" fn k32_map_view_of_file(
     const FILE_MAP_WRITE: u32 = 0x0002;
     const FILE_MAP_ALL_ACCESS: u32 = 0x000F_001F;
     let map_id = with_active_runtime(|state| match state.handles.get(Handle(mapping_handle)) {
-        Some(windows_runtime::handle_table::HandleEntry::FileMapping(mid)) => Some(mid.0),
+        Some(windows_runtime::core::handle_table::HandleEntry::FileMapping(mid)) => Some(mid.0),
         _ => None,
     })
     .flatten();
@@ -2106,11 +2106,11 @@ extern "win64" fn k32_create_pipe(
     };
     let handles = with_active_runtime(|state| {
         let r = state.handles.insert_with_inherit(
-            windows_runtime::handle_table::HandleEntry::File(FileDescriptorRaw(r_fd.as_raw())),
+            windows_runtime::core::handle_table::HandleEntry::File(FileDescriptorRaw(r_fd.as_raw())),
             inheritable,
         )?;
         let Some(w) = state.handles.insert_with_inherit(
-            windows_runtime::handle_table::HandleEntry::File(FileDescriptorRaw(w_fd.as_raw())),
+            windows_runtime::core::handle_table::HandleEntry::File(FileDescriptorRaw(w_fd.as_raw())),
             inheritable,
         ) else {
             let _ = state.handles.remove(r);
@@ -2138,10 +2138,10 @@ extern "win64" fn k32_create_pipe(
 
 fn export_entry_as_inherited_spec(
     win32_handle: u64,
-    entry: windows_runtime::handle_table::HandleEntry,
+    entry: windows_runtime::core::handle_table::HandleEntry,
 ) -> Option<crate::ipc_handle_passing::InheritedHandleSpec> {
     use crate::ipc_handle_passing::{InheritedHandleKind, InheritedHandleSpec};
-    use windows_runtime::handle_table::HandleEntry;
+    use windows_runtime::core::handle_table::HandleEntry;
     match entry {
         HandleEntry::File(raw_fd) => Some(InheritedHandleSpec {
             win32_handle,
@@ -2198,7 +2198,7 @@ fn export_entry_as_inherited_spec(
 pub(crate) fn collect_inheritable_specs(
     handle_list_filter: Option<&[u64]>,
 ) -> SmallVec<[crate::ipc_handle_passing::InheritedHandleSpec; 16]> {
-    let mut raw_entries = SmallVec::<[(Handle, windows_runtime::handle_table::HandleEntry); 32]>::new();
+    let mut raw_entries = SmallVec::<[(Handle, windows_runtime::core::handle_table::HandleEntry); 32]>::new();
     with_active_runtime(|state| {
         if let Some(filter) = handle_list_filter {
             for &h_val in filter {
@@ -2353,7 +2353,7 @@ pub(crate) extern "win64" fn k32_create_process_w(
         let (proc_id, pid) = state.process_manager.spawn_child_with_refs(&mut state.ntsync, &req, 2)?;
         let Some(h_proc) = state
             .handles
-            .insert(windows_runtime::handle_table::HandleEntry::ChildProcess(proc_id))
+            .insert(windows_runtime::core::handle_table::HandleEntry::ChildProcess(proc_id))
         else {
             state.process_manager.release_handle(proc_id, &mut state.ntsync);
             state.process_manager.release_handle(proc_id, &mut state.ntsync);
@@ -2361,7 +2361,7 @@ pub(crate) extern "win64" fn k32_create_process_w(
         };
         let Some(h_thread) = state
             .handles
-            .insert(windows_runtime::handle_table::HandleEntry::ChildProcess(proc_id))
+            .insert(windows_runtime::core::handle_table::HandleEntry::ChildProcess(proc_id))
         else {
             let _ = state.handles.remove(h_proc);
             state.process_manager.release_handle(proc_id, &mut state.ntsync);
@@ -2405,10 +2405,10 @@ extern "win64" fn k32_get_exit_code_process(handle: u64, code_out: *mut u32) -> 
         return 1;
     }
     let code = with_active_runtime(|state| match state.handles.get(Handle(handle)) {
-        Some(windows_runtime::handle_table::HandleEntry::ChildProcess(id)) => {
+        Some(windows_runtime::core::handle_table::HandleEntry::ChildProcess(id)) => {
             state.process_manager.get_exit_code(id)
         }
-        Some(windows_runtime::handle_table::HandleEntry::RemoteProcess(pid)) => {
+        Some(windows_runtime::core::handle_table::HandleEntry::RemoteProcess(pid)) => {
             let self_pid = crate::syscall::sys_getpid();
             if pid.0 == self_pid
                 || (pid.0 == crate::process_manager::SYNTHETIC_PARENT_PID
@@ -2464,8 +2464,8 @@ extern "win64" fn k32_create_toolhelp32_snapshot(_flags: u32, _pid: u32) -> u64 
     with_active_runtime(|state| {
         state
             .handles
-            .insert(windows_runtime::handle_table::HandleEntry::FindSearch(
-                windows_runtime::nt_types::FindSearchId(id),
+            .insert(windows_runtime::core::handle_table::HandleEntry::FindSearch(
+                windows_runtime::core::nt_types::FindSearchId(id),
             ))
             .map(|h| h.0)
     })
@@ -2478,7 +2478,7 @@ extern "win64" fn k32_create_toolhelp32_snapshot(_flags: u32, _pid: u32) -> u64 
 
 fn snap_session_id(handle: u64) -> Option<u32> {
     with_active_runtime(|state| match state.handles.get(Handle(handle)) {
-        Some(windows_runtime::handle_table::HandleEntry::FindSearch(fid))
+        Some(windows_runtime::core::handle_table::HandleEntry::FindSearch(fid))
             if (fid.0 & SNAP_HANDLE_TAG) != 0 =>
         {
             Some(fid.0)
@@ -2576,7 +2576,7 @@ extern "win64" fn k32_create_event_ex_w(
         let obj = state.ntsync.create_event(reset, init).ok()?;
         match state
             .handles
-            .insert(windows_runtime::handle_table::HandleEntry::NtSyncEvent(obj))
+            .insert(windows_runtime::core::handle_table::HandleEntry::NtSyncEvent(obj))
         {
             Some(h) => Some(h.0),
             None => {
@@ -2605,7 +2605,7 @@ extern "win64" fn k32_create_semaphore_ex_w(
     with_active_runtime(|state| {
         let obj = state.ntsync.create_semaphore(init, max_v).ok()?;
         match state.handles.insert_with_inherit(
-            windows_runtime::handle_table::HandleEntry::NtSyncSemaphore(obj),
+            windows_runtime::core::handle_table::HandleEntry::NtSyncSemaphore(obj),
             inheritable,
         ) {
             Some(h) => Some(h.0),
@@ -2624,14 +2624,14 @@ extern "win64" fn k32_create_mutex_a(sec: u64, initial_owner: i32, _name: *const
         core::ptr::with_exposed_provenance::<u8>(usize::try_from(sec).unwrap_or(0)),
     );
     let owner = if initial_owner != 0 {
-        Some(windows_runtime::nt_types::ThreadId(crate::syscall::sys_gettid()))
+        Some(windows_runtime::core::nt_types::ThreadId(crate::syscall::sys_gettid()))
     } else {
         None
     };
     with_active_runtime(|state| {
         let obj = state.ntsync.create_mutex(owner).ok()?;
         match state.handles.insert_with_inherit(
-            windows_runtime::handle_table::HandleEntry::NtSyncMutex(obj),
+            windows_runtime::core::handle_table::HandleEntry::NtSyncMutex(obj),
             inheritable,
         ) {
             Some(h) => Some(h.0),
@@ -2662,17 +2662,17 @@ extern "win64" fn k32_wait_multiple_ex(
         return u32::MAX;
     }
     let count_usize = usize::try_from(count).unwrap_or(0);
-    let ids_opt: Option<SmallVec<[windows_runtime::ntsync::NtSyncObjectId; 16]>> =
+    let ids_opt: Option<SmallVec<[windows_runtime::sync::ntsync::NtSyncObjectId; 16]>> =
         with_active_runtime(|state| {
             let mut out = SmallVec::new();
             for idx in 0..count_usize {
                 // SAFETY: Pemanggil menjamin array `handles` berisi `count` entri.
                 let h = unsafe { handles.add(idx).read() };
                 let id = match state.handles.get(Handle(h)) {
-                    Some(windows_runtime::handle_table::HandleEntry::NtSyncEvent(i))
-                    | Some(windows_runtime::handle_table::HandleEntry::NtSyncMutex(i))
-                    | Some(windows_runtime::handle_table::HandleEntry::NtSyncSemaphore(i)) => Some(i),
-                    Some(windows_runtime::handle_table::HandleEntry::ChildProcess(pid)) => {
+                    Some(windows_runtime::core::handle_table::HandleEntry::NtSyncEvent(i))
+                    | Some(windows_runtime::core::handle_table::HandleEntry::NtSyncMutex(i))
+                    | Some(windows_runtime::core::handle_table::HandleEntry::NtSyncSemaphore(i)) => Some(i),
+                    Some(windows_runtime::core::handle_table::HandleEntry::ChildProcess(pid)) => {
                         state.process_manager.ntsync_event_for(pid)
                     }
                     _ => None,
@@ -2690,10 +2690,10 @@ extern "win64" fn k32_wait_multiple_ex(
     let Some(fd) = dev_fd else {
         return u32::MAX;
     };
-    let mode = windows_runtime::nt_types::WaitMode::from_win32_flag(wait_all);
+    let mode = windows_runtime::core::nt_types::WaitMode::from_win32_flag(wait_all);
     match crate::ntsync_device::LinuxNtSyncDevice::wait_multiple_raw(fd, &ids, mode, timeout_ms) {
-        Ok(windows_runtime::ntsync::NtSyncWaitMultipleOutcome::Signaled(idx)) => idx,
-        Ok(windows_runtime::ntsync::NtSyncWaitMultipleOutcome::TimedOut) => 0x0000_0102,
+        Ok(windows_runtime::sync::ntsync::NtSyncWaitMultipleOutcome::Signaled(idx)) => idx,
+        Ok(windows_runtime::sync::ntsync::NtSyncWaitMultipleOutcome::TimedOut) => 0x0000_0102,
         Err(_) => u32::MAX,
     }
 }
@@ -3077,8 +3077,8 @@ extern "win64" fn k32_compare_string_w(
     for (&ua, &ub) in a.iter().zip(b.iter()) {
         let (xa, xb) = if ci {
             (
-                windows_runtime::crt_helpers::ascii_to_lower_u16(ua),
-                windows_runtime::crt_helpers::ascii_to_lower_u16(ub),
+                windows_runtime::net_crypto::crt_helpers::ascii_to_lower_u16(ua),
+                windows_runtime::net_crypto::crt_helpers::ascii_to_lower_u16(ub),
             )
         } else {
             (ua, ub)
@@ -3138,9 +3138,9 @@ extern "win64" fn k32_lc_map_string_w(
         // SAFETY: `i < out_len`.
         let unit = unsafe { src.add(i).read_unaligned() };
         let mapped = if to_lower {
-            windows_runtime::crt_helpers::ascii_to_lower_u16(unit)
+            windows_runtime::net_crypto::crt_helpers::ascii_to_lower_u16(unit)
         } else if to_upper {
-            windows_runtime::crt_helpers::ascii_to_upper_u16(unit)
+            windows_runtime::net_crypto::crt_helpers::ascii_to_upper_u16(unit)
         } else {
             unit
         };
@@ -3249,10 +3249,10 @@ extern "win64" fn k32_get_process_id(handle: u64) -> u32 {
         return crate::syscall::sys_getpid();
     }
     let pid = with_active_runtime(|state| match state.handles.get(Handle(handle)) {
-        Some(windows_runtime::handle_table::HandleEntry::ChildProcess(id)) => {
+        Some(windows_runtime::core::handle_table::HandleEntry::ChildProcess(id)) => {
             state.process_manager.pid_for(id)
         }
-        Some(windows_runtime::handle_table::HandleEntry::RemoteProcess(pid)) => Some(pid.0),
+        Some(windows_runtime::core::handle_table::HandleEntry::RemoteProcess(pid)) => Some(pid.0),
         _ => None,
     })
     .flatten();
@@ -3277,15 +3277,15 @@ pub(crate) extern "win64" fn k32_open_process(_access: u32, inherit: i32, pid: u
         let entry = if let Some(cid) = state.process_manager.find_id_by_pid(pid)
             && state.process_manager.retain_handle(cid)
         {
-            windows_runtime::handle_table::HandleEntry::ChildProcess(cid)
+            windows_runtime::core::handle_table::HandleEntry::ChildProcess(cid)
         } else {
-            windows_runtime::handle_table::HandleEntry::RemoteProcess(
-                windows_runtime::nt_types::ProcessId(pid),
+            windows_runtime::core::handle_table::HandleEntry::RemoteProcess(
+                windows_runtime::core::nt_types::ProcessId(pid),
             )
         };
         let handle = state.handles.insert_with_inherit(entry, inherit != 0);
         if handle.is_none()
-            && let windows_runtime::handle_table::HandleEntry::ChildProcess(cid) = entry
+            && let windows_runtime::core::handle_table::HandleEntry::ChildProcess(cid) = entry
         {
             state.process_manager.release_handle(cid, &mut state.ntsync);
         }
@@ -3965,7 +3965,7 @@ extern "win64" fn k32_get_module_information(
         return 0;
     }
     let Some((base, size_of_image, entry_point)) =
-        crate::win64_api::module_info_for_handle_active(windows_runtime::nt_types::ModuleHandle(module))
+        crate::win64_api::module_info_for_handle_active(windows_runtime::core::nt_types::ModuleHandle(module))
     else {
         set_last_error_code(Win32Error::ERROR_INVALID_HANDLE.0);
         trace_named_call("kernel32.dll", "K32GetModuleInformation", 0);
@@ -4324,7 +4324,7 @@ mod tests {
         let _ = crate::syscall::sys_write(fd, b"hello-wave4b-data");
         let Some(file_handle) = state
             .handles
-            .insert(windows_runtime::handle_table::HandleEntry::File(windows_runtime::nt_types::FileDescriptorRaw(fd.as_raw())))
+            .insert(windows_runtime::core::handle_table::HandleEntry::File(windows_runtime::core::nt_types::FileDescriptorRaw(fd.as_raw())))
         else {
             panic!("handle insert failed");
         };
@@ -4342,7 +4342,7 @@ mod tests {
         ) else {
             panic!("mmap failed");
         };
-        let mod_h = windows_runtime::nt_types::ModuleHandle(
+        let mod_h = windows_runtime::core::nt_types::ModuleHandle(
             u64::try_from(base.as_ptr().addr()).unwrap_or(0),
         );
         state.module_loader.insert_mapped_image_for_test(
@@ -4428,7 +4428,7 @@ mod tests {
         set_initial_current_dir(r"D:\SampleApp");
         let mut cwd_buf = [0u16; 64];
         let cwd_len = k32_get_current_dir_w(64, cwd_buf.as_mut_ptr());
-        let cwd_utf8 = windows_runtime::unicode::utf16le_to_utf8(&cwd_buf[..usize::try_from(cwd_len).unwrap_or(0)]);
+        let cwd_utf8 = windows_runtime::core::unicode::utf16le_to_utf8(&cwd_buf[..usize::try_from(cwd_len).unwrap_or(0)]);
         assert_eq!(core::str::from_utf8(&cwd_utf8).ok(), Some(r"D:\SampleApp"));
 
         set_initial_command_line(r"D:\SampleApp\sample.exe");
@@ -4755,7 +4755,7 @@ mod tests {
         );
         assert_ne!(h_anon, 0);
         let anon_id = with_active_runtime(|s| match s.handles.get(Handle(h_anon)) {
-            Some(windows_runtime::handle_table::HandleEntry::FileMapping(mid)) => Some(mid.0),
+            Some(windows_runtime::core::handle_table::HandleEntry::FileMapping(mid)) => Some(mid.0),
             _ => None,
         })
         .flatten();
@@ -4868,7 +4868,7 @@ mod tests {
         assert_eq!(k32_terminate_process(0, 7), 0);
         assert_eq!(
             crate::win64_api::try_get_current_last_error(),
-            Some(windows_runtime::nt_types::Win32Error::ERROR_INVALID_HANDLE.0)
+            Some(windows_runtime::core::nt_types::Win32Error::ERROR_INVALID_HANDLE.0)
         );
     }
 

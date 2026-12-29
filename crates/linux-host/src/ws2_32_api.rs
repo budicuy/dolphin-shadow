@@ -9,12 +9,12 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use portable_executable::{SymbolLookup, VirtualAddress};
 use smallvec::SmallVec;
-use windows_runtime::net_types::{
+use windows_runtime::net_crypto::net_types::{
     FirstRequestGate, IpKind, SOCKET_ERROR, SocketProtocol, WSAECONNREFUSED, WSAEINVAL,
     WSAENOTSOCK, WSAEWOULDBLOCK, classify_sockaddr_ipv4, classify_sockaddr_ipv6,
 };
-use windows_runtime::nt_types::{ModuleHandle, ThreadId};
-use windows_runtime::ntsync::{EventResetMode, InitialEventState, NtSyncBackend, NtSyncObjectId};
+use windows_runtime::core::nt_types::{ModuleHandle, ThreadId};
+use windows_runtime::sync::ntsync::{EventResetMode, InitialEventState, NtSyncBackend, NtSyncObjectId};
 
 use crate::define_traced_stub;
 use crate::ntsync_device::LinuxNtSyncDevice;
@@ -663,8 +663,8 @@ fn resolve_event_obj(ev_handle: u64) -> Option<NtSyncObjectId> {
     if clean == 0 {
         return None;
     }
-    with_active_runtime(|state| match state.handles.get(windows_runtime::nt_types::Handle(clean)) {
-        Some(windows_runtime::handle_table::HandleEntry::NtSyncEvent(id)) => Some(id),
+    with_active_runtime(|state| match state.handles.get(windows_runtime::core::nt_types::Handle(clean)) {
+        Some(windows_runtime::core::handle_table::HandleEntry::NtSyncEvent(id)) => Some(id),
         _ => None,
     })
     .flatten()
@@ -1835,7 +1835,7 @@ extern "win64" fn ws2_create_event() -> u64 {
             .ok()?;
         state
             .handles
-            .insert(windows_runtime::handle_table::HandleEntry::NtSyncEvent(obj))
+            .insert(windows_runtime::core::handle_table::HandleEntry::NtSyncEvent(obj))
             .map(|h| h.0)
     })
     .flatten()
@@ -1847,14 +1847,14 @@ extern "win64" fn ws2_close_event(ev: u64) -> i32 {
         .lock()
         .retain(|b| b.event_handle != ev);
     with_active_runtime(|state| {
-        state.close_handle_inner(windows_runtime::nt_types::Handle(ev)).ok
+        state.close_handle_inner(windows_runtime::core::nt_types::Handle(ev)).ok
     })
     .unwrap_or(0)
 }
 
 extern "win64" fn ws2_reset_event(ev: u64) -> i32 {
-    let ok = with_active_runtime(|state| match state.handles.get(windows_runtime::nt_types::Handle(ev)) {
-        Some(windows_runtime::handle_table::HandleEntry::NtSyncEvent(id)) => {
+    let ok = with_active_runtime(|state| match state.handles.get(windows_runtime::core::nt_types::Handle(ev)) {
+        Some(windows_runtime::core::handle_table::HandleEntry::NtSyncEvent(id)) => {
             i32::from(state.ntsync.reset_event(id).is_ok())
         }
         _ => 0,
@@ -1941,7 +1941,7 @@ extern "win64" fn ws2_getaddrinfo(
     };
     // Alokasikan satu struct `ADDRINFOA` (48 byte) + `sockaddr_in`/`sockaddr_in6` (maks 28 byte).
     let block = crate::win64_api::win64_heap_alloc(
-        windows_runtime::nt_types::Handle::PROCESS_HEAP_HANDLE.0,
+        windows_runtime::core::nt_types::Handle::PROCESS_HEAP_HANDLE.0,
         8,
         80,
     );
@@ -1995,7 +1995,7 @@ extern "win64" fn ws2_freeaddrinfo(ai: *mut u8) {
         // SAFETY: `ai` berasal dari `getaddrinfo` (`win64_heap_alloc`).
         let _ = unsafe {
             crate::win64_api::win64_heap_free(
-                windows_runtime::nt_types::Handle::PROCESS_HEAP_HANDLE.0,
+                windows_runtime::core::nt_types::Handle::PROCESS_HEAP_HANDLE.0,
                 0,
                 ai,
             )
@@ -2402,8 +2402,8 @@ extern "win64" fn ws2_enum_network_events(
 
 fn check_ntsync_event_signaled(ev_handle: u64) -> Option<bool> {
     let (device_fd, obj_id) = with_active_runtime(|state| {
-        match state.handles.get(windows_runtime::nt_types::Handle(ev_handle)) {
-            Some(windows_runtime::handle_table::HandleEntry::NtSyncEvent(id)) => {
+        match state.handles.get(windows_runtime::core::nt_types::Handle(ev_handle)) {
+            Some(windows_runtime::core::handle_table::HandleEntry::NtSyncEvent(id)) => {
                 Some((state.ntsync.device_fd(), id))
             }
             _ => None,
@@ -2411,8 +2411,8 @@ fn check_ntsync_event_signaled(ev_handle: u64) -> Option<bool> {
     })
     .flatten()?;
     match crate::ntsync_device::LinuxNtSyncDevice::wait_single_raw(device_fd, obj_id, 0) {
-        Ok(windows_runtime::ntsync::NtSyncWaitOutcome::Signaled) => Some(true),
-        Ok(windows_runtime::ntsync::NtSyncWaitOutcome::TimedOut) => Some(false),
+        Ok(windows_runtime::sync::ntsync::NtSyncWaitOutcome::Signaled) => Some(true),
+        Ok(windows_runtime::sync::ntsync::NtSyncWaitOutcome::TimedOut) => Some(false),
         Err(_) => Some(false),
     }
 }
@@ -3132,8 +3132,8 @@ mod tests {
 
         // Signal ev2 via NTSync
         let _ = with_active_runtime(|st| {
-            if let Some(windows_runtime::handle_table::HandleEntry::NtSyncEvent(id)) =
-                st.handles.get(windows_runtime::nt_types::Handle(ev2))
+            if let Some(windows_runtime::core::handle_table::HandleEntry::NtSyncEvent(id)) =
+                st.handles.get(windows_runtime::core::nt_types::Handle(ev2))
             {
                 let _ = st.ntsync.set_event(id);
             }
@@ -3143,8 +3143,8 @@ mod tests {
         assert_eq!(ws2_wait_for_multiple_events(2, handles.as_ptr(), 1, 20, 0), WSA_WAIT_TIMEOUT);
         // Signal ev1 too -> wait_all = 1 returns 0
         let _ = with_active_runtime(|st| {
-            if let Some(windows_runtime::handle_table::HandleEntry::NtSyncEvent(id)) =
-                st.handles.get(windows_runtime::nt_types::Handle(ev1))
+            if let Some(windows_runtime::core::handle_table::HandleEntry::NtSyncEvent(id)) =
+                st.handles.get(windows_runtime::core::nt_types::Handle(ev1))
             {
                 let _ = st.ntsync.set_event(id);
             }

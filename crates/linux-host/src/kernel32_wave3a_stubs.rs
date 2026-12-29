@@ -351,10 +351,10 @@ extern "win64" fn k32_get_file_information_by_handle(
         crate::win64_api::set_current_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    let Some(fd) = crate::win64_api::file_fd_for_handle(windows_runtime::nt_types::Handle(h_file))
+    let Some(fd) = crate::win64_api::file_fd_for_handle(windows_runtime::core::nt_types::Handle(h_file))
     else {
         crate::win64_api::set_current_last_error(
-            windows_runtime::nt_types::Win32Error::ERROR_INVALID_HANDLE.0,
+            windows_runtime::core::nt_types::Win32Error::ERROR_INVALID_HANDLE.0,
         );
         return 0;
     };
@@ -569,7 +569,7 @@ extern "win64" fn k32_get_thread_description(_thread: u64, desc_out: *mut *mut u
         return 0x8007_0057; // E_INVALIDARG
     }
     let buf = crate::win64_api::win64_heap_alloc(
-        windows_runtime::nt_types::Handle::PROCESS_HEAP_HANDLE.0,
+        windows_runtime::core::nt_types::Handle::PROCESS_HEAP_HANDLE.0,
         0x0000_0008, // HEAP_ZERO_MEMORY
         2,
     );
