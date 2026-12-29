@@ -1197,3 +1197,36 @@ fn wave_five_b_inspect_all_39_plugins_starrail_and_zfgamebrowser_has_zero_os_mis
         os_missing.join("\n")
     );
 }
+
+#[test]
+fn wave_five_c_token_crypto_wvsprintf_and_display_enum_pass_e2e() {
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..");
+    let wayland_bin = repo_root.join("target/release/win64-wayland-runner");
+    let test_exe =
+        repo_root.join("fixtures/windows-m5/build/wave5c_token_crypto_format_test.exe");
+    if !wayland_bin.is_file() || !test_exe.is_file() {
+        return;
+    }
+    let out = match Command::new(&wayland_bin).arg("run").arg(&test_exe).output() {
+        Ok(o) => o,
+        Err(err) => panic!("failed to run wave5c fixture: {err}"),
+    };
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    for marker in [
+        "TOKEN_OK=1",
+        "LEGACY_SHA256_OK=1",
+        "WVSPRINTF_OK=1",
+        "DISPLAY_ENUM_OK=1",
+        "PASS: wave5c-complete",
+    ] {
+        assert!(stdout.contains(marker), "missing {marker} in stdout:\n{stdout}");
+    }
+}

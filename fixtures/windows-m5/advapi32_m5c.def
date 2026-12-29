@@ -1,0 +1,11 @@
+; Copyright (c) budicuy by dolphin developer 2026
+LIBRARY advapi32.dll
+EXPORTS
+    OpenProcessToken
+    GetTokenInformation
+    CryptAcquireContextW
+    CryptCreateHash
+    CryptHashData
+    CryptGetHashParam
+    CryptDestroyHash
+    CryptReleaseContext

@@ -69,3 +69,21 @@ lld-link /subsystem:console /entry:mainCRTStartup /nodefaultlib /dynamicbase /hi
     "${BUILD_DIR}/gdi32_m5b.lib"
 
 ls -lh "${BUILD_DIR}/wave5b_cef_ordinals_test.exe"
+
+llvm-dlltool -m i386:x86-64 -d "${SCRIPT_DIR}/kernel32_m5c.def" -l "${BUILD_DIR}/kernel32_m5c.lib"
+llvm-dlltool -m i386:x86-64 -d "${SCRIPT_DIR}/advapi32_m5c.def" -l "${BUILD_DIR}/advapi32_m5c.lib"
+llvm-dlltool -m i386:x86-64 -d "${SCRIPT_DIR}/user32_m5c.def" -l "${BUILD_DIR}/user32_m5c.lib"
+
+clang --target=x86_64-pc-windows-msvc \
+    -ffreestanding -fno-stack-protector -mno-stack-arg-probe -O2 \
+    -c "${SCRIPT_DIR}/wave5c_token_crypto_format_test.c" \
+    -o "${BUILD_DIR}/wave5c_token_crypto_format_test.obj"
+
+lld-link /subsystem:console /entry:mainCRTStartup /nodefaultlib /dynamicbase /highentropyva:no \
+    /out:"${BUILD_DIR}/wave5c_token_crypto_format_test.exe" \
+    "${BUILD_DIR}/wave5c_token_crypto_format_test.obj" \
+    "${BUILD_DIR}/kernel32_m5c.lib" \
+    "${BUILD_DIR}/advapi32_m5c.lib" \
+    "${BUILD_DIR}/user32_m5c.lib"
+
+ls -lh "${BUILD_DIR}/wave5c_token_crypto_format_test.exe"

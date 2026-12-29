@@ -1,0 +1,9 @@
+; Copyright (c) budicuy by dolphin developer 2026
+LIBRARY kernel32.dll
+EXPORTS
+    GetStdHandle
+    WriteFile
+    ExitProcess
+    CloseHandle
+    GetCurrentProcess
+    GetLastError
