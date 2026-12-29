@@ -26,7 +26,9 @@ use windows_runtime::unwind::{
     UnwindHandlerKind, X64Context, parse_unwind_handler, parse_unwind_header,
     unwind_frame_at_offset,
 };
-use windows_runtime::virtual_memory::{MemoryBasicInformation, VirtualMemoryTracker};
+use windows_runtime::virtual_memory::{
+    MemoryBasicInformation, VirtualMemoryTracker, WIN64_MAX_USER_ADDRESS,
+};
 
 use crate::allocator::MmapAllocator;
 use crate::image_loader::SymbolTraceMode;
@@ -1834,6 +1836,89 @@ fn parse_proc_maps_line(line: &[u8], page_addr: u64) -> Option<MemoryBasicInform
     })
 }
 
+fn parse_proc_maps_line_range(line: &[u8]) -> Option<(u64, u64)> {
+    let dash_pos = line.iter().position(|&b| b == b'-')?;
+    let start = parse_hex_u64(&line[..dash_pos])?;
+    let after_dash = &line[dash_pos + 1..];
+    let space_pos = after_dash.iter().position(|&b| b == b' ')?;
+    let end = parse_hex_u64(&after_dash[..space_pos])?;
+    Some((start, end))
+}
+
+enum ProcMapsLookup {
+    Hit(MemoryBasicInformation),
+    FreeUntil(u64),
+}
+
+/// query_proc_self_maps_region_or_next - Memindai `/proc/self/maps` untuk VMA yang mencakup
+/// `page_addr` atau alamat awal VMA terdekat di atas `page_addr` agar celah `MEM_FREE` akurat.
+fn query_proc_self_maps_region_or_next(page_addr: u64) -> ProcMapsLookup {
+    let Ok(fd) = crate::syscall::sys_openat(
+        FileDescriptor::AT_FDCWD,
+        b"/proc/self/maps\0",
+        crate::syscall::O_RDONLY | crate::syscall::O_CLOEXEC,
+        0,
+    ) else {
+        return ProcMapsLookup::FreeUntil(WIN64_MAX_USER_ADDRESS);
+    };
+    let mut read_buf = [0u8; 4096];
+    let mut line_buf = [0u8; 512];
+    let mut line_len = 0usize;
+    let mut hit: Option<MemoryBasicInformation> = None;
+    let mut next_start = WIN64_MAX_USER_ADDRESS;
+    loop {
+        let n = match crate::syscall::sys_read(fd, &mut read_buf) {
+            Ok(bytes) => bytes,
+            Err(crate::syscall::Errno::EINTR) => continue,
+            Err(_) => break,
+        };
+        if n == 0 {
+            if line_len > 0 {
+                let slice = &line_buf[..line_len];
+                if let Some(mbi) = parse_proc_maps_line(slice, page_addr) {
+                    hit = Some(mbi);
+                } else if let Some((start, _)) = parse_proc_maps_line_range(slice)
+                    && start > page_addr
+                    && start < next_start
+                {
+                    next_start = start;
+                }
+            }
+            break;
+        }
+        for &byte in &read_buf[..n] {
+            if byte == b'\n' {
+                let slice = &line_buf[..line_len];
+                if let Some(mbi) = parse_proc_maps_line(slice, page_addr) {
+                    hit = Some(mbi);
+                    break;
+                }
+                if let Some((start, _)) = parse_proc_maps_line_range(slice)
+                    && start > page_addr
+                {
+                    if start < next_start {
+                        next_start = start;
+                    }
+                    // `/proc/self/maps` terurut naik menurut alamat awal VMA.
+                    break;
+                }
+                line_len = 0;
+            } else if line_len < line_buf.len() {
+                line_buf[line_len] = byte;
+                line_len += 1;
+            }
+        }
+        if hit.is_some() || next_start < WIN64_MAX_USER_ADDRESS {
+            break;
+        }
+    }
+    let _ = crate::syscall::sys_close(fd);
+    match hit {
+        Some(mbi) => ProcMapsLookup::Hit(mbi),
+        None => ProcMapsLookup::FreeUntil(next_start),
+    }
+}
+
 /// query_proc_self_maps_region - Memindai `/proc/self/maps` secara `no_std` untuk region `page_addr`.
 ///
 /// # Parameters
@@ -1845,47 +1930,10 @@ fn parse_proc_maps_line(line: &[u8], page_addr: u64) -> Option<MemoryBasicInform
 /// # Context
 /// Wajib dipanggil di luar `FutexLock<RuntimeState>` agar syscall baca tidak menghalangi thread lain.
 pub(crate) fn query_proc_self_maps_region(page_addr: u64) -> Option<MemoryBasicInformation> {
-    let fd = crate::syscall::sys_openat(
-        FileDescriptor::AT_FDCWD,
-        b"/proc/self/maps\0",
-        crate::syscall::O_RDONLY | crate::syscall::O_CLOEXEC,
-        0,
-    )
-    .ok()?;
-    let mut read_buf = [0u8; 4096];
-    let mut line_buf = [0u8; 512];
-    let mut line_len = 0usize;
-    let mut result = None;
-    loop {
-        let n = match crate::syscall::sys_read(fd, &mut read_buf) {
-            Ok(bytes) => bytes,
-            Err(crate::syscall::Errno::EINTR) => continue,
-            Err(_) => break,
-        };
-        if n == 0 {
-            if line_len > 0 {
-                result = parse_proc_maps_line(&line_buf[..line_len], page_addr);
-            }
-            break;
-        }
-        for &byte in &read_buf[..n] {
-            if byte == b'\n' {
-                if let Some(mbi) = parse_proc_maps_line(&line_buf[..line_len], page_addr) {
-                    result = Some(mbi);
-                    break;
-                }
-                line_len = 0;
-            } else if line_len < line_buf.len() {
-                line_buf[line_len] = byte;
-                line_len += 1;
-            }
-        }
-        if result.is_some() {
-            break;
-        }
+    match query_proc_self_maps_region_or_next(page_addr) {
+        ProcMapsLookup::Hit(mbi) => Some(mbi),
+        ProcMapsLookup::FreeUntil(_) => None,
     }
-    let _ = crate::syscall::sys_close(fd);
-    result
 }
 
 extern "win64" fn win64_virtual_query(
@@ -1902,6 +1950,11 @@ extern "win64" fn win64_virtual_query(
     const MEM_FREE_FLAG: u32 = 0x0001_0000;
     let addr_u64 = u64::try_from(address.addr()).unwrap_or(0);
     let page_addr = addr_u64 & !0xFFF;
+    if page_addr >= WIN64_MAX_USER_ADDRESS {
+        set_current_last_error(Win32Error::ERROR_INVALID_PARAMETER.0);
+        trace_named_call("kernel32.dll", "VirtualQuery", 0);
+        return 0;
+    }
     let Some(tracked) = with_runtime(|state| {
         let vm = state.virtual_memory.query(addr_u64);
         if vm.state != MEM_FREE_FLAG {
@@ -1920,10 +1973,20 @@ extern "win64" fn win64_virtual_query(
     };
     let info = if tracked.1 {
         tracked.0
-    } else if let Some(maps_mbi) = query_proc_self_maps_region(page_addr) {
-        maps_mbi
     } else {
-        tracked.0
+        match query_proc_self_maps_region_or_next(page_addr) {
+            ProcMapsLookup::Hit(maps_mbi) => maps_mbi,
+            ProcMapsLookup::FreeUntil(next_maps_start) => {
+                let mut free_mbi = tracked.0;
+                let tracked_end = page_addr.saturating_add(free_mbi.region_size);
+                let gap_end = tracked_end
+                    .min(next_maps_start)
+                    .min(WIN64_MAX_USER_ADDRESS);
+                free_mbi.base_address = page_addr;
+                free_mbi.region_size = gap_end.saturating_sub(page_addr).max(0x1000);
+                free_mbi
+            }
+        }
     };
     // SAFETY: `buffer` sudah dicek non-null dan `length >= size_of::<MemoryBasicInformation>()`.
     unsafe { buffer.write(info) };
@@ -6995,5 +7058,42 @@ pub(crate) mod tests {
             "MEM_DECOMMIT + re-MEM_COMMIT must zero-fill physical pages (PartitionAlloc invariant)"
         );
         assert_eq!(win64_virtual_free(base, 0, MEM_RELEASE), 1);
+    }
+
+    #[test]
+    fn win64_virtual_query_free_region_advances_and_stops_at_user_max() {
+        let _serial = ACTIVE_RUNTIME_TEST_LOCK.lock();
+        let state = make_test_state_for_sibling();
+        let lock = crate::sync_primitives::FutexLock::new(state);
+        let _guard = ActiveRuntimeGuard::install(&lock);
+
+        let mut mbi = MemoryBasicInformation {
+            base_address: 0,
+            allocation_base: 0,
+            allocation_protect: 0,
+            partition_id: 0,
+            padding0: 0,
+            region_size: 0,
+            state: 0,
+            protect: 0,
+            memory_type: 0,
+            padding1: 0,
+        };
+        let len = u64::try_from(core::mem::size_of::<MemoryBasicInformation>()).unwrap_or(48);
+        // Alamat 0x1_0000 biasanya MEM_FREE; VirtualQuery wajib mengembalikan region_size > 0.
+        let rc = win64_virtual_query(core::ptr::with_exposed_provenance(0x1_0000), &mut mbi, len);
+        assert_eq!(rc, len);
+        assert!(
+            mbi.region_size >= 0x1000,
+            "VirtualQuery must never return region_size == 0 (causes infinite address-space walk)"
+        );
+
+        // Di atas batas maksimum ruang pengguna Win64 (0x7FFF_FFFF_0000), VirtualQuery wajib mengembalikan 0.
+        let top_rc = win64_virtual_query(
+            core::ptr::with_exposed_provenance(0x0000_7FFF_FFFF_0000),
+            &mut mbi,
+            len,
+        );
+        assert_eq!(top_rc, 0);
     }
 }

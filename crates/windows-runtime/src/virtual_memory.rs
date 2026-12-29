@@ -7,6 +7,8 @@ use crate::nt_types::{MemoryProtection, MemoryState};
 
 /// Ukuran halaman memori virtual standar x86-64 (4 KiB).
 pub const VIRTUAL_PAGE_SIZE: u64 = 0x1000;
+/// Batas atas alamat ruang pengguna Win64 (`lpMaximumApplicationAddress` selaras halaman).
+pub const WIN64_MAX_USER_ADDRESS: u64 = 0x0000_7FFF_FFFF_0000;
 /// Jenis memori privat Win32 (`MEM_PRIVATE = 0x20000`).
 pub const MEM_PRIVATE: u32 = 0x0002_0000;
 
@@ -412,32 +414,37 @@ impl VirtualMemoryTracker {
     /// Mengembalikan `MEM_FREE` jika alamat tidak berada pada alokasi aktif mana pun.
     pub fn query(&self, address: u64) -> MemoryBasicInformation {
         let page_addr = align_down(address);
+        let mut next_region_base = WIN64_MAX_USER_ADDRESS;
         for region in &self.regions {
             let reg_end = region.base.saturating_add(region.size);
             if page_addr >= region.base && page_addr < reg_end {
                 return MemoryBasicInformation {
-                    base_address: region.base,
+                    base_address: page_addr,
                     allocation_base: region.allocation_base,
                     allocation_protect: region.allocation_protect.to_win32_flags(),
                     partition_id: 0,
                     padding0: 0,
-                    region_size: region.size,
+                    region_size: reg_end.saturating_sub(page_addr),
                     state: region.state.to_win32_flags(),
                     protect: region.protect.to_win32_flags(),
                     memory_type: MEM_PRIVATE,
                     padding1: 0,
                 };
             }
+            if region.base > page_addr && region.base < next_region_base {
+                next_region_base = region.base;
+            }
         }
+        let free_size = next_region_base.saturating_sub(page_addr);
         MemoryBasicInformation {
             base_address: page_addr,
             allocation_base: 0,
             allocation_protect: 0,
             partition_id: 0,
             padding0: 0,
-            region_size: 0,
+            region_size: free_size,
             state: MemoryState::Free.to_win32_flags(),
-            protect: 0,
+            protect: MemoryProtection::NoAccess.to_win32_flags(),
             memory_type: 0,
             padding1: 0,
         }
@@ -569,5 +576,31 @@ mod tests {
             assert_eq!(info.region_size, 0x2000);
         }
         assert_eq!(tracker.allocations_bases().len(), 40);
+    }
+
+    #[test]
+    fn virtual_memory_query_reports_non_zero_free_gap_and_interior_remaining_size() {
+        let mut tracker = VirtualMemoryTracker::new();
+        let base = 0x2000_0000u64;
+        assert_eq!(
+            tracker.reserve(base, 0x4000, MemoryProtection::ReadWrite),
+            Ok(())
+        );
+        // Query interior address: BaseAddress = page_addr, RegionSize = remaining tail.
+        let interior = tracker.query(base + 0x1234);
+        assert_eq!(interior.base_address, base + 0x1000);
+        assert_eq!(interior.allocation_base, base);
+        assert_eq!(interior.region_size, 0x3000);
+
+        // Query free gap before allocation: RegionSize must span cleanly up to `base`.
+        let before = tracker.query(0x1000_0000);
+        assert_eq!(before.state, MemoryState::Free.to_win32_flags());
+        assert_eq!(before.base_address, 0x1000_0000);
+        assert_eq!(before.region_size, base - 0x1000_0000);
+
+        // Query free space after all allocations: RegionSize must be non-zero up to user-space limit.
+        let after = tracker.query(base + 0x4000);
+        assert_eq!(after.state, MemoryState::Free.to_win32_flags());
+        assert!(after.region_size > 0);
     }
 }
