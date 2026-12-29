@@ -8,7 +8,10 @@ use linux_host::define_traced_stub;
 use linux_host::traced_stub::StubReturnKind;
 use windows_runtime::window_types::RectLayout;
 
-use crate::user32_api::{DevModeWLayout, user32_enum_display_settings_w, user32_post_message_w};
+use crate::user32_api::{
+    DevModeWLayout, user32_enum_display_devices_w, user32_enum_display_settings_w,
+    user32_post_message_w,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum PropKey {
@@ -377,7 +380,6 @@ define_traced_stub!(u32_5b_stub_029, "user32.dll", "DrawTextExW", StubReturnKind
 define_traced_stub!(u32_5b_stub_030, "user32.dll", "EnableMenuItem", StubReturnKind::Zero);
 define_traced_stub!(u32_5b_stub_032, "user32.dll", "EndMenu", StubReturnKind::Zero);
 define_traced_stub!(u32_5b_stub_033, "user32.dll", "EndPaint", StubReturnKind::Zero);
-define_traced_stub!(u32_5b_stub_034, "user32.dll", "EnumDisplayDevicesW", StubReturnKind::Zero);
 define_traced_stub!(u32_5b_stub_037, "user32.dll", "ExitWindowsEx", StubReturnKind::Zero);
 define_traced_stub!(u32_5b_stub_038, "user32.dll", "FillRect", StubReturnKind::Zero);
 define_traced_stub!(u32_5b_stub_039, "user32.dll", "FindWindowExW", StubReturnKind::Zero);
@@ -484,7 +486,7 @@ pub fn resolve_user32_wave5b_symbol(name: &str) -> Option<usize> {
         "EnableWindow" => (u32_enable_window as *const ()).addr(),
         "EndMenu" => (u32_5b_stub_032 as *const ()).addr(),
         "EndPaint" => (u32_5b_stub_033 as *const ()).addr(),
-        "EnumDisplayDevicesW" => (u32_5b_stub_034 as *const ()).addr(),
+        "EnumDisplayDevicesW" => (user32_enum_display_devices_w as *const ()).addr(),
         "EnumDisplaySettingsExW" => (u32_enum_display_settings_ex_w as *const ()).addr(),
         "EqualRect" => (u32_equal_rect as *const ()).addr(),
         "ExitWindowsEx" => (u32_5b_stub_037 as *const ()).addr(),

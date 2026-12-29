@@ -4,9 +4,10 @@
 use core::alloc::Layout;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::collections::BTreeMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 
-use linux_host::{win64_heap_alloc, win64_heap_free};
+use linux_host::{signal_win32_event, win64_heap_alloc, win64_heap_free};
 use portable_executable::{SymbolLookup, VirtualAddress};
 use windows_runtime::nt_types::{Handle, ModuleHandle};
 
@@ -44,6 +45,66 @@ const IID_IMMDEVICE: GuidLayout = GuidLayout {
     data2: 0x1587,
     data3: 0x4E43,
     data4: [0x81, 0xF1, 0xB9, 0x48, 0xE8, 0x07, 0x36, 0x3F],
+};
+const IID_IMMDEVICE_COLLECTION: GuidLayout = GuidLayout {
+    data1: 0x0BD7_A1BE,
+    data2: 0x7A1A,
+    data3: 0x44DB,
+    data4: [0x83, 0x97, 0xCC, 0x53, 0x92, 0x38, 0x7B, 0x5E],
+};
+const IID_IPROPERTY_STORE: GuidLayout = GuidLayout {
+    data1: 0x886D_8EEB,
+    data2: 0x8CF2,
+    data3: 0x4446,
+    data4: [0x8D, 0x02, 0xCD, 0xBA, 0x1D, 0xBD, 0xCF, 0x99],
+};
+const IID_IMMENDPOINT: GuidLayout = GuidLayout {
+    data1: 0x1BE0_9788,
+    data2: 0x6894,
+    data3: 0x4089,
+    data4: [0x85, 0x86, 0x9A, 0x2A, 0x6C, 0x26, 0x5A, 0xC5],
+};
+const IID_IAUDIO_CLIENT2: GuidLayout = GuidLayout {
+    data1: 0x7267_78CD,
+    data2: 0xF60A,
+    data3: 0x4EDA,
+    data4: [0x82, 0xDE, 0xE4, 0x76, 0x10, 0xCD, 0x78, 0xAA],
+};
+const IID_IAUDIO_CLIENT3: GuidLayout = GuidLayout {
+    data1: 0x7ED4_EE07,
+    data2: 0x8E67,
+    data3: 0x4CD4,
+    data4: [0x8C, 0x1A, 0x2B, 0x7A, 0x59, 0x87, 0xAD, 0x42],
+};
+
+/// PropertyKeyLayout - Layout ABI `PROPERTYKEY` Windows (20 byte fixed-width).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PropertyKeyLayout {
+    fmtid: GuidLayout,
+    pid: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<PropertyKeyLayout>() == 20);
+const _: () = assert!(core::mem::offset_of!(PropertyKeyLayout, pid) == 16);
+
+const PKEY_DEVICE_FRIENDLY_NAME: PropertyKeyLayout = PropertyKeyLayout {
+    fmtid: GuidLayout {
+        data1: 0xA45C_254E,
+        data2: 0xDF1C,
+        data3: 0x4EFD,
+        data4: [0x80, 0x20, 0x67, 0xD1, 0x46, 0xA8, 0x50, 0xE0],
+    },
+    pid: 14,
+};
+const PKEY_AUDIO_ENGINE_DEVICE_FORMAT: PropertyKeyLayout = PropertyKeyLayout {
+    fmtid: GuidLayout {
+        data1: 0xF19F_064D,
+        data2: 0x082C,
+        data3: 0x4E27,
+        data4: [0xBC, 0x73, 0x68, 0x82, 0xA1, 0xBB, 0x8E, 0x4C],
+    },
+    pid: 0,
 };
 
 const SAMPLE_RATE: u32 = 48_000;
@@ -188,6 +249,54 @@ struct MmDeviceObj {
 }
 
 #[repr(C)]
+struct MmDeviceCollectionVtbl {
+    query_interface: extern "win64" fn(*mut MmDeviceCollectionObj, *const GuidLayout, *mut *mut u8) -> u32,
+    add_ref: extern "win64" fn(*mut MmDeviceCollectionObj) -> u32,
+    release: extern "win64" fn(*mut MmDeviceCollectionObj) -> u32,
+    get_count: extern "win64" fn(*mut MmDeviceCollectionObj, *mut u32) -> u32,
+    item: extern "win64" fn(*mut MmDeviceCollectionObj, u32, *mut *mut MmDeviceObj) -> u32,
+}
+
+#[repr(C)]
+struct MmDeviceCollectionObj {
+    vtbl: *const MmDeviceCollectionVtbl,
+    refs: AtomicU32,
+    count: u32,
+}
+
+#[repr(C)]
+struct PropertyStoreVtbl {
+    query_interface: extern "win64" fn(*mut PropertyStoreObj, *const GuidLayout, *mut *mut u8) -> u32,
+    add_ref: extern "win64" fn(*mut PropertyStoreObj) -> u32,
+    release: extern "win64" fn(*mut PropertyStoreObj) -> u32,
+    get_count: extern "win64" fn(*mut PropertyStoreObj, *mut u32) -> u32,
+    get_at: extern "win64" fn(*mut PropertyStoreObj, u32, *mut PropertyKeyLayout) -> u32,
+    get_value: extern "win64" fn(*mut PropertyStoreObj, *const PropertyKeyLayout, *mut u8) -> u32,
+    set_value: extern "win64" fn(*mut PropertyStoreObj, *const PropertyKeyLayout, *const u8) -> u32,
+    commit: extern "win64" fn(*mut PropertyStoreObj) -> u32,
+}
+
+#[repr(C)]
+struct PropertyStoreObj {
+    vtbl: *const PropertyStoreVtbl,
+    refs: AtomicU32,
+}
+
+#[repr(C)]
+struct MmEndpointVtbl {
+    query_interface: extern "win64" fn(*mut MmEndpointObj, *const GuidLayout, *mut *mut u8) -> u32,
+    add_ref: extern "win64" fn(*mut MmEndpointObj) -> u32,
+    release: extern "win64" fn(*mut MmEndpointObj) -> u32,
+    get_data_flow: extern "win64" fn(*mut MmEndpointObj, *mut u32) -> u32,
+}
+
+#[repr(C)]
+struct MmEndpointObj {
+    vtbl: *const MmEndpointVtbl,
+    refs: AtomicU32,
+}
+
+#[repr(C)]
 struct AudioClientVtbl {
     query_interface: extern "win64" fn(*mut AudioClientObj, *const GuidLayout, *mut *mut u8) -> u32,
     add_ref: extern "win64" fn(*mut AudioClientObj) -> u32,
@@ -204,6 +313,14 @@ struct AudioClientVtbl {
     reset: extern "win64" fn(*mut AudioClientObj) -> u32,
     set_event_handle: extern "win64" fn(*mut AudioClientObj, u64) -> u32,
     get_service: extern "win64" fn(*mut AudioClientObj, *const GuidLayout, *mut *mut u8) -> u32,
+    // Ekstensi IAudioClient2 (offset vtable 15..17)
+    is_offload_capable: extern "win64" fn(*mut AudioClientObj, u32, *mut i32) -> u32,
+    set_client_properties: extern "win64" fn(*mut AudioClientObj, *const u8) -> u32,
+    get_buffer_size_limits: extern "win64" fn(*mut AudioClientObj, *const u8, i32, *mut i64, *mut i64) -> u32,
+    // Ekstensi IAudioClient3 (offset vtable 18..20)
+    get_shared_mode_engine_period: extern "win64" fn(*mut AudioClientObj, *const u8, *mut u32, *mut u32, *mut u32, *mut u32) -> u32,
+    get_current_shared_mode_engine_period: extern "win64" fn(*mut AudioClientObj, *mut *mut u8, *mut u32) -> u32,
+    initialize_shared_audio_stream: extern "win64" fn(*mut AudioClientObj, u32, u32, *const u8, *const GuidLayout) -> u32,
 }
 
 #[repr(C)]
@@ -213,6 +330,22 @@ struct AudioClientObj {
     sink: PipeWireSink,
     staging: Mutex<Vec<f32>>,
     in_flight: AtomicBool,
+    event_handle: Arc<AtomicU64>,
+    pacer_running: Arc<AtomicBool>,
+    pacer_stop: Arc<AtomicBool>,
+    pacer_thread: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl Drop for AudioClientObj {
+    fn drop(&mut self) {
+        self.pacer_running.store(false, Ordering::Release);
+        self.pacer_stop.store(true, Ordering::Release);
+        if let Ok(mut slot) = self.pacer_thread.lock()
+            && let Some(handle) = slot.take()
+        {
+            let _ = handle.join();
+        }
+    }
 }
 
 #[repr(C)]
@@ -269,12 +402,20 @@ extern "win64" fn enum_release(this: *mut MmDeviceEnumeratorObj) -> u32 {
         prev.saturating_sub(1)
     }
 }
-extern "win64" fn enum_endpoints(_this: *mut MmDeviceEnumeratorObj, _flow: u32, _mask: u32, out: *mut *mut u8) -> u32 {
-    if !out.is_null() {
-        // SAFETY: `out` writable 8 byte.
-        unsafe { out.write(core::ptr::null_mut()) };
+extern "win64" fn enum_endpoints(_this: *mut MmDeviceEnumeratorObj, flow: u32, _mask: u32, out: *mut *mut u8) -> u32 {
+    if out.is_null() {
+        return E_POINTER;
     }
-    E_NOINTERFACE
+    // eRender (0) atau eAll (2) mengekspos 1 endpoint PipeWire; eCapture (1) kosong.
+    let count = if flow == 1 { 0 } else { 1 };
+    let coll = Box::into_raw(Box::new(MmDeviceCollectionObj {
+        vtbl: &MM_DEVICE_COLLECTION_VTBL,
+        refs: AtomicU32::new(1),
+        count,
+    }));
+    // SAFETY: `out` writable 8 byte.
+    unsafe { out.write(coll.cast::<u8>()) };
+    S_OK
 }
 extern "win64" fn enum_default_endpoint(_this: *mut MmDeviceEnumeratorObj, _flow: u32, _role: u32, out: *mut *mut MmDeviceObj) -> u32 {
     if out.is_null() {
@@ -309,6 +450,275 @@ static MM_DEVICE_ENUM_VTBL: MmDeviceEnumeratorVtbl = MmDeviceEnumeratorVtbl {
     unregister_cb: enum_unreg_cb,
 };
 
+// DeviceCollection impl
+extern "win64" fn coll_qi(this: *mut MmDeviceCollectionObj, iid: *const GuidLayout, out: *mut *mut u8) -> u32 {
+    if out.is_null() || iid.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: `iid` valid 16 byte.
+    let req = unsafe { *iid };
+    if req != IID_IUNKNOWN && req != IID_IMMDEVICE_COLLECTION {
+        // SAFETY: `out` writable 8 byte.
+        unsafe { out.write(core::ptr::null_mut()) };
+        return E_NOINTERFACE;
+    }
+    let _ = coll_add_ref(this);
+    // SAFETY: `out` writable 8 byte.
+    unsafe { out.write(this.cast::<u8>()) };
+    S_OK
+}
+extern "win64" fn coll_add_ref(this: *mut MmDeviceCollectionObj) -> u32 {
+    if this.is_null() {
+        return 0;
+    }
+    // SAFETY: `this` berasal dari `Box::into_raw`.
+    unsafe { (*this).refs.fetch_add(1, Ordering::AcqRel) + 1 }
+}
+extern "win64" fn coll_release(this: *mut MmDeviceCollectionObj) -> u32 {
+    if this.is_null() {
+        return 0;
+    }
+    // SAFETY: `this` berasal dari `Box::into_raw`.
+    let prev = unsafe { (*this).refs.fetch_sub(1, Ordering::AcqRel) };
+    if prev == 1 {
+        // SAFETY: Refcount mencapai 0.
+        unsafe { drop(Box::from_raw(this)) };
+        0
+    } else {
+        prev.saturating_sub(1)
+    }
+}
+extern "win64" fn coll_get_count(this: *mut MmDeviceCollectionObj, out: *mut u32) -> u32 {
+    if this.is_null() || out.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: `this` dan `out` valid non-null.
+    unsafe { out.write((*this).count) };
+    S_OK
+}
+extern "win64" fn coll_item(this: *mut MmDeviceCollectionObj, idx: u32, out: *mut *mut MmDeviceObj) -> u32 {
+    if this.is_null() || out.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: `this` valid non-null.
+    let count = unsafe { (*this).count };
+    if idx >= count {
+        // SAFETY: `out` writable 8 byte.
+        unsafe { out.write(core::ptr::null_mut()) };
+        return E_INVALIDARG;
+    }
+    let dev = Box::into_raw(Box::new(MmDeviceObj {
+        vtbl: &MM_DEVICE_VTBL,
+        refs: AtomicU32::new(1),
+    }));
+    // SAFETY: `out` writable 8 byte.
+    unsafe { out.write(dev) };
+    S_OK
+}
+
+static MM_DEVICE_COLLECTION_VTBL: MmDeviceCollectionVtbl = MmDeviceCollectionVtbl {
+    query_interface: coll_qi,
+    add_ref: coll_add_ref,
+    release: coll_release,
+    get_count: coll_get_count,
+    item: coll_item,
+};
+
+// PropertyStore impl
+fn default_wave_format() -> WaveFormatExtensibleLayout {
+    WaveFormatExtensibleLayout {
+        w_format_tag: 0xFFFE, // WAVE_FORMAT_EXTENSIBLE
+        n_channels: CHANNELS as u16,
+        n_samples_per_sec: SAMPLE_RATE,
+        n_avg_bytes_per_sec: SAMPLE_RATE.saturating_mul(u32::from(BLOCK_ALIGN)),
+        n_block_align: BLOCK_ALIGN,
+        w_bits_per_sample: BITS_PER_SAMPLE,
+        cb_size: 22,
+        w_valid_bits_per_sample: BITS_PER_SAMPLE,
+        dw_channel_mask: 0x3,
+        sub_format: KSDATAFORMAT_SUBTYPE_IEEE_FLOAT,
+    }
+}
+
+extern "win64" fn ps_qi(this: *mut PropertyStoreObj, iid: *const GuidLayout, out: *mut *mut u8) -> u32 {
+    if out.is_null() || iid.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: `iid` valid 16 byte.
+    let req = unsafe { *iid };
+    if req != IID_IUNKNOWN && req != IID_IPROPERTY_STORE {
+        // SAFETY: `out` writable 8 byte.
+        unsafe { out.write(core::ptr::null_mut()) };
+        return E_NOINTERFACE;
+    }
+    let _ = ps_add_ref(this);
+    // SAFETY: `out` writable 8 byte.
+    unsafe { out.write(this.cast::<u8>()) };
+    S_OK
+}
+extern "win64" fn ps_add_ref(this: *mut PropertyStoreObj) -> u32 {
+    if this.is_null() {
+        return 0;
+    }
+    // SAFETY: `this` valid dari `Box::into_raw`.
+    unsafe { (*this).refs.fetch_add(1, Ordering::AcqRel) + 1 }
+}
+extern "win64" fn ps_release(this: *mut PropertyStoreObj) -> u32 {
+    if this.is_null() {
+        return 0;
+    }
+    // SAFETY: `this` valid dari `Box::into_raw`.
+    let prev = unsafe { (*this).refs.fetch_sub(1, Ordering::AcqRel) };
+    if prev == 1 {
+        // SAFETY: Refcount mencapai 0.
+        unsafe { drop(Box::from_raw(this)) };
+        0
+    } else {
+        prev.saturating_sub(1)
+    }
+}
+extern "win64" fn ps_get_count(_this: *mut PropertyStoreObj, out: *mut u32) -> u32 {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: `out` writable 4 byte.
+    unsafe { out.write(2) };
+    S_OK
+}
+extern "win64" fn ps_get_at(_this: *mut PropertyStoreObj, idx: u32, key_out: *mut PropertyKeyLayout) -> u32 {
+    if key_out.is_null() {
+        return E_POINTER;
+    }
+    let key = match idx {
+        0 => PKEY_DEVICE_FRIENDLY_NAME,
+        1 => PKEY_AUDIO_ENGINE_DEVICE_FORMAT,
+        _ => return E_INVALIDARG,
+    };
+    // SAFETY: `key_out` writable 20 byte.
+    unsafe { key_out.write(key) };
+    S_OK
+}
+extern "win64" fn ps_get_value(_this: *mut PropertyStoreObj, key: *const PropertyKeyLayout, pv_out: *mut u8) -> u32 {
+    if key.is_null() || pv_out.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: `pv_out` writable 24 byte (`PROPVARIANT` Win64).
+    unsafe { core::ptr::write_bytes(pv_out, 0, 24) };
+    // SAFETY: `key` valid 20 byte.
+    let k = unsafe { *key };
+    if k == PKEY_DEVICE_FRIENDLY_NAME {
+        let wide: Vec<u16> = "PipeWire Default Audio"
+            .encode_utf16()
+            .chain(core::iter::once(0))
+            .collect();
+        let ptr = co_alloc(wide.len().saturating_mul(2)).cast::<u16>();
+        if ptr.is_null() {
+            return E_POINTER;
+        }
+        // SAFETY: `ptr` baru dialokasikan sepanjang `wide.len() * 2` byte; `pv_out` 24 byte.
+        unsafe {
+            core::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
+            pv_out.cast::<u16>().write_unaligned(31); // VT_LPWSTR
+            pv_out
+                .add(8)
+                .cast::<u64>()
+                .write_unaligned(u64::try_from(ptr.addr()).unwrap_or(0));
+        }
+    } else if k == PKEY_AUDIO_ENGINE_DEVICE_FORMAT {
+        let blob_sz = core::mem::size_of::<WaveFormatExtensibleLayout>();
+        let ptr = co_alloc(blob_sz);
+        if ptr.is_null() {
+            return E_POINTER;
+        }
+        let fmt = default_wave_format();
+        // SAFETY: `ptr` baru dialokasikan 40 byte; `PROPVARIANT` `VT_BLOB (65)`: `cbSize` @8, `pBlobData` @16.
+        unsafe {
+            ptr.cast::<WaveFormatExtensibleLayout>().write_unaligned(fmt);
+            pv_out.cast::<u16>().write_unaligned(65); // VT_BLOB
+            pv_out
+                .add(8)
+                .cast::<u32>()
+                .write_unaligned(u32::try_from(blob_sz).unwrap_or(40));
+            pv_out
+                .add(16)
+                .cast::<u64>()
+                .write_unaligned(u64::try_from(ptr.addr()).unwrap_or(0));
+        }
+    }
+    S_OK
+}
+extern "win64" fn ps_set_value(_this: *mut PropertyStoreObj, _key: *const PropertyKeyLayout, _pv: *const u8) -> u32 {
+    E_NOTIMPL
+}
+extern "win64" fn ps_commit(_this: *mut PropertyStoreObj) -> u32 {
+    S_OK
+}
+
+static PROPERTY_STORE_VTBL: PropertyStoreVtbl = PropertyStoreVtbl {
+    query_interface: ps_qi,
+    add_ref: ps_add_ref,
+    release: ps_release,
+    get_count: ps_get_count,
+    get_at: ps_get_at,
+    get_value: ps_get_value,
+    set_value: ps_set_value,
+    commit: ps_commit,
+};
+
+// Endpoint impl
+extern "win64" fn ep_qi(this: *mut MmEndpointObj, iid: *const GuidLayout, out: *mut *mut u8) -> u32 {
+    if out.is_null() || iid.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: `iid` valid 16 byte.
+    let req = unsafe { *iid };
+    if req != IID_IUNKNOWN && req != IID_IMMENDPOINT {
+        // SAFETY: `out` writable 8 byte.
+        unsafe { out.write(core::ptr::null_mut()) };
+        return E_NOINTERFACE;
+    }
+    let _ = ep_add_ref(this);
+    // SAFETY: `out` writable 8 byte.
+    unsafe { out.write(this.cast::<u8>()) };
+    S_OK
+}
+extern "win64" fn ep_add_ref(this: *mut MmEndpointObj) -> u32 {
+    if this.is_null() {
+        return 0;
+    }
+    // SAFETY: `this` valid dari `Box::into_raw`.
+    unsafe { (*this).refs.fetch_add(1, Ordering::AcqRel) + 1 }
+}
+extern "win64" fn ep_release(this: *mut MmEndpointObj) -> u32 {
+    if this.is_null() {
+        return 0;
+    }
+    // SAFETY: `this` valid dari `Box::into_raw`.
+    let prev = unsafe { (*this).refs.fetch_sub(1, Ordering::AcqRel) };
+    if prev == 1 {
+        // SAFETY: Refcount mencapai 0.
+        unsafe { drop(Box::from_raw(this)) };
+        0
+    } else {
+        prev.saturating_sub(1)
+    }
+}
+extern "win64" fn ep_get_data_flow(_this: *mut MmEndpointObj, flow_out: *mut u32) -> u32 {
+    if flow_out.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: `flow_out` writable 4 byte (`eRender = 0`).
+    unsafe { flow_out.write(0) };
+    S_OK
+}
+
+static MM_ENDPOINT_VTBL: MmEndpointVtbl = MmEndpointVtbl {
+    query_interface: ep_qi,
+    add_ref: ep_add_ref,
+    release: ep_release,
+    get_data_flow: ep_get_data_flow,
+};
+
 // Device impl
 extern "win64" fn dev_qi(this: *mut MmDeviceObj, iid: *const GuidLayout, out: *mut *mut u8) -> u32 {
     if out.is_null() || iid.is_null() {
@@ -316,6 +726,15 @@ extern "win64" fn dev_qi(this: *mut MmDeviceObj, iid: *const GuidLayout, out: *m
     }
     // SAFETY: `iid` valid 16 byte.
     let req = unsafe { *iid };
+    if req == IID_IMMENDPOINT {
+        let ep = Box::into_raw(Box::new(MmEndpointObj {
+            vtbl: &MM_ENDPOINT_VTBL,
+            refs: AtomicU32::new(1),
+        }));
+        // SAFETY: `out` writable 8 byte.
+        unsafe { out.write(ep.cast::<u8>()) };
+        return S_OK;
+    }
     if req != IID_IUNKNOWN && req != IID_IMMDEVICE {
         // SAFETY: `out` writable 8 byte.
         unsafe { out.write(core::ptr::null_mut()) };
@@ -352,7 +771,8 @@ extern "win64" fn dev_activate(_this: *mut MmDeviceObj, iid: *const GuidLayout, 
         return E_POINTER;
     }
     // SAFETY: `iid` non-null 16 byte.
-    if unsafe { *iid } != IID_IAUDIO_CLIENT {
+    let req = unsafe { *iid };
+    if req != IID_IAUDIO_CLIENT && req != IID_IAUDIO_CLIENT2 && req != IID_IAUDIO_CLIENT3 {
         return E_NOINTERFACE;
     }
     let sink = PipeWireSink::open(SAMPLE_RATE, CHANNELS);
@@ -366,17 +786,26 @@ extern "win64" fn dev_activate(_this: *mut MmDeviceObj, iid: *const GuidLayout, 
         sink,
         staging: Mutex::new(vec![0.0; cap_samples]),
         in_flight: AtomicBool::new(false),
+        event_handle: Arc::new(AtomicU64::new(0)),
+        pacer_running: Arc::new(AtomicBool::new(false)),
+        pacer_stop: Arc::new(AtomicBool::new(false)),
+        pacer_thread: Mutex::new(None),
     }));
     // SAFETY: `out` writable 8 byte.
     unsafe { out.write(client.cast::<u8>()) };
     S_OK
 }
 extern "win64" fn dev_open_props(_this: *mut MmDeviceObj, _access: u32, out: *mut *mut u8) -> u32 {
-    if !out.is_null() {
-        // SAFETY: `out` writable 8 byte.
-        unsafe { out.write(core::ptr::null_mut()) };
+    if out.is_null() {
+        return E_POINTER;
     }
-    E_NOINTERFACE
+    let ps = Box::into_raw(Box::new(PropertyStoreObj {
+        vtbl: &PROPERTY_STORE_VTBL,
+        refs: AtomicU32::new(1),
+    }));
+    // SAFETY: `out` writable 8 byte.
+    unsafe { out.write(ps.cast::<u8>()) };
+    S_OK
 }
 extern "win64" fn dev_get_id(_this: *mut MmDeviceObj, out: *mut *mut u16) -> u32 {
     if out.is_null() {
@@ -418,7 +847,11 @@ extern "win64" fn ac_qi(this: *mut AudioClientObj, iid: *const GuidLayout, out: 
     }
     // SAFETY: `iid` valid 16 byte.
     let req = unsafe { *iid };
-    if req != IID_IUNKNOWN && req != IID_IAUDIO_CLIENT {
+    if req != IID_IUNKNOWN
+        && req != IID_IAUDIO_CLIENT
+        && req != IID_IAUDIO_CLIENT2
+        && req != IID_IAUDIO_CLIENT3
+    {
         // SAFETY: `out` writable 8 byte.
         unsafe { out.write(core::ptr::null_mut()) };
         return E_NOINTERFACE;
@@ -529,7 +962,33 @@ extern "win64" fn ac_start(this: *mut AudioClientObj) -> u32 {
         return E_POINTER;
     }
     // SAFETY: `this` valid non-null.
-    unsafe { (*this).sink.start() };
+    let obj = unsafe { &*this };
+    obj.sink.start();
+    obj.pacer_running.store(true, Ordering::Release);
+    if obj.event_handle.load(Ordering::Acquire) != 0
+        && let Ok(mut slot) = obj.pacer_thread.lock()
+        && slot.is_none()
+    {
+        let ev = Arc::clone(&obj.event_handle);
+        let running = Arc::clone(&obj.pacer_running);
+        let stop = Arc::clone(&obj.pacer_stop);
+        if let Ok(handle) = std::thread::Builder::new()
+            .name("wasapi-pacer".to_string())
+            .spawn(move || {
+                while !stop.load(Ordering::Acquire) {
+                    if running.load(Ordering::Acquire) {
+                        let h = ev.load(Ordering::Acquire);
+                        if h != 0 {
+                            let _ = signal_win32_event(h);
+                        }
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            })
+        {
+            *slot = Some(handle);
+        }
+    }
     S_OK
 }
 extern "win64" fn ac_stop(this: *mut AudioClientObj) -> u32 {
@@ -537,13 +996,96 @@ extern "win64" fn ac_stop(this: *mut AudioClientObj) -> u32 {
         return E_POINTER;
     }
     // SAFETY: `this` valid non-null.
-    unsafe { (*this).sink.stop() };
+    let obj = unsafe { &*this };
+    obj.pacer_running.store(false, Ordering::Release);
+    obj.sink.stop();
     S_OK
 }
 extern "win64" fn ac_reset(_this: *mut AudioClientObj) -> u32 {
     S_OK
 }
-extern "win64" fn ac_set_event_handle(_this: *mut AudioClientObj, _event: u64) -> u32 {
+extern "win64" fn ac_set_event_handle(this: *mut AudioClientObj, event: u64) -> u32 {
+    if this.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: `this` valid non-null.
+    unsafe { (*this).event_handle.store(event, Ordering::Release) };
+    S_OK
+}
+extern "win64" fn ac_is_offload_capable(_this: *mut AudioClientObj, _category: u32, capable_out: *mut i32) -> u32 {
+    if !capable_out.is_null() {
+        // SAFETY: `capable_out` writable 4 byte.
+        unsafe { capable_out.write(0) };
+    }
+    S_OK
+}
+extern "win64" fn ac_set_client_properties(_this: *mut AudioClientObj, _props: *const u8) -> u32 {
+    S_OK
+}
+extern "win64" fn ac_get_buffer_size_limits(
+    _this: *mut AudioClientObj,
+    _fmt: *const u8,
+    _event_driven: i32,
+    min_dur: *mut i64,
+    max_dur: *mut i64,
+) -> u32 {
+    if !min_dur.is_null() {
+        // SAFETY: `min_dur` writable 8 byte (10 ms).
+        unsafe { min_dur.write(100_000) };
+    }
+    if !max_dur.is_null() {
+        // SAFETY: `max_dur` writable 8 byte (100 ms).
+        unsafe { max_dur.write(1_000_000) };
+    }
+    S_OK
+}
+extern "win64" fn ac_get_shared_mode_engine_period(
+    _this: *mut AudioClientObj,
+    _fmt: *const u8,
+    default_frames: *mut u32,
+    fundamental_frames: *mut u32,
+    min_frames: *mut u32,
+    max_frames: *mut u32,
+) -> u32 {
+    let frames_10ms = SAMPLE_RATE / 100;
+    // SAFETY: Setiap pointer output diperiksa non-null sebelum ditulis.
+    unsafe {
+        if !default_frames.is_null() {
+            default_frames.write(frames_10ms);
+        }
+        if !fundamental_frames.is_null() {
+            fundamental_frames.write(frames_10ms);
+        }
+        if !min_frames.is_null() {
+            min_frames.write(frames_10ms);
+        }
+        if !max_frames.is_null() {
+            max_frames.write(frames_10ms.saturating_mul(4));
+        }
+    }
+    S_OK
+}
+extern "win64" fn ac_get_current_shared_mode_engine_period(
+    this: *mut AudioClientObj,
+    fmt_out: *mut *mut u8,
+    period_frames_out: *mut u32,
+) -> u32 {
+    if !fmt_out.is_null() {
+        let _ = ac_get_mix_format(this, fmt_out);
+    }
+    if !period_frames_out.is_null() {
+        // SAFETY: `period_frames_out` writable 4 byte.
+        unsafe { period_frames_out.write(SAMPLE_RATE / 100) };
+    }
+    S_OK
+}
+extern "win64" fn ac_initialize_shared_audio_stream(
+    _this: *mut AudioClientObj,
+    _flags: u32,
+    _period_frames: u32,
+    _fmt: *const u8,
+    _session: *const GuidLayout,
+) -> u32 {
     S_OK
 }
 extern "win64" fn ac_get_service(this: *mut AudioClientObj, iid: *const GuidLayout, out: *mut *mut u8) -> u32 {
@@ -581,6 +1123,12 @@ static AUDIO_CLIENT_VTBL: AudioClientVtbl = AudioClientVtbl {
     reset: ac_reset,
     set_event_handle: ac_set_event_handle,
     get_service: ac_get_service,
+    is_offload_capable: ac_is_offload_capable,
+    set_client_properties: ac_set_client_properties,
+    get_buffer_size_limits: ac_get_buffer_size_limits,
+    get_shared_mode_engine_period: ac_get_shared_mode_engine_period,
+    get_current_shared_mode_engine_period: ac_get_current_shared_mode_engine_period,
+    initialize_shared_audio_stream: ac_initialize_shared_audio_stream,
 };
 
 // AudioRenderClient impl
@@ -803,8 +1351,26 @@ extern "win64" fn ole_prop_variant_clear(pv: *mut u8) -> u32 {
     if pv.is_null() {
         return E_INVALIDARG;
     }
-    // SAFETY: `PROPVARIANT` Win64 berukuran 24 byte.
-    unsafe { core::ptr::write_bytes(pv, 0, 24) };
+    // SAFETY: `PROPVARIANT` Win64 berukuran 24 byte; bebaskan payload `VT_LPWSTR` (31) atau `VT_BLOB` (65).
+    unsafe {
+        let vt = pv.cast::<u16>().read_unaligned();
+        if vt == 31 {
+            let addr = pv.add(8).cast::<u64>().read_unaligned();
+            if let Ok(u) = usize::try_from(addr)
+                && u != 0
+            {
+                co_free(core::ptr::with_exposed_provenance_mut::<u8>(u));
+            }
+        } else if vt == 65 {
+            let addr = pv.add(16).cast::<u64>().read_unaligned();
+            if let Ok(u) = usize::try_from(addr)
+                && u != 0
+            {
+                co_free(core::ptr::with_exposed_provenance_mut::<u8>(u));
+            }
+        }
+        core::ptr::write_bytes(pv, 0, 24);
+    }
     S_OK
 }
 extern "win64" fn ole_prop_variant_copy(dst: *mut u8, src: *const u8) -> u32 {
@@ -1191,5 +1757,97 @@ mod tests {
         assert_eq!(oa_stub_185(), 0);
         assert_eq!(oa_stub_277(), u64::from(E_NOTIMPL));
         assert_eq!(oa_stub_411(), 0);
+    }
+
+    #[test]
+    fn ole_com_device_collection_property_store_endpoint_audioclient3_and_event_pacing() {
+        let mut enum_raw: *mut u8 = core::ptr::null_mut();
+        assert_eq!(
+            ole_co_create_instance(
+                &CLSID_MMDEVICE_ENUMERATOR,
+                core::ptr::null_mut(),
+                1,
+                &IID_IMMDEVICE_ENUMERATOR,
+                &mut enum_raw,
+            ),
+            S_OK
+        );
+        let enumerator = enum_raw.cast::<MmDeviceEnumeratorObj>();
+        // SAFETY: Vtable COM statis valid.
+        unsafe {
+            // 1. EnumAudioEndpoints(eRender=0) -> 1 device; eCapture=1 -> 0 devices.
+            let mut coll_raw: *mut u8 = core::ptr::null_mut();
+            assert_eq!(
+                ((*(*enumerator).vtbl).enum_audio_endpoints)(enumerator, 0, 1, &mut coll_raw),
+                S_OK
+            );
+            let coll = coll_raw.cast::<MmDeviceCollectionObj>();
+            let mut cnt = 99u32;
+            assert_eq!(((*(*coll).vtbl).get_count)(coll, &mut cnt), S_OK);
+            assert_eq!(cnt, 1);
+            let mut dev: *mut MmDeviceObj = core::ptr::null_mut();
+            assert_eq!(((*(*coll).vtbl).item)(coll, 0, &mut dev), S_OK);
+            assert!(!dev.is_null());
+            let mut bogus_dev: *mut MmDeviceObj = core::ptr::null_mut();
+            assert_eq!(((*(*coll).vtbl).item)(coll, 1, &mut bogus_dev), E_INVALIDARG);
+            assert_eq!(((*(*coll).vtbl).release)(coll), 0);
+
+            let mut cap_coll_raw: *mut u8 = core::ptr::null_mut();
+            assert_eq!(
+                ((*(*enumerator).vtbl).enum_audio_endpoints)(enumerator, 1, 1, &mut cap_coll_raw),
+                S_OK
+            );
+            let cap_coll = cap_coll_raw.cast::<MmDeviceCollectionObj>();
+            assert_eq!(((*(*cap_coll).vtbl).get_count)(cap_coll, &mut cnt), S_OK);
+            assert_eq!(cnt, 0);
+            assert_eq!(((*(*cap_coll).vtbl).release)(cap_coll), 0);
+
+            // 2. IMMEndpoint via QueryInterface -> eRender (0).
+            let mut ep_raw: *mut u8 = core::ptr::null_mut();
+            assert_eq!(((*(*dev).vtbl).query_interface)(dev, &IID_IMMENDPOINT, &mut ep_raw), S_OK);
+            let ep = ep_raw.cast::<MmEndpointObj>();
+            let mut flow = 99u32;
+            assert_eq!(((*(*ep).vtbl).get_data_flow)(ep, &mut flow), S_OK);
+            assert_eq!(flow, 0);
+            assert_eq!(((*(*ep).vtbl).release)(ep), 0);
+
+            // 3. IPropertyStore -> PKEY_Device_FriendlyName (VT_LPWSTR=31) & PKEY_AudioEngine_DeviceFormat (VT_BLOB=65).
+            let mut ps_raw: *mut u8 = core::ptr::null_mut();
+            assert_eq!(((*(*dev).vtbl).open_property_store)(dev, 0, &mut ps_raw), S_OK);
+            let ps = ps_raw.cast::<PropertyStoreObj>();
+            let mut pv_name = [0u8; 24];
+            assert_eq!(
+                ((*(*ps).vtbl).get_value)(ps, &PKEY_DEVICE_FRIENDLY_NAME, pv_name.as_mut_ptr()),
+                S_OK
+            );
+            assert_eq!(u16::from_le_bytes([pv_name[0], pv_name[1]]), 31);
+            assert_eq!(ole_prop_variant_clear(pv_name.as_mut_ptr()), S_OK);
+
+            let mut pv_fmt = [0u8; 24];
+            assert_eq!(
+                ((*(*ps).vtbl).get_value)(ps, &PKEY_AUDIO_ENGINE_DEVICE_FORMAT, pv_fmt.as_mut_ptr()),
+                S_OK
+            );
+            assert_eq!(u16::from_le_bytes([pv_fmt[0], pv_fmt[1]]), 65);
+            assert_eq!(u32::from_le_bytes([pv_fmt[8], pv_fmt[9], pv_fmt[10], pv_fmt[11]]), 40);
+            assert_eq!(ole_prop_variant_clear(pv_fmt.as_mut_ptr()), S_OK);
+            assert_eq!(((*(*ps).vtbl).release)(ps), 0);
+
+            // 4. IAudioClient3 via Activate + SetEventHandle + Start/Stop/Release joins pacing thread cleanly.
+            let mut client_raw: *mut u8 = core::ptr::null_mut();
+            assert_eq!(
+                ((*(*dev).vtbl).activate)(dev, &IID_IAUDIO_CLIENT3, 1, core::ptr::null(), &mut client_raw),
+                S_OK
+            );
+            let client = client_raw.cast::<AudioClientObj>();
+            assert_eq!(((*(*client).vtbl).set_event_handle)(client, 0x1234), S_OK);
+            assert_eq!(((*(*client).vtbl).start)(client), S_OK);
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            assert_eq!(((*(*client).vtbl).stop)(client), S_OK);
+            assert_eq!(((*(*client).vtbl).release)(client), 0);
+
+            assert_eq!(((*(*dev).vtbl).release)(dev), 0);
+            assert_eq!(((*(*enumerator).vtbl).release)(enumerator), 0);
+        }
     }
 }

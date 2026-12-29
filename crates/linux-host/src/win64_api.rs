@@ -1952,6 +1952,17 @@ pub(crate) fn resolve_waitable_ntsync(state: &RuntimeState, handle: Handle) -> O
     }
 }
 
+/// signal_win32_event - Men-signal handle event Win32 `/dev/ntsync` dari crate runner grafis.
+///
+/// # Parameters
+/// - `handle`: Handle event Win32 aktif.
+///
+/// # Returns
+/// `1` bila event berhasil di-signal, `0` selain itu.
+pub fn signal_win32_event(handle: u64) -> i32 {
+    win64_set_event(handle)
+}
+
 pub(crate) extern "win64" fn win64_set_event(handle: u64) -> i32 {
     let Some(object_id) = with_runtime(|state| match state.handles.get(Handle(handle)) {
         Some(HandleEntry::NtSyncEvent(id)) => Some(id),

@@ -35,6 +35,131 @@ const SWP_NOSIZE: u32 = 0x0001;
 const SWP_NOMOVE: u32 = 0x0002;
 const ERROR_SUCCESS: u32 = 0;
 const RID_INPUT: u32 = 0x1000_0003;
+const HWND_MESSAGE: u64 = 0xFFFF_FFFF_FFFF_FFFD;
+const WS_VISIBLE: u32 = 0x1000_0000;
+const WM_CREATE: u32 = 0x0001;
+const WM_SIZE: u32 = 0x0005;
+const WM_ACTIVATE: u32 = 0x0006;
+const WM_SETFOCUS: u32 = 0x0007;
+const WM_SHOWWINDOW: u32 = 0x0018;
+const WM_ACTIVATEAPP: u32 = 0x001C;
+const MONITORINFOEXW_SIZE: u32 = 104;
+const MONITORINFOEXA_SIZE: u32 = 72;
+const DISPLAY_DEVICE_ACTIVE: u32 = 0x0000_0001;
+const DISPLAY_DEVICE_PRIMARY_DEVICE: u32 = 0x0000_0004;
+
+/// CreateStructWLayout - Layout ABI `CREATESTRUCTW` Windows x64 (80 byte fixed-width).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct CreateStructWLayout {
+    lp_create_params: u64,
+    h_instance: u64,
+    h_menu: u64,
+    hwnd_parent: u64,
+    cy: i32,
+    cx: i32,
+    y: i32,
+    x: i32,
+    style: i32,
+    padding0: u32,
+    lpsz_name: u64,
+    lpsz_class: u64,
+    dw_ex_style: u32,
+    padding1: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<CreateStructWLayout>() == 80);
+const _: () = assert!(core::mem::offset_of!(CreateStructWLayout, style) == 48);
+const _: () = assert!(core::mem::offset_of!(CreateStructWLayout, dw_ex_style) == 72);
+
+/// WindowPlacementLayout - Layout ABI `WINDOWPLACEMENT` Windows x64 (44 byte fixed-width).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WindowPlacementLayout {
+    /// Ukuran struktur (`44`).
+    pub length: u32,
+    /// Flag penempatan jendela.
+    pub flags: u32,
+    /// Status tampilan (`SW_SHOWNORMAL = 1`).
+    pub show_cmd: u32,
+    /// Posisi saat diminimalkan.
+    pub pt_min_position: PointLayout,
+    /// Posisi saat dimaksimalkan.
+    pub pt_max_position: PointLayout,
+    /// Persegi panjang normal jendela.
+    pub rc_normal_position: RectLayout,
+}
+
+const _: () = assert!(core::mem::size_of::<WindowPlacementLayout>() == 44);
+const _: () = assert!(core::mem::offset_of!(WindowPlacementLayout, rc_normal_position) == 28);
+
+/// DisplayDeviceALayout - Layout ABI `DISPLAY_DEVICEA` Windows x64 (424 byte fixed-width).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DisplayDeviceALayout {
+    /// Ukuran struktur (`424`).
+    pub cb: u32,
+    /// Nama perangkat (`\\.\DISPLAY1`).
+    pub device_name: [u8; 32],
+    /// Deskripsi perangkat.
+    pub device_string: [u8; 128],
+    /// Bitflag `DISPLAY_DEVICE_*`.
+    pub state_flags: u32,
+    /// ID perangkat.
+    pub device_id: [u8; 128],
+    /// Kunci registri perangkat.
+    pub device_key: [u8; 128],
+}
+
+impl Default for DisplayDeviceALayout {
+    fn default() -> Self {
+        Self {
+            cb: 424,
+            device_name: [0; 32],
+            device_string: [0; 128],
+            state_flags: 0,
+            device_id: [0; 128],
+            device_key: [0; 128],
+        }
+    }
+}
+
+const _: () = assert!(core::mem::size_of::<DisplayDeviceALayout>() == 424);
+const _: () = assert!(core::mem::offset_of!(DisplayDeviceALayout, state_flags) == 164);
+
+/// DisplayDeviceWLayout - Layout ABI `DISPLAY_DEVICEW` Windows x64 (840 byte fixed-width).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DisplayDeviceWLayout {
+    /// Ukuran struktur (`840`).
+    pub cb: u32,
+    /// Nama perangkat UTF-16LE (`\\.\DISPLAY1`).
+    pub device_name: [u16; 32],
+    /// Deskripsi perangkat UTF-16LE.
+    pub device_string: [u16; 128],
+    /// Bitflag `DISPLAY_DEVICE_*`.
+    pub state_flags: u32,
+    /// ID perangkat UTF-16LE.
+    pub device_id: [u16; 128],
+    /// Kunci registri perangkat UTF-16LE.
+    pub device_key: [u16; 128],
+}
+
+impl Default for DisplayDeviceWLayout {
+    fn default() -> Self {
+        Self {
+            cb: 840,
+            device_name: [0; 32],
+            device_string: [0; 128],
+            state_flags: 0,
+            device_id: [0; 128],
+            device_key: [0; 128],
+        }
+    }
+}
+
+const _: () = assert!(core::mem::size_of::<DisplayDeviceWLayout>() == 840);
+const _: () = assert!(core::mem::offset_of!(DisplayDeviceWLayout, state_flags) == 324);
 
 /// RawInputDeviceLayout - Layout ABI `RAWINPUTDEVICE` Windows x64 (16 byte).
 #[repr(C)]
@@ -396,10 +521,10 @@ extern "win64" fn user32_create_window_ex_w(
     y: i32,
     width: i32,
     height: i32,
-    _parent: u64,
-    _menu: u64,
+    parent: u64,
+    menu: u64,
     instance: u64,
-    _param: *mut u8,
+    param: *mut u8,
 ) -> u64 {
     let class_name = {
         let guard = state_lock().lock().unwrap_or_else(|e| e.into_inner());
@@ -419,33 +544,35 @@ extern "win64" fn user32_create_window_ex_w(
     }
     let title = read_wide_cstr(window_name_ptr, 128);
     let title_utf8 = wide_to_utf8_string(&title);
+    let is_message_only = parent == HWND_MESSAGE;
+    let is_tiny_hidden =
+        (style & WS_VISIBLE) == 0 && width > 0 && height > 0 && width <= 1 && height <= 1;
+    let skip_wayland = is_message_only || is_tiny_hidden;
     let w = if width > 0 { width } else { 1280 };
     let h = if height > 0 { height } else { 720 };
     let left = if x == i32::MIN { 0 } else { x };
     let top = if y == i32::MIN { 0 } else { y };
 
-    let hwnd_opt = {
+    let created_info = {
         let mut guard = state_lock().lock().unwrap_or_else(|e| e.into_inner());
-        if guard.registry.find_class(&class_name).is_none() {
-            None
-        } else {
-            let wl_result = ensure_wayland(&mut guard).and_then(|conn| conn.create_window(&title_utf8, w, h));
-            match wl_result {
-                Ok(wl_win) => {
-                    let native_id = NEXT_NATIVE_ID.fetch_add(1, Ordering::Relaxed);
-                    let win_rect = RectLayout {
-                        left,
-                        top,
-                        right: left.saturating_add(w),
-                        bottom: top.saturating_add(h),
-                    };
-                    let client_rect = RectLayout {
-                        left: 0,
-                        top: 0,
-                        right: w,
-                        bottom: h,
-                    };
-                    let created = guard.registry.create_window(
+        if let Some(cls) = guard.registry.find_class(&class_name) {
+            let wnd_proc = cls.window_proc;
+            let win_rect = RectLayout {
+                left,
+                top,
+                right: left.saturating_add(w),
+                bottom: top.saturating_add(h),
+            };
+            let client_rect = RectLayout {
+                left: 0,
+                top: 0,
+                right: w,
+                bottom: h,
+            };
+            if skip_wayland {
+                guard
+                    .registry
+                    .create_window(
                         &class_name,
                         &title,
                         style,
@@ -453,33 +580,100 @@ extern "win64" fn user32_create_window_ex_w(
                         win_rect,
                         client_rect,
                         instance,
-                        native_id,
-                    );
-                    if let Some(hwnd) = created {
-                        guard.windows.push((native_id, wl_win));
-                        Some(hwnd.0)
-                    } else {
-                        if let Some(conn) = guard.wayland.as_mut() {
-                            let _ = conn.dispatch_pending();
-                            conn.destroy_window(wl_win);
+                        0,
+                    )
+                    .map(|hwnd| (hwnd.0, wnd_proc))
+            } else {
+                let wl_result = ensure_wayland(&mut guard)
+                    .and_then(|conn| conn.create_window(&title_utf8, w, h));
+                match wl_result {
+                    Ok(wl_win) => {
+                        let native_id = NEXT_NATIVE_ID.fetch_add(1, Ordering::Relaxed);
+                        let created = guard.registry.create_window(
+                            &class_name,
+                            &title,
+                            style,
+                            ex_style,
+                            win_rect,
+                            client_rect,
+                            instance,
+                            native_id,
+                        );
+                        if let Some(hwnd) = created {
+                            guard.windows.push((native_id, wl_win));
+                            guard.active_hwnd = hwnd.0;
+                            guard.focus_hwnd = hwnd.0;
+                            Some((hwnd.0, wnd_proc))
+                        } else {
+                            if let Some(conn) = guard.wayland.as_mut() {
+                                let _ = conn.dispatch_pending();
+                                conn.destroy_window(wl_win);
+                            }
+                            None
                         }
+                    }
+                    Err(err) => {
+                        eprintln!("user32: failed to create Wayland window: {err}");
                         None
                     }
                 }
-                Err(err) => {
-                    eprintln!("user32: failed to create Wayland window: {err}");
-                    None
-                }
             }
+        } else {
+            None
         }
     };
 
-    let hwnd = hwnd_opt.unwrap_or(0);
-    if hwnd != 0 {
+    let Some((hwnd, wnd_proc)) = created_info else {
+        linux_host::trace_named_call("user32.dll", "CreateWindowExW", 0);
+        return 0;
+    };
+    if !skip_wayland {
         pump_wayland_events();
+    }
+    if wnd_proc != 0 {
+        let cs = CreateStructWLayout {
+            lp_create_params: u64::try_from(param.addr()).unwrap_or(0),
+            h_instance: instance,
+            h_menu: menu,
+            hwnd_parent: parent,
+            cy: h,
+            cx: w,
+            y: top,
+            x: left,
+            style: i32::from_ne_bytes(style.to_ne_bytes()),
+            padding0: 0,
+            lpsz_name: u64::try_from(window_name_ptr.addr()).unwrap_or(0),
+            lpsz_class: u64::try_from(class_name_ptr.addr()).unwrap_or(0),
+            dw_ex_style: ex_style,
+            padding1: 0,
+        };
+        let cs_lp = i64::from_ne_bytes(
+            u64::try_from(core::ptr::from_ref(&cs).addr())
+                .unwrap_or(0)
+                .to_ne_bytes(),
+        );
+        let _ = call_wndproc_unlocked(wnd_proc, hwnd, WM_CREATE, 0, cs_lp);
+        if !skip_wayland && (style & WS_VISIBLE) != 0 {
+            deliver_window_activation_messages(wnd_proc, hwnd, w, h);
+        }
     }
     linux_host::trace_named_call("user32.dll", "CreateWindowExW", hwnd);
     hwnd
+}
+
+fn deliver_window_activation_messages(wnd_proc: u64, hwnd: u64, w: i32, h: i32) {
+    if wnd_proc == 0 {
+        return;
+    }
+    let size_lp = i64::from(
+        ((u32::from_ne_bytes(h.max(0).to_ne_bytes()) & 0xFFFF) << 16)
+            | (u32::from_ne_bytes(w.max(0).to_ne_bytes()) & 0xFFFF),
+    );
+    let _ = call_wndproc_unlocked(wnd_proc, hwnd, WM_SHOWWINDOW, 1, 0);
+    let _ = call_wndproc_unlocked(wnd_proc, hwnd, WM_SIZE, 0, size_lp);
+    let _ = call_wndproc_unlocked(wnd_proc, hwnd, WM_ACTIVATEAPP, 1, 0);
+    let _ = call_wndproc_unlocked(wnd_proc, hwnd, WM_ACTIVATE, 1, 0);
+    let _ = call_wndproc_unlocked(wnd_proc, hwnd, WM_SETFOCUS, 0, 0);
 }
 
 extern "win64" fn user32_def_window_proc_w(
@@ -629,7 +823,14 @@ extern "win64" fn user32_get_display_config_buffer_sizes(
 
 extern "win64" fn user32_get_foreground_window() -> u64 {
     let guard = state_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let hwnd = guard.registry.foreground_window().map_or(0, |h| h.0);
+    let hwnd = if guard.active_hwnd != 0 && guard.registry.is_window(WindowHandle(guard.active_hwnd))
+    {
+        guard.active_hwnd
+    } else if guard.focus_hwnd != 0 && guard.registry.is_window(WindowHandle(guard.focus_hwnd)) {
+        guard.focus_hwnd
+    } else {
+        guard.registry.foreground_window().map_or(0, |h| h.0)
+    };
     linux_host::trace_named_call("user32.dll", "GetForegroundWindow", hwnd);
     hwnd
 }
@@ -660,12 +861,21 @@ extern "win64" fn user32_get_monitor_info_w(
         right: w,
         bottom: h,
     };
-    // SAFETY: Pemanggil menjamin `info_out` non-null dan writable minimal 40 byte.
+    // SAFETY: Pemanggil menjamin `info_out` non-null dan writable minimal `cb_size >= 40` byte.
     unsafe {
+        let cb_size = (*info_out).cb_size;
         let info = &mut *info_out;
         info.rc_monitor = rect;
         info.rc_work = rect;
         info.dw_flags = MONITORINFOF_PRIMARY;
+        if cb_size >= MONITORINFOEXW_SIZE {
+            // `MONITORINFOEXW.szDevice[32]` berada tepat di byte offset 40 (`\\.\DISPLAY1\0`).
+            let sz_device = info_out.cast::<u8>().add(40).cast::<u16>();
+            core::ptr::write_bytes(sz_device, 0, 32);
+            for (idx, unit) in r"\\.\DISPLAY1".encode_utf16().enumerate() {
+                sz_device.add(idx).write_unaligned(unit);
+            }
+        }
     }
     linux_host::trace_named_call("user32.dll", "GetMonitorInfoW", 1);
     1
@@ -1621,7 +1831,31 @@ extern "win64" fn user32_pt_in_rect(rect: *const RectLayout, pt: PointLayout) ->
     let r = unsafe { *rect };
     i32::from(pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom)
 }
-extern "win64" fn user32_show_window(_hwnd: u64, _cmd: i32) -> i32 {
+extern "win64" fn user32_show_window(hwnd: u64, cmd: i32) -> i32 {
+    let info = {
+        let mut g = state_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let rec_info = g.registry.get(WindowHandle(hwnd)).map(|r| {
+            (
+                r.window_proc,
+                r.client_rect.right.saturating_sub(r.client_rect.left),
+                r.client_rect.bottom.saturating_sub(r.client_rect.top),
+            )
+        });
+        if rec_info.is_some() && cmd != 0 {
+            g.active_hwnd = hwnd;
+            g.focus_hwnd = hwnd;
+        }
+        rec_info
+    };
+    if let Some((wnd_proc, w, h)) = info
+        && wnd_proc != 0
+    {
+        if cmd != 0 {
+            deliver_window_activation_messages(wnd_proc, hwnd, w, h);
+        } else {
+            let _ = call_wndproc_unlocked(wnd_proc, hwnd, WM_SHOWWINDOW, 0, 0);
+        }
+    }
     1
 }
 extern "win64" fn user32_update_window(_hwnd: u64) -> i32 {
@@ -1695,21 +1929,155 @@ extern "win64" fn user32_monitor_from_window(_hwnd: u64, _flags: u32) -> u64 {
 extern "win64" fn user32_monitor_from_rect(_rect: *const RectLayout, _flags: u32) -> u64 {
     PRIMARY_MONITOR_HANDLE
 }
-extern "win64" fn user32_get_monitor_info_a(_monitor: u64, info: *mut MonitorInfoLayout) -> i32 {
-    if info.is_null() {
+extern "win64" fn user32_get_monitor_info_a(monitor: u64, info: *mut MonitorInfoLayout) -> i32 {
+    if info.is_null() || monitor == 0 {
         return 0;
     }
+    let (w, h) = {
+        let guard = state_lock().lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .wayland
+            .as_ref()
+            .map_or((1920, 1080), WaylandConnection::output_dimensions)
+    };
     let rect = RectLayout {
         left: 0,
         top: 0,
-        right: 1920,
-        bottom: 1080,
+        right: w,
+        bottom: h,
     };
-    // SAFETY: `info` writable 40 byte.
+    // SAFETY: `info` writable minimal `cb_size >= 40` byte.
     unsafe {
+        let cb_size = (*info).cb_size;
         (*info).rc_monitor = rect;
         (*info).rc_work = rect;
         (*info).dw_flags = MONITORINFOF_PRIMARY;
+        if cb_size >= MONITORINFOEXA_SIZE {
+            // `MONITORINFOEXA.szDevice[32]` berada di byte offset 40 (`\\.\DISPLAY1\0`).
+            let sz_device = info.cast::<u8>().add(40);
+            core::ptr::write_bytes(sz_device, 0, 32);
+            let name = b"\\\\.\\DISPLAY1\0";
+            core::ptr::copy_nonoverlapping(name.as_ptr(), sz_device, name.len());
+        }
+    }
+    1
+}
+
+/// user32_enum_display_devices_a - Handler Win64 `user32.dll!EnumDisplayDevicesA`.
+pub(crate) extern "win64" fn user32_enum_display_devices_a(
+    device_name: *const u8,
+    dev_num: u32,
+    display_device: *mut DisplayDeviceALayout,
+    _flags: u32,
+) -> i32 {
+    if dev_num != 0 || display_device.is_null() {
+        return 0;
+    }
+    let (name, desc, flags): (&[u8], &[u8], u32) = if device_name.is_null() {
+        (
+            b"\\\\.\\DISPLAY1",
+            b"Wayland Display Adapter",
+            DISPLAY_DEVICE_ACTIVE | DISPLAY_DEVICE_PRIMARY_DEVICE,
+        )
+    } else {
+        (
+            b"\\\\.\\DISPLAY1\\Monitor0",
+            b"Generic PnP Monitor",
+            DISPLAY_DEVICE_ACTIVE,
+        )
+    };
+    // SAFETY: `display_device` diverifikasi non-null dan menunjuk `DISPLAY_DEVICEA` 424 byte.
+    unsafe {
+        let cb = (*display_device).cb;
+        let mut out = DisplayDeviceALayout {
+            cb: if cb != 0 { cb } else { 424 },
+            state_flags: flags,
+            ..DisplayDeviceALayout::default()
+        };
+        let nlen = name.len().min(out.device_name.len().saturating_sub(1));
+        out.device_name[..nlen].copy_from_slice(&name[..nlen]);
+        let dlen = desc.len().min(out.device_string.len().saturating_sub(1));
+        out.device_string[..dlen].copy_from_slice(&desc[..dlen]);
+        display_device.write_unaligned(out);
+    }
+    1
+}
+
+/// user32_enum_display_devices_w - Handler Win64 `user32.dll!EnumDisplayDevicesW`.
+pub(crate) extern "win64" fn user32_enum_display_devices_w(
+    device_name: *const u16,
+    dev_num: u32,
+    display_device: *mut DisplayDeviceWLayout,
+    _flags: u32,
+) -> i32 {
+    if dev_num != 0 || display_device.is_null() {
+        return 0;
+    }
+    let (name, desc, flags): (&str, &str, u32) = if device_name.is_null() {
+        (
+            r"\\.\DISPLAY1",
+            "Wayland Display Adapter",
+            DISPLAY_DEVICE_ACTIVE | DISPLAY_DEVICE_PRIMARY_DEVICE,
+        )
+    } else {
+        (
+            r"\\.\DISPLAY1\Monitor0",
+            "Generic PnP Monitor",
+            DISPLAY_DEVICE_ACTIVE,
+        )
+    };
+    // SAFETY: `display_device` diverifikasi non-null dan menunjuk `DISPLAY_DEVICEW` 840 byte.
+    unsafe {
+        let cb = (*display_device).cb;
+        let mut out = DisplayDeviceWLayout {
+            cb: if cb != 0 { cb } else { 840 },
+            state_flags: flags,
+            ..DisplayDeviceWLayout::default()
+        };
+        for (idx, u) in name
+            .encode_utf16()
+            .take(out.device_name.len().saturating_sub(1))
+            .enumerate()
+        {
+            out.device_name[idx] = u;
+        }
+        for (idx, u) in desc
+            .encode_utf16()
+            .take(out.device_string.len().saturating_sub(1))
+            .enumerate()
+        {
+            out.device_string[idx] = u;
+        }
+        display_device.write_unaligned(out);
+    }
+    1
+}
+
+/// user32_get_window_placement - Handler Win64 `user32.dll!GetWindowPlacement`.
+pub(crate) extern "win64" fn user32_get_window_placement(
+    hwnd: u64,
+    placement_out: *mut WindowPlacementLayout,
+) -> i32 {
+    if placement_out.is_null() || hwnd == 0 {
+        return 0;
+    }
+    let rect_opt = {
+        let guard = state_lock().lock().unwrap_or_else(|e| e.into_inner());
+        guard.registry.get(WindowHandle(hwnd)).map(|r| r.window_rect)
+    };
+    let Some(rect) = rect_opt else {
+        return 0;
+    };
+    // SAFETY: `placement_out` diverifikasi non-null dan writable 44 byte.
+    unsafe {
+        placement_out.write_unaligned(WindowPlacementLayout {
+            length: u32::try_from(core::mem::size_of::<WindowPlacementLayout>()).unwrap_or(44),
+            flags: 0,
+            show_cmd: 1, // SW_SHOWNORMAL
+            pt_min_position: PointLayout { x: -1, y: -1 },
+            pt_max_position: PointLayout { x: -1, y: -1 },
+            rc_normal_position: rect,
+        });
     }
     1
 }
@@ -1981,7 +2349,6 @@ define_traced_stub!(u32_stub_create_icon, "user32.dll", "CreateIconIndirect", St
 define_traced_stub!(u32_stub_dialog_box, "user32.dll", "DialogBoxParamW", StubReturnKind::Zero);
 define_traced_stub!(u32_stub_empty_cb, "user32.dll", "EmptyClipboard", StubReturnKind::One);
 define_traced_stub!(u32_stub_end_dialog, "user32.dll", "EndDialog", StubReturnKind::One);
-define_traced_stub!(u32_stub_enum_dev_a, "user32.dll", "EnumDisplayDevicesA", StubReturnKind::Zero);
 define_traced_stub!(u32_stub_get_cb_data, "user32.dll", "GetClipboardData", StubReturnKind::Zero);
 define_traced_stub!(u32_stub_get_key_name, "user32.dll", "GetKeyNameTextW", StubReturnKind::Zero);
 define_traced_stub!(u32_stub_get_user_obj_a, "user32.dll", "GetUserObjectInformationA", StubReturnKind::Zero);
@@ -2232,11 +2599,12 @@ fn resolve_user32_wave3b(name: &str) -> Option<usize> {
         "DialogBoxParamW" => (u32_stub_dialog_box as *const ()).addr(),
         "DispatchMessageA" | "DispatchMessageW" => (user32_dispatch_message_w as *const ()).addr(),
         "DragDetect" | "EnumChildWindows" | "EnumWindows" | "FindWindowA" | "GetClassNameW"
-        | "GetWindowPlacement" | "LoadCursorA" | "LoadIconA" | "LoadIconW" | "MapVirtualKeyA"
+        | "LoadCursorA" | "LoadIconA" | "LoadIconW" | "MapVirtualKeyA"
         | "SetCursor" => (user32_ret_zero as *const ()).addr(),
         "EmptyClipboard" => (u32_stub_empty_cb as *const ()).addr(),
         "EndDialog" => (u32_stub_end_dialog as *const ()).addr(),
-        "EnumDisplayDevicesA" => (u32_stub_enum_dev_a as *const ()).addr(),
+        "EnumDisplayDevicesA" => (user32_enum_display_devices_a as *const ()).addr(),
+        "GetWindowPlacement" => (user32_get_window_placement as *const ()).addr(),
         "GetActiveWindow" => (user32_get_active_window as *const ()).addr(),
         "GetAsyncKeyState" => (user32_get_async_key_state as *const ()).addr(),
         "GetCaretBlinkTime" => (user32_get_caret_blink_time as *const ()).addr(),
@@ -2853,5 +3221,140 @@ mod tests {
         );
         assert_eq!(user32_enum_display_settings_w(core::ptr::null(), 1, &mut dm), 0);
         assert_eq!(user32_enum_display_settings_w(core::ptr::null(), 2, &mut dm), 0);
+    }
+
+    #[test]
+    fn user32_display_devices_monitor_info_ex_window_placement_and_message_only_isolation() {
+        // 1. GetMonitorInfoW (MONITORINFOEXW, cbSize=104) dan GetMonitorInfoA (MONITORINFOEXA, cbSize=72) menulis `\\.\DISPLAY1`.
+        let mut miw = [0u8; 104];
+        miw[0..4].copy_from_slice(&104u32.to_le_bytes());
+        assert_eq!(
+            user32_get_monitor_info_w(PRIMARY_MONITOR_HANDLE, miw.as_mut_ptr().cast::<MonitorInfoLayout>()),
+            1
+        );
+        let dev_w: Vec<u16> = miw[40..66]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
+            .take_while(|&u| u != 0)
+            .collect();
+        assert_eq!(String::from_utf16_lossy(&dev_w), r"\\.\DISPLAY1");
+
+        let mut mia = [0u8; 72];
+        mia[0..4].copy_from_slice(&72u32.to_le_bytes());
+        assert_eq!(
+            user32_get_monitor_info_a(PRIMARY_MONITOR_HANDLE, mia.as_mut_ptr().cast::<MonitorInfoLayout>()),
+            1
+        );
+        assert_eq!(&mia[40..53], b"\\\\.\\DISPLAY1\0");
+
+        // 2. EnumDisplayDevicesA & EnumDisplayDevicesW mengembalikan adapter & monitor index 0 dan 0 untuk index > 0.
+        let mut dda = DisplayDeviceALayout {
+            cb: 424,
+            ..Default::default()
+        };
+        assert_eq!(user32_enum_display_devices_a(core::ptr::null(), 0, &mut dda, 0), 1);
+        assert_eq!(&dda.device_name[..13], b"\\\\.\\DISPLAY1\0");
+        assert_eq!(dda.state_flags, 0x0000_0005);
+        assert_eq!(user32_enum_display_devices_a(core::ptr::null(), 1, &mut dda, 0), 0);
+        assert_eq!(
+            user32_enum_display_devices_a(c"\\\\.\\DISPLAY1".as_ptr().cast::<u8>(), 0, &mut dda, 0),
+            1
+        );
+        assert_eq!(&dda.device_name[..22], b"\\\\.\\DISPLAY1\\Monitor0\0");
+
+        let mut ddw = DisplayDeviceWLayout {
+            cb: 840,
+            ..Default::default()
+        };
+        assert_eq!(user32_enum_display_devices_w(core::ptr::null(), 0, &mut ddw, 0), 1);
+        assert_eq!(ddw.state_flags, 0x0000_0005);
+        assert_eq!(user32_enum_display_devices_w(core::ptr::null(), 1, &mut ddw, 0), 0);
+
+        // 3. Message-only window & hidden 1x1 window tidak menimpa GetForegroundWindow, tetap menerima WM_CREATE,
+        //    serta GetWindowPlacement + ShowWindow mengirim WM_SHOWWINDOW/WM_SIZE/WM_ACTIVATEAPP/WM_ACTIVATE/WM_SETFOCUS.
+        static SEEN_MSGS: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+        extern "win64" fn tracking_wndproc(_hwnd: u64, msg: u32, _wp: u64, _lp: i64) -> i64 {
+            SEEN_MSGS.lock().unwrap_or_else(|e| e.into_inner()).push(msg);
+            0
+        }
+        SEEN_MSGS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        let cls_name: Vec<u16> = "M5DispTestCls\0".encode_utf16().collect();
+        let wc = WndClassExWLayout {
+            cb_size: 80,
+            style: 0,
+            wnd_proc: u64::try_from((tracking_wndproc as *const ()).addr()).unwrap_or(0),
+            cls_extra: 0,
+            wnd_extra: 0,
+            instance: 0,
+            icon: 0,
+            cursor: 0,
+            background: 0,
+            menu_name: core::ptr::null(),
+            class_name: cls_name.as_ptr(),
+            icon_sm: 0,
+        };
+        assert_ne!(user32_register_class_ex_w(&wc), 0);
+
+        // Buat hidden 1x1 window: tidak perlu Wayland surface, tetap memanggil WM_CREATE (0x0001).
+        let hidden_hwnd = user32_create_window_ex_w(
+            0,
+            cls_name.as_ptr(),
+            core::ptr::null(),
+            0, // tanpa WS_VISIBLE
+            10,
+            20,
+            1,
+            1,
+            0,
+            0,
+            0,
+            core::ptr::null_mut(),
+        );
+        assert_ne!(hidden_hwnd, 0);
+        assert!(SEEN_MSGS.lock().unwrap_or_else(|e| e.into_inner()).contains(&0x0001));
+
+        // GetWindowPlacement mengisi length=44, show_cmd=1, dan rc_normal_position.
+        let mut wp = WindowPlacementLayout {
+            length: 44,
+            ..Default::default()
+        };
+        assert_eq!(user32_get_window_placement(hidden_hwnd, &mut wp), 1);
+        assert_eq!(wp.show_cmd, 1);
+        assert_eq!(wp.rc_normal_position.left, 10);
+        assert_eq!(wp.rc_normal_position.top, 20);
+        assert_eq!(user32_get_window_placement(0, &mut wp), 0);
+
+        // ShowWindow(SW_SHOW) mengirim WM_SHOWWINDOW(0x18), WM_SIZE(0x05), WM_ACTIVATEAPP(0x1C), WM_ACTIVATE(0x06), WM_SETFOCUS(0x07).
+        SEEN_MSGS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        assert_eq!(user32_show_window(hidden_hwnd, 5), 1);
+        assert_eq!(user32_get_foreground_window(), hidden_hwnd);
+        {
+            let seen = SEEN_MSGS.lock().unwrap_or_else(|e| e.into_inner());
+            for expected in [0x0018u32, 0x0005, 0x001C, 0x0006, 0x0007] {
+                assert!(seen.contains(&expected), "missing msg 0x{expected:04x} in {seen:?}");
+            }
+        }
+
+        // Message-only window (parent = HWND_MESSAGE = -3) tidak boleh mencuri foreground window!
+        let msg_only_hwnd = user32_create_window_ex_w(
+            0,
+            cls_name.as_ptr(),
+            core::ptr::null(),
+            0x1000_0000,
+            0,
+            0,
+            64,
+            64,
+            0xFFFF_FFFF_FFFF_FFFDu64,
+            0,
+            0,
+            core::ptr::null_mut(),
+        );
+        assert_ne!(msg_only_hwnd, 0);
+        assert_eq!(user32_get_foreground_window(), hidden_hwnd);
+        assert_eq!(user32_destroy_window(msg_only_hwnd), 1);
+        assert_eq!(user32_destroy_window(hidden_hwnd), 1);
     }
 }
