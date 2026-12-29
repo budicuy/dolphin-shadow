@@ -6,6 +6,7 @@ use std::ffi::CString;
 use std::sync::OnceLock;
 
 use crate::ffi::DynamicLibrary;
+use crate::xkb_keymap::{ModifierFlags, XkbKeymapState};
 use crate::wayland_protocol::{
     ScalingInterfaces, UnstablePointerInterfaces, WL_COMPOSITOR_CREATE_SURFACE,
     WL_DISPLAY_GET_REGISTRY, WL_KEYBOARD_RELEASE, WL_MARSHAL_FLAG_DESTROY, WL_POINTER_RELEASE,
@@ -148,11 +149,16 @@ unsafe extern "C" {
 /// WaylandInputEvent - Event input mentah dari `wl_keyboard` / `wl_pointer` versi <= 5.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum WaylandInputEvent {
-    /// Penekanan atau pelepasan tombol keyboard evdev.
+    /// Penekanan atau pelepasan tombol keyboard evdev beserta hasil dekode UTF-32 XKB.
     Key {
         key: u32,
         pressed: bool,
         time_ms: u32,
+        text_utf32: Option<u32>,
+    },
+    /// Perubahan status modifier efektif dari `wl_keyboard.modifiers`.
+    Modifiers {
+        mods: ModifierFlags,
     },
     /// Gerakan pointer absolut dalam koordinat permukaan Wayland.
     PointerMotion {
@@ -339,6 +345,7 @@ struct RegistryGlobals {
     output_height: i32,
     output_scale: i32,
     seat_capabilities: u32,
+    xkb: XkbKeymapState,
     input_events: Vec<WaylandInputEvent>,
     last_motion_time: u32,
 }
@@ -504,13 +511,18 @@ static POINTER_LISTENER: WlPointerListener = WlPointerListener {
 };
 
 unsafe extern "C" fn on_kbd_keymap(
-    _data: *mut c_void,
+    data: *mut c_void,
     _kbd: *mut c_void,
-    _format: u32,
+    format: u32,
     fd: c_int,
-    _size: u32,
+    size: u32,
 ) {
-    if fd >= 0 {
+    if !data.is_null() {
+        // SAFETY: `data` menunjuk `Box<RegistryGlobals>` milik koneksi aktif;
+        // `load_keymap_from_fd` selalu menutup `fd >= 0` pada semua jalur.
+        let globals = unsafe { &mut *data.cast::<RegistryGlobals>() };
+        let _ = globals.xkb.load_keymap_from_fd(format, fd, size);
+    } else if fd >= 0 {
         // SAFETY: Compositor menyerahkan kepemilikan `fd` keymap ke klien untuk ditutup.
         let _ = unsafe { close(fd) };
     }
@@ -546,22 +558,37 @@ unsafe extern "C" fn on_kbd_key(
     if !data.is_null() {
         // SAFETY: `data` menunjuk `Box<RegistryGlobals>` milik koneksi aktif.
         let globals = unsafe { &mut *data.cast::<RegistryGlobals>() };
+        let pressed = state != 0;
+        let text_utf32 = if pressed {
+            globals.xkb.translate_key_utf32(key)
+        } else {
+            None
+        };
         globals.input_events.push(WaylandInputEvent::Key {
             key,
-            pressed: state != 0,
+            pressed,
             time_ms,
+            text_utf32,
         });
     }
 }
 unsafe extern "C" fn on_kbd_modifiers(
-    _data: *mut c_void,
+    data: *mut c_void,
     _kbd: *mut c_void,
     _serial: u32,
-    _depressed: u32,
-    _latched: u32,
-    _locked: u32,
-    _group: u32,
+    depressed: u32,
+    latched: u32,
+    locked: u32,
+    group: u32,
 ) {
+    if !data.is_null() {
+        // SAFETY: `data` menunjuk `Box<RegistryGlobals>` milik koneksi aktif.
+        let globals = unsafe { &mut *data.cast::<RegistryGlobals>() };
+        let mods = globals.xkb.update_modifiers(depressed, latched, locked, group);
+        globals
+            .input_events
+            .push(WaylandInputEvent::Modifiers { mods });
+    }
 }
 unsafe extern "C" fn on_kbd_repeat_info(_data: *mut c_void, _kbd: *mut c_void, _rate: i32, _delay: i32) {}
 
@@ -1240,6 +1267,7 @@ impl WaylandConnection {
             output_height: 1080,
             output_scale: 1,
             seat_capabilities: 0,
+            xkb: XkbKeymapState::new(),
             input_events: Vec::new(),
             last_motion_time: 0,
         });
@@ -2303,5 +2331,92 @@ mod tests {
         assert!(conn.roundtrip().is_ok());
 
         conn.destroy_window(win);
+    }
+
+    #[test]
+    fn wayland_client_keyboard_event_carries_xkb_utf32_and_modifiers() {
+        let lib = match WaylandLibrary::get() {
+            Ok(l) => l,
+            Err(err) => panic!("expected libwayland-client.so.0: {err}"),
+        };
+        let mut globals = Box::new(RegistryGlobals {
+            proxy_marshal_array_flags: lib.proxy_marshal_array_flags,
+            proxy_add_listener: lib.proxy_add_listener,
+            proxy_get_version: lib.proxy_get_version,
+            compositor_iface: lib.compositor_iface,
+            seat_iface: lib.seat_iface,
+            pointer_iface: lib.pointer_iface,
+            keyboard_iface: lib.keyboard_iface,
+            output_iface: lib.output_iface,
+            xdg_wm_base_iface: lib.xdg.wm_base,
+            rel_ptr_mgr_iface: lib.unstable_ptr.relative_pointer_manager,
+            ptr_constraints_iface: lib.unstable_ptr.pointer_constraints,
+            viewporter_iface: lib.scaling.viewporter,
+            fractional_scale_mgr_iface: lib.scaling.fractional_scale_manager,
+            compositor: core::ptr::null_mut(),
+            wm_base: core::ptr::null_mut(),
+            seat: core::ptr::null_mut(),
+            pointer: core::ptr::null_mut(),
+            keyboard: core::ptr::null_mut(),
+            output: core::ptr::null_mut(),
+            relative_pointer_manager: core::ptr::null_mut(),
+            pointer_constraints: core::ptr::null_mut(),
+            viewporter: core::ptr::null_mut(),
+            fractional_scale_manager: core::ptr::null_mut(),
+            relative_pointer: core::ptr::null_mut(),
+            locked_pointer: core::ptr::null_mut(),
+            locked_surface: core::ptr::null_mut(),
+            pointer_locked: false,
+            output_width: 1920,
+            output_height: 1080,
+            output_scale: 1,
+            seat_capabilities: 0,
+            xkb: XkbKeymapState::new(),
+            input_events: Vec::new(),
+            last_motion_time: 0,
+        });
+        let data = core::ptr::from_mut(globals.as_mut()).cast::<c_void>();
+        let bytes = crate::xkb_keymap::tests::MINIMAL_US_KEYMAP.as_bytes();
+        let fd = crate::xkb_keymap::tests::write_pipe_fd(bytes);
+        let len = u32::try_from(bytes.len()).unwrap_or(0);
+        // SAFETY: `data` menunjuk `Box<RegistryGlobals>` lokal yang valid.
+        unsafe {
+            on_kbd_keymap(data, core::ptr::null_mut(), 1, fd, len);
+            on_kbd_modifiers(data, core::ptr::null_mut(), 1, 1, 0, 0, 0);
+            on_kbd_key(data, core::ptr::null_mut(), 2, 100, 3, 1);
+            on_kbd_key(data, core::ptr::null_mut(), 3, 110, 3, 0);
+        }
+        assert_eq!(globals.input_events.len(), 3);
+        match globals.input_events[0] {
+            WaylandInputEvent::Modifiers { mods } => assert!(mods.shift),
+            other => panic!("expected Modifiers event, got {other:?}"),
+        }
+        match globals.input_events[1] {
+            WaylandInputEvent::Key {
+                key,
+                pressed,
+                time_ms,
+                text_utf32,
+            } => {
+                assert_eq!(key, 3);
+                assert!(pressed);
+                assert_eq!(time_ms, 100);
+                assert_eq!(text_utf32, Some(u32::from(b'@')));
+            }
+            other => panic!("expected Key press event, got {other:?}"),
+        }
+        match globals.input_events[2] {
+            WaylandInputEvent::Key {
+                key,
+                pressed,
+                text_utf32,
+                ..
+            } => {
+                assert_eq!(key, 3);
+                assert!(!pressed);
+                assert_eq!(text_utf32, None);
+            }
+            other => panic!("expected Key release event, got {other:?}"),
+        }
     }
 }

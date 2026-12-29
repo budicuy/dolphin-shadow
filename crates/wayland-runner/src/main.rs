@@ -16,6 +16,7 @@ mod wayland_client;
 mod wayland_protocol;
 mod winhttp_api;
 mod xinput_api;
+mod xkb_keymap;
 
 use std::path::Path;
 use std::process::ExitCode;

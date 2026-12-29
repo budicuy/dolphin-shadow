@@ -1545,6 +1545,7 @@ fn apply_wayland_event_to_state(state: &mut User32State, target_hwnd: u64, ev: W
             key,
             pressed,
             time_ms,
+            text_utf32: _,
         } => {
             let (vk, ch_opt) = evdev_to_vk(key);
             if vk != 0 {
@@ -1673,6 +1674,7 @@ fn apply_wayland_event_to_state(state: &mut User32State, target_hwnd: u64, ev: W
                 });
             }
         }
+        WaylandInputEvent::Modifiers { .. } => {}
         WaylandInputEvent::FocusLost => {
             state.key_state = KeyStateTable::new();
             unlock_pointer_state(state);
