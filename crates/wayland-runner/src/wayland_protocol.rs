@@ -32,6 +32,16 @@ pub const WL_SEAT_CAPABILITY_KEYBOARD: u32 = 2;
 pub const WL_SURFACE_DESTROY: u32 = 0;
 /// Opcode `wl_surface.commit`.
 pub const WL_SURFACE_COMMIT: u32 = 6;
+/// Opcode `wl_data_device_manager.get_data_device` (since v1).
+pub const WL_DATA_DEVICE_MGR_GET_DATA_DEVICE: u32 = 1;
+/// Opcode `wl_data_device.release` (since v2).
+pub const WL_DATA_DEVICE_RELEASE: u32 = 2;
+/// Opcode `wl_data_offer.receive` (since v1).
+pub const WL_DATA_OFFER_RECEIVE: u32 = 1;
+/// Opcode `wl_data_offer.destroy` (since v1).
+pub const WL_DATA_OFFER_DESTROY: u32 = 2;
+/// Versi maksimum `wl_data_device_manager` yang di-bind agar kompatibel v1..=v2.
+pub const WL_DATA_DEVICE_MGR_MAX_VERSION: u32 = 2;
 
 // Opcode terverifikasi dari `/usr/share/wayland-protocols/stable/xdg-shell/xdg-shell.xml` (v7).
 /// Opcode `xdg_wm_base.destroy`.
@@ -155,6 +165,8 @@ pub union WlArgument {
     pub s: *const c_char,
     /// Argumen `object` (`struct wl_object*`).
     pub o: *mut c_void,
+    /// Argumen `fd` (`c_int`).
+    pub h: c_int,
 }
 
 const _: () = assert!(core::mem::size_of::<WlArgument>() == 8);
@@ -263,6 +275,38 @@ pub struct WlKeyboardListener {
 }
 
 const _: () = assert!(core::mem::size_of::<WlKeyboardListener>() == 48);
+
+/// WlDataOfferListener - Callback event `wl_data_offer` (3 event = 24 byte, v1..=v3).
+#[repr(C)]
+pub struct WlDataOfferListener {
+    /// Event `[0] offer "s"`.
+    pub offer: unsafe extern "C" fn(*mut c_void, *mut c_void, *const c_char),
+    /// Event `[1] source_actions "3u"`.
+    pub source_actions: unsafe extern "C" fn(*mut c_void, *mut c_void, u32),
+    /// Event `[2] action "3u"`.
+    pub action: unsafe extern "C" fn(*mut c_void, *mut c_void, u32),
+}
+
+const _: () = assert!(core::mem::size_of::<WlDataOfferListener>() == 24);
+
+/// WlDataDeviceListener - Callback event `wl_data_device` (6 event = 48 byte, v1).
+#[repr(C)]
+pub struct WlDataDeviceListener {
+    /// Event `[0] data_offer "n"`.
+    pub data_offer: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void),
+    /// Event `[1] enter "uoff?o"`.
+    pub enter: unsafe extern "C" fn(*mut c_void, *mut c_void, u32, *mut c_void, i32, i32, *mut c_void),
+    /// Event `[2] leave ""`.
+    pub leave: unsafe extern "C" fn(*mut c_void, *mut c_void),
+    /// Event `[3] motion "uff"`.
+    pub motion: unsafe extern "C" fn(*mut c_void, *mut c_void, u32, i32, i32),
+    /// Event `[4] drop ""`.
+    pub drop_ev: unsafe extern "C" fn(*mut c_void, *mut c_void),
+    /// Event `[5] selection "?o"`.
+    pub selection: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void),
+}
+
+const _: () = assert!(core::mem::size_of::<WlDataDeviceListener>() == 48);
 
 /// XdgWmBaseListener - Callback event `xdg_wm_base` (`ping`).
 #[repr(C)]

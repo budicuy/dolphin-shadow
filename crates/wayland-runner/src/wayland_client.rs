@@ -9,21 +9,23 @@ use crate::ffi::DynamicLibrary;
 use crate::xkb_keymap::{ModifierFlags, XkbKeyText, XkbKeymapState};
 use crate::wayland_protocol::{
     ScalingInterfaces, UnstablePointerInterfaces, WL_COMPOSITOR_CREATE_SURFACE,
-    WL_DISPLAY_GET_REGISTRY, WL_KEYBOARD_RELEASE, WL_MARSHAL_FLAG_DESTROY, WL_POINTER_RELEASE,
-    WL_REGISTRY_BIND, WL_SEAT_CAPABILITY_KEYBOARD, WL_SEAT_CAPABILITY_POINTER,
-    WL_SEAT_GET_KEYBOARD, WL_SEAT_GET_POINTER, WL_SEAT_MAX_VERSION, WL_SURFACE_COMMIT,
-    WL_SURFACE_DESTROY, WP_FRACTIONAL_SCALE_DESTROY, WP_FRACTIONAL_SCALE_MGR_DESTROY,
-    WP_FRACTIONAL_SCALE_MGR_GET, WP_VIEWPORT_DESTROY, WP_VIEWPORT_SET_DESTINATION,
-    WP_VIEWPORTER_DESTROY, WP_VIEWPORTER_GET_VIEWPORT, WlArgument, WlArray, WlInterface,
-    WlKeyboardListener, WlOutputListener, WlPointerListener, WlRegistryListener, WlSeatListener,
+    WL_DATA_DEVICE_MGR_GET_DATA_DEVICE, WL_DATA_DEVICE_MGR_MAX_VERSION, WL_DATA_DEVICE_RELEASE,
+    WL_DATA_OFFER_DESTROY, WL_DATA_OFFER_RECEIVE, WL_DISPLAY_GET_REGISTRY, WL_KEYBOARD_RELEASE,
+    WL_MARSHAL_FLAG_DESTROY, WL_POINTER_RELEASE, WL_REGISTRY_BIND, WL_SEAT_CAPABILITY_KEYBOARD,
+    WL_SEAT_CAPABILITY_POINTER, WL_SEAT_GET_KEYBOARD, WL_SEAT_GET_POINTER, WL_SEAT_MAX_VERSION,
+    WL_SURFACE_COMMIT, WL_SURFACE_DESTROY, WP_FRACTIONAL_SCALE_DESTROY,
+    WP_FRACTIONAL_SCALE_MGR_DESTROY, WP_FRACTIONAL_SCALE_MGR_GET, WP_VIEWPORT_DESTROY,
+    WP_VIEWPORT_SET_DESTINATION, WP_VIEWPORTER_DESTROY, WP_VIEWPORTER_GET_VIEWPORT, WlArgument,
+    WlArray, WlDataDeviceListener, WlDataOfferListener, WlInterface, WlKeyboardListener,
+    WlOutputListener, WlPointerListener, WlRegistryListener, WlSeatListener,
     WpFractionalScaleListener, XDG_SHELL_VERSION, XDG_SURFACE_ACK_CONFIGURE, XDG_SURFACE_DESTROY,
     XDG_SURFACE_GET_TOPLEVEL, XDG_SURFACE_SET_WINDOW_GEOMETRY, XDG_TOPLEVEL_DESTROY,
     XDG_TOPLEVEL_SET_APP_ID, XDG_TOPLEVEL_SET_FULLSCREEN, XDG_TOPLEVEL_SET_TITLE,
-    XDG_TOPLEVEL_STATE_FULLSCREEN, XDG_TOPLEVEL_UNSET_FULLSCREEN, XDG_WM_BASE_DESTROY, XDG_WM_BASE_GET_XDG_SURFACE,
-    XDG_WM_BASE_PONG, XdgShellInterfaces, XdgSurfaceListener, XdgToplevelListener,
-    XdgWmBaseListener, ZWP_LOCKED_PTR_DESTROY, ZWP_PTR_CONSTRAINTS_LIFETIME_PERSISTENT,
-    ZWP_PTR_CONSTRAINTS_LOCK_POINTER, ZWP_REL_PTR_DESTROY, ZWP_REL_PTR_MGR_GET_RELATIVE_POINTER,
-    ZwpLockedPointerListener, ZwpRelativePointerListener,
+    XDG_TOPLEVEL_STATE_FULLSCREEN, XDG_TOPLEVEL_UNSET_FULLSCREEN, XDG_WM_BASE_DESTROY,
+    XDG_WM_BASE_GET_XDG_SURFACE, XDG_WM_BASE_PONG, XdgShellInterfaces, XdgSurfaceListener,
+    XdgToplevelListener, XdgWmBaseListener, ZWP_LOCKED_PTR_DESTROY,
+    ZWP_PTR_CONSTRAINTS_LIFETIME_PERSISTENT, ZWP_PTR_CONSTRAINTS_LOCK_POINTER, ZWP_REL_PTR_DESTROY,
+    ZWP_REL_PTR_MGR_GET_RELATIVE_POINTER, ZwpLockedPointerListener, ZwpRelativePointerListener,
 };
 
 /// FractionalScale120 - Faktor skala permukaan Wayland sebagai pembilang atas penyebut tetap 120.
@@ -143,6 +145,8 @@ fn should_be_fullscreen(phys_w: i32, phys_h: i32, out_w: i32, out_h: i32) -> boo
 
 unsafe extern "C" {
     fn close(fd: c_int) -> c_int;
+    fn pipe2(fds: *mut c_int, flags: c_int) -> c_int;
+    fn read(fd: c_int, buf: *mut c_void, count: usize) -> isize;
     fn poll(fds: *mut linux_host::syscall::PollFdLayout, nfds: usize, timeout: c_int) -> c_int;
 }
 
@@ -183,8 +187,12 @@ pub enum WaylandInputEvent {
         dy_unaccel: f64,
         time_ms: u32,
     },
-    /// Fokus keyboard atau pointer meninggalkan permukaan.
+    /// Fokus keyboard meninggalkan permukaan (`wl_keyboard.leave`).
     FocusLost,
+    /// Fokus keyboard kembali memasuki permukaan (`wl_keyboard.enter`).
+    FocusGained,
+    /// Pointer meninggalkan permukaan (`wl_pointer.leave`, tidak mereset tombol keyboard).
+    PointerLeave,
 }
 
 type WlDisplayConnectFn = unsafe extern "C" fn(*const c_char) -> *mut c_void;
@@ -227,6 +235,8 @@ struct WaylandLibrary {
     pointer_iface: *const WlInterface,
     keyboard_iface: *const WlInterface,
     output_iface: *const WlInterface,
+    data_device_mgr_iface: *const WlInterface,
+    data_device_iface: *const WlInterface,
     xdg: XdgShellInterfaces,
     unstable_ptr: UnstablePointerInterfaces,
     scaling: ScalingInterfaces,
@@ -281,6 +291,12 @@ impl WaylandLibrary {
             let pointer_iface = lib.symbol("wl_pointer_interface")?.as_ptr().cast();
             let keyboard_iface = lib.symbol("wl_keyboard_interface")?.as_ptr().cast();
             let output_iface = lib.symbol("wl_output_interface")?.as_ptr().cast();
+            let data_device_mgr_iface = lib
+                .symbol("wl_data_device_manager_interface")
+                .map_or(core::ptr::null(), |s| s.as_ptr().cast());
+            let data_device_iface = lib
+                .symbol("wl_data_device_interface")
+                .map_or(core::ptr::null(), |s| s.as_ptr().cast());
             let xdg = XdgShellInterfaces::init(surface_iface, seat_iface, output_iface);
             let unstable_ptr = UnstablePointerInterfaces::init(surface_iface, pointer_iface);
             let scaling = ScalingInterfaces::init(surface_iface);
@@ -305,12 +321,21 @@ impl WaylandLibrary {
                 pointer_iface,
                 keyboard_iface,
                 output_iface,
+                data_device_mgr_iface,
+                data_device_iface,
                 xdg,
                 unstable_ptr,
                 scaling,
             })
         }
     }
+}
+
+#[derive(Clone, Copy)]
+struct PendingDataOffer {
+    offer: *mut c_void,
+    mime_rank: u8,
+    mime: Option<&'static CStr>,
 }
 
 struct RegistryGlobals {
@@ -322,6 +347,8 @@ struct RegistryGlobals {
     pointer_iface: *const WlInterface,
     keyboard_iface: *const WlInterface,
     output_iface: *const WlInterface,
+    data_device_mgr_iface: *const WlInterface,
+    data_device_iface: *const WlInterface,
     xdg_wm_base_iface: *const WlInterface,
     rel_ptr_mgr_iface: *const WlInterface,
     ptr_constraints_iface: *const WlInterface,
@@ -333,6 +360,12 @@ struct RegistryGlobals {
     pointer: *mut c_void,
     keyboard: *mut c_void,
     output: *mut c_void,
+    data_device_manager: *mut c_void,
+    data_device: *mut c_void,
+    pending_offers: Vec<PendingDataOffer>,
+    selection_offer: *mut c_void,
+    selection_mime: Option<&'static CStr>,
+    selection_dirty: bool,
     relative_pointer_manager: *mut c_void,
     pointer_constraints: *mut c_void,
     viewporter: *mut c_void,
@@ -438,7 +471,7 @@ unsafe extern "C" fn on_ptr_leave(
     if !data.is_null() {
         // SAFETY: `data` menunjuk `Box<RegistryGlobals>` milik koneksi aktif.
         let globals = unsafe { &mut *data.cast::<RegistryGlobals>() };
-        globals.input_events.push(WaylandInputEvent::FocusLost);
+        globals.input_events.push(WaylandInputEvent::PointerLeave);
     }
 }
 unsafe extern "C" fn on_ptr_motion(
@@ -528,12 +561,17 @@ unsafe extern "C" fn on_kbd_keymap(
     }
 }
 unsafe extern "C" fn on_kbd_enter(
-    _data: *mut c_void,
+    data: *mut c_void,
     _kbd: *mut c_void,
     _serial: u32,
     _surf: *mut c_void,
     _keys: *mut c_void,
 ) {
+    if !data.is_null() {
+        // SAFETY: `data` menunjuk `Box<RegistryGlobals>` milik koneksi aktif.
+        let globals = unsafe { &mut *data.cast::<RegistryGlobals>() };
+        globals.input_events.push(WaylandInputEvent::FocusGained);
+    }
 }
 unsafe extern "C" fn on_kbd_leave(
     data: *mut c_void,
@@ -745,6 +783,218 @@ static LOCKED_POINTER_LISTENER: ZwpLockedPointerListener = ZwpLockedPointerListe
     unlocked: on_locked_pointer_unlocked,
 };
 
+fn destroy_data_offer(globals: &RegistryGlobals, offer: *mut c_void) {
+    if offer.is_null() {
+        return;
+    }
+    // SAFETY: `offer` adalah proxy `wl_data_offer` valid milik klien ini.
+    unsafe {
+        let ver = (globals.proxy_get_version)(offer);
+        let _ = (globals.proxy_marshal_array_flags)(
+            offer,
+            WL_DATA_OFFER_DESTROY,
+            core::ptr::null(),
+            ver,
+            WL_MARSHAL_FLAG_DESTROY,
+            core::ptr::null_mut(),
+        );
+    }
+}
+
+unsafe extern "C" fn on_data_offer_mime(
+    data: *mut c_void,
+    offer: *mut c_void,
+    mime_type: *const c_char,
+) {
+    if data.is_null() || offer.is_null() || mime_type.is_null() {
+        return;
+    }
+    // SAFETY: `data` menunjuk `Box<RegistryGlobals>` dan `mime_type` C-string dari `libwayland-client`.
+    let globals = unsafe { &mut *data.cast::<RegistryGlobals>() };
+    // SAFETY: `mime_type` dijamin null-terminated oleh `libwayland-client`.
+    let bytes = unsafe { CStr::from_ptr(mime_type) }.to_bytes();
+    let candidate: Option<(u8, &'static CStr)> = match bytes {
+        b"text/plain;charset=utf-8" => Some((3, c"text/plain;charset=utf-8")),
+        b"UTF8_STRING" => Some((2, c"UTF8_STRING")),
+        b"text/plain" => Some((1, c"text/plain")),
+        _ => None,
+    };
+    let Some((rank, chosen)) = candidate else {
+        return;
+    };
+    if let Some(slot) = globals.pending_offers.iter_mut().find(|p| p.offer == offer)
+        && rank > slot.mime_rank
+    {
+        slot.mime_rank = rank;
+        slot.mime = Some(chosen);
+    }
+}
+
+unsafe extern "C" fn on_data_offer_source_actions(
+    _data: *mut c_void,
+    _offer: *mut c_void,
+    _actions: u32,
+) {
+}
+
+unsafe extern "C" fn on_data_offer_action(
+    _data: *mut c_void,
+    _offer: *mut c_void,
+    _action: u32,
+) {
+}
+
+static DATA_OFFER_LISTENER: WlDataOfferListener = WlDataOfferListener {
+    offer: on_data_offer_mime,
+    source_actions: on_data_offer_source_actions,
+    action: on_data_offer_action,
+};
+
+unsafe extern "C" fn on_data_device_offer(
+    data: *mut c_void,
+    _dev: *mut c_void,
+    offer: *mut c_void,
+) {
+    if data.is_null() || offer.is_null() {
+        return;
+    }
+    // SAFETY: `data` menunjuk `Box<RegistryGlobals>` milik koneksi aktif.
+    let globals = unsafe { &mut *data.cast::<RegistryGlobals>() };
+    // SAFETY: `DATA_OFFER_LISTENER` hidup `'static` dengan ABI v1..=v3.
+    let _ = unsafe {
+        (globals.proxy_add_listener)(
+            offer,
+            core::ptr::from_ref(&DATA_OFFER_LISTENER).cast(),
+            data,
+        )
+    };
+    globals.pending_offers.push(PendingDataOffer {
+        offer,
+        mime_rank: 0,
+        mime: None,
+    });
+}
+
+unsafe extern "C" fn on_data_device_enter(
+    data: *mut c_void,
+    _dev: *mut c_void,
+    _serial: u32,
+    _surface: *mut c_void,
+    _x: i32,
+    _y: i32,
+    offer: *mut c_void,
+) {
+    if data.is_null() || offer.is_null() {
+        return;
+    }
+    // SAFETY: `data` menunjuk `Box<RegistryGlobals>` milik koneksi aktif.
+    let globals = unsafe { &mut *data.cast::<RegistryGlobals>() };
+    if let Some(pos) = globals.pending_offers.iter().position(|p| p.offer == offer) {
+        globals.pending_offers.swap_remove(pos);
+    }
+    if offer != globals.selection_offer {
+        destroy_data_offer(globals, offer);
+    }
+}
+
+unsafe extern "C" fn on_data_device_leave(_data: *mut c_void, _dev: *mut c_void) {}
+unsafe extern "C" fn on_data_device_motion(
+    _data: *mut c_void,
+    _dev: *mut c_void,
+    _time: u32,
+    _x: i32,
+    _y: i32,
+) {
+}
+unsafe extern "C" fn on_data_device_drop(_data: *mut c_void, _dev: *mut c_void) {}
+
+unsafe extern "C" fn on_data_device_selection(
+    data: *mut c_void,
+    _dev: *mut c_void,
+    offer: *mut c_void,
+) {
+    if data.is_null() {
+        return;
+    }
+    // SAFETY: `data` menunjuk `Box<RegistryGlobals>` milik koneksi aktif.
+    let globals = unsafe { &mut *data.cast::<RegistryGlobals>() };
+    if !globals.selection_offer.is_null() && globals.selection_offer != offer {
+        destroy_data_offer(globals, globals.selection_offer);
+    }
+    if offer.is_null() {
+        globals.selection_offer = core::ptr::null_mut();
+        globals.selection_mime = None;
+        globals.selection_dirty = false;
+        return;
+    }
+    let mime = globals
+        .pending_offers
+        .iter()
+        .position(|p| p.offer == offer)
+        .and_then(|pos| globals.pending_offers.swap_remove(pos).mime);
+    globals.selection_offer = offer;
+    globals.selection_mime = mime;
+    globals.selection_dirty = mime.is_some();
+    // Bersihkan offer tertinggal yang tak dipakai agar tidak menumpuk.
+    while globals.pending_offers.len() > 8 {
+        if let Some(old) = globals.pending_offers.first().copied() {
+            globals.pending_offers.remove(0);
+            if old.offer != globals.selection_offer {
+                destroy_data_offer(globals, old.offer);
+            }
+        }
+    }
+}
+
+static DATA_DEVICE_LISTENER: WlDataDeviceListener = WlDataDeviceListener {
+    data_offer: on_data_device_offer,
+    enter: on_data_device_enter,
+    leave: on_data_device_leave,
+    motion: on_data_device_motion,
+    drop_ev: on_data_device_drop,
+    selection: on_data_device_selection,
+};
+
+fn ensure_data_device(globals: &mut RegistryGlobals, data_ptr: *mut c_void) {
+    if !globals.data_device.is_null()
+        || globals.data_device_manager.is_null()
+        || globals.seat.is_null()
+        || globals.data_device_iface.is_null()
+    {
+        return;
+    }
+    let mut args = [
+        WlArgument {
+            o: core::ptr::null_mut(),
+        },
+        WlArgument { o: globals.seat },
+    ];
+    // SAFETY: `wl_data_device_manager.get_data_device` signature `"no"` (opcode 1).
+    let dev = unsafe {
+        let ver = (globals.proxy_get_version)(globals.data_device_manager)
+            .min(WL_DATA_DEVICE_MGR_MAX_VERSION);
+        (globals.proxy_marshal_array_flags)(
+            globals.data_device_manager,
+            WL_DATA_DEVICE_MGR_GET_DATA_DEVICE,
+            globals.data_device_iface,
+            ver,
+            0,
+            args.as_mut_ptr(),
+        )
+    };
+    if !dev.is_null() {
+        // SAFETY: `DATA_DEVICE_LISTENER` hidup `'static` dengan ABI v1.
+        let _ = unsafe {
+            (globals.proxy_add_listener)(
+                dev,
+                core::ptr::from_ref(&DATA_DEVICE_LISTENER).cast(),
+                data_ptr,
+            )
+        };
+        globals.data_device = dev;
+    }
+}
+
 unsafe extern "C" fn on_registry_global(
     data: *mut c_void,
     registry: *mut c_void,
@@ -808,6 +1058,19 @@ unsafe extern "C" fn on_registry_global(
                     )
                 };
                 globals.seat = seat;
+                ensure_data_device(globals, data);
+            }
+        }
+        b"wl_data_device_manager"
+            if globals.data_device_manager.is_null() && !globals.data_device_mgr_iface.is_null() =>
+        {
+            let mgr = bind_global(
+                globals.data_device_mgr_iface,
+                version.min(WL_DATA_DEVICE_MGR_MAX_VERSION),
+            );
+            if !mgr.is_null() {
+                globals.data_device_manager = mgr;
+                ensure_data_device(globals, data);
             }
         }
         b"wl_output" if globals.output.is_null() => {
@@ -1244,6 +1507,8 @@ impl WaylandConnection {
             pointer_iface: lib.pointer_iface,
             keyboard_iface: lib.keyboard_iface,
             output_iface: lib.output_iface,
+            data_device_mgr_iface: lib.data_device_mgr_iface,
+            data_device_iface: lib.data_device_iface,
             xdg_wm_base_iface: lib.xdg.wm_base,
             rel_ptr_mgr_iface: lib.unstable_ptr.relative_pointer_manager,
             ptr_constraints_iface: lib.unstable_ptr.pointer_constraints,
@@ -1255,6 +1520,12 @@ impl WaylandConnection {
             pointer: core::ptr::null_mut(),
             keyboard: core::ptr::null_mut(),
             output: core::ptr::null_mut(),
+            data_device_manager: core::ptr::null_mut(),
+            data_device: core::ptr::null_mut(),
+            pending_offers: Vec::new(),
+            selection_offer: core::ptr::null_mut(),
+            selection_mime: None,
+            selection_dirty: false,
             relative_pointer_manager: core::ptr::null_mut(),
             pointer_constraints: core::ptr::null_mut(),
             viewporter: core::ptr::null_mut(),
@@ -1934,6 +2205,88 @@ impl WaylandConnection {
         }
     }
 
+    fn sync_pending_clipboard_selection(&mut self) {
+        if !self.globals.selection_dirty {
+            return;
+        }
+        self.globals.selection_dirty = false;
+        let offer = self.globals.selection_offer;
+        let Some(mime) = self.globals.selection_mime else {
+            return;
+        };
+        if offer.is_null() {
+            return;
+        }
+        const O_CLOEXEC: c_int = 0x8_0000;
+        const O_NONBLOCK: c_int = 0x800;
+        const MAX_CLIPBOARD_BYTES: usize = 256 * 1024;
+        let mut fds = [-1 as c_int; 2];
+        // SAFETY: `fds` writable array 2 elemen `c_int`.
+        if unsafe { pipe2(fds.as_mut_ptr(), O_CLOEXEC | O_NONBLOCK) } != 0 {
+            return;
+        }
+        let read_fd = fds[0];
+        let write_fd = fds[1];
+        let mut args = [
+            WlArgument { s: mime.as_ptr() },
+            WlArgument { h: write_fd },
+        ];
+        // SAFETY: `wl_data_offer.receive` signature `"sh"` (opcode 1); `write_fd` ditutup segera sesudah dikirim.
+        unsafe {
+            let ver = (self.lib.proxy_get_version)(offer);
+            let _ = (self.lib.proxy_marshal_array_flags)(
+                offer,
+                WL_DATA_OFFER_RECEIVE,
+                core::ptr::null(),
+                ver,
+                0,
+                args.as_mut_ptr(),
+            );
+            let _ = close(write_fd);
+            let _ = (self.lib.display_flush)(self.display);
+        }
+        let mut collected = Vec::new();
+        let mut buf = [0u8; 4096];
+        let start = std::time::Instant::now();
+        while collected.len() < MAX_CLIPBOARD_BYTES
+            && start.elapsed() < std::time::Duration::from_millis(120)
+        {
+            let mut pfd = linux_host::syscall::PollFdLayout {
+                fd: read_fd,
+                events: 1, // POLLIN
+                revents: 0,
+            };
+            // SAFETY: `pfd` valid selama panggilan `poll`.
+            let ready = unsafe { poll(&mut pfd, 1, 25) };
+            if ready <= 0 {
+                if ready == 0 && !collected.is_empty() {
+                    break;
+                }
+                if ready < 0 {
+                    break;
+                }
+                continue;
+            }
+            let room = MAX_CLIPBOARD_BYTES.saturating_sub(collected.len()).min(buf.len());
+            // SAFETY: `read_fd` valid dan `buf` writable sepanjang `room` byte.
+            let n = unsafe { read(read_fd, buf.as_mut_ptr().cast::<c_void>(), room) };
+            if n > 0 {
+                let Ok(count) = usize::try_from(n) else {
+                    break;
+                };
+                collected.extend_from_slice(&buf[..count]);
+            } else if n == 0 || (pfd.revents & (0x0008 | 0x0010)) != 0 {
+                break;
+            }
+        }
+        // SAFETY: Menutup ujung baca pipe clipboard.
+        let _ = unsafe { close(read_fd) };
+        if !collected.is_empty() {
+            let text = String::from_utf8_lossy(&collected);
+            crate::user32_api::store_shared_clipboard_utf8(&text);
+        }
+    }
+
     /// pump_events - Melakukan `poll` pada `wl_display_get_fd` hingga `timeout_ms` lalu menguras event input.
     pub fn pump_events(&mut self, timeout_ms: i32) -> Vec<WaylandInputEvent> {
         // SAFETY: `self.display` valid selama `WaylandConnection` hidup.
@@ -1957,6 +2310,7 @@ impl WaylandConnection {
                 }
             }
         }
+        self.sync_pending_clipboard_selection();
         core::mem::take(&mut self.globals.input_events)
     }
 }
@@ -1966,6 +2320,31 @@ impl Drop for WaylandConnection {
         self.unlock_pointer();
         // SAFETY: Menutup seluruh proxy global lalu memutus `wl_display` tepat sekali saat `Drop`.
         unsafe {
+            if !self.globals.selection_offer.is_null() {
+                destroy_data_offer(&self.globals, self.globals.selection_offer);
+                self.globals.selection_offer = core::ptr::null_mut();
+            }
+            for item in core::mem::take(&mut self.globals.pending_offers) {
+                destroy_data_offer(&self.globals, item.offer);
+            }
+            if !self.globals.data_device.is_null() {
+                let ver = (self.lib.proxy_get_version)(self.globals.data_device);
+                if ver >= 2 {
+                    let _ = (self.lib.proxy_marshal_array_flags)(
+                        self.globals.data_device,
+                        WL_DATA_DEVICE_RELEASE,
+                        core::ptr::null(),
+                        ver,
+                        WL_MARSHAL_FLAG_DESTROY,
+                        core::ptr::null_mut(),
+                    );
+                } else {
+                    (self.lib.proxy_destroy)(self.globals.data_device);
+                }
+            }
+            if !self.globals.data_device_manager.is_null() {
+                (self.lib.proxy_destroy)(self.globals.data_device_manager);
+            }
             if !self.globals.fractional_scale_manager.is_null() {
                 let _ = (self.lib.proxy_marshal_array_flags)(
                     self.globals.fractional_scale_manager,
@@ -2348,6 +2727,8 @@ mod tests {
             pointer_iface: lib.pointer_iface,
             keyboard_iface: lib.keyboard_iface,
             output_iface: lib.output_iface,
+            data_device_mgr_iface: lib.data_device_mgr_iface,
+            data_device_iface: lib.data_device_iface,
             xdg_wm_base_iface: lib.xdg.wm_base,
             rel_ptr_mgr_iface: lib.unstable_ptr.relative_pointer_manager,
             ptr_constraints_iface: lib.unstable_ptr.pointer_constraints,
@@ -2359,6 +2740,12 @@ mod tests {
             pointer: core::ptr::null_mut(),
             keyboard: core::ptr::null_mut(),
             output: core::ptr::null_mut(),
+            data_device_manager: core::ptr::null_mut(),
+            data_device: core::ptr::null_mut(),
+            pending_offers: Vec::new(),
+            selection_offer: core::ptr::null_mut(),
+            selection_mime: None,
+            selection_dirty: false,
             relative_pointer_manager: core::ptr::null_mut(),
             pointer_constraints: core::ptr::null_mut(),
             viewporter: core::ptr::null_mut(),

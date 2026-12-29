@@ -49,6 +49,7 @@ const WM_NCCREATE: u32 = 0x0081;
 const WM_SIZE: u32 = 0x0005;
 const WM_ACTIVATE: u32 = 0x0006;
 const WM_SETFOCUS: u32 = 0x0007;
+const WM_KILLFOCUS: u32 = 0x0008;
 const WM_SHOWWINDOW: u32 = 0x0018;
 const WM_ACTIVATEAPP: u32 = 0x001C;
 const WM_TIMER: u32 = 0x0113;
@@ -2197,9 +2198,14 @@ extern "win64" fn user32_map_virtual_key_a(code: u32, map_type: u32) -> u32 {
 }
 
 fn pick_primary_hwnd(state: &User32State) -> u64 {
-    if state.focus_hwnd != 0 {
+    let has_any_window = state.registry.foreground_window().is_some();
+    if state.focus_hwnd != 0
+        && (!has_any_window || state.registry.is_window(WindowHandle(state.focus_hwnd)))
+    {
         state.focus_hwnd
-    } else if state.active_hwnd != 0 {
+    } else if state.active_hwnd != 0
+        && (!has_any_window || state.registry.is_window(WindowHandle(state.active_hwnd)))
+    {
         state.active_hwnd
     } else {
         state.registry.foreground_window().map(|h| h.0).unwrap_or(0)
@@ -2420,7 +2426,69 @@ fn apply_wayland_event_to_state(state: &mut User32State, target_hwnd: u64, ev: W
         WaylandInputEvent::Modifiers { mods } => {
             sync_modifiers_to_state(state, mods);
         }
+        WaylandInputEvent::PointerLeave => {
+            // Meninggalkan jendela dengan kursor tidak mereset status tombol keyboard.
+            unlock_pointer_state(state);
+        }
+        WaylandInputEvent::FocusGained => {
+            let pt = state.cursor_pos;
+            let time = state.last_msg_time;
+            for (message, w_param) in [(WM_ACTIVATEAPP, 1u64), (WM_ACTIVATE, 1u64), (WM_SETFOCUS, 0u64)] {
+                state.push_msg_for_hwnd(
+                    target_hwnd,
+                    MsgLayout {
+                        hwnd: target_hwnd,
+                        message,
+                        padding0: 0,
+                        w_param,
+                        l_param: 0,
+                        time,
+                        pt,
+                        padding1: 0,
+                    },
+                );
+            }
+        }
         WaylandInputEvent::FocusLost => {
+            let pt = state.cursor_pos;
+            let time = state.last_msg_time;
+            // Sintesis `WM_KEYUP` untuk semua tombol yang masih tertekan (terutama Alt/Ctrl/Shift/Win)
+            // agar Unity dan `ZFGameBrowser` tidak pernah menyimpan modifier macet setelah Alt+Tab.
+            for idx in 1usize..256usize {
+                if (state.kbd_bytes[idx] & 0x80) == 0 {
+                    continue;
+                }
+                if matches!(idx, 0xA0..=0xA5) {
+                    continue;
+                }
+                let Ok(vk) = u8::try_from(idx) else {
+                    continue;
+                };
+                let lookup_vk = match vk {
+                    0x10 => 0xA0,
+                    0x11 => 0xA2,
+                    0x12 => 0xA4,
+                    other => other,
+                };
+                let (scan, ext) = KEY_MAPPINGS
+                    .iter()
+                    .find(|e| e.vk == lookup_vk)
+                    .map_or((0u8, false), |e| (e.scan_code, e.extended));
+                let l_param = build_key_lparam(scan, ext, false, true);
+                state.push_msg_for_hwnd(
+                    target_hwnd,
+                    MsgLayout {
+                        hwnd: target_hwnd,
+                        message: WM_KEYUP,
+                        padding0: 0,
+                        w_param: u64::from(vk),
+                        l_param,
+                        time,
+                        pt,
+                        padding1: 0,
+                    },
+                );
+            }
             let caps_toggle = state.kbd_bytes[0x14] & 0x01;
             let num_toggle = state.kbd_bytes[0x90] & 0x01;
             state.key_state = KeyStateTable::new();
@@ -2432,6 +2500,21 @@ fn apply_wayland_event_to_state(state: &mut User32State, target_hwnd: u64, ev: W
                 num_lock: num_toggle != 0,
                 ..ModifierFlags::default()
             };
+            for message in [WM_KILLFOCUS, WM_ACTIVATE, WM_ACTIVATEAPP] {
+                state.push_msg_for_hwnd(
+                    target_hwnd,
+                    MsgLayout {
+                        hwnd: target_hwnd,
+                        message,
+                        padding0: 0,
+                        w_param: 0,
+                        l_param: 0,
+                        time,
+                        pt,
+                        padding1: 0,
+                    },
+                );
+            }
             unlock_pointer_state(state);
         }
     }
@@ -3297,16 +3380,239 @@ extern "win64" fn user32_wsprintf_w(buf: *mut u16, fmt: *const u16) -> i32 {
 }
 
 define_traced_stub!(u32_stub_call_next_hook, "user32.dll", "CallNextHookEx", StubReturnKind::Zero);
-define_traced_stub!(u32_stub_close_cb, "user32.dll", "CloseClipboard", StubReturnKind::One);
 define_traced_stub!(u32_stub_create_icon, "user32.dll", "CreateIconIndirect", StubReturnKind::Zero);
 define_traced_stub!(u32_stub_dialog_box, "user32.dll", "DialogBoxParamW", StubReturnKind::Zero);
-define_traced_stub!(u32_stub_empty_cb, "user32.dll", "EmptyClipboard", StubReturnKind::One);
 define_traced_stub!(u32_stub_end_dialog, "user32.dll", "EndDialog", StubReturnKind::One);
-define_traced_stub!(u32_stub_get_cb_data, "user32.dll", "GetClipboardData", StubReturnKind::Zero);
 define_traced_stub!(u32_stub_get_key_name, "user32.dll", "GetKeyNameTextW", StubReturnKind::Zero);
 define_traced_stub!(u32_stub_get_user_obj_a, "user32.dll", "GetUserObjectInformationA", StubReturnKind::Zero);
 define_traced_stub!(u32_stub_get_user_obj_w, "user32.dll", "GetUserObjectInformationW", StubReturnKind::Zero);
-define_traced_stub!(u32_stub_is_cb_avail, "user32.dll", "IsClipboardFormatAvailable", StubReturnKind::Zero);
+
+const CF_TEXT: u32 = 1;
+const CF_UNICODETEXT: u32 = 13;
+
+struct SharedClipboardCache {
+    text_utf8: String,
+    seq: u32,
+    last_hash: u64,
+    unicode_heap_ptr: usize,
+    ansi_heap_ptr: usize,
+    unicode_fallback: Vec<u16>,
+    ansi_fallback: Vec<u8>,
+}
+
+impl SharedClipboardCache {
+    const fn new() -> Self {
+        Self {
+            text_utf8: String::new(),
+            seq: 0,
+            last_hash: 0,
+            unicode_heap_ptr: 0,
+            ansi_heap_ptr: 0,
+            unicode_fallback: Vec::new(),
+            ansi_fallback: Vec::new(),
+        }
+    }
+}
+
+static CLIPBOARD_STATE: Mutex<SharedClipboardCache> = Mutex::new(SharedClipboardCache::new());
+
+fn clipboard_file_path() -> Option<std::path::PathBuf> {
+    let root = linux_host::ipc_namespace::active_ipc_root();
+    if root.is_empty() {
+        return None;
+    }
+    let s = core::str::from_utf8(&root).ok()?;
+    if s.is_empty() {
+        return None;
+    }
+    Some(std::path::PathBuf::from(s).join("clipboard.utf8"))
+}
+
+fn fnv1a_hash(bytes: &[u8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    h
+}
+
+fn refresh_clipboard_from_ipc(cache: &mut SharedClipboardCache) {
+    let Some(path) = clipboard_file_path() else {
+        return;
+    };
+    let disk_text = match std::fs::read(&path) {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        Err(_) => String::new(),
+    };
+    let h = if disk_text.is_empty() {
+        0
+    } else {
+        fnv1a_hash(disk_text.as_bytes()).max(1)
+    };
+    if h != cache.last_hash || disk_text != cache.text_utf8 {
+        cache.text_utf8 = disk_text;
+        cache.last_hash = h;
+        cache.seq = cache.seq.wrapping_add(1).max(1);
+    }
+}
+
+/// store_shared_clipboard_utf8 - Menyimpan teks clipboard UTF-8 dari Wayland ke cache dan namespace IPC.
+///
+/// # Parameters
+/// - `text`: Teks UTF-8 yang diterima dari `wl_data_offer` atau `SetClipboardData`.
+///
+/// # Context
+/// Menulis `<ipc_root>/clipboard.utf8` agar proses anak seperti `ZFGameBrowser.exe` ikut menerima clipboard terbaru.
+pub(crate) fn store_shared_clipboard_utf8(text: &str) {
+    let mut cache = CLIPBOARD_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let h = if text.is_empty() {
+        0
+    } else {
+        fnv1a_hash(text.as_bytes()).max(1)
+    };
+    if h != cache.last_hash || text != cache.text_utf8 {
+        cache.text_utf8.clear();
+        cache.text_utf8.push_str(text);
+        cache.last_hash = h;
+        cache.seq = cache.seq.wrapping_add(1).max(1);
+    }
+    if let Some(path) = clipboard_file_path() {
+        if text.is_empty() {
+            let _ = std::fs::remove_file(&path);
+        } else {
+            let tmp = path.with_extension("utf8.tmp");
+            if std::fs::write(&tmp, text.as_bytes()).is_ok() {
+                let _ = std::fs::rename(&tmp, &path);
+            } else {
+                let _ = std::fs::write(&path, text.as_bytes());
+            }
+        }
+    }
+}
+
+fn free_cached_heap_ptr(slot: &mut usize) {
+    let addr = *slot;
+    *slot = 0;
+    if addr != 0 {
+        let ptr = core::ptr::with_exposed_provenance_mut::<u8>(addr);
+        // SAFETY: `ptr` berasal dari `win64_heap_alloc(PROCESS_HEAP_HANDLE, ...)` milik cache clipboard ini.
+        let _ = unsafe {
+            linux_host::win64_api::win64_heap_free(
+                windows_runtime::Handle::PROCESS_HEAP_HANDLE.0,
+                0,
+                ptr,
+            )
+        };
+    }
+}
+
+extern "win64" fn user32_open_clipboard(_hwnd: u64) -> i32 {
+    let mut cache = CLIPBOARD_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    refresh_clipboard_from_ipc(&mut cache);
+    1
+}
+
+extern "win64" fn user32_close_clipboard() -> i32 {
+    1
+}
+
+extern "win64" fn user32_empty_clipboard() -> i32 {
+    store_shared_clipboard_utf8("");
+    let mut cache = CLIPBOARD_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    free_cached_heap_ptr(&mut cache.unicode_heap_ptr);
+    free_cached_heap_ptr(&mut cache.ansi_heap_ptr);
+    cache.unicode_fallback.clear();
+    cache.ansi_fallback.clear();
+    1
+}
+
+extern "win64" fn user32_is_clipboard_format_available(format: u32) -> i32 {
+    if format != CF_UNICODETEXT && format != CF_TEXT {
+        return 0;
+    }
+    let mut cache = CLIPBOARD_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    refresh_clipboard_from_ipc(&mut cache);
+    i32::from(!cache.text_utf8.is_empty())
+}
+
+/// user32_get_clipboard_sequence_number - Mengembalikan nomor urut clipboard lintas proses.
+pub(crate) extern "win64" fn user32_get_clipboard_sequence_number() -> u32 {
+    let mut cache = CLIPBOARD_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    refresh_clipboard_from_ipc(&mut cache);
+    cache.seq
+}
+
+extern "win64" fn user32_get_clipboard_data(format: u32) -> u64 {
+    if format != CF_UNICODETEXT && format != CF_TEXT {
+        return 0;
+    }
+    let mut cache = CLIPBOARD_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    refresh_clipboard_from_ipc(&mut cache);
+    if cache.text_utf8.is_empty() {
+        return 0;
+    }
+    if format == CF_UNICODETEXT {
+        let mut wide: Vec<u16> = cache.text_utf8.encode_utf16().collect();
+        wide.push(0);
+        let byte_len = wide.len().saturating_mul(2);
+        free_cached_heap_ptr(&mut cache.unicode_heap_ptr);
+        let ptr = linux_host::win64_api::win64_heap_alloc(
+            windows_runtime::Handle::PROCESS_HEAP_HANDLE.0,
+            8,
+            u64::try_from(byte_len).unwrap_or(2),
+        );
+        if !ptr.is_null() {
+            // SAFETY: `ptr` dialokasikan sepanjang `byte_len` byte dan `wide` berpanjang `byte_len` byte.
+            unsafe {
+                core::ptr::copy_nonoverlapping(wide.as_ptr().cast::<u8>(), ptr, byte_len);
+            }
+            cache.unicode_heap_ptr = ptr.addr();
+            return u64::try_from(ptr.addr()).unwrap_or(0);
+        }
+        cache.unicode_fallback = wide;
+        u64::try_from(cache.unicode_fallback.as_ptr().addr()).unwrap_or(0)
+    } else {
+        let mut ansi = cache.text_utf8.as_bytes().to_vec();
+        ansi.push(0);
+        let byte_len = ansi.len();
+        free_cached_heap_ptr(&mut cache.ansi_heap_ptr);
+        let ptr = linux_host::win64_api::win64_heap_alloc(
+            windows_runtime::Handle::PROCESS_HEAP_HANDLE.0,
+            8,
+            u64::try_from(byte_len).unwrap_or(1),
+        );
+        if !ptr.is_null() {
+            // SAFETY: `ptr` dialokasikan sepanjang `byte_len` byte dan `ansi` berpanjang `byte_len` byte.
+            unsafe {
+                core::ptr::copy_nonoverlapping(ansi.as_ptr(), ptr, byte_len);
+            }
+            cache.ansi_heap_ptr = ptr.addr();
+            return u64::try_from(ptr.addr()).unwrap_or(0);
+        }
+        cache.ansi_fallback = ansi;
+        u64::try_from(cache.ansi_fallback.as_ptr().addr()).unwrap_or(0)
+    }
+}
+
+extern "win64" fn user32_set_clipboard_data(format: u32, h_mem: u64) -> u64 {
+    if h_mem == 0 || (format != CF_UNICODETEXT && format != CF_TEXT) {
+        return 0;
+    }
+    let Ok(addr) = usize::try_from(h_mem) else {
+        return 0;
+    };
+    let text = if format == CF_UNICODETEXT {
+        let ptr = core::ptr::with_exposed_provenance::<u16>(addr);
+        let units = read_wide_cstr(ptr, 131_072);
+        String::from_utf16_lossy(&units)
+    } else {
+        let ptr = core::ptr::with_exposed_provenance::<u8>(addr);
+        read_ansi_lossy(ptr, 262_144)
+    };
+    store_shared_clipboard_utf8(&text);
+    h_mem
+}
 fn format_message_box_line(title: &str, text: &str) -> String {
     format!("[MSGBOX] \"{title}\": \"{text}\"")
 }
@@ -3354,11 +3660,9 @@ extern "win64" fn u32_message_box_w(
 }
 
 define_traced_stub!(u32_stub_load_image_w, "user32.dll", "LoadImageW", StubReturnKind::Zero);
-define_traced_stub!(u32_stub_open_cb, "user32.dll", "OpenClipboard", StubReturnKind::Zero);
 define_traced_stub!(u32_stub_reg_dev_notif, "user32.dll", "RegisterDeviceNotificationW", StubReturnKind::One);
 define_traced_stub!(u32_stub_reg_pwr_notif, "user32.dll", "RegisterPowerSettingNotification", StubReturnKind::One);
 define_traced_stub!(u32_stub_send_dlg_msg, "user32.dll", "SendDlgItemMessageW", StubReturnKind::Zero);
-define_traced_stub!(u32_stub_set_cb_data, "user32.dll", "SetClipboardData", StubReturnKind::Zero);
 define_traced_stub!(u32_stub_set_dlg_text_a, "user32.dll", "SetDlgItemTextA", StubReturnKind::One);
 define_traced_stub!(u32_stub_set_dlg_text_w, "user32.dll", "SetDlgItemTextW", StubReturnKind::One);
 define_traced_stub!(u32_stub_set_win_hook, "user32.dll", "SetWindowsHookExW", StubReturnKind::Zero);
@@ -3700,7 +4004,7 @@ fn resolve_user32_wave3b(name: &str) -> Option<usize> {
         "CallNextHookEx" => (u32_stub_call_next_hook as *const ()).addr(),
         "CallWindowProcW" => (user32_call_window_proc_w as *const ()).addr(),
         "ClientToScreen" => (user32_client_to_screen as *const ()).addr(),
-        "CloseClipboard" => (u32_stub_close_cb as *const ()).addr(),
+        "CloseClipboard" => (user32_close_clipboard as *const ()).addr(),
         "CopyRect" => (user32_copy_rect as *const ()).addr(),
         "CreateIconIndirect" => (u32_stub_create_icon as *const ()).addr(),
         "DialogBoxParamW" => (u32_stub_dialog_box as *const ()).addr(),
@@ -3711,14 +4015,14 @@ fn resolve_user32_wave3b(name: &str) -> Option<usize> {
         "GetClassNameA" => (user32_get_class_name_a as *const ()).addr(),
         "GetClassNameW" => (user32_get_class_name_w as *const ()).addr(),
         "MapVirtualKeyA" => (user32_map_virtual_key_a as *const ()).addr(),
-        "EmptyClipboard" => (u32_stub_empty_cb as *const ()).addr(),
+        "EmptyClipboard" => (user32_empty_clipboard as *const ()).addr(),
         "EndDialog" => (u32_stub_end_dialog as *const ()).addr(),
         "EnumDisplayDevicesA" => (user32_enum_display_devices_a as *const ()).addr(),
         "GetWindowPlacement" => (user32_get_window_placement as *const ()).addr(),
         "GetActiveWindow" => (user32_get_active_window as *const ()).addr(),
         "GetAsyncKeyState" => (user32_get_async_key_state as *const ()).addr(),
         "GetCaretBlinkTime" => (user32_get_caret_blink_time as *const ()).addr(),
-        "GetClipboardData" => (u32_stub_get_cb_data as *const ()).addr(),
+        "GetClipboardData" => (user32_get_clipboard_data as *const ()).addr(),
         "GetCursorPos" => (user32_get_cursor_pos as *const ()).addr(),
         "GetDC" => (user32_get_dc as *const ()).addr(),
         "GetDesktopWindow" | "GetProcessWindowStation" | "GetThreadDesktop" => {
@@ -3746,7 +4050,7 @@ fn resolve_user32_wave3b(name: &str) -> Option<usize> {
         "GetWindowLongA" => (user32_get_window_long_a as *const ()).addr(),
         "GetWindowLongPtrW" => (user32_get_window_long_ptr_w as *const ()).addr(),
         "GetWindowThreadProcessId" => (user32_get_window_thread_process_id as *const ()).addr(),
-        "IsClipboardFormatAvailable" => (u32_stub_is_cb_avail as *const ()).addr(),
+        "IsClipboardFormatAvailable" => (user32_is_clipboard_format_available as *const ()).addr(),
         "IsIconic" => (user32_is_iconic as *const ()).addr(),
         "IsWindowVisible" => (user32_is_window_visible as *const ()).addr(),
         "LoadImageW" => (u32_stub_load_image_w as *const ()).addr(),
@@ -3758,7 +4062,7 @@ fn resolve_user32_wave3b(name: &str) -> Option<usize> {
         "MonitorFromRect" => (user32_monitor_from_rect as *const ()).addr(),
         "MonitorFromWindow" => (user32_monitor_from_window as *const ()).addr(),
         "MsgWaitForMultipleObjects" => (user32_msg_wait as *const ()).addr(),
-        "OpenClipboard" => (u32_stub_open_cb as *const ()).addr(),
+        "OpenClipboard" => (user32_open_clipboard as *const ()).addr(),
         "PeekMessageA" | "PeekMessageW" => (user32_peek_message_a as *const ()).addr(),
         "PostQuitMessage" => (user32_post_quit_message as *const ()).addr(),
         "PtInRect" => (user32_pt_in_rect as *const ()).addr(),
@@ -3776,7 +4080,7 @@ fn resolve_user32_wave3b(name: &str) -> Option<usize> {
         }
         "SetActiveWindow" => (user32_set_active_window as *const ()).addr(),
         "SetCapture" => (user32_set_capture as *const ()).addr(),
-        "SetClipboardData" => (u32_stub_set_cb_data as *const ()).addr(),
+        "SetClipboardData" => (user32_set_clipboard_data as *const ()).addr(),
         "SetCursorPos" => (user32_set_cursor_pos as *const ()).addr(),
         "SetDlgItemTextA" => (u32_stub_set_dlg_text_a as *const ()).addr(),
         "SetDlgItemTextW" => (u32_stub_set_dlg_text_w as *const ()).addr(),
@@ -5482,5 +5786,231 @@ mod tests {
         assert_eq!(prev1, 0x10010);
         assert_eq!(user32_get_active_window(), 0x10020);
         let _ = set_active(0);
+    }
+
+    #[test]
+    fn user32_focus_lost_synthesizes_keyup_for_held_modifiers_and_focus_gained_restores() {
+        let mut state = User32State::new_for_test();
+        let cls: smallvec::SmallVec<[u16; 64]> =
+            "FocusKeyClass".encode_utf16().collect();
+        let _ = state.registry.register_class(WindowClassRecord {
+            class_name: cls.clone(),
+            window_proc: 0,
+            instance: 0,
+            style: 0,
+            cls_extra: 0,
+            wnd_extra: 0,
+        });
+        let r = RectLayout { left: 0, top: 0, right: 640, bottom: 480 };
+        let Some(hwnd) = state.registry.create_window(&cls, &cls, 0, 0, r, r, 0, 0).map(|h| h.0)
+        else {
+            panic!("failed to create test window");
+        };
+        state.active_hwnd = hwnd;
+        state.focus_hwnd = hwnd;
+        state.pointer_locked = true;
+        state.locked_hwnd = hwnd;
+
+        // Tekan Alt (56), Ctrl (29), dan 'a' (30).
+        apply_wayland_event_to_state(
+            &mut state,
+            hwnd,
+            WaylandInputEvent::Key {
+                key: 56,
+                pressed: true,
+                time_ms: 10,
+                key_text: XkbKeyText::NoChar,
+            },
+        );
+        apply_wayland_event_to_state(
+            &mut state,
+            hwnd,
+            WaylandInputEvent::Key {
+                key: 29,
+                pressed: true,
+                time_ms: 11,
+                key_text: XkbKeyText::NoChar,
+            },
+        );
+        apply_wayland_event_to_state(
+            &mut state,
+            hwnd,
+            WaylandInputEvent::Key {
+                key: 30,
+                pressed: true,
+                time_ms: 12,
+                key_text: XkbKeyText::NoChar,
+            },
+        );
+        while state.msg_queue.peek(0, 0, 0, 1).is_some() {}
+
+        // PointerLeave hanya membuka pointer lock, TIDAK menghapus status tombol keyboard.
+        apply_wayland_event_to_state(&mut state, hwnd, WaylandInputEvent::PointerLeave);
+        assert!(!state.pointer_locked);
+        assert!(state.modifiers.alt && state.modifiers.ctrl);
+        state.pointer_locked = true;
+        state.locked_hwnd = hwnd;
+
+        // FocusLost (on_kbd_leave) WAJIB menyintesis WM_KEYUP untuk VK_MENU, VK_CONTROL, dan 'A'
+        // agar ZFGameBrowser tidak pernah menyimpan modifier macet setelah Alt+Tab.
+        apply_wayland_event_to_state(&mut state, hwnd, WaylandInputEvent::FocusLost);
+        let mut keyups = Vec::new();
+        let mut saw_killfocus = false;
+        while let Some(m) = state.msg_queue.peek(0, 0, 0, 1) {
+            if m.message == WM_KEYUP {
+                keyups.push(m.w_param);
+            }
+            if m.message == WM_KILLFOCUS {
+                saw_killfocus = true;
+            }
+        }
+        assert!(
+            keyups.contains(&0x12),
+            "FocusLost must synthesize WM_KEYUP for held VK_MENU (0x12): {keyups:?}"
+        );
+        assert!(
+            keyups.contains(&0x11),
+            "FocusLost must synthesize WM_KEYUP for held VK_CONTROL (0x11): {keyups:?}"
+        );
+        assert!(
+            keyups.contains(&u64::from(b'A')),
+            "FocusLost must synthesize WM_KEYUP for held 'A': {keyups:?}"
+        );
+        assert!(saw_killfocus, "FocusLost must send WM_KILLFOCUS (0x0008)");
+        assert!(!state.modifiers.alt && !state.modifiers.ctrl);
+        assert!(!state.pointer_locked);
+
+        // FocusGained (on_kbd_enter) memulihkan WM_ACTIVATEAPP/WM_ACTIVATE/WM_SETFOCUS.
+        apply_wayland_event_to_state(&mut state, hwnd, WaylandInputEvent::FocusGained);
+        let mut saw_setfocus = false;
+        while let Some(m) = state.msg_queue.peek(0, 0, 0, 1) {
+            if m.message == WM_SETFOCUS {
+                saw_setfocus = true;
+            }
+        }
+        assert!(saw_setfocus, "FocusGained must send WM_SETFOCUS");
+    }
+
+    #[test]
+    fn user32_clipboard_roundtrip_unicode_ansi_and_cross_process_ipc_file() {
+        let Some(open_va) = resolve_user32_symbol(SymbolLookup::Name("OpenClipboard")) else {
+            panic!("OpenClipboard must resolve");
+        };
+        let Some(close_va) = resolve_user32_symbol(SymbolLookup::Name("CloseClipboard")) else {
+            panic!("CloseClipboard must resolve");
+        };
+        let Some(empty_va) = resolve_user32_symbol(SymbolLookup::Name("EmptyClipboard")) else {
+            panic!("EmptyClipboard must resolve");
+        };
+        let Some(avail_va) = resolve_user32_symbol(SymbolLookup::Name("IsClipboardFormatAvailable"))
+        else {
+            panic!("IsClipboardFormatAvailable must resolve");
+        };
+        let Some(get_va) = resolve_user32_symbol(SymbolLookup::Name("GetClipboardData")) else {
+            panic!("GetClipboardData must resolve");
+        };
+        let Some(set_va) = resolve_user32_symbol(SymbolLookup::Name("SetClipboardData")) else {
+            panic!("SetClipboardData must resolve");
+        };
+        let Some(seq_va) = resolve_user32_symbol(SymbolLookup::Name("GetClipboardSequenceNumber"))
+        else {
+            panic!("GetClipboardSequenceNumber must resolve");
+        };
+        // SAFETY: Seluruh alamat berasal dari resolver `user32.dll` ber-ABI `extern "win64"`.
+        let (open_cb, close_cb, empty_cb, is_avail, get_cb, set_cb, get_seq) = unsafe {
+            (
+                core::mem::transmute::<*const (), extern "win64" fn(u64) -> i32>(
+                    core::ptr::with_exposed_provenance::<()>(
+                        usize::try_from(open_va.as_u64()).unwrap_or(0),
+                    ),
+                ),
+                core::mem::transmute::<*const (), extern "win64" fn() -> i32>(
+                    core::ptr::with_exposed_provenance::<()>(
+                        usize::try_from(close_va.as_u64()).unwrap_or(0),
+                    ),
+                ),
+                core::mem::transmute::<*const (), extern "win64" fn() -> i32>(
+                    core::ptr::with_exposed_provenance::<()>(
+                        usize::try_from(empty_va.as_u64()).unwrap_or(0),
+                    ),
+                ),
+                core::mem::transmute::<*const (), extern "win64" fn(u32) -> i32>(
+                    core::ptr::with_exposed_provenance::<()>(
+                        usize::try_from(avail_va.as_u64()).unwrap_or(0),
+                    ),
+                ),
+                core::mem::transmute::<*const (), extern "win64" fn(u32) -> u64>(
+                    core::ptr::with_exposed_provenance::<()>(
+                        usize::try_from(get_va.as_u64()).unwrap_or(0),
+                    ),
+                ),
+                core::mem::transmute::<*const (), extern "win64" fn(u32, u64) -> u64>(
+                    core::ptr::with_exposed_provenance::<()>(
+                        usize::try_from(set_va.as_u64()).unwrap_or(0),
+                    ),
+                ),
+                core::mem::transmute::<*const (), extern "win64" fn() -> u32>(
+                    core::ptr::with_exposed_provenance::<()>(
+                        usize::try_from(seq_va.as_u64()).unwrap_or(0),
+                    ),
+                ),
+            )
+        };
+
+        let tmp_ipc = std::env::temp_dir().join(format!(
+            "win64_cb_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_ipc);
+        assert!(std::fs::create_dir_all(&tmp_ipc).is_ok());
+        let prev_ipc = linux_host::ipc_namespace::active_ipc_root();
+        linux_host::ipc_namespace::set_active_ipc_root(tmp_ipc.to_string_lossy().as_bytes());
+
+        assert_eq!(open_cb(0), 1, "OpenClipboard must succeed");
+        assert_eq!(empty_cb(), 1);
+        assert_eq!(is_avail(13), 0);
+        assert_eq!(close_cb(), 1);
+
+        // Simulasi proses induk Wayland menulis teks clipboard ke namespace IPC bersama.
+        assert!(std::fs::write(tmp_ipc.join("clipboard.utf8"), "482910").is_ok());
+        assert!(get_seq() > 0, "GetClipboardSequenceNumber must be non-zero after update");
+        assert_eq!(is_avail(13), 1, "CF_UNICODETEXT must be available");
+        assert_eq!(is_avail(1), 1, "CF_TEXT must be available");
+        assert_eq!(open_cb(0), 1);
+        let h_uni = get_cb(13);
+        assert_ne!(h_uni, 0, "GetClipboardData(CF_UNICODETEXT) must return non-null buffer");
+        let uni_ptr =
+            core::ptr::with_exposed_provenance::<u16>(usize::try_from(h_uni).unwrap_or(0));
+        let got_uni = read_wide_cstr(uni_ptr, 64);
+        assert_eq!(String::from_utf16_lossy(&got_uni), "482910");
+
+        let h_ansi = get_cb(1);
+        assert_ne!(h_ansi, 0);
+        let ansi_ptr =
+            core::ptr::with_exposed_provenance::<u8>(usize::try_from(h_ansi).unwrap_or(0));
+        assert_eq!(read_ansi_lossy(ansi_ptr, 64), "482910");
+
+        // SetClipboardData(CF_UNICODETEXT) memperbarui clipboard + file IPC.
+        let mut new_w = windows_runtime::utf8_to_utf16le("991234");
+        new_w.push(0);
+        let new_ptr = u64::try_from(new_w.as_ptr().addr()).unwrap_or(0);
+        assert_eq!(empty_cb(), 1);
+        assert_eq!(set_cb(13, new_ptr), new_ptr);
+        assert_eq!(close_cb(), 1);
+        assert_eq!(
+            std::fs::read_to_string(tmp_ipc.join("clipboard.utf8")).ok().as_deref(),
+            Some("991234")
+        );
+
+        // Error/boundary: format tak didukung -> 0, EmptyClipboard mengosongkan.
+        assert_eq!(is_avail(9999), 0);
+        assert_eq!(open_cb(0), 1);
+        assert_eq!(get_cb(9999), 0);
+        assert_eq!(empty_cb(), 1);
+        assert_eq!(close_cb(), 1);
+        assert_eq!(is_avail(13), 0);
+
+        linux_host::ipc_namespace::set_active_ipc_root(&prev_ipc);
+        let _ = std::fs::remove_dir_all(&tmp_ipc);
     }
 }

@@ -397,7 +397,6 @@ define_traced_stub!(u32_5b_stub_041, "user32.dll", "FlashWindowEx", StubReturnKi
 define_traced_stub!(u32_5b_stub_042, "user32.dll", "FrameRect", StubReturnKind::Zero);
 define_traced_stub!(u32_5b_stub_044, "user32.dll", "GetCapture", StubReturnKind::Zero);
 define_traced_stub!(u32_5b_stub_046, "user32.dll", "GetClassLongPtrW", StubReturnKind::Zero);
-define_traced_stub!(u32_5b_stub_047, "user32.dll", "GetClipboardSequenceNumber", StubReturnKind::Zero);
 define_traced_stub!(u32_5b_stub_048, "user32.dll", "GetCursorInfo", StubReturnKind::Zero);
 define_traced_stub!(u32_5b_stub_049, "user32.dll", "GetDlgItem", StubReturnKind::Zero);
 define_traced_stub!(u32_5b_stub_050, "user32.dll", "GetDlgItemTextW", StubReturnKind::Zero);
@@ -516,7 +515,9 @@ pub fn resolve_user32_wave5b_symbol(name: &str) -> Option<usize> {
         "GetCapture" => (u32_5b_stub_044 as *const ()).addr(),
         "GetClassInfoExW" => (crate::user32_api::user32_get_class_info_ex_w as *const ()).addr(),
         "GetClassLongPtrW" => (u32_5b_stub_046 as *const ()).addr(),
-        "GetClipboardSequenceNumber" => (u32_5b_stub_047 as *const ()).addr(),
+        "GetClipboardSequenceNumber" => {
+            (crate::user32_api::user32_get_clipboard_sequence_number as *const ()).addr()
+        }
         "GetCursorInfo" => (u32_5b_stub_048 as *const ()).addr(),
         "GetDlgItem" => (u32_5b_stub_049 as *const ()).addr(),
         "GetDlgItemTextW" => (u32_5b_stub_050 as *const ()).addr(),
