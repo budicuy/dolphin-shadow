@@ -1734,12 +1734,16 @@ impl SymbolRegistry {
     pub fn canonicalize_library_name(lowercase_library: &str) -> &str {
         if lowercase_library == "kernelbase.dll"
             || lowercase_library.starts_with("api-ms-win-core-")
+            || lowercase_library.starts_with("api-ms-win-appmodel-runtime-")
+            || lowercase_library.starts_with("ext-ms-win-kernel32-package-current-")
         {
             "kernel32.dll"
         } else if lowercase_library.starts_with("api-ms-win-crt-") {
             "msvcrt.dll"
         } else if lowercase_library.starts_with("api-ms-win-security-") {
             "advapi32.dll"
+        } else if lowercase_library.starts_with("api-ms-win-downlevel-shell32-") {
+            "shell32.dll"
         } else if lowercase_library.starts_with("ext-ms-win-ntuser-") {
             "user32.dll"
         } else {
@@ -2455,5 +2459,35 @@ mod tests {
                 pair[0].0, pair[0].1
             );
         }
+    }
+
+    #[test]
+    fn symbol_registry_canonicalizes_wave_c_appmodel_and_downlevel_shell32() {
+        assert_eq!(
+            SymbolRegistry::canonicalize_library_name("api-ms-win-appmodel-runtime-l1-1-1.dll"),
+            "kernel32.dll"
+        );
+        assert_eq!(
+            SymbolRegistry::canonicalize_library_name("api-ms-win-appmodel-runtime-l1-1-2.dll"),
+            "kernel32.dll"
+        );
+        assert_eq!(
+            SymbolRegistry::canonicalize_library_name(
+                "ext-ms-win-kernel32-package-current-l1-1-0.dll"
+            ),
+            "kernel32.dll"
+        );
+        assert_eq!(
+            SymbolRegistry::canonicalize_library_name("api-ms-win-downlevel-shell32-l1-1-0.dll"),
+            "shell32.dll"
+        );
+        assert_eq!(
+            SymbolRegistry::canonicalize_library_name("api-ms-win-appmodel_custom.dll"),
+            "api-ms-win-appmodel_custom.dll"
+        );
+        assert_eq!(
+            SymbolRegistry::canonicalize_library_name("api-ms-win-downlevel-custom-l1-1-0.dll"),
+            "api-ms-win-downlevel-custom-l1-1-0.dll"
+        );
     }
 }
