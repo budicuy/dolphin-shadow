@@ -447,6 +447,15 @@ extern "win64" fn crypt32_close_store(store: u64, _flags: u32) -> i32 {
 fn alloc_cert_context_from_arc(store: u64, cert_arc: Arc<[u8]>, index: usize) -> *const CertContextLayout {
     let der_ptr = cert_arc.as_ptr();
     let der_len = u32::try_from(cert_arc.len()).unwrap_or(0);
+    let mut cert_info = alloc::boxed::Box::new(CertInfoLayout {
+        dw_version: 2, // CERT_V3
+        padding0: 0,
+        body: [0u8; 184],
+        c_extension: 0,
+        padding1: 0,
+        rg_extension: core::ptr::null(),
+    });
+    let cert_info_ptr: *mut u8 = core::ptr::from_mut(cert_info.as_mut()).cast::<u8>();
     let raw = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(CertContextAlloc {
         ctx: CertContextLayout {
             dw_cert_encoding_type: 1, // X509_ASN_ENCODING
@@ -454,9 +463,10 @@ fn alloc_cert_context_from_arc(store: u64, cert_arc: Arc<[u8]>, index: usize) ->
             pb_cert_encoded: der_ptr,
             cb_cert_encoded: der_len,
             padding1: 0,
-            p_cert_info: core::ptr::null_mut(),
+            p_cert_info: cert_info_ptr,
             h_cert_store: store,
         },
+        _cert_info: cert_info,
         _der_owner: cert_arc,
         index,
         refs: 1,
@@ -526,8 +536,24 @@ const _: () = assert!(core::mem::offset_of!(CertContextLayout, pb_cert_encoded) 
 const _: () = assert!(core::mem::offset_of!(CertContextLayout, cb_cert_encoded) == 16);
 const _: () = assert!(core::mem::offset_of!(CertContextLayout, h_cert_store) == 32);
 
+/// CertInfoLayout - Layout ABI `CERT_INFO` Windows x64 (208 byte fixed-width).
+#[repr(C)]
+struct CertInfoLayout {
+    dw_version: u32,
+    padding0: u32,
+    body: [u8; 184],
+    c_extension: u32,
+    padding1: u32,
+    rg_extension: *const u8,
+}
+
+const _: () = assert!(core::mem::size_of::<CertInfoLayout>() == 208);
+const _: () = assert!(core::mem::offset_of!(CertInfoLayout, c_extension) == 0xC0);
+const _: () = assert!(core::mem::offset_of!(CertInfoLayout, rg_extension) == 0xC8);
+
 struct CertContextAlloc {
     ctx: CertContextLayout,
+    _cert_info: alloc::boxed::Box<CertInfoLayout>,
     _der_owner: Arc<[u8]>,
     index: usize,
     refs: u32,
@@ -544,17 +570,75 @@ unsafe impl Send for CertContextPtr {}
 
 static CERT_CONTEXTS: FutexLock<Vec<CertContextPtr>> = FutexLock::new(Vec::new());
 
+/// CertChainElementLayout - Layout ABI `CERT_CHAIN_ELEMENT` Windows x64 (56 byte fixed-width).
 #[repr(C)]
-struct MinimalCertChainContext {
+struct CertChainElementLayout {
+    cb_size: u32,
+    padding0: u32,
+    p_cert_context: *const CertContextLayout,
+    dw_error_status: u32,
+    dw_info_status: u32,
+    p_revocation_info: *const u8,
+    p_issuance_usage: *const u8,
+    p_application_usage: *const u8,
+    pwsz_extended_error_info: *const u16,
+}
+
+const _: () = assert!(core::mem::size_of::<CertChainElementLayout>() == 56);
+const _: () = assert!(core::mem::offset_of!(CertChainElementLayout, p_cert_context) == 8);
+
+/// CertSimpleChainLayout - Layout ABI `CERT_SIMPLE_CHAIN` Windows x64 (40 byte fixed-width).
+#[repr(C)]
+struct CertSimpleChainLayout {
+    cb_size: u32,
+    dw_error_status: u32,
+    dw_info_status: u32,
+    c_element: u32,
+    rgp_element: *const *const CertChainElementLayout,
+    p_trust_list_info: *const u8,
+    f_has_revocation_freshness_time: i32,
+    dw_revocation_freshness_time: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<CertSimpleChainLayout>() == 40);
+const _: () = assert!(core::mem::offset_of!(CertSimpleChainLayout, c_element) == 12);
+const _: () = assert!(core::mem::offset_of!(CertSimpleChainLayout, rgp_element) == 16);
+
+/// CertChainContextLayout - Layout ABI `CERT_CHAIN_CONTEXT` Windows x64 (56 byte fixed-width).
+#[repr(C)]
+struct CertChainContextLayout {
     cb_size: u32,
     dw_error_status: u32,
     dw_info_status: u32,
     c_chain: u32,
+    rgp_chain: *const *const CertSimpleChainLayout,
+    c_lower_quality_chain_context: u32,
+    padding0: u32,
+    rgp_lower_quality_chain_context: *const u8,
+    f_has_revocation_freshness_time: i32,
+    dw_revocation_freshness_time: u32,
+    dw_create_flags: u32,
+    padding1: u32,
 }
 
-const _: () = assert!(core::mem::size_of::<MinimalCertChainContext>() == 16);
+const _: () = assert!(core::mem::size_of::<CertChainContextLayout>() == 56);
+const _: () = assert!(core::mem::offset_of!(CertChainContextLayout, c_chain) == 12);
+const _: () = assert!(core::mem::offset_of!(CertChainContextLayout, rgp_chain) == 16);
 
-struct ChainContextPtr(core::ptr::NonNull<MinimalCertChainContext>);
+#[repr(C)]
+struct CertChainAlloc {
+    ctx: CertChainContextLayout,
+    _simple: alloc::boxed::Box<CertSimpleChainLayout>,
+    _simple_ptrs: alloc::boxed::Box<[*const CertSimpleChainLayout; 1]>,
+    _elements: Vec<alloc::boxed::Box<CertChainElementLayout>>,
+    _element_ptrs: Vec<*const CertChainElementLayout>,
+    owned_certs: Vec<*const CertContextLayout>,
+}
+
+// SAFETY: `CertChainAlloc` dimiliki eksklusif oleh `CERT_CHAINS` (`FutexLock`) dan dibebaskan via `Box::from_raw`.
+unsafe impl Send for CertChainAlloc {}
+
+struct ChainContextPtr(core::ptr::NonNull<CertChainAlloc>);
 
 // SAFETY: Dimiliki eksklusif oleh `CERT_CHAINS` (`FutexLock`) dan dibebaskan via `Box::from_raw`.
 unsafe impl Send for ChainContextPtr {}
@@ -653,62 +737,139 @@ extern "win64" fn crypt32_get_cert_chain(
     _res: u64,
     chain_out: *mut u64,
 ) -> i32 {
-    let verified = if !ctx.is_null() {
-        // SAFETY: `ctx` menunjuk `CertContextLayout` valid yang dihasilkan store.
-        let (pb, cb, ctx_store) =
-            unsafe { ((*ctx).pb_cert_encoded, (*ctx).cb_cert_encoded, (*ctx).h_cert_store) };
-        if !pb.is_null() && cb > 0 {
-            let len = usize::try_from(cb).unwrap_or(0);
-            // SAFETY: `pb` valid sepanjang `len` byte.
-            let leaf = unsafe { core::slice::from_raw_parts(pb, len) };
-            let verifier = *CRYPTO_VERIFIER.lock();
-            if let Some(v) = verifier {
-                let mut intermediates: Vec<Vec<u8>> = Vec::new();
-                {
-                    let stores = CERT_STORES.lock();
-                    for store_h in [additional, ctx_store] {
-                        if store_h == 0 {
-                            continue;
-                        }
-                        if let Some(st) = stores.iter().find(|s| s.handle == store_h) {
-                            for cert in &st.certs {
-                                if cert.as_ref() != leaf
-                                    && !intermediates.iter().any(|c| c.as_slice() == cert.as_ref())
-                                {
-                                    intermediates.push(cert.to_vec());
-                                }
-                            }
+    if ctx.is_null() {
+        return 0;
+    }
+    let mut inter_arcs: Vec<Arc<[u8]>> = Vec::new();
+    // SAFETY: `ctx` menunjuk `CertContextLayout` valid yang dihasilkan store.
+    let (pb, cb, ctx_store) =
+        unsafe { ((*ctx).pb_cert_encoded, (*ctx).cb_cert_encoded, (*ctx).h_cert_store) };
+    let verified = if !pb.is_null() && cb > 0 {
+        let len = usize::try_from(cb).unwrap_or(0);
+        // SAFETY: `pb` valid sepanjang `len` byte.
+        let leaf = unsafe { core::slice::from_raw_parts(pb, len) };
+        {
+            let stores = CERT_STORES.lock();
+            for store_h in [additional, ctx_store] {
+                if store_h == 0 {
+                    continue;
+                }
+                if let Some(st) = stores.iter().find(|s| s.handle == store_h) {
+                    for cert in &st.certs {
+                        if cert.as_ref() != leaf
+                            && !inter_arcs.iter().any(|c| c.as_ref() == cert.as_ref())
+                        {
+                            inter_arcs.push(Arc::clone(cert));
                         }
                     }
                 }
-                let roots: Vec<Vec<u8>> = cached_system_ca_arcs()
-                    .into_iter()
-                    .map(|arc| arc.to_vec())
-                    .collect();
-                v.verify_der_chain_with_intermediates(leaf, &intermediates, &roots)
-            } else {
-                false
             }
+        }
+        let verifier = *CRYPTO_VERIFIER.lock();
+        if let Some(v) = verifier {
+            let intermediates: Vec<Vec<u8>> = inter_arcs.iter().map(|a| a.to_vec()).collect();
+            let roots: Vec<Vec<u8>> = cached_system_ca_arcs()
+                .into_iter()
+                .map(|arc| arc.to_vec())
+                .collect();
+            v.verify_der_chain_with_intermediates(leaf, &intermediates, &roots)
         } else {
             false
         }
     } else {
         false
     };
+
     if !chain_out.is_null() {
-        let chain_ptr = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(MinimalCertChainContext {
-            cb_size: 16,
-            dw_error_status: if verified { 0 } else { 0x0000_0020 }, // CERT_TRUST_IS_UNTRUSTED_ROOT
+        let err_status = if verified { 0 } else { 0x0000_0020 }; // CERT_TRUST_IS_UNTRUSTED_ROOT
+        let mut owned_certs: Vec<*const CertContextLayout> = Vec::new();
+        let mut elements: Vec<alloc::boxed::Box<CertChainElementLayout>> = Vec::new();
+        let mut element_ptrs: Vec<*const CertChainElementLayout> = Vec::new();
+
+        let leaf_dup = crypt32_dup_cert_ctx(ctx);
+        let leaf_elem_ctx = if !leaf_dup.is_null() {
+            owned_certs.push(leaf_dup);
+            leaf_dup
+        } else {
+            ctx
+        };
+        let leaf_el = alloc::boxed::Box::new(CertChainElementLayout {
+            cb_size: u32::try_from(core::mem::size_of::<CertChainElementLayout>()).unwrap_or(56),
+            padding0: 0,
+            p_cert_context: leaf_elem_ctx,
+            dw_error_status: err_status,
             dw_info_status: 0,
-            c_chain: 0,
+            p_revocation_info: core::ptr::null(),
+            p_issuance_usage: core::ptr::null(),
+            p_application_usage: core::ptr::null(),
+            pwsz_extended_error_info: core::ptr::null(),
+        });
+        element_ptrs.push(core::ptr::from_ref(leaf_el.as_ref()));
+        elements.push(leaf_el);
+
+        for (idx, arc) in inter_arcs.into_iter().enumerate() {
+            let ic = alloc_cert_context_from_arc(0, arc, idx);
+            if !ic.is_null() {
+                owned_certs.push(ic);
+                let el = alloc::boxed::Box::new(CertChainElementLayout {
+                    cb_size: u32::try_from(core::mem::size_of::<CertChainElementLayout>())
+                        .unwrap_or(56),
+                    padding0: 0,
+                    p_cert_context: ic,
+                    dw_error_status: err_status,
+                    dw_info_status: 0,
+                    p_revocation_info: core::ptr::null(),
+                    p_issuance_usage: core::ptr::null(),
+                    p_application_usage: core::ptr::null(),
+                    pwsz_extended_error_info: core::ptr::null(),
+                });
+                element_ptrs.push(core::ptr::from_ref(el.as_ref()));
+                elements.push(el);
+            }
+        }
+
+        let simple = alloc::boxed::Box::new(CertSimpleChainLayout {
+            cb_size: u32::try_from(core::mem::size_of::<CertSimpleChainLayout>()).unwrap_or(40),
+            dw_error_status: err_status,
+            dw_info_status: 0,
+            c_element: u32::try_from(element_ptrs.len()).unwrap_or(1),
+            rgp_element: element_ptrs.as_ptr(),
+            p_trust_list_info: core::ptr::null(),
+            f_has_revocation_freshness_time: 0,
+            dw_revocation_freshness_time: 0,
+        });
+        let simple_ptrs = alloc::boxed::Box::new([core::ptr::from_ref(simple.as_ref())]);
+        let rgp_chain_ptr = simple_ptrs.as_ptr();
+
+        let chain_ptr = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(CertChainAlloc {
+            ctx: CertChainContextLayout {
+                cb_size: u32::try_from(core::mem::size_of::<CertChainContextLayout>())
+                    .unwrap_or(56),
+                dw_error_status: err_status,
+                dw_info_status: 0,
+                c_chain: 1,
+                rgp_chain: rgp_chain_ptr,
+                c_lower_quality_chain_context: 0,
+                padding0: 0,
+                rgp_lower_quality_chain_context: core::ptr::null(),
+                f_has_revocation_freshness_time: 0,
+                dw_revocation_freshness_time: 0,
+                dw_create_flags: 0,
+                padding1: 0,
+            },
+            _simple: simple,
+            _simple_ptrs: simple_ptrs,
+            _elements: elements,
+            _element_ptrs: element_ptrs,
+            owned_certs,
         }));
         if let Some(nn) = core::ptr::NonNull::new(chain_ptr) {
             CERT_CHAINS.lock().push(ChainContextPtr(nn));
-            // SAFETY: `chain_out` non-null writable 8 byte.
+            // SAFETY: `chain_out` non-null writable 8 byte; `ctx` berada di offset 0 `CertChainAlloc`.
             unsafe { chain_out.write(u64::try_from(chain_ptr.addr()).unwrap_or(0)) };
         }
     }
-    i32::from(verified)
+    1
 }
 
 extern "win64" fn crypt32_free_cert_chain(chain_ctx: u64) {
@@ -718,11 +879,19 @@ extern "win64" fn crypt32_free_cert_chain(chain_ctx: u64) {
     let Ok(addr) = usize::try_from(chain_ctx) else {
         return;
     };
-    let mut chains = CERT_CHAINS.lock();
-    if let Some(pos) = chains.iter().position(|c| c.0.as_ptr().addr() == addr) {
-        let removed = chains.swap_remove(pos);
+    let removed = {
+        let mut chains = CERT_CHAINS.lock();
+        chains
+            .iter()
+            .position(|c| c.0.as_ptr().addr() == addr)
+            .map(|pos| chains.swap_remove(pos))
+    };
+    if let Some(removed) = removed {
         // SAFETY: `removed.0` berasal dari `Box::into_raw` dan dimiliki eksklusif.
-        unsafe { drop(alloc::boxed::Box::from_raw(removed.0.as_ptr())) };
+        let alloc_box = unsafe { alloc::boxed::Box::from_raw(removed.0.as_ptr()) };
+        for cert_ptr in alloc_box.owned_certs {
+            let _ = crypt32_free_cert_ctx(cert_ptr);
+        }
     }
 }
 
@@ -739,7 +908,7 @@ extern "win64" fn crypt32_verify_chain_policy(
         chains.iter().find_map(|c| {
             if c.0.as_ptr().addr() == addr {
                 // SAFETY: `c.0` valid selama tersimpan di `CERT_CHAINS`.
-                Some(unsafe { c.0.as_ref().dw_error_status == 0 })
+                Some(unsafe { c.0.as_ref().ctx.dw_error_status == 0 })
             } else {
                 None
             }
@@ -1641,5 +1810,66 @@ mod tests {
         set_stub_wintrust_enabled(true);
         assert_eq!(wintrust_win_verify_trust(0, 0, 0), 0);
         set_stub_wintrust_enabled(false);
+    }
+
+    #[test]
+    fn crypt32_cert_context_has_valid_cert_info_and_populated_chain_elements() {
+        let store = crypt32_open_store(2, 0, 0, 0, 0);
+        assert_ne!(store, 0);
+        let der = [0x30u8, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x02];
+        let mut ctx_raw = 0u64;
+        assert_eq!(
+            crypt32_add_encoded_cert(
+                store,
+                1,
+                der.as_ptr(),
+                u32::try_from(der.len()).unwrap_or(0),
+                4,
+                &mut ctx_raw,
+            ),
+            1
+        );
+        assert_ne!(ctx_raw, 0);
+        let ctx_ptr = core::ptr::with_exposed_provenance::<CertContextLayout>(
+            usize::try_from(ctx_raw).unwrap_or(0),
+        );
+        // SAFETY: `ctx_ptr` dikembalikan oleh `crypt32_add_encoded_cert`.
+        unsafe {
+            assert!(!(*ctx_ptr).p_cert_info.is_null(), "pCertInfo wajib non-null");
+            let c_ext = (*ctx_ptr).p_cert_info.add(0xC0).cast::<u32>().read_unaligned();
+            let rg_ext = (*ctx_ptr).p_cert_info.add(0xC8).cast::<u64>().read_unaligned();
+            assert_eq!(c_ext, 0);
+            assert_eq!(rg_ext, 0);
+        }
+
+        let mut chain_raw = 0u64;
+        assert_eq!(crypt32_get_cert_chain(0, ctx_ptr, 0, store, 0, 0, 0, &mut chain_raw), 1);
+        assert_ne!(chain_raw, 0);
+        let chain_ptr =
+            core::ptr::with_exposed_provenance::<u8>(usize::try_from(chain_raw).unwrap_or(0));
+        // SAFETY: `chain_ptr` menunjuk `CERT_CHAIN_CONTEXT` Windows x64 (56 byte).
+        unsafe {
+            let cb_size = chain_ptr.cast::<u32>().read_unaligned();
+            let c_chain = chain_ptr.add(12).cast::<u32>().read_unaligned();
+            let rgp_chain = chain_ptr.add(16).cast::<*const *const u8>().read_unaligned();
+            assert_eq!(cb_size, 56);
+            assert_eq!(c_chain, 1);
+            assert!(!rgp_chain.is_null());
+            let simple = *rgp_chain;
+            assert!(!simple.is_null());
+            let c_elem = simple.add(12).cast::<u32>().read_unaligned();
+            let rgp_elem = simple.add(16).cast::<*const *const u8>().read_unaligned();
+            assert_eq!(c_elem, 1);
+            assert!(!rgp_elem.is_null());
+            let elem0 = *rgp_elem;
+            assert!(!elem0.is_null());
+            let elem_ctx = elem0.add(8).cast::<*const CertContextLayout>().read_unaligned();
+            assert!(!elem_ctx.is_null());
+            assert_eq!((*elem_ctx).cb_cert_encoded, u32::try_from(der.len()).unwrap_or(0));
+        }
+
+        crypt32_free_cert_chain(chain_raw);
+        assert_eq!(crypt32_free_cert_ctx(ctx_ptr), 1);
+        assert_eq!(crypt32_close_store(store, 0), 1);
     }
 }
