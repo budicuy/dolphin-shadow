@@ -613,7 +613,6 @@ define_traced_stub!(os5b_kernel32_032, "kernel32.dll", "HeapWalk", StubReturnKin
 define_traced_stub!(os5b_kernel32_033, "kernel32.dll", "K32EmptyWorkingSet", StubReturnKind::Zero);
 define_traced_stub!(os5b_kernel32_034, "kernel32.dll", "K32GetPerformanceInfo", StubReturnKind::Zero);
 define_traced_stub!(os5b_kernel32_035, "kernel32.dll", "K32QueryWorkingSetEx", StubReturnKind::Zero);
-define_traced_stub!(os5b_kernel32_036, "kernel32.dll", "OpenFileMappingA", StubReturnKind::Zero);
 define_traced_stub!(os5b_kernel32_037, "kernel32.dll", "PowerClearRequest", StubReturnKind::Zero);
 define_traced_stub!(os5b_kernel32_038, "kernel32.dll", "PowerCreateRequest", StubReturnKind::Zero);
 define_traced_stub!(os5b_kernel32_039, "kernel32.dll", "PowerSetRequest", StubReturnKind::Zero);
@@ -694,7 +693,7 @@ pub fn resolve_kernel32_wave5b_symbol(name: &str) -> Option<VirtualAddress> {
         "LCIDToLocaleName" => (k32_lcid_to_locale_name as *const ()).addr(),
         "LocalFileTimeToFileTime" => (k32_local_file_time_to_file_time as *const ()).addr(),
         "LocaleNameToLCID" => (k32_locale_name_to_lcid as *const ()).addr(),
-        "OpenFileMappingA" => (os5b_kernel32_036 as *const ()).addr(),
+        "OpenFileMappingA" => (crate::kernel32_wave3a::k32_open_file_mapping_a as *const ()).addr(),
         "PowerClearRequest" => (os5b_kernel32_037 as *const ()).addr(),
         "PowerCreateRequest" => (os5b_kernel32_038 as *const ()).addr(),
         "PowerSetRequest" => (os5b_kernel32_039 as *const ()).addr(),

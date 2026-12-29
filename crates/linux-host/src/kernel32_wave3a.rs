@@ -16,10 +16,12 @@ use crate::process_manager::{
     StartupInfoWLayout, ThreadEntry32Layout,
 };
 use crate::syscall::{
-    AT_REMOVEDIR, FileDescriptor, MAP_ANONYMOUS, MAP_PRIVATE, O_CLOEXEC, PROT_READ, PROT_WRITE,
-    S_IFDIR, S_IFMT, SEEK_CUR, SEEK_END, SEEK_SET, sys_clock_gettime_monotonic_ns,
+    AT_REMOVEDIR, Errno, FileDescriptor, MAP_ANONYMOUS, MAP_PRIVATE, MFD_CLOEXEC, O_CLOEXEC,
+    O_CREAT, O_DIRECTORY, O_EXCL, O_PATH, O_RDONLY, O_RDWR, PROT_READ, PROT_WRITE, S_IFDIR,
+    S_IFMT, SEEK_CUR, SEEK_END, SEEK_SET, sys_clock_gettime_monotonic_ns,
     sys_clock_gettime_realtime_ns, sys_close, sys_exit_group, sys_fstat_size, sys_ftruncate,
-    sys_lseek, sys_lstat, sys_mmap, sys_munmap, sys_pipe2, sys_unlinkat,
+    sys_getpid, sys_lseek, sys_lstat, sys_memfd_create, sys_mmap, sys_munmap, sys_openat,
+    sys_pipe2, sys_unlinkat,
 };
 use crate::sync_primitives::{CriticalSectionLayout, SrwLockLayout};
 use crate::win64_api::{
@@ -1449,40 +1451,155 @@ extern "win64" fn k32_create_directory_a(path: *const u8, _sec: u64) -> i32 {
     )
 }
 
-extern "win64" fn k32_create_file_mapping_w(
-    file_handle: u64,
-    _sec: u64,
-    _protect: u32,
-    max_size_high: u32,
-    max_size_low: u32,
-    _name: *const u16,
-) -> u64 {
-    let size = (u64::from(max_size_high) << 32) | u64::from(max_size_low);
-    let fd_opt = if file_handle == INVALID_HANDLE_VALUE || file_handle == 0 {
-        None
-    } else {
-        let orig_fd = with_active_runtime(|state| match state.handles.get(Handle(file_handle)) {
-            Some(windows_runtime::handle_table::HandleEntry::File(fd)) => {
-                Some(FileDescriptor::from_raw(fd.0))
+const ERROR_ALREADY_EXISTS: u32 = 183;
+
+fn resolve_shm_dir_nul() -> SmallVec<[u8; 256]> {
+    let mut root = crate::ipc_namespace::active_ipc_root();
+    if root.is_empty() {
+        root.extend_from_slice(b"/tmp/win64-ipc-");
+        let mut digits = [0u8; 12];
+        let mut n = sys_getpid();
+        let mut pos = 0usize;
+        if n == 0 {
+            digits[0] = b'0';
+            pos = 1;
+        } else {
+            while n > 0 {
+                let d = (n % 10) as u8;
+                digits[pos] = b'0'.saturating_add(d);
+                n /= 10;
+                pos += 1;
             }
-            _ => None,
-        })
-        .flatten();
-        match orig_fd {
-            Some(fd) => match crate::syscall::sys_dup(fd) {
-                Ok(dup_fd) => Some(dup_fd),
-                Err(_) => return 0,
-            },
-            None => return 0,
         }
-    };
-    let effective_size = if size > 0 {
-        usize::try_from(size).unwrap_or(0)
-    } else if let Some(fd) = fd_opt {
-        usize::try_from(sys_fstat_size(fd).unwrap_or(4096)).unwrap_or(4096)
-    } else {
-        return 0;
-    };
+        while pos > 0 {
+            pos -= 1;
+            root.push(digits[pos]);
+        }
+    }
+    let _ = crate::ipc_namespace::ensure_ipc_subdirs(&root);
+    root.extend_from_slice(b"/shm\0");
+    root
+}
+
+fn create_file_mapping_inner(
+    file_handle: u64,
+    size: u64,
+    name_utf8: Option<&str>,
+) -> u64 {
+    let (fd_opt, effective_size, already_exists) =
+        if file_handle == INVALID_HANDLE_VALUE || file_handle == 0 {
+            if let Some(name) = name_utf8.filter(|s| !s.is_empty()) {
+                let shm_dir = resolve_shm_dir_nul();
+                let Ok(dir_fd) = sys_openat(
+                    FileDescriptor::AT_FDCWD,
+                    &shm_dir,
+                    O_DIRECTORY | O_PATH | O_CLOEXEC,
+                    0,
+                ) else {
+                    set_current_last_error(ERROR_FILE_NOT_FOUND);
+                    return 0;
+                };
+                let shm_file = crate::ipc_namespace::format_shm_filename(name);
+                let open_res = sys_openat(
+                    dir_fd,
+                    &shm_file,
+                    O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC,
+                    0o600,
+                );
+                let (fd, exists) = match open_res {
+                    Ok(fd) => (fd, false),
+                    Err(Errno::EEXIST) => match sys_openat(dir_fd, &shm_file, O_RDWR | O_CLOEXEC, 0)
+                    {
+                        Ok(fd) => (fd, true),
+                        Err(_) => {
+                            let _ = sys_close(dir_fd);
+                            set_current_last_error(ERROR_FILE_NOT_FOUND);
+                            return 0;
+                        }
+                    },
+                    Err(_) => {
+                        let _ = sys_close(dir_fd);
+                        set_current_last_error(ERROR_FILE_NOT_FOUND);
+                        return 0;
+                    }
+                };
+                let _ = sys_close(dir_fd);
+                let eff = if exists {
+                    let cur = sys_fstat_size(fd).unwrap_or(0);
+                    let chosen = if cur > 0 { cur } else { size };
+                    usize::try_from(chosen).unwrap_or(0)
+                } else {
+                    if size == 0 {
+                        let _ = sys_close(fd);
+                        set_current_last_error(ERROR_INVALID_PARAMETER);
+                        return 0;
+                    }
+                    let Ok(size_i64) = i64::try_from(size) else {
+                        let _ = sys_close(fd);
+                        set_current_last_error(ERROR_INVALID_PARAMETER);
+                        return 0;
+                    };
+                    if sys_ftruncate(fd, size_i64).is_err() {
+                        let _ = sys_close(fd);
+                        set_current_last_error(ERROR_INVALID_PARAMETER);
+                        return 0;
+                    }
+                    usize::try_from(size).unwrap_or(0)
+                };
+                if eff == 0 {
+                    let _ = sys_close(fd);
+                    set_current_last_error(ERROR_INVALID_PARAMETER);
+                    return 0;
+                }
+                (Some(fd), eff, exists)
+            } else {
+                if size == 0 {
+                    set_current_last_error(ERROR_INVALID_PARAMETER);
+                    return 0;
+                }
+                let Ok(size_i64) = i64::try_from(size) else {
+                    set_current_last_error(ERROR_INVALID_PARAMETER);
+                    return 0;
+                };
+                let Ok(fd) = sys_memfd_create(b"win64-shm\0", MFD_CLOEXEC) else {
+                    set_current_last_error(ERROR_INVALID_PARAMETER);
+                    return 0;
+                };
+                if sys_ftruncate(fd, size_i64).is_err() {
+                    let _ = sys_close(fd);
+                    set_current_last_error(ERROR_INVALID_PARAMETER);
+                    return 0;
+                }
+                (Some(fd), usize::try_from(size).unwrap_or(0), false)
+            }
+        } else {
+            let orig_fd = with_active_runtime(|state| match state.handles.get(Handle(file_handle)) {
+                Some(windows_runtime::handle_table::HandleEntry::File(fd)) => {
+                    Some(FileDescriptor::from_raw(fd.0))
+                }
+                _ => None,
+            })
+            .flatten();
+            let fd = match orig_fd {
+                Some(fd) => match crate::syscall::sys_dup(fd) {
+                    Ok(dup_fd) => dup_fd,
+                    Err(_) => {
+                        set_current_last_error(ERROR_INVALID_HANDLE);
+                        return 0;
+                    }
+                },
+                None => {
+                    set_current_last_error(ERROR_INVALID_HANDLE);
+                    return 0;
+                }
+            };
+            let eff = if size > 0 {
+                usize::try_from(size).unwrap_or(0)
+            } else {
+                usize::try_from(sys_fstat_size(fd).unwrap_or(4096)).unwrap_or(4096)
+            };
+            (Some(fd), eff, false)
+        };
     let id = NEXT_MAP_ID.fetch_add(1, Ordering::Relaxed).max(1);
     FILE_MAPPINGS.lock().push(FileMappingRecord {
         id,
@@ -1499,7 +1616,14 @@ extern "win64" fn k32_create_file_mapping_w(
     })
     .flatten();
     match inserted {
-        Some(h) => h,
+        Some(h) => {
+            set_current_last_error(if already_exists {
+                ERROR_ALREADY_EXISTS
+            } else {
+                0
+            });
+            h
+        }
         None => {
             release_file_mapping(id);
             0
@@ -1507,22 +1631,156 @@ extern "win64" fn k32_create_file_mapping_w(
     }
 }
 
-extern "win64" fn k32_create_file_mapping_a(
+extern "win64" fn k32_create_file_mapping_w(
     file_handle: u64,
-    sec: u64,
-    protect: u32,
+    _sec: u64,
+    _protect: u32,
     max_size_high: u32,
     max_size_low: u32,
-    _name: *const u8,
+    name: *const u16,
 ) -> u64 {
-    k32_create_file_mapping_w(
-        file_handle,
-        sec,
-        protect,
-        max_size_high,
-        max_size_low,
-        core::ptr::null(),
-    )
+    let size = (u64::from(max_size_high) << 32) | u64::from(max_size_low);
+    let name_bytes = read_wide_string(name);
+    let name_str = name_bytes
+        .as_deref()
+        .and_then(|b| core::str::from_utf8(b).ok());
+    create_file_mapping_inner(file_handle, size, name_str)
+}
+
+extern "win64" fn k32_create_file_mapping_a(
+    file_handle: u64,
+    _sec: u64,
+    _protect: u32,
+    max_size_high: u32,
+    max_size_low: u32,
+    name: *const u8,
+) -> u64 {
+    let size = (u64::from(max_size_high) << 32) | u64::from(max_size_low);
+    let name_bytes = read_ansi_string(name);
+    let name_str = name_bytes
+        .as_deref()
+        .and_then(|b| core::str::from_utf8(b).ok());
+    create_file_mapping_inner(file_handle, size, name_str)
+}
+
+fn open_file_mapping_inner(desired_access: u32, name_utf8: Option<&str>) -> u64 {
+    const FILE_MAP_COPY: u32 = 0x0001;
+    const FILE_MAP_WRITE: u32 = 0x0002;
+    const FILE_MAP_ALL_ACCESS: u32 = 0x000F_001F;
+    let Some(name) = name_utf8.filter(|s| !s.is_empty()) else {
+        set_current_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    let shm_dir = resolve_shm_dir_nul();
+    let Ok(dir_fd) = sys_openat(
+        FileDescriptor::AT_FDCWD,
+        &shm_dir,
+        O_DIRECTORY | O_PATH | O_CLOEXEC,
+        0,
+    ) else {
+        set_current_last_error(ERROR_FILE_NOT_FOUND);
+        return 0;
+    };
+    let shm_file = crate::ipc_namespace::format_shm_filename(name);
+    let needs_write =
+        (desired_access & (FILE_MAP_COPY | FILE_MAP_WRITE)) != 0 || desired_access == FILE_MAP_ALL_ACCESS;
+    let open_flags = if needs_write {
+        O_RDWR | O_CLOEXEC
+    } else {
+        O_RDONLY | O_CLOEXEC
+    };
+    let fd = match sys_openat(dir_fd, &shm_file, open_flags, 0) {
+        Ok(fd) => fd,
+        Err(_) => {
+            let _ = sys_close(dir_fd);
+            set_current_last_error(ERROR_FILE_NOT_FOUND);
+            return 0;
+        }
+    };
+    let _ = sys_close(dir_fd);
+    let size = usize::try_from(sys_fstat_size(fd).unwrap_or(0)).unwrap_or(0);
+    if size == 0 {
+        let _ = sys_close(fd);
+        set_current_last_error(ERROR_FILE_NOT_FOUND);
+        return 0;
+    }
+    let id = NEXT_MAP_ID.fetch_add(1, Ordering::Relaxed).max(1);
+    FILE_MAPPINGS.lock().push(FileMappingRecord {
+        id,
+        fd: Some(fd),
+        size,
+    });
+    let inserted = with_active_runtime(|state| {
+        state
+            .handles
+            .insert(windows_runtime::handle_table::HandleEntry::FileMapping(
+                windows_runtime::nt_types::FileMappingId(id),
+            ))
+            .map(|h| h.0)
+    })
+    .flatten();
+    match inserted {
+        Some(h) => {
+            set_current_last_error(0);
+            h
+        }
+        None => {
+            release_file_mapping(id);
+            0
+        }
+    }
+}
+
+/// k32_open_file_mapping_w - Membuka objek pemetaan memori bernama lintas proses (UTF-16).
+///
+/// # Parameters
+/// - `desired_access`: Bitmask akses `FILE_MAP_*`.
+/// - `_inherit_handle`: Flag pewarisan (ditangani pada Wave B).
+/// - `name`: Nama objek UTF-16 berakhiran NUL.
+///
+/// # Returns
+/// Handle `FileMapping` valid bila ditemukan, atau `0` dengan `GetLastError()` disetel.
+///
+/// # Context
+/// Membuka berkas backing `<ipc>/shm/s_<16hex>` dengan hash case-insensitive yang sama dengan `CreateFileMapping*`.
+pub(crate) extern "win64" fn k32_open_file_mapping_w(
+    desired_access: u32,
+    _inherit_handle: i32,
+    name: *const u16,
+) -> u64 {
+    let name_bytes = read_wide_string(name);
+    let name_str = name_bytes
+        .as_deref()
+        .and_then(|b| core::str::from_utf8(b).ok());
+    let h = open_file_mapping_inner(desired_access, name_str);
+    trace_named_call("kernel32.dll", "OpenFileMappingW", h);
+    h
+}
+
+/// k32_open_file_mapping_a - Membuka objek pemetaan memori bernama lintas proses (ANSI/UTF-8).
+///
+/// # Parameters
+/// - `desired_access`: Bitmask akses `FILE_MAP_*`.
+/// - `_inherit_handle`: Flag pewarisan (ditangani pada Wave B).
+/// - `name`: Nama objek ANSI/UTF-8 berakhiran NUL.
+///
+/// # Returns
+/// Handle `FileMapping` valid bila ditemukan, atau `0` dengan `GetLastError()` disetel.
+///
+/// # Context
+/// Membuka berkas backing `<ipc>/shm/s_<16hex>` dengan hash case-insensitive yang sama dengan `CreateFileMapping*`.
+pub(crate) extern "win64" fn k32_open_file_mapping_a(
+    desired_access: u32,
+    _inherit_handle: i32,
+    name: *const u8,
+) -> u64 {
+    let name_bytes = read_ansi_string(name);
+    let name_str = name_bytes
+        .as_deref()
+        .and_then(|b| core::str::from_utf8(b).ok());
+    let h = open_file_mapping_inner(desired_access, name_str);
+    trace_named_call("kernel32.dll", "OpenFileMappingA", h);
+    h
 }
 
 pub(crate) extern "win64" fn k32_map_view_of_file(
@@ -3649,5 +3907,152 @@ mod tests {
             assert_eq!(first_w.read(), u16::from(b'"'));
             assert_eq!(first_w.add(1).read(), u16::from(b'C'));
         }
+    }
+
+    #[test]
+    fn kernel32_named_and_anonymous_file_mapping_share_memory_across_handles() {
+        let _serial = crate::win64_api::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
+        let mut thread_ctx = match crate::thread_context::ThreadContext::allocate(
+            0x1_4000_0000,
+            0x7FFF_1000,
+            0x7FFF_0000,
+        ) {
+            Ok(c) => c,
+            Err(err) => panic!("ThreadContext failed: {err:?}"),
+        };
+        let self_ptr = core::ptr::from_mut(&mut thread_ctx);
+        thread_ctx.set_host_context_ptr(self_ptr);
+        assert_eq!(thread_ctx.install_gs(), Ok(()));
+        let state = crate::win64_api::tests::make_test_state_for_sibling();
+        let lock = crate::sync_primitives::FutexLock::new(state);
+        let _guard = crate::win64_api::ActiveRuntimeGuard::install(&lock);
+
+        let pid = crate::syscall::sys_getpid();
+        let mut root = SmallVec::<[u8; 128]>::new();
+        root.extend_from_slice(b"/tmp/win64_shm_test_");
+        let mut digits = [0u8; 12];
+        let mut n = pid;
+        let mut pos = 0usize;
+        if n == 0 {
+            digits[0] = b'0';
+            pos = 1;
+        } else {
+            while n > 0 {
+                let d = (n % 10) as u8;
+                digits[pos] = b'0'.saturating_add(d);
+                n /= 10;
+                pos += 1;
+            }
+        }
+        while pos > 0 {
+            pos -= 1;
+            root.push(digits[pos]);
+        }
+        let prev_root = crate::ipc_namespace::active_ipc_root();
+        crate::ipc_namespace::set_active_ipc_root(&root);
+        if let Err(err) = crate::ipc_namespace::ensure_ipc_subdirs(&root) {
+            panic!("ensure_ipc_subdirs failed: {err:?}");
+        }
+
+        let shm_file = crate::ipc_namespace::format_shm_filename(r"Local\ZfbTex_Test");
+        let mut shm_dir = root.clone();
+        shm_dir.extend_from_slice(b"/shm\0");
+        let _ = crate::ipc_namespace::unlink_in_dir(&shm_dir, &shm_file);
+
+        let h1 = k32_create_file_mapping_a(
+            INVALID_HANDLE_VALUE,
+            0,
+            0x04,
+            0,
+            4096,
+            c"Local\\ZfbTex_Test".as_ptr().cast(),
+        );
+        assert_ne!(h1, 0);
+        assert_eq!(crate::win64_api::try_get_current_last_error(), Some(0));
+
+        let mut wide_name = utf8_to_utf16le(r"global\zfbtex_test");
+        wide_name.push(0);
+        let h2 = k32_create_file_mapping_w(
+            INVALID_HANDLE_VALUE,
+            0,
+            0x04,
+            0,
+            0,
+            wide_name.as_ptr(),
+        );
+        assert_ne!(h2, 0);
+        assert_eq!(crate::win64_api::try_get_current_last_error(), Some(183));
+
+        let h3 = k32_open_file_mapping_a(0x0002, 0, c"Local\\ZfbTex_Test".as_ptr().cast());
+        assert_ne!(h3, 0);
+
+        let v1 = k32_map_view_of_file(h1, 0x0002, 0, 0, 4096);
+        let v3 = k32_map_view_of_file(h3, 0x0004, 0, 0, 4096);
+        assert!(!v1.is_null());
+        assert!(!v3.is_null());
+        // SAFETY: `v1` dan `v3` dipetakan `MAP_SHARED` sepanjang 4096 byte.
+        unsafe {
+            core::ptr::copy_nonoverlapping([0xDEu8, 0xAD, 0xBE, 0xEF].as_ptr(), v1, 4);
+            let mut readback = [0u8; 4];
+            core::ptr::copy_nonoverlapping(v3, readback.as_mut_ptr(), 4);
+            assert_eq!(readback, [0xDE, 0xAD, 0xBE, 0xEF]);
+        }
+        assert_eq!(k32_unmap_view_of_file(v1), 1);
+        assert_eq!(k32_unmap_view_of_file(v3), 1);
+
+        let mut missing_w = utf8_to_utf16le(r"Global\DoesNotExist_999");
+        missing_w.push(0);
+        assert_eq!(k32_open_file_mapping_w(0x0004, 0, missing_w.as_ptr()), 0);
+        assert_eq!(crate::win64_api::try_get_current_last_error(), Some(2));
+
+        // Mapping anonim wajib memakai memfd (`fd.is_some()`).
+        let h_anon = k32_create_file_mapping_w(
+            INVALID_HANDLE_VALUE,
+            0,
+            0x04,
+            0,
+            4096,
+            core::ptr::null(),
+        );
+        assert_ne!(h_anon, 0);
+        let anon_id = with_active_runtime(|s| match s.handles.get(Handle(h_anon)) {
+            Some(windows_runtime::handle_table::HandleEntry::FileMapping(mid)) => Some(mid.0),
+            _ => None,
+        })
+        .flatten();
+        let Some(anon_mid) = anon_id else {
+            panic!("expected FileMapping handle for anonymous mapping");
+        };
+        assert!(
+            FILE_MAPPINGS
+                .lock()
+                .iter()
+                .any(|r| r.id == anon_mid && r.fd.is_some())
+        );
+        let va = k32_map_view_of_file(h_anon, 0x0002, 0, 0, 4096);
+        assert!(!va.is_null());
+        // SAFETY: `va` dipetakan `PROT_READ | PROT_WRITE` sepanjang 4096 byte.
+        unsafe {
+            va.write(0x77);
+            assert_eq!(va.read(), 0x77);
+        }
+        assert_eq!(k32_unmap_view_of_file(va), 1);
+
+        let _ = crate::win64_api::win64_close_handle(h_anon);
+        let _ = crate::win64_api::win64_close_handle(h3);
+        let _ = crate::win64_api::win64_close_handle(h2);
+        let _ = crate::win64_api::win64_close_handle(h1);
+        let _ = crate::ipc_namespace::unlink_in_dir(&shm_dir, &shm_file);
+        let mut pipes_dir = root.clone();
+        pipes_dir.extend_from_slice(b"/pipes\0");
+        let mut proc_dir = root.clone();
+        proc_dir.extend_from_slice(b"/proc\0");
+        let mut root_nul = root.clone();
+        root_nul.push(0);
+        let _ = sys_unlinkat(FileDescriptor::AT_FDCWD, &pipes_dir, AT_REMOVEDIR);
+        let _ = sys_unlinkat(FileDescriptor::AT_FDCWD, &shm_dir, AT_REMOVEDIR);
+        let _ = sys_unlinkat(FileDescriptor::AT_FDCWD, &proc_dir, AT_REMOVEDIR);
+        let _ = sys_unlinkat(FileDescriptor::AT_FDCWD, &root_nul, AT_REMOVEDIR);
+        crate::ipc_namespace::set_active_ipc_root(&prev_root);
     }
 }
