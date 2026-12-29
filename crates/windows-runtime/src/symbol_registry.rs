@@ -543,6 +543,8 @@ pub enum SymbolId {
     WaveFourC(u16),
     /// Simbol ordinal tambahan Milestone 4 Wave 4C (berindeks ke `WAVE_FOUR_C_ORDINALS`).
     WaveFourCOrdinal(u16),
+    /// Simbol bernama tambahan Milestone 5 Wave 5A (berindeks ke `WAVE_FIVE_A_EXTRA_SYMBOLS`).
+    WaveFiveA(u16),
 }
 
 /// OrdinalSymbolEntry - Satu entri tabel simbol yang diimpor berdasarkan ordinal 16-bit.
@@ -1449,6 +1451,32 @@ pub static WAVE_FOUR_C_SYMBOLS: [SymbolEntry; WAVE_FOUR_C_TOTAL_NAMED] =
 pub static WAVE_FOUR_C_ALL_ORDINALS: [OrdinalSymbolEntry; WAVE_FOUR_C_TOTAL_ORDINALS] =
     build_wave_four_c_ordinals();
 
+const WAVE_FIVE_A_TOTAL_NAMED: usize =
+    WAVE_FOUR_C_TOTAL_NAMED + crate::wave5a_symbols::WAVE_FIVE_A_EXTRA_COUNT;
+
+const fn build_wave_five_a_symbols() -> [SymbolEntry; WAVE_FIVE_A_TOTAL_NAMED] {
+    let mut out = [SymbolEntry {
+        id: SymbolId::GetStdHandle,
+        library: "kernel32.dll",
+        name: "GetStdHandle",
+    }; WAVE_FIVE_A_TOTAL_NAMED];
+    let mut i = 0usize;
+    while i < WAVE_FOUR_C_TOTAL_NAMED {
+        out[i] = WAVE_FOUR_C_SYMBOLS[i];
+        i += 1;
+    }
+    let mut j = 0usize;
+    while j < crate::wave5a_symbols::WAVE_FIVE_A_EXTRA_SYMBOLS.len() {
+        out[WAVE_FOUR_C_TOTAL_NAMED + j] = crate::wave5a_symbols::WAVE_FIVE_A_EXTRA_SYMBOLS[j];
+        j += 1;
+    }
+    out
+}
+
+/// WAVE_FIVE_A_SYMBOLS - Daftar statis seluruh 1.249 simbol bernama M0–M5 Wave 5A.
+pub static WAVE_FIVE_A_SYMBOLS: [SymbolEntry; WAVE_FIVE_A_TOTAL_NAMED] =
+    build_wave_five_a_symbols();
+
 /// SymbolRegistry - Tabel resolusi simbol host dan auditor impor PE32+.
 #[derive(Clone, Copy, Debug)]
 pub struct SymbolRegistry {
@@ -1587,6 +1615,14 @@ impl SymbolRegistry {
         }
     }
 
+    /// wave_five_a - Membuat registri seluruh simbol M0–M5 Wave 5A (1.249 nama + 90 ordinal).
+    pub fn wave_five_a() -> Self {
+        Self {
+            entries: &WAVE_FIVE_A_SYMBOLS,
+            ordinal_entries: &WAVE_FOUR_C_ALL_ORDINALS,
+        }
+    }
+
     /// entries - Mengembalikan irisan seluruh entri simbol terdaftar.
     ///
     /// # Returns
@@ -1624,6 +1660,8 @@ impl SymbolRegistry {
             || lowercase_library.starts_with("api-ms-win-core-")
         {
             "kernel32.dll"
+        } else if lowercase_library.starts_with("api-ms-win-crt-") {
+            "msvcrt.dll"
         } else if lowercase_library.starts_with("api-ms-win-security-") {
             "advapi32.dll"
         } else if lowercase_library.starts_with("ext-ms-win-ntuser-") {
@@ -2176,6 +2214,72 @@ mod tests {
                     "duplicate named symbol {}!{}",
                     entries[i].library,
                     entries[j].name
+                );
+            }
+        }
+        let ords = registry.ordinal_entries();
+        for i in 0..ords.len() {
+            for j in (i + 1)..ords.len() {
+                assert!(
+                    ords[i].library != ords[j].library || ords[i].ordinal != ords[j].ordinal,
+                    "duplicate ordinal symbol {}!#{}",
+                    ords[i].library,
+                    ords[i].ordinal
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn symbol_registry_wave_five_a_forwards_ucrt_and_resolves_all_1249_named_without_duplicates() {
+        assert_eq!(
+            SymbolRegistry::canonicalize_library_name("api-ms-win-crt-runtime-l1-1-0.dll"),
+            "msvcrt.dll"
+        );
+        assert_eq!(
+            SymbolRegistry::canonicalize_library_name("api-ms-win-crt-stdio-l1-1-0.dll"),
+            "msvcrt.dll"
+        );
+        assert_eq!(
+            SymbolRegistry::canonicalize_library_name("api-ms-win-crt-math-l1-1-0.dll"),
+            "msvcrt.dll"
+        );
+        assert_eq!(
+            SymbolRegistry::canonicalize_library_name("api-ms-win-crt_custom.dll"),
+            "api-ms-win-crt_custom.dll"
+        );
+
+        let registry = SymbolRegistry::wave_five_a();
+        assert_eq!(registry.entries().len(), 1249);
+        assert_eq!(registry.ordinal_entries().len(), 90);
+
+        for (dll, name) in [
+            ("dinput8.dll", "DirectInput8Create"),
+            ("cfgmgr32.dll", "CM_Locate_DevNodeW"),
+            ("secur32.dll", "AcquireCredentialsHandleW"),
+            ("userenv.dll", "GetUserProfileDirectoryW"),
+            ("wininet.dll", "InternetOpenA"),
+            ("vcruntime140.dll", "__C_specific_handler"),
+            ("msvcp140.dll", "_Mtx_lock"),
+            ("concrt140.dll", "?Free@Concurrency@@YAXPEAX@Z"),
+            ("advapi32.dll", "EventSetInformation"),
+            ("api-ms-win-crt-stdio-l1-1-0.dll", "__acrt_iob_func"),
+            ("api-ms-win-crt-heap-l1-1-0.dll", "malloc"),
+        ] {
+            assert!(
+                registry.resolve(dll, name).is_some(),
+                "missing wave 5a symbol {dll}!{name}"
+            );
+        }
+
+        let entries = registry.entries();
+        for i in 0..entries.len() {
+            for j in (i + 1)..entries.len() {
+                assert!(
+                    entries[i].library != entries[j].library || entries[i].name != entries[j].name,
+                    "duplicate named symbol {}!{}",
+                    entries[i].library,
+                    entries[i].name
                 );
             }
         }

@@ -264,6 +264,8 @@ pub enum BuiltinPriority {
     /// Modul builtin selalu memprioritaskan implementasi host di atas berkas `.dll` disk.
     #[default]
     OverrideDisk,
+    /// Modul builtin hanya dipakai bila berkas `.dll` dengan nama sama tidak ditemukan di disk.
+    FallbackAfterDisk,
 }
 
 /// extract_module_basename - Mengekstrak nama berkas modul dari path Windows maupun Unix.
@@ -316,7 +318,7 @@ impl BuiltinModuleRegistry {
         }
     }
 
-    /// register - Mendaftarkan satu modul virtual/builtin host.
+    /// register - Mendaftarkan satu modul virtual/builtin host dengan prioritas `OverrideDisk`.
     ///
     /// # Parameters
     /// - `name`: Nama DLL (dinormalisasi lowercase ASCII).
@@ -326,6 +328,26 @@ impl BuiltinModuleRegistry {
     /// # Context
     /// Memungkinkan M2 mendaftarkan `vulkan-1.dll` tanpa mengubah logika inti `ModuleLoader`.
     pub fn register(&mut self, name: &str, handle: ModuleHandle, resolver: BuiltinSymbolResolver) {
+        self.register_with_priority(name, handle, resolver, BuiltinPriority::OverrideDisk);
+    }
+
+    /// register_with_priority - Mendaftarkan satu modul virtual/builtin host beserta prioritas disknya.
+    ///
+    /// # Parameters
+    /// - `name`: Nama DLL (dinormalisasi lowercase ASCII).
+    /// - `handle`: Handle sintetis unik modul.
+    /// - `resolver`: Fungsi resolusi simbol untuk modul tersebut.
+    /// - `priority`: Kebijakan pencarian terhadap DLL di disk (`OverrideDisk` atau `FallbackAfterDisk`).
+    ///
+    /// # Context
+    /// Re-registrasi nama yang sama memperbarui `handle`, `resolver`, dan `priority`.
+    pub fn register_with_priority(
+        &mut self,
+        name: &str,
+        handle: ModuleHandle,
+        resolver: BuiltinSymbolResolver,
+        priority: BuiltinPriority,
+    ) {
         let canonical_name = normalize_ascii_lower(name);
         if let Some(existing) = self
             .entries
@@ -334,13 +356,14 @@ impl BuiltinModuleRegistry {
         {
             existing.handle = handle;
             existing.resolver = resolver;
+            existing.priority = priority;
             return;
         }
         self.entries.push(BuiltinModuleEntry {
             canonical_name,
             handle,
             resolver,
-            priority: BuiltinPriority::OverrideDisk,
+            priority,
         });
     }
 
@@ -502,6 +525,46 @@ mod tests {
                 .find_by_path_or_name(r"D:\HSR\StarRail_Data\Plugins\x86_64\VULKAN-1.DLL")
                 .map(|entry| (entry.handle, entry.priority)),
             Some((handle, BuiltinPriority::OverrideDisk))
+        );
+    }
+
+    #[test]
+    fn builtin_module_registry_preserves_override_and_fallback_after_disk_priorities() {
+        let mut registry = BuiltinModuleRegistry::new();
+        let override_handle = ModuleHandle(0xFFFF_0000_0000_0023);
+        let fallback_handle = ModuleHandle(0xFFFF_0000_0000_0027);
+        registry.register_with_priority(
+            "dinput8.dll",
+            override_handle,
+            sample_resolver,
+            BuiltinPriority::OverrideDisk,
+        );
+        registry.register_with_priority(
+            "VCRUNTIME140.DLL",
+            fallback_handle,
+            sample_resolver,
+            BuiltinPriority::FallbackAfterDisk,
+        );
+
+        assert_eq!(
+            registry.find("DINPUT8.DLL").map(|entry| (entry.handle, entry.priority)),
+            Some((override_handle, BuiltinPriority::OverrideDisk))
+        );
+        assert_eq!(
+            registry.find("vcruntime140.dll").map(|entry| (entry.handle, entry.priority)),
+            Some((fallback_handle, BuiltinPriority::FallbackAfterDisk))
+        );
+
+        // Re-registrasi wajib memperbarui priority bila modul sama didaftarkan ulang.
+        registry.register_with_priority(
+            "vcruntime140.dll",
+            fallback_handle,
+            sample_resolver,
+            BuiltinPriority::OverrideDisk,
+        );
+        assert_eq!(
+            registry.find("vcruntime140.dll").map(|entry| entry.priority),
+            Some(BuiltinPriority::OverrideDisk)
         );
     }
 }
