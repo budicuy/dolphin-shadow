@@ -54,6 +54,28 @@ pub const XDG_TOPLEVEL_DESTROY: u32 = 0;
 pub const XDG_TOPLEVEL_SET_TITLE: u32 = 2;
 /// Opcode `xdg_toplevel.set_app_id`.
 pub const XDG_TOPLEVEL_SET_APP_ID: u32 = 3;
+/// Opcode `xdg_toplevel.set_fullscreen`.
+pub const XDG_TOPLEVEL_SET_FULLSCREEN: u32 = 11;
+/// Opcode `xdg_toplevel.unset_fullscreen`.
+pub const XDG_TOPLEVEL_UNSET_FULLSCREEN: u32 = 12;
+
+// Opcode terverifikasi dari `/usr/share/wayland-protocols/stable/viewporter/viewporter.xml` (v1).
+/// Opcode `wp_viewporter.destroy`.
+pub const WP_VIEWPORTER_DESTROY: u32 = 0;
+/// Opcode `wp_viewporter.get_viewport`.
+pub const WP_VIEWPORTER_GET_VIEWPORT: u32 = 1;
+/// Opcode `wp_viewport.destroy`.
+pub const WP_VIEWPORT_DESTROY: u32 = 0;
+/// Opcode `wp_viewport.set_destination`.
+pub const WP_VIEWPORT_SET_DESTINATION: u32 = 2;
+
+// Opcode terverifikasi dari `/usr/share/wayland-protocols/staging/fractional-scale/fractional-scale-v1.xml` (v1).
+/// Opcode `wp_fractional_scale_manager_v1.destroy`.
+pub const WP_FRACTIONAL_SCALE_MGR_DESTROY: u32 = 0;
+/// Opcode `wp_fractional_scale_manager_v1.get_fractional_scale`.
+pub const WP_FRACTIONAL_SCALE_MGR_GET: u32 = 1;
+/// Opcode `wp_fractional_scale_v1.destroy`.
+pub const WP_FRACTIONAL_SCALE_DESTROY: u32 = 0;
 
 /// Versi maksimum `xdg_shell` yang dicocokkan dengan XML terpasang.
 pub const XDG_SHELL_VERSION: u32 = 7;
@@ -272,6 +294,144 @@ pub struct ZwpLockedPointerListener {
 }
 
 const _: () = assert!(core::mem::size_of::<ZwpLockedPointerListener>() == 16);
+
+/// WpFractionalScaleListener - Callback event `wp_fractional_scale_v1` (1 event = 8 byte).
+#[repr(C)]
+pub struct WpFractionalScaleListener {
+    /// Event `[0] preferred_scale "u"` (pembilang per 120).
+    pub preferred_scale: unsafe extern "C" fn(*mut c_void, *mut c_void, u32),
+}
+
+const _: () = assert!(core::mem::size_of::<WpFractionalScaleListener>() == 8);
+
+/// ScalingInterfaces - Kumpulan pointer `'static` `WlInterface` untuk `wp_viewporter` dan `wp_fractional_scale_v1`.
+#[derive(Clone, Copy)]
+pub struct ScalingInterfaces {
+    /// Pointer `wp_viewporter_interface`.
+    pub viewporter: *const WlInterface,
+    /// Pointer `wp_viewport_interface`.
+    pub viewport: *const WlInterface,
+    /// Pointer `wp_fractional_scale_manager_v1_interface`.
+    pub fractional_scale_manager: *const WlInterface,
+    /// Pointer `wp_fractional_scale_v1_interface`.
+    pub fractional_scale: *const WlInterface,
+}
+
+// SAFETY: Seluruh pointer merujuk alokasi `Box::leak` immutable di dalam `OnceLock`.
+unsafe impl Send for ScalingInterfaces {}
+// SAFETY: Seluruh pointer merujuk alokasi `Box::leak` immutable di dalam `OnceLock`.
+unsafe impl Sync for ScalingInterfaces {}
+
+static SCALING_INTERFACES: OnceLock<ScalingInterfaces> = OnceLock::new();
+
+impl ScalingInterfaces {
+    /// init - Menginisialisasi tabel protokol `wp_viewporter` dan `wp_fractional_scale_v1` sekali seumur proses.
+    ///
+    /// # Parameters
+    /// - `wl_surface_iface`: Pointer `wl_surface_interface` dari `libwayland-client.so.0`.
+    ///
+    /// # Returns
+    /// Kumpulan pointer `'static` ke definisi `WlInterface` v1.
+    ///
+    /// # Context
+    /// Aman dipanggil dari thread mana pun; diinisialisasi tepat sekali lewat `OnceLock`.
+    pub fn init(wl_surface_iface: *const WlInterface) -> Self {
+        *SCALING_INTERFACES.get_or_init(|| Self::build(wl_surface_iface))
+    }
+
+    fn build(wl_surface_iface: *const WlInterface) -> Self {
+        let null_types = leak_types(vec![core::ptr::null(); 4]);
+
+        let viewport_iface = leak_interface(WlInterface {
+            name: c"wp_viewport".as_ptr(),
+            version: 1,
+            method_count: 3,
+            methods: leak_messages(vec![
+                WlMessage {
+                    name: c"destroy".as_ptr(),
+                    signature: c"".as_ptr(),
+                    types: null_types,
+                },
+                WlMessage {
+                    name: c"set_source".as_ptr(),
+                    signature: c"ffff".as_ptr(),
+                    types: null_types,
+                },
+                WlMessage {
+                    name: c"set_destination".as_ptr(),
+                    signature: c"ii".as_ptr(),
+                    types: null_types,
+                },
+            ]),
+            event_count: 0,
+            events: core::ptr::null(),
+        });
+
+        let viewporter_iface = leak_interface(WlInterface {
+            name: c"wp_viewporter".as_ptr(),
+            version: 1,
+            method_count: 2,
+            methods: leak_messages(vec![
+                WlMessage {
+                    name: c"destroy".as_ptr(),
+                    signature: c"".as_ptr(),
+                    types: null_types,
+                },
+                WlMessage {
+                    name: c"get_viewport".as_ptr(),
+                    signature: c"no".as_ptr(),
+                    types: leak_types(vec![viewport_iface, wl_surface_iface]),
+                },
+            ]),
+            event_count: 0,
+            events: core::ptr::null(),
+        });
+
+        let fractional_scale_iface = leak_interface(WlInterface {
+            name: c"wp_fractional_scale_v1".as_ptr(),
+            version: 1,
+            method_count: 1,
+            methods: leak_messages(vec![WlMessage {
+                name: c"destroy".as_ptr(),
+                signature: c"".as_ptr(),
+                types: null_types,
+            }]),
+            event_count: 1,
+            events: leak_messages(vec![WlMessage {
+                name: c"preferred_scale".as_ptr(),
+                signature: c"u".as_ptr(),
+                types: null_types,
+            }]),
+        });
+
+        let fractional_scale_manager_iface = leak_interface(WlInterface {
+            name: c"wp_fractional_scale_manager_v1".as_ptr(),
+            version: 1,
+            method_count: 2,
+            methods: leak_messages(vec![
+                WlMessage {
+                    name: c"destroy".as_ptr(),
+                    signature: c"".as_ptr(),
+                    types: null_types,
+                },
+                WlMessage {
+                    name: c"get_fractional_scale".as_ptr(),
+                    signature: c"no".as_ptr(),
+                    types: leak_types(vec![fractional_scale_iface, wl_surface_iface]),
+                },
+            ]),
+            event_count: 0,
+            events: core::ptr::null(),
+        });
+
+        Self {
+            viewporter: viewporter_iface,
+            viewport: viewport_iface,
+            fractional_scale_manager: fractional_scale_manager_iface,
+            fractional_scale: fractional_scale_iface,
+        }
+    }
+}
 
 /// UnstablePointerInterfaces - Kumpulan pointer `'static` `WlInterface` untuk unstable pointer v1.
 #[derive(Clone, Copy)]
@@ -795,6 +955,54 @@ mod tests {
             assert_eq!((*unstable.locked_pointer).version, 1);
             assert_eq!((*unstable.locked_pointer).event_count, 2);
             assert_eq!((*unstable.locked_pointer).method_count, 3);
+        }
+    }
+
+    #[test]
+    fn wayland_protocol_scaling_and_fullscreen_interfaces_match_xml_v1() {
+        assert_eq!(XDG_TOPLEVEL_SET_FULLSCREEN, 11);
+        assert_eq!(XDG_TOPLEVEL_UNSET_FULLSCREEN, 12);
+        assert_eq!(WP_VIEWPORTER_DESTROY, 0);
+        assert_eq!(WP_VIEWPORTER_GET_VIEWPORT, 1);
+        assert_eq!(WP_VIEWPORT_DESTROY, 0);
+        assert_eq!(WP_VIEWPORT_SET_DESTINATION, 2);
+        assert_eq!(WP_FRACTIONAL_SCALE_MGR_DESTROY, 0);
+        assert_eq!(WP_FRACTIONAL_SCALE_MGR_GET, 1);
+        assert_eq!(WP_FRACTIONAL_SCALE_DESTROY, 0);
+        assert_eq!(core::mem::size_of::<WpFractionalScaleListener>(), 8);
+
+        let null_iface = core::ptr::null::<WlInterface>();
+        let scaling = ScalingInterfaces::build(null_iface);
+        // SAFETY: Pointer berasal dari `ScalingInterfaces::build` yang hidup `'static`.
+        unsafe {
+            assert_eq!((*scaling.viewporter).version, 1);
+            assert_eq!((*scaling.viewporter).method_count, 2);
+            assert_eq!((*scaling.viewporter).event_count, 0);
+            let get_vp_sig =
+                core::ffi::CStr::from_ptr((*(*scaling.viewporter).methods.add(1)).signature);
+            assert_eq!(get_vp_sig.to_bytes(), b"no");
+
+            assert_eq!((*scaling.viewport).version, 1);
+            assert_eq!((*scaling.viewport).method_count, 3);
+            assert_eq!((*scaling.viewport).event_count, 0);
+            let set_dst_sig =
+                core::ffi::CStr::from_ptr((*(*scaling.viewport).methods.add(2)).signature);
+            assert_eq!(set_dst_sig.to_bytes(), b"ii");
+
+            assert_eq!((*scaling.fractional_scale_manager).version, 1);
+            assert_eq!((*scaling.fractional_scale_manager).method_count, 2);
+            assert_eq!((*scaling.fractional_scale_manager).event_count, 0);
+            let get_fs_sig = core::ffi::CStr::from_ptr(
+                (*(*scaling.fractional_scale_manager).methods.add(1)).signature,
+            );
+            assert_eq!(get_fs_sig.to_bytes(), b"no");
+
+            assert_eq!((*scaling.fractional_scale).version, 1);
+            assert_eq!((*scaling.fractional_scale).method_count, 1);
+            assert_eq!((*scaling.fractional_scale).event_count, 1);
+            let pref_sig =
+                core::ffi::CStr::from_ptr((*(*scaling.fractional_scale).events).signature);
+            assert_eq!(pref_sig.to_bytes(), b"u");
         }
     }
 }

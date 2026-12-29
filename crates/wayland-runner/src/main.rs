@@ -44,8 +44,9 @@ fn run_cli() -> Result<i32, String> {
             let mut win = conn.create_window("win64-wayland-check", 64, 64)?;
             conn.resize_window(&mut win, 64, 64);
             let _ = conn.dispatch_pending();
+            let (pw, ph) = win.physical_dimensions();
             println!(
-                "wayland ok: display={:?}/{:?} surface={:?} output={}x{} win={}x{} configured={} closed={}",
+                "wayland ok: display={:?}/{:?} surface={:?} output={}x{} win={}x{} phys={}x{} scale120={} fs={} configured={} closed={}",
                 conn.display_ptr(),
                 win.display,
                 win.surface,
@@ -53,6 +54,10 @@ fn run_cli() -> Result<i32, String> {
                 h,
                 win.width(),
                 win.height(),
+                pw,
+                ph,
+                win.scale_120().raw(),
+                win.is_fullscreen(),
                 win.configured(),
                 win.closed()
             );
