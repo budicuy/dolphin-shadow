@@ -9,7 +9,7 @@ use linux_host::hid_hook::active_hid_hook;
 use linux_host::media_stubs_wave3b;
 use linux_host::set_last_error_code;
 use portable_executable::{SymbolLookup, VirtualAddress};
-use windows_runtime::hid_gamepad::{
+use windows_runtime::input::hid_gamepad::{
     GUID_DEVINTERFACE_HID, HID_INPUT_REPORT_LEN, HID_OUTPUT_REPORT_LEN, HID_REPORT_ID,
     HID_USAGE_PAGE_BUTTON, HID_USAGE_PAGE_GENERIC, HIDP_STATUS_BUFFER_TOO_SMALL,
     HIDP_STATUS_INVALID_PREPARSED_DATA, HIDP_STATUS_INVALID_REPORT_LENGTH, HIDP_STATUS_SUCCESS,
@@ -680,7 +680,7 @@ mod tests {
     use core::sync::atomic::{AtomicU16, Ordering};
     use linux_host::hid_hook::{HidDeviceHook, HidReadOutcome, set_active_hid_hook};
     use std::sync::Mutex;
-    use windows_runtime::hid_gamepad::{
+    use windows_runtime::input::hid_gamepad::{
         CanonicalGamepadState, UNIVERSAL_XINPUT_PID, UNIVERSAL_XINPUT_VID, encode_hid_input_report,
     };
 

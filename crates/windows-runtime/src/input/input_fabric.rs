@@ -1,7 +1,7 @@
 // Copyright (c) budicuy by dolphin developer 2026
 //! Mesin state input kanonik `#![no_std]` (pointer FSM, coalescing, flag RawInput, scroll v8).
 
-use crate::window_types::RectLayout;
+use crate::input::window_types::RectLayout;
 
 /// Handle kursor standar default sintetis (menjaga `current_cursor != 0` di awal).
 const DEFAULT_CURSOR_HANDLE: u64 = 0x0001_0001;
@@ -357,7 +357,7 @@ pub fn resolve_scroll_delta_120(input: ScrollAxisInput, invert_for_win32: bool) 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::window_types::RectLayout;
+    use crate::input::window_types::RectLayout;
 
     #[test]
     fn input_fabric_confined_large_rect_stays_confined_even_when_cursor_hidden() {

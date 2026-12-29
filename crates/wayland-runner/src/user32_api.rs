@@ -9,11 +9,11 @@ use linux_host::define_traced_stub;
 use linux_host::traced_stub::StubReturnKind;
 use portable_executable::{SymbolLookup, VirtualAddress};
 use smallvec::SmallVec;
-use windows_runtime::input_fabric::PointerConstraintMode;
+use windows_runtime::input::input_fabric::PointerConstraintMode;
 use windows_runtime::core::nt_types::ModuleHandle;
 use windows_runtime::symbol_registry::{SymbolId, SymbolRegistry};
 use windows_runtime::core::unicode::utf16le_to_utf8;
-use windows_runtime::window_types::{
+use windows_runtime::input::window_types::{
     KeyStateTable, MessageQueue, MsgLayout, PointLayout, RectLayout, WM_CHAR, WM_INPUT, WM_KEYDOWN,
     WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT,
     WM_RBUTTONDOWN, WM_RBUTTONUP, WindowClassRecord, WindowHandle, WindowRegistry,
@@ -25,7 +25,7 @@ use crate::input_hub::{
     RawMousePacket,
 };
 #[cfg(test)]
-use windows_runtime::window_types::{MOUSE_MOVE_RELATIVE, RIM_TYPEMOUSE};
+use windows_runtime::input::window_types::{MOUSE_MOVE_RELATIVE, RIM_TYPEMOUSE};
 
 use crate::wayland_client::{
     FractionalScale120, WaylandConnection, WaylandInputEvent, WaylandWindowHandle,
@@ -360,7 +360,7 @@ const CUSTOM_CURSOR_HANDLE_BASE: u64 = 0x0001_0100;
 
 enum CursorRecord {
     System(u32),
-    Custom(windows_runtime::cursor_bitmap::ConvertedCursor),
+    Custom(windows_runtime::input::cursor_bitmap::ConvertedCursor),
 }
 
 fn system_cursor_table() -> &'static [(u64, u32)] {
@@ -3048,14 +3048,14 @@ const _: () = assert!(core::mem::offset_of!(DevBroadcastDeviceInterfaceWLayout, 
 const _: () = assert!(core::mem::offset_of!(DevBroadcastDeviceInterfaceWLayout, dbcc_name) == 28);
 
 static DEV_BROADCAST_SLOTS: OnceLock<
-    [DevBroadcastDeviceInterfaceWLayout; windows_runtime::hid_gamepad::MAX_GAMEPAD_SLOTS],
+    [DevBroadcastDeviceInterfaceWLayout; windows_runtime::input::hid_gamepad::MAX_GAMEPAD_SLOTS],
 > = OnceLock::new();
 
 fn static_dev_broadcast_ptr(slot: usize) -> i64 {
     let table = DEV_BROADCAST_SLOTS.get_or_init(|| {
         core::array::from_fn(|idx| {
             let mut path_buf = [0u8; 128];
-            let n = windows_runtime::hid_gamepad::format_hid_device_path(idx, &mut path_buf);
+            let n = windows_runtime::input::hid_gamepad::format_hid_device_path(idx, &mut path_buf);
             let s = core::str::from_utf8(&path_buf[..n]).unwrap_or("");
             let mut dbcc_name = [0u16; 128];
             for (i, unit) in s.encode_utf16().take(127).enumerate() {
@@ -3065,12 +3065,12 @@ fn static_dev_broadcast_ptr(slot: usize) -> i64 {
                 dbcc_size: 284,
                 dbcc_devicetype: DBT_DEVTYP_DEVICEINTERFACE,
                 dbcc_reserved: 0,
-                dbcc_classguid: windows_runtime::hid_gamepad::GUID_DEVINTERFACE_HID,
+                dbcc_classguid: windows_runtime::input::hid_gamepad::GUID_DEVINTERFACE_HID,
                 dbcc_name,
             }
         })
     });
-    let idx = slot.min(windows_runtime::hid_gamepad::MAX_GAMEPAD_SLOTS - 1);
+    let idx = slot.min(windows_runtime::input::hid_gamepad::MAX_GAMEPAD_SLOTS - 1);
     let addr = core::ptr::from_ref(&table[idx]).addr();
     i64::try_from(addr).unwrap_or(0)
 }
@@ -3082,7 +3082,7 @@ fn dispatch_gamepad_hotplug_messages(
 ) {
     let time = state.last_msg_time;
     let pt = state.last_msg_pos;
-    let hid_guid = windows_runtime::hid_gamepad::GUID_DEVINTERFACE_HID;
+    let hid_guid = windows_runtime::input::hid_gamepad::GUID_DEVINTERFACE_HID;
     for &(slot, connected) in hotplug {
         let w_arrival = if connected {
             DBT_DEVICEARRIVAL
@@ -4057,7 +4057,7 @@ extern "win64" fn user32_get_cursor() -> u64 {
 }
 
 extern "win64" fn user32_create_icon_indirect(icon_info: *const u8) -> u64 {
-    use windows_runtime::cursor_bitmap::{IconInfoLayout, RawBitmapView, convert_icon_to_argb8888};
+    use windows_runtime::input::cursor_bitmap::{IconInfoLayout, RawBitmapView, convert_icon_to_argb8888};
 
     if icon_info.is_null() {
         return 0;
@@ -4123,7 +4123,7 @@ extern "win64" fn user32_create_icon_indirect(icon_info: *const u8) -> u64 {
 /// # Context
 /// Dipanggil dari `user32_wave5b::resolve_user32_wave5b_symbol`.
 pub(crate) extern "win64" fn user32_get_icon_info(hicon: u64, piconinfo: *mut u8) -> i32 {
-    use windows_runtime::cursor_bitmap::IconInfoLayout;
+    use windows_runtime::input::cursor_bitmap::IconInfoLayout;
 
     if hicon == 0 || piconinfo.is_null() {
         return 0;
@@ -4580,7 +4580,7 @@ extern "win64" fn user32_register_device_notification_w(
     flags: u32,
 ) -> u64 {
     let all_classes = (flags & DEVICE_NOTIFY_ALL_INTERFACE_CLASSES) != 0;
-    let mut guid = windows_runtime::hid_gamepad::GUID_DEVINTERFACE_HID;
+    let mut guid = windows_runtime::input::hid_gamepad::GUID_DEVINTERFACE_HID;
     if !notification_filter.is_null() {
         // SAFETY: Header `DEV_BROADCAST_HDR` minimal 12 byte; bila `dbch_devicetype == 5`, GUID di offset `+12` (total 28 byte).
         let dev_type = unsafe { notification_filter.add(4).cast::<u32>().read_unaligned() };
@@ -5428,7 +5428,7 @@ mod tests {
         // Semantik Win32 ShowCursor: counter awal 0 (terlihat), FALSE -> -1 (tersembunyi), TRUE -> 0.
         {
             let mut g = state_lock().lock().unwrap_or_else(|e| e.into_inner());
-            g.hub.pointer_fsm = windows_runtime::input_fabric::PointerModeMachine::new();
+            g.hub.pointer_fsm = windows_runtime::input::input_fabric::PointerModeMachine::new();
         }
         assert_eq!(user32_show_cursor(0), -1);
         assert_eq!(user32_show_cursor(1), 0);
@@ -6074,7 +6074,7 @@ mod tests {
         };
         let cls_utf16: Vec<u16> = "ScaleTestCls".encode_utf16().collect();
         let title_utf16: Vec<u16> = "Test".encode_utf16().collect();
-        let cls_rec = windows_runtime::window_types::WindowClassRecord {
+        let cls_rec = windows_runtime::input::window_types::WindowClassRecord {
             class_name: smallvec::SmallVec::from_slice(&cls_utf16),
             window_proc: 0,
             instance: 0,
@@ -6109,7 +6109,7 @@ mod tests {
             let mut state = User32State::new_empty();
             let live_cls: Vec<u16> = "PtrLiveCls".encode_utf16().collect();
             let live_title: Vec<u16> = "Live".encode_utf16().collect();
-            let live_rec = windows_runtime::window_types::WindowClassRecord {
+            let live_rec = windows_runtime::input::window_types::WindowClassRecord {
                 class_name: smallvec::SmallVec::from_slice(&live_cls),
                 window_proc: 0,
                 instance: 0,
@@ -7138,7 +7138,7 @@ mod tests {
         // CreateIconIndirect dengan ICONINFO valid mengembalikan handle non-nol dan tetap valid setelah DeleteObject.
         let px_2x2 = [255u8; 2 * 2 * 4];
         let hbm = crate::gdi_bitmap::create_bitmap(2, -2, 1, 32, px_2x2.as_ptr());
-        let icon_info = windows_runtime::cursor_bitmap::IconInfoLayout {
+        let icon_info = windows_runtime::input::cursor_bitmap::IconInfoLayout {
             f_icon: 0,
             x_hotspot: 0,
             y_hotspot: 0,
@@ -7287,7 +7287,7 @@ mod tests {
             let mut g = state_lock().lock().unwrap_or_else(|e| e.into_inner());
             while g.msg_queue.peek(1, 0, 0, 1).is_some() {}
             g.hub.pointer_fsm.set_clip_cursor(None);
-            g.hub.mouse_reg.apply_flags(windows_runtime::input_fabric::RawInputRegFlags::RIDEV_REMOVE);
+            g.hub.mouse_reg.apply_flags(windows_runtime::input::input_fabric::RawInputRegFlags::RIDEV_REMOVE);
         }
     }
 
@@ -7697,7 +7697,7 @@ mod tests {
 
     #[test]
     fn user32_create_icon_indirect_survives_immediate_delete_object() {
-        use windows_runtime::cursor_bitmap::{BitmapInfoHeaderLayout, IconInfoLayout};
+        use windows_runtime::input::cursor_bitmap::{BitmapInfoHeaderLayout, IconInfoLayout};
 
         let bmi = BitmapInfoHeaderLayout {
             bi_size: 40,
@@ -7783,7 +7783,7 @@ mod tests {
 
     #[test]
     fn user32_create_icon_indirect_rejects_null_and_invalid_bitmaps() {
-        use windows_runtime::cursor_bitmap::IconInfoLayout;
+        use windows_runtime::input::cursor_bitmap::IconInfoLayout;
 
         assert_eq!(user32_create_icon_indirect(core::ptr::null()), 0);
         let invalid = IconInfoLayout {
@@ -7835,7 +7835,7 @@ mod tests {
             dbcc_size: 284,
             dbcc_devicetype: DBT_DEVTYP_DEVICEINTERFACE,
             dbcc_reserved: 0,
-            dbcc_classguid: windows_runtime::hid_gamepad::GUID_DEVINTERFACE_HID,
+            dbcc_classguid: windows_runtime::input::hid_gamepad::GUID_DEVINTERFACE_HID,
             dbcc_name: [0; 128],
         };
         st.dev_notifications
@@ -7843,7 +7843,7 @@ mod tests {
         let ri = [RawInputDeviceLayout {
             us_usage_page: 1,
             us_usage: 5,
-            dw_flags: windows_runtime::input_fabric::RawInputRegFlags::RIDEV_DEVNOTIFY,
+            dw_flags: windows_runtime::input::input_fabric::RawInputRegFlags::RIDEV_DEVNOTIFY,
             hwnd_target: hwnd,
         }];
         assert_eq!(st.hub.register_raw_devices(&ri), 1);

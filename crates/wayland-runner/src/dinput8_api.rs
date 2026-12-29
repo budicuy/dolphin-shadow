@@ -6,7 +6,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Mutex;
 
 use portable_executable::{SymbolLookup, VirtualAddress};
-use windows_runtime::hid_gamepad::{
+use windows_runtime::input::hid_gamepad::{
     DIDEVICEINSTANCEA_SIZE, DIDEVICEINSTANCEW_SIZE, DiDevCapsLayout, DiDeviceInstanceALayout,
     DiDeviceInstanceWLayout, DiJoyState2Layout, DiJoyStateLayout, DiMouseState2Layout,
     DiMouseStateLayout, MAX_GAMEPAD_SLOTS, assign_universal_hid_ids, format_hid_device_path,
@@ -855,7 +855,7 @@ extern "win64" fn dev_get_property(
             let out = pdiph.cast::<DiPropGuidAndPathLayout>();
             // SAFETY: `validate_prop_header` memverifikasi `dw_size >= 552` dan `dw_header_size == 16`.
             unsafe {
-                (*out).guid_class = windows_runtime::hid_gamepad::GUID_DEVINTERFACE_HID;
+                (*out).guid_class = windows_runtime::input::hid_gamepad::GUID_DEVINTERFACE_HID;
                 fill_wide_name(&mut (*out).wsz_path, path_str);
             }
             DI_OK
@@ -987,7 +987,7 @@ extern "win64" fn dev_get_device_state(
                 .lock()
                 .ok()
                 .and_then(|mut h| h.snapshot_slot(slot))
-                .unwrap_or_else(|| windows_runtime::hid_gamepad::CanonicalGamepadState::neutral(slot));
+                .unwrap_or_else(|| windows_runtime::input::hid_gamepad::CanonicalGamepadState::neutral(slot));
             if cb_data == 80 {
                 let st = project_dinput_joystate(&snap, rmin, rmax, dz);
                 // SAFETY: `lpv_data` writable 80 byte.

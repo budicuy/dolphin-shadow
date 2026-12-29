@@ -6,9 +6,7 @@
 pub mod core;
 pub mod net_crypto;
 pub mod sync;
-pub mod cursor_bitmap;
-pub mod hid_gamepad;
-pub mod input_fabric;
+pub mod input;
 pub mod symbol_registry;
 pub mod wave3a_symbols;
 pub mod wave3b_symbols;
@@ -17,8 +15,6 @@ pub mod wave4a_symbols;
 pub mod wave4c_symbols;
 pub mod wave5a_symbols;
 pub mod wave5b_symbols;
-pub mod window_types;
-pub mod xinput_types;
 
 pub use net_crypto::cert_pem::{PemError, parse_pem_certificates};
 pub use core::compat_config::{
@@ -31,7 +27,7 @@ pub use net_crypto::crypto_types::{
     BCryptAuthCipherModeInfoLayout, BCryptHashHandle, BCryptKeyHandle, CipherChainingMode,
     CryptoAlgorithm, parse_bcrypt_algorithm, parse_bcrypt_chaining_mode,
 };
-pub use cursor_bitmap::{
+pub use input::cursor_bitmap::{
     BitmapInfoHeaderLayout, BitmapObjectLayout, ConvertedCursor, IconInfoLayout, MAX_CURSOR_DIM,
     RawBitmapView, WL_SHM_FORMAT_ARGB8888, compute_cursor_logical_size, convert_icon_to_argb8888,
     fnv1a_cursor_hash, premultiply_bgra_to_argb8888,
@@ -94,11 +90,11 @@ pub use core::virtual_memory::{
     MEM_PRIVATE, MemoryBasicInformation, RegionEntry, VIRTUAL_PAGE_SIZE, VirtualMemoryError,
     VirtualMemoryTracker,
 };
-pub use input_fabric::{
+pub use input::input_fabric::{
     FractionalAccumulator, PointerConstraintMode, PointerLockReason, PointerModeMachine,
     RawInputRegFlags, ScrollAxisInput, resolve_scroll_delta_120,
 };
-pub use window_types::{
+pub use input::window_types::{
     GWL_EXSTYLE, GWL_STYLE, GWLP_HINSTANCE, GWLP_ID, GWLP_USERDATA, GWLP_WNDPROC, KeyStateTable,
     MOUSE_MOVE_RELATIVE, MessageQueue, MsgLayout, PM_NOREMOVE, PM_REMOVE, PointLayout,
     RIM_TYPEHID, RIM_TYPEKEYBOARD, RIM_TYPEMOUSE, RawMouseEvent, RawMouseQueue, RectLayout,
@@ -107,7 +103,7 @@ pub use window_types::{
     WS_BORDER, WS_CAPTION, WS_DLGFRAME, WS_POPUP, WS_THICKFRAME, WindowClassRecord, WindowHandle,
     WindowRecord, WindowRegistry,
 };
-pub use xinput_types::{
+pub use input::xinput_types::{
     AxisPolarity, BATTERY_LEVEL_FULL, BATTERY_TYPE_WIRED, ERROR_DEVICE_NOT_CONNECTED, ERROR_EMPTY,
     ERROR_SUCCESS, EvdevAxisRange, GamepadButtonState, GuideButtonMask, XINPUT_DEVSUBTYPE_GAMEPAD,
     XINPUT_DEVTYPE_GAMEPAD, XINPUT_GAMEPAD_A, XINPUT_GAMEPAD_B, XINPUT_GAMEPAD_BACK,

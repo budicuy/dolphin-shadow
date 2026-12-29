@@ -44,10 +44,10 @@ use linux_host::syscall::{
     MAP_SHARED, MFD_CLOEXEC, PROT_READ, PROT_WRITE, sys_close, sys_ftruncate, sys_memfd_create,
     sys_mmap, sys_munmap,
 };
-use windows_runtime::cursor_bitmap::{
+use windows_runtime::input::cursor_bitmap::{
     MAX_CURSOR_DIM, WL_SHM_FORMAT_ARGB8888, compute_cursor_logical_size,
 };
-use windows_runtime::input_fabric::{
+use windows_runtime::input::input_fabric::{
     PointerConstraintMode, ScrollAxisInput, resolve_scroll_delta_120,
 };
 
@@ -3306,7 +3306,7 @@ impl WaylandConnection {
     pub fn lock_pointer(&mut self, window: &WaylandWindowHandle) -> bool {
         self.apply_pointer_constraint(
             window,
-            PointerConstraintMode::Locked(windows_runtime::input_fabric::PointerLockReason::ClipPoint),
+            PointerConstraintMode::Locked(windows_runtime::input::input_fabric::PointerLockReason::ClipPoint),
             None,
         )
     }

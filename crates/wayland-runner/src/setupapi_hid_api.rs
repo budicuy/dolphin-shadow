@@ -7,7 +7,7 @@ use std::sync::{Mutex, OnceLock};
 use linux_host::dxvk_support_api;
 use linux_host::set_last_error_code;
 use portable_executable::{SymbolLookup, VirtualAddress};
-use windows_runtime::hid_gamepad::{
+use windows_runtime::input::hid_gamepad::{
     CanonicalGamepadState, GUID_DEVINTERFACE_HID, assign_universal_hid_ids, format_hid_device_path,
 };
 use windows_runtime::core::nt_types::ModuleHandle;

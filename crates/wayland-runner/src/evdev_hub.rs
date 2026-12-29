@@ -12,12 +12,12 @@ use std::sync::{Mutex, OnceLock};
 
 use linux_host::hid_hook::{HID_HANDLE_BASE, HID_HANDLE_END, HidDeviceHook, HidReadOutcome};
 use linux_host::syscall::{PollFdLayout, sys_poll};
-use windows_runtime::hid_gamepad::{
+use windows_runtime::input::hid_gamepad::{
     CanonicalGamepadState, HID_INPUT_REPORT_LEN, MAX_GAMEPAD_SLOTS, POV_CENTERED,
     assign_universal_hid_ids, decode_hid_output_rumble, encode_hid_input_report,
     format_hid_device_path,
 };
-use windows_runtime::xinput_types::{
+use windows_runtime::input::xinput_types::{
     AxisPolarity, EvdevAxisRange, GamepadButtonState, normalize_axis_i16, normalize_trigger_u8,
 };
 

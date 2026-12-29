@@ -4,10 +4,10 @@
 use core::sync::atomic::{AtomicU8, Ordering};
 use std::collections::VecDeque;
 
-use windows_runtime::input_fabric::{
+use windows_runtime::input::input_fabric::{
     FractionalAccumulator, PointerModeMachine, RawInputRegFlags,
 };
-use windows_runtime::window_types::{
+use windows_runtime::input::window_types::{
     MOUSE_MOVE_RELATIVE, RIM_TYPEHID, RIM_TYPEKEYBOARD, RIM_TYPEMOUSE,
 };
 
@@ -829,7 +829,7 @@ impl InputHub {
                                 && let Ok(slot_idx) = usize::try_from(slot)
                             {
                                 let mut pbuf = [0u8; 128];
-                                let n = windows_runtime::hid_gamepad::format_hid_device_path(
+                                let n = windows_runtime::input::hid_gamepad::format_hid_device_path(
                                     slot_idx,
                                     &mut pbuf,
                                 );
@@ -923,7 +923,7 @@ impl InputHub {
                     let slot = usize::try_from(h_dev.saturating_sub(RAW_DEVICE_HID_HANDLE_BASE))
                         .unwrap_or(0);
                     let desc =
-                        windows_runtime::hid_gamepad::HidPreparsedDescriptorLayout::new_for_slot(
+                        windows_runtime::input::hid_gamepad::HidPreparsedDescriptorLayout::new_for_slot(
                             slot,
                         );
                     let needed = u32::try_from(core::mem::size_of_val(&desc)).unwrap_or(80);
@@ -942,7 +942,7 @@ impl InputHub {
                     }
                     // SAFETY: `data` non-null dan berkapasitas minimal `needed` byte.
                     unsafe {
-                        data.cast::<windows_runtime::hid_gamepad::HidPreparsedDescriptorLayout>()
+                        data.cast::<windows_runtime::input::hid_gamepad::HidPreparsedDescriptorLayout>()
                             .write_unaligned(desc);
                         size.write(needed);
                     }
@@ -965,7 +965,7 @@ impl InputHub {
 mod tests {
     use super::*;
     use crate::user32_api::{RawInputDeviceLayout, RawInputHeaderLayout, RawInputMouseLayout};
-    use windows_runtime::window_types::{MOUSE_MOVE_RELATIVE, RIM_TYPEKEYBOARD, RIM_TYPEMOUSE};
+    use windows_runtime::input::window_types::{MOUSE_MOVE_RELATIVE, RIM_TYPEKEYBOARD, RIM_TYPEMOUSE};
 
     #[test]
     fn input_hub_atomic_key_bitmap_lockfree_press_toggle_and_clear() {
@@ -1046,7 +1046,7 @@ mod tests {
             report: [1; 16],
         });
         assert_eq!(h_pkt.byte_size(), 48);
-        assert_eq!(h_pkt.dw_type(), windows_runtime::window_types::RIM_TYPEHID);
+        assert_eq!(h_pkt.dw_type(), windows_runtime::input::window_types::RIM_TYPEHID);
         assert!(hub.push_raw_packet(m_pkt, true).is_some());
         assert!(hub.push_raw_packet(k_pkt, false).is_some());
 
@@ -1281,12 +1281,12 @@ mod tests {
         // SAFETY: `pd` berkapasitas 80 byte berisi `HidPreparsedDescriptorLayout`.
         let parsed = unsafe {
             pd.as_ptr()
-                .cast::<windows_runtime::hid_gamepad::HidPreparsedDescriptorLayout>()
+                .cast::<windows_runtime::input::hid_gamepad::HidPreparsedDescriptorLayout>()
                 .read_unaligned()
         };
         assert_eq!(
             parsed.magic,
-            windows_runtime::hid_gamepad::HID_PREPARSED_MAGIC
+            windows_runtime::input::hid_gamepad::HID_PREPARSED_MAGIC
         );
     }
 

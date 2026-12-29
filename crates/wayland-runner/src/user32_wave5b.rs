@@ -6,7 +6,7 @@ use std::sync::{Mutex, OnceLock};
 
 use linux_host::define_traced_stub;
 use linux_host::traced_stub::StubReturnKind;
-use windows_runtime::window_types::RectLayout;
+use windows_runtime::input::window_types::RectLayout;
 
 use crate::user32_api::{
     DevModeWLayout, user32_enum_display_devices_w, user32_enum_display_settings_w,
@@ -595,7 +595,7 @@ pub fn resolve_user32_wave5b_symbol(name: &str) -> Option<usize> {
 mod tests {
     use portable_executable::SymbolLookup;
     use windows_runtime::symbol_registry::SymbolRegistry;
-    use windows_runtime::window_types::RectLayout;
+    use windows_runtime::input::window_types::RectLayout;
 
     use super::*;
 
