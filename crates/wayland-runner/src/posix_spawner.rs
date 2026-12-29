@@ -79,6 +79,15 @@ impl ProcessSpawner for PosixProcessSpawner {
             .map_err(|_| HostError::IoError("invalid child executable UTF-8"))?;
         let is_pe_exe = exe_str.to_ascii_lowercase().ends_with(".exe");
         let mut command = if is_pe_exe {
+            let tokens = split_cmd_tokens(request.command_line_utf8);
+            // Subperintah `run <exe>` saat ini belum meneruskan argumen CLI/IPC lintas-proses ke
+            // child `.exe`. Menjalankan child tanpa argumennya dapat membuat proses induk deadlock
+            // menunggu handshake IPC, sehingga penolakan eksplisit jauh lebih aman dan jujur.
+            if tokens.len() > 1 {
+                return Err(HostError::IoError(
+                    "child PE command-line arguments are not supported",
+                ));
+            }
             let mut cmd = std::process::Command::new("/proc/self/exe");
             cmd.arg("run");
             if let Ok(guard) = FORWARDED_CHILD_ARGS.lock() {
@@ -468,5 +477,27 @@ mod tests {
         );
         assert_eq!(mgr.get_exit_code(proc_id), Some(7));
         mgr.release_handle(proc_id, &mut ntsync);
+    }
+
+    #[test]
+    fn posix_process_spawner_rejects_pe_child_with_unforwardable_arguments() {
+        let Ok(mut ntsync) = LinuxNtSyncDevice::open() else {
+            panic!("expected /dev/ntsync");
+        };
+        let mut mgr = linux_host::ProcessManager::new(
+            windows_runtime::compat_config::CompatOptions::default(),
+        );
+        mgr.set_spawner(Some(&POSIX_PROCESS_SPAWNER));
+        let req = linux_host::ProcessSpawnRequest {
+            executable_host_path: b"/tmp/nonexistent_helper.exe",
+            command_line_utf8: "\"C:\\tools\\helper.exe\" --ipc-channel=pipe_a",
+            current_dir_host_path: None,
+        };
+        let res = mgr.spawn_child(&mut ntsync, &req);
+        assert!(
+            res.is_err(),
+            "spawning a child .exe with extra CLI arguments must fail instead of silently dropping arguments"
+        );
+        assert_eq!(split_cmd_tokens("\"C:\\tools\\helper.exe\"").len(), 1);
     }
 }
