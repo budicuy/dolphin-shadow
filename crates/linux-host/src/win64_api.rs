@@ -429,6 +429,7 @@ impl RuntimeState {
                 (1, None, None)
             }
             HandleEntry::NamedPipe(pipe_id) => (1, None, Some(pipe_id)),
+            HandleEntry::JobObject(_) | HandleEntry::RemoteProcess(_) => (1, None, None),
         }
     }
 }
@@ -467,7 +468,9 @@ impl Drop for RuntimeState {
                 HandleEntry::IoCompletionPort(iocp_id) => {
                     self.iocp_table.close_port(iocp_id, &mut self.ntsync);
                 }
-                HandleEntry::NamedPipe(_) => {}
+                HandleEntry::NamedPipe(_)
+                | HandleEntry::JobObject(_)
+                | HandleEntry::RemoteProcess(_) => {}
             }
         }
         // Batalkan timer & named pipe milik runtime ini lalu tunggu seluruh worker keluar.
@@ -1998,7 +2001,9 @@ pub(crate) fn resolve_waitable_ntsync(state: &RuntimeState, handle: Handle) -> O
         | HandleEntry::FindSearch(_)
         | HandleEntry::FileMapping(_)
         | HandleEntry::VirtualDevice(_)
-        | HandleEntry::IoCompletionPort(_) => None,
+        | HandleEntry::IoCompletionPort(_)
+        | HandleEntry::JobObject(_)
+        | HandleEntry::RemoteProcess(_) => None,
     }
 }
 
@@ -3507,7 +3512,9 @@ fn duplicate_handle_inner(state: &mut RuntimeState, source: Handle) -> Option<Ha
         | HandleEntry::FileMapping(_)
         | HandleEntry::VirtualDevice(_)
         | HandleEntry::IoCompletionPort(_)
-        | HandleEntry::NamedPipe(_) => return None,
+        | HandleEntry::NamedPipe(_)
+        | HandleEntry::JobObject(_)
+        | HandleEntry::RemoteProcess(_) => return None,
     };
     let inserted = state.handles.insert(duplicated)?;
     if let Some(tid) = duplicated_thread_tid {

@@ -114,6 +114,17 @@ impl LinuxNtSyncDevice {
         self.device_fd
     }
 
+    /// from_inherited_fd - Mengadopsi file descriptor `/dev/ntsync` yang diwariskan dari proses induk.
+    ///
+    /// # Parameters
+    /// - `fd`: Descriptor `/dev/ntsync` aktif milik pohon proses yang sama (`WIN64_NTSYNC_DEVICE_FD`).
+    ///
+    /// # Returns
+    /// Instance `LinuxNtSyncDevice` yang berbagi `struct ntsync_device` kernel dengan induk.
+    pub fn from_inherited_fd(fd: FileDescriptor) -> Self {
+        Self { device_fd: fd }
+    }
+
     fn event_fd_from_id(id: NtSyncObjectId) -> Result<FileDescriptor, NtSyncError> {
         let raw = i32::try_from(id.0).map_err(|_| NtSyncError::InvalidObject)?;
         Ok(FileDescriptor::from_raw(raw))

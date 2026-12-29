@@ -154,6 +154,29 @@ pub const SHUT_RDWR: i32 = 2;
 /// Kode `ioctl`: baca jumlah byte tersedia di antrean baca (`FIONREAD`).
 pub const FIONREAD: usize = 0x541B;
 
+/// Level socket generik untuk `getsockopt`/`cmsg_level` (`SOL_SOCKET`).
+pub const SOL_SOCKET: i32 = 1;
+/// Opsi socket kredensial peer (`SO_PEERCRED`).
+pub const SO_PEERCRED: i32 = 17;
+/// Tipe control message transfer file descriptor (`SCM_RIGHTS`).
+pub const SCM_RIGHTS: i32 = 1;
+
+/// Perintah `fcntl`: duplikasi fd >= arg (`F_DUPFD`).
+pub const F_DUPFD: i32 = 0;
+/// Perintah `fcntl`: baca flag descriptor (`F_GETFD`).
+pub const F_GETFD: i32 = 1;
+/// Perintah `fcntl`: set flag descriptor (`F_SETFD`).
+pub const F_SETFD: i32 = 2;
+/// Perintah `fcntl`: duplikasi fd >= arg dengan `FD_CLOEXEC` (`F_DUPFD_CLOEXEC`).
+pub const F_DUPFD_CLOEXEC: i32 = 1030;
+/// Flag descriptor close-on-exec (`FD_CLOEXEC`).
+pub const FD_CLOEXEC: i32 = 1;
+
+/// Sinyal penghentian sopan (`SIGTERM`).
+pub const SIGTERM: i32 = 15;
+/// Sinyal penghentian paksa (`SIGKILL`).
+pub const SIGKILL: i32 = 9;
+
 /// Flag `eventfd2`: non-blocking (`EFD_NONBLOCK`).
 pub const EFD_NONBLOCK: i32 = 0x800;
 /// Flag `eventfd2`: tutup otomatis saat `execve` (`EFD_CLOEXEC`).
@@ -219,6 +242,8 @@ const SYS_SOCKET: usize = 41;
 const SYS_CONNECT: usize = 42;
 const SYS_SENDTO: usize = 44;
 const SYS_RECVFROM: usize = 45;
+const SYS_SENDMSG: usize = 46;
+const SYS_RECVMSG: usize = 47;
 const SYS_SHUTDOWN: usize = 48;
 const SYS_BIND: usize = 49;
 const SYS_LISTEN: usize = 50;
@@ -233,6 +258,8 @@ const SYS_DUP2: usize = 33;
 const SYS_FORK: usize = 57;
 const SYS_EXECVE: usize = 59;
 const SYS_WAIT4: usize = 61;
+const SYS_KILL: usize = 62;
+const SYS_FCNTL: usize = 72;
 const SYS_FSYNC: usize = 74;
 const SYS_FTRUNCATE: usize = 77;
 const SYS_SIGALTSTACK: usize = 131;
@@ -2125,6 +2152,162 @@ pub fn sys_ioctl_fionread(fd: FileDescriptor) -> Result<u32, Errno> {
     }
 }
 
+/// IoVecLayout - Layout ABI `struct iovec` Linux x86-64 (16 byte fixed-width).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct IoVecLayout {
+    /// Alamat buffer data.
+    pub iov_base: u64,
+    /// Panjang buffer data dalam byte.
+    pub iov_len: u64,
+}
+
+const _: () = assert!(core::mem::size_of::<IoVecLayout>() == 16);
+
+/// MsgHdrLayout - Layout ABI `struct msghdr` Linux x86-64 (56 byte fixed-width).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MsgHdrLayout {
+    /// Alamat peer opsional (`0` bila sudah terhubung).
+    pub msg_name: u64,
+    /// Ukuran `msg_name`.
+    pub msg_namelen: u32,
+    /// Padding penyelarasan 64-bit.
+    pub padding0: u32,
+    /// Pointer array `IoVecLayout`.
+    pub msg_iov: u64,
+    /// Jumlah elemen `IoVecLayout`.
+    pub msg_iovlen: u64,
+    /// Pointer buffer control message (`CMsgHdrLayout`).
+    pub msg_control: u64,
+    /// Panjang buffer control message dalam byte.
+    pub msg_controllen: u64,
+    /// Bitmask flag hasil `recvmsg`.
+    pub msg_flags: i32,
+    /// Padding penyelarasan 64-bit.
+    pub padding1: i32,
+}
+
+const _: () = assert!(core::mem::size_of::<MsgHdrLayout>() == 56);
+const _: () = assert!(core::mem::offset_of!(MsgHdrLayout, msg_iov) == 16);
+const _: () = assert!(core::mem::offset_of!(MsgHdrLayout, msg_control) == 32);
+const _: () = assert!(core::mem::offset_of!(MsgHdrLayout, msg_flags) == 48);
+
+/// CMsgHdrLayout - Header ABI `struct cmsghdr` Linux x86-64 (16 byte fixed-width).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CMsgHdrLayout {
+    /// Total panjang control message termasuk header ini.
+    pub cmsg_len: u64,
+    /// Level protokol (`SOL_SOCKET`).
+    pub cmsg_level: i32,
+    /// Tipe control message (`SCM_RIGHTS`).
+    pub cmsg_type: i32,
+}
+
+const _: () = assert!(core::mem::size_of::<CMsgHdrLayout>() == 16);
+
+/// UCredLayout - Layout ABI `struct ucred` Linux x86-64 (12 byte fixed-width).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UCredLayout {
+    /// PID peer.
+    pub pid: i32,
+    /// UID peer.
+    pub uid: u32,
+    /// GID peer.
+    pub gid: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<UCredLayout>() == 12);
+
+/// sys_fcntl - Menjalankan perintah `fcntl(fd, cmd, arg)` pada file descriptor Linux.
+pub fn sys_fcntl(fd: FileDescriptor, cmd: i32, arg: i32) -> Result<i32, Errno> {
+    // SAFETY: Argumen skalar murni mengikuti ABI `fcntl(fd, cmd, arg)`.
+    let ret = unsafe {
+        syscall3(
+            SYS_FCNTL,
+            i32_as_syscall_arg(fd.as_raw()),
+            i32_as_syscall_arg(cmd),
+            i32_as_syscall_arg(arg),
+        )
+    };
+    let raw = decode_result(ret)?;
+    i32::try_from(raw).map_err(|_| Errno::EOVERFLOW)
+}
+
+/// sys_sendmsg - Mengirim pesan beserta ancillary data (`SCM_RIGHTS`) pada socket Linux.
+///
+/// # Safety
+/// Seluruh pointer di dalam `msg` (`msg_iov`, `msg_control`) wajib valid selama syscall.
+pub unsafe fn sys_sendmsg(
+    fd: FileDescriptor,
+    msg: *const MsgHdrLayout,
+    flags: i32,
+) -> Result<usize, Errno> {
+    // SAFETY: Kontrak pointer `msg` dan buffer turunannya dijamin pemanggil.
+    let ret = unsafe {
+        syscall3(
+            SYS_SENDMSG,
+            i32_as_syscall_arg(fd.as_raw()),
+            msg.addr(),
+            i32_as_syscall_arg(flags),
+        )
+    };
+    decode_result(ret)
+}
+
+/// sys_recvmsg - Menerima pesan beserta ancillary data (`SCM_RIGHTS`) pada socket Linux.
+///
+/// # Safety
+/// Seluruh pointer di dalam `msg` (`msg_iov`, `msg_control`) wajib writable selama syscall.
+pub unsafe fn sys_recvmsg(
+    fd: FileDescriptor,
+    msg: *mut MsgHdrLayout,
+    flags: i32,
+) -> Result<usize, Errno> {
+    // SAFETY: Kontrak pointer `msg` dan buffer turunannya dijamin pemanggil.
+    let ret = unsafe {
+        syscall3(
+            SYS_RECVMSG,
+            i32_as_syscall_arg(fd.as_raw()),
+            msg.addr(),
+            i32_as_syscall_arg(flags),
+        )
+    };
+    decode_result(ret)
+}
+
+/// sys_kill - Mengirim sinyal POSIX (`SIGTERM`/`SIGKILL`) ke proses `pid`.
+pub fn sys_kill(pid: i32, sig: i32) -> Result<(), Errno> {
+    // SAFETY: Argumen skalar murni mengikuti ABI `kill(pid, sig)`.
+    let ret = unsafe {
+        syscall2(
+            SYS_KILL,
+            i32_as_syscall_arg(pid),
+            i32_as_syscall_arg(sig),
+        )
+    };
+    decode_result(ret).map(|_| ())
+}
+
+/// sys_getsockopt_peercred - Membaca kredensial peer (`SO_PEERCRED`) pada socket `AF_UNIX`.
+pub fn sys_getsockopt_peercred(fd: FileDescriptor) -> Result<UCredLayout, Errno> {
+    let mut cred = UCredLayout::default();
+    let mut len = u32::try_from(core::mem::size_of::<UCredLayout>()).unwrap_or(12);
+    // SAFETY: `cred` writable 12 byte dan `len` writable 4 byte sesuai ABI `SO_PEERCRED`.
+    unsafe {
+        sys_getsockopt(
+            fd,
+            SOL_SOCKET,
+            SO_PEERCRED,
+            core::ptr::from_mut(&mut cred).cast::<u8>(),
+            &mut len,
+        )?;
+    }
+    Ok(cred)
+}
+
 
 #[cfg(test)]
 mod tests {
@@ -2234,5 +2417,143 @@ mod tests {
         assert_eq!(sys_lseek(fd, 0, SEEK_CUR), Ok(1));
         let _ = sys_close(fd);
         let _ = sys_unlinkat(FileDescriptor::AT_FDCWD, path, 0);
+    }
+
+    #[test]
+    fn syscall_fcntl_sendmsg_recvmsg_scm_rights_and_peercred_round_trip() {
+        let pid = sys_getpid();
+        let mut dir = smallvec::SmallVec::<[u8; 128]>::new();
+        dir.extend_from_slice(b"/tmp/win64_scm_test_");
+        let mut digits = [0u8; 12];
+        let mut n = pid;
+        let mut pos = 0usize;
+        if n == 0 {
+            digits[0] = b'0';
+            pos = 1;
+        } else {
+            while n > 0 {
+                digits[pos] = b'0'.saturating_add((n % 10) as u8);
+                n /= 10;
+                pos += 1;
+            }
+        }
+        while pos > 0 {
+            pos -= 1;
+            dir.push(digits[pos]);
+        }
+        let mut dir_nul = dir.clone();
+        dir_nul.push(0);
+        let _ = sys_mkdirat(FileDescriptor::AT_FDCWD, &dir_nul, 0o700);
+        let sock_file = b"scm.sock\0";
+
+        let Ok(srv_fd) = sys_socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0) else {
+            panic!("server socket failed");
+        };
+        let Ok(cli_fd) = sys_socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0) else {
+            panic!("client socket failed");
+        };
+        let _ = crate::ipc_namespace::unlink_in_dir(&dir_nul, sock_file);
+        assert_eq!(crate::ipc_namespace::bind_unix_socket_in_dir(&dir_nul, sock_file, srv_fd), Ok(()));
+        assert_eq!(sys_listen(srv_fd, 2), Ok(()));
+        assert_eq!(crate::ipc_namespace::connect_unix_socket_in_dir(&dir_nul, sock_file, cli_fd), Ok(()));
+        // SAFETY: Argumen null valid untuk `accept4`.
+        let Ok(acc_fd) = (unsafe {
+            sys_accept4(srv_fd, core::ptr::null_mut(), core::ptr::null_mut(), SOCK_CLOEXEC)
+        }) else {
+            panic!("accept4 failed");
+        };
+
+        let Ok(cred) = sys_getsockopt_peercred(acc_fd) else {
+            panic!("SO_PEERCRED failed");
+        };
+        assert_eq!(u32::try_from(cred.pid).ok(), Some(pid));
+
+        let Ok(mem_fd) = sys_memfd_create(b"scm-mem\0", MFD_CLOEXEC) else {
+            panic!("memfd_create failed");
+        };
+        assert_eq!(sys_ftruncate(mem_fd, 64), Ok(()));
+        assert_eq!(sys_write(mem_fd, b"SCM-OK"), Ok(6));
+
+        let fd_flags = sys_fcntl(mem_fd, F_GETFD, 0);
+        assert_eq!(fd_flags, Ok(FD_CLOEXEC));
+        assert_eq!(sys_fcntl(mem_fd, F_SETFD, 0), Ok(0));
+        assert_eq!(sys_fcntl(mem_fd, F_GETFD, 0), Ok(0));
+
+        let payload = [0xABu8; 4];
+        let mut iov_tx = IoVecLayout {
+            iov_base: payload.as_ptr().addr() as u64,
+            iov_len: payload.len() as u64,
+        };
+        #[repr(C, align(8))]
+        struct CMsgBuf {
+            hdr: CMsgHdrLayout,
+            fd_raw: i32,
+            pad: i32,
+        }
+        let mut cmsg_tx = CMsgBuf {
+            hdr: CMsgHdrLayout {
+                cmsg_len: 20, // sizeof(cmsghdr)=16 + sizeof(int)=4
+                cmsg_level: SOL_SOCKET,
+                cmsg_type: SCM_RIGHTS,
+            },
+            fd_raw: mem_fd.as_raw(),
+            pad: 0,
+        };
+        let msg_tx = MsgHdrLayout {
+            msg_name: 0,
+            msg_namelen: 0,
+            padding0: 0,
+            msg_iov: core::ptr::from_mut(&mut iov_tx).addr() as u64,
+            msg_iovlen: 1,
+            msg_control: core::ptr::from_mut(&mut cmsg_tx).addr() as u64,
+            msg_controllen: 24,
+            msg_flags: 0,
+            padding1: 0,
+        };
+        // SAFETY: Seluruh buffer stack hidup selama `sys_sendmsg`.
+        assert_eq!(unsafe { sys_sendmsg(cli_fd, &msg_tx, MSG_NOSIGNAL) }, Ok(4));
+
+        let mut rx_payload = [0u8; 4];
+        let mut iov_rx = IoVecLayout {
+            iov_base: rx_payload.as_mut_ptr().addr() as u64,
+            iov_len: rx_payload.len() as u64,
+        };
+        let mut cmsg_rx = CMsgBuf {
+            hdr: CMsgHdrLayout {
+                cmsg_len: 0,
+                cmsg_level: 0,
+                cmsg_type: 0,
+            },
+            fd_raw: -1,
+            pad: 0,
+        };
+        let mut msg_rx = MsgHdrLayout {
+            msg_name: 0,
+            msg_namelen: 0,
+            padding0: 0,
+            msg_iov: core::ptr::from_mut(&mut iov_rx).addr() as u64,
+            msg_iovlen: 1,
+            msg_control: core::ptr::from_mut(&mut cmsg_rx).addr() as u64,
+            msg_controllen: 24,
+            msg_flags: 0,
+            padding1: 0,
+        };
+        // SAFETY: Seluruh buffer stack writable dan hidup selama `sys_recvmsg`.
+        assert_eq!(unsafe { sys_recvmsg(acc_fd, &mut msg_rx, 0) }, Ok(4));
+        assert_eq!(rx_payload, [0xABu8; 4]);
+        assert!(cmsg_rx.fd_raw >= 0);
+        assert_ne!(cmsg_rx.fd_raw, mem_fd.as_raw());
+        let recv_fd = FileDescriptor::from_raw(cmsg_rx.fd_raw);
+        let mut text = [0u8; 6];
+        assert_eq!(sys_pread64(recv_fd, &mut text, 0), Ok(6));
+        assert_eq!(&text, b"SCM-OK");
+
+        let _ = sys_close(recv_fd);
+        let _ = sys_close(mem_fd);
+        let _ = sys_close(acc_fd);
+        let _ = sys_close(cli_fd);
+        let _ = sys_close(srv_fd);
+        let _ = crate::ipc_namespace::unlink_in_dir(&dir_nul, sock_file);
+        let _ = sys_unlinkat(FileDescriptor::AT_FDCWD, &dir_nul, AT_REMOVEDIR);
     }
 }

@@ -161,6 +161,13 @@ pub struct NamedPipeId(pub u32);
 
 const _: () = assert!(core::mem::size_of::<NamedPipeId>() == 4);
 
+/// JobObjectId - Identifikator slot objek job `CreateJobObjectW`.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct JobObjectId(pub u32);
+
+const _: () = assert!(core::mem::size_of::<JobObjectId>() == 4);
+
 /// WaitMode - Mode tunggu untuk `WaitForMultipleObjects` (pengganti parameter `bool`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WaitMode {

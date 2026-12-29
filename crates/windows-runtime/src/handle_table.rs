@@ -6,8 +6,8 @@ use smallvec::SmallVec;
 use crate::device_namespace::DeviceId;
 use crate::iocp_types::IocpId;
 use crate::nt_types::{
-    FileDescriptorRaw, FileMappingId, FindSearchId, Handle, NamedPipeId, ProcessObjectId,
-    ThreadObjectId,
+    FileDescriptorRaw, FileMappingId, FindSearchId, Handle, JobObjectId, NamedPipeId, ProcessId,
+    ProcessObjectId, ThreadObjectId,
 };
 use crate::ntsync::NtSyncObjectId;
 
@@ -49,11 +49,16 @@ pub enum HandleEntry {
     IoCompletionPort(IocpId),
     /// Named pipe lintas-proses berbasis socket `AF_UNIX` (`\\.\pipe\*`).
     NamedPipe(NamedPipeId),
+    /// Objek job Win32 (`CreateJobObjectW` / `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`).
+    JobObject(JobObjectId),
+    /// Referensi proses peer lintas-PID (`OpenProcess` + `DuplicateHandle` via `SCM_RIGHTS`).
+    RemoteProcess(ProcessId),
 }
 
 #[derive(Clone, Copy, Debug)]
 struct Slot {
     generation: u16,
+    inheritable: bool,
     entry: Option<HandleEntry>,
 }
 
@@ -149,9 +154,22 @@ impl HandleTable {
     /// # Context
     /// Fungsi `no_std`; memakai ulang slot kosong sambil menaikkan generasi untuk anti-aliasing.
     pub fn insert(&mut self, entry: HandleEntry) -> Option<Handle> {
+        self.insert_with_inherit(entry, false)
+    }
+
+    /// insert_with_inherit - Menyimpan objek kernel baru dengan bendera pewarisan eksplisit.
+    ///
+    /// # Parameters
+    /// - `entry`: Objek kernel yang akan didaftarkan.
+    /// - `inheritable`: `true` bila boleh diwariskan ke child saat `bInheritHandles == TRUE`.
+    ///
+    /// # Returns
+    /// `Some(Handle)` bila slot tersedia, atau `None` jika indeks melampaui batas.
+    pub fn insert_with_inherit(&mut self, entry: HandleEntry, inheritable: bool) -> Option<Handle> {
         for (index, slot) in self.slots.iter_mut().enumerate() {
             if slot.entry.is_none() {
                 slot.entry = Some(entry);
+                slot.inheritable = inheritable;
                 return encode_handle(index, slot.generation);
             }
         }
@@ -160,9 +178,84 @@ impl HandleTable {
         let handle = encode_handle(index, 0)?;
         self.slots.push(Slot {
             generation: 0,
+            inheritable,
             entry: Some(entry),
         });
         Some(handle)
+    }
+
+    /// insert_at - Memasang `entry` pada nomor `Handle` Win64 tertentu (pewarisan lintas `exec`).
+    ///
+    /// # Parameters
+    /// - `handle`: Nilai `Handle` Win64 persis yang diwariskan dari proses induk.
+    /// - `entry`: Objek kernel lokal hasil adopsi fd warisan.
+    /// - `inheritable`: Bendera pewarisan handle pada proses anak.
+    ///
+    /// # Returns
+    /// `true` jika slot kosong dan berhasil dipasang dengan generasi cocok; `false` bila invalid/terpakai.
+    pub fn insert_at(&mut self, handle: Handle, entry: HandleEntry, inheritable: bool) -> bool {
+        let Some((index, generation)) = decode_handle(handle) else {
+            return false;
+        };
+        if index >= MAX_SLOT_COUNT {
+            return false;
+        }
+        while self.slots.len() <= index {
+            self.slots.push(Slot {
+                generation: 0,
+                inheritable: false,
+                entry: None,
+            });
+        }
+        let Some(slot) = self.slots.get_mut(index) else {
+            return false;
+        };
+        if slot.entry.is_some() {
+            return false;
+        }
+        slot.generation = generation;
+        slot.inheritable = inheritable;
+        slot.entry = Some(entry);
+        true
+    }
+
+    /// is_inheritable - Membaca bendera pewarisan handle aktif.
+    pub fn is_inheritable(&self, handle: Handle) -> Option<bool> {
+        let (index, generation) = decode_handle(handle)?;
+        let slot = self.slots.get(index)?;
+        if slot.generation != generation || slot.entry.is_none() {
+            return None;
+        }
+        Some(slot.inheritable)
+    }
+
+    /// set_inheritable - Memperbarui bendera pewarisan handle aktif (`HANDLE_FLAG_INHERIT`).
+    pub fn set_inheritable(&mut self, handle: Handle, inheritable: bool) -> bool {
+        let Some((index, generation)) = decode_handle(handle) else {
+            return false;
+        };
+        let Some(slot) = self.slots.get_mut(index) else {
+            return false;
+        };
+        if slot.generation != generation || slot.entry.is_none() {
+            return false;
+        }
+        slot.inheritable = inheritable;
+        true
+    }
+
+    /// collect_inheritable - Mengumpulkan seluruh handle aktif bertanda `inheritable == true`.
+    pub fn collect_inheritable(&self) -> SmallVec<[(Handle, HandleEntry); 32]> {
+        let mut out = SmallVec::new();
+        for (index, slot) in self.slots.iter().enumerate() {
+            if slot.inheritable
+                && let Some(entry) = slot.entry
+                && let Some(h) = encode_handle(index, slot.generation)
+            {
+                out.push((h, entry));
+            }
+        }
+        out
     }
 
     /// get - Mengambil objek kernel aktif berdasarkan `handle`.
@@ -204,6 +297,7 @@ impl HandleTable {
             return None;
         }
         let removed = slot.entry.take()?;
+        slot.inheritable = false;
         slot.generation = slot.generation.wrapping_add(1);
         Some(removed)
     }
@@ -240,6 +334,7 @@ impl HandleTable {
         let mut drained = SmallVec::new();
         for slot in &mut self.slots {
             if let Some(entry) = slot.entry.take() {
+                slot.inheritable = false;
                 slot.generation = slot.generation.wrapping_add(1);
                 drained.push(entry);
             }
@@ -422,5 +517,49 @@ mod tests {
         assert_eq!(table.remove(handle), Some(entry));
         assert_eq!(table.get(handle), None);
         assert_eq!(table.remove(handle), None);
+    }
+
+    #[test]
+    fn handle_table_inheritance_flags_and_insert_at_preserve_handle_values() {
+        let mut table = HandleTable::new();
+        let ev = HandleEntry::NtSyncEvent(NtSyncObjectId(1));
+        let Some(h_ev) = table.insert_with_inherit(ev, true) else {
+            panic!("expected inheritable event handle");
+        };
+        assert_eq!(table.is_inheritable(h_ev), Some(true));
+        assert!(table.set_inheritable(h_ev, false));
+        assert_eq!(table.is_inheritable(h_ev), Some(false));
+
+        let job = HandleEntry::JobObject(crate::nt_types::JobObjectId(2));
+        let Some(h_job) = table.insert_with_inherit(job, false) else {
+            panic!("expected job handle");
+        };
+        assert_eq!(table.get(h_job), Some(job));
+        assert_eq!(table.remove(h_job), Some(job));
+
+        let remote = HandleEntry::RemoteProcess(crate::nt_types::ProcessId(1234));
+        let Some(h_remote) = table.insert_with_inherit(remote, false) else {
+            panic!("expected remote process handle");
+        };
+        assert_eq!(table.get(h_remote), Some(remote));
+        assert_eq!(table.remove(h_remote), Some(remote));
+
+        let mut child_table = HandleTable::new();
+        let target_h = Handle((3u64 << 16) | ((10u64 + 1) * 4));
+        let child_ev = HandleEntry::NtSyncEvent(NtSyncObjectId(9));
+        assert!(child_table.insert_at(target_h, child_ev, true));
+        assert_eq!(child_table.get(target_h), Some(child_ev));
+        assert_eq!(child_table.is_inheritable(target_h), Some(true));
+        // Menimpa slot aktif wajib ditolak tanpa merusak entri lama.
+        assert!(!child_table.insert_at(target_h, HandleEntry::NtSyncEvent(NtSyncObjectId(10)), false));
+        assert_eq!(child_table.get(target_h), Some(child_ev));
+        assert!(!child_table.insert_at(Handle(5), child_ev, false));
+        assert!(!child_table.insert_at(Handle(0), child_ev, false));
+
+        let non_inh = HandleEntry::NtSyncEvent(NtSyncObjectId(11));
+        let _ = child_table.insert_with_inherit(non_inh, false);
+        let collected = child_table.collect_inheritable();
+        assert_eq!(collected.len(), 1);
+        assert_eq!(collected[0], (target_h, child_ev));
     }
 }
