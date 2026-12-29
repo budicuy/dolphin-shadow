@@ -42,11 +42,11 @@ use crate::sync_primitives::{
     ConditionVariableLayout, CriticalSectionLayout, FutexLock, LockMode, SrwLockLayout,
 };
 use crate::syscall::{
-    Errno, FileDescriptor, MAP_ANONYMOUS, MAP_PRIVATE, PROT_EXEC, PROT_NONE, PROT_READ, PROT_WRITE,
-    SEEK_CUR, SEEK_END, SEEK_SET, sys_clock_gettime_monotonic_ns, sys_clock_gettime_realtime_ns,
-    sys_close, sys_dup, sys_exit_group, sys_fstat_size, sys_fsync, sys_getpid,
-    sys_gettid, sys_lseek, sys_mmap, sys_mprotect, sys_munmap, sys_nanosleep, sys_read,
-    sys_sched_yield, sys_unlinkat, sys_write,
+    Errno, FileDescriptor, MADV_DONTNEED, MAP_ANONYMOUS, MAP_PRIVATE, PROT_EXEC, PROT_NONE,
+    PROT_READ, PROT_WRITE, SEEK_CUR, SEEK_END, SEEK_SET, sys_clock_gettime_monotonic_ns,
+    sys_clock_gettime_realtime_ns, sys_close, sys_dup, sys_exit_group, sys_fstat_size, sys_fsync,
+    sys_getpid, sys_gettid, sys_lseek, sys_madvise, sys_mmap, sys_mprotect, sys_munmap,
+    sys_nanosleep, sys_read, sys_sched_yield, sys_unlinkat, sys_write,
 };
 use crate::thread_context::{FlsCallbackFn, ThreadContext};
 use crate::thread_manager::{GuestThreadStart, ThreadControlBlock, ThreadManager};
@@ -1621,6 +1621,8 @@ fn virtual_free_inner(state: &mut RuntimeState, address: *mut u8, size: u64, fre
         if sys_mprotect(ptr, len, PROT_NONE).is_err() {
             return 0;
         }
+        // Lepas halaman fisik anonim agar re-commit `VirtualAlloc(MEM_COMMIT)` terisi nol seperti Windows.
+        let _ = sys_madvise(ptr, len, MADV_DONTNEED);
         state.virtual_memory = preview;
         return 1;
     }
@@ -6966,5 +6968,32 @@ pub(crate) mod tests {
         .flatten();
         assert_eq!(dup_pid, Some(42424));
         assert_eq!(win64_close_handle(h_dup), 1);
+    }
+
+    #[test]
+    fn virtual_free_decommit_zeroes_pages_before_recommit() {
+        let _serial = ACTIVE_RUNTIME_TEST_LOCK.lock();
+        let state = make_test_state_for_sibling();
+        let lock = crate::sync_primitives::FutexLock::new(state);
+        let _guard = ActiveRuntimeGuard::install(&lock);
+
+        let base = win64_virtual_alloc(core::ptr::null_mut(), 0x2000, MEM_RESERVE, PAGE_NOACCESS);
+        assert!(!base.is_null());
+        let committed = win64_virtual_alloc(base, 0x1000, MEM_COMMIT, PAGE_READWRITE);
+        assert_eq!(committed, base);
+        // SAFETY: `committed` baru di-commit RW sepanjang 4 KiB.
+        unsafe {
+            core::ptr::write_bytes(committed, 0x5A, 0x1000);
+        }
+        assert_eq!(win64_virtual_free(base, 0x1000, MEM_DECOMMIT), 1);
+        let recommitted = win64_virtual_alloc(base, 0x1000, MEM_COMMIT, PAGE_READWRITE);
+        assert_eq!(recommitted, base);
+        // SAFETY: `recommitted` baru di-commit ulang RW sepanjang 4 KiB.
+        let bytes = unsafe { core::slice::from_raw_parts(recommitted, 0x1000) };
+        assert!(
+            bytes.iter().all(|&b| b == 0),
+            "MEM_DECOMMIT + re-MEM_COMMIT must zero-fill physical pages (PartitionAlloc invariant)"
+        );
+        assert_eq!(win64_virtual_free(base, 0, MEM_RELEASE), 1);
     }
 }

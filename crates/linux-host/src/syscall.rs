@@ -232,6 +232,9 @@ const SYS_LSEEK: usize = 8;
 const SYS_MMAP: usize = 9;
 const SYS_MPROTECT: usize = 10;
 const SYS_MUNMAP: usize = 11;
+const SYS_MADVISE: usize = 28;
+/// Flag `madvise`: lepas halaman fisik anonim agar fault berikutnya terisi nol (`MADV_DONTNEED`).
+pub const MADV_DONTNEED: i32 = 4;
 const SYS_IOCTL: usize = 16;
 const SYS_PREAD64: usize = 17;
 const SYS_PWRITE64: usize = 18;
@@ -876,6 +879,34 @@ pub fn sys_mprotect(addr: NonNull<u8>, len: NonZeroUsize, prot: i32) -> Result<(
             addr.as_ptr().addr(),
             len.get(),
             usize::from_ne_bytes(i64::from(prot).to_ne_bytes()),
+        )
+    };
+    decode_result(raw).map(|_| ())
+}
+
+/// sys_madvise - Memberi petunjuk pengelolaan halaman memori virtual ke kernel Linux.
+///
+/// # Parameters
+/// - `addr`: Pointer basis region yang selaras halaman.
+/// - `len`: Ukuran region non-nol.
+/// - `advice`: Konstanta `MADV_*` (mis. `MADV_DONTNEED`).
+///
+/// # Returns
+/// `Ok(())` bila petunjuk diterima kernel.
+///
+/// # Errors
+/// Mengembalikan `Errno` jika rentang alamat atau konstanta `advice` tidak valid.
+///
+/// # Context
+/// Syscall Linux x86-64 `madvise` (`SYS_MADVISE`).
+pub fn sys_madvise(addr: NonNull<u8>, len: NonZeroUsize, advice: i32) -> Result<(), Errno> {
+    // SAFETY: Pemanggil menjamin rentang `(addr, len)` berasal dari pemetaan valid.
+    let raw = unsafe {
+        syscall3(
+            SYS_MADVISE,
+            addr.as_ptr().addr(),
+            len.get(),
+            usize::from_ne_bytes(i64::from(advice).to_ne_bytes()),
         )
     };
     decode_result(raw).map(|_| ())
