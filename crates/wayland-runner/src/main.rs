@@ -1,6 +1,8 @@
 // Copyright (c) budicuy by dolphin developer 2026
 //! Binary grafis Wayland-only `win64-wayland-runner` (`USER32.dll`, `GDI32.dll`, `PosixThreadSpawner`).
 
+mod dinput8_api;
+mod evdev_hub;
 mod ffi;
 mod gdi32_api;
 mod gdi32_wave5b;
@@ -538,6 +540,11 @@ fn run_cli() -> Result<i32, String> {
                     handle: xinput_api::BUILTIN_XINPUT_HANDLE,
                     resolver: xinput_api::resolve_xinput_symbol,
                 },
+                BuiltinRegistration {
+                    name: "dinput8.dll",
+                    handle: dinput8_api::BUILTIN_DINPUT8_HANDLE,
+                    resolver: dinput8_api::resolve_dinput8_symbol,
+                },
             ];
             let inherited_ntsync_fd = std::env::var("WIN64_NTSYNC_DEVICE_FD")
                 .ok()
@@ -556,6 +563,7 @@ fn run_cli() -> Result<i32, String> {
                 dns_resolver: Some(&net_crypto_hooks::GLIBC_DNS_RESOLVER),
                 crypto_verifier: Some(&net_crypto_hooks::OPENSSL_CRYPTO_VERIFIER),
                 crypto_provider: Some(&net_crypto_hooks::OPENSSL_CRYPTO_PROVIDER),
+                hid_device_hook: Some(&evdev_hub::EVDEV_HID_HOOK),
                 extra_builtins: &extras,
                 compat_options,
                 drive_map: drive_map_opt,

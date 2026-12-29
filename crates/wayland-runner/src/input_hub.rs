@@ -33,6 +33,87 @@ pub const RIM_INPUTSINK: u64 = 1;
 pub const RAW_DEVICE_MOUSE_HANDLE: u64 = 1;
 /// Handle perangkat sintetis keyboard (`hDevice = 2`).
 pub const RAW_DEVICE_KEYBOARD_HANDLE: u64 = 2;
+/// Handle dasar perangkat gamepad HID (`hDevice = 0x100 + slot`).
+pub const RAW_DEVICE_HID_HANDLE_BASE: u64 = 0x100;
+
+/// DirectInputSnapshot - Snapshot delta mouse & status tombol keyboard `DIK_*` untuk `dinput8.dll`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DirectInputSnapshot {
+    /// Akumulasi delta X mouse sejak pembacaan terakhir.
+    pub mouse_dx: i32,
+    /// Akumulasi delta Y mouse sejak pembacaan terakhir.
+    pub mouse_dy: i32,
+    /// Akumulasi delta roda gulir Z sejak pembacaan terakhir.
+    pub mouse_wheel: i32,
+    /// Status 8 tombol mouse (`0x80` = ditekan).
+    pub mouse_buttons: [u8; 8],
+    /// Tabel status 256 scancode DirectInput `DIK_*` (`0x80` = ditekan).
+    pub dik_keys: [u8; 256],
+}
+
+impl Default for DirectInputSnapshot {
+    fn default() -> Self {
+        Self {
+            mouse_dx: 0,
+            mouse_dy: 0,
+            mouse_wheel: 0,
+            mouse_buttons: [0; 8],
+            dik_keys: [0; 256],
+        }
+    }
+}
+
+/// vk_to_dik - Memetakan virtual-key Windows (`VK_*`) umum ke scancode Set-1 DirectInput (`DIK_*`).
+pub fn vk_to_dik(vk: u8) -> Option<u8> {
+    let code = match vk {
+        0x1B => 0x01, // ESC
+        0x31..=0x39 => vk - 0x31 + 0x02,
+        0x30 => 0x0B, // 0
+        0x08 => 0x0E, // BACK
+        0x09 => 0x0F, // TAB
+        0x51 => 0x10, // Q
+        0x57 => 0x11, // W
+        0x45 => 0x12, // E
+        0x52 => 0x13, // R
+        0x54 => 0x14, // T
+        0x59 => 0x15, // Y
+        0x55 => 0x16, // U
+        0x49 => 0x17, // I
+        0x4F => 0x18, // O
+        0x50 => 0x19, // P
+        0x0D => 0x1C, // RETURN
+        0x11 | 0xA2 => 0x1D, // LCONTROL
+        0x41 => 0x1E, // A
+        0x53 => 0x1F, // S
+        0x44 => 0x20, // D
+        0x46 => 0x21, // F
+        0x47 => 0x22, // G
+        0x48 => 0x23, // H
+        0x4A => 0x24, // J
+        0x4B => 0x25, // K
+        0x4C => 0x26, // L
+        0x10 | 0xA0 => 0x2A, // LSHIFT
+        0x5A => 0x2C, // Z
+        0x58 => 0x2D, // X
+        0x43 => 0x2E, // C
+        0x56 => 0x2F, // V
+        0x42 => 0x30, // B
+        0x4E => 0x31, // N
+        0x4D => 0x32, // M
+        0xA1 => 0x36, // RSHIFT
+        0x12 | 0xA4 => 0x38, // LMENU
+        0x20 => 0x39, // SPACE
+        0x70..=0x79 => vk - 0x70 + 0x3B, // F1..F10
+        0x7A => 0x57, // F11
+        0x7B => 0x58, // F12
+        0x26 => 0xC8, // UP
+        0x25 => 0xCB, // LEFT
+        0x27 => 0xCD, // RIGHT
+        0x28 => 0xD0, // DOWN
+        _ => return None,
+    };
+    Some(code)
+}
 
 /// Kode Win32 `ERROR_INVALID_HANDLE`.
 const ERROR_INVALID_HANDLE: u32 = 6;
@@ -158,8 +239,7 @@ pub struct RawKeyboardPacket {
     pub time_ms: u32,
 }
 
-/// RawHidPacket - Payload internal satu laporan HID kanonik 16 byte (diuji Wave 1, disuplai `evdev_hub` di Wave 3).
-#[cfg(test)]
+/// RawHidPacket - Payload internal satu laporan HID kanonik 16 byte.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RawHidPacket {
     /// Handle perangkat HID (`0x100 + slot`).
@@ -175,8 +255,7 @@ pub enum RawInputPacket {
     Mouse(RawMousePacket),
     /// Paket keyboard (40 byte).
     Keyboard(RawKeyboardPacket),
-    /// Paket HID (48 byte; disuplai `evdev_hub` di Wave 3).
-    #[cfg(test)]
+    /// Paket HID (48 byte; disuplai `evdev_hub`).
     Hid(RawHidPacket),
 }
 
@@ -186,7 +265,6 @@ impl RawInputPacket {
         match self {
             Self::Mouse(_) => RIM_TYPEMOUSE,
             Self::Keyboard(_) => RIM_TYPEKEYBOARD,
-            #[cfg(test)]
             Self::Hid(_) => RIM_TYPEHID,
         }
     }
@@ -196,7 +274,6 @@ impl RawInputPacket {
         match self {
             Self::Mouse(_) => 48,
             Self::Keyboard(_) => 40,
-            #[cfg(test)]
             Self::Hid(_) => 48,
         }
     }
@@ -206,7 +283,6 @@ impl RawInputPacket {
         match self {
             Self::Mouse(_) => RAW_DEVICE_MOUSE_HANDLE,
             Self::Keyboard(_) => RAW_DEVICE_KEYBOARD_HANDLE,
-            #[cfg(test)]
             Self::Hid(pkt) => pkt.h_device,
         }
     }
@@ -255,7 +331,6 @@ impl RawInputPacket {
                 // SAFETY: Kontrak pemanggil menjamin `dst` writable 40 byte.
                 unsafe { dst.cast::<RawInputKeyboardLayout>().write_unaligned(layout) };
             }
-            #[cfg(test)]
             Self::Hid(pkt) => {
                 let layout = RawInputHidLayout {
                     header,
@@ -385,6 +460,12 @@ pub struct InputHub {
     pub raw_buffer_queue: VecDeque<(u64, RawInputPacket)>,
     /// Status `SwapMouseButton` (tukar tombol kiri/kanan).
     pub swap_mouse_buttons: bool,
+    /// Akumulator delta mouse X untuk snapshot DirectInput 8.
+    pub dinput_dx: i32,
+    /// Akumulator delta mouse Y untuk snapshot DirectInput 8.
+    pub dinput_dy: i32,
+    /// Akumulator delta roda gulir Z untuk snapshot DirectInput 8.
+    pub dinput_wheel: i32,
 }
 
 impl InputHub {
@@ -403,14 +484,57 @@ impl InputHub {
             next_raw_input_handle: 1,
             raw_buffer_queue: VecDeque::with_capacity(64),
             swap_mouse_buttons: false,
+            dinput_dx: 0,
+            dinput_dy: 0,
+            dinput_wheel: 0,
         }
+    }
+
+    /// record_dinput_mouse_delta - Menambahkan delta gerak mouse untuk pembacaan DirectInput 8.
+    pub fn record_dinput_mouse_delta(&mut self, dx: i32, dy: i32) {
+        self.dinput_dx = self.dinput_dx.saturating_add(dx);
+        self.dinput_dy = self.dinput_dy.saturating_add(dy);
+    }
+
+    /// record_dinput_wheel - Menambahkan delta roda gulir untuk pembacaan DirectInput 8.
+    pub fn record_dinput_wheel(&mut self, delta: i32) {
+        self.dinput_wheel = self.dinput_wheel.saturating_add(delta);
+    }
+
+    /// take_dinput_snapshot - Mengambil dan mengonsumsi delta mouse serta memetakan `kbd_bytes` ke `DIK_*`.
+    pub fn take_dinput_snapshot(&mut self, kbd_bytes: &[u8; 256]) -> DirectInputSnapshot {
+        let mut mouse_buttons = [0u8; 8];
+        for (dst_idx, vk_idx) in [0x01usize, 0x02, 0x04, 0x05, 0x06].iter().enumerate() {
+            if (kbd_bytes[*vk_idx] & 0x80) != 0 {
+                mouse_buttons[dst_idx] = 0x80;
+            }
+        }
+        let mut dik_keys = [0u8; 256];
+        for (vk, &byte) in kbd_bytes.iter().enumerate() {
+            if (byte & 0x80) != 0
+                && let Ok(vk_u8) = u8::try_from(vk)
+                && let Some(dik) = vk_to_dik(vk_u8)
+            {
+                dik_keys[usize::from(dik)] = 0x80;
+            }
+        }
+        let snap = DirectInputSnapshot {
+            mouse_dx: self.dinput_dx,
+            mouse_dy: self.dinput_dy,
+            mouse_wheel: self.dinput_wheel,
+            mouse_buttons,
+            dik_keys,
+        };
+        self.dinput_dx = 0;
+        self.dinput_dy = 0;
+        self.dinput_wheel = 0;
+        snap
     }
 
     fn reg_for_packet(&self, pkt: &RawInputPacket) -> RawInputRegFlags {
         match pkt {
             RawInputPacket::Mouse(_) => self.mouse_reg,
             RawInputPacket::Keyboard(_) => self.kbd_reg,
-            #[cfg(test)]
             RawInputPacket::Hid(_) => self.hid_reg,
         }
     }
@@ -423,7 +547,6 @@ impl InputHub {
         match pkt {
             RawInputPacket::Mouse(_) => self.mouse_target_hwnd,
             RawInputPacket::Keyboard(_) => self.kbd_target_hwnd,
-            #[cfg(test)]
             RawInputPacket::Hid(_) => self.hid_target_hwnd,
         }
     }
@@ -698,7 +821,18 @@ impl InputHub {
                     RAW_DEVICE_KEYBOARD_HANDLE => "\\\\?\\HID#VID_0000&PID_0002#KEYBOARD".to_string(),
                     _ => match hid_match {
                         Some((h, vid, pid)) => {
-                            format!("\\\\?\\HID#VID_{vid:04X}&PID_{pid:04X}#SLOT_{h:X}")
+                            if let Some(slot) = h.checked_sub(RAW_DEVICE_HID_HANDLE_BASE)
+                                && let Ok(slot_idx) = usize::try_from(slot)
+                            {
+                                let mut pbuf = [0u8; 128];
+                                let n = windows_runtime::hid_gamepad::format_hid_device_path(
+                                    slot_idx,
+                                    &mut pbuf,
+                                );
+                                String::from_utf8_lossy(&pbuf[..n]).into_owned()
+                            } else {
+                                format!("\\\\?\\HID#VID_{vid:04X}&PID_{pid:04X}#SLOT_{h:X}")
+                            }
                         }
                         None => {
                             linux_host::set_last_error_code(ERROR_INVALID_HANDLE);
@@ -781,7 +915,30 @@ impl InputHub {
                 32
             }
             RIDI_PREPARSEDDATA => {
-                // Preparsed descriptor penuh dihubungkan di Wave 3 (`hid_gamepad`).
+                if let Some((_, _, _)) = hid_match {
+                    let caps = windows_runtime::hid_gamepad::canonical_hid_caps();
+                    let needed = u32::try_from(core::mem::size_of_val(&caps)).unwrap_or(64);
+                    if data.is_null() {
+                        // SAFETY: `size` non-null dan writable 4 byte.
+                        unsafe { size.write(needed) };
+                        return 0;
+                    }
+                    // SAFETY: `size` non-null dan readable 4 byte.
+                    let cap = unsafe { size.read() };
+                    if cap < needed {
+                        // SAFETY: `size` non-null dan writable 4 byte.
+                        unsafe { size.write(needed) };
+                        linux_host::set_last_error_code(ERROR_INSUFFICIENT_BUFFER);
+                        return u32::MAX;
+                    }
+                    // SAFETY: `data` non-null dan berkapasitas minimal `needed` byte.
+                    unsafe {
+                        data.cast::<windows_runtime::hid_gamepad::HidCapsLayout>()
+                            .write_unaligned(caps);
+                        size.write(needed);
+                    }
+                    return needed;
+                }
                 // SAFETY: `size` non-null dan writable 4 byte.
                 unsafe { size.write(0) };
                 0
@@ -1035,5 +1192,108 @@ mod tests {
         // SAFETY: `buf` berkapasitas 64 byte dan menyimpan 1 `RawInputMouseLayout` (48 byte).
         let drained = unsafe { buf.as_ptr().cast::<RawInputMouseLayout>().read_unaligned() };
         assert_eq!(drained.header.w_param, RIM_INPUTSINK);
+    }
+
+    #[test]
+    fn input_hub_enumerates_hid_gamepads_with_ig_tag_and_device_info() {
+        let hub = InputHub::new();
+        let hid_devs = [
+            (RAW_DEVICE_HID_HANDLE_BASE, 0x045Eu16, 0x02FFu16),
+            (RAW_DEVICE_HID_HANDLE_BASE + 4, 0x1209u16, 0x0001u16),
+        ];
+        let mut count = 0u32;
+        assert_eq!(
+            hub.enumerate_raw_devices(core::ptr::null_mut(), &mut count, 16, &hid_devs),
+            0
+        );
+        assert_eq!(count, 4);
+        let mut list = [RawDeviceListEntryLayout::default(); 4];
+        assert_eq!(
+            hub.enumerate_raw_devices(list.as_mut_ptr(), &mut count, 16, &hid_devs),
+            4
+        );
+        assert_eq!(list[2].dw_type, RIM_TYPEHID);
+        assert_eq!(list[3].dw_type, RIM_TYPEHID);
+
+        let mut name0 = [0u16; 128];
+        let mut n0 = 128u32;
+        let w0 = hub.get_raw_device_info_w(
+            RAW_DEVICE_HID_HANDLE_BASE,
+            RIDI_DEVICENAME,
+            name0.as_mut_ptr().cast::<u8>(),
+            &mut n0,
+            &hid_devs,
+        );
+        let s0 = String::from_utf16_lossy(&name0[..usize::try_from(w0 - 1).unwrap_or(0)]);
+        assert!(s0.contains("&ig_00"), "slot 0 must carry &ig_00: {s0}");
+
+        let mut name4 = [0u16; 128];
+        let mut n4 = 128u32;
+        let w4 = hub.get_raw_device_info_w(
+            RAW_DEVICE_HID_HANDLE_BASE + 4,
+            RIDI_DEVICENAME,
+            name4.as_mut_ptr().cast::<u8>(),
+            &mut n4,
+            &hid_devs,
+        );
+        let s4 = String::from_utf16_lossy(&name4[..usize::try_from(w4 - 1).unwrap_or(0)]);
+        assert!(!s4.contains("&ig_"), "slot 4 must not carry &ig_: {s4}");
+
+        let mut info = RidDeviceInfoLayout::default();
+        let mut isz = 32u32;
+        assert_eq!(
+            hub.get_raw_device_info_w(
+                RAW_DEVICE_HID_HANDLE_BASE,
+                RIDI_DEVICEINFO,
+                core::ptr::from_mut(&mut info).cast::<u8>(),
+                &mut isz,
+                &hid_devs,
+            ),
+            32
+        );
+        assert_eq!(info.dw_type, RIM_TYPEHID);
+        assert_eq!(info.payload[0], 0x045E);
+        assert_eq!(info.payload[1], 0x02FF);
+        assert_eq!(info.payload[3], (5u32 << 16) | 1u32);
+
+        let mut pd = [0u8; 64];
+        let mut pdsz = 64u32;
+        assert_eq!(
+            hub.get_raw_device_info_w(
+                RAW_DEVICE_HID_HANDLE_BASE,
+                RIDI_PREPARSEDDATA,
+                pd.as_mut_ptr(),
+                &mut pdsz,
+                &hid_devs,
+            ),
+            64
+        );
+    }
+
+    #[test]
+    fn input_hub_dinput_snapshot_tracks_mouse_delta_and_dik_keys() {
+        let mut hub = InputHub::new();
+        hub.record_dinput_mouse_delta(7, -3);
+        hub.record_dinput_mouse_delta(2, 5);
+        hub.record_dinput_wheel(120);
+        let mut kbd = [0u8; 256];
+        kbd[0x01] = 0x80; // VK_LBUTTON
+        kbd[0x57] = 0x80; // W
+        kbd[0x41] = 0x80; // A
+        kbd[0x53] = 0x80; // S
+        kbd[0x44] = 0x80; // D
+        let snap1 = hub.take_dinput_snapshot(&kbd);
+        assert_eq!(snap1.mouse_dx, 9);
+        assert_eq!(snap1.mouse_dy, 2);
+        assert_eq!(snap1.mouse_wheel, 120);
+        assert_eq!(snap1.mouse_buttons[0], 0x80);
+        assert_eq!(snap1.dik_keys[0x11], 0x80); // DIK_W
+        assert_eq!(snap1.dik_keys[0x1E], 0x80); // DIK_A
+        assert_eq!(snap1.dik_keys[0x1F], 0x80); // DIK_S
+        assert_eq!(snap1.dik_keys[0x20], 0x80); // DIK_D
+        let snap2 = hub.take_dinput_snapshot(&kbd);
+        assert_eq!(snap2.mouse_dx, 0);
+        assert_eq!(snap2.mouse_dy, 0);
+        assert_eq!(snap2.mouse_wheel, 0);
     }
 }

@@ -2607,6 +2607,7 @@ fn apply_wayland_event_to_state(state: &mut User32State, target_hwnd: u64, ev: W
                 let dx = pt.x.saturating_sub(prev_pt.x);
                 let dy = pt.y.saturating_sub(prev_pt.y);
                 if dx != 0 || dy != 0 {
+                    state.hub.record_dinput_mouse_delta(dx, dy);
                     push_raw_packet(
                         state,
                         target_hwnd,
@@ -2706,6 +2707,7 @@ fn apply_wayland_event_to_state(state: &mut User32State, target_hwnd: u64, ev: W
             state.last_msg_time = time_ms;
             let pt = state.cursor_pos;
             if vertical_delta_120 != 0 {
+                state.hub.record_dinput_wheel(i32::from(vertical_delta_120));
                 let wheel_u16 = u16::from_ne_bytes(vertical_delta_120.to_ne_bytes());
                 let wp = (u64::from(wheel_u16) << 16) | current_mouse_wparam(state);
                 push_raw_packet(
@@ -2779,6 +2781,9 @@ fn apply_wayland_event_to_state(state: &mut User32State, target_hwnd: u64, ev: W
                 return;
             }
             state.last_msg_time = time_ms;
+            if matches!(state.hub.pointer_fsm.mode(), PointerConstraintMode::Locked(_)) {
+                state.hub.record_dinput_mouse_delta(dx, dy);
+            }
             push_raw_packet(
                 state,
                 target_hwnd,
@@ -2951,6 +2956,21 @@ fn pump_wayland_into_state(state: &mut User32State) {
             GLOBAL_KEY_BITMAP.clear_non_locks();
         }
         apply_wayland_event_to_state(state, target_hwnd, ev);
+    }
+    if state.hub.hid_reg.is_registered()
+        && let Ok(mut ev_hub) = crate::evdev_hub::global_evdev_hub().lock()
+    {
+        let time_ms = state.last_msg_time;
+        for (slot, report) in ev_hub.drain_hid_events() {
+            let h_device = crate::input_hub::RAW_DEVICE_HID_HANDLE_BASE
+                .saturating_add(u64::try_from(slot).unwrap_or(0));
+            push_raw_packet(
+                state,
+                target_hwnd,
+                RawInputPacket::Hid(crate::input_hub::RawHidPacket { h_device, report }),
+                time_ms,
+            );
+        }
     }
     sync_global_key_bitmap(state);
 }
@@ -3923,15 +3943,51 @@ extern "win64" fn user32_destroy_icon(hicon: u64) -> i32 {
     }
     i32::from(removed)
 }
+fn collect_raw_hid_devices() -> Vec<(u64, u16, u16)> {
+    let Ok(mut ev) = crate::evdev_hub::global_evdev_hub().lock() else {
+        return Vec::new();
+    };
+    ev.active_slots()
+        .into_iter()
+        .map(|(slot, st)| {
+            (
+                crate::input_hub::RAW_DEVICE_HID_HANDLE_BASE.saturating_add(u64::try_from(slot).unwrap_or(0)),
+                st.hid_vendor_id,
+                st.hid_product_id,
+            )
+        })
+        .collect()
+}
+
+/// snapshot_dinput_mouse_keyboard - Mengambil snapshot delta mouse & tabel `DIK_*` untuk `dinput8.dll`.
+pub(crate) fn snapshot_dinput_mouse_keyboard() -> crate::input_hub::DirectInputSnapshot {
+    let mut guard = state_lock().lock().unwrap_or_else(|e| e.into_inner());
+    pump_wayland_into_state(&mut guard);
+    let kbd = guard.kbd_bytes;
+    guard.hub.take_dinput_snapshot(&kbd)
+}
+
+/// set_directinput_mouse_exclusive - Meneruskan mode `DISCL_EXCLUSIVE` mouse DirectInput ke `PointerModeMachine`.
+pub(crate) fn set_directinput_mouse_exclusive(active: bool) {
+    let mut guard = state_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let prev_mode = guard.hub.pointer_fsm.mode();
+    guard.hub.pointer_fsm.set_directinput_exclusive(active);
+    if guard.hub.pointer_fsm.mode() != prev_mode {
+        let hwnd = pick_primary_hwnd(&guard);
+        sync_pointer_constraint_to_wayland(&mut guard, hwnd);
+    }
+}
+
 extern "win64" fn user32_get_raw_input_device_list(
     list: *mut u8,
     count: *mut u32,
     cb_size: u32,
 ) -> u32 {
     let guard = state_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let hid_devs = collect_raw_hid_devices();
     guard
         .hub
-        .enumerate_raw_devices(list.cast::<RawDeviceListEntryLayout>(), count, cb_size, &[])
+        .enumerate_raw_devices(list.cast::<RawDeviceListEntryLayout>(), count, cb_size, &hid_devs)
 }
 extern "win64" fn user32_get_raw_input_buffer(data: *mut u8, size: *mut u32, hdr: u32) -> u32 {
     let mut guard = state_lock().lock().unwrap_or_else(|e| e.into_inner());
@@ -3955,9 +4011,10 @@ extern "win64" fn user32_get_raw_input_device_info_w(
     size: *mut u32,
 ) -> u32 {
     let guard = state_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let hid_devs = collect_raw_hid_devices();
     guard
         .hub
-        .get_raw_device_info_w(h_device, command, data, size, &[])
+        .get_raw_device_info_w(h_device, command, data, size, &hid_devs)
 }
 extern "win64" fn user32_get_last_input_info(info: *mut u8) -> i32 {
     if info.is_null() {
