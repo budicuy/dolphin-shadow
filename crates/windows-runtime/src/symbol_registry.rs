@@ -545,6 +545,10 @@ pub enum SymbolId {
     WaveFourCOrdinal(u16),
     /// Simbol bernama tambahan Milestone 5 Wave 5A (berindeks ke `WAVE_FIVE_A_EXTRA_SYMBOLS`).
     WaveFiveA(u16),
+    /// Simbol bernama tambahan Milestone 5 Wave 5B (berindeks ke `WAVE_FIVE_B_EXTRA_SYMBOLS`).
+    WaveFiveB(u16),
+    /// Simbol ordinal tambahan Milestone 5 Wave 5B (berindeks ke `WAVE_FIVE_B_ORDINALS`).
+    WaveFiveBOrdinal(u16),
 }
 
 /// OrdinalSymbolEntry - Satu entri tabel simbol yang diimpor berdasarkan ordinal 16-bit.
@@ -1477,6 +1481,58 @@ const fn build_wave_five_a_symbols() -> [SymbolEntry; WAVE_FIVE_A_TOTAL_NAMED] {
 pub static WAVE_FIVE_A_SYMBOLS: [SymbolEntry; WAVE_FIVE_A_TOTAL_NAMED] =
     build_wave_five_a_symbols();
 
+const WAVE_FIVE_B_TOTAL_NAMED: usize =
+    WAVE_FIVE_A_TOTAL_NAMED + crate::wave5b_symbols::WAVE_FIVE_B_EXTRA_COUNT;
+const WAVE_FIVE_B_TOTAL_ORDINALS: usize =
+    WAVE_FOUR_C_TOTAL_ORDINALS + crate::wave5b_symbols::WAVE_FIVE_B_ORDINAL_COUNT;
+
+const fn build_wave_five_b_symbols() -> [SymbolEntry; WAVE_FIVE_B_TOTAL_NAMED] {
+    let mut out = [SymbolEntry {
+        id: SymbolId::GetStdHandle,
+        library: "kernel32.dll",
+        name: "GetStdHandle",
+    }; WAVE_FIVE_B_TOTAL_NAMED];
+    let mut i = 0usize;
+    while i < WAVE_FIVE_A_TOTAL_NAMED {
+        out[i] = WAVE_FIVE_A_SYMBOLS[i];
+        i += 1;
+    }
+    let mut j = 0usize;
+    while j < crate::wave5b_symbols::WAVE_FIVE_B_EXTRA_SYMBOLS.len() {
+        out[WAVE_FIVE_A_TOTAL_NAMED + j] = crate::wave5b_symbols::WAVE_FIVE_B_EXTRA_SYMBOLS[j];
+        j += 1;
+    }
+    out
+}
+
+const fn build_wave_five_b_ordinals() -> [OrdinalSymbolEntry; WAVE_FIVE_B_TOTAL_ORDINALS] {
+    let mut out = [OrdinalSymbolEntry {
+        id: SymbolId::WaveThreeAOrdinal(0),
+        library: "wldap32.dll",
+        ordinal: 0,
+        canonical_name: "",
+    }; WAVE_FIVE_B_TOTAL_ORDINALS];
+    let mut i = 0usize;
+    while i < WAVE_FOUR_C_TOTAL_ORDINALS {
+        out[i] = WAVE_FOUR_C_ALL_ORDINALS[i];
+        i += 1;
+    }
+    let mut j = 0usize;
+    while j < crate::wave5b_symbols::WAVE_FIVE_B_ORDINALS.len() {
+        out[WAVE_FOUR_C_TOTAL_ORDINALS + j] = crate::wave5b_symbols::WAVE_FIVE_B_ORDINALS[j];
+        j += 1;
+    }
+    out
+}
+
+/// WAVE_FIVE_B_SYMBOLS - Daftar statis seluruh 1.713 simbol bernama M0–M5 Wave 5B.
+pub static WAVE_FIVE_B_SYMBOLS: [SymbolEntry; WAVE_FIVE_B_TOTAL_NAMED] =
+    build_wave_five_b_symbols();
+
+/// WAVE_FIVE_B_ALL_ORDINALS - Daftar statis seluruh 110 entri ordinal M0–M5 Wave 5B.
+pub static WAVE_FIVE_B_ALL_ORDINALS: [OrdinalSymbolEntry; WAVE_FIVE_B_TOTAL_ORDINALS] =
+    build_wave_five_b_ordinals();
+
 /// SymbolRegistry - Tabel resolusi simbol host dan auditor impor PE32+.
 #[derive(Clone, Copy, Debug)]
 pub struct SymbolRegistry {
@@ -1616,10 +1672,30 @@ impl SymbolRegistry {
     }
 
     /// wave_five_a - Membuat registri seluruh simbol M0–M5 Wave 5A (1.249 nama + 90 ordinal).
+    ///
+    /// # Returns
+    /// `SymbolRegistry` yang merujuk pada `WAVE_FIVE_A_SYMBOLS` dan `WAVE_FOUR_C_ALL_ORDINALS`.
+    ///
+    /// # Context
+    /// Fungsi `no_std` tanpa alokasi heap.
     pub fn wave_five_a() -> Self {
         Self {
             entries: &WAVE_FIVE_A_SYMBOLS,
             ordinal_entries: &WAVE_FOUR_C_ALL_ORDINALS,
+        }
+    }
+
+    /// wave_five_b - Membuat registri seluruh simbol M0–M5 Wave 5B (1.713 nama + 110 ordinal).
+    ///
+    /// # Returns
+    /// `SymbolRegistry` yang merujuk pada `WAVE_FIVE_B_SYMBOLS` dan `WAVE_FIVE_B_ALL_ORDINALS`.
+    ///
+    /// # Context
+    /// Fungsi `no_std` tanpa alokasi heap.
+    pub fn wave_five_b() -> Self {
+        Self {
+            entries: &WAVE_FIVE_B_SYMBOLS,
+            ordinal_entries: &WAVE_FIVE_B_ALL_ORDINALS,
         }
     }
 
@@ -2293,6 +2369,91 @@ mod tests {
                     ords[i].ordinal
                 );
             }
+        }
+    }
+
+    #[test]
+    fn symbol_registry_wave_five_b_resolves_all_1713_named_and_110_ordinals_without_duplicates() {
+        extern crate alloc;
+        let registry = SymbolRegistry::wave_five_b();
+        assert_eq!(registry.entries().len(), 1713);
+        assert_eq!(registry.ordinal_entries().len(), 110);
+
+        for (dll, name) in [
+            ("comctl32.dll", "InitCommonControlsEx"),
+            ("dwmapi.dll", "DwmIsCompositionEnabled"),
+            ("dwrite.dll", "DWriteCreateFactory"),
+            ("esent.dll", "JetInit"),
+            ("ncrypt.dll", "NCryptOpenStorageProvider"),
+            ("uxtheme.dll", "OpenThemeData"),
+            ("winspool.drv", "OpenPrinterW"),
+            ("wtsapi32.dll", "WTSFreeMemory"),
+            ("kernel32.dll", "lstrcmpW"),
+            ("user32.dll", "RegisterWindowMessageW"),
+            ("gdi32.dll", "CreateSolidBrush"),
+            ("shell32.dll", "SHGetSpecialFolderPathW"),
+            ("winmm.dll", "midiOutOpen"),
+        ] {
+            assert!(
+                registry.resolve(dll, name).is_some(),
+                "missing wave 5b symbol {dll}!{name}"
+            );
+        }
+
+        for (dll, ord) in [
+            ("oleaut32.dll", 10u16),
+            ("oleaut32.dll", 16),
+            ("oleaut32.dll", 17),
+            ("oleaut32.dll", 19),
+            ("oleaut32.dll", 20),
+            ("oleaut32.dll", 26),
+            ("oleaut32.dll", 77),
+            ("oleaut32.dll", 161),
+            ("oleaut32.dll", 162),
+            ("oleaut32.dll", 185),
+            ("oleaut32.dll", 277),
+            ("oleaut32.dll", 314),
+            ("oleaut32.dll", 411),
+            ("shell32.dll", 2),
+            ("shell32.dll", 4),
+            ("shell32.dll", 680),
+            ("shlwapi.dll", 12),
+            ("shlwapi.dll", 437),
+            ("uxtheme.dll", 47),
+            ("winspool.drv", 203),
+        ] {
+            assert!(
+                registry.resolve_ordinal(dll, ord).is_some(),
+                "missing wave 5b ordinal {dll}!#{ord}"
+            );
+        }
+
+        let mut named_keys: alloc::vec::Vec<(&str, &str)> = registry
+            .entries()
+            .iter()
+            .map(|e| (e.library, e.name))
+            .collect();
+        named_keys.sort_unstable();
+        for pair in named_keys.windows(2) {
+            assert_ne!(
+                pair[0], pair[1],
+                "duplicate named symbol {}!{}",
+                pair[0].0, pair[0].1
+            );
+        }
+
+        let mut ord_keys: alloc::vec::Vec<(&str, u16)> = registry
+            .ordinal_entries()
+            .iter()
+            .map(|e| (e.library, e.ordinal))
+            .collect();
+        ord_keys.sort_unstable();
+        for pair in ord_keys.windows(2) {
+            assert_ne!(
+                pair[0], pair[1],
+                "duplicate ordinal symbol {}!#{}",
+                pair[0].0, pair[0].1
+            );
         }
     }
 }

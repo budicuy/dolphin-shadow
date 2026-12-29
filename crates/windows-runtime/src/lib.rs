@@ -28,6 +28,7 @@ pub mod wave3c_symbols;
 pub mod wave4a_symbols;
 pub mod wave4c_symbols;
 pub mod wave5a_symbols;
+pub mod wave5b_symbols;
 pub mod window_types;
 pub mod xinput_types;
 
@@ -83,9 +84,10 @@ pub use path::{
 };
 pub use symbol_registry::{
     AuditedSymbol, ImportAuditReport, OrdinalSymbolEntry, SymbolEntry, SymbolId, SymbolRegistry,
-    SymbolStatus, WAVE_FIVE_A_SYMBOLS, WAVE_FOUR_A_SYMBOLS, WAVE_FOUR_C_ALL_ORDINALS,
-    WAVE_FOUR_C_SYMBOLS, WAVE_ONE_A_SYMBOLS, WAVE_ONE_B_SYMBOLS, WAVE_ONE_C_SYMBOLS,
-    WAVE_THREE_A_SYMBOLS, WAVE_THREE_C_SYMBOLS, WAVE_TWO_A_SYMBOLS, WAVE_TWO_B_SYMBOLS,
+    SymbolStatus, WAVE_FIVE_A_SYMBOLS, WAVE_FIVE_B_ALL_ORDINALS, WAVE_FIVE_B_SYMBOLS,
+    WAVE_FOUR_A_SYMBOLS, WAVE_FOUR_C_ALL_ORDINALS, WAVE_FOUR_C_SYMBOLS, WAVE_ONE_A_SYMBOLS,
+    WAVE_ONE_B_SYMBOLS, WAVE_ONE_C_SYMBOLS, WAVE_THREE_A_SYMBOLS, WAVE_THREE_C_SYMBOLS,
+    WAVE_TWO_A_SYMBOLS, WAVE_TWO_B_SYMBOLS,
 };
 pub use trace_filter::{LoaderTraceMode, TraceFilter};
 pub use unicode::{utf8_to_utf16le, utf16le_to_utf8};
