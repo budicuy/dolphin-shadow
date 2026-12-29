@@ -1496,7 +1496,16 @@ fn virtual_alloc_inner(
     let len_u64 = u64::try_from(len.get()).unwrap_or(0);
     let wants_reserve = (alloc_type & MEM_RESERVE) != 0;
     let wants_commit = (alloc_type & MEM_COMMIT) != 0;
+    const MEM_RESET: u32 = 0x0008_0000;
+    const MEM_RESET_UNDO: u32 = 0x0100_0000;
     if !wants_reserve && !wants_commit {
+        if (alloc_type & (MEM_RESET | MEM_RESET_UNDO)) != 0 {
+            if address.is_null() {
+                set_current_last_error(Win32Error::ERROR_INVALID_PARAMETER.0);
+                return core::ptr::null_mut();
+            }
+            return address;
+        }
         set_current_last_error(Win32Error::ERROR_INVALID_PARAMETER.0);
         return core::ptr::null_mut();
     }
@@ -6824,5 +6833,35 @@ pub(crate) mod tests {
         for h in [h_created_ro, h_rw2, h_imp, h_ro2, h_ro, h_rw] {
             let _ = win64_close_handle(h);
         }
+    }
+
+    #[test]
+    fn virtual_alloc_mem_reset_and_reset_undo_succeed_without_unmapping() {
+        let _serial = ACTIVE_RUNTIME_TEST_LOCK.lock();
+        let state = make_test_state_for_sibling();
+        let lock = crate::sync_primitives::FutexLock::new(state);
+        let _guard = ActiveRuntimeGuard::install(&lock);
+
+        const MEM_COMMIT: u32 = 0x1000;
+        const MEM_RESERVE: u32 = 0x2000;
+        const MEM_RESET: u32 = 0x0008_0000;
+        const MEM_RESET_UNDO: u32 = 0x0100_0000;
+        const MEM_RELEASE: u32 = 0x8000;
+        const PAGE_READWRITE: u32 = 0x04;
+
+        let base = win64_virtual_alloc(
+            core::ptr::null_mut(),
+            4096,
+            MEM_RESERVE | MEM_COMMIT,
+            PAGE_READWRITE,
+        );
+        assert!(!base.is_null());
+        let reset = win64_virtual_alloc(base, 4096, MEM_RESET, PAGE_READWRITE);
+        assert_eq!(reset, base);
+        let undo = win64_virtual_alloc(base, 4096, MEM_RESET_UNDO, PAGE_READWRITE);
+        assert_eq!(undo, base);
+        let bad = win64_virtual_alloc(core::ptr::null_mut(), 4096, MEM_RESET, PAGE_READWRITE);
+        assert!(bad.is_null());
+        assert_eq!(win64_virtual_free(base, 0, MEM_RELEASE), 1);
     }
 }
