@@ -2,9 +2,77 @@
 //! 94 simbol tambahan `gdi32.dll` Wave 5B kelompok Chromium/CEF.
 
 use core::sync::atomic::{AtomicU64, Ordering};
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
 
 use linux_host::define_traced_stub;
 use linux_host::traced_stub::StubReturnKind;
+
+const LOGFONTW_SIZE: usize = 92;
+const TEXTMETRICW_SIZE: usize = 60;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct LogFontWLayout {
+    lf_height: i32,
+    lf_width: i32,
+    lf_escapement: i32,
+    lf_orientation: i32,
+    lf_weight: i32,
+    lf_italic: u8,
+    lf_underline: u8,
+    lf_strike_out: u8,
+    lf_char_set: u8,
+    lf_out_precision: u8,
+    lf_clip_precision: u8,
+    lf_quality: u8,
+    lf_pitch_and_family: u8,
+    lf_face_name: [u16; 32],
+}
+const _: () = assert!(core::mem::size_of::<LogFontWLayout>() == LOGFONTW_SIZE);
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct TextMetricWLayout {
+    tm_height: i32,
+    tm_ascent: i32,
+    tm_descent: i32,
+    tm_internal_leading: i32,
+    tm_external_leading: i32,
+    tm_ave_char_width: i32,
+    tm_max_char_width: i32,
+    tm_weight: i32,
+    tm_overhang: i32,
+    tm_digitized_aspect_x: i32,
+    tm_digitized_aspect_y: i32,
+    tm_first_char: u16,
+    tm_last_char: u16,
+    tm_default_char: u16,
+    tm_break_char: u16,
+    tm_italic: u8,
+    tm_underlined: u8,
+    tm_struck_out: u8,
+    tm_pitch_and_family: u8,
+    tm_char_set: u8,
+    _pad: [u8; 3],
+}
+const _: () = assert!(core::mem::size_of::<TextMetricWLayout>() == TEXTMETRICW_SIZE);
+
+fn default_logfont_w_bytes() -> [u8; LOGFONTW_SIZE] {
+    let mut b = [0u8; LOGFONTW_SIZE];
+    b[0..4].copy_from_slice(&(-12i32).to_le_bytes());
+    b[16..20].copy_from_slice(&400i32.to_le_bytes());
+    for (i, ch) in "Segoe UI\0".encode_utf16().enumerate() {
+        let off = 28 + i * 2;
+        b[off..off + 2].copy_from_slice(&ch.to_le_bytes());
+    }
+    b
+}
+
+fn font_table() -> &'static Mutex<HashMap<u64, [u8; LOGFONTW_SIZE]>> {
+    static TABLE: OnceLock<Mutex<HashMap<u64, [u8; LOGFONTW_SIZE]>>> = OnceLock::new();
+    TABLE.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
 static NEXT_GDI_OBJ: AtomicU64 = AtomicU64::new(0x0003_0001);
 
@@ -28,12 +96,91 @@ extern "win64" fn gdi_create_rect_rgn_indirect(_rect: *const u8) -> u64 {
     alloc_gdi_handle()
 }
 
-extern "win64" fn gdi_create_font_indirect_w(_lf: *const u8) -> u64 {
-    alloc_gdi_handle()
+extern "win64" fn gdi_create_font_indirect_w(lf: *const u8) -> u64 {
+    let handle = alloc_gdi_handle();
+    let mut raw = default_logfont_w_bytes();
+    if !lf.is_null() {
+        // SAFETY: Pemanggil Win64 menjamin `LOGFONTW` 92 byte terbaca bila `lf` non-null.
+        let src = unsafe { core::slice::from_raw_parts(lf, LOGFONTW_SIZE) };
+        raw.copy_from_slice(src);
+    }
+    let mut g = font_table().lock().unwrap_or_else(|e| e.into_inner());
+    g.insert(handle, raw);
+    handle
 }
 
-extern "win64" fn gdi_create_font_indirect_a(_lf: *const u8) -> u64 {
-    alloc_gdi_handle()
+extern "win64" fn gdi_create_font_indirect_a(lf: *const u8) -> u64 {
+    let handle = alloc_gdi_handle();
+    let mut raw = default_logfont_w_bytes();
+    if !lf.is_null() {
+        // SAFETY: Pemanggil Win64 menjamin `LOGFONTA` 60 byte terbaca bila `lf` non-null.
+        let src = unsafe { core::slice::from_raw_parts(lf, 60) };
+        raw[0..28].copy_from_slice(&src[0..28]);
+        raw[28..92].fill(0);
+        for (i, &ch) in src[28..60].iter().enumerate() {
+            let off = 28 + i * 2;
+            raw[off..off + 2].copy_from_slice(&u16::from(ch).to_le_bytes());
+            if ch == 0 {
+                break;
+            }
+        }
+    }
+    let mut g = font_table().lock().unwrap_or_else(|e| e.into_inner());
+    g.insert(handle, raw);
+    handle
+}
+
+extern "win64" fn gdi_get_object_w(hgdiobj: u64, cb_buffer: i32, lpv_object: *mut u8) -> i32 {
+    if hgdiobj == 0 {
+        return 0;
+    }
+    let size = i32::try_from(LOGFONTW_SIZE).unwrap_or(92);
+    if lpv_object.is_null() {
+        return size;
+    }
+    if cb_buffer <= 0 {
+        return 0;
+    }
+    let raw = {
+        let g = font_table().lock().unwrap_or_else(|e| e.into_inner());
+        g.get(&hgdiobj).copied().unwrap_or_else(default_logfont_w_bytes)
+    };
+    let copy_len = usize::try_from(cb_buffer).unwrap_or(0).min(LOGFONTW_SIZE);
+    // SAFETY: `lpv_object` non-null dan pemanggil menjamin buffer writable sepanjang `cb_buffer`.
+    unsafe { core::ptr::copy_nonoverlapping(raw.as_ptr(), lpv_object, copy_len) };
+    i32::try_from(copy_len).unwrap_or(0)
+}
+
+extern "win64" fn gdi_get_text_metrics_w(hdc: u64, lptm: *mut u8) -> i32 {
+    if hdc == 0 || lptm.is_null() {
+        return 0;
+    }
+    let tm = TextMetricWLayout {
+        tm_height: 16,
+        tm_ascent: 13,
+        tm_descent: 3,
+        tm_internal_leading: 2,
+        tm_external_leading: 0,
+        tm_ave_char_width: 7,
+        tm_max_char_width: 14,
+        tm_weight: 400,
+        tm_overhang: 0,
+        tm_digitized_aspect_x: 96,
+        tm_digitized_aspect_y: 96,
+        tm_first_char: 32,
+        tm_last_char: 255,
+        tm_default_char: 63,
+        tm_break_char: 32,
+        tm_italic: 0,
+        tm_underlined: 0,
+        tm_struck_out: 0,
+        tm_pitch_and_family: 0x26,
+        tm_char_set: 0,
+        _pad: [0; 3],
+    };
+    // SAFETY: `lptm` non-null dan pemanggil Win64 menjamin buffer `TEXTMETRICW` 60 byte writable.
+    unsafe { core::ptr::write_unaligned(lptm.cast::<TextMetricWLayout>(), tm) };
+    1
 }
 
 extern "win64" fn gdi_create_compatible_bitmap(_hdc: u64, _cx: i32, _cy: i32) -> u64 {
@@ -88,14 +235,12 @@ define_traced_stub!(gdi_5b_stub_044, "gdi32.dll", "GetGlyphIndicesW", StubReturn
 define_traced_stub!(gdi_5b_stub_045, "gdi32.dll", "GetGlyphOutlineW", StubReturnKind::Zero);
 define_traced_stub!(gdi_5b_stub_046, "gdi32.dll", "GetICMProfileW", StubReturnKind::Zero);
 define_traced_stub!(gdi_5b_stub_047, "gdi32.dll", "GetObjectType", StubReturnKind::Zero);
-define_traced_stub!(gdi_5b_stub_048, "gdi32.dll", "GetObjectW", StubReturnKind::Zero);
 define_traced_stub!(gdi_5b_stub_049, "gdi32.dll", "GetOutlineTextMetricsW", StubReturnKind::Zero);
 define_traced_stub!(gdi_5b_stub_050, "gdi32.dll", "GetRegionData", StubReturnKind::Zero);
 define_traced_stub!(gdi_5b_stub_051, "gdi32.dll", "GetRgnBox", StubReturnKind::Zero);
 define_traced_stub!(gdi_5b_stub_053, "gdi32.dll", "GetTextExtentPointI", StubReturnKind::Zero);
 define_traced_stub!(gdi_5b_stub_054, "gdi32.dll", "GetTextFaceA", StubReturnKind::Zero);
 define_traced_stub!(gdi_5b_stub_055, "gdi32.dll", "GetTextFaceW", StubReturnKind::Zero);
-define_traced_stub!(gdi_5b_stub_056, "gdi32.dll", "GetTextMetricsW", StubReturnKind::Zero);
 define_traced_stub!(gdi_5b_stub_057, "gdi32.dll", "GetWorldTransform", StubReturnKind::Zero);
 define_traced_stub!(gdi_5b_stub_058, "gdi32.dll", "IntersectClipRect", StubReturnKind::Zero);
 define_traced_stub!(gdi_5b_stub_059, "gdi32.dll", "LineTo", StubReturnKind::Zero);
@@ -194,7 +339,7 @@ pub fn resolve_gdi32_wave5b_symbol(name: &str) -> Option<usize> {
         "GetGlyphOutlineW" => (gdi_5b_stub_045 as *const ()).addr(),
         "GetICMProfileW" => (gdi_5b_stub_046 as *const ()).addr(),
         "GetObjectType" => (gdi_5b_stub_047 as *const ()).addr(),
-        "GetObjectW" => (gdi_5b_stub_048 as *const ()).addr(),
+        "GetObjectW" => (gdi_get_object_w as *const ()).addr(),
         "GetOutlineTextMetricsW" => (gdi_5b_stub_049 as *const ()).addr(),
         "GetRegionData" => (gdi_5b_stub_050 as *const ()).addr(),
         "GetRgnBox" => (gdi_5b_stub_051 as *const ()).addr(),
@@ -202,7 +347,7 @@ pub fn resolve_gdi32_wave5b_symbol(name: &str) -> Option<usize> {
         "GetTextExtentPointI" => (gdi_5b_stub_053 as *const ()).addr(),
         "GetTextFaceA" => (gdi_5b_stub_054 as *const ()).addr(),
         "GetTextFaceW" => (gdi_5b_stub_055 as *const ()).addr(),
-        "GetTextMetricsW" => (gdi_5b_stub_056 as *const ()).addr(),
+        "GetTextMetricsW" => (gdi_get_text_metrics_w as *const ()).addr(),
         "GetWorldTransform" => (gdi_5b_stub_057 as *const ()).addr(),
         "IntersectClipRect" => (gdi_5b_stub_058 as *const ()).addr(),
         "LineTo" => (gdi_5b_stub_059 as *const ()).addr(),
@@ -271,5 +416,47 @@ mod tests {
             }
         }
         assert_eq!(resolved, 94);
+    }
+
+    #[test]
+    fn gdi32_get_object_w_and_get_text_metrics_w_populate_valid_win64_structs() {
+        let Some(get_obj_raw) = resolve_gdi32_wave5b_symbol("GetObjectW") else {
+            panic!("missing gdi32.dll!GetObjectW");
+        };
+        let Some(get_tm_raw) = resolve_gdi32_wave5b_symbol("GetTextMetricsW") else {
+            panic!("missing gdi32.dll!GetTextMetricsW");
+        };
+        // SAFETY: Alamat berasal dari `resolve_gdi32_wave5b_symbol`.
+        let get_obj: extern "win64" fn(u64, i32, *mut u8) -> i32 = unsafe {
+            core::mem::transmute(core::ptr::with_exposed_provenance::<()>(get_obj_raw))
+        };
+        let get_tm: extern "win64" fn(u64, *mut u8) -> i32 = unsafe {
+            core::mem::transmute(core::ptr::with_exposed_provenance::<()>(get_tm_raw))
+        };
+
+        let mut lf_in = [0u8; 92];
+        lf_in[0..4].copy_from_slice(&(-16i32).to_le_bytes());
+        lf_in[16..20].copy_from_slice(&400i32.to_le_bytes());
+        for (i, ch) in "Arial\0".encode_utf16().enumerate() {
+            let off = 28 + i * 2;
+            lf_in[off..off + 2].copy_from_slice(&ch.to_le_bytes());
+        }
+        let hfont = gdi_create_font_indirect_w(lf_in.as_ptr());
+        assert_ne!(hfont, 0);
+        assert_eq!(get_obj(hfont, 92, core::ptr::null_mut()), 92);
+
+        let mut lf_out = [0xFFu8; 92];
+        assert_eq!(get_obj(hfont, 92, lf_out.as_mut_ptr()), 92);
+        assert_eq!(lf_out, lf_in);
+
+        let mut tm = [0xFFu8; 60];
+        assert_eq!(get_tm(0, tm.as_mut_ptr()), 0);
+        assert_eq!(get_tm(1, core::ptr::null_mut()), 0);
+        assert_eq!(get_tm(1, tm.as_mut_ptr()), 1);
+        let height = i32::from_le_bytes([tm[0], tm[1], tm[2], tm[3]]);
+        let ascent = i32::from_le_bytes([tm[4], tm[5], tm[6], tm[7]]);
+        let descent = i32::from_le_bytes([tm[8], tm[9], tm[10], tm[11]]);
+        assert!(height > 0 && ascent > 0 && descent > 0);
+        assert_eq!(height, ascent + descent);
     }
 }
