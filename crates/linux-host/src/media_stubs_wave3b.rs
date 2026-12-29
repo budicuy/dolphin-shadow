@@ -154,8 +154,11 @@ define_traced_stub!(wgl_cur_ctx, "opengl32.dll", "wglGetCurrentContext", StubRet
 define_traced_stub!(wgl_cur_dc, "opengl32.dll", "wglGetCurrentDC", StubReturnKind::Zero);
 define_traced_stub!(wgl_proc, "opengl32.dll", "wglGetProcAddress", StubReturnKind::Zero);
 define_traced_stub!(wgl_make_cur, "opengl32.dll", "wglMakeCurrent", StubReturnKind::Zero);
+define_traced_stub!(gl_bind_tex, "opengl32.dll", "glBindTexture", StubReturnKind::Zero);
+define_traced_stub!(gl_get_int, "opengl32.dll", "glGetIntegerv", StubReturnKind::Zero);
+define_traced_stub!(gl_tex_sub_2d, "opengl32.dll", "glTexSubImage2D", StubReturnKind::Zero);
 
-/// resolve_opengl32_symbol - Resolver modul builtin `opengl32.dll` (6 simbol).
+/// resolve_opengl32_symbol - Resolver modul builtin `opengl32.dll` (9 simbol).
 pub fn resolve_opengl32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> {
     let SymbolLookup::Name(name) = lookup else {
         return None;
@@ -167,6 +170,9 @@ pub fn resolve_opengl32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddres
         "wglGetCurrentDC" => (wgl_cur_dc as *const ()).addr(),
         "wglGetProcAddress" => (wgl_proc as *const ()).addr(),
         "wglMakeCurrent" => (wgl_make_cur as *const ()).addr(),
+        "glBindTexture" => (gl_bind_tex as *const ()).addr(),
+        "glGetIntegerv" => (gl_get_int as *const ()).addr(),
+        "glTexSubImage2D" => (gl_tex_sub_2d as *const ()).addr(),
         _ => return None,
     };
     Some(VirtualAddress::new(u64::try_from(addr).ok()?))

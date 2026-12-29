@@ -591,6 +591,58 @@ define_traced_stub!(adv_stub_crypt_ghp, "advapi32.dll", "CryptGetHashParam", Stu
 define_traced_stub!(adv_stub_crypt_hd, "advapi32.dll", "CryptHashData", StubReturnKind::Win32Error(120));
 define_traced_stub!(adv_stub_crypt_rel, "advapi32.dll", "CryptReleaseContext", StubReturnKind::One);
 define_traced_stub!(adv_stub_crypt_skp, "advapi32.dll", "CryptSetKeyParam", StubReturnKind::Win32Error(120));
+extern "win64" fn advapi32_reg_open_key_w(
+    hkey: u64,
+    sub_key: *const u16,
+    phk_result: *mut u64,
+) -> u32 {
+    advapi32_reg_open_key_ex_w(hkey, sub_key, 0, 0, phk_result)
+}
+
+extern "win64" fn advapi32_reg_delete_value_w(hkey: u64, value_name: *const u16) -> u32 {
+    let Some(name_bytes) = read_wide_bytes(value_name) else {
+        return 2; // ERROR_FILE_NOT_FOUND
+    };
+    let mut nul = SmallVec::<[u8; 128]>::new();
+    nul.extend_from_slice(&name_bytes);
+    nul.push(0);
+    advapi32_reg_delete_value_a(hkey, nul.as_ptr())
+}
+
+extern "win64" fn advapi32_event_register(
+    _provider_id: u64,
+    _enable_callback: u64,
+    _callback_context: u64,
+    reg_handle_out: *mut u64,
+) -> u32 {
+    if !reg_handle_out.is_null() {
+        // SAFETY: `reg_handle_out` valid dan writable 8 byte sesuai kontrak ETW `EventRegister`.
+        unsafe { *reg_handle_out = 1 };
+    }
+    0 // ERROR_SUCCESS
+}
+
+extern "win64" fn advapi32_event_unregister(_reg_handle: u64) -> u32 {
+    0 // ERROR_SUCCESS
+}
+
+extern "win64" fn advapi32_event_write(
+    _reg_handle: u64,
+    _event_descriptor: u64,
+    _user_data_count: u32,
+    _user_data: u64,
+) -> u32 {
+    0 // ERROR_SUCCESS
+}
+
+define_traced_stub!(adv_stub_crypt_enum_prov, "advapi32.dll", "CryptEnumProvidersW", StubReturnKind::Win32Error(120));
+define_traced_stub!(adv_stub_crypt_exp_key, "advapi32.dll", "CryptExportKey", StubReturnKind::Win32Error(120));
+define_traced_stub!(adv_stub_crypt_get_pp, "advapi32.dll", "CryptGetProvParam", StubReturnKind::Win32Error(120));
+define_traced_stub!(adv_stub_crypt_get_uk, "advapi32.dll", "CryptGetUserKey", StubReturnKind::Win32Error(120));
+define_traced_stub!(adv_stub_crypt_imp_key, "advapi32.dll", "CryptImportKey", StubReturnKind::Win32Error(120));
+define_traced_stub!(adv_stub_crypt_set_hp, "advapi32.dll", "CryptSetHashParam", StubReturnKind::Win32Error(120));
+define_traced_stub!(adv_stub_crypt_sign_hw, "advapi32.dll", "CryptSignHashW", StubReturnKind::Win32Error(120));
+
 define_traced_stub!(adv_stub_dereg_ev, "advapi32.dll", "DeregisterEventSource", StubReturnKind::One);
 define_traced_stub!(adv_stub_hw_prof, "advapi32.dll", "GetCurrentHwProfileA", StubReturnKind::Win32Error(120));
 define_traced_stub!(adv_stub_sid_sub, "advapi32.dll", "GetSidSubAuthority", StubReturnKind::Zero);
@@ -659,6 +711,19 @@ pub fn resolve_advapi32_wave3a_symbol(name: &str) -> Option<VirtualAddress> {
         "RegisterEventSourceW" => (adv_stub_reg_ev as *const ()).addr(),
         "ReportEventW" => (adv_stub_rep_ev as *const ()).addr(),
         "StartServiceW" => (crate::scm_device_api::advapi32_start_service_w as *const ()).addr(),
+        "RegOpenKeyW" => (advapi32_reg_open_key_w as *const ()).addr(),
+        "RegDeleteValueW" => (advapi32_reg_delete_value_w as *const ()).addr(),
+        "RegEnumKeyExA" => (advapi32_reg_enum_no_more as *const ()).addr(),
+        "EventRegister" => (advapi32_event_register as *const ()).addr(),
+        "EventUnregister" => (advapi32_event_unregister as *const ()).addr(),
+        "EventWrite" => (advapi32_event_write as *const ()).addr(),
+        "CryptEnumProvidersW" => (adv_stub_crypt_enum_prov as *const ()).addr(),
+        "CryptExportKey" => (adv_stub_crypt_exp_key as *const ()).addr(),
+        "CryptGetProvParam" => (adv_stub_crypt_get_pp as *const ()).addr(),
+        "CryptGetUserKey" => (adv_stub_crypt_get_uk as *const ()).addr(),
+        "CryptImportKey" => (adv_stub_crypt_imp_key as *const ()).addr(),
+        "CryptSetHashParam" => (adv_stub_crypt_set_hp as *const ()).addr(),
+        "CryptSignHashW" => (adv_stub_crypt_sign_hw as *const ()).addr(),
         _ => return None,
     };
     Some(VirtualAddress::new(u64::try_from(addr).ok()?))
@@ -688,13 +753,16 @@ extern "win64" fn bcrypt_gen_random(
     }
 }
 
-/// resolve_bcrypt_symbol - Resolver modul builtin `bcrypt.dll`.
+/// resolve_bcrypt_symbol - Resolver modul builtin `bcrypt.dll` (12 simbol).
 pub fn resolve_bcrypt_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> {
-    let SymbolLookup::Name("BCryptGenRandom") = lookup else {
+    let SymbolLookup::Name(name) = lookup else {
         return None;
     };
-    let addr = (bcrypt_gen_random as *const ()).addr();
-    Some(VirtualAddress::new(u64::try_from(addr).ok()?))
+    if name == "BCryptGenRandom" {
+        let addr = (bcrypt_gen_random as *const ()).addr();
+        return Some(VirtualAddress::new(u64::try_from(addr).ok()?));
+    }
+    crate::crypto_provider::resolve_bcrypt_wave4c_symbol(name)
 }
 
 // --- `shell32.dll` ---
@@ -1312,29 +1380,53 @@ define_traced_stub!(ldap_ord_147, "wldap32.dll", "#147", StubReturnKind::Zero);
 define_traced_stub!(ldap_ord_167, "wldap32.dll", "#167", StubReturnKind::Zero);
 define_traced_stub!(ldap_ord_208, "wldap32.dll", "#208", StubReturnKind::Zero);
 define_traced_stub!(ldap_ord_216, "wldap32.dll", "#216", StubReturnKind::Zero);
+define_traced_stub!(ldap_ord_22, "wldap32.dll", "#22", StubReturnKind::Zero);
+define_traced_stub!(ldap_ord_30, "wldap32.dll", "#30", StubReturnKind::Zero);
+define_traced_stub!(ldap_ord_32, "wldap32.dll", "#32", StubReturnKind::Zero);
+define_traced_stub!(ldap_ord_33, "wldap32.dll", "#33", StubReturnKind::Zero);
+define_traced_stub!(ldap_ord_35, "wldap32.dll", "#35", StubReturnKind::Zero);
+define_traced_stub!(ldap_ord_45, "wldap32.dll", "#45", StubReturnKind::Zero);
+define_traced_stub!(ldap_ord_50, "wldap32.dll", "#50", StubReturnKind::Zero);
+define_traced_stub!(ldap_ord_60, "wldap32.dll", "#60", StubReturnKind::Zero);
+define_traced_stub!(ldap_ord_143, "wldap32.dll", "#143", StubReturnKind::Zero);
+define_traced_stub!(ldap_ord_200, "wldap32.dll", "#200", StubReturnKind::Zero);
+define_traced_stub!(ldap_ord_211, "wldap32.dll", "#211", StubReturnKind::Zero);
+define_traced_stub!(ldap_ord_217, "wldap32.dll", "#217", StubReturnKind::Zero);
 define_traced_stub!(ldap_ord_301, "wldap32.dll", "#301", StubReturnKind::Zero);
 
-/// resolve_wldap32_symbol - Resolver modul builtin `wldap32.dll` (16 ordinal terinstrumentasi).
+/// resolve_wldap32_symbol - Resolver modul builtin `wldap32.dll` (28 ordinal terinstrumentasi).
 pub fn resolve_wldap32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> {
     let SymbolLookup::Ordinal(ord) = lookup else {
         return None;
     };
     let addr = match ord {
         14 => (ldap_ord_14 as *const ()).addr(),
+        22 => (ldap_ord_22 as *const ()).addr(),
         26 => (ldap_ord_26 as *const ()).addr(),
         27 => (ldap_ord_27 as *const ()).addr(),
+        30 => (ldap_ord_30 as *const ()).addr(),
+        32 => (ldap_ord_32 as *const ()).addr(),
+        33 => (ldap_ord_33 as *const ()).addr(),
+        35 => (ldap_ord_35 as *const ()).addr(),
         41 => (ldap_ord_41 as *const ()).addr(),
+        45 => (ldap_ord_45 as *const ()).addr(),
         46 => (ldap_ord_46 as *const ()).addr(),
+        50 => (ldap_ord_50 as *const ()).addr(),
+        60 => (ldap_ord_60 as *const ()).addr(),
         79 => (ldap_ord_79 as *const ()).addr(),
         117 => (ldap_ord_117 as *const ()).addr(),
         127 => (ldap_ord_127 as *const ()).addr(),
         133 => (ldap_ord_133 as *const ()).addr(),
         142 => (ldap_ord_142 as *const ()).addr(),
+        143 => (ldap_ord_143 as *const ()).addr(),
         145 => (ldap_ord_145 as *const ()).addr(),
         147 => (ldap_ord_147 as *const ()).addr(),
         167 => (ldap_ord_167 as *const ()).addr(),
+        200 => (ldap_ord_200 as *const ()).addr(),
         208 => (ldap_ord_208 as *const ()).addr(),
+        211 => (ldap_ord_211 as *const ()).addr(),
         216 => (ldap_ord_216 as *const ()).addr(),
+        217 => (ldap_ord_217 as *const ()).addr(),
         301 => (ldap_ord_301 as *const ()).addr(),
         _ => return None,
     };
@@ -1583,5 +1675,67 @@ mod tests {
         let mut eof_buf = [0u8; 16];
         assert!(!fill_random_with(&mut eof_buf, |_| Ok(0)));
         assert!(!fill_random_with(&mut eof_buf, |_| Err(crate::syscall::Errno::EAGAIN)));
+    }
+
+    #[test]
+    fn os_builtins_wave4c_resolves_etw_registry_crypto_stubs_and_12_wldap32_ordinals() {
+        for name in [
+            "CryptEnumProvidersW",
+            "CryptExportKey",
+            "CryptGetProvParam",
+            "CryptGetUserKey",
+            "CryptImportKey",
+            "CryptSetHashParam",
+            "CryptSignHashW",
+            "RegDeleteValueW",
+            "RegEnumKeyExA",
+            "RegOpenKeyW",
+            "EventRegister",
+            "EventUnregister",
+            "EventWrite",
+        ] {
+            assert!(
+                crate::dxvk_support_api::resolve_advapi32_symbol(SymbolLookup::Name(name)).is_some(),
+                "missing advapi32.dll!{name}"
+            );
+        }
+        let Some(ev_reg_va) =
+            crate::dxvk_support_api::resolve_advapi32_symbol(SymbolLookup::Name("EventRegister"))
+        else {
+            panic!("missing EventRegister");
+        };
+        // SAFETY: Signature `EventRegister(LPCGUID, PENABLECALLBACK, PVOID, PREGHANDLE) -> ULONG`.
+        unsafe {
+            let ev_reg: extern "win64" fn(u64, u64, u64, *mut u64) -> u32 = core::mem::transmute(
+                core::ptr::with_exposed_provenance::<()>(usize::try_from(ev_reg_va.as_u64()).unwrap_or(0)),
+            );
+            let mut reg_handle = 0u64;
+            assert_eq!(ev_reg(0, 0, 0, &mut reg_handle), 0);
+            assert_ne!(reg_handle, 0);
+        }
+        for bname in [
+            "BCryptOpenAlgorithmProvider",
+            "BCryptCloseAlgorithmProvider",
+            "BCryptGetProperty",
+            "BCryptSetProperty",
+            "BCryptCreateHash",
+            "BCryptHashData",
+            "BCryptFinishHash",
+            "BCryptDestroyHash",
+            "BCryptGenerateSymmetricKey",
+            "BCryptEncrypt",
+            "BCryptDestroyKey",
+        ] {
+            assert!(
+                resolve_bcrypt_symbol(SymbolLookup::Name(bname)).is_some(),
+                "missing bcrypt.dll!{bname}"
+            );
+        }
+        for ord in [22u16, 30, 32, 33, 35, 45, 50, 60, 143, 200, 211, 217] {
+            assert!(
+                resolve_wldap32_symbol(SymbolLookup::Ordinal(ord)).is_some(),
+                "missing wldap32.dll!#{ord}"
+            );
+        }
     }
 }

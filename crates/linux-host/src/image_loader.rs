@@ -83,6 +83,8 @@ pub struct RunnerOptions<'a> {
     pub dns_resolver: Option<&'static dyn crate::ws2_32_api::DnsResolver>,
     /// Hook verifikasi rantai sertifikat TLS untuk `crypt32.dll`.
     pub crypto_verifier: Option<&'static dyn crate::crypto_wintrust_api::CryptoVerifier>,
+    /// Hook penyedia kriptografi hash/HMAC/AES untuk `bcrypt.dll` (`None` tanpa backend host).
+    pub crypto_provider: Option<&'static dyn crate::crypto_provider::CryptoProvider>,
     /// Daftar modul builtin tambahan di luar builtin inti host.
     pub extra_builtins: &'a [BuiltinRegistration],
     /// Opsi kompatibilitas generik (mode prefix, parent opt-in, dll.).
@@ -102,6 +104,7 @@ impl Default for RunnerOptions<'_> {
             process_spawner: None,
             dns_resolver: None,
             crypto_verifier: None,
+            crypto_provider: None,
             extra_builtins: &[],
             compat_options: windows_runtime::compat_config::CompatOptions::default(),
             drive_map: None,
@@ -390,9 +393,35 @@ pub fn load_and_run_executable_with_options(
         crate::media_stubs_wave3b::BUILTIN_OPENGL32_HANDLE,
         crate::media_stubs_wave3b::resolve_opengl32_symbol,
     );
+    loader.builtins_mut().register(
+        "avrt.dll",
+        crate::thin_modules_wave4c::BUILTIN_AVRT_HANDLE,
+        crate::thin_modules_wave4c::resolve_avrt_symbol,
+    );
+    loader.builtins_mut().register(
+        "psapi.dll",
+        crate::thin_modules_wave4c::BUILTIN_PSAPI_HANDLE,
+        crate::thin_modules_wave4c::resolve_psapi_symbol,
+    );
+    loader.builtins_mut().register(
+        "rpcrt4.dll",
+        crate::thin_modules_wave4c::BUILTIN_RPCRT4_HANDLE,
+        crate::thin_modules_wave4c::resolve_rpcrt4_symbol,
+    );
+    loader.builtins_mut().register(
+        "propsys.dll",
+        crate::thin_modules_wave4c::BUILTIN_PROPSYS_HANDLE,
+        crate::thin_modules_wave4c::resolve_propsys_symbol,
+    );
+    loader.builtins_mut().register(
+        "mfplat.dll",
+        crate::thin_modules_wave4c::BUILTIN_MFPLAT_HANDLE,
+        crate::thin_modules_wave4c::resolve_mfplat_symbol,
+    );
     crate::ws2_32_api::set_dns_resolver(options.dns_resolver);
     crate::ws2_32_api::set_block_first_req_enabled(options.compat_options.block_first_net_req);
     crate::crypto_wintrust_api::set_crypto_verifier(options.crypto_verifier);
+    crate::crypto_provider::set_crypto_provider(options.crypto_provider);
     crate::crypto_wintrust_api::set_stub_wintrust_enabled(options.compat_options.stub_wintrust);
     set_process_shutdown_in_progress(false);
     for extra in options.extra_builtins {

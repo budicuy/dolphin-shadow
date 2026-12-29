@@ -5,6 +5,7 @@
 
 pub mod allocator;
 pub mod crash_handler;
+pub mod crypto_provider;
 pub mod crypto_wintrust_api;
 pub mod dxvk_support_api;
 pub mod filesystem;
@@ -25,6 +26,7 @@ pub mod sync_primitives;
 pub mod syscall;
 pub mod thread_context;
 pub mod thread_manager;
+pub mod thin_modules_wave4c;
 pub mod traced_stub;
 pub mod trap_thunk;
 pub mod win64_api;
@@ -71,6 +73,11 @@ pub use win64_api::{
 pub use ws2_32_api::{
     BUILTIN_WS2_32_HANDLE, DnsAddressRecord, DnsResolver, resolve_ws2_32_symbol,
     set_block_first_req_enabled, set_dns_resolver,
+};
+pub use crypto_provider::{CryptoProvider, CryptoProviderError, set_crypto_provider};
+pub use thin_modules_wave4c::{
+    BUILTIN_AVRT_HANDLE, BUILTIN_MFPLAT_HANDLE, BUILTIN_PROPSYS_HANDLE, BUILTIN_PSAPI_HANDLE,
+    BUILTIN_RPCRT4_HANDLE,
 };
 pub use crypto_wintrust_api::{
     BUILTIN_CRYPT32_HANDLE, BUILTIN_WINTRUST_HANDLE, CryptoVerifier, load_system_ca_der_certs,
