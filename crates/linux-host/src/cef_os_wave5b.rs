@@ -1161,7 +1161,55 @@ pub(crate) fn read_named_pipe(
     };
     let fd = sock.fd();
     let want = usize::try_from(len).unwrap_or(0);
+    pipe.active_waiters.fetch_add(1, Ordering::AcqRel);
+    let _waiter_guard = WaiterGuard(&pipe);
     loop {
+        if pipe.closed.load(Ordering::Acquire) {
+            if !read_out.is_null() {
+                // SAFETY: Pemanggil menjamin `read_out` writable.
+                unsafe { read_out.write(0) };
+            }
+            set_last_error_code(ERROR_BROKEN_PIPE);
+            return 0;
+        }
+        let mut fds = [
+            PollFdLayout {
+                fd: fd.as_raw(),
+                events: POLLIN,
+                revents: 0,
+            },
+            PollFdLayout {
+                fd: pipe.cancel_eventfd.as_raw(),
+                events: POLLIN,
+                revents: 0,
+            },
+        ];
+        match sys_poll(&mut fds, -1) {
+            Ok(_) => {
+                if (fds[1].revents & (POLLIN | POLLERR | POLLHUP)) != 0
+                    || pipe.closed.load(Ordering::Acquire)
+                {
+                    if !read_out.is_null() {
+                        // SAFETY: Pemanggil menjamin `read_out` writable.
+                        unsafe { read_out.write(0) };
+                    }
+                    set_last_error_code(ERROR_BROKEN_PIPE);
+                    return 0;
+                }
+                if (fds[0].revents & (POLLIN | POLLERR | POLLHUP)) == 0 {
+                    continue;
+                }
+            }
+            Err(Errno::EINTR) => continue,
+            Err(_) => {
+                if !read_out.is_null() {
+                    // SAFETY: Pemanggil menjamin `read_out` writable.
+                    unsafe { read_out.write(0) };
+                }
+                set_last_error_code(ERROR_BROKEN_PIPE);
+                return 0;
+            }
+        }
         // SAFETY: Pemanggil menjamin `buf` writable sepanjang `want` byte.
         match unsafe {
             sys_recvfrom(
@@ -1315,9 +1363,9 @@ pub(crate) fn release_named_pipe(id: NamedPipeId) {
     if let Some(pipe) = removed {
         pipe.closed.store(true, Ordering::Release);
         signal_cancel_eventfd(pipe.cancel_eventfd);
-        if let Some(sock) = pipe.connected_fd.lock().take() {
-            let _ = sys_shutdown(sock.fd(), SHUT_RDWR);
-        }
+        // Lepas referensi `Arc<OwnedSocketFd>` lokal tanpa memanggil `shutdown(SHUT_RDWR)`,
+        // karena `shutdown()` merusak deskripsi socket kernel milik salinan `dup()` / proses anak.
+        let _ = pipe.connected_fd.lock().take();
         // Tunggu worker `async_accept_worker` selesai menulis `OVERLAPPED` sebelum `CloseHandle` kembali.
         if let Some(th) = pipe.active_accept_thread.lock().take() {
             let _ = crate::win64_api::win64_wait_for_single_object(th, 1000);
@@ -3339,5 +3387,82 @@ mod tests {
                 core::mem::transmute(resolve("FindFirstChangeNotificationW"));
             assert_eq!(find_change(core::ptr::null(), 0, 0), INVALID_HANDLE_VALUE);
         }
+    }
+
+    #[test]
+    fn named_pipe_close_after_dup_preserves_peer_io() {
+        let _serial = crate::win64_api::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
+        let state = crate::win64_api::tests::make_test_state_for_sibling();
+        let dev_fd = state.ntsync.device_fd().as_raw();
+        let lock = crate::sync_primitives::FutexLock::new(state);
+        let _guard = crate::win64_api::ActiveRuntimeGuard::install(&lock);
+
+        let pipe_name = r"\\.\pipe\test_dup_close_preserves_peer";
+        let h_srv = create_named_pipe_inner(Some(pipe_name), 3, 0, true, "CreateNamedPipeA");
+        assert_ne!(h_srv, INVALID_HANDLE_VALUE);
+
+        let Some(h_cli) = open_named_pipe_client_with_inherit(pipe_name, false, true) else {
+            panic!("open_named_pipe_client_with_inherit returned None");
+        };
+        assert_ne!(h_cli, INVALID_HANDLE_VALUE);
+        let _ = k32_connect_named_pipe(h_srv, core::ptr::null_mut());
+
+        let (srv_id, cli_id) = with_runtime(|rt| {
+            let s = match rt.handles.get(Handle(h_srv)) {
+                Some(HandleEntry::NamedPipe(id)) => id,
+                _ => panic!("expected server NamedPipe"),
+            };
+            let c = match rt.handles.get(Handle(h_cli)) {
+                Some(HandleEntry::NamedPipe(id)) => id,
+                _ => panic!("expected client NamedPipe"),
+            };
+            (s, c)
+        })
+        .unwrap_or_else(|| panic!("runtime unavailable"));
+
+        let Some((dup_fd, is_msg)) = named_pipe_export_info(cli_id) else {
+            panic!("named_pipe_export_info failed");
+        };
+        let Some(dup_cli_id) = register_inherited_named_pipe(dup_fd, is_msg, dev_fd) else {
+            panic!("register_inherited_named_pipe failed");
+        };
+
+        // Simulasi parent menutup handle client miliknya setelah CreateProcessW(inherit=true).
+        release_named_pipe(cli_id);
+
+        let msg = b"mojo-ping";
+        let mut written = 0u32;
+        assert_eq!(
+            write_named_pipe(
+                srv_id,
+                msg.as_ptr(),
+                u32::try_from(msg.len()).unwrap_or(0),
+                &mut written,
+                core::ptr::null_mut(),
+            ),
+            1,
+            "server write must succeed after parent closes duplicated client handle"
+        );
+        assert_eq!(written, 9);
+
+        let mut buf = [0u8; 16];
+        let mut read_n = 0u32;
+        assert_eq!(
+            read_named_pipe(
+                dup_cli_id,
+                buf.as_mut_ptr(),
+                16,
+                &mut read_n,
+                core::ptr::null_mut(),
+            ),
+            1,
+            "duplicated client read must succeed after parent closes original handle"
+        );
+        assert_eq!(&buf[..usize::try_from(read_n).unwrap_or(0)], msg);
+
+        release_named_pipe(dup_cli_id);
+        release_named_pipe(srv_id);
+        let _ = crate::win64_api::win64_close_handle(h_srv);
+        let _ = crate::win64_api::win64_close_handle(h_cli);
     }
 }
