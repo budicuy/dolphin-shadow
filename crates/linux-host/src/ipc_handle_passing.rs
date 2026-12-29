@@ -10,7 +10,7 @@ use smallvec::SmallVec;
 use crate::syscall::{
     AF_UNIX, CMsgHdrLayout, Errno, FileDescriptor, IoVecLayout, MSG_CTRUNC, MSG_NOSIGNAL,
     MsgHdrLayout, SCM_RIGHTS, SOCK_CLOEXEC, SOCK_SEQPACKET, SOL_SOCKET, sys_close,
-    sys_getsockopt_peercred, sys_recvmsg, sys_sendmsg, sys_socket,
+    sys_getsockopt_peercred, sys_kill, sys_nanosleep, sys_recvmsg, sys_sendmsg, sys_socket,
 };
 
 /// InheritedHandleKind - Jenis objek kernel yang dapat diwariskan lintas `exec` atau `SCM_RIGHTS`.
@@ -361,20 +361,52 @@ fn decode_dup_status_error(status: i32) -> Errno {
     Errno(status.checked_abs().unwrap_or(i32::MAX).max(1))
 }
 
+const PEER_CONNECT_MAX_WAIT_MS: u64 = 2000;
+
+fn connect_peer_proc_socket_in_dir(
+    proc_dir: &[u8],
+    target_pid: u32,
+    max_wait_ms: u64,
+) -> Result<FileDescriptor, Errno> {
+    const ESRCH: Errno = Errno(3);
+    let sock_file = format_proc_socket_filename(target_pid);
+    let pid_i32 = i32::try_from(target_pid).ok();
+    let mut waited_ms = 0u64;
+    let mut backoff_ms = 1u64;
+    loop {
+        let cli_fd = sys_socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0)?;
+        match crate::ipc_namespace::connect_unix_socket_in_dir(proc_dir, &sock_file, cli_fd) {
+            Ok(()) => return Ok(cli_fd),
+            Err(err @ (Errno::ENOENT | Errno::ECONNREFUSED)) => {
+                let _ = sys_close(cli_fd);
+                if waited_ms >= max_wait_ms {
+                    return Err(err);
+                }
+                if let Some(p) = pid_i32
+                    && sys_kill(p, 0) == Err(ESRCH)
+                {
+                    return Err(ESRCH);
+                }
+                let step = backoff_ms.min(max_wait_ms.saturating_sub(waited_ms)).max(1);
+                let _ = sys_nanosleep(step.saturating_mul(1_000_000));
+                waited_ms = waited_ms.saturating_add(step);
+                backoff_ms = (backoff_ms.saturating_mul(2)).min(5);
+            }
+            Err(err) => {
+                let _ = sys_close(cli_fd);
+                return Err(err);
+            }
+        }
+    }
+}
+
 fn connect_peer_proc_socket(target_pid: u32) -> Result<FileDescriptor, Errno> {
     let mut proc_dir = crate::ipc_namespace::active_ipc_root();
     if proc_dir.is_empty() {
         return Err(Errno::ENOENT);
     }
     proc_dir.extend_from_slice(b"/proc\0");
-    let sock_file = format_proc_socket_filename(target_pid);
-    let cli_fd = sys_socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0)?;
-    if let Err(err) = crate::ipc_namespace::connect_unix_socket_in_dir(&proc_dir, &sock_file, cli_fd)
-    {
-        let _ = sys_close(cli_fd);
-        return Err(err);
-    }
-    Ok(cli_fd)
+    connect_peer_proc_socket_in_dir(&proc_dir, target_pid, PEER_CONNECT_MAX_WAIT_MS)
 }
 
 /// Bit penanda pada metadata `FileMapping` untuk handle read-only lintas proses.
@@ -613,6 +645,21 @@ pub fn handle_peer_dup_connection(conn_fd: FileDescriptor, expected_uid: u32) {
             return;
         };
         let inheritable = (req.flags & DUP_FLAG_INHERITABLE) != 0;
+        // Tunggu singkat bila proses anak baru saja `bind(<pid>.sock)` sebelum `init_runtime` selesai.
+        let mut waited_ms = 0u64;
+        while crate::win64_api::with_runtime(|_| ()).is_none() && waited_ms < PEER_CONNECT_MAX_WAIT_MS {
+            let _ = sys_nanosleep(1_000_000);
+            waited_ms = waited_ms.saturating_add(1);
+        }
+        if crate::win64_api::with_runtime(|_| ()).is_none() {
+            let _ = sys_close(fd);
+            send_dup_response(
+                conn_fd,
+                &IpcDupResponse { status: -11, ..IpcDupResponse::default() },
+                None,
+            );
+            return;
+        }
         match import_handle_fd(kind, fd, req.meta, inheritable) {
             Some(h) => send_dup_response(
                 conn_fd,
@@ -1036,5 +1083,100 @@ mod tests {
         let _ = crate::syscall::sys_unlinkat(FileDescriptor::AT_FDCWD, &shm_dir, crate::syscall::AT_REMOVEDIR);
         let _ = crate::syscall::sys_unlinkat(FileDescriptor::AT_FDCWD, &proc_dir, crate::syscall::AT_REMOVEDIR);
         let _ = crate::syscall::sys_unlinkat(FileDescriptor::AT_FDCWD, &root_nul, crate::syscall::AT_REMOVEDIR);
+    }
+
+    #[test]
+    fn connect_peer_proc_socket_waits_for_delayed_listener() {
+        extern crate alloc;
+        use alloc::boxed::Box;
+        use alloc::vec::Vec;
+        use core::fmt::Write as _;
+        use crate::syscall::{
+            AF_UNIX, SOCK_CLOEXEC, SOCK_SEQPACKET, sys_accept4, sys_close, sys_getpid, sys_listen,
+            sys_nanosleep, sys_socket,
+        };
+
+        struct DelayedCtx {
+            proc_dir: Vec<u8>,
+            sock_file: smallvec::SmallVec<[u8; 32]>,
+        }
+
+        extern "win64" fn delayed_server(param: *mut u8) -> u32 {
+            // SAFETY: Ownership `DelayedCtx` ditransfer dari thread utama.
+            let ctx = unsafe { Box::from_raw(param.cast::<DelayedCtx>()) };
+            let _ = sys_nanosleep(25_000_000);
+            if let Ok(srv) = sys_socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0) {
+                if crate::ipc_namespace::bind_unix_socket_in_dir(
+                    &ctx.proc_dir,
+                    &ctx.sock_file,
+                    srv,
+                )
+                .is_ok()
+                    && sys_listen(srv, 4).is_ok()
+                {
+                    // SAFETY: null args permitted by Linux accept4.
+                    if let Ok(fd) = unsafe {
+                        sys_accept4(srv, core::ptr::null_mut(), core::ptr::null_mut(), SOCK_CLOEXEC)
+                    } {
+                        let _ = sys_close(fd);
+                    }
+                }
+                let _ = sys_close(srv);
+            }
+            0
+        }
+
+        let _serial = crate::win64_api::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
+        let state = crate::win64_api::tests::make_test_state_for_sibling();
+        let lock = crate::sync_primitives::FutexLock::new(state);
+        let _guard = crate::win64_api::ActiveRuntimeGuard::install(&lock);
+
+        let pid = sys_getpid();
+        let mut root_s = alloc::string::String::new();
+        let _ = write!(root_s, "/tmp/w64_peer_wait_{pid}");
+        let root = root_s.into_bytes();
+        assert_eq!(crate::ipc_namespace::ensure_ipc_subdirs(&root), Ok(()));
+        let mut proc_dir = root.clone();
+        proc_dir.extend_from_slice(b"/proc\0");
+        let sock_file = format_proc_socket_filename(pid);
+        let _ = crate::ipc_namespace::unlink_in_dir(&proc_dir, &sock_file);
+
+        let raw_ctx = Box::into_raw(Box::new(DelayedCtx {
+            proc_dir: proc_dir.clone(),
+            sock_file: sock_file.clone(),
+        }));
+        let th = crate::win64_api::win64_create_thread(
+            core::ptr::null_mut(),
+            0,
+            Some(delayed_server),
+            raw_ctx.cast::<u8>(),
+            0,
+            core::ptr::null_mut(),
+        );
+        assert_ne!(th, 0);
+
+        let res = super::connect_peer_proc_socket_in_dir(&proc_dir, pid, 500);
+        if let Ok(fd) = &res {
+            let _ = sys_close(*fd);
+        }
+        let _ = crate::win64_api::win64_wait_for_single_object(th, 2000);
+        let _ = crate::win64_api::win64_close_handle(th);
+
+        let _ = crate::ipc_namespace::unlink_in_dir(&proc_dir, &sock_file);
+        let mut pipes_dir = root.clone();
+        pipes_dir.extend_from_slice(b"/pipes\0");
+        let mut shm_dir = root.clone();
+        shm_dir.extend_from_slice(b"/shm\0");
+        let mut root_nul = root.clone();
+        root_nul.push(0);
+        let _ = crate::syscall::sys_unlinkat(FileDescriptor::AT_FDCWD, &pipes_dir, crate::syscall::AT_REMOVEDIR);
+        let _ = crate::syscall::sys_unlinkat(FileDescriptor::AT_FDCWD, &shm_dir, crate::syscall::AT_REMOVEDIR);
+        let _ = crate::syscall::sys_unlinkat(FileDescriptor::AT_FDCWD, &proc_dir, crate::syscall::AT_REMOVEDIR);
+        let _ = crate::syscall::sys_unlinkat(FileDescriptor::AT_FDCWD, &root_nul, crate::syscall::AT_REMOVEDIR);
+
+        assert!(
+            res.is_ok(),
+            "connect_peer_proc_socket must wait for delayed child peer socket: {res:?}"
+        );
     }
 }
