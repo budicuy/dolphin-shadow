@@ -3,6 +3,7 @@
 
 use core::sync::atomic::{AtomicU64, Ordering};
 use portable_executable::{SymbolLookup, VirtualAddress};
+use smallvec::SmallVec;
 use windows_runtime::nt_types::ModuleHandle;
 use windows_runtime::symbol_registry::{SymbolId, SymbolRegistry};
 
@@ -91,22 +92,46 @@ extern "win64" fn ntdll_nt_query_information_thread(
     info_len: u32,
     ret_len: *mut u32,
 ) -> u32 {
-    if !ret_len.is_null() {
-        // SAFETY: `ret_len` non-null writable 4 byte.
-        unsafe { ret_len.write(0) };
-    }
-    // ThreadBasicInformation (0) -> struct minimal berisi nol kecuali exit/teb bila diminta.
-    if info_class == 0 && !info_buf.is_null() && info_len >= 48 {
-        // SAFETY: `info_buf` writable sepanjang `info_len >= 48`.
-        unsafe { core::ptr::write_bytes(info_buf, 0, 48) };
+    let needed: Option<u32> = match info_class {
+        // ThreadBasicInformation (0)
+        0 => Some(48),
+        // ThreadQuerySetWin32StartAddress (9)
+        9 => Some(8),
+        // ThreadAmILastThread (12), ThreadIsIoPending (16), ThreadBreakOnTermination (22),
+        // ThreadSuspendCount (35/40)
+        12 | 16 | 22 | 35 | 40 => Some(4),
+        // ThreadHideFromDebugger (17) — Windows BOOLEAN (1 byte, 0 = tidak disembunyikan).
+        17 => Some(1),
+        _ => None,
+    };
+    if let Some(req) = needed {
         if !ret_len.is_null() {
             // SAFETY: `ret_len` non-null writable 4 byte.
-            unsafe { ret_len.write(48) };
+            unsafe { ret_len.write_unaligned(req) };
         }
+        if info_buf.is_null() || info_len < req {
+            let status = 0xC000_0004u32; // STATUS_INFO_LENGTH_MISMATCH
+            trace_named_call("ntdll.dll", "NtQueryInformationThread", u64::from(status));
+            return status;
+        }
+        // SAFETY: `info_buf` writable sepanjang `info_len >= req`.
+        unsafe { core::ptr::write_bytes(info_buf, 0, usize::try_from(req).unwrap_or(0)) };
         trace_named_call("ntdll.dll", "NtQueryInformationThread", 0);
         return 0;
     }
+    if !ret_len.is_null() {
+        // SAFETY: `ret_len` non-null writable 4 byte.
+        unsafe { ret_len.write_unaligned(0) };
+    }
     let status = 0xC000_0003u32; // STATUS_INVALID_INFO_CLASS
+    if crate::win64_api::is_loader_trace_enabled() {
+        let mut line = SmallVec::<[u8; 96]>::new();
+        let _ = core::fmt::Write::write_fmt(
+            &mut crate::win64_api::StackFmtBuf(&mut line),
+            format_args!("[NTQIT] unsupported class={info_class} len={info_len}\n"),
+        );
+        let _ = crate::syscall::sys_write(crate::syscall::FileDescriptor::from_raw(2), &line);
+    }
     trace_named_call("ntdll.dll", "NtQueryInformationThread", u64::from(status));
     status
 }
@@ -548,5 +573,36 @@ mod tests {
         set_process_shutdown_in_progress(true);
         assert_eq!(f(), 1);
         set_process_shutdown_in_progress(false);
+    }
+
+    #[test]
+    fn dxvk_support_api_nt_query_information_thread_handles_common_classes() {
+        let mut buf = [0xAAu8; 64];
+        let mut ret_len = 0u32;
+        assert_eq!(
+            ntdll_nt_query_information_thread(u64::MAX - 1, 0, buf.as_mut_ptr(), 48, &mut ret_len),
+            0
+        );
+        assert_eq!(ret_len, 48);
+        assert_eq!(
+            ntdll_nt_query_information_thread(u64::MAX - 1, 9, buf.as_mut_ptr(), 8, &mut ret_len),
+            0
+        );
+        assert_eq!(ret_len, 8);
+        assert_eq!(
+            ntdll_nt_query_information_thread(u64::MAX - 1, 16, buf.as_mut_ptr(), 4, &mut ret_len),
+            0
+        );
+        assert_eq!(ret_len, 4);
+        assert_eq!(
+            ntdll_nt_query_information_thread(u64::MAX - 1, 17, buf.as_mut_ptr(), 1, &mut ret_len),
+            0
+        );
+        assert_eq!(ret_len, 1);
+        assert_eq!(buf[0], 0);
+        assert_eq!(
+            ntdll_nt_query_information_thread(u64::MAX - 1, 999, buf.as_mut_ptr(), 8, &mut ret_len),
+            0xC000_0003
+        );
     }
 }

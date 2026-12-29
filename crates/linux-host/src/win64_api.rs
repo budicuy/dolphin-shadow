@@ -264,6 +264,26 @@ impl RuntimeState {
         self.main_thread_tls_array_ptr = ptr;
     }
 
+    pub(crate) fn propagate_all_static_tls_to(&mut self, arr_ptr: u64) {
+        if arr_ptr == 0 {
+            return;
+        }
+        let templates = self.module_loader.snapshot_tls_templates();
+        for tpl in &templates {
+            // SAFETY: Pemanggil memegang lock `RuntimeState`, dan `arr_ptr` milik thread yang belum keluar.
+            if let Ok(Some(block)) = unsafe {
+                ThreadContext::try_populate_static_tls_slot(
+                    arr_ptr,
+                    tpl.slot,
+                    &tpl.data,
+                    tpl.zero_fill,
+                )
+            } {
+                self.propagated_tls_blocks.push(block);
+            }
+        }
+    }
+
     pub(crate) fn propagate_pending_static_tls(&mut self) {
         let pending = self.module_loader.take_pending_tls_templates();
         if pending.is_empty() {
@@ -1040,7 +1060,28 @@ extern "win64" fn win64_get_file_type(handle: u64) -> u32 {
     res
 }
 
+pub(crate) struct StackFmtBuf<'a>(pub(crate) &'a mut SmallVec<[u8; 96]>);
+
+impl core::fmt::Write for StackFmtBuf<'_> {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        self.0.extend_from_slice(s.as_bytes());
+        Ok(())
+    }
+}
+
+pub(crate) fn is_loader_trace_enabled() -> bool {
+    LOADER_TRACE_ENABLED.load(Ordering::Relaxed)
+}
+
 extern "win64" fn win64_exit_process(exit_code: u32) -> ! {
+    if is_loader_trace_enabled() {
+        let mut msg = SmallVec::<[u8; 96]>::new();
+        let _ = core::fmt::Write::write_fmt(
+            &mut StackFmtBuf(&mut msg),
+            format_args!("[EXIT] ExitProcess(0x{exit_code:x})\n"),
+        );
+        let _ = sys_write(FileDescriptor::from_raw(2), &msg);
+    }
     crate::dxvk_support_api::set_process_shutdown_in_progress(true);
     // Kumpulkan callback di dalam borrow singkat, lalu eksekusi DI LUAR `with_runtime`
     // agar `DllMain(DLL_PROCESS_DETACH)` / destructor FLS tidak memicu deadlock maupun aliasing.
@@ -2660,7 +2701,18 @@ pub fn handler_address(id: SymbolId) -> VirtualAddress {
 // --- Wave 1B Handlers: Threading & Process ---
 
 fn snapshot_thread_callbacks(reason: DllCallReason) -> SmallVec<[PendingModuleCallback; 16]> {
-    with_runtime(|state| state.module_loader.take_thread_callbacks(reason)).unwrap_or_default()
+    let arr_ptr = if matches!(reason, DllCallReason::ThreadAttach) {
+        with_current_thread(|ctx| ctx.static_tls_array_ptr()).unwrap_or(0)
+    } else {
+        0
+    };
+    with_runtime(|state| {
+        if arr_ptr != 0 {
+            state.propagate_all_static_tls_to(arr_ptr);
+        }
+        state.module_loader.take_thread_callbacks(reason)
+    })
+    .unwrap_or_default()
 }
 
 /// finalize_thread_exit_without_os_exit - Membersihkan state thread sekunder tanpa keluar OS.
@@ -2787,6 +2839,9 @@ pub(crate) extern "win64" fn win64_create_thread(
         // SAFETY: `cb` hidup di bawah referensi registri + child thread.
         unsafe { cb.as_ref().retain() };
         state.thread_manager.register(cb);
+        // SAFETY: `cb` baru diregistrasi dan masih hidup di bawah lock runtime.
+        let child_tls_arr = unsafe { cb.as_ref().static_tls_array_ptr() };
+        state.propagate_all_static_tls_to(child_tls_arr);
         state.handles.insert(HandleEntry::Thread(obj_id))
     })
     .flatten();

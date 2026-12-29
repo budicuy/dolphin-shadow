@@ -202,7 +202,7 @@ extern "win64" fn advapi32_open_process_token(
     TOKEN_TABLE.lock().push(handle);
     // SAFETY: `token_handle_out` telah diverifikasi non-null dan writable 8 byte.
     unsafe { token_handle_out.write_unaligned(handle) };
-    trace_named_call("advapi32.dll", "OpenProcessToken", 0);
+    trace_named_call("advapi32.dll", "OpenProcessToken", 1);
     1
 }
 
@@ -330,7 +330,7 @@ extern "win64" fn advapi32_crypt_acquire_context_a(
     _prov_type: u32,
     _flags: u32,
 ) -> i32 {
-    trace_named_call("advapi32.dll", "CryptAcquireContextA", 0);
+    trace_named_call("advapi32.dll", "CryptAcquireContextA", 1);
     acquire_context_common(ph_prov)
 }
 
@@ -355,7 +355,7 @@ extern "win64" fn advapi32_crypt_acquire_context_w(
     _prov_type: u32,
     _flags: u32,
 ) -> i32 {
-    trace_named_call("advapi32.dll", "CryptAcquireContextW", 0);
+    trace_named_call("advapi32.dll", "CryptAcquireContextW", 1);
     acquire_context_common(ph_prov)
 }
 
@@ -381,7 +381,7 @@ extern "win64" fn advapi32_crypt_release_context(h_prov: u64, _flags: u32) -> i3
         return 0;
     };
     table.swap_remove(pos);
-    trace_named_call("advapi32.dll", "CryptReleaseContext", 0);
+    trace_named_call("advapi32.dll", "CryptReleaseContext", 1);
     1
 }
 
