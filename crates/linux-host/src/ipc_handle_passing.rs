@@ -377,6 +377,9 @@ fn connect_peer_proc_socket(target_pid: u32) -> Result<FileDescriptor, Errno> {
     Ok(cli_fd)
 }
 
+/// Bit penanda pada metadata `FileMapping` untuk handle read-only lintas proses.
+pub(crate) const SHM_READONLY_META_FLAG: u64 = 1u64 << 63;
+
 /// import_handle_fd - Mendaftarkan fd hasil pewarisan / `SCM_RIGHTS` ke `HandleTable` lokal.
 pub(crate) fn import_handle_fd(
     kind: InheritedHandleKind,
@@ -390,8 +393,9 @@ pub(crate) fn import_handle_fd(
     let entry = match kind {
         InheritedHandleKind::File => HandleEntry::File(FileDescriptorRaw(fd.as_raw())),
         InheritedHandleKind::FileMapping => {
-            let sz = usize::try_from(meta).unwrap_or(0);
-            let mid = crate::kernel32_wave3a::register_inherited_file_mapping(fd, sz);
+            let writable = (meta & SHM_READONLY_META_FLAG) == 0;
+            let sz = usize::try_from(meta & !SHM_READONLY_META_FLAG).unwrap_or(0);
+            let mid = crate::kernel32_wave3a::register_inherited_file_mapping(fd, sz, writable);
             HandleEntry::FileMapping(FileMappingId(mid))
         }
         InheritedHandleKind::NamedPipe => {
@@ -437,12 +441,12 @@ pub(crate) fn export_handle_fd(handle: u64) -> Option<(InheritedHandleKind, File
             Some((InheritedHandleKind::File, dup, 0))
         }
         HandleEntry::FileMapping(mid) => {
-            let (dup, sz) = crate::kernel32_wave3a::file_mapping_export_info(mid.0)?;
-            Some((
-                InheritedHandleKind::FileMapping,
-                dup,
-                u64::try_from(sz).unwrap_or(0),
-            ))
+            let (dup, sz, writable) = crate::kernel32_wave3a::file_mapping_export_info(mid.0)?;
+            let mut meta = u64::try_from(sz).unwrap_or(0) & !SHM_READONLY_META_FLAG;
+            if !writable {
+                meta |= SHM_READONLY_META_FLAG;
+            }
+            Some((InheritedHandleKind::FileMapping, dup, meta))
         }
         HandleEntry::NamedPipe(pid) => {
             let (dup, is_msg) = crate::cef_os_wave5b::named_pipe_export_info(pid)?;

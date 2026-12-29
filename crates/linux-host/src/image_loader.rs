@@ -678,8 +678,12 @@ pub fn load_and_run_executable_with_options(
                 Some(HandleEntry::File(FileDescriptorRaw(spec.fd.as_raw())))
             }
             InheritedHandleKind::FileMapping => {
-                let sz = usize::try_from(spec.meta).unwrap_or(0);
-                let mid = crate::kernel32_wave3a::register_inherited_file_mapping(spec.fd, sz);
+                let flag = crate::ipc_handle_passing::SHM_READONLY_META_FLAG;
+                let writable = (spec.meta & flag) == 0;
+                let sz = usize::try_from(spec.meta & !flag).unwrap_or(0);
+                let mid = crate::kernel32_wave3a::register_inherited_file_mapping(
+                    spec.fd, sz, writable,
+                );
                 Some(HandleEntry::FileMapping(FileMappingId(mid)))
             }
             InheritedHandleKind::NamedPipe => {

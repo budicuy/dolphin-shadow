@@ -3591,8 +3591,13 @@ fn duplicate_handle_inner(state: &mut RuntimeState, source: Handle) -> Option<Ha
             HandleEntry::Thread(obj_id)
         }
         HandleEntry::FileMapping(mid) => {
-            let (dup_fd, size) = crate::kernel32_wave3a::file_mapping_export_info(mid.0)?;
-            let new_mid = crate::kernel32_wave3a::register_inherited_file_mapping(dup_fd, size);
+            let (dup_fd, size, src_writable) =
+                crate::kernel32_wave3a::file_mapping_export_info(mid.0)?;
+            let new_mid = crate::kernel32_wave3a::register_inherited_file_mapping(
+                dup_fd,
+                size,
+                src_writable,
+            );
             HandleEntry::FileMapping(windows_runtime::nt_types::FileMappingId(new_mid))
         }
         HandleEntry::RemoteProcess(pid) => HandleEntry::RemoteProcess(pid),
@@ -3673,10 +3678,14 @@ extern "win64" fn win64_duplicate_handle(
     source_handle: u64,
     target_process: u64,
     target_handle_out: *mut u64,
-    _desired_access: u32,
+    desired_access: u32,
     inherit_handle: i32,
     options: u32,
 ) -> i32 {
+    const DUPLICATE_SAME_ACCESS: u32 = 0x0002;
+    const FILE_MAP_WRITE: u32 = 0x0002;
+    const FILE_MAP_ALL_ACCESS: u32 = 0x000F_001F;
+    const ERROR_ACCESS_DENIED: u32 = 5;
     if target_handle_out.is_null() {
         set_current_last_error(Win32Error::ERROR_INVALID_PARAMETER.0);
         trace_named_call("kernel32.dll", "DuplicateHandle", 0);
@@ -3684,6 +3693,9 @@ extern "win64" fn win64_duplicate_handle(
     }
     let inheritable = inherit_handle != 0;
     let close_source = (options & DUPLICATE_CLOSE_SOURCE) != 0;
+    let same_access = (options & DUPLICATE_SAME_ACCESS) != 0;
+    let req_write =
+        (desired_access & FILE_MAP_WRITE) != 0 || desired_access == FILE_MAP_ALL_ACCESS;
     let Some(src_kind) = resolve_process_target_pid(source_process) else {
         set_current_last_error(Win32Error::ERROR_INVALID_HANDLE.0);
         trace_named_call("kernel32.dll", "DuplicateHandle", 0);
@@ -3694,6 +3706,32 @@ extern "win64" fn win64_duplicate_handle(
         trace_named_call("kernel32.dll", "DuplicateHandle", 0);
         return 0;
     };
+
+    // Validasi akses tulis pada handle `FileMapping` lokal sebelum duplikasi.
+    let mut local_fm_writable: Option<bool> = None;
+    if src_kind.is_none() {
+        let fm_id = with_runtime(|state| match state.handles.get(Handle(source_handle)) {
+            Some(HandleEntry::FileMapping(mid)) => Some(mid.0),
+            _ => None,
+        })
+        .flatten();
+        if let Some(mid) = fm_id {
+            let src_writable = crate::kernel32_wave3a::file_mapping_is_writable(mid).unwrap_or(true);
+            if !same_access && req_write && !src_writable {
+                set_current_last_error(ERROR_ACCESS_DENIED);
+                trace_named_call("kernel32.dll", "DuplicateHandle", 0);
+                return 0;
+            }
+            let new_writable = if same_access {
+                src_writable
+            } else if desired_access == 0 {
+                src_writable
+            } else {
+                src_writable && req_write
+            };
+            local_fm_writable = Some(new_writable);
+        }
+    }
 
     let new_handle_opt: Option<u64> = match (src_kind, dst_kind) {
         (None, None) => {
@@ -3720,15 +3758,22 @@ extern "win64" fn win64_duplicate_handle(
                 let result = with_runtime(|state| {
                     let new_h = duplicate_handle_inner(state, Handle(source_handle))?;
                     let _ = state.handles.set_inheritable(new_h, inheritable);
+                    let new_fm_id = match state.handles.get(new_h) {
+                        Some(HandleEntry::FileMapping(mid)) => Some(mid.0),
+                        _ => None,
+                    };
                     let close_out = if close_source {
                         state.close_handle_inner(Handle(source_handle))
                     } else {
                         CloseOutcome::simple(0)
                     };
-                    Some((new_h, close_out))
+                    Some((new_h, new_fm_id, close_out))
                 })
                 .flatten();
-                result.map(|(new_h, close_out)| {
+                result.map(|(new_h, new_fm_id, close_out)| {
+                    if let (Some(mid), Some(writable)) = (new_fm_id, local_fm_writable) {
+                        crate::kernel32_wave3a::set_file_mapping_writable(mid, writable);
+                    }
                     if let Some(stop) = close_out.timer_stop {
                         crate::iocp_threadpool_api::signal_waitable_timer_stop(stop);
                     }
@@ -3748,7 +3793,15 @@ extern "win64" fn win64_duplicate_handle(
         }
         (None, Some(dst_pid)) => {
             let exported = crate::ipc_handle_passing::export_handle_fd(source_handle);
-            exported.and_then(|(kind, dup_fd, meta)| {
+            exported.and_then(|(kind, dup_fd, mut meta)| {
+                if kind == crate::ipc_handle_passing::InheritedHandleKind::FileMapping
+                    && let Some(writable) = local_fm_writable
+                {
+                    meta &= !crate::ipc_handle_passing::SHM_READONLY_META_FLAG;
+                    if !writable {
+                        meta |= crate::ipc_handle_passing::SHM_READONLY_META_FLAG;
+                    }
+                }
                 let res = crate::ipc_handle_passing::push_handle_to_remote(
                     dst_pid,
                     kind,
@@ -6616,5 +6669,160 @@ pub(crate) mod tests {
         assert_eq!(with_runtime(|s| s.handles.is_inheritable(Handle(h_dup))).flatten(), Some(true));
         let _ = win64_close_handle(h_dup);
         let _ = win64_close_handle(h_shm);
+    }
+
+    #[test]
+    fn duplicate_handle_enforces_file_mapping_readonly_for_write_access() {
+        let _serial = ACTIVE_RUNTIME_TEST_LOCK.lock();
+        let mut thread_ctx = match ThreadContext::allocate(0, 0x1000, 0) {
+            Ok(c) => c,
+            Err(err) => panic!("ThreadContext failed: {err:?}"),
+        };
+        let self_ptr = core::ptr::from_mut(&mut thread_ctx);
+        thread_ctx.set_host_context_ptr(self_ptr);
+        assert_eq!(thread_ctx.install_gs(), Ok(()));
+        let state = make_test_state_for_sibling();
+        let lock = crate::sync_primitives::FutexLock::new(state);
+        let _guard = ActiveRuntimeGuard::install(&lock);
+
+        const PAGE_READONLY: u32 = 0x02;
+        const PAGE_READWRITE: u32 = 0x04;
+        const SECTION_QUERY: u32 = 0x0001;
+        const FILE_MAP_WRITE: u32 = 0x0002;
+        const FILE_MAP_READ: u32 = 0x0004;
+        const DUPLICATE_SAME_ACCESS: u32 = 0x0002;
+        const ERROR_ACCESS_DENIED: u32 = 5;
+
+        let h_rw = crate::kernel32_wave3a::k32_create_file_mapping_w(
+            u64::MAX,
+            0,
+            PAGE_READWRITE,
+            0,
+            4096,
+            core::ptr::null(),
+        );
+        assert_ne!(h_rw, 0);
+
+        // Downgrade RW mapping to read-only via DuplicateHandle(FILE_MAP_READ | SECTION_QUERY).
+        let mut h_ro = 0u64;
+        assert_eq!(
+            win64_duplicate_handle(
+                Handle::CURRENT_PROCESS.0,
+                h_rw,
+                Handle::CURRENT_PROCESS.0,
+                &mut h_ro,
+                FILE_MAP_READ | SECTION_QUERY,
+                0,
+                0,
+            ),
+            1
+        );
+        assert_ne!(h_ro, 0);
+
+        // Chromium's IsSectionSafeToMapAsWritable check: DuplicateHandle(FILE_MAP_WRITE) on RO MUST fail.
+        let mut h_bad = 0u64;
+        assert_eq!(
+            win64_duplicate_handle(
+                Handle::CURRENT_PROCESS.0,
+                h_ro,
+                Handle::CURRENT_PROCESS.0,
+                &mut h_bad,
+                FILE_MAP_WRITE,
+                0,
+                0,
+            ),
+            0
+        );
+        assert_eq!(win64_get_last_error(), ERROR_ACCESS_DENIED);
+
+        // DUPLICATE_SAME_ACCESS on RO succeeds and stays RO.
+        let mut h_ro2 = 0u64;
+        assert_eq!(
+            win64_duplicate_handle(
+                Handle::CURRENT_PROCESS.0,
+                h_ro,
+                Handle::CURRENT_PROCESS.0,
+                &mut h_ro2,
+                0,
+                0,
+                DUPLICATE_SAME_ACCESS,
+            ),
+            1
+        );
+        assert_eq!(
+            win64_duplicate_handle(
+                Handle::CURRENT_PROCESS.0,
+                h_ro2,
+                Handle::CURRENT_PROCESS.0,
+                &mut h_bad,
+                FILE_MAP_WRITE,
+                0,
+                0,
+            ),
+            0
+        );
+
+        // Export/import round-trip preserves readonly flag.
+        let Some((kind, dup_fd, meta)) = crate::ipc_handle_passing::export_handle_fd(h_ro) else {
+            panic!("export_handle_fd failed for RO FileMapping");
+        };
+        let Some(h_imp) = crate::ipc_handle_passing::import_handle_fd(kind, dup_fd, meta, false)
+        else {
+            panic!("import_handle_fd failed for RO FileMapping");
+        };
+        assert_eq!(
+            win64_duplicate_handle(
+                Handle::CURRENT_PROCESS.0,
+                h_imp,
+                Handle::CURRENT_PROCESS.0,
+                &mut h_bad,
+                FILE_MAP_WRITE,
+                0,
+                0,
+            ),
+            0
+        );
+
+        // RW handle still allows DuplicateHandle(FILE_MAP_WRITE).
+        let mut h_rw2 = 0u64;
+        assert_eq!(
+            win64_duplicate_handle(
+                Handle::CURRENT_PROCESS.0,
+                h_rw,
+                Handle::CURRENT_PROCESS.0,
+                &mut h_rw2,
+                FILE_MAP_WRITE,
+                0,
+                0,
+            ),
+            1
+        );
+
+        // CreateFileMappingW(PAGE_READONLY) also rejects DuplicateHandle(FILE_MAP_WRITE).
+        let h_created_ro = crate::kernel32_wave3a::k32_create_file_mapping_w(
+            u64::MAX,
+            0,
+            PAGE_READONLY,
+            0,
+            4096,
+            core::ptr::null(),
+        );
+        assert_ne!(h_created_ro, 0);
+        assert_eq!(
+            win64_duplicate_handle(
+                Handle::CURRENT_PROCESS.0,
+                h_created_ro,
+                Handle::CURRENT_PROCESS.0,
+                &mut h_bad,
+                FILE_MAP_WRITE,
+                0,
+                0,
+            ),
+            0
+        );
+
+        for h in [h_created_ro, h_rw2, h_imp, h_ro2, h_ro, h_rw] {
+            let _ = win64_close_handle(h);
+        }
     }
 }

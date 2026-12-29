@@ -69,6 +69,7 @@ struct FileMappingRecord {
     id: u32,
     fd: Option<FileDescriptor>,
     size: usize,
+    writable: bool,
 }
 
 struct MappedViewRecord {
@@ -97,12 +98,17 @@ pub(crate) fn release_find_or_snap_session(id: u32) {
 }
 
 /// register_inherited_file_mapping - Mendaftarkan fd `FileMapping` hasil pewarisan / `SCM_RIGHTS`.
-pub(crate) fn register_inherited_file_mapping(fd: FileDescriptor, size: usize) -> u32 {
+pub(crate) fn register_inherited_file_mapping(
+    fd: FileDescriptor,
+    size: usize,
+    writable: bool,
+) -> u32 {
     let id = NEXT_MAP_ID.fetch_add(1, Ordering::Relaxed).max(1);
     FILE_MAPPINGS.lock().push(FileMappingRecord {
         id,
         fd: Some(fd),
         size,
+        writable,
     });
     id
 }
@@ -113,15 +119,29 @@ pub(crate) fn file_mapping_size_for_id(id: u32) -> Option<usize> {
     guard.iter().find(|r| r.id == id).map(|r| r.size)
 }
 
-/// file_mapping_export_info - Mengekspor `(dup_fd, size)` untuk pewarisan / `SCM_RIGHTS`.
-pub(crate) fn file_mapping_export_info(id: u32) -> Option<(FileDescriptor, usize)> {
-    let (fd, size) = {
+/// file_mapping_export_info - Mengekspor `(dup_fd, size, writable)` untuk pewarisan / `SCM_RIGHTS`.
+pub(crate) fn file_mapping_export_info(id: u32) -> Option<(FileDescriptor, usize, bool)> {
+    let (fd, size, writable) = {
         let guard = FILE_MAPPINGS.lock();
         let rec = guard.iter().find(|r| r.id == id)?;
-        (rec.fd?, rec.size)
+        (rec.fd?, rec.size, rec.writable)
     };
     let dup_fd = crate::syscall::sys_dup(fd).ok()?;
-    Some((dup_fd, size))
+    Some((dup_fd, size, writable))
+}
+
+/// file_mapping_is_writable - Mengembalikan apakah handle `FileMapping` memiliki hak tulis.
+pub(crate) fn file_mapping_is_writable(id: u32) -> Option<bool> {
+    let guard = FILE_MAPPINGS.lock();
+    guard.iter().find(|r| r.id == id).map(|r| r.writable)
+}
+
+/// set_file_mapping_writable - Memperbarui hak tulis handle `FileMapping` lokal hasil duplikasi.
+pub(crate) fn set_file_mapping_writable(id: u32, writable: bool) {
+    let mut guard = FILE_MAPPINGS.lock();
+    if let Some(rec) = guard.iter_mut().find(|r| r.id == id) {
+        rec.writable = writable;
+    }
 }
 
 /// release_file_mapping - Menutup fd duplikat dan menghapus metadata `CreateFileMapping*`.
@@ -1591,11 +1611,17 @@ fn wait_for_nonzero_shm_size(fd: FileDescriptor) -> u64 {
     0
 }
 
+fn is_writable_page_protect(protect: u32) -> bool {
+    let base = protect & 0xFF;
+    matches!(base, 0x04 | 0x08 | 0x40 | 0x80)
+}
+
 fn create_file_mapping_inner(
     file_handle: u64,
     size: u64,
     name_utf8: Option<&str>,
     inheritable: bool,
+    writable: bool,
 ) -> u64 {
     let (fd_opt, effective_size, already_exists) =
         if file_handle == INVALID_HANDLE_VALUE || file_handle == 0 {
@@ -1716,6 +1742,7 @@ fn create_file_mapping_inner(
         id,
         fd: fd_opt,
         size: effective_size,
+        writable,
     });
     let inserted = with_active_runtime(|state| {
         state
@@ -1748,7 +1775,7 @@ fn create_file_mapping_inner(
 pub(crate) extern "win64" fn k32_create_file_mapping_w(
     file_handle: u64,
     sec: u64,
-    _protect: u32,
+    protect: u32,
     max_size_high: u32,
     max_size_low: u32,
     name: *const u16,
@@ -1761,13 +1788,19 @@ pub(crate) extern "win64" fn k32_create_file_mapping_w(
     let inheritable = crate::win64_api::security_attributes_inheritable(
         core::ptr::with_exposed_provenance::<u8>(usize::try_from(sec).unwrap_or(0)),
     );
-    create_file_mapping_inner(file_handle, size, name_str, inheritable)
+    create_file_mapping_inner(
+        file_handle,
+        size,
+        name_str,
+        inheritable,
+        is_writable_page_protect(protect),
+    )
 }
 
 extern "win64" fn k32_create_file_mapping_a(
     file_handle: u64,
     sec: u64,
-    _protect: u32,
+    protect: u32,
     max_size_high: u32,
     max_size_low: u32,
     name: *const u8,
@@ -1780,7 +1813,13 @@ extern "win64" fn k32_create_file_mapping_a(
     let inheritable = crate::win64_api::security_attributes_inheritable(
         core::ptr::with_exposed_provenance::<u8>(usize::try_from(sec).unwrap_or(0)),
     );
-    create_file_mapping_inner(file_handle, size, name_str, inheritable)
+    create_file_mapping_inner(
+        file_handle,
+        size,
+        name_str,
+        inheritable,
+        is_writable_page_protect(protect),
+    )
 }
 
 fn open_file_mapping_inner(desired_access: u32, name_utf8: Option<&str>, inheritable: bool) -> u64 {
@@ -1829,6 +1868,7 @@ fn open_file_mapping_inner(desired_access: u32, name_utf8: Option<&str>, inherit
         id,
         fd: Some(fd),
         size,
+        writable: needs_write,
     });
     let inserted = with_active_runtime(|state| {
         state
@@ -2057,12 +2097,17 @@ fn export_entry_as_inherited_spec(
             })
         }
         HandleEntry::FileMapping(mid) => {
-            let (fd, size) = file_mapping_export_info(mid.0)?;
+            let (fd, size, writable) = file_mapping_export_info(mid.0)?;
+            let mut meta = u64::try_from(size).unwrap_or(0)
+                & !crate::ipc_handle_passing::SHM_READONLY_META_FLAG;
+            if !writable {
+                meta |= crate::ipc_handle_passing::SHM_READONLY_META_FLAG;
+            }
             Some(InheritedHandleSpec {
                 win32_handle,
                 kind: InheritedHandleKind::FileMapping,
                 fd,
-                meta: u64::try_from(size).unwrap_or(0),
+                meta,
             })
         }
         HandleEntry::NtSyncEvent(id) => Some(InheritedHandleSpec {
