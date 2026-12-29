@@ -1710,9 +1710,53 @@ define_traced_stub!(u32_stub_get_key_name, "user32.dll", "GetKeyNameTextW", Stub
 define_traced_stub!(u32_stub_get_user_obj_a, "user32.dll", "GetUserObjectInformationA", StubReturnKind::Zero);
 define_traced_stub!(u32_stub_get_user_obj_w, "user32.dll", "GetUserObjectInformationW", StubReturnKind::Zero);
 define_traced_stub!(u32_stub_is_cb_avail, "user32.dll", "IsClipboardFormatAvailable", StubReturnKind::Zero);
+fn format_message_box_line(title: &str, text: &str) -> String {
+    format!("[MSGBOX] \"{title}\": \"{text}\"")
+}
+
+fn read_ansi_lossy(ptr: *const u8, max_len: usize) -> String {
+    if ptr.is_null() {
+        return String::new();
+    }
+    let mut bytes = Vec::new();
+    for i in 0..max_len {
+        // SAFETY: Pemanggil Win64 menjamin C-string null-terminated valid.
+        let b = unsafe { ptr.add(i).read() };
+        if b == 0 {
+            break;
+        }
+        bytes.push(b);
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+extern "win64" fn u32_message_box_a(
+    _hwnd: u64,
+    text: *const u8,
+    caption: *const u8,
+    _box_type: u32,
+) -> i32 {
+    let title = read_ansi_lossy(caption, 256);
+    let body = read_ansi_lossy(text, 1024);
+    eprintln!("{}", format_message_box_line(&title, &body));
+    1 // IDOK
+}
+
+extern "win64" fn u32_message_box_w(
+    _hwnd: u64,
+    text: *const u16,
+    caption: *const u16,
+    _box_type: u32,
+) -> i32 {
+    let title_w = read_wide_cstr(caption, 256);
+    let body_w = read_wide_cstr(text, 1024);
+    let title = String::from_utf16_lossy(&title_w);
+    let body = String::from_utf16_lossy(&body_w);
+    eprintln!("{}", format_message_box_line(&title, &body));
+    1 // IDOK
+}
+
 define_traced_stub!(u32_stub_load_image_w, "user32.dll", "LoadImageW", StubReturnKind::Zero);
-define_traced_stub!(u32_stub_msg_box_a, "user32.dll", "MessageBoxA", StubReturnKind::One);
-define_traced_stub!(u32_stub_msg_box_w, "user32.dll", "MessageBoxW", StubReturnKind::One);
 define_traced_stub!(u32_stub_open_cb, "user32.dll", "OpenClipboard", StubReturnKind::Zero);
 define_traced_stub!(u32_stub_reg_dev_notif, "user32.dll", "RegisterDeviceNotificationW", StubReturnKind::One);
 define_traced_stub!(u32_stub_reg_pwr_notif, "user32.dll", "RegisterPowerSettingNotification", StubReturnKind::One);
@@ -1782,8 +1826,8 @@ fn resolve_user32_wave3b(name: &str) -> Option<usize> {
         "IsIconic" => (user32_is_iconic as *const ()).addr(),
         "IsWindowVisible" => (user32_is_window_visible as *const ()).addr(),
         "LoadImageW" => (u32_stub_load_image_w as *const ()).addr(),
-        "MessageBoxA" => (u32_stub_msg_box_a as *const ()).addr(),
-        "MessageBoxW" => (u32_stub_msg_box_w as *const ()).addr(),
+        "MessageBoxA" => (u32_message_box_a as *const ()).addr(),
+        "MessageBoxW" => (u32_message_box_w as *const ()).addr(),
         "MonitorFromRect" => (user32_monitor_from_rect as *const ()).addr(),
         "MonitorFromWindow" => (user32_monitor_from_window as *const ()).addr(),
         "MsgWaitForMultipleObjects" => (user32_msg_wait as *const ()).addr(),
@@ -2226,5 +2270,16 @@ mod tests {
         let written = user32_wsprintf_w(dst.as_mut_ptr(), src.as_ptr());
         assert_eq!(written, 511);
         assert_eq!(dst[511], 0);
+    }
+
+    #[test]
+    fn user32_message_box_formats_title_and_text_and_returns_idok() {
+        assert_eq!(
+            format_message_box_line("Fatal", "Test body"),
+            "[MSGBOX] \"Fatal\": \"Test body\""
+        );
+        let title = b"Title\0";
+        let body = b"Body\0";
+        assert_eq!(u32_message_box_a(0, body.as_ptr(), title.as_ptr(), 0), 1);
     }
 }
