@@ -454,6 +454,20 @@ impl ProcessManager {
             .map(|rec| rec.pid)
     }
 
+    /// find_id_by_pid - Mencari `ProcessObjectId` proses anak berdasarkan PID OS.
+    ///
+    /// # Parameters
+    /// - `pid`: PID OS Linux dari proses anak target.
+    ///
+    /// # Returns
+    /// `Some(ProcessObjectId)` bila PID tercatat sebagai proses anak aktif, `None` bila tidak.
+    pub fn find_id_by_pid(&self, pid: u32) -> Option<ProcessObjectId> {
+        self.children
+            .iter()
+            .find(|rec| rec.pid == pid)
+            .map(|rec| rec.id)
+    }
+
     /// get_exit_code - Mengembalikan exit code proses anak (`STILL_ACTIVE_EXIT_CODE` bila belum selesai).
     pub fn get_exit_code(&self, id: ProcessObjectId) -> Option<u32> {
         let rec = self.children.iter().find(|r| r.id == id)?;

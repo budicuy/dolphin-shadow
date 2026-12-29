@@ -2346,6 +2346,11 @@ extern "win64" fn k32_get_exit_code_process(handle: u64, code_out: *mut u32) -> 
         Some(windows_runtime::handle_table::HandleEntry::ChildProcess(id)) => {
             state.process_manager.get_exit_code(id)
         }
+        Some(windows_runtime::handle_table::HandleEntry::RemoteProcess(pid))
+            if pid.0 == crate::syscall::sys_getpid() =>
+        {
+            Some(crate::process_manager::STILL_ACTIVE_EXIT_CODE)
+        }
         _ => None,
     })
     .flatten();
@@ -3100,21 +3105,53 @@ extern "win64" fn k32_get_console_cp() -> u32 {
     65001
 }
 
-extern "win64" fn k32_get_process_id(_h: u64) -> u32 {
-    crate::syscall::sys_getpid()
+extern "win64" fn k32_get_process_id(handle: u64) -> u32 {
+    if handle == Handle::CURRENT_PROCESS.0 {
+        set_current_last_error(0);
+        return crate::syscall::sys_getpid();
+    }
+    let pid = with_active_runtime(|state| match state.handles.get(Handle(handle)) {
+        Some(windows_runtime::handle_table::HandleEntry::ChildProcess(id)) => {
+            state.process_manager.pid_for(id)
+        }
+        Some(windows_runtime::handle_table::HandleEntry::RemoteProcess(pid)) => Some(pid.0),
+        _ => None,
+    })
+    .flatten();
+    match pid {
+        Some(p) => {
+            set_current_last_error(0);
+            p
+        }
+        None => {
+            set_current_last_error(ERROR_INVALID_HANDLE);
+            0
+        }
+    }
 }
 
 pub(crate) extern "win64" fn k32_open_process(_access: u32, inherit: i32, pid: u32) -> u64 {
-    if pid == 0 || pid == sys_getpid() {
-        return Handle::CURRENT_PROCESS.0;
+    if pid == 0 {
+        set_current_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
     }
     let inserted = with_active_runtime(|state| {
-        state.handles.insert_with_inherit(
+        let entry = if let Some(cid) = state.process_manager.find_id_by_pid(pid)
+            && state.process_manager.retain_handle(cid)
+        {
+            windows_runtime::handle_table::HandleEntry::ChildProcess(cid)
+        } else {
             windows_runtime::handle_table::HandleEntry::RemoteProcess(
                 windows_runtime::nt_types::ProcessId(pid),
-            ),
-            inherit != 0,
-        )
+            )
+        };
+        let handle = state.handles.insert_with_inherit(entry, inherit != 0);
+        if handle.is_none()
+            && let windows_runtime::handle_table::HandleEntry::ChildProcess(cid) = entry
+        {
+            state.process_manager.release_handle(cid, &mut state.ntsync);
+        }
+        handle
     })
     .flatten()
     .map(|h| h.0);
@@ -4497,5 +4534,50 @@ mod tests {
         assert_eq!(u32::from_le_bytes([info[32], info[33], info[34], info[35]]), 8);
         assert_eq!(u32::from_le_bytes([info[36], info[37], info[38], info[39]]), 8664);
         assert_eq!(u32::from_le_bytes([info[40], info[41], info[42], info[43]]), 65536);
+    }
+
+    #[test]
+    fn k32_get_process_id_and_open_process_return_real_handles_and_target_pids() {
+        let _serial = crate::win64_api::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
+        let mut thread_ctx = match crate::thread_context::ThreadContext::allocate(
+            0x1_4000_0000,
+            0x7FFF_1000,
+            0x7FFF_0000,
+        ) {
+            Ok(c) => c,
+            Err(err) => panic!("ThreadContext failed: {err:?}"),
+        };
+        let self_ptr = core::ptr::from_mut(&mut thread_ctx);
+        thread_ctx.set_host_context_ptr(self_ptr);
+        assert_eq!(thread_ctx.install_gs(), Ok(()));
+
+        let state = crate::win64_api::tests::make_test_state_for_sibling();
+        let lock = crate::FutexLock::new(state);
+        let _guard = crate::win64_api::ActiveRuntimeGuard::install(&lock);
+
+        let cur_pid = crate::syscall::sys_getpid();
+        assert_eq!(k32_get_process_id(Handle::CURRENT_PROCESS.0), cur_pid);
+        assert_eq!(k32_get_process_id(0), 0);
+
+        // OpenProcess(pid=0) wajib gagal (0), bukan pseudo-handle -1.
+        assert_eq!(k32_open_process(0x0010_0451, 0, 0), 0);
+
+        // OpenProcess(cur_pid) wajib mengembalikan handle asli != -1 agar CHECK_NE Chromium lulus.
+        let h_self = k32_open_process(0x0010_0451, 0, cur_pid);
+        assert_ne!(h_self, 0);
+        assert_ne!(h_self, Handle::CURRENT_PROCESS.0);
+        assert_eq!(k32_get_process_id(h_self), cur_pid);
+        let mut exit_code = 0u32;
+        assert_eq!(k32_get_exit_code_process(h_self, &mut exit_code), 1);
+        assert_eq!(exit_code, crate::process_manager::STILL_ACTIVE_EXIT_CODE);
+        assert_eq!(crate::win64_api::win64_close_handle(h_self), 1);
+
+        // GetProcessId pada RemoteProcess handle wajib mengembalikan PID target, bukan PID sendiri.
+        let remote_pid = cur_pid.wrapping_add(777);
+        let h_remote = k32_open_process(0x0010_0451, 0, remote_pid);
+        assert_ne!(h_remote, 0);
+        assert_ne!(h_remote, Handle::CURRENT_PROCESS.0);
+        assert_eq!(k32_get_process_id(h_remote), remote_pid);
+        assert_eq!(crate::win64_api::win64_close_handle(h_remote), 1);
     }
 }

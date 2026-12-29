@@ -3709,7 +3709,9 @@ fn resolve_process_target_pid(handle: u64) -> Option<Option<u32>> {
     if handle == Handle::CURRENT_PROCESS.0 {
         return Some(None);
     }
+    let self_pid = crate::syscall::sys_getpid();
     with_runtime(|state| match state.handles.get(Handle(handle)) {
+        Some(HandleEntry::RemoteProcess(pid)) if pid.0 == self_pid => Some(None),
         Some(HandleEntry::RemoteProcess(pid)) => Some(Some(pid.0)),
         Some(HandleEntry::ChildProcess(cid)) => state.process_manager.pid_for(cid).map(Some),
         _ => None,
