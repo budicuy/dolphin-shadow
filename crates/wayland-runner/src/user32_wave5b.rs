@@ -10,7 +10,7 @@ use windows_runtime::window_types::RectLayout;
 
 use crate::user32_api::{
     DevModeWLayout, user32_enum_display_devices_w, user32_enum_display_settings_w,
-    user32_post_message_w,
+    user32_post_thread_message_w,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -264,12 +264,12 @@ extern "win64" fn u32_char_next_w(ptr: *const u16) -> *const u16 {
 }
 
 extern "win64" fn u32_post_thread_message_w(
-    _thread_id: u32,
+    thread_id: u32,
     msg: u32,
     w_param: u64,
     l_param: i64,
 ) -> i32 {
-    user32_post_message_w(0, msg, w_param, l_param)
+    user32_post_thread_message_w(thread_id, msg, w_param, l_param)
 }
 
 extern "win64" fn u32_get_sys_color(_index: i32) -> u32 {

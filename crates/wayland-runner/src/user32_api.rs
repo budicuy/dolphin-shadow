@@ -3,7 +3,7 @@
 //! terhubung ke `WaylandConnection` dan `WindowRegistry`.
 
 use core::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Condvar, Mutex, OnceLock};
 
 use linux_host::define_traced_stub;
 use linux_host::traced_stub::StubReturnKind;
@@ -356,6 +356,8 @@ struct User32State {
     message_only_hwnds: Vec<u64>,
     dc_windows: Vec<(u64, u64)>,
     next_dc_handle: u64,
+    hwnd_owner_tids: Vec<(u64, u32)>,
+    thread_queues: Vec<(u32, MessageQueue)>,
 }
 
 impl User32State {
@@ -381,7 +383,50 @@ impl User32State {
             message_only_hwnds: Vec::new(),
             dc_windows: Vec::new(),
             next_dc_handle: DC_HANDLE_BASE,
+            hwnd_owner_tids: Vec::new(),
+            thread_queues: Vec::new(),
         }
+    }
+
+    fn owner_tid_for_hwnd(&self, hwnd: u64) -> Option<u32> {
+        if hwnd == 0 {
+            return None;
+        }
+        self.hwnd_owner_tids
+            .iter()
+            .rev()
+            .find_map(|&(h, tid)| if h == hwnd { Some(tid) } else { None })
+    }
+
+    fn queue_for_tid_mut(&mut self, tid: u32) -> &mut MessageQueue {
+        if let Some(pos) = self.thread_queues.iter().position(|(t, _)| *t == tid) {
+            return &mut self.thread_queues[pos].1;
+        }
+        self.thread_queues.push((tid, MessageQueue::new()));
+        let last = self.thread_queues.len().saturating_sub(1);
+        &mut self.thread_queues[last].1
+    }
+
+    fn queue_for_tid(&self, tid: u32) -> Option<&MessageQueue> {
+        self.thread_queues
+            .iter()
+            .find(|(t, _)| *t == tid)
+            .map(|(_, q)| q)
+    }
+
+    fn push_msg_for_hwnd(&mut self, hwnd: u64, msg: MsgLayout) {
+        if let Some(tid) = self.owner_tid_for_hwnd(hwnd) {
+            self.queue_for_tid_mut(tid).push(msg);
+        } else {
+            self.msg_queue.push(msg);
+        }
+    }
+
+    fn has_pending_msg_for_tid(&self, tid: u32) -> bool {
+        if self.queue_for_tid(tid).is_some_and(|q| !q.is_empty()) {
+            return true;
+        }
+        self.hwnd_owner_tids.is_empty() && !self.msg_queue.is_empty()
     }
 
     #[cfg(test)]
@@ -391,6 +436,7 @@ impl User32State {
 }
 
 static USER32_STATE: OnceLock<Mutex<User32State>> = OnceLock::new();
+static MSG_WAKE_CV: Condvar = Condvar::new();
 static NEXT_NATIVE_ID: AtomicU64 = AtomicU64::new(1);
 
 fn state_lock() -> &'static Mutex<User32State> {
@@ -660,6 +706,9 @@ extern "win64" fn user32_create_window_ex_w(
                     0,
                 );
                 if let Some(hwnd) = created {
+                    let creator_tid = linux_host::syscall::sys_gettid();
+                    guard.hwnd_owner_tids.push((hwnd.0, creator_tid));
+                    let _ = guard.queue_for_tid_mut(creator_tid);
                     if is_message_only {
                         guard.message_only_hwnds.push(hwnd.0);
                     }
@@ -684,6 +733,9 @@ extern "win64" fn user32_create_window_ex_w(
                             native_id,
                         );
                         if let Some(hwnd) = created {
+                            let creator_tid = linux_host::syscall::sys_gettid();
+                            guard.hwnd_owner_tids.push((hwnd.0, creator_tid));
+                            let _ = guard.queue_for_tid_mut(creator_tid);
                             guard.windows.push((native_id, wl_win));
                             guard.active_hwnd = hwnd.0;
                             guard.focus_hwnd = hwnd.0;
@@ -796,6 +848,7 @@ extern "win64" fn user32_destroy_window(hwnd: u64) -> i32 {
     }
     guard.message_only_hwnds.retain(|&h| h != hwnd);
     guard.dc_windows.retain(|&(_, h)| h != hwnd);
+    guard.hwnd_owner_tids.retain(|&(h, _)| h != hwnd);
     linux_host::trace_named_call("user32.dll", "DestroyWindow", 1);
     1
 }
@@ -2164,29 +2217,36 @@ fn apply_wayland_event_to_state(state: &mut User32State, target_hwnd: u64, ev: W
                     build_key_lparam(mapping.scan_code, mapping.extended, pressed, prev_down);
                 let msg_vk = generic_modifier_vk(mapping.vk);
                 state.last_msg_time = time_ms;
-                state.msg_queue.push(MsgLayout {
-                    hwnd: target_hwnd,
-                    message: if pressed { WM_KEYDOWN } else { WM_KEYUP },
-                    padding0: 0,
-                    w_param: u64::from(msg_vk),
-                    l_param,
-                    time: time_ms,
-                    pt: state.cursor_pos,
-                    padding1: 0,
-                });
+                let pt = state.cursor_pos;
+                state.push_msg_for_hwnd(
+                    target_hwnd,
+                    MsgLayout {
+                        hwnd: target_hwnd,
+                        message: if pressed { WM_KEYDOWN } else { WM_KEYUP },
+                        padding0: 0,
+                        w_param: u64::from(msg_vk),
+                        l_param,
+                        time: time_ms,
+                        pt,
+                        padding1: 0,
+                    },
+                );
                 if pressed
                     && let Some(ch) = resolve_wm_char(mapping.vk, key, key_text, state.modifiers)
                 {
-                    state.msg_queue.push(MsgLayout {
-                        hwnd: target_hwnd,
-                        message: WM_CHAR,
-                        padding0: 0,
-                        w_param: u64::from(ch),
-                        l_param,
-                        time: time_ms,
-                        pt: state.cursor_pos,
-                        padding1: 0,
-                    });
+                    state.push_msg_for_hwnd(
+                        target_hwnd,
+                        MsgLayout {
+                            hwnd: target_hwnd,
+                            message: WM_CHAR,
+                            padding0: 0,
+                            w_param: u64::from(ch),
+                            l_param,
+                            time: time_ms,
+                            pt,
+                            padding1: 0,
+                        },
+                    );
                 }
             }
         }
@@ -2214,16 +2274,19 @@ fn apply_wayland_event_to_state(state: &mut User32State, target_hwnd: u64, ev: W
             state.cursor_pos = pt;
             state.last_msg_time = time_ms;
             let l_param = pack_point_lparam(pt);
-            state.msg_queue.push(MsgLayout {
-                hwnd: target_hwnd,
-                message: WM_MOUSEMOVE,
-                padding0: 0,
-                w_param: 0,
-                l_param,
-                time: time_ms,
-                pt: state.cursor_pos,
-                padding1: 0,
-            });
+            state.push_msg_for_hwnd(
+                target_hwnd,
+                MsgLayout {
+                    hwnd: target_hwnd,
+                    message: WM_MOUSEMOVE,
+                    padding0: 0,
+                    w_param: 0,
+                    l_param,
+                    time: time_ms,
+                    pt,
+                    padding1: 0,
+                },
+            );
         }
         WaylandInputEvent::PointerButton {
             button,
@@ -2238,16 +2301,20 @@ fn apply_wayland_event_to_state(state: &mut User32State, target_hwnd: u64, ev: W
                 _ => return,
             };
             state.last_msg_time = time_ms;
-            state.msg_queue.push(MsgLayout {
-                hwnd: target_hwnd,
-                message: msg_id,
-                padding0: 0,
-                w_param: 0,
-                l_param: pack_point_lparam(state.cursor_pos),
-                time: time_ms,
-                pt: state.cursor_pos,
-                padding1: 0,
-            });
+            let pt = state.cursor_pos;
+            state.push_msg_for_hwnd(
+                target_hwnd,
+                MsgLayout {
+                    hwnd: target_hwnd,
+                    message: msg_id,
+                    padding0: 0,
+                    w_param: 0,
+                    l_param: pack_point_lparam(pt),
+                    time: time_ms,
+                    pt,
+                    padding1: 0,
+                },
+            );
         }
         WaylandInputEvent::PointerAxis {
             vertical_delta,
@@ -2256,16 +2323,20 @@ fn apply_wayland_event_to_state(state: &mut User32State, target_hwnd: u64, ev: W
             let wheel = ((-vertical_delta * 12.0) as i32).clamp(-32_768, 32_767);
             state.last_msg_time = time_ms;
             let wp = u64::from(u32::from_ne_bytes(wheel.to_ne_bytes()) << 16);
-            state.msg_queue.push(MsgLayout {
-                hwnd: target_hwnd,
-                message: WM_MOUSEWHEEL,
-                padding0: 0,
-                w_param: wp,
-                l_param: 0,
-                time: time_ms,
-                pt: state.cursor_pos,
-                padding1: 0,
-            });
+            let pt = state.cursor_pos;
+            state.push_msg_for_hwnd(
+                target_hwnd,
+                MsgLayout {
+                    hwnd: target_hwnd,
+                    message: WM_MOUSEWHEEL,
+                    padding0: 0,
+                    w_param: wp,
+                    l_param: 0,
+                    time: time_ms,
+                    pt,
+                    padding1: 0,
+                },
+            );
         }
         WaylandInputEvent::RelativeMotion {
             dx_unaccel,
@@ -2277,16 +2348,20 @@ fn apply_wayland_event_to_state(state: &mut User32State, target_hwnd: u64, ev: W
             state.last_msg_time = time_ms;
             state.raw_mouse_queue.push(RawMouseEvent { dx, dy, time_ms });
             if state.raw_mouse_registered {
-                state.msg_queue.push(MsgLayout {
-                    hwnd: target_hwnd,
-                    message: WM_INPUT,
-                    padding0: 0,
-                    w_param: 0,
-                    l_param: 1,
-                    time: time_ms,
-                    pt: state.cursor_pos,
-                    padding1: 0,
-                });
+                let pt = state.cursor_pos;
+                state.push_msg_for_hwnd(
+                    target_hwnd,
+                    MsgLayout {
+                        hwnd: target_hwnd,
+                        message: WM_INPUT,
+                        padding0: 0,
+                        w_param: 0,
+                        l_param: 1,
+                        time: time_ms,
+                        pt,
+                        padding1: 0,
+                    },
+                );
             }
         }
         WaylandInputEvent::Modifiers { mods } => {
@@ -2340,9 +2415,28 @@ fn peek_message_inner(
     msg_max: u32,
     remove_flags: u32,
 ) -> i32 {
+    let cur_tid = linux_host::syscall::sys_gettid();
     let mut guard = state_lock().lock().unwrap_or_else(|e| e.into_inner());
-    pump_wayland_into_state(&mut guard);
-    if let Some(msg) = guard.msg_queue.peek(hwnd, msg_min, msg_max, remove_flags) {
+    let primary_hwnd = pick_primary_hwnd(&guard);
+    let should_pump_wayland = guard.wayland.is_some()
+        && (guard.hwnd_owner_tids.is_empty()
+            || guard.owner_tid_for_hwnd(primary_hwnd) == Some(cur_tid));
+    if should_pump_wayland {
+        pump_wayland_into_state(&mut guard);
+    }
+    let found = guard
+        .queue_for_tid_mut(cur_tid)
+        .peek(hwnd, msg_min, msg_max, remove_flags)
+        .or_else(|| {
+            if guard.hwnd_owner_tids.is_empty()
+                || (hwnd != 0 && guard.owner_tid_for_hwnd(hwnd).is_none())
+            {
+                guard.msg_queue.peek(hwnd, msg_min, msg_max, remove_flags)
+            } else {
+                None
+            }
+        });
+    if let Some(msg) = found {
         if !msg_out.is_null() {
             // SAFETY: `msg_out` writable 48 byte sesuai ABI `MSG` Win64.
             unsafe { msg_out.write(msg) };
@@ -2368,6 +2462,7 @@ extern "win64" fn user32_get_message_w(
     min: u32,
     max: u32,
 ) -> i32 {
+    let cur_tid = linux_host::syscall::sys_gettid();
     loop {
         if peek_message_inner(msg_out, hwnd, min, max, 1) != 0 {
             if !msg_out.is_null() {
@@ -2378,15 +2473,12 @@ extern "win64" fn user32_get_message_w(
             }
             return 1;
         }
-        let has_wayland = state_lock()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .wayland
-            .is_some();
-        if !has_wayland {
-            return -1;
+        let guard = state_lock().lock().unwrap_or_else(|e| e.into_inner());
+        if guard.has_pending_msg_for_tid(cur_tid) {
+            continue;
         }
-        std::thread::sleep(std::time::Duration::from_millis(4));
+        let wait_ms = if guard.wayland.is_some() { 4 } else { 10 };
+        let _ = MSG_WAKE_CV.wait_timeout(guard, std::time::Duration::from_millis(wait_ms));
     }
 }
 extern "win64" fn user32_translate_message(_msg: *const MsgLayout) -> i32 {
@@ -2445,10 +2537,11 @@ extern "win64" fn user32_call_window_proc_w(
     call_wndproc_unlocked(prev, hwnd, msg, wp, lp)
 }
 extern "win64" fn user32_post_quit_message(exit_code: i32) {
+    let cur_tid = linux_host::syscall::sys_gettid();
     let mut guard = state_lock().lock().unwrap_or_else(|e| e.into_inner());
     let pt = guard.cursor_pos;
     let time = guard.last_msg_time;
-    guard.msg_queue.push(MsgLayout {
+    guard.queue_for_tid_mut(cur_tid).push(MsgLayout {
         hwnd: 0,
         message: WM_QUIT,
         padding0: 0,
@@ -2458,6 +2551,7 @@ extern "win64" fn user32_post_quit_message(exit_code: i32) {
         pt,
         padding1: 0,
     });
+    MSG_WAKE_CV.notify_all();
 }
 extern "win64" fn user32_get_async_key_state(vk: i32) -> i16 {
     let Ok(idx) = u8::try_from(vk) else {
@@ -2642,13 +2736,17 @@ extern "win64" fn user32_release_dc(_hwnd: u64, hdc: u64) -> i32 {
 extern "win64" fn user32_get_parent(_hwnd: u64) -> u64 {
     0
 }
-extern "win64" fn user32_get_window_thread_process_id(_hwnd: u64, pid_out: *mut u32) -> u32 {
+extern "win64" fn user32_get_window_thread_process_id(hwnd: u64, pid_out: *mut u32) -> u32 {
     let pid = linux_host::syscall::sys_getpid();
     if !pid_out.is_null() {
         // SAFETY: `pid_out` writable 4 byte.
         unsafe { pid_out.write(pid) };
     }
-    linux_host::syscall::sys_gettid()
+    state_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .owner_tid_for_hwnd(hwnd)
+        .unwrap_or_else(linux_host::syscall::sys_gettid)
 }
 extern "win64" fn user32_monitor_from_window(_hwnd: u64, _flags: u32) -> u64 {
     PRIMARY_MONITOR_HANDLE
@@ -2917,11 +3015,14 @@ extern "win64" fn user32_get_message_pos() -> u32 {
 extern "win64" fn user32_get_message_extra_info() -> i64 {
     0
 }
-extern "win64" fn user32_msg_wait(_count: u32, _handles: *const u64, _wait_all: i32, ms: u32, _mask: u32) -> u32 {
-    if ms > 0 {
-        std::thread::sleep(std::time::Duration::from_millis(u64::from(ms.min(10))));
-    }
-    0x0000_0102 // WAIT_TIMEOUT
+extern "win64" fn user32_msg_wait(
+    count: u32,
+    handles: *const u64,
+    _wait_all: i32,
+    ms: u32,
+    mask: u32,
+) -> u32 {
+    user32_msg_wait_for_multiple_objects_ex(count, handles, ms, mask, 0)
 }
 extern "win64" fn user32_ret_one() -> i32 {
     1
@@ -3255,11 +3356,11 @@ extern "win64" fn user32_get_class_info_w(
 }
 
 extern "win64" fn user32_get_queue_status(flags: u32) -> u32 {
-    let has_msg = !state_lock()
+    let cur_tid = linux_host::syscall::sys_gettid();
+    let has_msg = state_lock()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .msg_queue
-        .is_empty();
+        .has_pending_msg_for_tid(cur_tid);
     if has_msg {
         let qs_post_message = 0x0008u32;
         let bits = qs_post_message & flags;
@@ -3284,12 +3385,9 @@ extern "win64" fn user32_msg_wait_for_multiple_objects_ex(
     _wake_mask: u32,
     _flags: u32,
 ) -> u32 {
-    let has_msg = !state_lock()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .msg_queue
-        .is_empty();
-    if has_msg {
+    let cur_tid = linux_host::syscall::sys_gettid();
+    let mut guard = state_lock().lock().unwrap_or_else(|e| e.into_inner());
+    if guard.has_pending_msg_for_tid(cur_tid) {
         return count; // WAIT_OBJECT_0 + count
     }
     if milliseconds > 0 {
@@ -3298,7 +3396,25 @@ extern "win64" fn user32_msg_wait_for_multiple_objects_ex(
         } else {
             u64::from(milliseconds.min(10))
         };
-        std::thread::sleep(std::time::Duration::from_millis(sleep_ms));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(sleep_ms);
+        while !guard.has_pending_msg_for_tid(cur_tid) {
+            let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                break;
+            };
+            if rem.is_zero() {
+                break;
+            }
+            let (g, res) = MSG_WAKE_CV
+                .wait_timeout(guard, rem)
+                .unwrap_or_else(|e| e.into_inner());
+            guard = g;
+            if res.timed_out() {
+                break;
+            }
+        }
+        if guard.has_pending_msg_for_tid(cur_tid) {
+            return count;
+        }
     }
     0x0000_0102 // WAIT_TIMEOUT
 }
@@ -3310,7 +3426,10 @@ pub(crate) extern "win64" fn user32_post_message_w(
     l_param: i64,
 ) -> i32 {
     let mut g = state_lock().lock().unwrap_or_else(|e| e.into_inner());
-    g.msg_queue.push(MsgLayout {
+    let target_tid = g
+        .owner_tid_for_hwnd(hwnd)
+        .unwrap_or_else(linux_host::syscall::sys_gettid);
+    g.queue_for_tid_mut(target_tid).push(MsgLayout {
         hwnd,
         message: msg,
         padding0: 0,
@@ -3320,6 +3439,34 @@ pub(crate) extern "win64" fn user32_post_message_w(
         pt: PointLayout { x: 0, y: 0 },
         padding1: 0,
     });
+    MSG_WAKE_CV.notify_all();
+    1
+}
+
+/// user32_post_thread_message_w - Mengirim pesan ke antrean pesan milik `thread_id` tertentu.
+pub(crate) extern "win64" fn user32_post_thread_message_w(
+    thread_id: u32,
+    msg: u32,
+    w_param: u64,
+    l_param: i64,
+) -> i32 {
+    let target_tid = if thread_id != 0 {
+        thread_id
+    } else {
+        linux_host::syscall::sys_gettid()
+    };
+    let mut g = state_lock().lock().unwrap_or_else(|e| e.into_inner());
+    g.queue_for_tid_mut(target_tid).push(MsgLayout {
+        hwnd: 0,
+        message: msg,
+        padding0: 0,
+        w_param,
+        l_param,
+        time: 0,
+        pt: PointLayout { x: 0, y: 0 },
+        padding1: 0,
+    });
+    MSG_WAKE_CV.notify_all();
     1
 }
 
@@ -4941,5 +5088,119 @@ mod tests {
         );
         assert_eq!(user32_release_dc(0, hdc_desktop), 1);
         assert_eq!(user32_window_from_dc(hdc_desktop), 0);
+    }
+
+    #[test]
+    fn user32_message_queues_are_isolated_per_thread() {
+        let cls_name: Vec<u16> = "WaveCPerThreadMsgCls\0".encode_utf16().collect();
+        let wc = WndClassExWLayout {
+            cb_size: 80,
+            style: 0,
+            wnd_proc: u64::try_from((user32_def_window_proc_w as *const ()).addr()).unwrap_or(0),
+            cls_extra: 0,
+            wnd_extra: 0,
+            instance: 0x1_4000_0000,
+            icon: 0,
+            cursor: 0,
+            background: 0,
+            menu_name: core::ptr::null(),
+            class_name: cls_name.as_ptr(),
+            icon_sm: 0,
+        };
+        assert_ne!(user32_register_class_ex_w(&wc), 0);
+
+        let tid_a = linux_host::syscall::sys_gettid();
+        let hwnd_a = user32_create_window_ex_w(
+            0,
+            cls_name.as_ptr(),
+            core::ptr::null(),
+            0,
+            0,
+            0,
+            1,
+            1,
+            HWND_MESSAGE,
+            0,
+            0x1_4000_0000,
+            core::ptr::null_mut(),
+        );
+        assert_ne!(hwnd_a, 0);
+        assert_eq!(
+            user32_get_window_thread_process_id(hwnd_a, core::ptr::null_mut()),
+            tid_a
+        );
+
+        let cls_clone = cls_name.clone();
+        let (tx_b_ready, rx_b_ready) = std::sync::mpsc::channel::<(u32, u64)>();
+        let (tx_a_done, rx_a_done) = std::sync::mpsc::channel::<()>();
+        let worker = std::thread::spawn(move || {
+            let tid_b = linux_host::syscall::sys_gettid();
+            let hwnd_b = user32_create_window_ex_w(
+                0,
+                cls_clone.as_ptr(),
+                core::ptr::null(),
+                0,
+                0,
+                0,
+                1,
+                1,
+                HWND_MESSAGE,
+                0,
+                0x1_4000_0000,
+                core::ptr::null_mut(),
+            );
+            assert_ne!(hwnd_b, 0);
+            assert_eq!(
+                user32_get_window_thread_process_id(hwnd_a, core::ptr::null_mut()),
+                tid_a
+            );
+            assert_eq!(
+                user32_get_window_thread_process_id(hwnd_b, core::ptr::null_mut()),
+                tid_b
+            );
+            // Thread B mem-post pesan ke jendela milik Thread A: Thread B TIDAK boleh mencurinya.
+            assert_eq!(user32_post_message_w(hwnd_a, 0x0410, 0xAA, 0), 1);
+            let mut stolen = MsgLayout::default();
+            assert_eq!(
+                user32_peek_message_a(&mut stolen, 0, 0, 0, 1),
+                0,
+                "thread B must not steal message posted to thread A's HWND"
+            );
+            assert_eq!(user32_get_queue_status(0xFFFF), 0);
+            tx_b_ready.send((tid_b, hwnd_b)).expect("send tid_b");
+            rx_a_done.recv().expect("wait thread A");
+            let mut got = MsgLayout::default();
+            assert_eq!(user32_peek_message_a(&mut got, 0, 0, 0, 1), 1);
+            assert_eq!(got.hwnd, 0);
+            assert_eq!(got.message, 0x0411);
+            assert_eq!(got.w_param, 0xBB);
+            let _ = user32_destroy_window(hwnd_b);
+        });
+
+        let (tid_b, _hwnd_b) = rx_b_ready.recv().expect("recv tid_b");
+        assert_ne!(tid_a, tid_b);
+        // Thread A menerima pesan miliknya sendiri dari Thread B.
+        let mut msg_a = MsgLayout::default();
+        assert_eq!(user32_peek_message_a(&mut msg_a, 0, 0, 0, 1), 1);
+        assert_eq!(msg_a.hwnd, hwnd_a);
+        assert_eq!(msg_a.message, 0x0410);
+        assert_eq!(msg_a.w_param, 0xAA);
+
+        // Thread A mengirim PostThreadMessageW ke Thread B; Thread A tidak boleh mencurinya.
+        let ptm_addr = resolve_user32_symbol(SymbolLookup::Name("PostThreadMessageW"))
+            .expect("PostThreadMessageW must resolve")
+            .as_u64();
+        // SAFETY: `ptm_addr` adalah pointer fungsi `extern "win64" fn(u32, u32, u64, i64) -> i32`.
+        let post_thread_msg: extern "win64" fn(u32, u32, u64, i64) -> i32 = unsafe {
+            core::mem::transmute(core::ptr::with_exposed_provenance::<()>(
+                usize::try_from(ptm_addr).unwrap_or(0),
+            ))
+        };
+        assert_eq!(post_thread_msg(tid_b, 0x0411, 0xBB, 0), 1);
+        let mut not_mine = MsgLayout::default();
+        assert_eq!(user32_peek_message_a(&mut not_mine, 0, 0, 0, 1), 0);
+        tx_a_done.send(()).expect("signal thread B");
+        worker.join().expect("join thread B");
+        let _ = user32_destroy_window(hwnd_a);
     }
 }
