@@ -2,6 +2,9 @@
 //! Klien Wayland tipis via `dlopen("libwayland-client.so.0")` dengan pointer `wl_display*`/`wl_surface*` asli.
 
 use core::ffi::{CStr, c_char, c_int, c_void};
+use core::num::NonZeroUsize;
+use core::ptr::NonNull;
+use core::sync::atomic::{AtomicBool, Ordering};
 use std::ffi::CString;
 use std::sync::OnceLock;
 
@@ -9,28 +12,37 @@ use crate::ffi::DynamicLibrary;
 use crate::xkb_keymap::{ModifierFlags, XkbKeyText, XkbKeymapState};
 use crate::wayland_protocol::{
     CursorShapeInterfaces, ScalingInterfaces, UnstablePointerInterfaces,
-    WL_COMPOSITOR_CREATE_SURFACE, WL_DATA_DEVICE_MGR_GET_DATA_DEVICE,
+    WL_BUFFER_DESTROY, WL_COMPOSITOR_CREATE_SURFACE, WL_DATA_DEVICE_MGR_GET_DATA_DEVICE,
     WL_DATA_DEVICE_MGR_MAX_VERSION, WL_DATA_DEVICE_RELEASE, WL_DATA_OFFER_DESTROY,
     WL_DATA_OFFER_RECEIVE, WL_DISPLAY_GET_REGISTRY, WL_KEYBOARD_RELEASE, WL_MARSHAL_FLAG_DESTROY,
     WL_POINTER_RELEASE, WL_POINTER_SET_CURSOR, WL_REGISTRY_BIND, WL_SEAT_CAPABILITY_KEYBOARD,
     WL_SEAT_CAPABILITY_POINTER, WL_SEAT_GET_KEYBOARD, WL_SEAT_GET_POINTER, WL_SEAT_MAX_VERSION,
-    WL_SURFACE_COMMIT, WL_SURFACE_DESTROY, WP_CURSOR_SHAPE_DEFAULT, WP_CURSOR_SHAPE_DEV_DESTROY,
-    WP_CURSOR_SHAPE_DEV_SET_SHAPE, WP_CURSOR_SHAPE_MGR_DESTROY, WP_CURSOR_SHAPE_MGR_GET_POINTER,
-    WP_FRACTIONAL_SCALE_DESTROY, WP_FRACTIONAL_SCALE_MGR_DESTROY, WP_FRACTIONAL_SCALE_MGR_GET,
-    WP_VIEWPORT_DESTROY, WP_VIEWPORT_SET_DESTINATION, WP_VIEWPORTER_DESTROY,
-    WP_VIEWPORTER_GET_VIEWPORT, WlArgument, WlArray, WlDataDeviceListener, WlDataOfferListener,
-    WlInterface, WlKeyboardListener, WlOutputListener, WlPointerListener, WlRegistryListener,
-    WlSeatListener, WpFractionalScaleListener, XDG_SHELL_VERSION, XDG_SURFACE_ACK_CONFIGURE,
-    XDG_SURFACE_DESTROY, XDG_SURFACE_GET_TOPLEVEL, XDG_SURFACE_SET_WINDOW_GEOMETRY,
-    XDG_TOPLEVEL_DESTROY, XDG_TOPLEVEL_SET_APP_ID, XDG_TOPLEVEL_SET_FULLSCREEN,
-    XDG_TOPLEVEL_SET_TITLE, XDG_TOPLEVEL_STATE_FULLSCREEN, XDG_TOPLEVEL_UNSET_FULLSCREEN,
-    XDG_WM_BASE_DESTROY, XDG_WM_BASE_GET_XDG_SURFACE, XDG_WM_BASE_PONG, XdgShellInterfaces,
-    XdgSurfaceListener, XdgToplevelListener, XdgWmBaseListener, ZWP_CONFINED_PTR_DESTROY,
-    ZWP_LOCKED_PTR_DESTROY, ZWP_LOCKED_PTR_SET_CURSOR_POSITION_HINT,
-    ZWP_PTR_CONSTRAINTS_CONFINE_POINTER, ZWP_PTR_CONSTRAINTS_LIFETIME_PERSISTENT,
-    ZWP_PTR_CONSTRAINTS_LOCK_POINTER, ZWP_REL_PTR_DESTROY, ZWP_REL_PTR_MGR_GET_RELATIVE_POINTER,
-    ZwpConfinedPointerListener, ZwpLockedPointerListener, ZwpRelativePointerListener,
+    WL_SHM_CREATE_POOL, WL_SHM_POOL_CREATE_BUFFER, WL_SHM_POOL_DESTROY, WL_SHM_RELEASE,
+    WL_SURFACE_ATTACH, WL_SURFACE_COMMIT, WL_SURFACE_DAMAGE, WL_SURFACE_DAMAGE_BUFFER,
+    WL_SURFACE_DESTROY, WL_SURFACE_SET_BUFFER_SCALE, WP_CURSOR_SHAPE_DEFAULT,
+    WP_CURSOR_SHAPE_DEV_DESTROY, WP_CURSOR_SHAPE_DEV_SET_SHAPE, WP_CURSOR_SHAPE_MGR_DESTROY,
+    WP_CURSOR_SHAPE_MGR_GET_POINTER, WP_FRACTIONAL_SCALE_DESTROY, WP_FRACTIONAL_SCALE_MGR_DESTROY,
+    WP_FRACTIONAL_SCALE_MGR_GET, WP_VIEWPORT_DESTROY, WP_VIEWPORT_SET_DESTINATION,
+    WP_VIEWPORTER_DESTROY, WP_VIEWPORTER_GET_VIEWPORT, WlArgument, WlArray, WlBufferListener,
+    WlDataDeviceListener, WlDataOfferListener, WlInterface, WlKeyboardListener, WlOutputListener,
+    WlPointerListener, WlRegistryListener, WlSeatListener, WpFractionalScaleListener,
+    XDG_SHELL_VERSION, XDG_SURFACE_ACK_CONFIGURE, XDG_SURFACE_DESTROY, XDG_SURFACE_GET_TOPLEVEL,
+    XDG_SURFACE_SET_WINDOW_GEOMETRY, XDG_TOPLEVEL_DESTROY, XDG_TOPLEVEL_SET_APP_ID,
+    XDG_TOPLEVEL_SET_FULLSCREEN, XDG_TOPLEVEL_SET_TITLE, XDG_TOPLEVEL_STATE_FULLSCREEN,
+    XDG_TOPLEVEL_UNSET_FULLSCREEN, XDG_WM_BASE_DESTROY, XDG_WM_BASE_GET_XDG_SURFACE,
+    XDG_WM_BASE_PONG, XdgShellInterfaces, XdgSurfaceListener, XdgToplevelListener,
+    XdgWmBaseListener, ZWP_CONFINED_PTR_DESTROY, ZWP_LOCKED_PTR_DESTROY,
+    ZWP_LOCKED_PTR_SET_CURSOR_POSITION_HINT, ZWP_PTR_CONSTRAINTS_CONFINE_POINTER,
+    ZWP_PTR_CONSTRAINTS_LIFETIME_PERSISTENT, ZWP_PTR_CONSTRAINTS_LOCK_POINTER, ZWP_REL_PTR_DESTROY,
+    ZWP_REL_PTR_MGR_GET_RELATIVE_POINTER, ZwpConfinedPointerListener, ZwpLockedPointerListener,
+    ZwpRelativePointerListener,
 };
+use linux_host::FileDescriptor;
+use linux_host::syscall::{
+    MAP_SHARED, MFD_CLOEXEC, PROT_READ, PROT_WRITE, sys_close, sys_ftruncate, sys_memfd_create,
+    sys_mmap, sys_munmap,
+};
+use windows_runtime::cursor_bitmap::{WL_SHM_FORMAT_ARGB8888, compute_cursor_logical_size};
 use windows_runtime::input_fabric::{
     PointerConstraintMode, ScrollAxisInput, resolve_scroll_delta_120,
 };
@@ -243,6 +255,9 @@ struct WaylandLibrary {
     pointer_iface: *const WlInterface,
     keyboard_iface: *const WlInterface,
     output_iface: *const WlInterface,
+    shm_iface: *const WlInterface,
+    shm_pool_iface: *const WlInterface,
+    buffer_iface: *const WlInterface,
     data_device_mgr_iface: *const WlInterface,
     data_device_iface: *const WlInterface,
     xdg: XdgShellInterfaces,
@@ -300,6 +315,15 @@ impl WaylandLibrary {
             let pointer_iface = lib.symbol("wl_pointer_interface")?.as_ptr().cast();
             let keyboard_iface = lib.symbol("wl_keyboard_interface")?.as_ptr().cast();
             let output_iface = lib.symbol("wl_output_interface")?.as_ptr().cast();
+            let shm_iface = lib
+                .symbol("wl_shm_interface")
+                .map_or(core::ptr::null(), |s| s.as_ptr().cast());
+            let shm_pool_iface = lib
+                .symbol("wl_shm_pool_interface")
+                .map_or(core::ptr::null(), |s| s.as_ptr().cast());
+            let buffer_iface = lib
+                .symbol("wl_buffer_interface")
+                .map_or(core::ptr::null(), |s| s.as_ptr().cast());
             let data_device_mgr_iface = lib
                 .symbol("wl_data_device_manager_interface")
                 .map_or(core::ptr::null(), |s| s.as_ptr().cast());
@@ -331,6 +355,9 @@ impl WaylandLibrary {
                 pointer_iface,
                 keyboard_iface,
                 output_iface,
+                shm_iface,
+                shm_pool_iface,
+                buffer_iface,
                 data_device_mgr_iface,
                 data_device_iface,
                 xdg,
@@ -349,6 +376,209 @@ struct PendingDataOffer {
     mime: Option<&'static CStr>,
 }
 
+/// Kapasitas maksimum cache kursor hardware `wl_shm` (16-slot LRU berbasis hash FNV-1a).
+pub const CURSOR_CACHE_CAPACITY: usize = 16;
+
+struct CursorLruEntry<T> {
+    hash: u64,
+    width: u32,
+    height: u32,
+    last_used_seq: u64,
+    payload: T,
+}
+
+struct CursorLruTable<T> {
+    capacity: usize,
+    seq: u64,
+    entries: Vec<CursorLruEntry<T>>,
+}
+
+impl<T> CursorLruTable<T> {
+    fn new(capacity: usize) -> Self {
+        Self {
+            capacity: capacity.max(1),
+            seq: 0,
+            entries: Vec::with_capacity(capacity.max(1)),
+        }
+    }
+
+    fn next_seq(&mut self) -> u64 {
+        self.seq = self.seq.saturating_add(1);
+        self.seq
+    }
+
+    fn get_hit_mut(&mut self, hash: u64, width: u32, height: u32) -> Option<&mut T> {
+        let pos = self
+            .entries
+            .iter()
+            .position(|e| e.hash == hash && e.width == width && e.height == height)?;
+        let seq = self.next_seq();
+        let entry = self.entries.get_mut(pos)?;
+        entry.last_used_seq = seq;
+        Some(&mut entry.payload)
+    }
+
+    fn insert(
+        &mut self,
+        hash: u64,
+        width: u32,
+        height: u32,
+        payload: T,
+        is_in_use: impl Fn(&T) -> bool,
+    ) -> Option<T> {
+        let mut evicted = None;
+        if self.entries.len() >= self.capacity {
+            // Utamakan eviksi entri yang tidak lagi dipegang compositor (`!in_use`).
+            let victim = self
+                .entries
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| !is_in_use(&e.payload))
+                .min_by_key(|(_, e)| e.last_used_seq)
+                .map(|(i, _)| i)
+                .or_else(|| {
+                    self.entries
+                        .iter()
+                        .enumerate()
+                        .min_by_key(|(_, e)| e.last_used_seq)
+                        .map(|(i, _)| i)
+                });
+            if let Some(idx) = victim {
+                evicted = Some(self.entries.swap_remove(idx).payload);
+            }
+        }
+        let seq = self.next_seq();
+        self.entries.push(CursorLruEntry {
+            hash,
+            width,
+            height,
+            last_used_seq: seq,
+            payload,
+        });
+        evicted
+    }
+
+    fn drain_all(&mut self) -> Vec<T> {
+        self.entries.drain(..).map(|e| e.payload).collect()
+    }
+}
+
+struct CursorShmBacking {
+    fd: FileDescriptor,
+    mmap_ptr: NonNull<u8>,
+    mmap_len: NonZeroUsize,
+}
+
+impl CursorShmBacking {
+    fn create(pixels_argb8888: &[u8]) -> Option<Self> {
+        let len = NonZeroUsize::new(pixels_argb8888.len())?;
+        let fd = sys_memfd_create(b"cursor-shm\0", MFD_CLOEXEC).ok()?;
+        let len_i64 = match i64::try_from(len.get()) {
+            Ok(n) => n,
+            Err(_) => {
+                let _ = sys_close(fd);
+                return None;
+            }
+        };
+        if sys_ftruncate(fd, len_i64).is_err() {
+            let _ = sys_close(fd);
+            return None;
+        }
+        let ptr = match sys_mmap(None, len, PROT_READ | PROT_WRITE, MAP_SHARED, Some(fd), 0) {
+            Ok(p) => p,
+            Err(_) => {
+                let _ = sys_close(fd);
+                return None;
+            }
+        };
+        // SAFETY: `ptr` adalah pemetaan `MAP_SHARED` writable sebesar `len.get() == pixels_argb8888.len()`.
+        unsafe {
+            core::ptr::copy_nonoverlapping(pixels_argb8888.as_ptr(), ptr.as_ptr(), len.get());
+        }
+        Some(Self {
+            fd,
+            mmap_ptr: ptr,
+            mmap_len: len,
+        })
+    }
+}
+
+impl Drop for CursorShmBacking {
+    fn drop(&mut self) {
+        let _ = sys_munmap(self.mmap_ptr, self.mmap_len);
+        let _ = sys_close(self.fd);
+    }
+}
+
+struct CursorShmEntry {
+    _backing: CursorShmBacking,
+    pool: *mut c_void,
+    buffer: *mut c_void,
+    in_use: Box<AtomicBool>,
+}
+
+unsafe extern "C" fn on_cursor_buffer_release(data: *mut c_void, _buf: *mut c_void) {
+    if !data.is_null() {
+        // SAFETY: `data` menunjuk `Box<AtomicBool>` milik `CursorShmEntry` yang hidup selama `wl_buffer` aktif.
+        let flag = unsafe { &*data.cast::<AtomicBool>() };
+        flag.store(false, Ordering::Release);
+    }
+}
+
+static CURSOR_BUFFER_LISTENER: WlBufferListener = WlBufferListener {
+    release: on_cursor_buffer_release,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CursorCommitPlan {
+    logical_w: i32,
+    logical_h: i32,
+    hotspot_x: i32,
+    hotspot_y: i32,
+    use_viewporter: bool,
+    buffer_scale: i32,
+}
+
+fn plan_cursor_commit(
+    phys_w: u32,
+    phys_h: u32,
+    hx: u32,
+    hy: u32,
+    scale_120: u32,
+    has_viewporter: bool,
+) -> CursorCommitPlan {
+    if has_viewporter {
+        let (lw, lh, lhx, lhy) = compute_cursor_logical_size(phys_w, phys_h, hx, hy, scale_120);
+        CursorCommitPlan {
+            logical_w: lw,
+            logical_h: lh,
+            hotspot_x: lhx,
+            hotspot_y: lhy,
+            use_viewporter: true,
+            buffer_scale: 1,
+        }
+    } else {
+        CursorCommitPlan {
+            logical_w: i32::try_from(phys_w.max(1)).unwrap_or(1),
+            logical_h: i32::try_from(phys_h.max(1)).unwrap_or(1),
+            hotspot_x: i32::try_from(hx.min(phys_w.saturating_sub(1))).unwrap_or(0),
+            hotspot_y: i32::try_from(hy.min(phys_h.saturating_sub(1))).unwrap_or(0),
+            use_viewporter: false,
+            buffer_scale: 1,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ActiveCustomCursorState {
+    buffer: *mut c_void,
+    phys_w: u32,
+    phys_h: u32,
+    hotspot_x: u32,
+    hotspot_y: u32,
+    scale_120: u32,
+}
+
 struct RegistryGlobals {
     proxy_marshal_array_flags: WlProxyMarshalArrayFlagsFn,
     proxy_add_listener: WlProxyAddListenerFn,
@@ -358,6 +588,9 @@ struct RegistryGlobals {
     pointer_iface: *const WlInterface,
     keyboard_iface: *const WlInterface,
     output_iface: *const WlInterface,
+    shm_iface: *const WlInterface,
+    shm_pool_iface: *const WlInterface,
+    buffer_iface: *const WlInterface,
     data_device_mgr_iface: *const WlInterface,
     data_device_iface: *const WlInterface,
     xdg_wm_base_iface: *const WlInterface,
@@ -368,11 +601,17 @@ struct RegistryGlobals {
     cursor_shape_mgr_iface: *const WlInterface,
     cursor_shape_dev_iface: *const WlInterface,
     compositor: *mut c_void,
+    shm: *mut c_void,
     wm_base: *mut c_void,
     seat: *mut c_void,
     pointer: *mut c_void,
     keyboard: *mut c_void,
     output: *mut c_void,
+    cursor_surface: *mut c_void,
+    cursor_viewport: *mut c_void,
+    cursor_cache: CursorLruTable<CursorShmEntry>,
+    active_custom_cursor: Option<ActiveCustomCursorState>,
+    active_cursor_shape: u32,
     data_device_manager: *mut c_void,
     data_device: *mut c_void,
     pending_offers: Vec<PendingDataOffer>,
@@ -498,6 +737,187 @@ fn ensure_cursor_shape_device(globals: &mut RegistryGlobals) {
     }
 }
 
+fn destroy_cursor_shm_entry(globals: &RegistryGlobals, entry: CursorShmEntry) {
+    // SAFETY: `wl_buffer.destroy` dihancurkan sebelum `wl_shm_pool.destroy` dan sebelum
+    // `Box<AtomicBool>` serta `CursorShmBacking` (`munmap` + `close`) di-drop.
+    unsafe {
+        if !entry.buffer.is_null() {
+            let _ = (globals.proxy_marshal_array_flags)(
+                entry.buffer,
+                WL_BUFFER_DESTROY,
+                core::ptr::null(),
+                1,
+                WL_MARSHAL_FLAG_DESTROY,
+                core::ptr::null_mut(),
+            );
+        }
+        if !entry.pool.is_null() {
+            let _ = (globals.proxy_marshal_array_flags)(
+                entry.pool,
+                WL_SHM_POOL_DESTROY,
+                core::ptr::null(),
+                1,
+                WL_MARSHAL_FLAG_DESTROY,
+                core::ptr::null_mut(),
+            );
+        }
+    }
+    drop(entry);
+}
+
+fn ensure_cursor_surface_with_iface(
+    globals: &mut RegistryGlobals,
+    surface_iface: *const WlInterface,
+) {
+    if globals.cursor_surface.is_null()
+        && !globals.compositor.is_null()
+        && !surface_iface.is_null()
+    {
+        let mut args = [WlArgument {
+            o: core::ptr::null_mut(),
+        }];
+        // SAFETY: `wl_compositor.create_surface` opcode 0 signature `"n"`.
+        let surf = unsafe {
+            let comp_ver = (globals.proxy_get_version)(globals.compositor);
+            (globals.proxy_marshal_array_flags)(
+                globals.compositor,
+                WL_COMPOSITOR_CREATE_SURFACE,
+                surface_iface,
+                comp_ver,
+                0,
+                args.as_mut_ptr(),
+            )
+        };
+        if !surf.is_null() {
+            globals.cursor_surface = surf;
+        }
+    }
+}
+
+fn apply_active_custom_cursor(globals: &RegistryGlobals, active: ActiveCustomCursorState) {
+    if globals.pointer.is_null()
+        || !globals.pointer_inside
+        || globals.cursor_surface.is_null()
+        || active.buffer.is_null()
+    {
+        return;
+    }
+    let has_vp = !globals.cursor_viewport.is_null();
+    let plan = plan_cursor_commit(
+        active.phys_w,
+        active.phys_h,
+        active.hotspot_x,
+        active.hotspot_y,
+        active.scale_120,
+        has_vp,
+    );
+    // SAFETY: Seluruh proxy (`cursor_surface`, `active.buffer`, `pointer`) telah dicek non-null.
+    unsafe {
+        let surf_ver = (globals.proxy_get_version)(globals.cursor_surface);
+        let mut attach_args = [
+            WlArgument { o: active.buffer },
+            WlArgument { i: 0 },
+            WlArgument { i: 0 },
+        ];
+        let _ = (globals.proxy_marshal_array_flags)(
+            globals.cursor_surface,
+            WL_SURFACE_ATTACH,
+            core::ptr::null(),
+            surf_ver,
+            0,
+            attach_args.as_mut_ptr(),
+        );
+        if surf_ver >= 4 {
+            let mut dmg_args = [
+                WlArgument { i: 0 },
+                WlArgument { i: 0 },
+                WlArgument {
+                    i: i32::try_from(active.phys_w).unwrap_or(1),
+                },
+                WlArgument {
+                    i: i32::try_from(active.phys_h).unwrap_or(1),
+                },
+            ];
+            let _ = (globals.proxy_marshal_array_flags)(
+                globals.cursor_surface,
+                WL_SURFACE_DAMAGE_BUFFER,
+                core::ptr::null(),
+                surf_ver,
+                0,
+                dmg_args.as_mut_ptr(),
+            );
+        } else {
+            let mut dmg_args = [
+                WlArgument { i: 0 },
+                WlArgument { i: 0 },
+                WlArgument { i: plan.logical_w },
+                WlArgument { i: plan.logical_h },
+            ];
+            let _ = (globals.proxy_marshal_array_flags)(
+                globals.cursor_surface,
+                WL_SURFACE_DAMAGE,
+                core::ptr::null(),
+                surf_ver,
+                0,
+                dmg_args.as_mut_ptr(),
+            );
+        }
+        if plan.use_viewporter {
+            let mut dst_args = [
+                WlArgument { i: plan.logical_w },
+                WlArgument { i: plan.logical_h },
+            ];
+            let _ = (globals.proxy_marshal_array_flags)(
+                globals.cursor_viewport,
+                WP_VIEWPORT_SET_DESTINATION,
+                core::ptr::null(),
+                1,
+                0,
+                dst_args.as_mut_ptr(),
+            );
+        } else if surf_ver >= 3 {
+            let mut scale_args = [WlArgument {
+                i: plan.buffer_scale,
+            }];
+            let _ = (globals.proxy_marshal_array_flags)(
+                globals.cursor_surface,
+                WL_SURFACE_SET_BUFFER_SCALE,
+                core::ptr::null(),
+                surf_ver,
+                0,
+                scale_args.as_mut_ptr(),
+            );
+        }
+        let _ = (globals.proxy_marshal_array_flags)(
+            globals.cursor_surface,
+            WL_SURFACE_COMMIT,
+            core::ptr::null(),
+            surf_ver,
+            0,
+            core::ptr::null_mut(),
+        );
+        let ptr_ver = (globals.proxy_get_version)(globals.pointer);
+        let mut cursor_args = [
+            WlArgument {
+                u: globals.pointer_enter_serial,
+            },
+            WlArgument {
+                o: globals.cursor_surface,
+            },
+            WlArgument { i: plan.hotspot_x },
+            WlArgument { i: plan.hotspot_y },
+        ];
+        let _ = (globals.proxy_marshal_array_flags)(
+            globals.pointer,
+            WL_POINTER_SET_CURSOR,
+            core::ptr::null(),
+            ptr_ver,
+            0,
+            cursor_args.as_mut_ptr(),
+        );
+    }
+}
+
 fn apply_wayland_cursor_visibility(globals: &RegistryGlobals) {
     if globals.pointer.is_null() || !globals.pointer_inside {
         return;
@@ -525,16 +945,21 @@ fn apply_wayland_cursor_visibility(globals: &RegistryGlobals) {
                 args.as_mut_ptr(),
             );
         }
+    } else if let Some(active) = globals.active_custom_cursor {
+        apply_active_custom_cursor(globals, active);
     } else if !globals.cursor_shape_device.is_null() {
+        let shape = if globals.active_cursor_shape == 0 {
+            WP_CURSOR_SHAPE_DEFAULT
+        } else {
+            globals.active_cursor_shape
+        };
         let mut args = [
             WlArgument {
                 u: globals.pointer_enter_serial,
             },
-            WlArgument {
-                u: WP_CURSOR_SHAPE_DEFAULT,
-            },
+            WlArgument { u: shape },
         ];
-        // SAFETY: `wp_cursor_shape_device_v1.set_shape(serial, default)` memulihkan kursor sistem bawaan.
+        // SAFETY: `wp_cursor_shape_device_v1.set_shape(serial, shape)` memulihkan kursor sistem aktif.
         unsafe {
             let _ = (globals.proxy_marshal_array_flags)(
                 globals.cursor_shape_device,
@@ -1386,6 +1811,9 @@ unsafe extern "C" fn on_registry_global(
                 globals.output = output;
             }
         }
+        b"wl_shm" if globals.shm.is_null() && !globals.shm_iface.is_null() => {
+            globals.shm = bind_global(globals.shm_iface, version.min(2));
+        }
         b"zwp_relative_pointer_manager_v1" if globals.relative_pointer_manager.is_null() => {
             globals.relative_pointer_manager = bind_global(globals.rel_ptr_mgr_iface, 1);
         }
@@ -1814,6 +2242,9 @@ impl WaylandConnection {
             pointer_iface: lib.pointer_iface,
             keyboard_iface: lib.keyboard_iface,
             output_iface: lib.output_iface,
+            shm_iface: lib.shm_iface,
+            shm_pool_iface: lib.shm_pool_iface,
+            buffer_iface: lib.buffer_iface,
             data_device_mgr_iface: lib.data_device_mgr_iface,
             data_device_iface: lib.data_device_iface,
             xdg_wm_base_iface: lib.xdg.wm_base,
@@ -1824,11 +2255,17 @@ impl WaylandConnection {
             cursor_shape_mgr_iface: lib.cursor_shape.manager,
             cursor_shape_dev_iface: lib.cursor_shape.device,
             compositor: core::ptr::null_mut(),
+            shm: core::ptr::null_mut(),
             wm_base: core::ptr::null_mut(),
             seat: core::ptr::null_mut(),
             pointer: core::ptr::null_mut(),
             keyboard: core::ptr::null_mut(),
             output: core::ptr::null_mut(),
+            cursor_surface: core::ptr::null_mut(),
+            cursor_viewport: core::ptr::null_mut(),
+            cursor_cache: CursorLruTable::new(CURSOR_CACHE_CAPACITY),
+            active_custom_cursor: None,
+            active_cursor_shape: WP_CURSOR_SHAPE_DEFAULT,
             data_device_manager: core::ptr::null_mut(),
             data_device: core::ptr::null_mut(),
             pending_offers: Vec::new(),
@@ -2623,6 +3060,197 @@ impl WaylandConnection {
         )
     }
 
+    /// set_custom_cursor_argb8888 - Mengunggah/menggunakan kembali kursor premultiplied `ARGB8888` di `wl_shm` LRU cache.
+    pub fn set_custom_cursor_argb8888(
+        &mut self,
+        hash: u64,
+        width: u32,
+        height: u32,
+        hotspot_x: u32,
+        hotspot_y: u32,
+        pixels_argb8888: &[u8],
+        active_scale_120: u32,
+    ) {
+        if self.globals.shm.is_null()
+            || self.globals.shm_pool_iface.is_null()
+            || self.globals.buffer_iface.is_null()
+            || width == 0
+            || height == 0
+        {
+            return;
+        }
+        let Ok(expected) = usize::try_from(width)
+            .ok()
+            .and_then(|w| usize::try_from(height).ok().and_then(|h| w.checked_mul(h)))
+            .and_then(|px| px.checked_mul(4))
+            .ok_or(())
+        else {
+            return;
+        };
+        if pixels_argb8888.len() != expected {
+            return;
+        }
+        ensure_cursor_surface_with_iface(&mut self.globals, self.lib.surface_iface);
+        if self.globals.cursor_viewport.is_null()
+            && !self.globals.cursor_surface.is_null()
+            && !self.globals.viewporter.is_null()
+            && !self.lib.scaling.viewport.is_null()
+        {
+            let mut vp_args = [
+                WlArgument {
+                    o: core::ptr::null_mut(),
+                },
+                WlArgument {
+                    o: self.globals.cursor_surface,
+                },
+            ];
+            // SAFETY: `wp_viewporter.get_viewport` opcode 1 signature `"no"`.
+            let vp = unsafe {
+                (self.lib.proxy_marshal_array_flags)(
+                    self.globals.viewporter,
+                    WP_VIEWPORTER_GET_VIEWPORT,
+                    self.lib.scaling.viewport,
+                    1,
+                    0,
+                    vp_args.as_mut_ptr(),
+                )
+            };
+            if !vp.is_null() {
+                self.globals.cursor_viewport = vp;
+            }
+        }
+        let buffer = if let Some(hit) = self.globals.cursor_cache.get_hit_mut(hash, width, height) {
+            hit.in_use.store(true, Ordering::Release);
+            hit.buffer
+        } else {
+            let Some(backing) = CursorShmBacking::create(pixels_argb8888) else {
+                return;
+            };
+            let size_i32 = i32::try_from(expected).unwrap_or(0);
+            let stride_i32 = i32::try_from(width.saturating_mul(4)).unwrap_or(0);
+            let mut pool_args = [
+                WlArgument {
+                    o: core::ptr::null_mut(),
+                },
+                WlArgument {
+                    h: backing.fd.as_raw(),
+                },
+                WlArgument { i: size_i32 },
+            ];
+            // SAFETY: `wl_shm.create_pool` opcode 0 signature `"nhi"`.
+            let pool = unsafe {
+                (self.lib.proxy_marshal_array_flags)(
+                    self.globals.shm,
+                    WL_SHM_CREATE_POOL,
+                    self.globals.shm_pool_iface,
+                    1,
+                    0,
+                    pool_args.as_mut_ptr(),
+                )
+            };
+            if pool.is_null() {
+                return;
+            }
+            let mut buf_args = [
+                WlArgument {
+                    o: core::ptr::null_mut(),
+                },
+                WlArgument { i: 0 },
+                WlArgument {
+                    i: i32::try_from(width).unwrap_or(1),
+                },
+                WlArgument {
+                    i: i32::try_from(height).unwrap_or(1),
+                },
+                WlArgument { i: stride_i32 },
+                WlArgument {
+                    u: WL_SHM_FORMAT_ARGB8888,
+                },
+            ];
+            // SAFETY: `wl_shm_pool.create_buffer` opcode 0 signature `"niiiiu"`.
+            let buf = unsafe {
+                (self.lib.proxy_marshal_array_flags)(
+                    pool,
+                    WL_SHM_POOL_CREATE_BUFFER,
+                    self.globals.buffer_iface,
+                    1,
+                    0,
+                    buf_args.as_mut_ptr(),
+                )
+            };
+            if buf.is_null() {
+                // SAFETY: Menghancurkan pool bila pembuatan buffer gagal.
+                unsafe {
+                    let _ = (self.lib.proxy_marshal_array_flags)(
+                        pool,
+                        WL_SHM_POOL_DESTROY,
+                        core::ptr::null(),
+                        1,
+                        WL_MARSHAL_FLAG_DESTROY,
+                        core::ptr::null_mut(),
+                    );
+                }
+                return;
+            }
+            let mut in_use = Box::new(AtomicBool::new(true));
+            let in_use_ptr = core::ptr::from_mut(in_use.as_mut()).cast::<c_void>();
+            // SAFETY: `CURSOR_BUFFER_LISTENER` hidup `'static`; `in_use` baru di-drop setelah `wl_buffer.destroy`.
+            let _ = unsafe {
+                (self.lib.proxy_add_listener)(
+                    buf,
+                    core::ptr::from_ref(&CURSOR_BUFFER_LISTENER).cast(),
+                    in_use_ptr,
+                )
+            };
+            let entry = CursorShmEntry {
+                _backing: backing,
+                pool,
+                buffer: buf,
+                in_use,
+            };
+            let evicted = self
+                .globals
+                .cursor_cache
+                .insert(hash, width, height, entry, |e| e.in_use.load(Ordering::Acquire));
+            if let Some(old) = evicted {
+                destroy_cursor_shm_entry(&self.globals, old);
+            }
+            buf
+        };
+        self.globals.active_custom_cursor = Some(ActiveCustomCursorState {
+            buffer,
+            phys_w: width,
+            phys_h: height,
+            hotspot_x,
+            hotspot_y,
+            scale_120: active_scale_120,
+        });
+        apply_wayland_cursor_visibility(&self.globals);
+        if !self.display.is_null() {
+            // SAFETY: `self.display` valid selama `WaylandConnection` hidup.
+            unsafe {
+                let _ = (self.lib.display_flush)(self.display);
+            }
+        }
+    }
+
+    /// set_system_cursor_shape - Mengaktifkan kursor sistem standar melalui `wp_cursor_shape_device_v1`.
+    pub fn set_system_cursor_shape(&mut self, shape: u32) {
+        self.globals.active_custom_cursor = None;
+        self.globals.active_cursor_shape = if shape == 0 {
+            WP_CURSOR_SHAPE_DEFAULT
+        } else {
+            shape
+        };
+        apply_wayland_cursor_visibility(&self.globals);
+        if !self.display.is_null() {
+            // SAFETY: `self.display` valid selama `WaylandConnection` hidup.
+            unsafe {
+                let _ = (self.lib.display_flush)(self.display);
+            }
+        }
+    }
+
     /// set_cursor_hidden - Menyembunyikan atau memulihkan kursor sistem Wayland pada jendela aktif.
     pub fn set_cursor_hidden(&mut self, hidden: bool) {
         self.globals.cursor_hidden = hidden;
@@ -2806,8 +3434,51 @@ impl WaylandConnection {
 impl Drop for WaylandConnection {
     fn drop(&mut self) {
         self.unlock_pointer();
+        let cached = self.globals.cursor_cache.drain_all();
+        for entry in cached {
+            destroy_cursor_shm_entry(&self.globals, entry);
+        }
         // SAFETY: Menutup seluruh proxy global lalu memutus `wl_display` tepat sekali saat `Drop`.
         unsafe {
+            if !self.globals.cursor_viewport.is_null() {
+                let _ = (self.lib.proxy_marshal_array_flags)(
+                    self.globals.cursor_viewport,
+                    WP_VIEWPORT_DESTROY,
+                    core::ptr::null(),
+                    1,
+                    WL_MARSHAL_FLAG_DESTROY,
+                    core::ptr::null_mut(),
+                );
+                self.globals.cursor_viewport = core::ptr::null_mut();
+            }
+            if !self.globals.cursor_surface.is_null() {
+                let ver = (self.lib.proxy_get_version)(self.globals.cursor_surface);
+                let _ = (self.lib.proxy_marshal_array_flags)(
+                    self.globals.cursor_surface,
+                    WL_SURFACE_DESTROY,
+                    core::ptr::null(),
+                    ver,
+                    WL_MARSHAL_FLAG_DESTROY,
+                    core::ptr::null_mut(),
+                );
+                self.globals.cursor_surface = core::ptr::null_mut();
+            }
+            if !self.globals.shm.is_null() {
+                let ver = (self.lib.proxy_get_version)(self.globals.shm);
+                if ver >= 2 {
+                    let _ = (self.lib.proxy_marshal_array_flags)(
+                        self.globals.shm,
+                        WL_SHM_RELEASE,
+                        core::ptr::null(),
+                        ver,
+                        WL_MARSHAL_FLAG_DESTROY,
+                        core::ptr::null_mut(),
+                    );
+                } else {
+                    (self.lib.proxy_destroy)(self.globals.shm);
+                }
+                self.globals.shm = core::ptr::null_mut();
+            }
             if !self.globals.selection_offer.is_null() {
                 destroy_data_offer(&self.globals, self.globals.selection_offer);
                 self.globals.selection_offer = core::ptr::null_mut();
@@ -3230,6 +3901,9 @@ mod tests {
             pointer_iface: lib.pointer_iface,
             keyboard_iface: lib.keyboard_iface,
             output_iface: lib.output_iface,
+            shm_iface: lib.shm_iface,
+            shm_pool_iface: lib.shm_pool_iface,
+            buffer_iface: lib.buffer_iface,
             data_device_mgr_iface: lib.data_device_mgr_iface,
             data_device_iface: lib.data_device_iface,
             xdg_wm_base_iface: lib.xdg.wm_base,
@@ -3240,11 +3914,17 @@ mod tests {
             cursor_shape_mgr_iface: lib.cursor_shape.manager,
             cursor_shape_dev_iface: lib.cursor_shape.device,
             compositor: core::ptr::null_mut(),
+            shm: core::ptr::null_mut(),
             wm_base: core::ptr::null_mut(),
             seat: core::ptr::null_mut(),
             pointer: core::ptr::null_mut(),
             keyboard: core::ptr::null_mut(),
             output: core::ptr::null_mut(),
+            cursor_surface: core::ptr::null_mut(),
+            cursor_viewport: core::ptr::null_mut(),
+            cursor_cache: CursorLruTable::new(CURSOR_CACHE_CAPACITY),
+            active_custom_cursor: None,
+            active_cursor_shape: WP_CURSOR_SHAPE_DEFAULT,
             data_device_manager: core::ptr::null_mut(),
             data_device: core::ptr::null_mut(),
             pending_offers: Vec::new(),
@@ -3486,5 +4166,59 @@ mod tests {
                 (locked_ptr, ZWP_LOCKED_PTR_DESTROY, WL_MARSHAL_FLAG_DESTROY),
             ]
         );
+    }
+
+    #[test]
+    fn wayland_client_cursor_lru_hit_and_eviction_prefers_released_slots() {
+        struct DummyEntry {
+            id: u64,
+            in_use: bool,
+        }
+        let mut cache = CursorLruTable::new(CURSOR_CACHE_CAPACITY);
+        for i in 0..16u64 {
+            let evicted = cache.insert(i, 32, 32, DummyEntry { id: i, in_use: i == 0 }, |e| e.in_use);
+            assert!(evicted.is_none());
+        }
+        // Hit pada id=2 memindahkan MRU tanpa eviksi.
+        assert_eq!(cache.get_hit_mut(2, 32, 32).map(|e| e.id), Some(2));
+        // Saat slot #17 masuk, #0 masih `in_use = true`, maka #1 harus dieviksi.
+        let evicted = cache.insert(
+            99,
+            32,
+            32,
+            DummyEntry { id: 99, in_use: false },
+            |e| e.in_use,
+        );
+        assert_eq!(evicted.map(|e| e.id), Some(1));
+        assert!(cache.get_hit_mut(0, 32, 32).is_some());
+        assert!(cache.get_hit_mut(1, 32, 32).is_none());
+        assert_eq!(cache.drain_all().len(), 16);
+    }
+
+    #[test]
+    fn wayland_client_cursor_commit_plan_handles_viewporter_and_fallback() {
+        let vp = plan_cursor_commit(32, 32, 4, 8, 150, true);
+        assert!(vp.use_viewporter);
+        assert_eq!((vp.logical_w, vp.logical_h, vp.hotspot_x, vp.hotspot_y), (26, 26, 3, 6));
+
+        let no_vp = plan_cursor_commit(32, 32, 4, 8, 150, false);
+        assert!(!no_vp.use_viewporter);
+        assert_eq!((no_vp.logical_w, no_vp.logical_h, no_vp.hotspot_x, no_vp.hotspot_y), (32, 32, 4, 8));
+        assert_eq!(no_vp.buffer_scale, 1);
+    }
+
+    #[test]
+    fn wayland_client_shm_cursor_pool_round_trip_no_fd_leak() {
+        let pixels = [0x12u8, 0x34, 0x56, 0xFF, 0xAA, 0xBB, 0xCC, 0xFF];
+        let Some(backing) = CursorShmBacking::create(&pixels) else {
+            panic!("CursorShmBacking::create failed");
+        };
+        assert_eq!(backing.mmap_len.get(), pixels.len());
+        // SAFETY: `backing.mmap_ptr` valid sepanjang `backing.mmap_len`.
+        let slice = unsafe {
+            core::slice::from_raw_parts(backing.mmap_ptr.as_ptr(), backing.mmap_len.get())
+        };
+        assert_eq!(slice, &pixels);
+        drop(backing);
     }
 }

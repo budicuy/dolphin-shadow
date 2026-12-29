@@ -355,6 +355,56 @@ struct Win32Timer {
 }
 
 const DEFAULT_CURSOR_HANDLE: u64 = 0x0001_0001;
+const CUSTOM_CURSOR_HANDLE_BASE: u64 = 0x0001_0100;
+
+enum CursorRecord {
+    System(u32),
+    Custom(windows_runtime::cursor_bitmap::ConvertedCursor),
+}
+
+fn system_cursor_table() -> &'static [(u64, u32)] {
+    use crate::wayland_protocol::{
+        WP_CURSOR_SHAPE_ALL_SCROLL, WP_CURSOR_SHAPE_CROSSHAIR, WP_CURSOR_SHAPE_DEFAULT,
+        WP_CURSOR_SHAPE_EW_RESIZE, WP_CURSOR_SHAPE_HELP, WP_CURSOR_SHAPE_NESW_RESIZE,
+        WP_CURSOR_SHAPE_NOT_ALLOWED, WP_CURSOR_SHAPE_NS_RESIZE, WP_CURSOR_SHAPE_NWSE_RESIZE,
+        WP_CURSOR_SHAPE_POINTER, WP_CURSOR_SHAPE_PROGRESS, WP_CURSOR_SHAPE_TEXT,
+        WP_CURSOR_SHAPE_WAIT,
+    };
+    &[
+        (32512, WP_CURSOR_SHAPE_DEFAULT),      // IDC_ARROW
+        (32513, WP_CURSOR_SHAPE_TEXT),         // IDC_IBEAM
+        (32514, WP_CURSOR_SHAPE_WAIT),         // IDC_WAIT
+        (32515, WP_CURSOR_SHAPE_CROSSHAIR),    // IDC_CROSS
+        (32642, WP_CURSOR_SHAPE_NWSE_RESIZE),  // IDC_SIZENWSE
+        (32643, WP_CURSOR_SHAPE_NESW_RESIZE),  // IDC_SIZENESW
+        (32644, WP_CURSOR_SHAPE_EW_RESIZE),    // IDC_SIZEWE
+        (32645, WP_CURSOR_SHAPE_NS_RESIZE),    // IDC_SIZENS
+        (32646, WP_CURSOR_SHAPE_ALL_SCROLL),   // IDC_SIZEALL
+        (32648, WP_CURSOR_SHAPE_NOT_ALLOWED),  // IDC_NO
+        (32649, WP_CURSOR_SHAPE_POINTER),      // IDC_HAND
+        (32650, WP_CURSOR_SHAPE_PROGRESS),     // IDC_APPSTARTING
+        (32651, WP_CURSOR_SHAPE_HELP),         // IDC_HELP
+    ]
+}
+
+fn lookup_system_cursor(cursor_id: u64) -> Option<(u64, u32)> {
+    system_cursor_table()
+        .iter()
+        .enumerate()
+        .find_map(|(idx, &(idc, shape))| {
+            if idc == cursor_id {
+                Some((DEFAULT_CURSOR_HANDLE.saturating_add(idx as u64), shape))
+            } else {
+                None
+            }
+        })
+}
+
+fn system_shape_for_handle(handle: u64) -> Option<u32> {
+    let idx = handle.checked_sub(DEFAULT_CURSOR_HANDLE)?;
+    let (_, shape) = system_cursor_table().get(usize::try_from(idx).ok()?)?;
+    Some(*shape)
+}
 const WM_MBUTTONDOWN: u32 = 0x0207;
 const WM_MBUTTONUP: u32 = 0x0208;
 const WM_XBUTTONDOWN: u32 = 0x020B;
@@ -389,6 +439,7 @@ struct User32State {
     has_cursor_pos: bool,
     locked_hwnd: u64,
     next_cursor_handle: u64,
+    custom_cursors: std::collections::HashMap<u64, CursorRecord>,
     cursor_pos: PointLayout,
     last_msg_pos: PointLayout,
     last_msg_time: u32,
@@ -417,7 +468,8 @@ impl User32State {
             hub: InputHub::new(),
             has_cursor_pos: false,
             locked_hwnd: 0,
-            next_cursor_handle: DEFAULT_CURSOR_HANDLE + 1,
+            next_cursor_handle: CUSTOM_CURSOR_HANDLE_BASE,
+            custom_cursors: std::collections::HashMap::new(),
             cursor_pos: PointLayout::default(),
             last_msg_pos: PointLayout::default(),
             last_msg_time: 0,
@@ -2309,11 +2361,50 @@ fn should_hide_wayland_cursor(state: &User32State) -> bool {
     state.hub.pointer_fsm.should_hide_os_cursor()
 }
 
-fn sync_wayland_cursor_visibility(state: &mut User32State) {
+fn sync_active_cursor_to_wayland(state: &mut User32State) {
+    let hcur = state.hub.pointer_fsm.current_cursor();
     let hide = should_hide_wayland_cursor(state);
+    let scale_120 = primary_window_scale_120(state);
     if let Some(conn) = state.wayland.as_mut() {
+        if !hide {
+            match state.custom_cursors.get(&hcur) {
+                Some(CursorRecord::Custom(cur)) => {
+                    conn.set_custom_cursor_argb8888(
+                        cur.hash_fnv1a,
+                        cur.width,
+                        cur.height,
+                        cur.hotspot_x,
+                        cur.hotspot_y,
+                        &cur.pixels_argb8888,
+                        scale_120,
+                    );
+                }
+                Some(CursorRecord::System(shape)) => {
+                    conn.set_system_cursor_shape(*shape);
+                }
+                None => {
+                    let shape = system_shape_for_handle(hcur)
+                        .unwrap_or(crate::wayland_protocol::WP_CURSOR_SHAPE_DEFAULT);
+                    conn.set_system_cursor_shape(shape);
+                }
+            }
+        }
         conn.set_cursor_hidden(hide);
     }
+}
+
+fn primary_window_scale_120(state: &User32State) -> u32 {
+    let hwnd = pick_primary_hwnd(state);
+    if let Some(nid) = lookup_native_window_id(&state.registry, hwnd)
+        && let Some((_, wl_win)) = state.windows.iter().find(|(id, _)| *id == nid)
+    {
+        return wl_win.scale_120().raw().max(1);
+    }
+    120
+}
+
+fn sync_wayland_cursor_visibility(state: &mut User32State) {
+    sync_active_cursor_to_wayland(state);
 }
 
 fn sync_pointer_constraint_to_wayland(state: &mut User32State, hwnd: u64) {
@@ -3693,11 +3784,130 @@ extern "win64" fn user32_get_cursor() -> u64 {
         .current_cursor()
 }
 
-extern "win64" fn user32_create_icon_indirect(_icon_info: *const u8) -> u64 {
+extern "win64" fn user32_create_icon_indirect(icon_info: *const u8) -> u64 {
+    use windows_runtime::cursor_bitmap::{IconInfoLayout, RawBitmapView, convert_icon_to_argb8888};
+
+    if icon_info.is_null() {
+        return 0;
+    }
+    // SAFETY: Pemanggil Win64 menjamin `ICONINFO` 32 byte readable bila non-null.
+    let info = unsafe { icon_info.cast::<IconInfoLayout>().read_unaligned() };
+    if info.hbm_color == 0 && info.hbm_mask == 0 {
+        return 0;
+    }
+    // Snapshot bitmap di luar `USER32_STATE` lock (mematuhi urutan lock §5.1).
+    let color_snap = if info.hbm_color != 0 {
+        crate::gdi_bitmap::snapshot_bitmap(info.hbm_color)
+    } else {
+        None
+    };
+    let mask_snap = if info.hbm_mask != 0 {
+        crate::gdi_bitmap::snapshot_bitmap(info.hbm_mask)
+    } else {
+        None
+    };
+    if info.hbm_color != 0 && color_snap.is_none() {
+        return 0;
+    }
+    if info.hbm_mask != 0 && mask_snap.is_none() {
+        return 0;
+    }
+    let color_view = color_snap.as_ref().map(|s| RawBitmapView {
+        width: s.width,
+        height: s.height,
+        bit_count: s.bit_count,
+        stride_bytes: s.stride_bytes,
+        pixels: &s.pixels,
+    });
+    let mask_view = mask_snap.as_ref().map(|s| RawBitmapView {
+        width: s.width,
+        height: s.height,
+        bit_count: s.bit_count,
+        stride_bytes: s.stride_bytes,
+        pixels: &s.pixels,
+    });
+    let Some(converted) = convert_icon_to_argb8888(info.x_hotspot, info.y_hotspot, color_view, mask_view)
+    else {
+        return 0;
+    };
     let mut guard = state_lock().lock().unwrap_or_else(|e| e.into_inner());
     let handle = guard.next_cursor_handle;
     guard.next_cursor_handle = guard.next_cursor_handle.saturating_add(1);
+    guard
+        .custom_cursors
+        .insert(handle, CursorRecord::Custom(converted));
     handle
+}
+
+/// user32_get_icon_info - Implementasi ABI `user32!GetIconInfo` atas `CursorStore` snapshot.
+///
+/// # Parameters
+/// - `hicon`: Handle kursor/ikon.
+/// - `piconinfo`: Buffer tujuan `ICONINFO` 32 byte.
+///
+/// # Returns
+/// `1` jika handle dikenal dan `ICONINFO` terisi, `0` jika null atau tak dikenal.
+///
+/// # Context
+/// Dipanggil dari `user32_wave5b::resolve_user32_wave5b_symbol`.
+pub(crate) extern "win64" fn user32_get_icon_info(hicon: u64, piconinfo: *mut u8) -> i32 {
+    use windows_runtime::cursor_bitmap::IconInfoLayout;
+
+    if hicon == 0 || piconinfo.is_null() {
+        return 0;
+    }
+    let guard = state_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let info = if let Some(rec) = guard.custom_cursors.get(&hicon) {
+        match rec {
+            CursorRecord::Custom(cur) => IconInfoLayout {
+                f_icon: 0,
+                x_hotspot: cur.hotspot_x,
+                y_hotspot: cur.hotspot_y,
+                pad0: 0,
+                hbm_mask: 0,
+                hbm_color: 0,
+            },
+            CursorRecord::System(_) => IconInfoLayout {
+                f_icon: 0,
+                x_hotspot: 0,
+                y_hotspot: 0,
+                pad0: 0,
+                hbm_mask: 0,
+                hbm_color: 0,
+            },
+        }
+    } else if system_shape_for_handle(hicon).is_some() {
+        IconInfoLayout {
+            f_icon: 0,
+            x_hotspot: 0,
+            y_hotspot: 0,
+            pad0: 0,
+            hbm_mask: 0,
+            hbm_color: 0,
+        }
+    } else {
+        return 0;
+    };
+    drop(guard);
+    // SAFETY: Pemanggil Win64 menjamin `piconinfo` writable minimal 32 byte.
+    unsafe { piconinfo.cast::<IconInfoLayout>().write_unaligned(info) };
+    1
+}
+
+extern "win64" fn user32_destroy_icon(hicon: u64) -> i32 {
+    if hicon == 0 {
+        return 0;
+    }
+    if system_shape_for_handle(hicon).is_some() {
+        return 1;
+    }
+    let mut guard = state_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let removed = guard.custom_cursors.remove(&hicon).is_some();
+    if removed && guard.hub.pointer_fsm.current_cursor() == hicon {
+        let _ = guard.hub.pointer_fsm.set_cursor(DEFAULT_CURSOR_HANDLE);
+        sync_wayland_cursor_visibility(&mut guard);
+    }
+    i32::from(removed)
 }
 extern "win64" fn user32_get_raw_input_device_list(
     list: *mut u8,
@@ -4218,8 +4428,17 @@ extern "win64" fn user32_invalidate_rect(_hwnd: u64, _rect: *const RectLayout, _
     1
 }
 
-extern "win64" fn user32_load_cursor_w(_instance: u64, _cursor_name: u64) -> u64 {
-    0x0001_0001
+extern "win64" fn user32_load_cursor_w(_instance: u64, cursor_name: u64) -> u64 {
+    if let Some((handle, shape)) = lookup_system_cursor(cursor_name) {
+        let mut guard = state_lock().lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .custom_cursors
+            .entry(handle)
+            .or_insert(CursorRecord::System(shape));
+        handle
+    } else {
+        DEFAULT_CURSOR_HANDLE
+    }
 }
 
 fn poll_wait_handles_nonblocking(count: u32, handles: *const u64) -> Option<u32> {
@@ -4390,8 +4609,8 @@ fn resolve_user32_wave3b(name: &str) -> Option<usize> {
         "WindowFromDC" => (user32_window_from_dc as *const ()).addr(),
         "KillTimer" => (user32_kill_timer as *const ()).addr(),
         "SetTimer" => (user32_set_timer as *const ()).addr(),
-        "AllowSetForegroundWindow" | "DestroyCursor" | "DestroyIcon"
-        | "SetWindowTextW" | "TrackMouseEvent" => {
+        "DestroyCursor" | "DestroyIcon" => (user32_destroy_icon as *const ()).addr(),
+        "AllowSetForegroundWindow" | "SetWindowTextW" | "TrackMouseEvent" => {
             (user32_ret_one as *const ()).addr()
         }
         "SystemParametersInfoW" => (user32_system_parameters_info_w as *const ()).addr(),
@@ -6501,9 +6720,21 @@ mod tests {
         assert_eq!(user32_set_cursor(DEFAULT_CURSOR_HANDLE), 0);
         assert_eq!(user32_get_cursor(), DEFAULT_CURSOR_HANDLE);
 
-        // CreateIconIndirect mengembalikan handle sintetis non-nol agar Cursor.SetCursor tidak menyembunyikan kursor menu.
-        let icon = user32_create_icon_indirect(core::ptr::null());
+        // CreateIconIndirect dengan ICONINFO valid mengembalikan handle non-nol dan tetap valid setelah DeleteObject.
+        let px_2x2 = [255u8; 2 * 2 * 4];
+        let hbm = crate::gdi_bitmap::create_bitmap(2, -2, 1, 32, px_2x2.as_ptr());
+        let icon_info = windows_runtime::cursor_bitmap::IconInfoLayout {
+            f_icon: 0,
+            x_hotspot: 0,
+            y_hotspot: 0,
+            pad0: 0,
+            hbm_mask: 0,
+            hbm_color: hbm,
+        };
+        let icon = user32_create_icon_indirect(core::ptr::from_ref(&icon_info).cast::<u8>());
         assert_ne!(icon, 0);
+        let _ = crate::gdi_bitmap::delete_object(hbm);
+        assert_eq!(user32_destroy_icon(icon), 1);
 
         // Akumulasi fraksi RelativeMotion meneruskan gerak halus tanpa dibulatkan habis ke 0.
         st.hub.mouse_reg.apply_flags(0);
@@ -7047,5 +7278,110 @@ mod tests {
             cancelled: true,
         });
         assert_eq!(rc_cancel, 0);
+    }
+
+    #[test]
+    fn user32_create_icon_indirect_survives_immediate_delete_object() {
+        use windows_runtime::cursor_bitmap::{BitmapInfoHeaderLayout, IconInfoLayout};
+
+        let bmi = BitmapInfoHeaderLayout {
+            bi_size: 40,
+            bi_width: 4,
+            bi_height: -4,
+            bi_planes: 1,
+            bi_bit_count: 32,
+            ..BitmapInfoHeaderLayout::default()
+        };
+        let mut bits: *mut u8 = core::ptr::null_mut();
+        let hbm_color = crate::gdi_bitmap::create_dib_section(
+            0,
+            core::ptr::from_ref(&bmi).cast::<u8>(),
+            0,
+            &mut bits,
+            0,
+            0,
+        );
+        assert_ne!(hbm_color, 0);
+        assert!(!bits.is_null());
+        for px in 0..16usize {
+            let red = [0u8, 0, 255, 255];
+            // SAFETY: `bits` dialokasikan `create_dib_section` sebesar 4×4×4 = 64 byte.
+            unsafe {
+                core::ptr::copy_nonoverlapping(red.as_ptr(), bits.add(px * 4), 4);
+            }
+        }
+        let icon_info = IconInfoLayout {
+            f_icon: 0,
+            x_hotspot: 2,
+            y_hotspot: 3,
+            pad0: 0,
+            hbm_mask: 0,
+            hbm_color,
+        };
+        let hcur = user32_create_icon_indirect(core::ptr::from_ref(&icon_info).cast::<u8>());
+        assert_ne!(hcur, 0);
+
+        // Hapus hbmColor segera setelah CreateIconIndirect: snapshot di CursorStore wajib tetap hidup.
+        assert_eq!(crate::gdi_bitmap::delete_object(hbm_color), Some(1));
+
+        let mut out_info = IconInfoLayout::default();
+        assert_eq!(
+            user32_get_icon_info(hcur, core::ptr::from_mut(&mut out_info).cast::<u8>()),
+            1
+        );
+        assert_eq!(out_info.x_hotspot, 2);
+        assert_eq!(out_info.y_hotspot, 3);
+
+        let _ = user32_set_cursor(hcur);
+        assert_eq!(user32_get_cursor(), hcur);
+        assert_eq!(user32_destroy_icon(hcur), 1);
+        assert_eq!(user32_get_cursor(), DEFAULT_CURSOR_HANDLE);
+        assert_eq!(
+            user32_get_icon_info(hcur, core::ptr::from_mut(&mut out_info).cast::<u8>()),
+            0
+        );
+    }
+
+    #[test]
+    fn user32_load_cursor_maps_standard_idc_shapes_and_resolves_get_icon_info() {
+        use crate::wayland_protocol::{
+            WP_CURSOR_SHAPE_CROSSHAIR, WP_CURSOR_SHAPE_DEFAULT, WP_CURSOR_SHAPE_POINTER,
+            WP_CURSOR_SHAPE_TEXT, WP_CURSOR_SHAPE_WAIT,
+        };
+        let cases = [
+            (32512u64, WP_CURSOR_SHAPE_DEFAULT),
+            (32513, WP_CURSOR_SHAPE_TEXT),
+            (32514, WP_CURSOR_SHAPE_WAIT),
+            (32515, WP_CURSOR_SHAPE_CROSSHAIR),
+            (32649, WP_CURSOR_SHAPE_POINTER),
+        ];
+        for (idc, expected_shape) in cases {
+            let h = user32_load_cursor_w(0, idc);
+            assert_ne!(h, 0);
+            assert_eq!(system_shape_for_handle(h), Some(expected_shape));
+        }
+        assert_eq!(
+            resolve_user32_symbol(SymbolLookup::Name("GetIconInfo")).map(|va| va.as_u64()),
+            Some((user32_get_icon_info as *const ()).addr() as u64)
+        );
+    }
+
+    #[test]
+    fn user32_create_icon_indirect_rejects_null_and_invalid_bitmaps() {
+        use windows_runtime::cursor_bitmap::IconInfoLayout;
+
+        assert_eq!(user32_create_icon_indirect(core::ptr::null()), 0);
+        let invalid = IconInfoLayout {
+            f_icon: 0,
+            x_hotspot: 0,
+            y_hotspot: 0,
+            pad0: 0,
+            hbm_mask: 0xDEAD_BEEF,
+            hbm_color: 0,
+        };
+        assert_eq!(
+            user32_create_icon_indirect(core::ptr::from_ref(&invalid).cast::<u8>()),
+            0
+        );
     }
 }

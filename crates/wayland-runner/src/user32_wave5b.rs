@@ -400,7 +400,6 @@ define_traced_stub!(u32_5b_stub_048, "user32.dll", "GetCursorInfo", StubReturnKi
 define_traced_stub!(u32_5b_stub_049, "user32.dll", "GetDlgItem", StubReturnKind::Zero);
 define_traced_stub!(u32_5b_stub_050, "user32.dll", "GetDlgItemTextW", StubReturnKind::Zero);
 define_traced_stub!(u32_5b_stub_051, "user32.dll", "GetGuiResources", StubReturnKind::Zero);
-define_traced_stub!(u32_5b_stub_052, "user32.dll", "GetIconInfo", StubReturnKind::Zero);
 define_traced_stub!(u32_5b_stub_054, "user32.dll", "GetKeyboardLayoutList", StubReturnKind::Zero);
 define_traced_stub!(u32_5b_stub_056, "user32.dll", "GetLayeredWindowAttributes", StubReturnKind::Zero);
 define_traced_stub!(u32_5b_stub_057, "user32.dll", "GetMenuInfo", StubReturnKind::Zero);
@@ -521,7 +520,7 @@ pub fn resolve_user32_wave5b_symbol(name: &str) -> Option<usize> {
         "GetDlgItem" => (u32_5b_stub_049 as *const ()).addr(),
         "GetDlgItemTextW" => (u32_5b_stub_050 as *const ()).addr(),
         "GetGuiResources" => (u32_5b_stub_051 as *const ()).addr(),
-        "GetIconInfo" => (u32_5b_stub_052 as *const ()).addr(),
+        "GetIconInfo" => (crate::user32_api::user32_get_icon_info as *const ()).addr(),
         "GetKeyboardLayout" => (u32_get_keyboard_layout as *const ()).addr(),
         "GetKeyboardLayoutList" => (u32_5b_stub_054 as *const ()).addr(),
         "GetKeyboardState" => (u32_get_keyboard_state as *const ()).addr(),

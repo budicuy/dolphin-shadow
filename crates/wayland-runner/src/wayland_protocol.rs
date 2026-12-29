@@ -30,8 +30,26 @@ pub const WL_SEAT_CAPABILITY_POINTER: u32 = 1;
 pub const WL_SEAT_CAPABILITY_KEYBOARD: u32 = 2;
 /// Opcode `wl_surface.destroy`.
 pub const WL_SURFACE_DESTROY: u32 = 0;
+/// Opcode `wl_surface.attach` (since v1).
+pub const WL_SURFACE_ATTACH: u32 = 1;
+/// Opcode `wl_surface.damage` (since v1).
+pub const WL_SURFACE_DAMAGE: u32 = 2;
 /// Opcode `wl_surface.commit`.
 pub const WL_SURFACE_COMMIT: u32 = 6;
+/// Opcode `wl_surface.set_buffer_scale` (since v3).
+pub const WL_SURFACE_SET_BUFFER_SCALE: u32 = 8;
+/// Opcode `wl_surface.damage_buffer` (since v4).
+pub const WL_SURFACE_DAMAGE_BUFFER: u32 = 9;
+/// Opcode `wl_shm.create_pool` (since v1).
+pub const WL_SHM_CREATE_POOL: u32 = 0;
+/// Opcode `wl_shm.release` (since v2).
+pub const WL_SHM_RELEASE: u32 = 1;
+/// Opcode `wl_shm_pool.create_buffer` (since v1).
+pub const WL_SHM_POOL_CREATE_BUFFER: u32 = 0;
+/// Opcode `wl_shm_pool.destroy` (since v1).
+pub const WL_SHM_POOL_DESTROY: u32 = 1;
+/// Opcode `wl_buffer.destroy` (since v1).
+pub const WL_BUFFER_DESTROY: u32 = 0;
 /// Opcode `wl_data_device_manager.get_data_device` (since v1).
 pub const WL_DATA_DEVICE_MGR_GET_DATA_DEVICE: u32 = 1;
 /// Opcode `wl_data_device.release` (since v2).
@@ -103,6 +121,30 @@ pub const WP_CURSOR_SHAPE_DEV_DESTROY: u32 = 0;
 pub const WP_CURSOR_SHAPE_DEV_SET_SHAPE: u32 = 1;
 /// Nilai enum `wp_cursor_shape_device_v1.shape.default`.
 pub const WP_CURSOR_SHAPE_DEFAULT: u32 = 1;
+/// Nilai enum `wp_cursor_shape_device_v1.shape.help`.
+pub const WP_CURSOR_SHAPE_HELP: u32 = 3;
+/// Nilai enum `wp_cursor_shape_device_v1.shape.pointer`.
+pub const WP_CURSOR_SHAPE_POINTER: u32 = 4;
+/// Nilai enum `wp_cursor_shape_device_v1.shape.progress`.
+pub const WP_CURSOR_SHAPE_PROGRESS: u32 = 5;
+/// Nilai enum `wp_cursor_shape_device_v1.shape.wait`.
+pub const WP_CURSOR_SHAPE_WAIT: u32 = 6;
+/// Nilai enum `wp_cursor_shape_device_v1.shape.crosshair`.
+pub const WP_CURSOR_SHAPE_CROSSHAIR: u32 = 8;
+/// Nilai enum `wp_cursor_shape_device_v1.shape.text`.
+pub const WP_CURSOR_SHAPE_TEXT: u32 = 9;
+/// Nilai enum `wp_cursor_shape_device_v1.shape.not_allowed`.
+pub const WP_CURSOR_SHAPE_NOT_ALLOWED: u32 = 15;
+/// Nilai enum `wp_cursor_shape_device_v1.shape.ew_resize`.
+pub const WP_CURSOR_SHAPE_EW_RESIZE: u32 = 26;
+/// Nilai enum `wp_cursor_shape_device_v1.shape.ns_resize`.
+pub const WP_CURSOR_SHAPE_NS_RESIZE: u32 = 27;
+/// Nilai enum `wp_cursor_shape_device_v1.shape.nesw_resize`.
+pub const WP_CURSOR_SHAPE_NESW_RESIZE: u32 = 28;
+/// Nilai enum `wp_cursor_shape_device_v1.shape.nwse_resize`.
+pub const WP_CURSOR_SHAPE_NWSE_RESIZE: u32 = 29;
+/// Nilai enum `wp_cursor_shape_device_v1.shape.all_scroll`.
+pub const WP_CURSOR_SHAPE_ALL_SCROLL: u32 = 32;
 
 /// Versi maksimum `xdg_shell` yang dicocokkan dengan XML terpasang.
 pub const XDG_SHELL_VERSION: u32 = 7;
@@ -301,6 +343,15 @@ pub struct WlKeyboardListener {
 }
 
 const _: () = assert!(core::mem::size_of::<WlKeyboardListener>() == 48);
+
+/// WlBufferListener - Callback event `wl_buffer` (1 event = 8 byte).
+#[repr(C)]
+pub struct WlBufferListener {
+    /// Event `[0] release ""` — buffer tidak lagi dibaca compositor.
+    pub release: unsafe extern "C" fn(*mut c_void, *mut c_void),
+}
+
+const _: () = assert!(core::mem::size_of::<WlBufferListener>() == 8);
 
 /// WlDataOfferListener - Callback event `wl_data_offer` (3 event = 24 byte, v1..=v3).
 #[repr(C)]
@@ -1245,5 +1296,32 @@ mod tests {
             let set_shape_sig = core::ffi::CStr::from_ptr((*(*cs.device).methods.add(1)).signature);
             assert_eq!(set_shape_sig.to_bytes(), b"uu");
         }
+    }
+
+    #[test]
+    fn wayland_protocol_shm_interfaces_and_cursor_shapes_match_xml() {
+        assert_eq!(WL_SHM_CREATE_POOL, 0);
+        assert_eq!(WL_SHM_RELEASE, 1);
+        assert_eq!(WL_SHM_POOL_CREATE_BUFFER, 0);
+        assert_eq!(WL_SHM_POOL_DESTROY, 1);
+        assert_eq!(WL_BUFFER_DESTROY, 0);
+        assert_eq!(WL_SURFACE_ATTACH, 1);
+        assert_eq!(WL_SURFACE_DAMAGE, 2);
+        assert_eq!(WL_SURFACE_SET_BUFFER_SCALE, 8);
+        assert_eq!(WL_SURFACE_DAMAGE_BUFFER, 9);
+        assert_eq!(core::mem::size_of::<WlBufferListener>(), 8);
+        assert_eq!(WP_CURSOR_SHAPE_DEFAULT, 1);
+        assert_eq!(WP_CURSOR_SHAPE_HELP, 3);
+        assert_eq!(WP_CURSOR_SHAPE_POINTER, 4);
+        assert_eq!(WP_CURSOR_SHAPE_PROGRESS, 5);
+        assert_eq!(WP_CURSOR_SHAPE_WAIT, 6);
+        assert_eq!(WP_CURSOR_SHAPE_CROSSHAIR, 8);
+        assert_eq!(WP_CURSOR_SHAPE_TEXT, 9);
+        assert_eq!(WP_CURSOR_SHAPE_NOT_ALLOWED, 15);
+        assert_eq!(WP_CURSOR_SHAPE_EW_RESIZE, 26);
+        assert_eq!(WP_CURSOR_SHAPE_NS_RESIZE, 27);
+        assert_eq!(WP_CURSOR_SHAPE_NESW_RESIZE, 28);
+        assert_eq!(WP_CURSOR_SHAPE_NWSE_RESIZE, 29);
+        assert_eq!(WP_CURSOR_SHAPE_ALL_SCROLL, 32);
     }
 }

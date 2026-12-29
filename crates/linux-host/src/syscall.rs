@@ -101,6 +101,8 @@ pub const PROT_WRITE: i32 = 0x2;
 /// Proteksi halaman: eksekusi (`PROT_EXEC`).
 pub const PROT_EXEC: i32 = 0x4;
 
+/// Flag `mmap`: pemetaan berbagi lintas proses/compositor (`MAP_SHARED`).
+pub const MAP_SHARED: i32 = 0x01;
 /// Flag `mmap`: pemetaan privat copy-on-write (`MAP_PRIVATE`).
 pub const MAP_PRIVATE: i32 = 0x02;
 /// Flag `mmap`: pemetaan anonim tidak berdasar berkas (`MAP_ANONYMOUS`).

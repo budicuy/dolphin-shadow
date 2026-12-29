@@ -21,7 +21,6 @@ const HEAP_ZERO_MEMORY: u32 = 0x0000_0008;
 ///
 /// # Context
 /// Dipakai oleh `CursorStore` pada `CreateIconIndirect` (Wave 2 Task 4).
-#[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BitmapSnapshot {
     /// Lebar bitmap dalam piksel.
@@ -112,7 +111,6 @@ fn insert_entry(entry: BitmapEntry) -> u64 {
 ///
 /// # Context
 /// Dipakai oleh `user32_api::user32_create_icon_indirect` (Wave 2 Task 4).
-#[cfg(test)]
 pub fn snapshot_bitmap(hbm: u64) -> Option<BitmapSnapshot> {
     if hbm == 0 {
         return None;
