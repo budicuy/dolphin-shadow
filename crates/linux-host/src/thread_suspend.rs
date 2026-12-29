@@ -415,14 +415,23 @@ pub(crate) extern "win64" fn k32_suspend_thread(handle: u64) -> u32 {
 
 /// k32_resume_thread - Handler Win64 `kernel32.dll!ResumeThread`.
 pub(crate) extern "win64" fn k32_resume_thread(handle: u64) -> u32 {
-    let Some(tid) = thread_tid_for_handle(handle) else {
-        set_current_last_error(Win32Error::ERROR_INVALID_HANDLE.0);
-        trace_named_call("kernel32.dll", "ResumeThread", 0xFFFF_FFFF);
-        return u32::MAX;
-    };
-    let ret = resume_thread_by_tid(tid);
-    trace_named_call("kernel32.dll", "ResumeThread", u64::from(ret));
-    ret
+    if let Some(tid) = thread_tid_for_handle(handle) {
+        let ret = resume_thread_by_tid(tid);
+        trace_named_call("kernel32.dll", "ResumeThread", u64::from(ret));
+        return ret;
+    }
+    let is_child_thread =
+        with_runtime(|state| matches!(state.handles.get(Handle(handle)), Some(HandleEntry::ChildProcess(_))))
+            .unwrap_or(false);
+    if is_child_thread {
+        // `CreateProcessW` mengembalikan `HandleEntry::ChildProcess` sebagai `pi.hThread`
+        // (proses anak POSIX langsung berjalan tanpa `SIGSTOP`).
+        trace_named_call("kernel32.dll", "ResumeThread", 1);
+        return 1;
+    }
+    set_current_last_error(Win32Error::ERROR_INVALID_HANDLE.0);
+    trace_named_call("kernel32.dll", "ResumeThread", 0xFFFF_FFFF);
+    u32::MAX
 }
 
 /// k32_get_thread_context - Handler Win64 `kernel32.dll!GetThreadContext`.
@@ -571,5 +580,26 @@ mod tests {
         }
         assert_eq!(child_done.load(Ordering::Acquire), 0);
         let _ = sys_munmap(stack_base, stack_len);
+    }
+
+    #[test]
+    fn k32_resume_thread_accepts_child_process_thread_handle() {
+        let _serial = crate::win64_api::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
+        let state = crate::win64_api::tests::make_test_state_for_sibling();
+        let lock = crate::sync_primitives::FutexLock::new(state);
+        let _guard = crate::win64_api::ActiveRuntimeGuard::install(&lock);
+
+        let h_child = crate::win64_api::with_runtime(|s| {
+            s.handles
+                .insert(HandleEntry::ChildProcess(
+                    windows_runtime::nt_types::ProcessObjectId(42),
+                ))
+                .map(|h| h.0)
+        })
+        .flatten()
+        .unwrap_or(0);
+        assert_ne!(h_child, 0);
+        assert_eq!(k32_resume_thread(h_child), 1);
+        let _ = crate::win64_api::win64_close_handle(h_child);
     }
 }
