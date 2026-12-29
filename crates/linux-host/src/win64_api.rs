@@ -429,7 +429,11 @@ impl RuntimeState {
                 (1, None, None)
             }
             HandleEntry::NamedPipe(pipe_id) => (1, None, Some(pipe_id)),
-            HandleEntry::JobObject(_) | HandleEntry::RemoteProcess(_) => (1, None, None),
+            HandleEntry::JobObject(job_id) => {
+                crate::job_object::release_job_object(job_id);
+                (1, None, None)
+            }
+            HandleEntry::RemoteProcess(_) => (1, None, None),
         }
     }
 }
@@ -1270,6 +1274,7 @@ extern "win64" fn win64_exit_process(exit_code: u32) -> ! {
         crate::module_loader::execute_pending_callbacks(&cbs);
     }
     let _ = with_current_thread(run_current_thread_fls_destructors);
+    crate::job_object::terminate_kill_on_close_jobs_on_exit();
     crate::ipc_namespace::run_exit_cleanup_hook();
     sys_exit_group(i32::from_ne_bytes(exit_code.to_ne_bytes()));
 }

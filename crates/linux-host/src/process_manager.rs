@@ -446,6 +446,14 @@ impl ProcessManager {
             .map(|rec| rec.event_id)
     }
 
+    /// pid_for - Mengembalikan PID OS proses anak untuk `AssignProcessToJobObject`.
+    pub fn pid_for(&self, id: ProcessObjectId) -> Option<u32> {
+        self.children
+            .iter()
+            .find(|rec| rec.id == id)
+            .map(|rec| rec.pid)
+    }
+
     /// get_exit_code - Mengembalikan exit code proses anak (`STILL_ACTIVE_EXIT_CODE` bila belum selesai).
     pub fn get_exit_code(&self, id: ProcessObjectId) -> Option<u32> {
         let rec = self.children.iter().find(|r| r.id == id)?;

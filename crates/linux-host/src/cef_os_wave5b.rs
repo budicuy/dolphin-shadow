@@ -74,15 +74,6 @@ extern "win64" fn k32_check_remote_debugger_present(_process: u64, present: *mut
     1
 }
 
-extern "win64" fn k32_is_process_in_job(_process: u64, _job: u64, result: *mut i32) -> i32 {
-    if result.is_null() {
-        return 0;
-    }
-    // SAFETY: `result` non-null dan writable 4 byte.
-    unsafe { result.write(0) };
-    1
-}
-
 extern "win64" fn k32_global_size(hmem: u64) -> u64 {
     if hmem == 0 {
         return 0;
@@ -1534,11 +1525,9 @@ pub(crate) fn cancel_named_pipes_for_device(device_fd: FileDescriptor) {
 }
 
 // --- `kernel32.dll` (+78 bernama, +0 ordinal) ---
-define_traced_stub!(os5b_kernel32_000, "kernel32.dll", "AssignProcessToJobObject", StubReturnKind::Zero);
 define_traced_stub!(os5b_kernel32_001, "kernel32.dll", "CancelIoEx", StubReturnKind::Zero);
 define_traced_stub!(os5b_kernel32_002, "kernel32.dll", "ClearCommError", StubReturnKind::Zero);
 define_traced_stub!(os5b_kernel32_004, "kernel32.dll", "CreateHardLinkW", StubReturnKind::Zero);
-define_traced_stub!(os5b_kernel32_005, "kernel32.dll", "CreateJobObjectW", StubReturnKind::Zero);
 define_traced_stub!(os5b_kernel32_006, "kernel32.dll", "CreateMemoryResourceNotification", StubReturnKind::Zero);
 define_traced_stub!(os5b_kernel32_009, "kernel32.dll", "CreateRemoteThread", StubReturnKind::Zero);
 define_traced_stub!(os5b_kernel32_011, "kernel32.dll", "EnumSystemLocalesEx", StubReturnKind::Zero);
@@ -1570,12 +1559,9 @@ define_traced_stub!(os5b_kernel32_037, "kernel32.dll", "PowerClearRequest", Stub
 define_traced_stub!(os5b_kernel32_038, "kernel32.dll", "PowerCreateRequest", StubReturnKind::Zero);
 define_traced_stub!(os5b_kernel32_039, "kernel32.dll", "PowerSetRequest", StubReturnKind::Zero);
 define_traced_stub!(os5b_kernel32_040, "kernel32.dll", "PurgeComm", StubReturnKind::Zero);
-define_traced_stub!(os5b_kernel32_041, "kernel32.dll", "QueryInformationJobObject", StubReturnKind::Zero);
 define_traced_stub!(os5b_kernel32_042, "kernel32.dll", "SetCommState", StubReturnKind::Zero);
 define_traced_stub!(os5b_kernel32_043, "kernel32.dll", "SetCommTimeouts", StubReturnKind::Zero);
-define_traced_stub!(os5b_kernel32_044, "kernel32.dll", "SetInformationJobObject", StubReturnKind::Zero);
 define_traced_stub!(os5b_kernel32_046, "kernel32.dll", "SetProcessShutdownParameters", StubReturnKind::Zero);
-define_traced_stub!(os5b_kernel32_047, "kernel32.dll", "TerminateJobObject", StubReturnKind::Zero);
 define_traced_stub!(os5b_kernel32_048, "kernel32.dll", "TransactNamedPipe", StubReturnKind::Zero);
 define_traced_stub!(os5b_kernel32_049, "kernel32.dll", "Wow64GetThreadContext", StubReturnKind::Zero);
 
@@ -1591,13 +1577,13 @@ define_traced_stub!(os5b_kernel32_049, "kernel32.dll", "Wow64GetThreadContext", 
 /// Dipanggil dari fallback resolver `kernel32.dll`.
 pub fn resolve_kernel32_wave5b_symbol(name: &str) -> Option<VirtualAddress> {
     let addr = match name {
-        "AssignProcessToJobObject" => (os5b_kernel32_000 as *const ()).addr(),
+        "AssignProcessToJobObject" => (crate::job_object::k32_assign_process_to_job_object as *const ()).addr(),
         "CancelIoEx" => (os5b_kernel32_001 as *const ()).addr(),
         "CheckRemoteDebuggerPresent" => (k32_check_remote_debugger_present as *const ()).addr(),
         "ClearCommError" => (os5b_kernel32_002 as *const ()).addr(),
         "ConnectNamedPipe" => (k32_connect_named_pipe as *const ()).addr(),
         "CreateHardLinkW" => (os5b_kernel32_004 as *const ()).addr(),
-        "CreateJobObjectW" => (os5b_kernel32_005 as *const ()).addr(),
+        "CreateJobObjectW" => (crate::job_object::k32_create_job_object_w as *const ()).addr(),
         "CreateMemoryResourceNotification" => (os5b_kernel32_006 as *const ()).addr(),
         "CreateNamedPipeA" => (k32_create_named_pipe_a as *const ()).addr(),
         "CreateNamedPipeW" => (k32_create_named_pipe_w as *const ()).addr(),
@@ -1638,7 +1624,7 @@ pub fn resolve_kernel32_wave5b_symbol(name: &str) -> Option<VirtualAddress> {
         "HeapLock" => (k32_heap_lock as *const ()).addr(),
         "HeapUnlock" => (k32_heap_unlock as *const ()).addr(),
         "HeapWalk" => (os5b_kernel32_032 as *const ()).addr(),
-        "IsProcessInJob" => (k32_is_process_in_job as *const ()).addr(),
+        "IsProcessInJob" => (crate::job_object::k32_is_process_in_job as *const ()).addr(),
         "K32EmptyWorkingSet" => (os5b_kernel32_033 as *const ()).addr(),
         "K32GetPerformanceInfo" => (os5b_kernel32_034 as *const ()).addr(),
         "K32QueryWorkingSetEx" => (os5b_kernel32_035 as *const ()).addr(),
@@ -1650,19 +1636,19 @@ pub fn resolve_kernel32_wave5b_symbol(name: &str) -> Option<VirtualAddress> {
         "PowerCreateRequest" => (os5b_kernel32_038 as *const ()).addr(),
         "PowerSetRequest" => (os5b_kernel32_039 as *const ()).addr(),
         "PurgeComm" => (os5b_kernel32_040 as *const ()).addr(),
-        "QueryInformationJobObject" => (os5b_kernel32_041 as *const ()).addr(),
+        "QueryInformationJobObject" => (crate::job_object::k32_query_information_job_object as *const ()).addr(),
         "QueryUnbiasedInterruptTime" => (k32_query_unbiased_interrupt_time as *const ()).addr(),
         "RaiseFailFastException" => (k32_raise_fail_fast_exception as *const ()).addr(),
         "RemoveDirectoryA" => (k32_remove_directory_a as *const ()).addr(),
         "ResolveLocaleName" => (k32_resolve_locale_name as *const ()).addr(),
         "SetCommState" => (os5b_kernel32_042 as *const ()).addr(),
         "SetCommTimeouts" => (os5b_kernel32_043 as *const ()).addr(),
-        "SetInformationJobObject" => (os5b_kernel32_044 as *const ()).addr(),
+        "SetInformationJobObject" => (crate::job_object::k32_set_information_job_object as *const ()).addr(),
         "SetNamedPipeHandleState" => (k32_set_named_pipe_handle_state as *const ()).addr(),
         "SetPriorityClass" => (k32_set_priority_class as *const ()).addr(),
         "SetProcessShutdownParameters" => (os5b_kernel32_046 as *const ()).addr(),
         "SetThreadPriorityBoost" => (k32_set_thread_priority_boost as *const ()).addr(),
-        "TerminateJobObject" => (os5b_kernel32_047 as *const ()).addr(),
+        "TerminateJobObject" => (crate::job_object::k32_terminate_job_object as *const ()).addr(),
         "TransactNamedPipe" => (os5b_kernel32_048 as *const ()).addr(),
         "VirtualAllocEx" => (k32_virtual_alloc_ex as *const ()).addr(),
         "VirtualFreeEx" => (k32_virtual_free_ex as *const ()).addr(),
@@ -2129,7 +2115,7 @@ mod tests {
         assert_eq!(dbg, 0);
 
         let mut in_job = 1i32;
-        assert_eq!(k32_is_process_in_job(u64::MAX, 0, &mut in_job), 1);
+        assert_eq!(crate::job_object::k32_is_process_in_job(u64::MAX, 0, &mut in_job), 1);
         assert_eq!(in_job, 0);
 
         let mut loc_buf = [0u16; 16];

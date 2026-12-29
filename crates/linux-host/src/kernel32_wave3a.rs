@@ -642,6 +642,7 @@ extern "win64" fn k32_load_library_ex_w(name: *const u16, _file: u64, _flags: u3
 }
 
 extern "win64" fn k32_terminate_process(_process: u64, exit_code: u32) -> i32 {
+    crate::job_object::terminate_kill_on_close_jobs_on_exit();
     crate::ipc_namespace::run_exit_cleanup_hook();
     sys_exit_group(i32::from_ne_bytes(exit_code.to_ne_bytes()));
 }
