@@ -7,6 +7,7 @@ pub mod cert_pem;
 pub mod compat_config;
 pub mod crt_helpers;
 pub mod crypto_types;
+pub mod cursor_bitmap;
 pub mod device_namespace;
 pub mod diagnostics;
 pub mod handle_table;
@@ -43,6 +44,11 @@ pub use crypto_types::{
     BCRYPT_HASH_HANDLE_TAG, BCRYPT_KEY_HANDLE_TAG, BCryptAlgHandle,
     BCryptAuthCipherModeInfoLayout, BCryptHashHandle, BCryptKeyHandle, CipherChainingMode,
     CryptoAlgorithm, parse_bcrypt_algorithm, parse_bcrypt_chaining_mode,
+};
+pub use cursor_bitmap::{
+    BitmapInfoHeaderLayout, BitmapObjectLayout, ConvertedCursor, IconInfoLayout, MAX_CURSOR_DIM,
+    RawBitmapView, WL_SHM_FORMAT_ARGB8888, compute_cursor_logical_size, convert_icon_to_argb8888,
+    fnv1a_cursor_hash, premultiply_bgra_to_argb8888,
 };
 pub use iocp_types::{CompletionPacket, CompletionQueue, IocpId};
 pub use service_table::{
