@@ -346,6 +346,8 @@ struct Win32Timer {
     timer_proc: u64,
 }
 
+const DEFAULT_CURSOR_HANDLE: u64 = 0x0001_0001;
+
 struct User32State {
     registry: WindowRegistry,
     wayland: Option<WaylandConnection>,
@@ -356,9 +358,13 @@ struct User32State {
     modifiers: ModifierFlags,
     raw_mouse_queue: RawMouseQueue,
     raw_mouse_registered: bool,
+    rel_rem_x: f64,
+    rel_rem_y: f64,
     pointer_locked: bool,
     locked_hwnd: u64,
     cursor_display_count: i32,
+    current_cursor: u64,
+    next_cursor_handle: u64,
     cursor_pos: PointLayout,
     last_msg_time: u32,
     active_hwnd: u64,
@@ -385,9 +391,13 @@ impl User32State {
             modifiers: ModifierFlags::default(),
             raw_mouse_queue: RawMouseQueue::new(),
             raw_mouse_registered: false,
+            rel_rem_x: 0.0,
+            rel_rem_y: 0.0,
             pointer_locked: false,
             locked_hwnd: 0,
-            cursor_display_count: 1,
+            cursor_display_count: 0,
+            current_cursor: DEFAULT_CURSOR_HANDLE,
+            next_cursor_handle: DEFAULT_CURSOR_HANDLE + 1,
             cursor_pos: PointLayout::default(),
             last_msg_time: 0,
             active_hwnd: 0,
@@ -2212,12 +2222,24 @@ fn pick_primary_hwnd(state: &User32State) -> u64 {
     }
 }
 
+fn should_hide_wayland_cursor(state: &User32State) -> bool {
+    state.pointer_locked || state.cursor_display_count < 0 || state.current_cursor == 0
+}
+
+fn sync_wayland_cursor_visibility(state: &mut User32State) {
+    let hide = should_hide_wayland_cursor(state);
+    if let Some(conn) = state.wayland.as_mut() {
+        conn.set_cursor_hidden(hide);
+    }
+}
+
 fn unlock_pointer_state(state: &mut User32State) {
     if let Some(conn) = state.wayland.as_mut() {
         conn.unlock_pointer();
     }
     state.pointer_locked = false;
     state.locked_hwnd = 0;
+    sync_wayland_cursor_visibility(state);
 }
 
 fn release_pointer_lock_for_hwnd(state: &mut User32State, hwnd: u64) {
@@ -2402,8 +2424,15 @@ fn apply_wayland_event_to_state(state: &mut User32State, target_hwnd: u64, ev: W
             dy_unaccel,
             time_ms,
         } => {
-            let dx = dx_unaccel.round() as i32;
-            let dy = dy_unaccel.round() as i32;
+            let total_x = state.rel_rem_x + dx_unaccel;
+            let total_y = state.rel_rem_y + dy_unaccel;
+            let dx = total_x.trunc() as i32;
+            let dy = total_y.trunc() as i32;
+            state.rel_rem_x = total_x - f64::from(dx);
+            state.rel_rem_y = total_y - f64::from(dy);
+            if dx == 0 && dy == 0 {
+                return;
+            }
             state.last_msg_time = time_ms;
             state.raw_mouse_queue.push(RawMouseEvent { dx, dy, time_ms });
             if state.raw_mouse_registered {
@@ -2416,6 +2445,26 @@ fn apply_wayland_event_to_state(state: &mut User32State, target_hwnd: u64, ev: W
                         padding0: 0,
                         w_param: 0,
                         l_param: 1,
+                        time: time_ms,
+                        pt,
+                        padding1: 0,
+                    },
+                );
+            } else {
+                let pt = PointLayout {
+                    x: state.cursor_pos.x.saturating_add(dx),
+                    y: state.cursor_pos.y.saturating_add(dy),
+                };
+                state.cursor_pos = pt;
+                let l_param = pack_point_lparam(pt);
+                state.push_msg_for_hwnd(
+                    target_hwnd,
+                    MsgLayout {
+                        hwnd: target_hwnd,
+                        message: WM_MOUSEMOVE,
+                        padding0: 0,
+                        w_param: 0,
+                        l_param,
                         time: time_ms,
                         pt,
                         padding1: 0,
@@ -3222,6 +3271,7 @@ extern "win64" fn user32_clip_cursor(rect: *const RectLayout) -> i32 {
         }
         state.pointer_locked = locked;
         state.locked_hwnd = if locked { hwnd } else { 0 };
+        sync_wayland_cursor_visibility(state);
     }
     // Tetap kembali TRUE agar game tidak crash bila compositor tidak menyediakan global v1.
     1
@@ -3258,7 +3308,30 @@ extern "win64" fn user32_show_cursor(show: i32) -> i32 {
     } else {
         guard.cursor_display_count = guard.cursor_display_count.saturating_sub(1);
     }
+    sync_wayland_cursor_visibility(&mut guard);
     guard.cursor_display_count
+}
+
+extern "win64" fn user32_set_cursor(hcursor: u64) -> u64 {
+    let mut guard = state_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let prev = guard.current_cursor;
+    guard.current_cursor = hcursor;
+    sync_wayland_cursor_visibility(&mut guard);
+    prev
+}
+
+extern "win64" fn user32_get_cursor() -> u64 {
+    state_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .current_cursor
+}
+
+extern "win64" fn user32_create_icon_indirect(_icon_info: *const u8) -> u64 {
+    let mut guard = state_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let handle = guard.next_cursor_handle;
+    guard.next_cursor_handle = guard.next_cursor_handle.saturating_add(1);
+    handle
 }
 extern "win64" fn user32_get_raw_input_device_list(_list: *mut u8, count: *mut u32, _sz: u32) -> u32 {
     if !count.is_null() {
@@ -3284,7 +3357,34 @@ extern "win64" fn user32_get_raw_input_data(
     if size.is_null() {
         return u32::MAX;
     }
+    const RID_HEADER: u32 = 0x1000_0005;
+    let hdr_size = u32::try_from(core::mem::size_of::<RawInputHeaderLayout>()).unwrap_or(24);
     let needed = u32::try_from(core::mem::size_of::<RawInputMouseLayout>()).unwrap_or(48);
+    if command == RID_HEADER {
+        if data.is_null() {
+            // SAFETY: `size` writable 4 byte.
+            unsafe { size.write(hdr_size) };
+            return 0;
+        }
+        // SAFETY: `size` readable 4 byte.
+        let cap = unsafe { size.read() };
+        if cap < hdr_size {
+            // SAFETY: `size` writable 4 byte.
+            unsafe { size.write(hdr_size) };
+            return u32::MAX;
+        }
+        let hdr = RawInputHeaderLayout {
+            dw_type: RIM_TYPEMOUSE,
+            dw_size: needed,
+            h_device: 1,
+            w_param: 0,
+        };
+        // SAFETY: `data` non-null dan berkapasitas `cap >= hdr_size` (24 byte).
+        unsafe { data.cast::<RawInputHeaderLayout>().write_unaligned(hdr) };
+        // SAFETY: `size` writable 4 byte.
+        unsafe { size.write(hdr_size) };
+        return hdr_size;
+    }
     if command != RID_INPUT {
         // SAFETY: `size` writable 4 byte.
         unsafe { size.write(0) };
@@ -3380,7 +3480,6 @@ extern "win64" fn user32_wsprintf_w(buf: *mut u16, fmt: *const u16) -> i32 {
 }
 
 define_traced_stub!(u32_stub_call_next_hook, "user32.dll", "CallNextHookEx", StubReturnKind::Zero);
-define_traced_stub!(u32_stub_create_icon, "user32.dll", "CreateIconIndirect", StubReturnKind::Zero);
 define_traced_stub!(u32_stub_dialog_box, "user32.dll", "DialogBoxParamW", StubReturnKind::Zero);
 define_traced_stub!(u32_stub_end_dialog, "user32.dll", "EndDialog", StubReturnKind::One);
 define_traced_stub!(u32_stub_get_key_name, "user32.dll", "GetKeyNameTextW", StubReturnKind::Zero);
@@ -4006,12 +4105,14 @@ fn resolve_user32_wave3b(name: &str) -> Option<usize> {
         "ClientToScreen" => (user32_client_to_screen as *const ()).addr(),
         "CloseClipboard" => (user32_close_clipboard as *const ()).addr(),
         "CopyRect" => (user32_copy_rect as *const ()).addr(),
-        "CreateIconIndirect" => (u32_stub_create_icon as *const ()).addr(),
+        "CreateIconIndirect" => (user32_create_icon_indirect as *const ()).addr(),
         "DialogBoxParamW" => (u32_stub_dialog_box as *const ()).addr(),
         "DispatchMessageA" | "DispatchMessageW" => (user32_dispatch_message_w as *const ()).addr(),
         "DragDetect" | "EnumChildWindows" | "EnumWindows" | "FindWindowA"
-        | "LoadCursorA" | "LoadIconA" | "LoadIconW"
-        | "SetCursor" => (user32_ret_zero as *const ()).addr(),
+        | "LoadIconA" | "LoadIconW" => (user32_ret_zero as *const ()).addr(),
+        "LoadCursorA" => (user32_load_cursor_w as *const ()).addr(),
+        "GetCursor" => (user32_get_cursor as *const ()).addr(),
+        "SetCursor" => (user32_set_cursor as *const ()).addr(),
         "GetClassNameA" => (user32_get_class_name_a as *const ()).addr(),
         "GetClassNameW" => (user32_get_class_name_w as *const ()).addr(),
         "MapVirtualKeyA" => (user32_map_virtual_key_a as *const ()).addr(),
@@ -4456,8 +4557,34 @@ mod tests {
         };
         assert_eq!(user32_clip_cursor(&clip), 1);
         assert_eq!(user32_clip_cursor(core::ptr::null()), 1);
-        assert_eq!(user32_show_cursor(0), 0);
-        assert_eq!(user32_show_cursor(1), 1);
+        // Semantik Win32 ShowCursor: counter awal 0 (terlihat), FALSE -> -1 (tersembunyi), TRUE -> 0.
+        {
+            let mut g = state_lock().lock().unwrap_or_else(|e| e.into_inner());
+            g.cursor_display_count = 0;
+        }
+        assert_eq!(user32_show_cursor(0), -1);
+        assert_eq!(user32_show_cursor(1), 0);
+
+        // RID_HEADER mengembalikan 24 byte header mouse tanpa mengonsumsi antrean.
+        let mut hdr = RawInputHeaderLayout {
+            dw_type: 99,
+            dw_size: 0,
+            h_device: 0,
+            w_param: 0,
+        };
+        let mut hdr_sz = 24u32;
+        assert_eq!(
+            user32_get_raw_input_data(
+                1,
+                0x1000_0005,
+                (&mut hdr as *mut RawInputHeaderLayout).cast::<u8>(),
+                &mut hdr_sz,
+                24,
+            ),
+            24
+        );
+        assert_eq!(hdr.dw_type, RIM_TYPEMOUSE);
+        assert_eq!(hdr.dw_size, 48);
     }
 
     #[test]
@@ -6012,5 +6139,67 @@ mod tests {
 
         linux_host::ipc_namespace::set_active_ipc_root(&prev_ipc);
         let _ = std::fs::remove_dir_all(&tmp_ipc);
+    }
+
+    #[test]
+    fn user32_cursor_visibility_tracks_win32_zero_base_show_set_and_clip() {
+        let mut st = User32State::new_empty();
+        // Semantik Win32: counter awal = 0 (terlihat); satu ShowCursor(FALSE) -> -1 (tersembunyi).
+        assert_eq!(st.cursor_display_count, 0);
+        assert!(!should_hide_wayland_cursor(&st));
+
+        st.cursor_display_count = -1;
+        assert!(should_hide_wayland_cursor(&st));
+
+        st.cursor_display_count = 0;
+        st.pointer_locked = true;
+        assert!(should_hide_wayland_cursor(&st));
+
+        st.pointer_locked = false;
+        st.current_cursor = 0;
+        assert!(should_hide_wayland_cursor(&st));
+
+        st.current_cursor = DEFAULT_CURSOR_HANDLE;
+        assert!(!should_hide_wayland_cursor(&st));
+
+        // LoadCursorA harus mengembalikan handle non-nol (sama seperti LoadCursorW).
+        let load_a = resolve_user32_symbol(SymbolLookup::Name("LoadCursorA"));
+        assert!(load_a.is_some());
+        assert_ne!(user32_load_cursor_w(0, 32512), 0);
+
+        // SetCursor(0) mengembalikan handle sebelumnya dan menyembunyikan kursor.
+        let prev = user32_set_cursor(0);
+        assert_ne!(prev, 0);
+        assert_eq!(user32_get_cursor(), 0);
+        assert_eq!(user32_set_cursor(DEFAULT_CURSOR_HANDLE), 0);
+        assert_eq!(user32_get_cursor(), DEFAULT_CURSOR_HANDLE);
+
+        // CreateIconIndirect mengembalikan handle sintetis non-nol agar Cursor.SetCursor tidak menyembunyikan kursor menu.
+        let icon = user32_create_icon_indirect(core::ptr::null());
+        assert_ne!(icon, 0);
+
+        // Akumulasi fraksi RelativeMotion meneruskan gerak halus tanpa dibulatkan habis ke 0.
+        st.raw_mouse_registered = true;
+        apply_wayland_event_to_state(
+            &mut st,
+            1,
+            WaylandInputEvent::RelativeMotion {
+                dx_unaccel: 0.6,
+                dy_unaccel: -0.6,
+                time_ms: 10,
+            },
+        );
+        assert!(st.raw_mouse_queue.pop_front().is_none());
+        apply_wayland_event_to_state(
+            &mut st,
+            1,
+            WaylandInputEvent::RelativeMotion {
+                dx_unaccel: 0.6,
+                dy_unaccel: -0.6,
+                time_ms: 11,
+            },
+        );
+        let ev = st.raw_mouse_queue.pop_front();
+        assert_eq!(ev.map(|e| (e.dx, e.dy)), Some((1, -1)));
     }
 }

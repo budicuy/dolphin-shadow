@@ -8,22 +8,24 @@ use std::sync::OnceLock;
 use crate::ffi::DynamicLibrary;
 use crate::xkb_keymap::{ModifierFlags, XkbKeyText, XkbKeymapState};
 use crate::wayland_protocol::{
-    ScalingInterfaces, UnstablePointerInterfaces, WL_COMPOSITOR_CREATE_SURFACE,
-    WL_DATA_DEVICE_MGR_GET_DATA_DEVICE, WL_DATA_DEVICE_MGR_MAX_VERSION, WL_DATA_DEVICE_RELEASE,
-    WL_DATA_OFFER_DESTROY, WL_DATA_OFFER_RECEIVE, WL_DISPLAY_GET_REGISTRY, WL_KEYBOARD_RELEASE,
-    WL_MARSHAL_FLAG_DESTROY, WL_POINTER_RELEASE, WL_REGISTRY_BIND, WL_SEAT_CAPABILITY_KEYBOARD,
+    CursorShapeInterfaces, ScalingInterfaces, UnstablePointerInterfaces,
+    WL_COMPOSITOR_CREATE_SURFACE, WL_DATA_DEVICE_MGR_GET_DATA_DEVICE,
+    WL_DATA_DEVICE_MGR_MAX_VERSION, WL_DATA_DEVICE_RELEASE, WL_DATA_OFFER_DESTROY,
+    WL_DATA_OFFER_RECEIVE, WL_DISPLAY_GET_REGISTRY, WL_KEYBOARD_RELEASE, WL_MARSHAL_FLAG_DESTROY,
+    WL_POINTER_RELEASE, WL_POINTER_SET_CURSOR, WL_REGISTRY_BIND, WL_SEAT_CAPABILITY_KEYBOARD,
     WL_SEAT_CAPABILITY_POINTER, WL_SEAT_GET_KEYBOARD, WL_SEAT_GET_POINTER, WL_SEAT_MAX_VERSION,
-    WL_SURFACE_COMMIT, WL_SURFACE_DESTROY, WP_FRACTIONAL_SCALE_DESTROY,
-    WP_FRACTIONAL_SCALE_MGR_DESTROY, WP_FRACTIONAL_SCALE_MGR_GET, WP_VIEWPORT_DESTROY,
-    WP_VIEWPORT_SET_DESTINATION, WP_VIEWPORTER_DESTROY, WP_VIEWPORTER_GET_VIEWPORT, WlArgument,
-    WlArray, WlDataDeviceListener, WlDataOfferListener, WlInterface, WlKeyboardListener,
-    WlOutputListener, WlPointerListener, WlRegistryListener, WlSeatListener,
-    WpFractionalScaleListener, XDG_SHELL_VERSION, XDG_SURFACE_ACK_CONFIGURE, XDG_SURFACE_DESTROY,
-    XDG_SURFACE_GET_TOPLEVEL, XDG_SURFACE_SET_WINDOW_GEOMETRY, XDG_TOPLEVEL_DESTROY,
-    XDG_TOPLEVEL_SET_APP_ID, XDG_TOPLEVEL_SET_FULLSCREEN, XDG_TOPLEVEL_SET_TITLE,
-    XDG_TOPLEVEL_STATE_FULLSCREEN, XDG_TOPLEVEL_UNSET_FULLSCREEN, XDG_WM_BASE_DESTROY,
-    XDG_WM_BASE_GET_XDG_SURFACE, XDG_WM_BASE_PONG, XdgShellInterfaces, XdgSurfaceListener,
-    XdgToplevelListener, XdgWmBaseListener, ZWP_LOCKED_PTR_DESTROY,
+    WL_SURFACE_COMMIT, WL_SURFACE_DESTROY, WP_CURSOR_SHAPE_DEFAULT, WP_CURSOR_SHAPE_DEV_DESTROY,
+    WP_CURSOR_SHAPE_DEV_SET_SHAPE, WP_CURSOR_SHAPE_MGR_DESTROY, WP_CURSOR_SHAPE_MGR_GET_POINTER,
+    WP_FRACTIONAL_SCALE_DESTROY, WP_FRACTIONAL_SCALE_MGR_DESTROY, WP_FRACTIONAL_SCALE_MGR_GET,
+    WP_VIEWPORT_DESTROY, WP_VIEWPORT_SET_DESTINATION, WP_VIEWPORTER_DESTROY,
+    WP_VIEWPORTER_GET_VIEWPORT, WlArgument, WlArray, WlDataDeviceListener, WlDataOfferListener,
+    WlInterface, WlKeyboardListener, WlOutputListener, WlPointerListener, WlRegistryListener,
+    WlSeatListener, WpFractionalScaleListener, XDG_SHELL_VERSION, XDG_SURFACE_ACK_CONFIGURE,
+    XDG_SURFACE_DESTROY, XDG_SURFACE_GET_TOPLEVEL, XDG_SURFACE_SET_WINDOW_GEOMETRY,
+    XDG_TOPLEVEL_DESTROY, XDG_TOPLEVEL_SET_APP_ID, XDG_TOPLEVEL_SET_FULLSCREEN,
+    XDG_TOPLEVEL_SET_TITLE, XDG_TOPLEVEL_STATE_FULLSCREEN, XDG_TOPLEVEL_UNSET_FULLSCREEN,
+    XDG_WM_BASE_DESTROY, XDG_WM_BASE_GET_XDG_SURFACE, XDG_WM_BASE_PONG, XdgShellInterfaces,
+    XdgSurfaceListener, XdgToplevelListener, XdgWmBaseListener, ZWP_LOCKED_PTR_DESTROY,
     ZWP_PTR_CONSTRAINTS_LIFETIME_PERSISTENT, ZWP_PTR_CONSTRAINTS_LOCK_POINTER, ZWP_REL_PTR_DESTROY,
     ZWP_REL_PTR_MGR_GET_RELATIVE_POINTER, ZwpLockedPointerListener, ZwpRelativePointerListener,
 };
@@ -240,6 +242,7 @@ struct WaylandLibrary {
     xdg: XdgShellInterfaces,
     unstable_ptr: UnstablePointerInterfaces,
     scaling: ScalingInterfaces,
+    cursor_shape: CursorShapeInterfaces,
 }
 
 // SAFETY: Seluruh pointer fungsi/interface berasal dari `libwayland-client.so.0` yang hidup `'static`.
@@ -300,6 +303,7 @@ impl WaylandLibrary {
             let xdg = XdgShellInterfaces::init(surface_iface, seat_iface, output_iface);
             let unstable_ptr = UnstablePointerInterfaces::init(surface_iface, pointer_iface);
             let scaling = ScalingInterfaces::init(surface_iface);
+            let cursor_shape = CursorShapeInterfaces::init(pointer_iface);
 
             Ok(Self {
                 _lib: lib,
@@ -326,6 +330,7 @@ impl WaylandLibrary {
                 xdg,
                 unstable_ptr,
                 scaling,
+                cursor_shape,
             })
         }
     }
@@ -354,6 +359,8 @@ struct RegistryGlobals {
     ptr_constraints_iface: *const WlInterface,
     viewporter_iface: *const WlInterface,
     fractional_scale_mgr_iface: *const WlInterface,
+    cursor_shape_mgr_iface: *const WlInterface,
+    cursor_shape_dev_iface: *const WlInterface,
     compositor: *mut c_void,
     wm_base: *mut c_void,
     seat: *mut c_void,
@@ -370,10 +377,15 @@ struct RegistryGlobals {
     pointer_constraints: *mut c_void,
     viewporter: *mut c_void,
     fractional_scale_manager: *mut c_void,
+    cursor_shape_manager: *mut c_void,
+    cursor_shape_device: *mut c_void,
     relative_pointer: *mut c_void,
     locked_pointer: *mut c_void,
     locked_surface: *mut c_void,
     pointer_locked: bool,
+    pointer_inside: bool,
+    pointer_enter_serial: u32,
+    cursor_hidden: bool,
     output_width: i32,
     output_height: i32,
     output_scale: i32,
@@ -444,10 +456,90 @@ static OUTPUT_LISTENER: WlOutputListener = WlOutputListener {
     description: on_output_description,
 };
 
+fn ensure_cursor_shape_device(globals: &mut RegistryGlobals) {
+    if !globals.cursor_shape_device.is_null()
+        || globals.cursor_shape_manager.is_null()
+        || globals.pointer.is_null()
+        || globals.cursor_shape_dev_iface.is_null()
+    {
+        return;
+    }
+    let mut args = [
+        WlArgument {
+            o: core::ptr::null_mut(),
+        },
+        WlArgument { o: globals.pointer },
+    ];
+    // SAFETY: `wp_cursor_shape_manager_v1.get_pointer` signature `"no"` (opcode 1).
+    let dev = unsafe {
+        (globals.proxy_marshal_array_flags)(
+            globals.cursor_shape_manager,
+            WP_CURSOR_SHAPE_MGR_GET_POINTER,
+            globals.cursor_shape_dev_iface,
+            1,
+            0,
+            args.as_mut_ptr(),
+        )
+    };
+    if !dev.is_null() {
+        globals.cursor_shape_device = dev;
+    }
+}
+
+fn apply_wayland_cursor_visibility(globals: &RegistryGlobals) {
+    if globals.pointer.is_null() || !globals.pointer_inside {
+        return;
+    }
+    if globals.cursor_hidden {
+        let mut args = [
+            WlArgument {
+                u: globals.pointer_enter_serial,
+            },
+            WlArgument {
+                o: core::ptr::null_mut(),
+            },
+            WlArgument { i: 0 },
+            WlArgument { i: 0 },
+        ];
+        // SAFETY: `wl_pointer.set_cursor(serial, NULL, 0, 0)` menyembunyikan kursor OS sesuai `wayland.xml`.
+        unsafe {
+            let ptr_ver = (globals.proxy_get_version)(globals.pointer);
+            let _ = (globals.proxy_marshal_array_flags)(
+                globals.pointer,
+                WL_POINTER_SET_CURSOR,
+                core::ptr::null(),
+                ptr_ver,
+                0,
+                args.as_mut_ptr(),
+            );
+        }
+    } else if !globals.cursor_shape_device.is_null() {
+        let mut args = [
+            WlArgument {
+                u: globals.pointer_enter_serial,
+            },
+            WlArgument {
+                u: WP_CURSOR_SHAPE_DEFAULT,
+            },
+        ];
+        // SAFETY: `wp_cursor_shape_device_v1.set_shape(serial, default)` memulihkan kursor sistem bawaan.
+        unsafe {
+            let _ = (globals.proxy_marshal_array_flags)(
+                globals.cursor_shape_device,
+                WP_CURSOR_SHAPE_DEV_SET_SHAPE,
+                core::ptr::null(),
+                1,
+                0,
+                args.as_mut_ptr(),
+            );
+        }
+    }
+}
+
 unsafe extern "C" fn on_ptr_enter(
     data: *mut c_void,
     _ptr: *mut c_void,
-    _serial: u32,
+    serial: u32,
     _surf: *mut c_void,
     sx: i32,
     sy: i32,
@@ -455,6 +547,9 @@ unsafe extern "C" fn on_ptr_enter(
     if !data.is_null() {
         // SAFETY: `data` menunjuk `Box<RegistryGlobals>` milik koneksi aktif.
         let globals = unsafe { &mut *data.cast::<RegistryGlobals>() };
+        globals.pointer_enter_serial = serial;
+        globals.pointer_inside = true;
+        apply_wayland_cursor_visibility(globals);
         globals.input_events.push(WaylandInputEvent::PointerMotion {
             x: f64::from(sx) / 256.0,
             y: f64::from(sy) / 256.0,
@@ -471,6 +566,7 @@ unsafe extern "C" fn on_ptr_leave(
     if !data.is_null() {
         // SAFETY: `data` menunjuk `Box<RegistryGlobals>` milik koneksi aktif.
         let globals = unsafe { &mut *data.cast::<RegistryGlobals>() };
+        globals.pointer_inside = false;
         globals.input_events.push(WaylandInputEvent::PointerLeave);
     }
 }
@@ -673,6 +769,7 @@ unsafe extern "C" fn on_seat_capabilities(data: *mut c_void, seat: *mut c_void, 
                 )
             };
             globals.pointer = ptr;
+            ensure_cursor_shape_device(globals);
         }
     }
     if (caps & WL_SEAT_CAPABILITY_KEYBOARD) != 0 && globals.keyboard.is_null() {
@@ -767,6 +864,7 @@ unsafe extern "C" fn on_locked_pointer_locked(data: *mut c_void, _lp: *mut c_voi
         // SAFETY: `data` menunjuk `Box<RegistryGlobals>` milik koneksi aktif.
         let globals = unsafe { &mut *data.cast::<RegistryGlobals>() };
         globals.pointer_locked = true;
+        apply_wayland_cursor_visibility(globals);
     }
 }
 
@@ -1099,6 +1197,13 @@ unsafe extern "C" fn on_registry_global(
         b"wp_fractional_scale_manager_v1" if globals.fractional_scale_manager.is_null() => {
             globals.fractional_scale_manager =
                 bind_global(globals.fractional_scale_mgr_iface, 1);
+        }
+        b"wp_cursor_shape_manager_v1" if globals.cursor_shape_manager.is_null() => {
+            let mgr = bind_global(globals.cursor_shape_mgr_iface, 1);
+            if !mgr.is_null() {
+                globals.cursor_shape_manager = mgr;
+                ensure_cursor_shape_device(globals);
+            }
         }
         _ => {}
     }
@@ -1514,6 +1619,8 @@ impl WaylandConnection {
             ptr_constraints_iface: lib.unstable_ptr.pointer_constraints,
             viewporter_iface: lib.scaling.viewporter,
             fractional_scale_mgr_iface: lib.scaling.fractional_scale_manager,
+            cursor_shape_mgr_iface: lib.cursor_shape.manager,
+            cursor_shape_dev_iface: lib.cursor_shape.device,
             compositor: core::ptr::null_mut(),
             wm_base: core::ptr::null_mut(),
             seat: core::ptr::null_mut(),
@@ -1530,10 +1637,15 @@ impl WaylandConnection {
             pointer_constraints: core::ptr::null_mut(),
             viewporter: core::ptr::null_mut(),
             fractional_scale_manager: core::ptr::null_mut(),
+            cursor_shape_manager: core::ptr::null_mut(),
+            cursor_shape_device: core::ptr::null_mut(),
             relative_pointer: core::ptr::null_mut(),
             locked_pointer: core::ptr::null_mut(),
             locked_surface: core::ptr::null_mut(),
             pointer_locked: false,
+            pointer_inside: false,
+            pointer_enter_serial: 0,
+            cursor_hidden: false,
             output_width: 1920,
             output_height: 1080,
             output_scale: 1,
@@ -2125,6 +2237,18 @@ impl WaylandConnection {
         true
     }
 
+    /// set_cursor_hidden - Menyembunyikan atau memulihkan kursor sistem Wayland pada jendela aktif.
+    pub fn set_cursor_hidden(&mut self, hidden: bool) {
+        self.globals.cursor_hidden = hidden;
+        apply_wayland_cursor_visibility(&self.globals);
+        if !self.display.is_null() {
+            // SAFETY: `self.display` valid selama `WaylandConnection` hidup.
+            unsafe {
+                let _ = (self.lib.display_flush)(self.display);
+            }
+        }
+    }
+
     /// unlock_pointer - Menghancurkan proxy `zwp_locked_pointer_v1` dan `zwp_relative_pointer_v1`.
     pub fn unlock_pointer(&mut self) {
         // SAFETY: Menghancurkan proxy child sebelum `pointer`/`wl_surface` dilepas.
@@ -2307,6 +2431,7 @@ impl WaylandConnection {
                 }
                 if ready > 0 && (pfd.revents & 1) != 0 {
                     let _ = (self.lib.display_dispatch)(self.display);
+                    let _ = (self.lib.display_flush)(self.display);
                 }
             }
         }
@@ -2359,6 +2484,26 @@ impl Drop for WaylandConnection {
                 let _ = (self.lib.proxy_marshal_array_flags)(
                     self.globals.viewporter,
                     WP_VIEWPORTER_DESTROY,
+                    core::ptr::null(),
+                    1,
+                    WL_MARSHAL_FLAG_DESTROY,
+                    core::ptr::null_mut(),
+                );
+            }
+            if !self.globals.cursor_shape_device.is_null() {
+                let _ = (self.lib.proxy_marshal_array_flags)(
+                    self.globals.cursor_shape_device,
+                    WP_CURSOR_SHAPE_DEV_DESTROY,
+                    core::ptr::null(),
+                    1,
+                    WL_MARSHAL_FLAG_DESTROY,
+                    core::ptr::null_mut(),
+                );
+            }
+            if !self.globals.cursor_shape_manager.is_null() {
+                let _ = (self.lib.proxy_marshal_array_flags)(
+                    self.globals.cursor_shape_manager,
+                    WP_CURSOR_SHAPE_MGR_DESTROY,
                     core::ptr::null(),
                     1,
                     WL_MARSHAL_FLAG_DESTROY,
@@ -2734,6 +2879,8 @@ mod tests {
             ptr_constraints_iface: lib.unstable_ptr.pointer_constraints,
             viewporter_iface: lib.scaling.viewporter,
             fractional_scale_mgr_iface: lib.scaling.fractional_scale_manager,
+            cursor_shape_mgr_iface: lib.cursor_shape.manager,
+            cursor_shape_dev_iface: lib.cursor_shape.device,
             compositor: core::ptr::null_mut(),
             wm_base: core::ptr::null_mut(),
             seat: core::ptr::null_mut(),
@@ -2750,10 +2897,15 @@ mod tests {
             pointer_constraints: core::ptr::null_mut(),
             viewporter: core::ptr::null_mut(),
             fractional_scale_manager: core::ptr::null_mut(),
+            cursor_shape_manager: core::ptr::null_mut(),
+            cursor_shape_device: core::ptr::null_mut(),
             relative_pointer: core::ptr::null_mut(),
             locked_pointer: core::ptr::null_mut(),
             locked_surface: core::ptr::null_mut(),
             pointer_locked: false,
+            pointer_inside: false,
+            pointer_enter_serial: 0,
+            cursor_hidden: false,
             output_width: 1920,
             output_height: 1080,
             output_scale: 1,

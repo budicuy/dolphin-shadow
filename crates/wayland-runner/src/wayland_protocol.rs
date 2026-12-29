@@ -37,6 +37,9 @@ pub const WL_DATA_DEVICE_MGR_GET_DATA_DEVICE: u32 = 1;
 /// Opcode `wl_data_device.release` (since v2).
 pub const WL_DATA_DEVICE_RELEASE: u32 = 2;
 /// Opcode `wl_data_offer.receive` (since v1).
+/// Opcode `wl_pointer.set_cursor` (since v1).
+pub const WL_POINTER_SET_CURSOR: u32 = 0;
+/// Opcode `wl_data_offer.receive` (since v1).
 pub const WL_DATA_OFFER_RECEIVE: u32 = 1;
 /// Opcode `wl_data_offer.destroy` (since v1).
 pub const WL_DATA_OFFER_DESTROY: u32 = 2;
@@ -88,6 +91,18 @@ pub const WP_FRACTIONAL_SCALE_MGR_DESTROY: u32 = 0;
 pub const WP_FRACTIONAL_SCALE_MGR_GET: u32 = 1;
 /// Opcode `wp_fractional_scale_v1.destroy`.
 pub const WP_FRACTIONAL_SCALE_DESTROY: u32 = 0;
+
+// Opcode terverifikasi dari `/usr/share/wayland-protocols/staging/cursor-shape/cursor-shape-v1.xml`.
+/// Opcode `wp_cursor_shape_manager_v1.destroy`.
+pub const WP_CURSOR_SHAPE_MGR_DESTROY: u32 = 0;
+/// Opcode `wp_cursor_shape_manager_v1.get_pointer`.
+pub const WP_CURSOR_SHAPE_MGR_GET_POINTER: u32 = 1;
+/// Opcode `wp_cursor_shape_device_v1.destroy`.
+pub const WP_CURSOR_SHAPE_DEV_DESTROY: u32 = 0;
+/// Opcode `wp_cursor_shape_device_v1.set_shape`.
+pub const WP_CURSOR_SHAPE_DEV_SET_SHAPE: u32 = 1;
+/// Nilai enum `wp_cursor_shape_device_v1.shape.default`.
+pub const WP_CURSOR_SHAPE_DEFAULT: u32 = 1;
 
 /// Versi maksimum `xdg_shell` yang dicocokkan dengan XML terpasang.
 pub const XDG_SHELL_VERSION: u32 = 7;
@@ -490,6 +505,80 @@ impl ScalingInterfaces {
             viewport: viewport_iface,
             fractional_scale_manager: fractional_scale_manager_iface,
             fractional_scale: fractional_scale_iface,
+        }
+    }
+}
+
+/// CursorShapeInterfaces - Kumpulan pointer `'static` `WlInterface` untuk `cursor-shape-v1`.
+#[derive(Clone, Copy)]
+pub struct CursorShapeInterfaces {
+    /// Pointer `wp_cursor_shape_manager_v1_interface`.
+    pub manager: *const WlInterface,
+    /// Pointer `wp_cursor_shape_device_v1_interface`.
+    pub device: *const WlInterface,
+}
+
+// SAFETY: Seluruh pointer merujuk alokasi `Box::leak` immutable di dalam `OnceLock`.
+unsafe impl Send for CursorShapeInterfaces {}
+// SAFETY: Seluruh pointer merujuk alokasi `Box::leak` immutable di dalam `OnceLock`.
+unsafe impl Sync for CursorShapeInterfaces {}
+
+static CURSOR_SHAPE_INTERFACES: OnceLock<CursorShapeInterfaces> = OnceLock::new();
+
+impl CursorShapeInterfaces {
+    /// init - Menginisialisasi descriptor `cursor-shape-v1` sekali dan mengembalikannya.
+    pub fn init(wl_pointer_iface: *const WlInterface) -> Self {
+        *CURSOR_SHAPE_INTERFACES.get_or_init(|| Self::build(wl_pointer_iface))
+    }
+
+    fn build(wl_pointer_iface: *const WlInterface) -> Self {
+        let null_types = leak_types(vec![core::ptr::null(); 2]);
+        let device_iface = leak_interface(WlInterface {
+            name: c"wp_cursor_shape_device_v1".as_ptr(),
+            version: 1,
+            method_count: 2,
+            methods: leak_messages(vec![
+                WlMessage {
+                    name: c"destroy".as_ptr(),
+                    signature: c"".as_ptr(),
+                    types: null_types,
+                },
+                WlMessage {
+                    name: c"set_shape".as_ptr(),
+                    signature: c"uu".as_ptr(),
+                    types: null_types,
+                },
+            ]),
+            event_count: 0,
+            events: core::ptr::null(),
+        });
+        let manager_iface = leak_interface(WlInterface {
+            name: c"wp_cursor_shape_manager_v1".as_ptr(),
+            version: 1,
+            method_count: 3,
+            methods: leak_messages(vec![
+                WlMessage {
+                    name: c"destroy".as_ptr(),
+                    signature: c"".as_ptr(),
+                    types: null_types,
+                },
+                WlMessage {
+                    name: c"get_pointer".as_ptr(),
+                    signature: c"no".as_ptr(),
+                    types: leak_types(vec![device_iface, wl_pointer_iface]),
+                },
+                WlMessage {
+                    name: c"get_tablet_tool_v2".as_ptr(),
+                    signature: c"no".as_ptr(),
+                    types: leak_types(vec![device_iface, core::ptr::null()]),
+                },
+            ]),
+            event_count: 0,
+            events: core::ptr::null(),
+        });
+        Self {
+            manager: manager_iface,
+            device: device_iface,
         }
     }
 }
@@ -1064,6 +1153,33 @@ mod tests {
             let pref_sig =
                 core::ffi::CStr::from_ptr((*(*scaling.fractional_scale).events).signature);
             assert_eq!(pref_sig.to_bytes(), b"u");
+        }
+    }
+
+    #[test]
+    fn wayland_protocol_cursor_shape_interfaces_match_xml_v1() {
+        assert_eq!(WL_POINTER_SET_CURSOR, 0);
+        assert_eq!(WP_CURSOR_SHAPE_MGR_DESTROY, 0);
+        assert_eq!(WP_CURSOR_SHAPE_MGR_GET_POINTER, 1);
+        assert_eq!(WP_CURSOR_SHAPE_DEV_DESTROY, 0);
+        assert_eq!(WP_CURSOR_SHAPE_DEV_SET_SHAPE, 1);
+        assert_eq!(WP_CURSOR_SHAPE_DEFAULT, 1);
+
+        let null_iface = core::ptr::null::<WlInterface>();
+        let cs = CursorShapeInterfaces::build(null_iface);
+        // SAFETY: Pointer berasal dari `CursorShapeInterfaces::build` yang hidup `'static`.
+        unsafe {
+            assert_eq!((*cs.manager).version, 1);
+            assert_eq!((*cs.manager).method_count, 3);
+            assert_eq!((*cs.manager).event_count, 0);
+            let get_ptr_sig = core::ffi::CStr::from_ptr((*(*cs.manager).methods.add(1)).signature);
+            assert_eq!(get_ptr_sig.to_bytes(), b"no");
+
+            assert_eq!((*cs.device).version, 1);
+            assert_eq!((*cs.device).method_count, 2);
+            assert_eq!((*cs.device).event_count, 0);
+            let set_shape_sig = core::ffi::CStr::from_ptr((*(*cs.device).methods.add(1)).signature);
+            assert_eq!(set_shape_sig.to_bytes(), b"uu");
         }
     }
 }
