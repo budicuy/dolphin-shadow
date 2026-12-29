@@ -4401,6 +4401,7 @@ pub(crate) mod tests {
 
     #[test]
     fn win64_api_close_pseudo_handle_and_double_close_event_behave_safely() {
+        let _serial = ACTIVE_RUNTIME_TEST_LOCK.lock();
         let mut state = make_test_state();
 
         assert_eq!(state.close_handle_inner(Handle::STD_OUTPUT_HANDLE).0, 1);
@@ -4484,6 +4485,7 @@ pub(crate) mod tests {
 
     #[test]
     fn win64_api_virtual_alloc_protect_query_decommit_release_round_trip() {
+        let _serial = ACTIVE_RUNTIME_TEST_LOCK.lock();
         let mut state = make_test_state();
 
         // `size == 0` wajib ditolak sesuai kontrak Win32.
@@ -4537,6 +4539,7 @@ pub(crate) mod tests {
 
     #[test]
     fn win64_api_virtual_protect_allows_loaded_pe_module_page() {
+        let _serial = ACTIVE_RUNTIME_TEST_LOCK.lock();
         let mut state = make_test_state();
         let Some(page) = NonZeroUsize::new(4096) else {
             panic!("invalid page size");
@@ -4585,6 +4588,7 @@ pub(crate) mod tests {
 
     #[test]
     fn win64_api_heap_size_returns_real_allocation_size_or_max_on_invalid() {
+        let _serial = ACTIVE_RUNTIME_TEST_LOCK.lock();
         let mut state = make_test_state();
         let Some(nn) = state.process_heap.alloc(128, false) else {
             panic!("alloc failed");
@@ -4603,6 +4607,7 @@ pub(crate) mod tests {
 
     #[test]
     fn win64_api_virtual_protect_rejects_cross_module_range_and_preserves_prior_protect() {
+        let _serial = ACTIVE_RUNTIME_TEST_LOCK.lock();
         let mut state = make_test_state();
         let Some(two_pages) = NonZeroUsize::new(8192) else {
             panic!("invalid page size");
@@ -4668,6 +4673,7 @@ pub(crate) mod tests {
 
     #[test]
     fn win64_api_duplicate_handle_for_event_has_independent_lifetime() {
+        let _serial = ACTIVE_RUNTIME_TEST_LOCK.lock();
         let mut state = make_test_state();
 
         let Ok(ev_id) = state
@@ -4857,6 +4863,7 @@ pub(crate) mod tests {
 
     #[test]
     fn win64_api_rtl_virtual_unwind_returns_ehandler_and_handler_data_pointer() {
+        let _serial = ACTIVE_RUNTIME_TEST_LOCK.lock();
         let mut state = make_test_state();
         let Some(page_len) = NonZeroUsize::new(4096) else {
             panic!("constant page size");
@@ -4902,7 +4909,6 @@ pub(crate) mod tests {
             spans,
         );
 
-        let _serial = ACTIVE_RUNTIME_TEST_LOCK.lock();
         let lock = FutexLock::new(state);
         let _guard = ActiveRuntimeGuard::install(&lock);
         let mut ctx = X64Context {
@@ -4951,6 +4957,7 @@ pub(crate) mod tests {
 
     #[test]
     fn win64_api_lookup_function_entry_for_return_addr_hits_exact_end_address() {
+        let _serial = ACTIVE_RUNTIME_TEST_LOCK.lock();
         let mut state = make_test_state();
         let Some(page_len) = NonZeroUsize::new(4096) else {
             panic!("constant page size");
@@ -4985,7 +4992,6 @@ pub(crate) mod tests {
             Some((portable_executable::RelativeVirtualAddress::new(0x400), 1)),
             spans,
         );
-        let _serial = ACTIVE_RUNTIME_TEST_LOCK.lock();
         let lock = FutexLock::new(state);
         let _guard = ActiveRuntimeGuard::install(&lock);
         let mut img_base = 0u64;

@@ -3118,6 +3118,7 @@ mod tests {
             panic!("missing K32GetModuleInformation");
         };
 
+        let _serial = crate::win64_api::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
         let mut state = crate::win64_api::tests::make_test_state_for_sibling();
         let path_nul = b"/tmp/win64_w4b_file_info_ex_test.bin\0";
         let _ = crate::syscall::sys_unlinkat(FileDescriptor::AT_FDCWD, path_nul, 0);
@@ -3162,7 +3163,6 @@ mod tests {
             smallvec::SmallVec::new(),
         );
 
-        let _serial = crate::win64_api::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
         let lock = crate::sync_primitives::FutexLock::new(state);
         let _guard = crate::win64_api::ActiveRuntimeGuard::install(&lock);
         let to_ptr = |va: VirtualAddress| {

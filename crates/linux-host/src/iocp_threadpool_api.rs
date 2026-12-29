@@ -949,7 +949,7 @@ extern "win64" fn k32_map_view_of_file_ex(
     desired_access: u32,
     offset_high: u32,
     offset_low: u32,
-    num_bytes: usize,
+    num_bytes: u64,
     _base_address: u64,
 ) -> *mut u8 {
     let ptr = k32_map_view_of_file(
@@ -957,7 +957,7 @@ extern "win64" fn k32_map_view_of_file_ex(
         desired_access,
         offset_high,
         offset_low,
-        u64::try_from(num_bytes).unwrap_or(0),
+        num_bytes,
     );
     trace_named_call("kernel32.dll", "MapViewOfFileEx", u64::try_from(ptr.addr()).unwrap_or(0));
     ptr
@@ -1127,7 +1127,7 @@ extern "win64" fn k32_get_thread_times(
     1
 }
 
-extern "win64" fn k32_heap_compact(_heap: u64, _flags: u32) -> usize {
+extern "win64" fn k32_heap_compact(_heap: u64, _flags: u32) -> u64 {
     0
 }
 

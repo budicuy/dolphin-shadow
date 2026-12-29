@@ -911,6 +911,49 @@ extern "win64" fn user32_send_message_callback_w(
     1
 }
 
+fn parse_format_uint(bytes: &[u8], idx: &mut usize) -> usize {
+    let mut val = 0usize;
+    while *idx < bytes.len() && bytes[*idx].is_ascii_digit() {
+        val = val
+            .saturating_mul(10)
+            .saturating_add(usize::from(bytes[*idx] - b'0'))
+            .min(1024);
+        *idx += 1;
+    }
+    val
+}
+
+fn push_padded_field(
+    out: &mut Vec<u8>,
+    prefix: &[u8],
+    body: &[u8],
+    width: usize,
+    left_align: bool,
+    zero_pad: bool,
+) {
+    let content_len = prefix.len().saturating_add(body.len());
+    let pad = width.saturating_sub(content_len);
+    if left_align {
+        out.extend_from_slice(prefix);
+        out.extend_from_slice(body);
+        for _ in 0..pad {
+            out.push(b' ');
+        }
+    } else if zero_pad {
+        out.extend_from_slice(prefix);
+        for _ in 0..pad {
+            out.push(b'0');
+        }
+        out.extend_from_slice(body);
+    } else {
+        for _ in 0..pad {
+            out.push(b' ');
+        }
+        out.extend_from_slice(prefix);
+        out.extend_from_slice(body);
+    }
+}
+
 extern "win64" fn user32_wvsprintf_a(
     out_buf: *mut u8,
     fmt_ptr: *const u8,
@@ -927,6 +970,58 @@ extern "win64" fn user32_wvsprintf_a(
     while idx < fmt.len() && out.len() < 1023 {
         if fmt[idx] == b'%' && idx + 1 < fmt.len() {
             idx += 1;
+            if fmt[idx] == b'%' {
+                out.push(b'%');
+                idx += 1;
+                continue;
+            }
+            let mut left_align = false;
+            let mut force_sign = false;
+            let mut space_sign = false;
+            let mut alt_form = false;
+            let mut zero_pad = false;
+            while idx < fmt.len() {
+                match fmt[idx] {
+                    b'-' => left_align = true,
+                    b'+' => force_sign = true,
+                    b' ' => space_sign = true,
+                    b'#' => alt_form = true,
+                    b'0' => zero_pad = true,
+                    _ => break,
+                }
+                idx += 1;
+            }
+            let width = parse_format_uint(fmt, &mut idx);
+            let precision = if idx < fmt.len() && fmt[idx] == b'.' {
+                idx += 1;
+                Some(parse_format_uint(fmt, &mut idx))
+            } else {
+                None
+            };
+            let mut is_wide_int = false;
+            if idx < fmt.len() {
+                if fmt[idx] == b'I'
+                    && idx + 2 < fmt.len()
+                    && fmt[idx + 1] == b'6'
+                    && fmt[idx + 2] == b'4'
+                {
+                    is_wide_int = true;
+                    idx += 3;
+                } else if fmt[idx] == b'l' {
+                    if idx + 1 < fmt.len() && fmt[idx + 1] == b'l' {
+                        is_wide_int = true;
+                        idx += 2;
+                    } else {
+                        // Windows x64 `long` is 32-bit; `val` is still read from a 64-bit slot.
+                        idx += 1;
+                    }
+                } else if fmt[idx] == b'h' {
+                    idx += 1;
+                }
+            }
+            if idx >= fmt.len() {
+                break;
+            }
             let spec = fmt[idx];
             if spec == b'%' {
                 out.push(b'%');
@@ -943,35 +1038,88 @@ extern "win64" fn user32_wvsprintf_a(
             };
             match spec {
                 b'd' | b'i' => {
-                    let s = format!(
-                        "{}",
-                        i32::from_ne_bytes(
-                            u32::try_from(val & 0xFFFF_FFFF).unwrap_or(0).to_ne_bytes()
+                    let signed = if is_wide_int {
+                        val.cast_signed()
+                    } else {
+                        i64::from(
+                            u32::try_from(val & 0xFFFF_FFFF)
+                                .unwrap_or(0)
+                                .cast_signed(),
                         )
+                    };
+                    let (prefix, mag) = if signed < 0 {
+                        (&b"-"[..], signed.unsigned_abs())
+                    } else if force_sign {
+                        (&b"+"[..], signed.unsigned_abs())
+                    } else if space_sign {
+                        (&b" "[..], signed.unsigned_abs())
+                    } else {
+                        (&b""[..], signed.unsigned_abs())
+                    };
+                    let body = format!("{mag}");
+                    push_padded_field(
+                        &mut out,
+                        prefix,
+                        body.as_bytes(),
+                        width,
+                        left_align,
+                        zero_pad && precision.is_none(),
                     );
-                    out.extend_from_slice(s.as_bytes());
                 }
                 b'u' => {
-                    let s = format!("{}", u32::try_from(val & 0xFFFF_FFFF).unwrap_or(0));
-                    out.extend_from_slice(s.as_bytes());
+                    let mag = if is_wide_int { val } else { val & 0xFFFF_FFFF };
+                    let body = format!("{mag}");
+                    push_padded_field(
+                        &mut out,
+                        b"",
+                        body.as_bytes(),
+                        width,
+                        left_align,
+                        zero_pad && precision.is_none(),
+                    );
                 }
-                b'x' => {
-                    let s = format!("{:x}", u32::try_from(val & 0xFFFF_FFFF).unwrap_or(0));
-                    out.extend_from_slice(s.as_bytes());
+                b'x' | b'X' => {
+                    let mag = if is_wide_int { val } else { val & 0xFFFF_FFFF };
+                    let body = if spec == b'x' {
+                        format!("{mag:x}")
+                    } else {
+                        format!("{mag:X}")
+                    };
+                    let prefix = if alt_form && mag != 0 {
+                        if spec == b'x' { &b"0x"[..] } else { &b"0X"[..] }
+                    } else {
+                        &b""[..]
+                    };
+                    push_padded_field(
+                        &mut out,
+                        prefix,
+                        body.as_bytes(),
+                        width,
+                        left_align,
+                        zero_pad && precision.is_none(),
+                    );
                 }
-                b'X' => {
-                    let s = format!("{:X}", u32::try_from(val & 0xFFFF_FFFF).unwrap_or(0));
-                    out.extend_from_slice(s.as_bytes());
+                b'p' => {
+                    let body = format!("{val:016x}");
+                    push_padded_field(&mut out, b"", body.as_bytes(), width, left_align, false);
                 }
                 b's' => {
                     let sp =
                         core::ptr::with_exposed_provenance::<u8>(usize::try_from(val).unwrap_or(0));
-                    if !sp.is_null() {
-                        out.extend_from_slice(read_ansi_lossy(sp, 512).as_bytes());
-                    }
+                    let s = if sp.is_null() {
+                        String::new()
+                    } else {
+                        read_ansi_lossy(sp, 512)
+                    };
+                    let slice = match precision {
+                        Some(p) => &s.as_bytes()[..s.len().min(p)],
+                        None => s.as_bytes(),
+                    };
+                    push_padded_field(&mut out, b"", slice, width, left_align, false);
                 }
                 b'c' => {
-                    out.push(u8::try_from(val & 0xFF).unwrap_or(b'?'));
+                    let ch = [u8::try_from(val & 0xFF).unwrap_or(b'?')];
+                    push_padded_field(&mut out, b"", &ch, width, left_align, false);
                 }
                 other => {
                     out.push(b'%');
@@ -2663,5 +2811,47 @@ mod tests {
             t0.elapsed() >= std::time::Duration::from_millis(5),
             "expected bounded sleep instead of busy-spin on INFINITE"
         );
+    }
+
+    #[test]
+    fn user32_wvsprintf_a_parses_width_precision_long_and_pointer_modifiers() {
+        let mut out = [0u8; 128];
+        let text = c"abcdef";
+        let args: [u64; 5] = [
+            0xAB,
+            (-7i64).cast_unsigned(),
+            u64::try_from(text.as_ptr().addr()).unwrap_or(0),
+            0x1234_5678,
+            0x1_0000_0001,
+        ];
+        let n = user32_wvsprintf_a(
+            out.as_mut_ptr(),
+            c"%08x %ld %.3s %p %% %I64x".as_ptr().cast::<u8>(),
+            args.as_ptr(),
+        );
+        let written = usize::try_from(n).unwrap_or(0);
+        assert_eq!(
+            core::str::from_utf8(&out[..written]),
+            Ok("000000ab -7 abc 0000000012345678 % 100000001")
+        );
+        assert_eq!(out[written], 0);
+    }
+
+    #[test]
+    fn user32_enum_display_settings_w_stops_enumeration_past_mode_zero() {
+        // SAFETY: `DevModeWLayout` hanya berisi array dan integer primitif yang valid diinisialisasi nol.
+        let mut dm: DevModeWLayout = unsafe { core::mem::zeroed() };
+        assert_eq!(user32_enum_display_settings_w(core::ptr::null(), 0, &mut dm), 1);
+        assert!(dm.dm_pels_width > 0 && dm.dm_pels_height > 0);
+        assert_eq!(
+            user32_enum_display_settings_w(core::ptr::null(), u32::MAX, &mut dm),
+            1
+        );
+        assert_eq!(
+            user32_enum_display_settings_w(core::ptr::null(), u32::MAX - 1, &mut dm),
+            1
+        );
+        assert_eq!(user32_enum_display_settings_w(core::ptr::null(), 1, &mut dm), 0);
+        assert_eq!(user32_enum_display_settings_w(core::ptr::null(), 2, &mut dm), 0);
     }
 }

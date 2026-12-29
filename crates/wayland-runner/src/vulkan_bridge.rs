@@ -478,6 +478,16 @@ extern "win64" fn vk_create_win32_surface_khr(
     let create_fn: SysVkCreateWaylandSurface = unsafe { core::mem::transmute(raw_fn) };
     // SAFETY: `wl_display` dan `wl_surface` adalah pointer asli `libwayland-client.so.0`.
     let rc = unsafe { create_fn(instance, &wayland_info, allocator_ptr, surface_out) };
+    let surface_handle = if rc == VK_SUCCESS {
+        // SAFETY: `surface_out` telah diverifikasi non-null di awal fungsi.
+        unsafe { *surface_out }
+    } else {
+        0
+    };
+    eprintln!(
+        "[VISUAL] vkCreateWaylandSurfaceKHR hwnd=0x{:x} surface=0x{:x} (rc={rc})",
+        win32_info.hwnd, surface_handle
+    );
     linux_host::trace_named_call(
         "vulkan-1.dll",
         "vkCreateWin32SurfaceKHR",
@@ -509,6 +519,23 @@ extern "win64" fn vk_get_physical_device_win32_presentation_support_khr(
     supported
 }
 
+static PRESENT_FRAME_COUNT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// should_log_present_frame - Menentukan apakah frame presentasi Vulkan perlu dicatat ke stderr.
+///
+/// # Parameters
+/// - `frame`: Nomor urut frame berbasis 1.
+/// - `rc`: Kode kembalian `vkQueuePresentKHR`.
+///
+/// # Returns
+/// `true` untuk frame milestone (`1`, `10`, `60`, kelipatan `300`) atau saat terjadi error (`rc != 0`).
+///
+/// # Context
+/// Mencegah spam log per-frame sambil tetap membuktikan progres visual DX11 Wayland.
+fn should_log_present_frame(frame: u64, rc: i32) -> bool {
+    rc != 0 || matches!(frame, 1 | 10 | 60) || (frame > 0 && frame.is_multiple_of(300))
+}
+
 fn vk_queue_present_via_slot(slot: &AtomicUsize, queue: u64, present_info: *const u8) -> i32 {
     let raw_fn = slot.load(Ordering::Acquire);
     if raw_fn == 0 {
@@ -520,6 +547,10 @@ fn vk_queue_present_via_slot(slot: &AtomicUsize, queue: u64, present_info: *cons
     // SAFETY: `present_info` valid selama panggilan `vkQueuePresentKHR`.
     let rc = unsafe { f(queue, present_info) };
     pump_wayland_events();
+    let frame = PRESENT_FRAME_COUNT.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+    if should_log_present_frame(frame, rc) {
+        eprintln!("[VISUAL] vkQueuePresentKHR frame=#{frame} (rc={rc})");
+    }
     linux_host::trace_named_call(
         "vulkan-1.dll",
         "vkQueuePresentKHR",
@@ -828,5 +859,16 @@ mod tests {
         let destroy_inst: extern "win64" fn(u64, u64) =
             unsafe { core::mem::transmute(destroy_inst_addr) };
         destroy_inst(instance, 0);
+    }
+
+    #[test]
+    fn vulkan_bridge_should_log_present_frame_samples_milestones_and_errors() {
+        for frame in [1u64, 10, 60, 300, 600] {
+            assert!(should_log_present_frame(frame, 0), "expected log at frame {frame}");
+        }
+        assert!(should_log_present_frame(2, -1));
+        for frame in [2u64, 11, 59, 61] {
+            assert!(!should_log_present_frame(frame, 0), "unexpected log at frame {frame}");
+        }
     }
 }
