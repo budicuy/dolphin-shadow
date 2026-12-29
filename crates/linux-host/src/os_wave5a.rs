@@ -412,7 +412,35 @@ define_traced_stub!(k32_stub_create_fiber_ex, "kernel32.dll", "CreateFiberEx", S
 define_traced_stub!(k32_stub_create_remote_thread_ex, "kernel32.dll", "CreateRemoteThreadEx", StubReturnKind::Win32Error(ERROR_CALL_NOT_IMPLEMENTED));
 define_traced_stub!(k32_stub_get_console_window, "kernel32.dll", "GetConsoleWindow", StubReturnKind::Zero);
 define_traced_stub!(k32_stub_get_temp_file_name_a, "kernel32.dll", "GetTempFileNameA", StubReturnKind::Zero);
-define_traced_stub!(k32_stub_tz_to_sys, "kernel32.dll", "TzSpecificLocalTimeToSystemTime", StubReturnKind::Zero);
+extern "win64" fn k32_tz_specific_local_time_to_system_time(
+    tz_info: *const i32,
+    local_time: *const [u16; 8],
+    utc_time: *mut [u16; 8],
+) -> i32 {
+    if local_time.is_null() || utc_time.is_null() {
+        return 0;
+    }
+    // SAFETY: `local_time` menunjuk 16 byte `SYSTEMTIME` valid.
+    let st = unsafe { local_time.read_unaligned() };
+    let Some(ft_local) = crate::kernel32_wave3a::system_time_fields_to_filetime(st) else {
+        return 0;
+    };
+    let bias_mins: i64 = if tz_info.is_null() {
+        0
+    } else {
+        // SAFETY: Field pertama `TIME_ZONE_INFORMATION` adalah `Bias: LONG (i32)`.
+        i64::from(unsafe { tz_info.read_unaligned() })
+    };
+    let delta_100ns = bias_mins.saturating_mul(600_000_000);
+    let ft_utc = if delta_100ns >= 0 {
+        ft_local.saturating_add(u64::try_from(delta_100ns).unwrap_or(0))
+    } else {
+        ft_local.saturating_sub(delta_100ns.unsigned_abs())
+    };
+    // SAFETY: `utc_time` menunjuk 16 byte `SYSTEMTIME` writable.
+    unsafe { utc_time.write_unaligned(crate::kernel32_wave3a::filetime_to_system_time_fields(ft_utc)) };
+    1
+}
 
 /// resolve_kernel32_wave5a_symbol - Resolver 21 simbol tambahan `kernel32.dll` Wave 5A.
 pub fn resolve_kernel32_wave5a_symbol(name: &str) -> Option<VirtualAddress> {
@@ -433,7 +461,9 @@ pub fn resolve_kernel32_wave5a_symbol(name: &str) -> Option<VirtualAddress> {
         "SetConsoleTitleA" => (k32_set_console_title_a as *const ()).addr(),
         "SetThreadExecutionState" => (k32_set_thread_execution_state as *const ()).addr(),
         "TryAcquireSRWLockShared" => (k32_try_acquire_srw_lock_shared as *const ()).addr(),
-        "TzSpecificLocalTimeToSystemTime" => (k32_stub_tz_to_sys as *const ()).addr(),
+        "TzSpecificLocalTimeToSystemTime" => {
+            (k32_tz_specific_local_time_to_system_time as *const ()).addr()
+        }
         "UpdateProcThreadAttribute" => (k32_update_proc_thread_attribute as *const ()).addr(),
         "WaitForThreadpoolWorkCallbacks" => (k32_wait_for_threadpool_work_callbacks as *const ()).addr(),
         "WaitNamedPipeW" => (crate::cef_os_wave5b::k32_wait_named_pipe_w as *const ()).addr(),

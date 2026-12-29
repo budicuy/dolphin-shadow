@@ -2673,6 +2673,62 @@ pub(crate) fn filetime_to_system_time_fields(ft_100ns: u64) -> [u16; 8] {
     ]
 }
 
+/// system_time_fields_to_filetime - Mengonversi 8 field `SYSTEMTIME` ke `FILETIME` (100ns sejak 1601-01-01).
+///
+/// # Parameters
+/// - `st`: Array `[year, month, day_of_week, day, hour, minute, second, milliseconds]`.
+///
+/// # Returns
+/// `Some(ft_100ns)` bila tanggal dan waktu kalender valid, atau `None` bila di luar rentang.
+pub(crate) fn system_time_fields_to_filetime(st: [u16; 8]) -> Option<u64> {
+    const EPOCH_DIFF_SECS: i64 = 11_644_473_600;
+    let year = i64::from(st[0]);
+    let month = i64::from(st[1]);
+    let day = i64::from(st[3]);
+    let hour = i64::from(st[4]);
+    let minute = i64::from(st[5]);
+    let second = i64::from(st[6]);
+    let ms = u64::from(st[7]);
+    if !(1601..=30827).contains(&year)
+        || !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour >= 24
+        || minute >= 60
+        || second >= 60
+        || ms >= 1000
+    {
+        return None;
+    }
+    let leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+    let max_day = match month {
+        2 => {
+            if leap {
+                29
+            } else {
+                28
+            }
+        }
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
+    if day > max_day {
+        return None;
+    }
+    // Algoritma Howard Hinnant `days_from_civil` (invers tepat `civil_from_days`).
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let unix_days = era * 146_097 + doe - 719_468;
+    let total_secs = unix_days
+        .checked_mul(86_400)?
+        .checked_add(hour * 3600 + minute * 60 + second)?
+        .checked_add(EPOCH_DIFF_SECS)?;
+    let secs_u64 = u64::try_from(total_secs).ok()?;
+    secs_u64.checked_mul(10_000_000)?.checked_add(ms.checked_mul(10_000)?)
+}
+
 extern "win64" fn k32_get_system_time(out: *mut [u16; 8]) {
     if !out.is_null() {
         const EPOCH_DIFF_100NS: u128 = 116_444_736_000_000_000;
@@ -4623,5 +4679,56 @@ mod tests {
         assert_eq!(k32_unmap_view_of_file(view_ro), 1);
         assert_eq!(k32_unmap_view_of_file(view_all), 1);
         assert_eq!(crate::win64_api::win64_close_handle(h_map), 1);
+    }
+
+    #[test]
+    fn kernel32_system_time_to_file_time_and_tz_round_trip() {
+        let Some(va_st2ft) = resolve_kernel32_wave3a_symbol("SystemTimeToFileTime") else {
+            panic!("missing SystemTimeToFileTime");
+        };
+        let Some(va_ft2st) = resolve_kernel32_wave3a_symbol("FileTimeToSystemTime") else {
+            panic!("missing FileTimeToSystemTime");
+        };
+        let Some(va_tz) = resolve_kernel32_wave3a_symbol("SystemTimeToTzSpecificLocalTime") else {
+            panic!("missing SystemTimeToTzSpecificLocalTime");
+        };
+        // SAFETY: Ketiga alamat berasal dari `resolve_kernel32_wave3a_symbol` ber-ABI `extern "win64"`.
+        unsafe {
+            let st2ft: extern "win64" fn(*const [u16; 8], *mut [u32; 2]) -> i32 =
+                core::mem::transmute(core::ptr::with_exposed_provenance::<()>(
+                    usize::try_from(va_st2ft.as_u64()).unwrap_or(0),
+                ));
+            let ft2st: extern "win64" fn(*const [u32; 2], *mut [u16; 8]) -> i32 =
+                core::mem::transmute(core::ptr::with_exposed_provenance::<()>(
+                    usize::try_from(va_ft2st.as_u64()).unwrap_or(0),
+                ));
+            let st2tz: extern "win64" fn(*const u8, *const [u16; 8], *mut [u16; 8]) -> i32 =
+                core::mem::transmute(core::ptr::with_exposed_provenance::<()>(
+                    usize::try_from(va_tz.as_u64()).unwrap_or(0),
+                ));
+
+            // 1970-01-01 00:00:00.000 UTC == 116444736000000000 (100ns)
+            let epoch = [1970u16, 1, 4, 1, 0, 0, 0, 0];
+            let mut ft = [0u32; 2];
+            assert_eq!(st2ft(&epoch, &mut ft), 1);
+            let ft_u64 = (u64::from(ft[1]) << 32) | u64::from(ft[0]);
+            assert_eq!(ft_u64, 116_444_736_000_000_000);
+
+            // Leap day 2024-02-29 12:34:56.789 round-trips cleanly.
+            let leap = [2024u16, 2, 0, 29, 12, 34, 56, 789];
+            assert_eq!(st2ft(&leap, &mut ft), 1);
+            let mut back = [0u16; 8];
+            assert_eq!(ft2st(&ft, &mut back), 1);
+            assert_eq!((back[0], back[1], back[3], back[4], back[5], back[6], back[7]), (2024, 2, 29, 12, 34, 56, 789));
+
+            // Invalid non-leap 2025-02-29 must fail with 0.
+            let bad = [2025u16, 2, 0, 29, 0, 0, 0, 0];
+            assert_eq!(st2ft(&bad, &mut ft), 0);
+
+            // TZ conversion with NULL tz_info copies UTC cleanly.
+            let mut local = [0u16; 8];
+            assert_eq!(st2tz(core::ptr::null(), &leap, &mut local), 1);
+            assert_eq!((local[0], local[1], local[3], local[4]), (2024, 2, 29, 12));
+        }
     }
 }

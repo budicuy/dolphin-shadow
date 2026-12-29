@@ -420,6 +420,56 @@ extern "win64" fn k32_file_time_to_system_time(src: *const [u32; 2], dst: *mut [
     1
 }
 
+extern "win64" fn k32_system_time_to_file_time(src: *const [u16; 8], dst: *mut [u32; 2]) -> i32 {
+    if src.is_null() || dst.is_null() {
+        crate::win64_api::set_current_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    // SAFETY: `src` menunjuk 16 byte `SYSTEMTIME` valid.
+    let st = unsafe { src.read_unaligned() };
+    let Some(ft) = crate::kernel32_wave3a::system_time_fields_to_filetime(st) else {
+        crate::win64_api::set_current_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    let lo = u32::try_from(ft & 0xFFFF_FFFF).unwrap_or(0);
+    let hi = u32::try_from(ft >> 32).unwrap_or(0);
+    // SAFETY: `dst` menunjuk 8 byte `FILETIME` writable.
+    unsafe { dst.write_unaligned([lo, hi]) };
+    1
+}
+
+extern "win64" fn k32_system_time_to_tz_specific_local_time(
+    tz_info: *const i32,
+    utc_time: *const [u16; 8],
+    local_time: *mut [u16; 8],
+) -> i32 {
+    if utc_time.is_null() || local_time.is_null() {
+        crate::win64_api::set_current_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    // SAFETY: `utc_time` menunjuk 16 byte `SYSTEMTIME` valid.
+    let st = unsafe { utc_time.read_unaligned() };
+    let Some(ft_utc) = crate::kernel32_wave3a::system_time_fields_to_filetime(st) else {
+        crate::win64_api::set_current_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    let bias_mins: i64 = if tz_info.is_null() {
+        0
+    } else {
+        // SAFETY: Field pertama `TIME_ZONE_INFORMATION` adalah `Bias: LONG (i32)`.
+        i64::from(unsafe { tz_info.read_unaligned() })
+    };
+    let delta_100ns = bias_mins.saturating_mul(600_000_000);
+    let ft_local = if delta_100ns >= 0 {
+        ft_utc.saturating_sub(u64::try_from(delta_100ns).unwrap_or(0))
+    } else {
+        ft_utc.saturating_add(delta_100ns.unsigned_abs())
+    };
+    // SAFETY: `local_time` menunjuk 16 byte `SYSTEMTIME` writable.
+    unsafe { local_time.write_unaligned(crate::kernel32_wave3a::filetime_to_system_time_fields(ft_local)) };
+    1
+}
+
 extern "win64" fn k32_global_memory_status(lp_buf: *mut MemoryStatusLayout) {
     if lp_buf.is_null() {
         return;
@@ -640,8 +690,7 @@ define_traced_stub!(stub_set_threadpool_thread_maximum, "kernel32.dll", "SetThre
 define_traced_stub!(stub_sizeof_resource, "kernel32.dll", "SizeofResource", StubReturnKind::Win32Error(120));
 define_traced_stub!(stub_start_threadpool_io, "kernel32.dll", "StartThreadpoolIo", StubReturnKind::Win32Error(120));
 define_traced_stub!(stub_switch_to_fiber, "kernel32.dll", "SwitchToFiber", StubReturnKind::Win32Error(120));
-define_traced_stub!(stub_system_time_to_file_time, "kernel32.dll", "SystemTimeToFileTime", StubReturnKind::Win32Error(120));
-define_traced_stub!(stub_system_time_to_tz_specific_local_time, "kernel32.dll", "SystemTimeToTzSpecificLocalTime", StubReturnKind::Win32Error(120));
+
 define_traced_stub!(stub_terminate_thread, "kernel32.dll", "TerminateThread", StubReturnKind::Win32Error(120));
 define_traced_stub!(stub_thread32_next, "kernel32.dll", "Thread32Next", StubReturnKind::Win32Error(120));
 define_traced_stub!(stub_virtual_protect_ex, "kernel32.dll", "VirtualProtectEx", StubReturnKind::Win32Error(120));
@@ -750,8 +799,10 @@ pub fn resolve_kernel32_wave3a_stub(name: &str) -> Option<VirtualAddress> {
         "SubmitThreadpoolWork" => (crate::iocp_threadpool_api::k32_submit_threadpool_work as *const ()).addr(),
         "SuspendThread" => (crate::thread_suspend::k32_suspend_thread as *const ()).addr(),
         "SwitchToFiber" => (stub_switch_to_fiber as *const ()).addr(),
-        "SystemTimeToFileTime" => (stub_system_time_to_file_time as *const ()).addr(),
-        "SystemTimeToTzSpecificLocalTime" => (stub_system_time_to_tz_specific_local_time as *const ()).addr(),
+        "SystemTimeToFileTime" => (k32_system_time_to_file_time as *const ()).addr(),
+        "SystemTimeToTzSpecificLocalTime" => {
+            (k32_system_time_to_tz_specific_local_time as *const ()).addr()
+        }
         "TerminateThread" => (stub_terminate_thread as *const ()).addr(),
         "Thread32Next" => (stub_thread32_next as *const ()).addr(),
         "VirtualProtectEx" => (stub_virtual_protect_ex as *const ()).addr(),
