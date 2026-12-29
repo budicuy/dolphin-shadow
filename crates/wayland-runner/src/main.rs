@@ -173,6 +173,13 @@ fn current_euid() -> u32 {
 ///
 /// # Returns
 /// Pasangan `(ipc_root_path, should_cleanup_on_exit)`.
+/// prepare_dxvk_state_cache_windows_path - Membuat `<prefix>/drive_c/dxvk_cache` dan mengembalikan `C:\dxvk_cache`.
+fn prepare_dxvk_state_cache_windows_path(prefix_root: &str) -> String {
+    let host_dir = format!("{prefix_root}/drive_c/dxvk_cache");
+    let _ = std::fs::create_dir_all(&host_dir);
+    r"C:\dxvk_cache".to_string()
+}
+
 fn resolve_ipc_root(
     env_ipc_root: Option<&str>,
     prefix_dir: Option<&str>,
@@ -407,9 +414,9 @@ fn run_cli() -> Result<i32, String> {
                 let _ = fs_init.initialize_thin_prefix();
                 let _ = fs_init.sync_system_fonts();
                 if std::env::var_os("DXVK_STATE_CACHE_PATH").is_none() {
-                    let cache_dir = format!("{pfx_str}/dxvk_cache");
+                    let win_cache_dir = prepare_dxvk_state_cache_windows_path(&pfx_str);
                     // SAFETY: Dieksekusi sebelum thread guest atau Vulkan/Wayland dibuat.
-                    unsafe { std::env::set_var("DXVK_STATE_CACHE_PATH", cache_dir) };
+                    unsafe { std::env::set_var("DXVK_STATE_CACHE_PATH", win_cache_dir) };
                 }
                 (pfx_str, PrefixMode::ThinPrefix, Some(map))
             } else {
@@ -669,5 +676,19 @@ mod tests {
             parsed.forwarded_flags
         );
         assert!(parsed.forwarded_flags.iter().any(|f| f == "--stub-wintrust"));
+    }
+
+    #[test]
+    fn dxvk_state_cache_uses_windows_drive_c_path_and_creates_host_dir() {
+        let tmp = std::env::temp_dir().join(format!(
+            "win64_dxvk_cache_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let pfx = tmp.to_string_lossy().to_string();
+        let win_path = super::prepare_dxvk_state_cache_windows_path(&pfx);
+        assert_eq!(win_path, r"C:\dxvk_cache");
+        assert!(tmp.join("drive_c").join("dxvk_cache").is_dir());
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

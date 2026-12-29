@@ -10,9 +10,9 @@ use windows_runtime::path::{
 
 use crate::HostError;
 use crate::syscall::{
-    Errno, FileDescriptor, O_APPEND, O_CLOEXEC, O_CREAT, O_DIRECTORY, O_EXCL, O_RDONLY, O_RDWR,
-    O_TRUNC, O_WRONLY, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG, sys_close, sys_getdents64, sys_lstat,
-    sys_mkdirat, sys_openat, sys_symlinkat,
+    Errno, FileDescriptor, O_APPEND, O_CLOEXEC, O_CREAT, O_DIRECTORY, O_EXCL, O_PATH, O_RDONLY,
+    O_RDWR, O_TRUNC, O_WRONLY, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG, sys_close, sys_getdents64,
+    sys_lstat, sys_mkdirat, sys_openat, sys_symlinkat,
 };
 
 const MAX_FONT_SCAN_DEPTH: usize = 6;
@@ -62,6 +62,33 @@ fn ascii_eq_ignore_case(left: &[u8], right: &[u8]) -> bool {
 
 /// match_child_case_insensitive - Mencari nama entri di `dir_path` yang cocok secara case-insensitive.
 ///
+fn exact_path_exists(path_nul: &[u8]) -> bool {
+    match sys_openat(FileDescriptor::AT_FDCWD, path_nul, O_PATH | O_CLOEXEC, 0) {
+        Ok(fd) => {
+            let _ = sys_close(fd);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+fn exact_dir_exists(path_nul: &[u8]) -> bool {
+    match sys_openat(
+        FileDescriptor::AT_FDCWD,
+        path_nul,
+        O_PATH | O_DIRECTORY | O_CLOEXEC,
+        0,
+    ) {
+        Ok(fd) => {
+            let _ = sys_close(fd);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// match_child_case_insensitive - Mencari entri direktori yang cocok (jalur cepat eksak dulu, baru `getdents64`).
+///
 /// # Parameters
 /// - `dir_path`: Path direktori Linux tanpa `\0` akhir.
 /// - `target_name`: Nama segmen target.
@@ -70,8 +97,22 @@ fn ascii_eq_ignore_case(left: &[u8], right: &[u8]) -> bool {
 /// `Some(SmallVec<[u8; 64]>)` nama aktual pada disk bila ditemukan.
 ///
 /// # Context
-/// Membaca entri dengan `sys_getdents64` dan selalu menutup fd direktori sebelum kembali.
+/// Mencoba lookup kernel `O_PATH` persis huruf terlebih dahulu agar direktori besar (10.000+ berkas)
+/// selesai dalam 1 syscall O(1); jatuh ke pemindaian `sys_getdents64` hanya bila casing berbeda.
 fn match_child_case_insensitive(dir_path: &[u8], target_name: &[u8]) -> Option<SmallVec<[u8; 64]>> {
+    // Jalur cepat O(1): coba nama eksak langsung melalui dcache kernel tanpa membuka direktori.
+    if !target_name.is_empty() && !target_name.contains(&b'/') {
+        let mut exact = SmallVec::<[u8; 256]>::new();
+        exact.extend_from_slice(if dir_path.is_empty() { b"." } else { dir_path });
+        push_segment(&mut exact, target_name);
+        let exact_nul = push_nul(&exact);
+        if exact_path_exists(&exact_nul) {
+            let mut found = SmallVec::<[u8; 64]>::new();
+            found.extend_from_slice(target_name);
+            return Some(found);
+        }
+    }
+
     let mut dir_nul = SmallVec::<[u8; 256]>::new();
     dir_nul.extend_from_slice(dir_path);
     if dir_nul.is_empty() {
@@ -366,6 +407,18 @@ impl HostFilesystem {
             .drive_map
             .find_drive(parsed.drive)
             .ok_or(HostError::SyscallFailed(Errno::ENOENT))?;
+
+        // Jalur cepat O(1): uji path eksak langsung lewat satu syscall `O_PATH` sebelum scan segmen.
+        let mut direct = SmallVec::<[u8; 256]>::new();
+        direct.extend_from_slice(drive_mapping.host_root());
+        for segment in &parsed.segments.segments {
+            push_segment(&mut direct, segment);
+        }
+        let direct_nul = push_nul(&direct);
+        if exact_path_exists(&direct_nul) {
+            return Ok(direct_nul);
+        }
+
         let mut current = SmallVec::<[u8; 256]>::new();
         current.extend_from_slice(drive_mapping.host_root());
         for segment in &parsed.segments.segments {
@@ -388,11 +441,40 @@ impl HostFilesystem {
             .drive_map
             .find_drive(parsed.drive)
             .ok_or(HostError::SyscallFailed(Errno::ENOENT))?;
-        let last_index = parsed.segments.segments.len().saturating_sub(1);
+        let segs = &parsed.segments.segments;
+        if segs.is_empty() {
+            let mut root = SmallVec::<[u8; 256]>::new();
+            root.extend_from_slice(drive_mapping.host_root());
+            return Ok(push_nul(&root));
+        }
+        let last_index = segs.len().saturating_sub(1);
+
+        // Jalur cepat O(1): bila seluruh direktori induk persis ada, hindari pemindaian semua segmen atas.
+        let mut direct_parent = SmallVec::<[u8; 256]>::new();
+        direct_parent.extend_from_slice(drive_mapping.host_root());
+        for segment in &segs[..last_index] {
+            push_segment(&mut direct_parent, segment);
+        }
+        let parent_nul = push_nul(&direct_parent);
+        if exact_dir_exists(&parent_nul) {
+            let last = &segs[last_index];
+            let mut exact_full = direct_parent.clone();
+            push_segment(&mut exact_full, last);
+            let exact_full_nul = push_nul(&exact_full);
+            if exact_path_exists(&exact_full_nul) {
+                return Ok(exact_full_nul);
+            }
+            if let Some(actual) = match_child_case_insensitive(&direct_parent, last) {
+                push_segment(&mut direct_parent, &actual);
+                return Ok(push_nul(&direct_parent));
+            }
+            return Ok(exact_full_nul);
+        }
+
         let mut current = SmallVec::<[u8; 256]>::new();
         current.extend_from_slice(drive_mapping.host_root());
 
-        for (index, segment) in parsed.segments.segments.iter().enumerate() {
+        for (index, segment) in segs.iter().enumerate() {
             if let Some(actual) = match_child_case_insensitive(&current, segment) {
                 push_segment(&mut current, &actual);
             } else if index == last_index {
@@ -404,10 +486,57 @@ impl HostFilesystem {
         Ok(push_nul(&current))
     }
 
+    /// stat_entry - Mengambil `DirectoryEntryInfo` satu berkas/folder tunggal secara O(1) tanpa scan direktori.
+    ///
+    /// # Parameters
+    /// - `windows_path`: Path Windows tanpa wildcard (`*`/`?`).
+    ///
+    /// # Returns
+    /// `DirectoryEntryInfo` lengkap (nama aktual di disk, jenis, ukuran, mtime).
+    ///
+    /// # Errors
+    /// Mengembalikan `HostError::SyscallFailed` bila berkas tidak ditemukan atau `lstat` gagal.
+    pub fn stat_entry(&self, windows_path: &str) -> Result<DirectoryEntryInfo, HostError> {
+        let path_nul = self.resolve_existing_path(windows_path)?;
+        let st = sys_lstat(&path_nul).map_err(HostError::SyscallFailed)?;
+        let path_bytes = path_nul.strip_suffix(&[0]).unwrap_or(&path_nul);
+        let base_bytes = path_bytes
+            .rsplit(|&b| b == b'/')
+            .find(|seg| !seg.is_empty())
+            .unwrap_or(path_bytes);
+        let is_dir = (st.st_mode & S_IFMT) == S_IFDIR;
+        let size = if is_dir {
+            0
+        } else {
+            u64::try_from(st.st_size.max(0)).unwrap_or(0)
+        };
+        let mut name = SmallVec::<[u8; 64]>::new();
+        name.extend_from_slice(base_bytes);
+        Ok(DirectoryEntryInfo {
+            name,
+            kind: if is_dir {
+                DirectoryEntryKind::Directory
+            } else {
+                DirectoryEntryKind::File
+            },
+            size,
+            mtime_sec: st.st_mtime_sec,
+        })
+    }
+
     /// list_directory_entries - Membaca daftar berkas & subfolder untuk `FindFirstFile*`.
     pub fn list_directory_entries(
         &self,
         windows_dir: &str,
+    ) -> Result<SmallVec<[DirectoryEntryInfo; 32]>, HostError> {
+        self.list_directory_entries_filtered(windows_dir, |_| true)
+    }
+
+    /// list_directory_entries_filtered - Membaca entri direktori yang lolos `pred`, menghindari `lstat` pada entri tak cocok.
+    pub fn list_directory_entries_filtered<F: FnMut(&[u8]) -> bool>(
+        &self,
+        windows_dir: &str,
+        mut pred: F,
     ) -> Result<SmallVec<[DirectoryEntryInfo; 32]>, HostError> {
         let dir_nul = self.resolve_existing_path(windows_dir)?;
         let dir_bytes = dir_nul.strip_suffix(&[0]).unwrap_or(&dir_nul);
@@ -441,7 +570,11 @@ impl HostFilesystem {
                     .position(|byte| *byte == 0)
                     .unwrap_or(name_area.len());
                 let entry_name = &name_area[..name_len];
-                if entry_name != b"." && entry_name != b".." && !entry_name.is_empty() {
+                if entry_name != b"."
+                    && entry_name != b".."
+                    && !entry_name.is_empty()
+                    && pred(entry_name)
+                {
                     let mut child_path = SmallVec::<[u8; 256]>::new();
                     child_path.extend_from_slice(dir_bytes);
                     push_segment(&mut child_path, entry_name);
@@ -769,5 +902,60 @@ mod tests {
             fs.resolve_existing_path(r"Z:\etc\passwd"),
             Err(HostError::SyscallFailed(Errno::ENOENT))
         );
+    }
+
+    #[test]
+    fn filesystem_stat_entry_and_filtered_listing_resolve_exact_and_ci() {
+        extern crate alloc;
+        let pid = crate::syscall::sys_getpid();
+        let dir = alloc::format!("/tmp/win64_fs_fast_{pid}");
+        let mut dir_nul = dir.as_bytes().to_vec();
+        dir_nul.push(0);
+        let _ = sys_mkdirat(FileDescriptor::AT_FDCWD, &dir_nul, 0o755);
+
+        let f1 = alloc::format!("{dir}/AssetOne.blk");
+        let f2 = alloc::format!("{dir}/Other.txt");
+        for (p, payload) in [(&f1, b"1234567" as &[u8]), (&f2, b"ab" as &[u8])] {
+            let mut nul = p.as_bytes().to_vec();
+            nul.push(0);
+            if let Ok(fd) = sys_openat(
+                FileDescriptor::AT_FDCWD,
+                &nul,
+                O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC,
+                0o644,
+            ) {
+                let _ = sys_write(fd, payload);
+                let _ = sys_close(fd);
+            }
+        }
+
+        let fs = HostFilesystem::new(dir.as_bytes());
+        let Ok(exact) = fs.stat_entry(r"C:\AssetOne.blk") else {
+            panic!("exact stat_entry must succeed");
+        };
+        assert_eq!(exact.name.as_slice(), b"AssetOne.blk");
+        assert_eq!(exact.size, 7);
+        assert_eq!(exact.kind, DirectoryEntryKind::File);
+
+        let Ok(ci) = fs.stat_entry(r"C:\assetone.BLK") else {
+            panic!("case-insensitive stat_entry must succeed");
+        };
+        assert_eq!(ci.name.as_slice(), b"AssetOne.blk");
+        assert_eq!(ci.size, 7);
+
+        let Ok(filtered) = fs.list_directory_entries_filtered(r"C:\", |name| {
+            name.ends_with(b".blk")
+        }) else {
+            panic!("list_directory_entries_filtered must succeed");
+        };
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].name.as_slice(), b"AssetOne.blk");
+
+        for p in [&f1, &f2] {
+            let mut nul = p.as_bytes().to_vec();
+            nul.push(0);
+            let _ = crate::syscall::sys_unlinkat(FileDescriptor::AT_FDCWD, &nul, 0);
+        }
+        let _ = crate::syscall::sys_unlinkat(FileDescriptor::AT_FDCWD, &dir_nul, 0x200);
     }
 }

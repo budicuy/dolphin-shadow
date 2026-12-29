@@ -1224,12 +1224,20 @@ fn fill_find_data_a(dst: *mut Win32FindDataALayout, entry: &crate::filesystem::D
 
 fn begin_find_session(win_path: &str) -> Option<(u64, crate::filesystem::DirectoryEntryInfo)> {
     let (dir, pat) = split_dir_and_pattern(win_path);
-    let entries = with_active_runtime(|state| state.module_loader.filesystem().list_directory_entries(dir))?.ok()?;
+    let fs = with_active_runtime(|state| state.module_loader.filesystem().clone())?;
     let pat_bytes = pat.as_bytes();
-    let first_idx = entries
-        .iter()
-        .position(|e| wildcard_match_ci(pat_bytes, &e.name))?;
-    let first_entry = entries[first_idx].clone();
+    let has_wildcard = pat_bytes.contains(&b'*') || pat_bytes.contains(&b'?');
+    let entries = if !has_wildcard && !pat_bytes.is_empty() {
+        // Jalur cepat O(1) tanpa scan direktori: `File.Exists`/`FindFirstFile` nama berkas tunggal.
+        let single = fs.stat_entry(win_path).ok()?;
+        let mut one = SmallVec::<[crate::filesystem::DirectoryEntryInfo; 32]>::new();
+        one.push(single);
+        one
+    } else {
+        fs.list_directory_entries_filtered(dir, |name| wildcard_match_ci(pat_bytes, name))
+            .ok()?
+    };
+    let first_entry = entries.first()?.clone();
     let id = NEXT_FIND_ID.fetch_add(1, Ordering::Relaxed).max(1);
     let mut pattern_lower = SmallVec::<[u8; 64]>::new();
     pattern_lower.extend_from_slice(pat_bytes);
@@ -1237,7 +1245,7 @@ fn begin_find_session(win_path: &str) -> Option<(u64, crate::filesystem::Directo
         id,
         entries,
         pattern_lower,
-        cursor: first_idx + 1,
+        cursor: 1,
     });
     let handle = with_active_runtime(|state| {
         state
@@ -1389,22 +1397,28 @@ extern "win64" fn k32_find_close(handle: u64) -> i32 {
     0
 }
 
+fn stat_windows_path_lockfree(win_path: &str) -> Option<(u32, u64)> {
+    let fs = with_active_runtime(|state| state.module_loader.filesystem().clone())?;
+    let nul = fs.resolve_existing_path(win_path).ok()?;
+    let st = sys_lstat(&nul).ok()?;
+    let attrs = if (st.st_mode & S_IFMT) == S_IFDIR {
+        FILE_ATTRIBUTE_DIRECTORY
+    } else {
+        FILE_ATTRIBUTE_NORMAL
+    };
+    let size = u64::try_from(st.st_size.max(0)).unwrap_or(0);
+    Some((attrs, size))
+}
+
 extern "win64" fn k32_get_file_attributes_w(path: *const u16) -> u32 {
     let Some(bytes) = read_wide_string(path) else {
         set_current_last_error(ERROR_FILE_NOT_FOUND);
         return INVALID_FILE_ATTRIBUTES;
     };
     let s = core::str::from_utf8(&bytes).unwrap_or("");
-    let path_nul = with_active_runtime(|state| state.module_loader.filesystem().resolve_existing_path(s))
-        .and_then(Result::ok);
-    let Some(nul) = path_nul else {
-        set_current_last_error(ERROR_FILE_NOT_FOUND);
-        return INVALID_FILE_ATTRIBUTES;
-    };
-    match sys_lstat(&nul) {
-        Ok(st) if (st.st_mode & S_IFMT) == S_IFDIR => FILE_ATTRIBUTE_DIRECTORY,
-        Ok(_) => FILE_ATTRIBUTE_NORMAL,
-        Err(_) => {
+    match stat_windows_path_lockfree(s) {
+        Some((attrs, _)) => attrs,
+        None => {
             set_current_last_error(ERROR_FILE_NOT_FOUND);
             INVALID_FILE_ATTRIBUTES
         }
@@ -1417,53 +1431,65 @@ extern "win64" fn k32_get_file_attributes_a(path: *const u8) -> u32 {
         return INVALID_FILE_ATTRIBUTES;
     };
     let s = core::str::from_utf8(&bytes).unwrap_or("");
-    let path_nul = with_active_runtime(|state| state.module_loader.filesystem().resolve_existing_path(s))
-        .and_then(Result::ok);
-    let Some(nul) = path_nul else {
-        set_current_last_error(ERROR_FILE_NOT_FOUND);
-        return INVALID_FILE_ATTRIBUTES;
-    };
-    match sys_lstat(&nul) {
-        Ok(st) if (st.st_mode & S_IFMT) == S_IFDIR => FILE_ATTRIBUTE_DIRECTORY,
-        Ok(_) => FILE_ATTRIBUTE_NORMAL,
-        Err(_) => INVALID_FILE_ATTRIBUTES,
+    match stat_windows_path_lockfree(s) {
+        Some((attrs, _)) => attrs,
+        None => {
+            set_current_last_error(ERROR_FILE_NOT_FOUND);
+            INVALID_FILE_ATTRIBUTES
+        }
     }
 }
 
 extern "win64" fn k32_get_file_attributes_ex_w(path: *const u16, _level: u32, out: *mut u8) -> i32 {
-    let attrs = k32_get_file_attributes_w(path);
-    if attrs == INVALID_FILE_ATTRIBUTES || out.is_null() {
+    if out.is_null() {
         return 0;
     }
-    // SAFETY: `WIN32_FILE_ATTRIBUTE_DATA` berukuran 36 byte.
+    let Some(bytes) = read_wide_string(path) else {
+        set_current_last_error(ERROR_FILE_NOT_FOUND);
+        return 0;
+    };
+    let s = core::str::from_utf8(&bytes).unwrap_or("");
+    let Some((attrs, size)) = stat_windows_path_lockfree(s) else {
+        set_current_last_error(ERROR_FILE_NOT_FOUND);
+        return 0;
+    };
+    // SAFETY: `WIN32_FILE_ATTRIBUTE_DATA` berukuran 36 byte (offset 28 = High, offset 32 = Low).
     unsafe {
         core::ptr::write_bytes(out, 0, 36);
         out.cast::<u32>().write_unaligned(attrs);
-    }
-    if let Some(bytes) = read_wide_string(path)
-        && let Ok(s) = core::str::from_utf8(&bytes)
-        && let Some(Ok(nul)) = with_active_runtime(|state| state.module_loader.filesystem().resolve_existing_path(s))
-        && let Ok(st) = sys_lstat(&nul)
-    {
-        let size = u64::try_from(st.st_size.max(0)).unwrap_or(0);
-        // SAFETY: Offset `28` = `nFileSizeHigh`, offset `32` = `nFileSizeLow`.
-        unsafe {
-            out.add(28).cast::<u32>().write_unaligned(u32::try_from(size >> 32).unwrap_or(0));
-            out.add(32).cast::<u32>().write_unaligned(u32::try_from(size & 0xFFFF_FFFF).unwrap_or(0));
-        }
+        out.add(28)
+            .cast::<u32>()
+            .write_unaligned(u32::try_from(size >> 32).unwrap_or(0));
+        out.add(32)
+            .cast::<u32>()
+            .write_unaligned(u32::try_from(size & 0xFFFF_FFFF).unwrap_or(0));
     }
     1
 }
 
 extern "win64" fn k32_get_file_attributes_ex_a(path: *const u8, _level: u32, out: *mut u8) -> i32 {
-    let attrs = k32_get_file_attributes_a(path);
-    if attrs == INVALID_FILE_ATTRIBUTES || out.is_null() {
+    if out.is_null() {
         return 0;
     }
+    let Some(bytes) = read_ansi_string(path) else {
+        set_current_last_error(ERROR_FILE_NOT_FOUND);
+        return 0;
+    };
+    let s = core::str::from_utf8(&bytes).unwrap_or("");
+    let Some((attrs, size)) = stat_windows_path_lockfree(s) else {
+        set_current_last_error(ERROR_FILE_NOT_FOUND);
+        return 0;
+    };
     // SAFETY: `WIN32_FILE_ATTRIBUTE_DATA` berukuran 36 byte.
     unsafe {
         core::ptr::write_bytes(out, 0, 36);
         out.cast::<u32>().write_unaligned(attrs);
+        out.add(28)
+            .cast::<u32>()
+            .write_unaligned(u32::try_from(size >> 32).unwrap_or(0));
+        out.add(32)
+            .cast::<u32>()
+            .write_unaligned(u32::try_from(size & 0xFFFF_FFFF).unwrap_or(0));
     }
     1
 }

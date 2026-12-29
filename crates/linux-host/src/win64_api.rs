@@ -2974,29 +2974,32 @@ fn create_file_common(
         return Handle::INVALID_HANDLE_VALUE.0;
     };
     let access = parse_win32_access(desired_access);
-    let res = with_runtime(|state| {
-        let Ok(fd) = state
-            .module_loader
-            .filesystem()
-            .open_file(path, access, disposition)
-        else {
-            return Err(ERROR_FILE_NOT_FOUND);
-        };
-        let Some(handle) = state
-            .handles
-            .insert_with_inherit(HandleEntry::File(FileDescriptorRaw(fd.as_raw())), inheritable)
-        else {
-            let _ = sys_close(fd);
-            return Err(Win32Error::ERROR_NOT_ENOUGH_MEMORY.0);
-        };
-        Ok(handle)
-    });
-    let raw = match res {
-        Some(Ok(h)) => h.0,
-        Some(Err(err)) => {
-            set_current_last_error(err);
-            Handle::INVALID_HANDLE_VALUE.0
-        }
+    // Lepas kunci global `ACTIVE_RUNTIME` sebelum syscall disk `open_file` agar streaming aset tidak memblokir thread lain.
+    let fs_snapshot = with_runtime(|state| state.module_loader.filesystem().clone());
+    let raw = match fs_snapshot {
+        Some(fs) => match fs.open_file(path, access, disposition) {
+            Ok(fd) => {
+                let inserted = with_runtime(|state| {
+                    state.handles.insert_with_inherit(
+                        HandleEntry::File(FileDescriptorRaw(fd.as_raw())),
+                        inheritable,
+                    )
+                })
+                .flatten();
+                match inserted {
+                    Some(h) => h.0,
+                    None => {
+                        let _ = sys_close(fd);
+                        set_current_last_error(Win32Error::ERROR_NOT_ENOUGH_MEMORY.0);
+                        Handle::INVALID_HANDLE_VALUE.0
+                    }
+                }
+            }
+            Err(_) => {
+                set_current_last_error(ERROR_FILE_NOT_FOUND);
+                Handle::INVALID_HANDLE_VALUE.0
+            }
+        },
         None => Handle::INVALID_HANDLE_VALUE.0,
     };
     trace_named_call("kernel32.dll", api_name, raw);
