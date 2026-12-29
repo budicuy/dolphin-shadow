@@ -893,6 +893,94 @@ extern "win64" fn shell32_sh_get_folder_path_a(
     0
 }
 
+/// parse_windows_command_line_argv - Mengurai command line sesuai aturan resmi `CommandLineToArgvW`.
+///
+/// Menangani `argv[0]` tanpa escaping backslash, aturan `2n`/`2n+1` backslash sebelum tanda kutip
+/// ganda (`\"`, `\\"`), double-quote `""` di dalam kutipan, serta argumen kosong `""`.
+fn parse_windows_command_line_argv(s: &str) -> alloc::vec::Vec<alloc::string::String> {
+    let mut parts = alloc::vec::Vec::new();
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    let len = bytes.len();
+
+    while i < len && matches!(bytes[i], b' ' | b'\t') {
+        i += 1;
+    }
+    if i >= len {
+        parts.push(alloc::string::String::from("app.exe"));
+        return parts;
+    }
+
+    // `argv[0]`: backslash diperlakukan literal; hanya tanda kutip ganda yang membatasi spasi.
+    let mut first = alloc::string::String::new();
+    if bytes[i] == b'"' {
+        i += 1;
+        let start = i;
+        while i < len && bytes[i] != b'"' {
+            i += 1;
+        }
+        first.push_str(s.get(start..i).unwrap_or(""));
+        if i < len && bytes[i] == b'"' {
+            i += 1;
+        }
+    } else {
+        let start = i;
+        while i < len && !matches!(bytes[i], b' ' | b'\t') {
+            i += 1;
+        }
+        first.push_str(s.get(start..i).unwrap_or(""));
+    }
+    parts.push(first);
+
+    // Argumen selanjutnya mengikuti aturan escaping `2n` / `2n+1` backslash Windows CRT.
+    loop {
+        while i < len && matches!(bytes[i], b' ' | b'\t') {
+            i += 1;
+        }
+        if i >= len {
+            break;
+        }
+        let mut arg = alloc::string::String::new();
+        let mut in_quote = false;
+        while i < len {
+            let mut bs = 0usize;
+            while i < len && bytes[i] == b'\\' {
+                bs += 1;
+                i += 1;
+            }
+            if i < len && bytes[i] == b'"' {
+                for _ in 0..(bs / 2) {
+                    arg.push('\\');
+                }
+                if bs % 2 == 1 {
+                    arg.push('"');
+                } else if in_quote && i + 1 < len && bytes[i + 1] == b'"' {
+                    arg.push('"');
+                    i += 1;
+                } else {
+                    in_quote = !in_quote;
+                }
+                i += 1;
+            } else {
+                for _ in 0..bs {
+                    arg.push('\\');
+                }
+                if i >= len || (!in_quote && matches!(bytes[i], b' ' | b'\t')) {
+                    break;
+                }
+                if let Some(ch) = s.get(i..).and_then(|rest| rest.chars().next()) {
+                    arg.push(ch);
+                    i += ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+        }
+        parts.push(arg);
+    }
+    parts
+}
+
 extern "win64" fn shell32_command_line_to_argv_w(
     cmd: *const u16,
     argc_out: *mut i32,
@@ -902,41 +990,7 @@ extern "win64" fn shell32_command_line_to_argv_w(
     }
     let text = read_wide_bytes(cmd).unwrap_or_default();
     let s = core::str::from_utf8(&text).unwrap_or("app.exe");
-    let mut parts: SmallVec<[&str; 8]> = SmallVec::new();
-    let mut in_quote = false;
-    let mut start: Option<usize> = None;
-    for (idx, ch) in s.char_indices() {
-        if ch == '"' {
-            in_quote = !in_quote;
-            if in_quote && start.is_none() {
-                start = Some(idx + 1);
-            } else if !in_quote
-                && let Some(st) = start.take()
-                && let Some(tok) = s.get(st..idx)
-            {
-                parts.push(tok);
-            }
-        } else if ch.is_whitespace() && !in_quote {
-            if let Some(st) = start.take()
-                && let Some(tok) = s.get(st..idx)
-            {
-                parts.push(tok);
-            }
-        } else if start.is_none() {
-            start = Some(idx);
-        }
-    }
-    if let Some(st) = start
-        && let Some(tok) = s.get(st..)
-    {
-        let trimmed = tok.trim_end_matches('"');
-        if !trimmed.is_empty() {
-            parts.push(trimmed);
-        }
-    }
-    if parts.is_empty() {
-        parts.push("app.exe");
-    }
+    let parts = parse_windows_command_line_argv(s);
     let ptr_table_bytes = u64::try_from(parts.len() * 8).unwrap_or(8);
     let table = win64_heap_alloc(
         windows_runtime::nt_types::Handle::PROCESS_HEAP_HANDLE.0,
@@ -2058,5 +2112,23 @@ mod tests {
             assert_eq!(u32::from_le_bytes([buf[100], buf[101], buf[102], buf[103]]), 6);
             assert_eq!(u32::from_le_bytes([buf[104], buf[105], buf[106], buf[107]]), 1);
         }
+    }
+
+    #[test]
+    fn shell32_command_line_to_argv_w_handles_escaped_json_quotes() {
+        let cmd = r#""D:\App\browser.exe" --proxy ch-1 "{\"path\":\".\\a.dll\",\"dir\":\"D:\\x\\y\"}" "trail\\" "" plain"#;
+        let args = parse_windows_command_line_argv(cmd);
+        assert_eq!(
+            args,
+            alloc::vec![
+                r"D:\App\browser.exe",
+                "--proxy",
+                "ch-1",
+                r#"{"path":".\\a.dll","dir":"D:\\x\\y"}"#,
+                r"trail\",
+                "",
+                "plain",
+            ]
+        );
     }
 }
