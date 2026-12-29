@@ -70,10 +70,9 @@ Seluruh runtime, loader PE64, jembatan sinkronisasi kernel `/dev/ntsync`, lapisa
 
 1. **Kualitas rasterisasi DirectWrite:** `crates/linux-host/src/truetype.rs` saat ini menggunakan supersampling `4×4` (17 level alpha); dapat ditingkatkan ke `8×8` atau *analytical coverage* jika diinginkan kehalusan sub-piksel lebih tinggi.
 2. **Isolasi volume PipeWire per aplikasi:** `pipewire_audio.rs` memakai `media.name = win64-audio-out` bersama; memberi `application.name` per nama `.exe` akan memisahkan state mute WirePlumber antar game.
-3. **Sisa folder ledger SDD lama:** `.superpowers/sdd/2026-12-29-chromium-ipc-wave-c/` masih dipertahankan (tidak dihapus otomatis); aman dirapikan bila tidak lagi dibutuhkan.
-4. **Minor deferred dari review Wave 3:** `HIDP_STATUS_INCOMPATIBLE_REPORT_ID` (`hid_gamepad.rs`), penanganan pemotongan string (`hid_api.rs`), urutan validasi `cb_size` (`setupapi_hid_api.rs`), batas surrogate/DX3 caps/filter `DI8DEVTYPE_*` (`dinput8_api.rs`), serta satu `Option<bool>` tidak terpakai di `kernel32_wave3a_stubs.rs`.
-5. **Konfirmasi regresi audio masuk world pada `fa89f1c`:** Serialisasi `pw_init` dan stream PipeWire sudah aktif pada `HEAD`; pantau bila suatu saat diuji ulang pada sesi world-entry panjang dengan banyak stream paralel.
-6. **Status Git Remote:** Branch `main` berada **114 commit** di depan `origin/main` (belum di-push sesuai batasan sesi).
+3. **Minor deferred dari review Wave 3:** `HIDP_STATUS_INCOMPATIBLE_REPORT_ID` (`hid_gamepad.rs`), penanganan pemotongan string (`hid_api.rs`), urutan validasi `cb_size` (`setupapi_hid_api.rs`), batas surrogate/DX3 caps/filter `DI8DEVTYPE_*` (`dinput8_api.rs`), serta satu `Option<bool>` tidak terpakai di `kernel32_wave3a_stubs.rs`.
+4. **Konfirmasi regresi audio masuk world pada `fa89f1c`:** Serialisasi `pw_init` dan stream PipeWire sudah aktif pada `HEAD`; pantau bila suatu saat diuji ulang pada sesi world-entry panjang dengan banyak stream paralel.
+5. **Status Git Remote:** Branch `main` belum di-push ke `origin/main` sesuai batasan sesi.
 
 ---
 
