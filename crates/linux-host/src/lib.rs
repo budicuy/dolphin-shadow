@@ -9,6 +9,7 @@ pub mod crypto_wintrust_api;
 pub mod dxvk_support_api;
 pub mod filesystem;
 pub mod image_loader;
+pub mod iocp_threadpool_api;
 pub mod kernel32_wave3a;
 mod kernel32_wave3a_stubs;
 pub mod media_stubs_wave3b;

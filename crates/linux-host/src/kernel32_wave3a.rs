@@ -481,7 +481,7 @@ pub extern "win64" fn k32_decode_pointer(ptr: *mut u8) -> *mut u8 {
 }
 
 /// k32_init_once_begin_initialize - Memulai inisialisasi satu kali (`INIT_ONCE`).
-extern "win64" fn k32_init_once_begin_initialize(
+pub(crate) extern "win64" fn k32_init_once_begin_initialize(
     init_once: *mut u64,
     _flags: u32,
     pending_out: *mut i32,
@@ -516,7 +516,7 @@ extern "win64" fn k32_init_once_begin_initialize(
 }
 
 /// k32_init_once_complete - Menandai selesainya inisialisasi `INIT_ONCE`.
-extern "win64" fn k32_init_once_complete(
+pub(crate) extern "win64" fn k32_init_once_complete(
     init_once: *mut u64,
     flags: u32,
     _context: *mut u8,
@@ -1390,7 +1390,7 @@ extern "win64" fn k32_create_file_mapping_a(
     )
 }
 
-extern "win64" fn k32_map_view_of_file(
+pub(crate) extern "win64" fn k32_map_view_of_file(
     mapping_handle: u64,
     _access: u32,
     offset_high: u32,
@@ -1505,7 +1505,7 @@ extern "win64" fn k32_create_pipe(
     }
 }
 
-extern "win64" fn k32_create_process_w(
+pub(crate) extern "win64" fn k32_create_process_w(
     app_name: *const u16,
     cmd_line: *mut u16,
     _proc_attr: u64,
@@ -2486,7 +2486,7 @@ extern "win64" fn k32_is_valid_locale(_locale: u32, _flags: u32) -> i32 {
     1
 }
 
-extern "win64" fn k32_get_full_path_name_w(
+pub(crate) extern "win64" fn k32_get_full_path_name_w(
     src: *const u16,
     cap: u32,
     dst: *mut u16,
@@ -2941,7 +2941,12 @@ pub fn resolve_kernel32_wave3a_symbol(name: &str) -> Option<VirtualAddress> {
         "GetFileInformationByHandleEx" => (k32_get_file_information_by_handle_ex as *const ()).addr(),
         "GetLocaleInfoEx" => (k32_get_locale_info_ex as *const ()).addr(),
         "K32GetModuleInformation" => (k32_get_module_information as *const ()).addr(),
-        _ => return crate::kernel32_wave3a_stubs::resolve_kernel32_wave3a_stub(name),
+        _ => {
+            if let Some(va) = crate::iocp_threadpool_api::resolve_kernel32_wave4c_symbol(name) {
+                return Some(va);
+            }
+            return crate::kernel32_wave3a_stubs::resolve_kernel32_wave3a_stub(name);
+        }
     };
     Some(VirtualAddress::new(u64::try_from(addr).ok()?))
 }

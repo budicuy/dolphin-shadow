@@ -187,6 +187,7 @@ pub struct RuntimeState {
     thread_spawner: Option<&'static dyn crate::thread_manager::ThreadSpawner>,
     pub(crate) service_table: windows_runtime::service_table::ServiceTable,
     pub(crate) device_namespace: windows_runtime::device_namespace::DeviceNamespace,
+    pub(crate) iocp_table: crate::iocp_threadpool_api::IocpTable,
     pub(crate) driver_mode: windows_runtime::compat_config::DriverMode,
     pub(crate) process_manager: crate::process_manager::ProcessManager,
     process_heap: crate::process_heap::ProcessHeapPool,
@@ -232,6 +233,7 @@ impl RuntimeState {
             thread_spawner: None,
             service_table: windows_runtime::service_table::ServiceTable::new(),
             device_namespace: windows_runtime::device_namespace::DeviceNamespace::new(),
+            iocp_table: crate::iocp_threadpool_api::IocpTable::new(),
             driver_mode: windows_runtime::compat_config::DriverMode::Safe,
             process_manager: crate::process_manager::ProcessManager::new(
                 windows_runtime::compat_config::CompatOptions::default(),
@@ -341,6 +343,10 @@ impl RuntimeState {
                 self.device_namespace.close(dev_id);
                 (1, None)
             }
+            HandleEntry::IoCompletionPort(iocp_id) => {
+                self.iocp_table.close_port(iocp_id, &mut self.ntsync);
+                (1, None)
+            }
         }
     }
 }
@@ -375,6 +381,9 @@ impl Drop for RuntimeState {
                 HandleEntry::ConsoleStream(_) => {}
                 HandleEntry::VirtualDevice(dev_id) => {
                     self.device_namespace.close(dev_id);
+                }
+                HandleEntry::IoCompletionPort(iocp_id) => {
+                    self.iocp_table.close_port(iocp_id, &mut self.ntsync);
                 }
             }
         }
@@ -1559,7 +1568,7 @@ extern "win64" fn win64_create_event_w(
     raw
 }
 
-fn resolve_waitable_ntsync(state: &RuntimeState, handle: Handle) -> Option<NtSyncObjectId> {
+pub(crate) fn resolve_waitable_ntsync(state: &RuntimeState, handle: Handle) -> Option<NtSyncObjectId> {
     match state.handles.get(handle)? {
         HandleEntry::NtSyncEvent(id)
         | HandleEntry::NtSyncMutex(id)
@@ -1574,11 +1583,12 @@ fn resolve_waitable_ntsync(state: &RuntimeState, handle: Handle) -> Option<NtSyn
         | HandleEntry::File(_)
         | HandleEntry::FindSearch(_)
         | HandleEntry::FileMapping(_)
-        | HandleEntry::VirtualDevice(_) => None,
+        | HandleEntry::VirtualDevice(_)
+        | HandleEntry::IoCompletionPort(_) => None,
     }
 }
 
-extern "win64" fn win64_set_event(handle: u64) -> i32 {
+pub(crate) extern "win64" fn win64_set_event(handle: u64) -> i32 {
     let Some(object_id) = with_runtime(|state| match state.handles.get(Handle(handle)) {
         Some(HandleEntry::NtSyncEvent(id)) => Some(id),
         _ => None,
@@ -1618,7 +1628,7 @@ extern "win64" fn win64_reset_event(handle: u64) -> i32 {
     ok
 }
 
-extern "win64" fn win64_wait_for_single_object(handle: u64, timeout_ms: u32) -> u32 {
+pub(crate) extern "win64" fn win64_wait_for_single_object(handle: u64, timeout_ms: u32) -> u32 {
     let Some((device_fd, object_id)) = with_runtime(|state| {
         let obj = resolve_waitable_ntsync(state, Handle(handle))?;
         Some((state.ntsync.device_fd(), obj))
@@ -1709,7 +1719,7 @@ pub(crate) extern "win64" fn win64_load_library_w(name_ptr: *const u16) -> u64 {
     load_library_by_str(name, "LoadLibraryW")
 }
 
-extern "win64" fn win64_free_library(module: u64) -> i32 {
+pub(crate) extern "win64" fn win64_free_library(module: u64) -> i32 {
     let outcome = with_runtime(|state| {
         state
             .module_loader
@@ -2648,7 +2658,7 @@ extern "C" fn guest_thread_exit_hook(exit_code: u32) -> ! {
     win64_exit_process(exit_code);
 }
 
-extern "win64" fn win64_create_thread(
+pub(crate) extern "win64" fn win64_create_thread(
     _attrs: *mut u8,
     stack_size: u64,
     start_address: Option<GuestThreadStart>,
@@ -2848,7 +2858,8 @@ fn duplicate_handle_inner(state: &mut RuntimeState, source: Handle) -> Option<Ha
         HandleEntry::ChildProcess(_)
         | HandleEntry::FindSearch(_)
         | HandleEntry::FileMapping(_)
-        | HandleEntry::VirtualDevice(_) => return None,
+        | HandleEntry::VirtualDevice(_)
+        | HandleEntry::IoCompletionPort(_) => return None,
     };
     state.handles.insert(duplicated)
 }
@@ -2956,7 +2967,7 @@ extern "win64" fn win64_create_mutex_w(
     raw
 }
 
-extern "win64" fn win64_release_mutex(handle: u64) -> i32 {
+pub(crate) extern "win64" fn win64_release_mutex(handle: u64) -> i32 {
     let Some(object_id) = with_runtime(|state| match state.handles.get(Handle(handle)) {
         Some(HandleEntry::NtSyncMutex(id)) => Some(id),
         _ => None,
@@ -3036,7 +3047,7 @@ extern "win64" fn win64_create_semaphore_w(
     create_semaphore_common(initial_count, max_count, "CreateSemaphoreW")
 }
 
-extern "win64" fn win64_release_semaphore(
+pub(crate) extern "win64" fn win64_release_semaphore(
     handle: u64,
     release_count: i32,
     previous_count_out: *mut i32,
@@ -3978,7 +3989,7 @@ pub struct TimeZoneInformationLayout {
 
 const _: () = assert!(core::mem::size_of::<TimeZoneInformationLayout>() == 172);
 
-extern "win64" fn win64_delete_file_w(path_ptr: *const u16) -> i32 {
+pub(crate) extern "win64" fn win64_delete_file_w(path_ptr: *const u16) -> i32 {
     let Some(utf8_bytes) = read_wide_c_str(path_ptr) else {
         set_current_last_error(Win32Error::ERROR_INVALID_PARAMETER.0);
         return 0;
@@ -4152,7 +4163,7 @@ extern "win64" fn win64_get_system_time_as_file_time(out: *mut FileTimeLayout) {
     trace_named_call("kernel32.dll", "GetSystemTimeAsFileTime", 0);
 }
 
-extern "win64" fn win64_get_temp_path_w(buffer_len: u32, buffer: *mut u16) -> u32 {
+pub(crate) extern "win64" fn win64_get_temp_path_w(buffer_len: u32, buffer: *mut u16) -> u32 {
     let temp = utf8_to_utf16le("C:\\Windows\\Temp\\");
     if buffer.is_null() || usize::try_from(buffer_len).unwrap_or(0) <= temp.len() {
         return u32::try_from(temp.len() + 1).unwrap_or(17);

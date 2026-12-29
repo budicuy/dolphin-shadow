@@ -1,0 +1,1437 @@
+// Copyright (c) budicuy by dolphin developer 2026
+//! Implementasi Wave 4C `kernel32.dll`: IOCP 100% NTSync-only, Threadpool/TimerQueue, dan 45 simbol baru.
+
+extern crate alloc;
+
+use alloc::boxed::Box;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, fence};
+use portable_executable::VirtualAddress;
+use smallvec::SmallVec;
+use windows_runtime::handle_table::HandleEntry;
+use windows_runtime::iocp_types::{CompletionPacket, CompletionQueue, IocpId};
+use windows_runtime::nt_types::{
+    Handle, INFINITE, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT, Win32Error,
+};
+use windows_runtime::ntsync::{EventResetMode, InitialEventState, NtSyncBackend, NtSyncObjectId, NtSyncWaitOutcome};
+use windows_runtime::unicode::{utf8_to_utf16le, utf16le_to_utf8};
+
+use crate::kernel32_wave3a::{
+    SListHeaderLayout, k32_create_process_w, k32_get_full_path_name_w,
+    k32_init_once_begin_initialize, k32_init_once_complete, k32_map_view_of_file,
+};
+use crate::ntsync_device::LinuxNtSyncDevice;
+use crate::sync_primitives::FutexLock;
+use crate::syscall::{
+    FileDescriptor, sys_clock_gettime_monotonic_ns, sys_renameat, sys_symlinkat, sys_unlinkat,
+};
+use crate::thread_manager::GuestThreadStart;
+use crate::win64_api::{
+    read_wide_c_str, resolve_waitable_ntsync, set_current_last_error, trace_named_call,
+    win64_close_handle, win64_create_thread, win64_delete_file_w, win64_free_library,
+    win64_get_temp_path_w, win64_release_mutex, win64_release_semaphore, win64_set_event,
+    win64_wait_for_single_object, with_runtime,
+};
+
+const INVALID_HANDLE_VALUE: u64 = u64::MAX;
+const TIMER_QUEUE_TAG: u64 = 0x5451_0000_0000_0000;
+const ERROR_FILE_NOT_FOUND: u32 = 2;
+const ERROR_ACCESS_DENIED: u32 = 5;
+const ERROR_INVALID_PARAMETER: u32 = 87;
+const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+const MAX_ANSI_PATH_BYTES: usize = 4096;
+
+/// WaitOrTimerCallbackFn - Signature `WAITORTIMERCALLBACK` Win64.
+type WaitOrTimerCallbackFn = extern "win64" fn(*mut u8, u8);
+/// InitOnceCallbackFn - Signature `PINIT_ONCE_FN` Win64.
+type InitOnceCallbackFn = extern "win64" fn(*mut u64, *mut u8, *mut *mut u8) -> i32;
+
+/// Record internal satu I/O Completion Port beserta event manual-reset `/dev/ntsync`.
+struct IocpRecord {
+    id: IocpId,
+    event_id: NtSyncObjectId,
+    queue: CompletionQueue,
+}
+
+/// IocpTable - Tabel port penyelesaian I/O berbasis antrean FIFO dan `/dev/ntsync`.
+#[derive(Default)]
+pub struct IocpTable {
+    next_id: u32,
+    records: SmallVec<[IocpRecord; 8]>,
+}
+
+impl IocpTable {
+    /// new - Membuat `IocpTable` kosong (inline hingga 8 port).
+    ///
+    /// # Returns
+    /// Instance `IocpTable` kosong.
+    ///
+    /// # Context
+    /// Fungsi `no_std` tanpa alokasi heap hingga lebih dari 8 port.
+    pub fn new() -> Self {
+        Self {
+            next_id: 1,
+            records: SmallVec::new(),
+        }
+    }
+
+    /// create_port - Mendaftarkan port baru beserta objek event manual-reset `/dev/ntsync`.
+    ///
+    /// # Parameters
+    /// - `event_id`: Objek event manual-reset nonsignaled milik `/dev/ntsync`.
+    ///
+    /// # Returns
+    /// `IocpId` unik untuk `HandleEntry::IoCompletionPort`.
+    ///
+    /// # Context
+    /// Dipanggil di bawah `FutexLock<RuntimeState>`.
+    pub fn create_port(&mut self, event_id: NtSyncObjectId) -> IocpId {
+        let id = IocpId(self.next_id);
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        self.records.push(IocpRecord {
+            id,
+            event_id,
+            queue: CompletionQueue::new(),
+        });
+        id
+    }
+
+    /// contains - Memeriksa apakah `id` masih terdaftar di tabel.
+    ///
+    /// # Parameters
+    /// - `id`: Identifikator port yang diperiksa.
+    ///
+    /// # Returns
+    /// `true` jika aktif.
+    ///
+    /// # Context
+    /// Dipanggil di bawah `FutexLock<RuntimeState>`.
+    pub fn contains(&self, id: IocpId) -> bool {
+        self.records.iter().any(|rec| rec.id == id)
+    }
+
+    /// event_id_for - Mengembalikan objek event `/dev/ntsync` yang terhubung ke port `id`.
+    ///
+    /// # Parameters
+    /// - `id`: Identifikator port aktif.
+    ///
+    /// # Returns
+    /// `Some(NtSyncObjectId)` jika port ditemukan.
+    ///
+    /// # Context
+    /// Dipanggil di bawah `FutexLock<RuntimeState>` sebelum menunggu di luar lock.
+    pub fn event_id_for(&self, id: IocpId) -> Option<NtSyncObjectId> {
+        self.records.iter().find(|rec| rec.id == id).map(|rec| rec.event_id)
+    }
+
+    /// post_packet - Mendorong paket ke antrean FIFO port dan men-signal event `/dev/ntsync`.
+    ///
+    /// # Parameters
+    /// - `id`: Identifikator port target.
+    /// - `packet`: Paket penyelesaian FIFO.
+    ///
+    /// # Returns
+    /// `Some(NtSyncObjectId)` dari event yang baru disignal bila port aktif.
+    ///
+    /// # Context
+    /// Dipanggil di bawah `FutexLock<RuntimeState>`.
+    pub fn post_packet(&mut self, id: IocpId, packet: CompletionPacket) -> Option<NtSyncObjectId> {
+        let rec = self.records.iter_mut().find(|rec| rec.id == id)?;
+        rec.queue.push(packet);
+        let _ = LinuxNtSyncDevice::set_event_raw(rec.event_id);
+        Some(rec.event_id)
+    }
+
+    /// pop_packet - Mengambil satu paket FIFO dan mereset event `/dev/ntsync` bila antrean kosong.
+    ///
+    /// # Parameters
+    /// - `id`: Identifikator port aktif.
+    ///
+    /// # Returns
+    /// `Some(CompletionPacket)` jika tersedia, atau `None` bila antrean kosong / port invalid.
+    ///
+    /// # Context
+    /// Menjaga event manual-reset tetap signaled selama masih ada paket tersisa.
+    pub fn pop_packet(&mut self, id: IocpId) -> Option<CompletionPacket> {
+        let rec = self.records.iter_mut().find(|rec| rec.id == id)?;
+        let packet = rec.queue.pop()?;
+        if rec.queue.is_empty() {
+            let _ = LinuxNtSyncDevice::reset_event_raw(rec.event_id);
+        }
+        Some(packet)
+    }
+
+    /// close_port - Menghapus port dari tabel dan menutup objek event `/dev/ntsync`.
+    ///
+    /// # Parameters
+    /// - `id`: Identifikator port yang ditutup.
+    /// - `ntsync`: Driver `/dev/ntsync` aktif.
+    ///
+    /// # Context
+    /// Dipanggil saat `CloseHandle` atau `RuntimeState::drop`.
+    pub fn close_port(&mut self, id: IocpId, ntsync: &mut LinuxNtSyncDevice) {
+        if let Some(pos) = self.records.iter().position(|rec| rec.id == id) {
+            let rec = self.records.swap_remove(pos);
+            let _ = ntsync.close_object(rec.event_id);
+        }
+    }
+}
+
+struct TimerRecord {
+    id: u64,
+    cancelled: &'static AtomicBool,
+    stop_event: NtSyncObjectId,
+    due_time_ms: &'static AtomicU32,
+    period_ms: &'static AtomicU32,
+}
+
+static NEXT_TIMER_QUEUE_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_TIMER_ID: AtomicU64 = AtomicU64::new(1);
+static TIMER_RECORDS: FutexLock<Vec<TimerRecord>> = FutexLock::new(Vec::new());
+
+struct TimerWorkerArgs {
+    callback: WaitOrTimerCallbackFn,
+    param: *mut u8,
+    stop_event: NtSyncObjectId,
+    device_fd: FileDescriptor,
+    cancelled: &'static AtomicBool,
+    due_time_ms: &'static AtomicU32,
+    period_ms: &'static AtomicU32,
+}
+
+// SAFETY: `TimerWorkerArgs` dikirim satu kali secara eksklusif ke thread worker baru.
+unsafe impl Send for TimerWorkerArgs {}
+
+extern "win64" fn timer_worker_entry(raw_args: *mut u8) -> u32 {
+    if raw_args.is_null() {
+        return 0;
+    }
+    // SAFETY: `raw_args` berasal dari `Box::into_raw` di `k32_create_timer_queue_timer`.
+    let args = unsafe { Box::from_raw(raw_args.cast::<TimerWorkerArgs>()) };
+    let initial_due = args.due_time_ms.load(Ordering::Acquire);
+    let outcome = LinuxNtSyncDevice::wait_single_raw(args.device_fd, args.stop_event, initial_due);
+    if args.cancelled.load(Ordering::Acquire) || matches!(outcome, Ok(NtSyncWaitOutcome::Signaled)) {
+        return 0;
+    }
+    (args.callback)(args.param, 1);
+
+    loop {
+        let period = args.period_ms.load(Ordering::Acquire);
+        if period == 0 || args.cancelled.load(Ordering::Acquire) {
+            break;
+        }
+        let tick = LinuxNtSyncDevice::wait_single_raw(args.device_fd, args.stop_event, period);
+        if args.cancelled.load(Ordering::Acquire) || matches!(tick, Ok(NtSyncWaitOutcome::Signaled)) {
+            break;
+        }
+        (args.callback)(args.param, 1);
+    }
+    0
+}
+
+fn read_ansi_bytes(ptr: *const u8) -> Option<SmallVec<[u8; 256]>> {
+    if ptr.is_null() {
+        return None;
+    }
+    let mut out = SmallVec::<[u8; 256]>::new();
+    for offset in 0..MAX_ANSI_PATH_BYTES {
+        // SAFETY: Pembacaan berhenti pada byte terminator `\0` atau batas `MAX_ANSI_PATH_BYTES`.
+        let byte = unsafe { *ptr.add(offset) };
+        if byte == 0 {
+            return Some(out);
+        }
+        out.push(byte);
+    }
+    None
+}
+
+fn ansi_to_wide_nul(ansi: &[u8]) -> SmallVec<[u16; 128]> {
+    let text = core::str::from_utf8(ansi).unwrap_or("");
+    let mut wide = utf8_to_utf16le(text);
+    wide.push(0);
+    wide
+}
+
+fn translate_to_host_nul(ansi: &[u8]) -> Option<SmallVec<[u8; 256]>> {
+    let text = core::str::from_utf8(ansi).ok()?;
+    let host_path = with_runtime(|state| {
+        state.module_loader.filesystem().resolve_existing_path(text)
+    })
+    .and_then(Result::ok);
+    let mut nul = SmallVec::<[u8; 256]>::new();
+    match host_path {
+        Some(resolved) => nul.extend_from_slice(&resolved),
+        None => nul.extend_from_slice(ansi),
+    }
+    if nul.last() != Some(&0) {
+        nul.push(0);
+    }
+    Some(nul)
+}
+
+fn win32_err_from_errno(err: crate::syscall::Errno) -> u32 {
+    match err.0 {
+        2 => ERROR_FILE_NOT_FOUND,
+        13 => ERROR_ACCESS_DENIED,
+        _ => ERROR_INVALID_PARAMETER,
+    }
+}
+
+// --- IOCP (3 simbol, 100% NTSync-only) ---
+
+extern "win64" fn k32_create_io_completion_port(
+    _file_handle: u64,
+    existing_port: u64,
+    _completion_key: u64,
+    _num_concurrent_threads: u32,
+) -> u64 {
+    let result = if existing_port != 0 {
+        let valid = with_runtime(|state| {
+            matches!(
+                state.handles.get(Handle(existing_port)),
+                Some(HandleEntry::IoCompletionPort(id)) if state.iocp_table.contains(id)
+            )
+        })
+        .unwrap_or(false);
+        if valid {
+            existing_port
+        } else {
+            set_current_last_error(Win32Error::ERROR_INVALID_HANDLE.0);
+            0
+        }
+    } else {
+        let created = with_runtime(|state| {
+            let event_id = state
+                .ntsync
+                .create_event(EventResetMode::Manual, InitialEventState::Nonsignaled)
+                .ok()?;
+            let iocp_id = state.iocp_table.create_port(event_id);
+            let Some(handle) = state.handles.insert(HandleEntry::IoCompletionPort(iocp_id)) else {
+                state.iocp_table.close_port(iocp_id, &mut state.ntsync);
+                return None;
+            };
+            Some(handle.0)
+        })
+        .flatten();
+        match created {
+            Some(h) => h,
+            None => {
+                set_current_last_error(Win32Error::ERROR_NOT_ENOUGH_MEMORY.0);
+                0
+            }
+        }
+    };
+    trace_named_call("kernel32.dll", "CreateIoCompletionPort", result);
+    result
+}
+
+extern "win64" fn k32_post_queued_completion_status(
+    port_handle: u64,
+    bytes_transferred: u32,
+    completion_key: u64,
+    overlapped_addr: u64,
+) -> i32 {
+    let ok = with_runtime(|state| {
+        let Some(HandleEntry::IoCompletionPort(iocp_id)) = state.handles.get(Handle(port_handle))
+        else {
+            return false;
+        };
+        let packet = CompletionPacket {
+            bytes_transferred,
+            completion_key,
+            overlapped_addr,
+        };
+        state.iocp_table.post_packet(iocp_id, packet).is_some()
+    })
+    .unwrap_or(false);
+    let ret = if ok {
+        1
+    } else {
+        set_current_last_error(Win32Error::ERROR_INVALID_HANDLE.0);
+        0
+    };
+    trace_named_call("kernel32.dll", "PostQueuedCompletionStatus", u64::try_from(ret).unwrap_or(0));
+    ret
+}
+
+extern "win64" fn k32_get_queued_completion_status(
+    port_handle: u64,
+    bytes_out: *mut u32,
+    key_out: *mut u64,
+    overlapped_out: *mut u64,
+    timeout_ms: u32,
+) -> i32 {
+    if bytes_out.is_null() || key_out.is_null() || overlapped_out.is_null() {
+        set_current_last_error(ERROR_INVALID_PARAMETER);
+        trace_named_call("kernel32.dll", "GetQueuedCompletionStatus", 0);
+        return 0;
+    }
+    let start_ns = sys_clock_gettime_monotonic_ns().unwrap_or(0);
+    loop {
+        let wait_info = with_runtime(|state| {
+            let Some(HandleEntry::IoCompletionPort(iocp_id)) =
+                state.handles.get(Handle(port_handle))
+            else {
+                return None;
+            };
+            let event_id = state.iocp_table.event_id_for(iocp_id)?;
+            let device_fd = state.ntsync.device_fd();
+            Some((iocp_id, event_id, device_fd))
+        })
+        .flatten();
+        let Some((iocp_id, event_id, device_fd)) = wait_info else {
+            set_current_last_error(Win32Error::ERROR_INVALID_HANDLE.0);
+            trace_named_call("kernel32.dll", "GetQueuedCompletionStatus", 0);
+            return 0;
+        };
+
+        let remaining_ms = if timeout_ms == INFINITE {
+            INFINITE
+        } else {
+            let elapsed_ms = sys_clock_gettime_monotonic_ns()
+                .unwrap_or(start_ns)
+                .saturating_sub(start_ns)
+                / 1_000_000;
+            u64::from(timeout_ms)
+                .saturating_sub(elapsed_ms)
+                .try_into()
+                .unwrap_or(0)
+        };
+
+        // Penting: wajib menunggu di luar `FutexLock<RuntimeState>` agar tidak deadlock.
+        let outcome = LinuxNtSyncDevice::wait_single_raw(device_fd, event_id, remaining_ms);
+        match outcome {
+            Ok(NtSyncWaitOutcome::Signaled) => {
+                let popped = with_runtime(|state| state.iocp_table.pop_packet(iocp_id)).flatten();
+                if let Some(packet) = popped {
+                    // SAFETY: Pointer output telah diverifikasi non-null di awal fungsi.
+                    unsafe {
+                        *bytes_out = packet.bytes_transferred;
+                        *key_out = packet.completion_key;
+                        *overlapped_out = packet.overlapped_addr;
+                    }
+                    trace_named_call("kernel32.dll", "GetQueuedCompletionStatus", 1);
+                    return 1;
+                }
+                if timeout_ms == 0 || remaining_ms == 0 {
+                    // SAFETY: `overlapped_out` valid dan non-null.
+                    unsafe { *overlapped_out = 0 };
+                    set_current_last_error(WAIT_TIMEOUT);
+                    trace_named_call("kernel32.dll", "GetQueuedCompletionStatus", 0);
+                    return 0;
+                }
+            }
+            Ok(NtSyncWaitOutcome::TimedOut) => {
+                // SAFETY: `overlapped_out` valid dan non-null.
+                unsafe { *overlapped_out = 0 };
+                set_current_last_error(WAIT_TIMEOUT);
+                trace_named_call("kernel32.dll", "GetQueuedCompletionStatus", 0);
+                return 0;
+            }
+            Err(_) => {
+                // SAFETY: `overlapped_out` valid dan non-null.
+                unsafe { *overlapped_out = 0 };
+                set_current_last_error(Win32Error::ERROR_INVALID_HANDLE.0);
+                trace_named_call("kernel32.dll", "GetQueuedCompletionStatus", 0);
+                return 0;
+            }
+        }
+    }
+}
+
+// --- Threadpool, TimerQueue, WaitableTimer, Sync (11 simbol) ---
+
+extern "win64" fn k32_create_timer_queue() -> u64 {
+    let id = NEXT_TIMER_QUEUE_ID.fetch_add(1, Ordering::Relaxed);
+    let handle = TIMER_QUEUE_TAG | id;
+    trace_named_call("kernel32.dll", "CreateTimerQueue", handle);
+    handle
+}
+
+extern "win64" fn k32_create_timer_queue_timer(
+    ph_new_timer: *mut u64,
+    _timer_queue: u64,
+    callback: Option<WaitOrTimerCallbackFn>,
+    parameter: *mut u8,
+    due_time_ms: u32,
+    period_ms: u32,
+    _flags: u32,
+) -> i32 {
+    if ph_new_timer.is_null() {
+        set_current_last_error(ERROR_INVALID_PARAMETER);
+        trace_named_call("kernel32.dll", "CreateTimerQueueTimer", 0);
+        return 0;
+    }
+    let Some(cb) = callback else {
+        set_current_last_error(ERROR_INVALID_PARAMETER);
+        trace_named_call("kernel32.dll", "CreateTimerQueueTimer", 0);
+        return 0;
+    };
+    let setup = with_runtime(|state| {
+        let stop_event = state
+            .ntsync
+            .create_event(EventResetMode::Manual, InitialEventState::Nonsignaled)
+            .ok()?;
+        let device_fd = state.ntsync.device_fd();
+        Some((stop_event, device_fd))
+    })
+    .flatten();
+    let Some((stop_event, device_fd)) = setup else {
+        set_current_last_error(Win32Error::ERROR_NOT_ENOUGH_MEMORY.0);
+        trace_named_call("kernel32.dll", "CreateTimerQueueTimer", 0);
+        return 0;
+    };
+
+    let timer_id = TIMER_QUEUE_TAG | (1u64 << 40) | NEXT_TIMER_ID.fetch_add(1, Ordering::Relaxed);
+    let cancelled: &'static AtomicBool = Box::leak(Box::new(AtomicBool::new(false)));
+    let due_atomic: &'static AtomicU32 = Box::leak(Box::new(AtomicU32::new(due_time_ms)));
+    let period_atomic: &'static AtomicU32 = Box::leak(Box::new(AtomicU32::new(period_ms)));
+
+    TIMER_RECORDS.lock().push(TimerRecord {
+        id: timer_id,
+        cancelled,
+        stop_event,
+        due_time_ms: due_atomic,
+        period_ms: period_atomic,
+    });
+
+    let args = Box::into_raw(Box::new(TimerWorkerArgs {
+        callback: cb,
+        param: parameter,
+        stop_event,
+        device_fd,
+        cancelled,
+        due_time_ms: due_atomic,
+        period_ms: period_atomic,
+    }));
+    let th = win64_create_thread(
+        core::ptr::null_mut(),
+        0,
+        Some(timer_worker_entry),
+        args.cast::<u8>(),
+        0,
+        core::ptr::null_mut(),
+    );
+    if th == 0 {
+        // SAFETY: Thread gagal dijalankan sehingga `args` masih milik pemanggil.
+        unsafe { drop(Box::from_raw(args)) };
+        cancelled.store(true, Ordering::Release);
+        let _ = LinuxNtSyncDevice::set_event_raw(stop_event);
+        TIMER_RECORDS.lock().retain(|rec| rec.id != timer_id);
+        let _ = with_runtime(|state| state.ntsync.close_object(stop_event));
+        trace_named_call("kernel32.dll", "CreateTimerQueueTimer", 0);
+        return 0;
+    }
+    let _ = win64_close_handle(th);
+    // SAFETY: `ph_new_timer` telah divalidasi non-null.
+    unsafe { *ph_new_timer = timer_id };
+    trace_named_call("kernel32.dll", "CreateTimerQueueTimer", 1);
+    1
+}
+
+extern "win64" fn k32_change_timer_queue_timer(
+    _timer_queue: u64,
+    timer_handle: u64,
+    due_time_ms: u32,
+    period_ms: u32,
+) -> i32 {
+    let found = {
+        let guard = TIMER_RECORDS.lock();
+        if let Some(rec) = guard.iter().find(|r| r.id == timer_handle) {
+            rec.due_time_ms.store(due_time_ms, Ordering::Release);
+            rec.period_ms.store(period_ms, Ordering::Release);
+            true
+        } else {
+            false
+        }
+    };
+    let ret = if found { 1 } else { 0 };
+    trace_named_call("kernel32.dll", "ChangeTimerQueueTimer", u64::try_from(ret).unwrap_or(0));
+    ret
+}
+
+extern "win64" fn k32_delete_timer_queue_timer(
+    _timer_queue: u64,
+    timer_handle: u64,
+    completion_event: u64,
+) -> i32 {
+    let removed = {
+        let mut guard = TIMER_RECORDS.lock();
+        guard
+            .iter()
+            .position(|r| r.id == timer_handle)
+            .map(|pos| guard.swap_remove(pos))
+    };
+    if let Some(rec) = removed {
+        rec.cancelled.store(true, Ordering::Release);
+        let _ = LinuxNtSyncDevice::set_event_raw(rec.stop_event);
+        if completion_event != 0 && completion_event != INVALID_HANDLE_VALUE {
+            let _ = win64_set_event(completion_event);
+        }
+    }
+    trace_named_call("kernel32.dll", "DeleteTimerQueueTimer", 1);
+    1
+}
+
+extern "win64" fn k32_wait_for_threadpool_timer_callbacks(_pti: u64, _cancel_pending: i32) {
+    trace_named_call("kernel32.dll", "WaitForThreadpoolTimerCallbacks", 0);
+}
+
+extern "win64" fn k32_unregister_wait(_wait_handle: u64) -> i32 {
+    trace_named_call("kernel32.dll", "UnregisterWait", 1);
+    1
+}
+
+extern "win64" fn k32_unregister_wait_ex(_wait_handle: u64, completion_event: u64) -> i32 {
+    if completion_event != 0 && completion_event != INVALID_HANDLE_VALUE {
+        let _ = win64_set_event(completion_event);
+    }
+    trace_named_call("kernel32.dll", "UnregisterWaitEx", 1);
+    1
+}
+
+extern "win64" fn k32_queue_user_work_item(
+    function: Option<GuestThreadStart>,
+    context: *mut u8,
+    _flags: u32,
+) -> i32 {
+    let Some(func) = function else {
+        set_current_last_error(ERROR_INVALID_PARAMETER);
+        trace_named_call("kernel32.dll", "QueueUserWorkItem", 0);
+        return 0;
+    };
+    let th = win64_create_thread(
+        core::ptr::null_mut(),
+        0,
+        Some(func),
+        context,
+        0,
+        core::ptr::null_mut(),
+    );
+    if th == 0 {
+        trace_named_call("kernel32.dll", "QueueUserWorkItem", 0);
+        return 0;
+    }
+    let _ = win64_close_handle(th);
+    trace_named_call("kernel32.dll", "QueueUserWorkItem", 1);
+    1
+}
+
+extern "win64" fn k32_create_waitable_timer_w(
+    _attrs: *mut u8,
+    manual_reset: i32,
+    _name: *const u16,
+) -> u64 {
+    let mode = if manual_reset != 0 {
+        EventResetMode::Manual
+    } else {
+        EventResetMode::Automatic
+    };
+    let created = with_runtime(|state| {
+        let id = state
+            .ntsync
+            .create_event(mode, InitialEventState::Nonsignaled)
+            .ok()?;
+        let Some(handle) = state.handles.insert(HandleEntry::NtSyncEvent(id)) else {
+            let _ = state.ntsync.close_object(id);
+            return None;
+        };
+        Some(handle.0)
+    })
+    .flatten();
+    let ret = created.unwrap_or(0);
+    trace_named_call("kernel32.dll", "CreateWaitableTimerW", ret);
+    ret
+}
+
+extern "win64" fn k32_signal_object_and_wait(
+    to_signal: u64,
+    to_wait: u64,
+    timeout_ms: u32,
+    _alertable: i32,
+) -> u32 {
+    let signaled = with_runtime(|state| match state.handles.get(Handle(to_signal)) {
+        Some(HandleEntry::NtSyncEvent(_)) => win64_set_event(to_signal) != 0,
+        Some(HandleEntry::NtSyncMutex(_)) => win64_release_mutex(to_signal) != 0,
+        Some(HandleEntry::NtSyncSemaphore(_)) => {
+            win64_release_semaphore(to_signal, 1, core::ptr::null_mut()) != 0
+        }
+        _ => false,
+    })
+    .unwrap_or(false);
+    let _ = WAIT_OBJECT_0;
+    if !signaled {
+        set_current_last_error(Win32Error::ERROR_INVALID_HANDLE.0);
+        trace_named_call("kernel32.dll", "SignalObjectAndWait", u64::from(WAIT_FAILED));
+        return WAIT_FAILED;
+    }
+    let has_wait_obj = with_runtime(|state| resolve_waitable_ntsync(state, Handle(to_wait)).is_some())
+        .unwrap_or(false);
+    let ret = if has_wait_obj {
+        win64_wait_for_single_object(to_wait, timeout_ms)
+    } else {
+        set_current_last_error(Win32Error::ERROR_INVALID_HANDLE.0);
+        WAIT_FAILED
+    };
+    trace_named_call("kernel32.dll", "SignalObjectAndWait", u64::from(ret));
+    ret
+}
+
+extern "win64" fn k32_init_once_execute_once(
+    init_once: *mut u64,
+    init_fn: Option<InitOnceCallbackFn>,
+    parameter: *mut u8,
+    context: *mut *mut u8,
+) -> i32 {
+    if init_once.is_null() {
+        set_current_last_error(ERROR_INVALID_PARAMETER);
+        trace_named_call("kernel32.dll", "InitOnceExecuteOnce", 0);
+        return 0;
+    }
+    let Some(func) = init_fn else {
+        set_current_last_error(ERROR_INVALID_PARAMETER);
+        trace_named_call("kernel32.dll", "InitOnceExecuteOnce", 0);
+        return 0;
+    };
+    let mut pending = 0i32;
+    if k32_init_once_begin_initialize(init_once, 0, &mut pending, context) == 0 {
+        trace_named_call("kernel32.dll", "InitOnceExecuteOnce", 0);
+        return 0;
+    }
+    if pending == 0 {
+        trace_named_call("kernel32.dll", "InitOnceExecuteOnce", 1);
+        return 1;
+    }
+    let ok = func(init_once, parameter, context);
+    if ok != 0 {
+        let out_ctx = if context.is_null() {
+            core::ptr::null_mut()
+        } else {
+            // SAFETY: `context` telah diverifikasi non-null.
+            unsafe { *context }
+        };
+        let done = k32_init_once_complete(init_once, 0, out_ctx);
+        trace_named_call("kernel32.dll", "InitOnceExecuteOnce", u64::try_from(done).unwrap_or(0));
+        done
+    } else {
+        let _ = k32_init_once_complete(init_once, 1, core::ptr::null_mut());
+        trace_named_call("kernel32.dll", "InitOnceExecuteOnce", 0);
+        0
+    }
+}
+
+// --- File, Path, Move, Lock, Disk, Map (14 simbol) ---
+
+extern "win64" fn k32_delete_file_a(path_ptr: *const u8) -> i32 {
+    let Some(ansi) = read_ansi_bytes(path_ptr) else {
+        set_current_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    let wide = ansi_to_wide_nul(&ansi);
+    let ret = win64_delete_file_w(wide.as_ptr());
+    trace_named_call("kernel32.dll", "DeleteFileA", u64::try_from(ret).unwrap_or(0));
+    ret
+}
+
+extern "win64" fn k32_move_file_ex_a(existing_ptr: *const u8, new_ptr: *const u8, _flags: u32) -> i32 {
+    let (Some(src_ansi), Some(dst_ansi)) = (read_ansi_bytes(existing_ptr), read_ansi_bytes(new_ptr))
+    else {
+        set_current_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    let (Some(src_nul), Some(dst_nul)) =
+        (translate_to_host_nul(&src_ansi), translate_to_host_nul(&dst_ansi))
+    else {
+        set_current_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    let ret = if dst_nul.len() <= 1 {
+        match sys_unlinkat(FileDescriptor::AT_FDCWD, &src_nul, 0) {
+            Ok(()) => 1,
+            Err(err) => {
+                set_current_last_error(win32_err_from_errno(err));
+                0
+            }
+        }
+    } else {
+        match sys_renameat(
+            FileDescriptor::AT_FDCWD,
+            &src_nul,
+            FileDescriptor::AT_FDCWD,
+            &dst_nul,
+        ) {
+            Ok(()) => 1,
+            Err(err) => {
+                set_current_last_error(win32_err_from_errno(err));
+                0
+            }
+        }
+    };
+    trace_named_call("kernel32.dll", "MoveFileExA", u64::try_from(ret).unwrap_or(0));
+    ret
+}
+
+extern "win64" fn k32_move_file_a(existing_ptr: *const u8, new_ptr: *const u8) -> i32 {
+    k32_move_file_ex_a(existing_ptr, new_ptr, 0)
+}
+
+extern "win64" fn k32_get_full_path_name_a(
+    file_name: *const u8,
+    buffer_len: u32,
+    buffer: *mut u8,
+    file_part: *mut *mut u8,
+) -> u32 {
+    let Some(ansi) = read_ansi_bytes(file_name) else {
+        set_current_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    let wide_in = ansi_to_wide_nul(&ansi);
+    let mut wide_out = [0u16; 260];
+    let wide_len = k32_get_full_path_name_w(
+        wide_in.as_ptr(),
+        u32::try_from(wide_out.len()).unwrap_or(260),
+        wide_out.as_mut_ptr(),
+        core::ptr::null_mut(),
+    );
+    if wide_len == 0 {
+        return 0;
+    }
+    let utf8 = utf16le_to_utf8(&wide_out[..usize::try_from(wide_len).unwrap_or(0).min(wide_out.len())]);
+    let needed = u32::try_from(utf8.len()).unwrap_or(0);
+    if buffer.is_null() || buffer_len <= needed {
+        return needed.saturating_add(1);
+    }
+    // SAFETY: `buffer` memiliki kapasitas minimal `utf8.len() + 1` byte.
+    unsafe {
+        core::ptr::copy_nonoverlapping(utf8.as_ptr(), buffer, utf8.len());
+        *buffer.add(utf8.len()) = 0;
+        if !file_part.is_null() {
+            let last_sep = utf8.iter().rposition(|&b| b == b'\\' || b == b'/');
+            let off = last_sep.map_or(0, |p| p + 1);
+            *file_part = buffer.add(off);
+        }
+    }
+    trace_named_call("kernel32.dll", "GetFullPathNameA", u64::from(needed));
+    needed
+}
+
+extern "win64" fn k32_get_temp_path_a(buffer_len: u32, buffer: *mut u8) -> u32 {
+    let mut wide = [0u16; 260];
+    let wide_len = win64_get_temp_path_w(260, wide.as_mut_ptr());
+    let utf8 = utf16le_to_utf8(&wide[..usize::try_from(wide_len).unwrap_or(0).min(wide.len())]);
+    let needed = u32::try_from(utf8.len()).unwrap_or(0);
+    if buffer.is_null() || buffer_len <= needed {
+        return needed.saturating_add(1);
+    }
+    // SAFETY: `buffer` memiliki kapasitas minimal `utf8.len() + 1` byte.
+    unsafe {
+        core::ptr::copy_nonoverlapping(utf8.as_ptr(), buffer, utf8.len());
+        *buffer.add(utf8.len()) = 0;
+    }
+    trace_named_call("kernel32.dll", "GetTempPathA", u64::from(needed));
+    needed
+}
+
+fn fill_disk_free_space(
+    sectors_per_cluster: *mut u32,
+    bytes_per_sector: *mut u32,
+    free_clusters: *mut u32,
+    total_clusters: *mut u32,
+) -> i32 {
+    // SAFETY: Setiap pointer output diperiksa non-null sebelum ditulis.
+    unsafe {
+        if !sectors_per_cluster.is_null() {
+            *sectors_per_cluster = 8;
+        }
+        if !bytes_per_sector.is_null() {
+            *bytes_per_sector = 512;
+        }
+        if !free_clusters.is_null() {
+            *free_clusters = 10_000_000;
+        }
+        if !total_clusters.is_null() {
+            *total_clusters = 20_000_000;
+        }
+    }
+    1
+}
+
+extern "win64" fn k32_get_disk_free_space_w(
+    _root: *const u16,
+    spc: *mut u32,
+    bps: *mut u32,
+    free_c: *mut u32,
+    total_c: *mut u32,
+) -> i32 {
+    let ret = fill_disk_free_space(spc, bps, free_c, total_c);
+    trace_named_call("kernel32.dll", "GetDiskFreeSpaceW", u64::try_from(ret).unwrap_or(0));
+    ret
+}
+
+extern "win64" fn k32_get_disk_free_space_a(
+    _root: *const u8,
+    spc: *mut u32,
+    bps: *mut u32,
+    free_c: *mut u32,
+    total_c: *mut u32,
+) -> i32 {
+    let ret = fill_disk_free_space(spc, bps, free_c, total_c);
+    trace_named_call("kernel32.dll", "GetDiskFreeSpaceA", u64::try_from(ret).unwrap_or(0));
+    ret
+}
+
+extern "win64" fn k32_create_symbolic_link_w(
+    link_ptr: *const u16,
+    target_ptr: *const u16,
+    _flags: u32,
+) -> u8 {
+    let (Some(link_u8), Some(target_u8)) =
+        (read_wide_c_str(link_ptr), read_wide_c_str(target_ptr))
+    else {
+        set_current_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    let (Some(link_nul), Some(target_nul)) =
+        (translate_to_host_nul(&link_u8), translate_to_host_nul(&target_u8))
+    else {
+        set_current_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    let ok = sys_symlinkat(&target_nul, FileDescriptor::AT_FDCWD, &link_nul).is_ok();
+    let ret = u8::from(ok);
+    if !ok {
+        set_current_last_error(ERROR_ACCESS_DENIED);
+    }
+    trace_named_call("kernel32.dll", "CreateSymbolicLinkW", u64::from(ret));
+    ret
+}
+
+extern "win64" fn k32_lock_file(_h: u64, _lo: u32, _hi: u32, _nlo: u32, _nhi: u32) -> i32 {
+    trace_named_call("kernel32.dll", "LockFile", 1);
+    1
+}
+
+extern "win64" fn k32_lock_file_ex(_h: u64, _f: u32, _r: u32, _nlo: u32, _nhi: u32, _ov: u64) -> i32 {
+    trace_named_call("kernel32.dll", "LockFileEx", 1);
+    1
+}
+
+extern "win64" fn k32_unlock_file(_h: u64, _lo: u32, _hi: u32, _nlo: u32, _nhi: u32) -> i32 {
+    trace_named_call("kernel32.dll", "UnlockFile", 1);
+    1
+}
+
+extern "win64" fn k32_unlock_file_ex(_h: u64, _r: u32, _nlo: u32, _nhi: u32, _ov: u64) -> i32 {
+    trace_named_call("kernel32.dll", "UnlockFileEx", 1);
+    1
+}
+
+extern "win64" fn k32_map_view_of_file_ex(
+    mapping_handle: u64,
+    desired_access: u32,
+    offset_high: u32,
+    offset_low: u32,
+    num_bytes: usize,
+    _base_address: u64,
+) -> *mut u8 {
+    let ptr = k32_map_view_of_file(
+        mapping_handle,
+        desired_access,
+        offset_high,
+        offset_low,
+        u64::try_from(num_bytes).unwrap_or(0),
+    );
+    trace_named_call("kernel32.dll", "MapViewOfFileEx", u64::try_from(ptr.addr()).unwrap_or(0));
+    ptr
+}
+
+extern "win64" fn k32_search_path_w(
+    _path: *const u16,
+    _file_name: *const u16,
+    _extension: *const u16,
+    _buf_len: u32,
+    _buffer: *mut u16,
+    _file_part: *mut *mut u16,
+) -> u32 {
+    set_current_last_error(ERROR_FILE_NOT_FOUND);
+    trace_named_call("kernel32.dll", "SearchPathW", 0);
+    0
+}
+
+// --- System, Heap, Process, String, Unwind, Misc (17 simbol) ---
+
+extern "win64" fn k32_create_process_a(
+    app_name: *const u8,
+    cmd_line: *mut u8,
+    proc_attrs: *mut u8,
+    thread_attrs: *mut u8,
+    inherit_handles: i32,
+    creation_flags: u32,
+    environment: *mut u8,
+    current_dir: *const u8,
+    startup_info: *const u8,
+    process_info: *mut u8,
+) -> i32 {
+    let app_w = read_ansi_bytes(app_name).map(|b| ansi_to_wide_nul(&b));
+    let mut cmd_w = read_ansi_bytes(cmd_line).map(|b| ansi_to_wide_nul(&b));
+    let cwd_w = read_ansi_bytes(current_dir).map(|b| ansi_to_wide_nul(&b));
+    let ret = k32_create_process_w(
+        app_w.as_ref().map_or(core::ptr::null(), |v| v.as_ptr()),
+        cmd_w.as_mut().map_or(core::ptr::null_mut(), |v| v.as_mut_ptr()),
+        u64::try_from(proc_attrs.addr()).unwrap_or(0),
+        u64::try_from(thread_attrs.addr()).unwrap_or(0),
+        inherit_handles,
+        creation_flags,
+        u64::try_from(environment.addr()).unwrap_or(0),
+        cwd_w.as_ref().map_or(core::ptr::null(), |v| v.as_ptr()),
+        startup_info.cast(),
+        process_info.cast(),
+    );
+    trace_named_call("kernel32.dll", "CreateProcessA", u64::try_from(ret).unwrap_or(0));
+    ret
+}
+
+extern "win64" fn k32_disable_thread_library_calls(_module: u64) -> i32 {
+    trace_named_call("kernel32.dll", "DisableThreadLibraryCalls", 1);
+    1
+}
+
+extern "win64" fn k32_flush_process_write_buffers() {
+    fence(Ordering::SeqCst);
+    trace_named_call("kernel32.dll", "FlushProcessWriteBuffers", 0);
+}
+
+extern "win64" fn k32_free_library_when_callback_returns(_pci: u64, module: u64) {
+    let _ = win64_free_library(module);
+    trace_named_call("kernel32.dll", "FreeLibraryWhenCallbackReturns", 0);
+}
+
+extern "win64" fn k32_free_resource(_res_data: u64) -> i32 {
+    trace_named_call("kernel32.dll", "FreeResource", 0);
+    0
+}
+
+extern "win64" fn k32_get_computer_name_ex_w(
+    _name_type: u32,
+    buffer: *mut u16,
+    size_ptr: *mut u32,
+) -> i32 {
+    const NAME: &[u16] = &[b'H' as u16, b'O' as u16, b'S' as u16, b'T' as u16, 0];
+    if size_ptr.is_null() {
+        set_current_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    // SAFETY: `size_ptr` telah diverifikasi non-null.
+    let cap = unsafe { *size_ptr };
+    let needed = u32::try_from(NAME.len() - 1).unwrap_or(4);
+    if buffer.is_null() || cap <= needed {
+        // SAFETY: `size_ptr` valid dan writable.
+        unsafe { *size_ptr = needed + 1 };
+        set_current_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return 0;
+    }
+    // SAFETY: `buffer` memiliki kapasitas minimal `NAME.len()` unit UTF-16.
+    unsafe {
+        core::ptr::copy_nonoverlapping(NAME.as_ptr(), buffer, NAME.len());
+        *size_ptr = needed;
+    }
+    trace_named_call("kernel32.dll", "GetComputerNameExW", 1);
+    1
+}
+
+extern "win64" fn k32_get_current_processor_number() -> u32 {
+    0
+}
+
+extern "win64" fn k32_get_numa_highest_node_number(node_out: *mut u32) -> i32 {
+    if node_out.is_null() {
+        return 0;
+    }
+    // SAFETY: `node_out` telah diverifikasi non-null.
+    unsafe { *node_out = 0 };
+    trace_named_call("kernel32.dll", "GetNumaHighestNodeNumber", 1);
+    1
+}
+
+extern "win64" fn k32_get_private_profile_string_w(
+    _app_name: *const u16,
+    _key_name: *const u16,
+    default_ptr: *const u16,
+    out_buf: *mut u16,
+    out_size: u32,
+    _file_name: *const u16,
+) -> u32 {
+    if out_buf.is_null() || out_size == 0 {
+        return 0;
+    }
+    let cap = usize::try_from(out_size).unwrap_or(1);
+    let mut copied = 0usize;
+    if !default_ptr.is_null() {
+        while copied + 1 < cap {
+            // SAFETY: Membaca string UTF-16LE hingga terminator `\0` atau `cap - 1`.
+            let ch = unsafe { *default_ptr.add(copied) };
+            if ch == 0 {
+                break;
+            }
+            // SAFETY: `copied < cap` menjamin berada di dalam batas `out_buf`.
+            unsafe { *out_buf.add(copied) = ch };
+            copied += 1;
+        }
+    }
+    // SAFETY: `cap >= 1` dan `copied < cap`.
+    unsafe { *out_buf.add(copied) = 0 };
+    u32::try_from(copied).unwrap_or(0)
+}
+
+extern "win64" fn k32_get_thread_times(
+    _thread: u64,
+    creation: *mut u64,
+    exit: *mut u64,
+    kernel: *mut u64,
+    user: *mut u64,
+) -> i32 {
+    let now_100ns = sys_clock_gettime_monotonic_ns().unwrap_or(0) / 100;
+    // SAFETY: Setiap pointer output diperiksa non-null sebelum ditulis.
+    unsafe {
+        if !creation.is_null() {
+            *creation = 0;
+        }
+        if !exit.is_null() {
+            *exit = 0;
+        }
+        if !kernel.is_null() {
+            *kernel = now_100ns / 4;
+        }
+        if !user.is_null() {
+            *user = now_100ns;
+        }
+    }
+    1
+}
+
+extern "win64" fn k32_heap_compact(_heap: u64, _flags: u32) -> usize {
+    0
+}
+
+extern "win64" fn k32_heap_validate(_heap: u64, _flags: u32, _mem: *const u8) -> i32 {
+    1
+}
+
+extern "win64" fn k32_is_wow64_process(_process: u64, wow64_out: *mut i32) -> i32 {
+    if wow64_out.is_null() {
+        set_current_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    // SAFETY: `wow64_out` telah diverifikasi non-null; runtime ini native 64-bit.
+    unsafe { *wow64_out = 0 };
+    trace_named_call("kernel32.dll", "IsWow64Process", 1);
+    1
+}
+
+extern "win64" fn k32_query_depth_slist(list_head: *const SListHeaderLayout) -> u16 {
+    if list_head.is_null() {
+        return 0;
+    }
+    // SAFETY: `list_head` telah diverifikasi non-null.
+    let depth_seq = unsafe { (*list_head).depth_seq };
+    u16::try_from(depth_seq & 0xFFFF).unwrap_or(0)
+}
+
+extern "win64" fn k32_rtl_delete_function_table(_table: u64) -> u8 {
+    trace_named_call("kernel32.dll", "RtlDeleteFunctionTable", 1);
+    1
+}
+
+extern "win64" fn k32_lstrcmpi_a(lhs: *const u8, rhs: *const u8) -> i32 {
+    if lhs.is_null() && rhs.is_null() {
+        return 0;
+    }
+    if lhs.is_null() {
+        return -1;
+    }
+    if rhs.is_null() {
+        return 1;
+    }
+    for offset in 0..MAX_ANSI_PATH_BYTES {
+        // SAFETY: Pembacaan berhenti pada byte terminator `\0` atau ketidakcocokan pertama.
+        let (a, b) = unsafe { (*lhs.add(offset), *rhs.add(offset)) };
+        let al = a.to_ascii_lowercase();
+        let bl = b.to_ascii_lowercase();
+        if al != bl {
+            return i32::from(al) - i32::from(bl);
+        }
+        if a == 0 {
+            return 0;
+        }
+    }
+    0
+}
+
+extern "win64" fn k32_lstrcpy_a(dst: *mut u8, src: *const u8) -> *mut u8 {
+    if dst.is_null() || src.is_null() {
+        return core::ptr::null_mut();
+    }
+    for offset in 0..MAX_ANSI_PATH_BYTES {
+        // SAFETY: Menyalin string null-terminated ANSI ke buffer pemanggil.
+        let b = unsafe { *src.add(offset) };
+        // SAFETY: `dst` menunjuk buffer output valid milik pemanggil.
+        unsafe { *dst.add(offset) = b };
+        if b == 0 {
+            break;
+        }
+    }
+    dst
+}
+
+/// resolve_kernel32_wave4c_symbol - Meresolusi 45 simbol tambahan `kernel32.dll` Wave 4C.
+///
+/// # Parameters
+/// - `name`: Nama ekspor `kernel32.dll`.
+///
+/// # Returns
+/// `Some(VirtualAddress)` jika cocok dengan salah satu dari 45 simbol Wave 4C.
+///
+/// # Context
+/// Dipanggil dari fallback `kernel32_wave3a::resolve_kernel32_wave3a_symbol`.
+pub fn resolve_kernel32_wave4c_symbol(name: &str) -> Option<VirtualAddress> {
+    let addr = match name {
+        "ChangeTimerQueueTimer" => (k32_change_timer_queue_timer as *const ()).addr(),
+        "CreateIoCompletionPort" => (k32_create_io_completion_port as *const ()).addr(),
+        "CreateProcessA" => (k32_create_process_a as *const ()).addr(),
+        "CreateSymbolicLinkW" => (k32_create_symbolic_link_w as *const ()).addr(),
+        "CreateTimerQueue" => (k32_create_timer_queue as *const ()).addr(),
+        "CreateTimerQueueTimer" => (k32_create_timer_queue_timer as *const ()).addr(),
+        "CreateWaitableTimerW" => (k32_create_waitable_timer_w as *const ()).addr(),
+        "DeleteFileA" => (k32_delete_file_a as *const ()).addr(),
+        "DeleteTimerQueueTimer" => (k32_delete_timer_queue_timer as *const ()).addr(),
+        "DisableThreadLibraryCalls" => (k32_disable_thread_library_calls as *const ()).addr(),
+        "FlushProcessWriteBuffers" => (k32_flush_process_write_buffers as *const ()).addr(),
+        "FreeLibraryWhenCallbackReturns" => {
+            (k32_free_library_when_callback_returns as *const ()).addr()
+        }
+        "FreeResource" => (k32_free_resource as *const ()).addr(),
+        "GetComputerNameExW" => (k32_get_computer_name_ex_w as *const ()).addr(),
+        "GetCurrentProcessorNumber" => (k32_get_current_processor_number as *const ()).addr(),
+        "GetDiskFreeSpaceA" => (k32_get_disk_free_space_a as *const ()).addr(),
+        "GetDiskFreeSpaceW" => (k32_get_disk_free_space_w as *const ()).addr(),
+        "GetFullPathNameA" => (k32_get_full_path_name_a as *const ()).addr(),
+        "GetNumaHighestNodeNumber" => (k32_get_numa_highest_node_number as *const ()).addr(),
+        "GetPrivateProfileStringW" => (k32_get_private_profile_string_w as *const ()).addr(),
+        "GetQueuedCompletionStatus" => (k32_get_queued_completion_status as *const ()).addr(),
+        "GetTempPathA" => (k32_get_temp_path_a as *const ()).addr(),
+        "GetThreadTimes" => (k32_get_thread_times as *const ()).addr(),
+        "HeapCompact" => (k32_heap_compact as *const ()).addr(),
+        "HeapValidate" => (k32_heap_validate as *const ()).addr(),
+        "InitOnceExecuteOnce" => (k32_init_once_execute_once as *const ()).addr(),
+        "IsWow64Process" => (k32_is_wow64_process as *const ()).addr(),
+        "LockFile" => (k32_lock_file as *const ()).addr(),
+        "LockFileEx" => (k32_lock_file_ex as *const ()).addr(),
+        "lstrcmpiA" => (k32_lstrcmpi_a as *const ()).addr(),
+        "lstrcpyA" => (k32_lstrcpy_a as *const ()).addr(),
+        "MapViewOfFileEx" => (k32_map_view_of_file_ex as *const ()).addr(),
+        "MoveFileA" => (k32_move_file_a as *const ()).addr(),
+        "MoveFileExA" => (k32_move_file_ex_a as *const ()).addr(),
+        "PostQueuedCompletionStatus" => (k32_post_queued_completion_status as *const ()).addr(),
+        "QueryDepthSList" => (k32_query_depth_slist as *const ()).addr(),
+        "QueueUserWorkItem" => (k32_queue_user_work_item as *const ()).addr(),
+        "RtlDeleteFunctionTable" => (k32_rtl_delete_function_table as *const ()).addr(),
+        "SearchPathW" => (k32_search_path_w as *const ()).addr(),
+        "SignalObjectAndWait" => (k32_signal_object_and_wait as *const ()).addr(),
+        "UnlockFile" => (k32_unlock_file as *const ()).addr(),
+        "UnlockFileEx" => (k32_unlock_file_ex as *const ()).addr(),
+        "UnregisterWait" => (k32_unregister_wait as *const ()).addr(),
+        "UnregisterWaitEx" => (k32_unregister_wait_ex as *const ()).addr(),
+        "WaitForThreadpoolTimerCallbacks" => {
+            (k32_wait_for_threadpool_timer_callbacks as *const ()).addr()
+        }
+        _ => return None,
+    };
+    Some(VirtualAddress::new(u64::try_from(addr).ok()?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sync_primitives::FutexLock;
+    use crate::win64_api::ActiveRuntimeGuard;
+    use crate::win64_api::tests::{ACTIVE_RUNTIME_TEST_LOCK, make_test_state_for_sibling};
+
+    fn resolve_fn(name: &str) -> *const () {
+        let Some(va) = resolve_kernel32_wave4c_symbol(name) else {
+            panic!("missing wave4c kernel32 symbol: {name}");
+        };
+        assert_ne!(va.as_u64(), 0);
+        core::ptr::with_exposed_provenance::<()>(usize::try_from(va.as_u64()).unwrap_or(0))
+    }
+
+    #[test]
+    fn iocp_ntsync_fifo_post_get_keeps_event_signaled_until_empty_then_times_out() {
+        let _serial = ACTIVE_RUNTIME_TEST_LOCK.lock();
+        let lock = FutexLock::new(make_test_state_for_sibling());
+        let _guard = ActiveRuntimeGuard::install(&lock);
+
+        // SAFETY: Signature cocok dengan fungsi `extern "win64"` Win32.
+        unsafe {
+            let create_iocp: extern "win64" fn(u64, u64, u64, u32) -> u64 =
+                core::mem::transmute(resolve_fn("CreateIoCompletionPort"));
+            let post_iocp: extern "win64" fn(u64, u32, u64, u64) -> i32 =
+                core::mem::transmute(resolve_fn("PostQueuedCompletionStatus"));
+            let get_iocp: extern "win64" fn(u64, *mut u32, *mut u64, *mut u64, u32) -> i32 =
+                core::mem::transmute(resolve_fn("GetQueuedCompletionStatus"));
+
+            let port = create_iocp(u64::MAX, 0, 0, 1);
+            assert_ne!(port, 0);
+            assert_eq!(post_iocp(port, 42, 0xAAAA, 0x1000), 1);
+            assert_eq!(post_iocp(port, 99, 0xBBBB, 0x2000), 1);
+
+            let mut bytes = 0u32;
+            let mut key = 0u64;
+            let mut ov = 0u64;
+            assert_eq!(get_iocp(port, &mut bytes, &mut key, &mut ov, 100), 1);
+            assert_eq!((bytes, key, ov), (42, 0xAAAA, 0x1000));
+
+            // Event manual-reset wajib tetap signaled agar panggilan ke-2 langsung kembali tanpa blok.
+            assert_eq!(get_iocp(port, &mut bytes, &mut key, &mut ov, 0), 1);
+            assert_eq!((bytes, key, ov), (99, 0xBBBB, 0x2000));
+
+            // Antrean kosong: panggilan ke-3 wajib timeout dengan WAIT_TIMEOUT (258).
+            assert_eq!(get_iocp(port, &mut bytes, &mut key, &mut ov, 10), 0);
+            assert_eq!(win64_close_handle(port), 1);
+        }
+    }
+
+    extern "win64" fn sample_init_once_cb(
+        _once: *mut u64,
+        param: *mut u8,
+        ctx: *mut *mut u8,
+    ) -> i32 {
+        // SAFETY: `param` dan `ctx` menunjuk ke variabel lokal valid pada test.
+        unsafe {
+            let counter = param.cast::<u32>();
+            *counter += 1;
+            if !ctx.is_null() {
+                *ctx = param;
+            }
+        }
+        1
+    }
+
+    #[test]
+    fn kernel32_wave4c_init_once_timer_queue_disk_and_all_45_symbols_resolve() {
+        let names = [
+            "ChangeTimerQueueTimer",
+            "CreateIoCompletionPort",
+            "CreateProcessA",
+            "CreateSymbolicLinkW",
+            "CreateTimerQueue",
+            "CreateTimerQueueTimer",
+            "CreateWaitableTimerW",
+            "DeleteFileA",
+            "DeleteTimerQueueTimer",
+            "DisableThreadLibraryCalls",
+            "FlushProcessWriteBuffers",
+            "FreeLibraryWhenCallbackReturns",
+            "FreeResource",
+            "GetComputerNameExW",
+            "GetCurrentProcessorNumber",
+            "GetDiskFreeSpaceA",
+            "GetDiskFreeSpaceW",
+            "GetFullPathNameA",
+            "GetNumaHighestNodeNumber",
+            "GetPrivateProfileStringW",
+            "GetQueuedCompletionStatus",
+            "GetTempPathA",
+            "GetThreadTimes",
+            "HeapCompact",
+            "HeapValidate",
+            "InitOnceExecuteOnce",
+            "IsWow64Process",
+            "LockFile",
+            "LockFileEx",
+            "lstrcmpiA",
+            "lstrcpyA",
+            "MapViewOfFileEx",
+            "MoveFileA",
+            "MoveFileExA",
+            "PostQueuedCompletionStatus",
+            "QueryDepthSList",
+            "QueueUserWorkItem",
+            "RtlDeleteFunctionTable",
+            "SearchPathW",
+            "SignalObjectAndWait",
+            "UnlockFile",
+            "UnlockFileEx",
+            "UnregisterWait",
+            "UnregisterWaitEx",
+            "WaitForThreadpoolTimerCallbacks",
+        ];
+        assert_eq!(names.len(), 45);
+        for name in names {
+            let _ = resolve_fn(name);
+        }
+
+        let _serial = ACTIVE_RUNTIME_TEST_LOCK.lock();
+        let lock = FutexLock::new(make_test_state_for_sibling());
+        let _guard = ActiveRuntimeGuard::install(&lock);
+
+        // SAFETY: Signature cocok dengan fungsi `extern "win64"` Win32.
+        unsafe {
+            let init_once_exec: extern "win64" fn(
+                *mut u64,
+                Option<InitOnceCallbackFn>,
+                *mut u8,
+                *mut *mut u8,
+            ) -> i32 = core::mem::transmute(resolve_fn("InitOnceExecuteOnce"));
+            let mut once = 0u64;
+            let mut count = 0u32;
+            let mut out_ctx: *mut u8 = core::ptr::null_mut();
+            let count_ptr = core::ptr::from_mut(&mut count).cast::<u8>();
+            assert_eq!(
+                init_once_exec(&mut once, Some(sample_init_once_cb), count_ptr, &mut out_ctx),
+                1
+            );
+            assert_eq!(count, 1);
+            assert_eq!(out_ctx, count_ptr);
+            assert_eq!(
+                init_once_exec(&mut once, Some(sample_init_once_cb), count_ptr, &mut out_ctx),
+                1
+            );
+            assert_eq!(count, 1);
+
+            let create_timer: extern "win64" fn(*mut u8, i32, *const u16) -> u64 =
+                core::mem::transmute(resolve_fn("CreateWaitableTimerW"));
+            let timer = create_timer(core::ptr::null_mut(), 1, core::ptr::null());
+            assert_ne!(timer, 0);
+            assert_eq!(win64_close_handle(timer), 1);
+
+            let disk_w: extern "win64" fn(*const u16, *mut u32, *mut u32, *mut u32, *mut u32) -> i32 =
+                core::mem::transmute(resolve_fn("GetDiskFreeSpaceW"));
+            let (mut spc, mut bps, mut free_c, mut total_c) = (0u32, 0u32, 0u32, 0u32);
+            assert_eq!(disk_w(core::ptr::null(), &mut spc, &mut bps, &mut free_c, &mut total_c), 1);
+            assert!(spc > 0 && bps > 0 && free_c > 0 && total_c > 0);
+
+            let lstrcmpi_a: extern "win64" fn(*const u8, *const u8) -> i32 =
+                core::mem::transmute(resolve_fn("lstrcmpiA"));
+            assert_eq!(
+                lstrcmpi_a(c"Hello".as_ptr().cast::<u8>(), c"hELLO".as_ptr().cast::<u8>()),
+                0
+            );
+            assert!(
+                lstrcmpi_a(c"abc".as_ptr().cast::<u8>(), c"abd".as_ptr().cast::<u8>()) < 0
+            );
+
+            let lstrcpy_a: extern "win64" fn(*mut u8, *const u8) -> *mut u8 =
+                core::mem::transmute(resolve_fn("lstrcpyA"));
+            let mut buf = [0xAAu8; 8];
+            let ret = lstrcpy_a(buf.as_mut_ptr(), c"hi".as_ptr().cast::<u8>());
+            assert_eq!(ret, buf.as_mut_ptr());
+            assert_eq!(&buf[..3], b"hi\0");
+
+            let is_wow64: extern "win64" fn(u64, *mut i32) -> i32 =
+                core::mem::transmute(resolve_fn("IsWow64Process"));
+            let mut wow = 99i32;
+            assert_eq!(is_wow64(u64::MAX, &mut wow), 1);
+            assert_eq!(wow, 0);
+        }
+    }
+}
