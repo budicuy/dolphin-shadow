@@ -983,7 +983,10 @@ pub fn resolve_ws2_32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress>
             "getnameinfo" => (ws2_stub_getnameinfo as *const ()).addr(),
             "inet_ntop" => (ws2_stub_inet_ntop as *const ()).addr(),
             "inet_pton" => (ws2_stub_inet_pton as *const ()).addr(),
-            _ => return crate::os_wave5a::resolve_ws2_32_wave5a_symbol(name),
+            _ => {
+                return crate::os_wave5a::resolve_ws2_32_wave5a_symbol(name)
+                    .or_else(|| crate::cef_os_wave5b::resolve_ws2_32_wave5b_symbol(name));
+            }
         },
         SymbolLookup::Ordinal(ord) => match ord {
             1 => (ws2_accept as *const ()).addr(),

@@ -1377,7 +1377,7 @@ fn virtual_protect_inner(
     1
 }
 
-extern "win64" fn win64_virtual_alloc(
+pub(crate) extern "win64" fn win64_virtual_alloc(
     address: *mut u8,
     size: u64,
     alloc_type: u32,
@@ -1393,7 +1393,7 @@ extern "win64" fn win64_virtual_alloc(
     ptr
 }
 
-extern "win64" fn win64_virtual_free(address: *mut u8, size: u64, free_type: u32) -> i32 {
+pub(crate) extern "win64" fn win64_virtual_free(address: *mut u8, size: u64, free_type: u32) -> i32 {
     let ok = with_runtime(|state| virtual_free_inner(state, address, size, free_type)).unwrap_or(0);
     trace_named_call("kernel32.dll", "VirtualFree", u64::try_from(ok).unwrap_or(0));
     ok

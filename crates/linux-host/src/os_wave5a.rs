@@ -79,7 +79,7 @@ pub fn resolve_secur32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress
         "InitializeSecurityContextW" => (sec32_init_ctx as *const ()).addr(),
         "QueryContextAttributesW" => (sec32_query_attr as *const ()).addr(),
         "QuerySecurityPackageInfoW" => (sec32_query_pkg as *const ()).addr(),
-        _ => return None,
+        _ => return crate::cef_os_wave5b::resolve_secur32_wave5b_symbol(name),
     };
     Some(VirtualAddress::new(u64::try_from(addr).ok()?))
 }
@@ -113,11 +113,14 @@ extern "win64" fn userenv_get_user_profile_directory_w(
 
 /// resolve_userenv_symbol - Resolver modul builtin `userenv.dll` (1 simbol).
 pub fn resolve_userenv_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> {
-    let SymbolLookup::Name("GetUserProfileDirectoryW") = lookup else {
+    let SymbolLookup::Name(name) = lookup else {
         return None;
     };
-    let addr = (userenv_get_user_profile_directory_w as *const ()).addr();
-    Some(VirtualAddress::new(u64::try_from(addr).ok()?))
+    if name == "GetUserProfileDirectoryW" {
+        let addr = (userenv_get_user_profile_directory_w as *const ()).addr();
+        return Some(VirtualAddress::new(u64::try_from(addr).ok()?));
+    }
+    crate::cef_os_wave5b::resolve_userenv_wave5b_symbol(name)
 }
 
 // --- `wininet.dll` (11 traced stubs) ---
@@ -151,7 +154,7 @@ pub fn resolve_wininet_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress
         "InternetReadFile" => (inet_read_file as *const ()).addr(),
         "InternetSetOptionA" => (inet_set_opt as *const ()).addr(),
         "InternetWriteFile" => (inet_write_file as *const ()).addr(),
-        _ => return None,
+        _ => return crate::cef_os_wave5b::resolve_wininet_wave5b_symbol(name),
     };
     Some(VirtualAddress::new(u64::try_from(addr).ok()?))
 }

@@ -933,8 +933,9 @@ define_traced_stub!(sh32_stub_exec, "shell32.dll", "ShellExecuteW", StubReturnKi
 
 /// resolve_shell32_symbol - Resolver modul builtin `shell32.dll`.
 pub fn resolve_shell32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> {
-    let SymbolLookup::Name(name) = lookup else {
-        return None;
+    let name = match lookup {
+        SymbolLookup::Name(n) => n,
+        SymbolLookup::Ordinal(_) => return crate::cef_os_wave5b::resolve_shell32_wave5b_symbol(lookup),
     };
     let addr = match name {
         "SHGetKnownFolderPath" => (shell32_sh_get_known_folder_path as *const ()).addr(),
@@ -943,7 +944,7 @@ pub fn resolve_shell32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress
         "CommandLineToArgvW" => (shell32_command_line_to_argv_w as *const ()).addr(),
         "SHFileOperationW" => (sh32_stub_file_op as *const ()).addr(),
         "ShellExecuteW" => (sh32_stub_exec as *const ()).addr(),
-        _ => return None,
+        _ => return crate::cef_os_wave5b::resolve_shell32_wave5b_symbol(lookup),
     };
     Some(VirtualAddress::new(u64::try_from(addr).ok()?))
 }
@@ -1162,8 +1163,9 @@ define_traced_stub!(shlw_stub_rstriw, "shlwapi.dll", "StrRStrIW", StubReturnKind
 
 /// resolve_shlwapi_symbol - Resolver modul builtin `shlwapi.dll` (18 simbol).
 pub fn resolve_shlwapi_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> {
-    let SymbolLookup::Name(name) = lookup else {
-        return None;
+    let name = match lookup {
+        SymbolLookup::Name(n) => n,
+        SymbolLookup::Ordinal(_) => return crate::cef_os_wave5b::resolve_shlwapi_wave5b_symbol(lookup),
     };
     let addr = match name {
         "PathFindFileNameW" => (shlwapi_path_find_file_name_w as *const ()).addr(),
@@ -1184,7 +1186,10 @@ pub fn resolve_shlwapi_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress
         "SHEnumKeyExW" => (shlw_stub_enum_key as *const ()).addr(),
         "SHGetValueW" => (shlw_stub_get_val as *const ()).addr(),
         "StrRStrIW" => (shlw_stub_rstriw as *const ()).addr(),
-        _ => return crate::os_wave5a::resolve_shlwapi_wave5a_symbol(name),
+        _ => {
+            return crate::os_wave5a::resolve_shlwapi_wave5a_symbol(name)
+                .or_else(|| crate::cef_os_wave5b::resolve_shlwapi_wave5b_symbol(lookup));
+        }
     };
     Some(VirtualAddress::new(u64::try_from(addr).ok()?))
 }
@@ -1304,6 +1309,7 @@ pub fn resolve_dbghelp_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress
         return Some(VirtualAddress::new(u64::try_from((dbg_stub_minidump as *const ()).addr()).ok()?));
     }
     crate::os_wave5a::resolve_dbghelp_wave5a_symbol(name)
+        .or_else(|| crate::cef_os_wave5b::resolve_dbghelp_wave5b_symbol(name))
 }
 
 define_traced_stub!(pwr_stub_call, "powrprof.dll", "CallNtPowerInformation", StubReturnKind::NtStatus(0xC000_0002));
@@ -1374,7 +1380,7 @@ pub fn resolve_iphlpapi_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddres
         "IcmpCreateFile" => (iphlp_stub_icmp_create as *const ()).addr(),
         "IcmpSendEcho" => (iphlp_stub_icmp_send as *const ()).addr(),
         "SendARP" => (iphlp_stub_send_arp as *const ()).addr(),
-        _ => return None,
+        _ => return crate::cef_os_wave5b::resolve_iphlpapi_wave5b_symbol(name),
     };
     Some(VirtualAddress::new(u64::try_from(addr).ok()?))
 }

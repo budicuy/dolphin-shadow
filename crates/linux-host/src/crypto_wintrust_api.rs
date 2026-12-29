@@ -486,7 +486,10 @@ pub fn resolve_crypt32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress
         "CryptMsgGetParam" => (c32_stub_msg_param as *const ()).addr(),
         "CryptQueryObject" => (c32_stub_query_obj as *const ()).addr(),
         "CryptUnprotectMemory" => (c32_stub_unprot as *const ()).addr(),
-        _ => return crate::os_wave5a::resolve_crypt32_wave5a_symbol(name),
+        _ => {
+            return crate::os_wave5a::resolve_crypt32_wave5a_symbol(name)
+                .or_else(|| crate::cef_os_wave5b::resolve_crypt32_wave5b_symbol(name));
+        }
     };
     Some(VirtualAddress::new(u64::try_from(addr).ok()?))
 }

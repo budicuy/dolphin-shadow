@@ -158,11 +158,14 @@ define_traced_stub!(
 
 /// resolve_propsys_symbol - Resolver modul builtin `propsys.dll` (1 simbol).
 pub fn resolve_propsys_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> {
-    let SymbolLookup::Name("PropVariantToStringAlloc") = lookup else {
+    let SymbolLookup::Name(name) = lookup else {
         return None;
     };
-    let addr = (propsys_propvar_to_str_alloc as *const ()).addr();
-    Some(VirtualAddress::new(u64::try_from(addr).ok()?))
+    if name == "PropVariantToStringAlloc" {
+        let addr = (propsys_propvar_to_str_alloc as *const ()).addr();
+        return Some(VirtualAddress::new(u64::try_from(addr).ok()?));
+    }
+    crate::cef_os_wave5b::resolve_propsys_wave5b_symbol(name)
 }
 
 define_traced_stub!(mf_aligned_buf, "mfplat.dll", "MFCreateAlignedMemoryBuffer", StubReturnKind::Hresult(0x8000_4001));

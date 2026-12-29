@@ -75,7 +75,7 @@ pub fn resolve_winmm_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> 
         "waveOutReset" => (mm_out_reset as *const ()).addr(),
         "waveOutUnprepareHeader" => (mm_out_unprep as *const ()).addr(),
         "waveOutWrite" => (mm_out_write as *const ()).addr(),
-        _ => return None,
+        _ => return crate::cef_os_wave5b::resolve_winmm_wave5b_symbol(name),
     };
     Some(VirtualAddress::new(u64::try_from(addr).ok()?))
 }
@@ -115,7 +115,7 @@ pub fn resolve_hid_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> {
         "HidP_MaxDataListLength" => (hid_max_data as *const ()).addr(),
         "HidP_SetUsageValue" => (hid_set_val as *const ()).addr(),
         "HidP_SetUsages" => (hid_set_usg as *const ()).addr(),
-        _ => return None,
+        _ => return crate::cef_os_wave5b::resolve_hid_wave5b_symbol(name),
     };
     Some(VirtualAddress::new(u64::try_from(addr).ok()?))
 }
@@ -143,7 +143,7 @@ pub fn resolve_imm32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> 
         "ImmNotifyIME" => (imm_notify as *const ()).addr(),
         "ImmReleaseContext" => (imm_release as *const ()).addr(),
         "ImmSetCompositionStringW" => (imm_set_comp as *const ()).addr(),
-        _ => return None,
+        _ => return crate::cef_os_wave5b::resolve_imm32_wave5b_symbol(name),
     };
     Some(VirtualAddress::new(u64::try_from(addr).ok()?))
 }
