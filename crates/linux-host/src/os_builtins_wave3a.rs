@@ -14,7 +14,10 @@ use windows_runtime::unicode::{utf8_to_utf16le, utf16le_to_utf8};
 
 use crate::define_traced_stub;
 use crate::sync_primitives::FutexLock;
-use crate::syscall::sys_getrandom;
+use crate::syscall::{
+    FileDescriptor, O_CLOEXEC, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY, sys_close, sys_getrandom,
+    sys_openat, sys_read, sys_renameat, sys_write,
+};
 use crate::traced_stub::StubReturnKind;
 use crate::win64_api::win64_heap_alloc;
 
@@ -68,8 +71,207 @@ struct RegKeyNode {
     values: Vec<RegValue>,
 }
 
+const REG_MAGIC: &[u8; 8] = b"W64R0001";
+const ERROR_NO_MORE_ITEMS: u32 = 259;
+
 static NEXT_HKEY: AtomicU64 = AtomicU64::new(0x9000_0001);
 static REG_STORE: FutexLock<Vec<RegKeyNode>> = FutexLock::new(Vec::new());
+static REG_BACKING_PATH: FutexLock<Vec<u8>> = FutexLock::new(Vec::new());
+
+fn read_u32_cursor(buf: &[u8], cursor: &mut usize) -> Option<u32> {
+    let end = cursor.checked_add(4)?;
+    let slice = buf.get(*cursor..end)?;
+    *cursor = end;
+    Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+fn read_bytes_cursor<'a>(buf: &'a [u8], cursor: &mut usize, len: usize) -> Option<&'a [u8]> {
+    let end = cursor.checked_add(len)?;
+    let slice = buf.get(*cursor..end)?;
+    *cursor = end;
+    Some(slice)
+}
+
+fn persist_reg_store_snapshot(store: &[RegKeyNode]) {
+    let base_path = {
+        let guard = REG_BACKING_PATH.lock();
+        if guard.is_empty() {
+            return;
+        }
+        guard.clone()
+    };
+    let mut data = Vec::new();
+    data.extend_from_slice(REG_MAGIC);
+    let key_count = u32::try_from(store.len()).unwrap_or(0);
+    data.extend_from_slice(&key_count.to_le_bytes());
+    for node in store.iter().take(usize::try_from(key_count).unwrap_or(0)) {
+        let path_len = u32::try_from(node.path_lower.len()).unwrap_or(0);
+        data.extend_from_slice(&path_len.to_le_bytes());
+        data.extend_from_slice(&node.path_lower[..usize::try_from(path_len).unwrap_or(0)]);
+        let val_count = u32::try_from(node.values.len()).unwrap_or(0);
+        data.extend_from_slice(&val_count.to_le_bytes());
+        for val in node.values.iter().take(usize::try_from(val_count).unwrap_or(0)) {
+            let name_len = u32::try_from(val.name.len()).unwrap_or(0);
+            data.extend_from_slice(&name_len.to_le_bytes());
+            data.extend_from_slice(&val.name[..usize::try_from(name_len).unwrap_or(0)]);
+            data.extend_from_slice(&val.value_type.to_le_bytes());
+            let data_len = u32::try_from(val.data.len()).unwrap_or(0);
+            data.extend_from_slice(&data_len.to_le_bytes());
+            data.extend_from_slice(&val.data[..usize::try_from(data_len).unwrap_or(0)]);
+        }
+    }
+    let mut dst_nul = base_path.clone();
+    dst_nul.push(0);
+    let mut tmp_nul = base_path;
+    tmp_nul.extend_from_slice(b".tmp\0");
+    let Ok(fd) = sys_openat(
+        FileDescriptor::AT_FDCWD,
+        &tmp_nul,
+        O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC,
+        0o644,
+    ) else {
+        return;
+    };
+    let mut written = 0usize;
+    let mut ok = true;
+    while written < data.len() {
+        match sys_write(fd, &data[written..]) {
+            Ok(0) => {
+                ok = false;
+                break;
+            }
+            Ok(n) => written = written.saturating_add(n),
+            Err(crate::syscall::Errno::EINTR) => continue,
+            Err(_) => {
+                ok = false;
+                break;
+            }
+        }
+    }
+    let _ = sys_close(fd);
+    if ok {
+        let _ = sys_renameat(
+            FileDescriptor::AT_FDCWD,
+            &tmp_nul,
+            FileDescriptor::AT_FDCWD,
+            &dst_nul,
+        );
+    }
+}
+
+/// configure_registry_backing_file - Mengatur berkas persistensi registry prefix dan memuat data yang tersimpan.
+///
+/// # Parameters
+/// - `path`: Path berkas Linux (UTF-8 tanpa `\0`), atau slice kosong untuk menonaktifkan persistensi disk.
+///
+/// # Context
+/// Dipanggil oleh runner sebelum eksekusi PE64 agar `PlayerPrefs` (bahasa, grafis, audio, sesi)
+/// bertahan antar sesi restart.
+pub fn configure_registry_backing_file(path: &[u8]) {
+    {
+        let mut backing = REG_BACKING_PATH.lock();
+        backing.clear();
+        backing.extend_from_slice(path);
+    }
+    if path.is_empty() {
+        return;
+    }
+    let mut path_nul = Vec::with_capacity(path.len().saturating_add(1));
+    path_nul.extend_from_slice(path);
+    path_nul.push(0);
+    let Ok(fd) = sys_openat(
+        FileDescriptor::AT_FDCWD,
+        &path_nul,
+        O_RDONLY | O_CLOEXEC,
+        0,
+    ) else {
+        return;
+    };
+    let mut raw = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        match sys_read(fd, &mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                raw.extend_from_slice(&chunk[..n]);
+                if raw.len() > 8 * 1024 * 1024 {
+                    break;
+                }
+            }
+            Err(crate::syscall::Errno::EINTR) => continue,
+            Err(_) => break,
+        }
+    }
+    let _ = sys_close(fd);
+    if raw.len() < 12 || &raw[..8] != REG_MAGIC {
+        return;
+    }
+    let mut cursor = 8usize;
+    let Some(key_count) = read_u32_cursor(&raw, &mut cursor) else {
+        return;
+    };
+    let mut store = REG_STORE.lock();
+    for _ in 0..key_count {
+        let Some(path_len) = read_u32_cursor(&raw, &mut cursor).and_then(|v| usize::try_from(v).ok()) else {
+            break;
+        };
+        let Some(path_bytes) = read_bytes_cursor(&raw, &mut cursor, path_len) else {
+            break;
+        };
+        let Some(val_count) = read_u32_cursor(&raw, &mut cursor) else {
+            break;
+        };
+        let mut parsed_vals = Vec::new();
+        let mut parse_ok = true;
+        for _ in 0..val_count {
+            let Some(name_len) =
+                read_u32_cursor(&raw, &mut cursor).and_then(|v| usize::try_from(v).ok())
+            else {
+                parse_ok = false;
+                break;
+            };
+            let Some(name_bytes) = read_bytes_cursor(&raw, &mut cursor, name_len) else {
+                parse_ok = false;
+                break;
+            };
+            let Some(value_type) = read_u32_cursor(&raw, &mut cursor) else {
+                parse_ok = false;
+                break;
+            };
+            let Some(data_len) =
+                read_u32_cursor(&raw, &mut cursor).and_then(|v| usize::try_from(v).ok())
+            else {
+                parse_ok = false;
+                break;
+            };
+            let Some(data_bytes) = read_bytes_cursor(&raw, &mut cursor, data_len) else {
+                parse_ok = false;
+                break;
+            };
+            parsed_vals.push(RegValue {
+                name: name_bytes.to_vec(),
+                value_type,
+                data: data_bytes.to_vec(),
+            });
+        }
+        if !parse_ok {
+            break;
+        }
+        if let Some(existing) = store.iter_mut().find(|n| n.path_lower == path_bytes) {
+            for val in parsed_vals {
+                existing.values.retain(|v| !v.name.eq_ignore_ascii_case(&val.name));
+                existing.values.push(val);
+            }
+        } else {
+            let handle = NEXT_HKEY.fetch_add(1, Ordering::Relaxed);
+            store.push(RegKeyNode {
+                handle,
+                path_lower: path_bytes.to_vec(),
+                values: parsed_vals,
+            });
+        }
+    }
+}
 
 fn read_wide_bytes(ptr: *const u16) -> Option<SmallVec<[u8; 256]>> {
     if ptr.is_null() {
@@ -171,6 +373,7 @@ fn reg_create_key_inner(parent: u64, subkey: &[u8]) -> u64 {
         path_lower: path,
         values: Vec::new(),
     });
+    persist_reg_store_snapshot(&store);
     handle
 }
 
@@ -281,6 +484,7 @@ extern "win64" fn advapi32_reg_set_value_ex_w(
         value_type: val_type,
         data: payload,
     });
+    persist_reg_store_snapshot(&store);
     ERROR_SUCCESS
 }
 
@@ -310,6 +514,7 @@ extern "win64" fn advapi32_reg_set_value_ex_a(
         value_type: val_type,
         data: payload,
     });
+    persist_reg_store_snapshot(&store);
     ERROR_SUCCESS
 }
 
@@ -376,6 +581,7 @@ extern "win64" fn advapi32_reg_delete_value_a(hkey: u64, val_name: *const u8) ->
     let prev = node.values.len();
     node.values.retain(|v| !v.name.eq_ignore_ascii_case(&name));
     if node.values.len() < prev {
+        persist_reg_store_snapshot(&store);
         ERROR_SUCCESS
     } else {
         ERROR_FILE_NOT_FOUND
@@ -475,12 +681,194 @@ extern "win64" fn advapi32_reg_close_key_store(_hkey: u64) -> u32 {
     ERROR_SUCCESS
 }
 
-extern "win64" fn advapi32_reg_enum_no_more() -> u32 {
-    259
+fn collect_direct_subkeys<'a>(store: &'a [RegKeyNode], parent_path: &[u8]) -> Vec<&'a [u8]> {
+    let mut out: Vec<&'a [u8]> = Vec::new();
+    for node in store {
+        let Some(rest) = node.path_lower.strip_prefix(parent_path) else {
+            continue;
+        };
+        let Some(child_rest) = rest.strip_prefix(b"\\") else {
+            continue;
+        };
+        let child = match child_rest.iter().position(|&b| b == b'\\') {
+            Some(pos) => &child_rest[..pos],
+            None => child_rest,
+        };
+        if !child.is_empty() && !out.iter().any(|existing| existing.eq_ignore_ascii_case(child)) {
+            out.push(child);
+        }
+    }
+    out
 }
 
-extern "win64" fn advapi32_reg_query_info_key_zero(
-    _hkey: u64,
+extern "win64" fn advapi32_reg_enum_value_w(
+    hkey: u64,
+    index: u32,
+    name_out: *mut u16,
+    cch_name: *mut u32,
+    _reserved: u64,
+    type_out: *mut u32,
+    data_out: *mut u8,
+    cb_data: *mut u32,
+) -> u32 {
+    if cch_name.is_null() {
+        return ERROR_FILE_NOT_FOUND;
+    }
+    let store = REG_STORE.lock();
+    let Some(node) = store.iter().find(|n| n.handle == hkey) else {
+        return ERROR_NO_MORE_ITEMS;
+    };
+    let Some(val) = node.values.get(usize::try_from(index).unwrap_or(usize::MAX)) else {
+        return ERROR_NO_MORE_ITEMS;
+    };
+    let name_str = core::str::from_utf8(&val.name).unwrap_or("");
+    let wide = utf8_to_utf16le(name_str);
+    let name_units = u32::try_from(wide.len()).unwrap_or(0);
+    // SAFETY: `cch_name` telah diverifikasi non-null readable/writable 4 byte.
+    let cap_units = unsafe { cch_name.read() };
+    if name_out.is_null() || cap_units <= name_units {
+        // SAFETY: Menulis kapasitas dibutuhkan tanpa NUL (atau dengan NUL pada buffer kecil).
+        unsafe { cch_name.write(name_units.saturating_add(1)) };
+        return ERROR_MORE_DATA;
+    }
+    // SAFETY: `name_out` writable sepanjang `cap_units > wide.len()`.
+    unsafe {
+        if !wide.is_empty() {
+            core::ptr::copy_nonoverlapping(wide.as_ptr(), name_out, wide.len());
+        }
+        name_out.add(wide.len()).write(0);
+        cch_name.write(name_units);
+    }
+    if !type_out.is_null() {
+        // SAFETY: `type_out` non-null writable 4 byte.
+        unsafe { type_out.write(val.value_type) };
+    }
+    if !cb_data.is_null() {
+        let needed = u32::try_from(val.data.len()).unwrap_or(0);
+        // SAFETY: `cb_data` non-null readable/writable 4 byte.
+        let cap_bytes = unsafe { cb_data.read() };
+        // SAFETY: Menulis panjang data aktual dalam byte.
+        unsafe { cb_data.write(needed) };
+        if !data_out.is_null() {
+            if cap_bytes < needed {
+                return ERROR_MORE_DATA;
+            }
+            if !val.data.is_empty() {
+                // SAFETY: `val.data.len() <= cap_bytes`.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(val.data.as_ptr(), data_out, val.data.len());
+                }
+            }
+        }
+    }
+    ERROR_SUCCESS
+}
+
+extern "win64" fn advapi32_reg_enum_key_ex_w(
+    hkey: u64,
+    index: u32,
+    name_out: *mut u16,
+    cch_name: *mut u32,
+    _reserved: u64,
+    _class: *mut u16,
+    _cch_class: *mut u32,
+    _last_write: *mut u64,
+) -> u32 {
+    if cch_name.is_null() {
+        return ERROR_FILE_NOT_FOUND;
+    }
+    let store = REG_STORE.lock();
+    let parent_path = if let Some(node) = store.iter().find(|n| n.handle == hkey) {
+        node.path_lower.as_slice()
+    } else {
+        return ERROR_NO_MORE_ITEMS;
+    };
+    let children = collect_direct_subkeys(&store, parent_path);
+    let Some(child) = children.get(usize::try_from(index).unwrap_or(usize::MAX)) else {
+        return ERROR_NO_MORE_ITEMS;
+    };
+    let child_str = core::str::from_utf8(child).unwrap_or("");
+    let wide = utf8_to_utf16le(child_str);
+    let needed = u32::try_from(wide.len()).unwrap_or(0);
+    // SAFETY: `cch_name` non-null readable/writable 4 byte.
+    let cap = unsafe { cch_name.read() };
+    if name_out.is_null() || cap <= needed {
+        // SAFETY: Menulis ukuran buffer dibutuhkan.
+        unsafe { cch_name.write(needed.saturating_add(1)) };
+        return ERROR_MORE_DATA;
+    }
+    // SAFETY: `name_out` writable sepanjang `cap > wide.len()`.
+    unsafe {
+        if !wide.is_empty() {
+            core::ptr::copy_nonoverlapping(wide.as_ptr(), name_out, wide.len());
+        }
+        name_out.add(wide.len()).write(0);
+        cch_name.write(needed);
+    }
+    ERROR_SUCCESS
+}
+
+extern "win64" fn advapi32_reg_enum_key_ex_a(
+    hkey: u64,
+    index: u32,
+    name_out: *mut u8,
+    cch_name: *mut u32,
+    _reserved: u64,
+    _class: *mut u8,
+    _cch_class: *mut u32,
+    _last_write: *mut u64,
+) -> u32 {
+    if cch_name.is_null() {
+        return ERROR_FILE_NOT_FOUND;
+    }
+    let store = REG_STORE.lock();
+    let Some(node) = store.iter().find(|n| n.handle == hkey) else {
+        return ERROR_NO_MORE_ITEMS;
+    };
+    let children = collect_direct_subkeys(&store, &node.path_lower);
+    let Some(child) = children.get(usize::try_from(index).unwrap_or(usize::MAX)) else {
+        return ERROR_NO_MORE_ITEMS;
+    };
+    let needed = u32::try_from(child.len()).unwrap_or(0);
+    // SAFETY: `cch_name` non-null readable/writable 4 byte.
+    let cap = unsafe { cch_name.read() };
+    if name_out.is_null() || cap <= needed {
+        // SAFETY: Menulis ukuran buffer dibutuhkan.
+        unsafe { cch_name.write(needed.saturating_add(1)) };
+        return ERROR_MORE_DATA;
+    }
+    // SAFETY: `name_out` writable sepanjang `cap > child.len()`.
+    unsafe {
+        if !child.is_empty() {
+            core::ptr::copy_nonoverlapping(child.as_ptr(), name_out, child.len());
+        }
+        name_out.add(child.len()).write(0);
+        cch_name.write(needed);
+    }
+    ERROR_SUCCESS
+}
+
+extern "win64" fn advapi32_reg_enum_key_a(
+    hkey: u64,
+    index: u32,
+    name_out: *mut u8,
+    cch_name: u32,
+) -> u32 {
+    let mut cap = cch_name;
+    advapi32_reg_enum_key_ex_a(
+        hkey,
+        index,
+        name_out,
+        &mut cap,
+        0,
+        core::ptr::null_mut(),
+        core::ptr::null_mut(),
+        core::ptr::null_mut(),
+    )
+}
+
+extern "win64" fn advapi32_reg_query_info_key_w(
+    hkey: u64,
     _class: u64,
     _class_len: u64,
     _res: u64,
@@ -491,10 +879,50 @@ extern "win64" fn advapi32_reg_query_info_key_zero(
     max_val_name: *mut u32,
     max_val: *mut u32,
 ) -> u32 {
-    for ptr in [subkeys, max_sub, max_cls, values, max_val_name, max_val] {
+    let store = REG_STORE.lock();
+    let (sub_cnt, max_sub_len, val_cnt, max_vname_len, max_vdata_len) =
+        if let Some(node) = store.iter().find(|n| n.handle == hkey) {
+            let children = collect_direct_subkeys(&store, &node.path_lower);
+            let sc = u32::try_from(children.len()).unwrap_or(0);
+            let msl = children
+                .iter()
+                .map(|c| {
+                    let s = core::str::from_utf8(c).unwrap_or("");
+                    u32::try_from(utf8_to_utf16le(s).len()).unwrap_or(0)
+                })
+                .max()
+                .unwrap_or(0);
+            let vc = u32::try_from(node.values.len()).unwrap_or(0);
+            let mvn = node
+                .values
+                .iter()
+                .map(|v| {
+                    let s = core::str::from_utf8(&v.name).unwrap_or("");
+                    u32::try_from(utf8_to_utf16le(s).len()).unwrap_or(0)
+                })
+                .max()
+                .unwrap_or(0);
+            let mvd = node
+                .values
+                .iter()
+                .map(|v| u32::try_from(v.data.len()).unwrap_or(0))
+                .max()
+                .unwrap_or(0);
+            (sc, msl, vc, mvn, mvd)
+        } else {
+            (0, 0, 0, 0, 0)
+        };
+    for (ptr, val) in [
+        (subkeys, sub_cnt),
+        (max_sub, max_sub_len),
+        (max_cls, 0),
+        (values, val_cnt),
+        (max_val_name, max_vname_len),
+        (max_val, max_vdata_len),
+    ] {
         if !ptr.is_null() {
-            // SAFETY: writable 4 byte.
-            unsafe { ptr.write(0) };
+            // SAFETY: Setiap pointer output non-null writable 4 byte sesuai kontrak `RegQueryInfoKey*`.
+            unsafe { ptr.write(val) };
         }
     }
     ERROR_SUCCESS
@@ -725,8 +1153,10 @@ pub fn resolve_advapi32_wave3a_symbol(name: &str) -> Option<VirtualAddress> {
         "RegSetValueExA" => (advapi32_reg_set_value_ex_a as *const ()).addr(),
         "RegGetValueW" => (advapi32_reg_get_value_w as *const ()).addr(),
         "RegDeleteValueA" => (advapi32_reg_delete_value_a as *const ()).addr(),
-        "RegEnumKeyA" | "RegEnumKeyExW" | "RegEnumValueW" => (advapi32_reg_enum_no_more as *const ()).addr(),
-        "RegQueryInfoKeyA" | "RegQueryInfoKeyW" => (advapi32_reg_query_info_key_zero as *const ()).addr(),
+        "RegEnumKeyA" => (advapi32_reg_enum_key_a as *const ()).addr(),
+        "RegEnumKeyExW" => (advapi32_reg_enum_key_ex_w as *const ()).addr(),
+        "RegEnumValueW" => (advapi32_reg_enum_value_w as *const ()).addr(),
+        "RegQueryInfoKeyA" | "RegQueryInfoKeyW" => (advapi32_reg_query_info_key_w as *const ()).addr(),
         "GetUserNameW" => (advapi32_get_user_name_w as *const ()).addr(),
         "GetUserNameA" => (advapi32_get_user_name_a as *const ()).addr(),
         "CryptGenRandom" => (advapi32_crypt_gen_random as *const ()).addr(),
@@ -760,7 +1190,7 @@ pub fn resolve_advapi32_wave3a_symbol(name: &str) -> Option<VirtualAddress> {
         "StartServiceW" => (crate::scm_device_api::advapi32_start_service_w as *const ()).addr(),
         "RegOpenKeyW" => (advapi32_reg_open_key_w as *const ()).addr(),
         "RegDeleteValueW" => (advapi32_reg_delete_value_w as *const ()).addr(),
-        "RegEnumKeyExA" => (advapi32_reg_enum_no_more as *const ()).addr(),
+        "RegEnumKeyExA" => (advapi32_reg_enum_key_ex_a as *const ()).addr(),
         "EventRegister" => (advapi32_event_register as *const ()).addr(),
         "EventSetInformation" => (advapi32_event_set_information as *const ()).addr(),
         "EventUnregister" => (advapi32_event_unregister as *const ()).addr(),
@@ -2204,5 +2634,103 @@ mod tests {
                 "plain",
             ]
         );
+    }
+
+    #[test]
+    fn advapi32_registry_persists_to_disk_and_enumerates_values_and_subkeys() {
+        let pid = crate::syscall::sys_getpid();
+        let path = alloc::format!("/tmp/win64_reg_test_{pid}.bin");
+        let mut path_nul = path.as_bytes().to_vec();
+        path_nul.push(0);
+        let _ = crate::syscall::sys_unlinkat(FileDescriptor::AT_FDCWD, &path_nul, 0);
+
+        configure_registry_backing_file(path.as_bytes());
+        let mut hkey = 0u64;
+        let sub_w = utf8_to_utf16le("Software\\PersistTest\\App\0");
+        assert_eq!(
+            advapi32_reg_create_key_w(0x8000_0001, sub_w.as_ptr(), &mut hkey),
+            ERROR_SUCCESS
+        );
+        let lang_name = utf8_to_utf16le("Language_h1234\0");
+        let lang_val = 2u32.to_le_bytes();
+        assert_eq!(
+            advapi32_reg_set_value_ex_w(hkey, lang_name.as_ptr(), 0, 4, lang_val.as_ptr(), 4),
+            ERROR_SUCCESS
+        );
+
+        // Simulasikan restart proses: kosongkan store in-memory lalu muat ulang dari file backing.
+        REG_STORE.lock().clear();
+        configure_registry_backing_file(path.as_bytes());
+
+        let mut reopened = 0u64;
+        assert_eq!(
+            advapi32_reg_open_key_ex_w(0x8000_0001, sub_w.as_ptr(), 0, 0, &mut reopened),
+            ERROR_SUCCESS
+        );
+        assert_ne!(reopened, 0);
+
+        // RegQueryInfoKeyW wajib melaporkan 1 value dan max value len = 4.
+        let (mut subkeys, mut max_sub, mut max_cls, mut values, mut max_vname, mut max_vlen) =
+            (99u32, 99u32, 99u32, 99u32, 99u32, 99u32);
+        assert_eq!(
+            advapi32_reg_query_info_key_w(
+                reopened,
+                0,
+                0,
+                0,
+                &mut subkeys,
+                &mut max_sub,
+                &mut max_cls,
+                &mut values,
+                &mut max_vname,
+                &mut max_vlen,
+            ),
+            ERROR_SUCCESS
+        );
+        assert_eq!(values, 1, "RegQueryInfoKeyW must report 1 persisted value");
+        assert_eq!(max_vlen, 4);
+
+        // RegEnumValueW wajib mengembalikan nama UTF-16 "Language_h1234" dan data DWORD=2.
+        let mut name_buf = [0u16; 64];
+        let mut cch = 64u32;
+        let mut vtype = 0u32;
+        let mut vdata = [0u8; 8];
+        let mut vcb = 8u32;
+        assert_eq!(
+            advapi32_reg_enum_value_w(
+                reopened,
+                0,
+                name_buf.as_mut_ptr(),
+                &mut cch,
+                0,
+                &mut vtype,
+                vdata.as_mut_ptr(),
+                &mut vcb,
+            ),
+            ERROR_SUCCESS
+        );
+        let got_name = utf16le_to_utf8(&name_buf[..usize::try_from(cch).unwrap_or(0)]);
+        assert_eq!(got_name.as_slice(), b"Language_h1234");
+        assert_eq!(vtype, 4);
+        assert_eq!(vcb, 4);
+        assert_eq!(&vdata[..4], &lang_val);
+        // Index 1 harus mengembalikan ERROR_NO_MORE_ITEMS (259).
+        cch = 64;
+        assert_eq!(
+            advapi32_reg_enum_value_w(
+                reopened,
+                1,
+                name_buf.as_mut_ptr(),
+                &mut cch,
+                0,
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+            ),
+            259
+        );
+
+        configure_registry_backing_file(b"");
+        let _ = crate::syscall::sys_unlinkat(FileDescriptor::AT_FDCWD, &path_nul, 0);
     }
 }
