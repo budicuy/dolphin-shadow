@@ -13,6 +13,7 @@ pub mod crypto_wintrust_api;
 pub mod dwrite_com;
 pub mod dxvk_support_api;
 pub mod filesystem;
+pub mod hid_hook;
 pub mod image_loader;
 pub mod ipc_handle_passing;
 pub mod ipc_namespace;

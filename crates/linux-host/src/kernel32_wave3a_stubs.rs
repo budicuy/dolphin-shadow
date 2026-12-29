@@ -302,7 +302,11 @@ extern "win64" fn k32_get_overlapped_result(
     }
     // SAFETY: `lp_overlapped` diverifikasi non-null 32 byte.
     let mut ov = unsafe { lp_overlapped.read_unaligned() };
-    if ov.internal == STATUS_PENDING && b_wait != 0 {
+    if crate::hid_hook::is_hid_handle(h_file) {
+        let _ = crate::hid_hook::poll_hid_overlapped(h_file, lp_overlapped, b_wait != 0);
+        // SAFETY: Baca ulang `OVERLAPPED` setelah polling backend HID.
+        ov = unsafe { lp_overlapped.read_unaligned() };
+    } else if ov.internal == STATUS_PENDING && b_wait != 0 {
         let wait_handle = {
             let clean = ov.h_event & !1u64;
             if clean != 0 { clean } else { h_file }
@@ -574,6 +578,11 @@ extern "win64" fn k32_get_thread_description(_thread: u64, desc_out: *mut *mut u
 }
 
 extern "win64" fn k32_cancel_io(h_file: u64) -> i32 {
+    if crate::hid_hook::cancel_hid_overlapped(h_file, core::ptr::null()).is_some() {
+        crate::win64_api::set_current_last_error(0);
+        crate::win64_api::trace_named_call("kernel32.dll", "CancelIo", 1);
+        return 1;
+    }
     if crate::cef_os_wave5b::cancel_named_pipe_io(h_file, core::ptr::null()).is_some() {
         crate::win64_api::set_current_last_error(0);
         crate::win64_api::trace_named_call("kernel32.dll", "CancelIo", 1);

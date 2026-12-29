@@ -1247,6 +1247,17 @@ extern "win64" fn win64_write_file(
         trace_named_call("kernel32.dll", "WriteFile", 0);
         return 0;
     }
+    if crate::hid_hook::is_hid_handle(handle) {
+        let ok = crate::hid_hook::handle_hid_write_file(
+            handle,
+            buffer,
+            bytes_to_write,
+            bytes_written,
+            overlapped.cast::<OverlappedLayout>(),
+        );
+        trace_named_call("kernel32.dll", "WriteFile", u64::try_from(ok).unwrap_or(0));
+        return ok;
+    }
     let pipe_id = with_runtime(|state| match state.handles.get(Handle(handle)) {
         Some(HandleEntry::NamedPipe(id)) => Some(id),
         _ => None,
@@ -2391,6 +2402,10 @@ pub extern "win64" fn win64_wait_for_single_object(handle: u64, timeout_ms: u32)
 }
 
 pub(crate) extern "win64" fn win64_close_handle(handle: u64) -> i32 {
+    if let Some(ok) = crate::hid_hook::close_hid_handle(handle) {
+        trace_named_call("kernel32.dll", "CloseHandle", u64::try_from(ok).unwrap_or(0));
+        return ok;
+    }
     let outcome = with_runtime(|state| state.close_handle_inner(Handle(handle)));
     let close_out = match outcome {
         Some(out) => {
@@ -3040,6 +3055,13 @@ fn create_file_common(
     api_name: &str,
 ) -> u64 {
     const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
+    if let Some(hid_handle) =
+        crate::hid_hook::open_hid_if_matching(path.as_bytes(), (flags & FILE_FLAG_OVERLAPPED) != 0)
+    {
+        set_current_last_error(Win32Error::ERROR_SUCCESS.0);
+        trace_named_call("kernel32.dll", api_name, hid_handle);
+        return hid_handle;
+    }
     let inheritable = security_attributes_inheritable(security_attrs.cast_const());
     if let Some(pipe_handle) = crate::cef_os_wave5b::open_named_pipe_client_with_inherit(
         path,
@@ -3173,6 +3195,17 @@ extern "win64" fn win64_read_file(
         set_current_last_error(Win32Error::ERROR_INVALID_PARAMETER.0);
         trace_named_call("kernel32.dll", "ReadFile", 0);
         return 0;
+    }
+    if crate::hid_hook::is_hid_handle(handle) {
+        let ok = crate::hid_hook::handle_hid_read_file(
+            handle,
+            buffer,
+            bytes_to_read,
+            bytes_read,
+            overlapped.cast::<OverlappedLayout>(),
+        );
+        trace_named_call("kernel32.dll", "ReadFile", u64::try_from(ok).unwrap_or(0));
+        return ok;
     }
     let pipe_id = with_runtime(|state| match state.handles.get(Handle(handle)) {
         Some(HandleEntry::NamedPipe(id)) => Some(id),

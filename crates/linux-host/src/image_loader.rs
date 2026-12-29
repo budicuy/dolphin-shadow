@@ -85,6 +85,8 @@ pub struct RunnerOptions<'a> {
     pub crypto_verifier: Option<&'static dyn crate::crypto_wintrust_api::CryptoVerifier>,
     /// Hook penyedia kriptografi hash/HMAC/AES untuk `bcrypt.dll` (`None` tanpa backend host).
     pub crypto_provider: Option<&'static dyn crate::crypto_provider::CryptoProvider>,
+    /// Hook perangkat HID (`CreateFile`/`ReadFile`/`WriteFile`/`OVERLAPPED` pada path `\\?\hid#...`).
+    pub hid_device_hook: Option<&'static dyn crate::hid_hook::HidDeviceHook>,
     /// Daftar modul builtin tambahan di luar builtin inti host.
     pub extra_builtins: &'a [BuiltinRegistration],
     /// Opsi kompatibilitas generik (mode prefix, parent opt-in, dll.).
@@ -113,6 +115,7 @@ impl Default for RunnerOptions<'_> {
             dns_resolver: None,
             crypto_verifier: None,
             crypto_provider: None,
+            hid_device_hook: None,
             extra_builtins: &[],
             compat_options: windows_runtime::compat_config::CompatOptions::default(),
             drive_map: None,
@@ -600,6 +603,7 @@ pub fn load_and_run_executable_with_options(
     crate::ws2_32_api::set_block_first_req_enabled(options.compat_options.block_first_net_req);
     crate::crypto_wintrust_api::set_crypto_verifier(options.crypto_verifier);
     crate::crypto_provider::set_crypto_provider(options.crypto_provider);
+    crate::hid_hook::set_active_hid_hook(options.hid_device_hook);
     crate::crypto_wintrust_api::set_stub_wintrust_enabled(options.compat_options.stub_wintrust);
     set_process_shutdown_in_progress(false);
     for extra in options.extra_builtins {

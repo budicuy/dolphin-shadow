@@ -740,6 +740,16 @@ pub(crate) fn cancel_named_pipe_io(
 }
 
 extern "win64" fn k32_cancel_io_ex(h_file: u64, lp_overlapped: *const OverlappedLayout) -> i32 {
+    if let Some(cancelled) = crate::hid_hook::cancel_hid_overlapped(h_file, lp_overlapped) {
+        if cancelled > 0 {
+            set_last_error_code(Win32Error::ERROR_SUCCESS.0);
+            trace_named_call("kernel32.dll", "CancelIoEx", 1);
+            return 1;
+        }
+        set_last_error_code(ERROR_NOT_FOUND);
+        trace_named_call("kernel32.dll", "CancelIoEx", 0);
+        return 0;
+    }
     if let Some(cancelled) = cancel_named_pipe_io(h_file, lp_overlapped) {
         if cancelled > 0 {
             set_last_error_code(Win32Error::ERROR_SUCCESS.0);
