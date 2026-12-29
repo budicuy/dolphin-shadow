@@ -1,0 +1,7 @@
+; Copyright (c) budicuy by dolphin developer 2026
+LIBRARY vcruntime140.dll
+EXPORTS
+    __std_type_info_compare
+    memcpy
+    memset
+    memcmp

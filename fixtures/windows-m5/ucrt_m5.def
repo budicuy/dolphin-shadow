@@ -1,0 +1,10 @@
+; Copyright (c) budicuy by dolphin developer 2026
+LIBRARY api-ms-win-crt-runtime-l1-1-0.dll
+EXPORTS
+    _initialize_onexit_table
+    _register_onexit_function
+    _execute_onexit_table
+    atoi
+    sqrt
+    malloc
+    free
