@@ -25,10 +25,13 @@ const DIGCF_ALLCLASSES: u32 = 0x0000_0004;
 const ERROR_INVALID_PARAMETER: u32 = 87;
 const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 const ERROR_NO_MORE_ITEMS: u32 = 259;
+const ERROR_NOT_FOUND: u32 = 1168;
 const ERROR_INVALID_HANDLE: u32 = 6;
 const ERROR_INVALID_DATA: u32 = 13;
 const ERROR_INVALID_USER_BUFFER: u32 = 1784;
 const ERROR_INVALID_CLASS: u32 = 0xE000_0206;
+const ERROR_NO_SUCH_DEVINST: u32 = 0xE000_020B;
+const ERROR_NO_SUCH_DEVICE_INTERFACE: u32 = 0xE000_0213;
 
 const SPDRP_DEVICEDESC: u32 = 0;
 const SPDRP_HARDWAREID: u32 = 1;
@@ -543,6 +546,159 @@ extern "win64" fn setup_di_get_device_registry_property_a(
     write_bytes_with_req(property_buffer, property_buffer_size, required_size, &bytes)
 }
 
+fn read_c_wstr_bounded(ptr: *const u16, max_units: usize) -> Option<String> {
+    if ptr.is_null() {
+        return None;
+    }
+    let mut units = Vec::new();
+    for i in 0..max_units {
+        // SAFETY: `ptr` berasal dari pemanggil Win64 dan pembacaan berhenti pada NUL atau `max_units`.
+        let unit = unsafe { ptr.add(i).read_unaligned() };
+        if unit == 0 {
+            return Some(String::from_utf16_lossy(&units));
+        }
+        units.push(unit);
+    }
+    None
+}
+
+extern "win64" fn setup_di_create_device_info_list(
+    _class_guid: *const [u8; 16],
+    _hwnd_parent: u64,
+) -> u64 {
+    insert_devinfo_set(Vec::new())
+}
+
+extern "win64" fn setup_di_open_device_info_w(
+    device_info_set: u64,
+    device_instance_id: *const u16,
+    _hwnd_parent: u64,
+    _open_flags: u32,
+    device_info_data: *mut SpDevinfoDataLayout,
+) -> u32 {
+    let Some(target) = read_c_wstr_bounded(device_instance_id, 512) else {
+        set_last_error_code(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    if !device_info_data.is_null() {
+        // SAFETY: `device_info_data` non-null readable 4 byte (`cbSize`).
+        let cb_size = unsafe { device_info_data.cast::<u32>().read_unaligned() };
+        if cb_size != 32 {
+            set_last_error_code(ERROR_INVALID_USER_BUFFER);
+            return 0;
+        }
+    }
+    let found_slot = {
+        let Ok(table) = devinfo_table().lock() else {
+            set_last_error_code(ERROR_INVALID_HANDLE);
+            return 0;
+        };
+        let Some(entries) = table.sets.get(&device_info_set) else {
+            set_last_error_code(ERROR_INVALID_HANDLE);
+            return 0;
+        };
+        entries
+            .iter()
+            .find(|e| format_instance_id(e.slot).eq_ignore_ascii_case(&target))
+            .map(|e| e.slot)
+    };
+    let Some(slot) = found_slot else {
+        set_last_error_code(ERROR_NO_SUCH_DEVINST);
+        return 0;
+    };
+    if !device_info_data.is_null() {
+        let out = SpDevinfoDataLayout {
+            cb_size: 32,
+            class_guid: GUID_DEVINTERFACE_HID,
+            dev_inst: dev_inst_for_slot(slot),
+            reserved: u64::try_from(slot).unwrap_or(0),
+        };
+        // SAFETY: `device_info_data` non-null writable 32 byte dengan `cbSize == 32`.
+        unsafe { device_info_data.write_unaligned(out) };
+    }
+    1
+}
+
+extern "win64" fn setup_di_open_device_interface_w(
+    device_info_set: u64,
+    device_path: *const u16,
+    _open_flags: u32,
+    device_interface_data: *mut SpDeviceInterfaceDataLayout,
+) -> u32 {
+    let Some(target) = read_c_wstr_bounded(device_path, 512) else {
+        set_last_error_code(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    if !device_interface_data.is_null() {
+        // SAFETY: `device_interface_data` non-null readable 4 byte (`cbSize`).
+        let cb_size = unsafe { device_interface_data.cast::<u32>().read_unaligned() };
+        if cb_size != 32 {
+            set_last_error_code(ERROR_INVALID_USER_BUFFER);
+            return 0;
+        }
+    }
+    let found_slot = {
+        let Ok(table) = devinfo_table().lock() else {
+            set_last_error_code(ERROR_INVALID_HANDLE);
+            return 0;
+        };
+        let Some(entries) = table.sets.get(&device_info_set) else {
+            set_last_error_code(ERROR_INVALID_HANDLE);
+            return 0;
+        };
+        entries
+            .iter()
+            .find(|e| {
+                let mut path_buf = [0u8; 128];
+                let n = format_hid_device_path(e.slot, &mut path_buf);
+                core::str::from_utf8(&path_buf[..n])
+                    .is_ok_and(|path| path.eq_ignore_ascii_case(&target))
+            })
+            .map(|e| e.slot)
+    };
+    let Some(slot) = found_slot else {
+        set_last_error_code(ERROR_NO_SUCH_DEVICE_INTERFACE);
+        return 0;
+    };
+    if !device_interface_data.is_null() {
+        let out = SpDeviceInterfaceDataLayout {
+            cb_size: 32,
+            interface_class_guid: GUID_DEVINTERFACE_HID,
+            flags: SPINT_ACTIVE,
+            reserved: u64::try_from(slot).unwrap_or(0),
+        };
+        // SAFETY: `device_interface_data` non-null writable 32 byte dengan `cbSize == 32`.
+        unsafe { device_interface_data.write_unaligned(out) };
+    }
+    1
+}
+
+extern "win64" fn setup_di_get_device_property_w(
+    device_info_set: u64,
+    device_info_data: *const SpDevinfoDataLayout,
+    property_key: *const u8,
+    _property_type: *mut u32,
+    _property_buffer: *mut u8,
+    _property_buffer_size: u32,
+    required_size: *mut u32,
+    _flags: u32,
+) -> u32 {
+    if property_key.is_null() || device_info_data.is_null() {
+        set_last_error_code(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    if !required_size.is_null() {
+        // SAFETY: `required_size` non-null writable 4 byte.
+        unsafe { required_size.write_unaligned(0) };
+    }
+    if lookup_entry_state(device_info_set, device_info_data).is_none() {
+        set_last_error_code(ERROR_INVALID_HANDLE);
+        return 0;
+    }
+    set_last_error_code(ERROR_NOT_FOUND);
+    0
+}
+
 extern "win64" fn setup_di_destroy_device_info_list(device_info_set: u64) -> u32 {
     let Ok(mut table) = devinfo_table().lock() else {
         set_last_error_code(ERROR_INVALID_HANDLE);
@@ -577,6 +733,10 @@ pub fn resolve_setupapi_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddres
         "SetupDiGetDeviceRegistryPropertyA" => {
             (setup_di_get_device_registry_property_a as *const ()).addr()
         }
+        "SetupDiCreateDeviceInfoList" => (setup_di_create_device_info_list as *const ()).addr(),
+        "SetupDiOpenDeviceInfoW" => (setup_di_open_device_info_w as *const ()).addr(),
+        "SetupDiOpenDeviceInterfaceW" => (setup_di_open_device_interface_w as *const ()).addr(),
+        "SetupDiGetDevicePropertyW" => (setup_di_get_device_property_w as *const ()).addr(),
         "SetupDiDestroyDeviceInfoList" => (setup_di_destroy_device_info_list as *const ()).addr(),
         _ => return dxvk_support_api::resolve_setupapi_symbol(lookup),
     };
@@ -769,5 +929,163 @@ mod tests {
 
         assert_eq!(setup_di_destroy_device_info_list(hset), 1);
         assert_eq!(setup_di_destroy_device_info_list(hset), 0);
+    }
+
+    fn resolve_win64_addr(name: &str) -> *const () {
+        let Some(va) = resolve_setupapi_symbol(SymbolLookup::Name(name)) else {
+            panic!("missing setupapi.dll export: {name}");
+        };
+        let Ok(addr) = usize::try_from(va.as_u64()) else {
+            panic!("address out of usize range for {name}");
+        };
+        core::ptr::with_exposed_provenance::<()>(addr)
+    }
+
+    #[test]
+    fn setupapi_delay_load_symbols_resolve_and_handle_contracts() {
+        let create_ptr = resolve_win64_addr("SetupDiCreateDeviceInfoList");
+        let open_info_ptr = resolve_win64_addr("SetupDiOpenDeviceInfoW");
+        let open_iface_ptr = resolve_win64_addr("SetupDiOpenDeviceInterfaceW");
+        let get_prop_ptr = resolve_win64_addr("SetupDiGetDevicePropertyW");
+
+        // SAFETY: Alamat berasal dari resolver `setupapi.dll` dengan ABI `extern "win64"`.
+        let (create_fn, open_info_fn, open_iface_fn, get_prop_fn) = unsafe {
+            (
+                core::mem::transmute::<
+                    *const (),
+                    extern "win64" fn(*const [u8; 16], u64) -> u64,
+                >(create_ptr),
+                core::mem::transmute::<
+                    *const (),
+                    extern "win64" fn(u64, *const u16, u64, u32, *mut SpDevinfoDataLayout) -> u32,
+                >(open_info_ptr),
+                core::mem::transmute::<
+                    *const (),
+                    extern "win64" fn(
+                        u64,
+                        *const u16,
+                        u32,
+                        *mut SpDeviceInterfaceDataLayout,
+                    ) -> u32,
+                >(open_iface_ptr),
+                core::mem::transmute::<
+                    *const (),
+                    extern "win64" fn(
+                        u64,
+                        *const SpDevinfoDataLayout,
+                        *const u8,
+                        *mut u32,
+                        *mut u8,
+                        u32,
+                        *mut u32,
+                        u32,
+                    ) -> u32,
+                >(get_prop_ptr),
+            )
+        };
+
+        // Happy path: alokasi HDEVINFO kosong (GUID null dan non-null) lalu destroy.
+        let empty_null = create_fn(core::ptr::null(), 0);
+        assert_ne!(empty_null, INVALID_HANDLE_VALUE);
+        assert_eq!(setup_di_destroy_device_info_list(empty_null), 1);
+
+        let custom_guid = [0x42u8; 16];
+        let empty_guid = create_fn(&custom_guid, 0);
+        assert_ne!(empty_guid, INVALID_HANDLE_VALUE);
+
+        // Error path: lookup pada set kosong / pointer null / handle invalid.
+        let missing_id = utf8_to_utf16le("HID\\VID_0000&PID_0000\\SLOT_9\0");
+        assert_eq!(
+            open_info_fn(empty_guid, missing_id.as_ptr(), 0, 0, core::ptr::null_mut()),
+            0
+        );
+        assert_eq!(
+            open_info_fn(empty_guid, core::ptr::null(), 0, 0, core::ptr::null_mut()),
+            0
+        );
+        assert_eq!(
+            open_iface_fn(empty_guid, missing_id.as_ptr(), 0, core::ptr::null_mut()),
+            0
+        );
+        assert_eq!(
+            open_iface_fn(empty_guid, core::ptr::null(), 0, core::ptr::null_mut()),
+            0
+        );
+        assert_eq!(setup_di_destroy_device_info_list(empty_guid), 1);
+
+        // Happy path pada set berisi slot 0.
+        let mut st0 = CanonicalGamepadState::neutral(0);
+        st0.connected = true;
+        let hset = insert_devinfo_set(vec![DevInfoEntry {
+            slot: 0,
+            state: st0,
+        }]);
+        let mut inst_id = utf8_to_utf16le(&format_instance_id(0).to_ascii_lowercase());
+        inst_id.push(0);
+        let mut di_out = SpDevinfoDataLayout {
+            cb_size: 32,
+            ..SpDevinfoDataLayout::default()
+        };
+        assert_eq!(open_info_fn(hset, inst_id.as_ptr(), 0, 0, &mut di_out), 1);
+        assert_eq!(di_out.dev_inst, dev_inst_for_slot(0));
+
+        // Boundary: cb_size salah ditolak.
+        let mut bad_di = SpDevinfoDataLayout {
+            cb_size: 16,
+            ..SpDevinfoDataLayout::default()
+        };
+        assert_eq!(open_info_fn(hset, inst_id.as_ptr(), 0, 0, &mut bad_di), 0);
+
+        let mut path_buf = [0u8; 128];
+        let path_len = format_hid_device_path(0, &mut path_buf);
+        let path_str = core::str::from_utf8(&path_buf[..path_len]).unwrap_or("");
+        let mut iface_path = utf8_to_utf16le(&path_str.to_ascii_uppercase());
+        iface_path.push(0);
+        let mut if_out = SpDeviceInterfaceDataLayout {
+            cb_size: 32,
+            ..SpDeviceInterfaceDataLayout::default()
+        };
+        assert_eq!(open_iface_fn(hset, iface_path.as_ptr(), 0, &mut if_out), 1);
+        assert_eq!(if_out.interface_class_guid, GUID_DEVINTERFACE_HID);
+
+        let mut bad_if = SpDeviceInterfaceDataLayout {
+            cb_size: 16,
+            ..SpDeviceInterfaceDataLayout::default()
+        };
+        assert_eq!(open_iface_fn(hset, iface_path.as_ptr(), 0, &mut bad_if), 0);
+
+        // SetupDiGetDevicePropertyW mengembalikan 0 & required_size=0 untuk key tidak dikenal.
+        let devprop_key = [0x01u8; 20];
+        let mut prop_type = 99u32;
+        let mut req_size = 77u32;
+        assert_eq!(
+            get_prop_fn(
+                hset,
+                &di_out,
+                devprop_key.as_ptr(),
+                &mut prop_type,
+                core::ptr::null_mut(),
+                0,
+                &mut req_size,
+                0,
+            ),
+            0
+        );
+        assert_eq!(req_size, 0);
+        assert_eq!(
+            get_prop_fn(
+                hset,
+                &di_out,
+                core::ptr::null(),
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                0,
+                core::ptr::null_mut(),
+                0,
+            ),
+            0
+        );
+
+        assert_eq!(setup_di_destroy_device_info_list(hset), 1);
     }
 }
