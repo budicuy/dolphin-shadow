@@ -769,6 +769,98 @@ pub fn handler_address(id: SymbolId) -> Option<VirtualAddress> {
     u64::try_from(raw).ok().map(VirtualAddress::new)
 }
 
+extern "win64" fn advapi32_initialize_acl(acl: *mut u8, acl_length: u32, revision: u32) -> i32 {
+    if acl.is_null() || acl_length < 8 {
+        trace_named_call("advapi32.dll", "InitializeAcl", 0);
+        return 0;
+    }
+    let rev_byte = u8::try_from(revision & 0xFF).unwrap_or(2);
+    let size_u16 = u16::try_from(acl_length.min(u32::from(u16::MAX))).unwrap_or(u16::MAX);
+    // SAFETY: `acl` non-null dan `acl_length >= 8` menjamin 8 byte header `ACL` writable.
+    unsafe {
+        core::ptr::write_bytes(acl, 0, 8);
+        acl.write(rev_byte);
+        acl.add(2).cast::<u16>().write_unaligned(size_u16);
+    }
+    trace_named_call("advapi32.dll", "InitializeAcl", 1);
+    1
+}
+
+extern "win64" fn advapi32_initialize_security_descriptor(sd: *mut u8, revision: u32) -> i32 {
+    if sd.is_null() || revision != 1 {
+        trace_named_call("advapi32.dll", "InitializeSecurityDescriptor", 0);
+        return 0;
+    }
+    // SAFETY: `SECURITY_DESCRIPTOR` x64 berukuran 40 byte dan writable bila non-null.
+    unsafe {
+        core::ptr::write_bytes(sd, 0, 40);
+        sd.write(1);
+    }
+    trace_named_call("advapi32.dll", "InitializeSecurityDescriptor", 1);
+    1
+}
+
+extern "win64" fn advapi32_set_security_descriptor_dacl(
+    sd: *mut u8,
+    dacl_present: i32,
+    _dacl: *const u8,
+    dacl_defaulted: i32,
+) -> i32 {
+    const SE_DACL_PRESENT: u16 = 0x0004;
+    const SE_DACL_DEFAULTED: u16 = 0x0008;
+    if sd.is_null() {
+        trace_named_call("advapi32.dll", "SetSecurityDescriptorDacl", 0);
+        return 0;
+    }
+    // SAFETY: `sd` non-null dan `Control` berada di offset 2..4 `SECURITY_DESCRIPTOR`.
+    unsafe {
+        let mut ctrl = sd.add(2).cast::<u16>().read_unaligned();
+        ctrl &= !(SE_DACL_PRESENT | SE_DACL_DEFAULTED);
+        if dacl_present != 0 {
+            ctrl |= SE_DACL_PRESENT;
+        }
+        if dacl_defaulted != 0 {
+            ctrl |= SE_DACL_DEFAULTED;
+        }
+        sd.add(2).cast::<u16>().write_unaligned(ctrl);
+    }
+    trace_named_call("advapi32.dll", "SetSecurityDescriptorDacl", 1);
+    1
+}
+
+extern "win64" fn advapi32_add_access_allowed_ace(
+    acl: *mut u8,
+    _revision: u32,
+    _access_mask: u32,
+    _sid: *const u8,
+) -> i32 {
+    let ok = i32::from(!acl.is_null());
+    trace_named_call("advapi32.dll", "AddAccessAllowedAce", u64::try_from(ok).unwrap_or(0));
+    ok
+}
+
+extern "win64" fn advapi32_add_access_allowed_ace_ex(
+    acl: *mut u8,
+    _revision: u32,
+    _ace_flags: u32,
+    _access_mask: u32,
+    _sid: *const u8,
+) -> i32 {
+    let ok = i32::from(!acl.is_null());
+    trace_named_call("advapi32.dll", "AddAccessAllowedAceEx", u64::try_from(ok).unwrap_or(0));
+    ok
+}
+
+extern "win64" fn advapi32_get_length_sid(sid: *const u8) -> u32 {
+    if sid.is_null() {
+        return 0;
+    }
+    // SAFETY: Offset 1 pada `SID` Windows menyimpan `SubAuthorityCount`.
+    let count = unsafe { sid.add(1).read() };
+    let clamped = u32::from(count.min(15));
+    8u32.saturating_add(clamped.saturating_mul(4))
+}
+
 /// resolve_advapi32_symbol - Callback `BuiltinModuleRegistry` untuk `advapi32.dll`.
 ///
 /// # Parameters
@@ -783,6 +875,20 @@ pub fn resolve_advapi32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddres
     let SymbolLookup::Name(name) = lookup else {
         return None;
     };
+    let acl_addr = match name {
+        "AddAccessAllowedAce" => (advapi32_add_access_allowed_ace as *const ()).addr(),
+        "AddAccessAllowedAceEx" => (advapi32_add_access_allowed_ace_ex as *const ()).addr(),
+        "GetLengthSid" => (advapi32_get_length_sid as *const ()).addr(),
+        "InitializeAcl" => (advapi32_initialize_acl as *const ()).addr(),
+        "InitializeSecurityDescriptor" => {
+            (advapi32_initialize_security_descriptor as *const ()).addr()
+        }
+        "SetSecurityDescriptorDacl" => (advapi32_set_security_descriptor_dacl as *const ()).addr(),
+        _ => 0,
+    };
+    if acl_addr != 0 {
+        return Some(VirtualAddress::new(u64::try_from(acl_addr).ok()?));
+    }
     // Prioritaskan implementasi registry in-memory Wave 3A agar `RegOpenKeyExA`/
     // `RegQueryValueEx*`/`RegCloseKey` melihat kunci yang dibuat via `RegCreateKeyExW`.
     if let Some(addr) = crate::os_builtins_wave3a::resolve_advapi32_wave3a_symbol(name) {
@@ -1086,6 +1192,56 @@ mod tests {
             let mut us_buf2 = [0xBBu8; 16];
             free_us(us_buf2.as_mut_ptr());
             assert_eq!(&us_buf2[..4], &[0u8; 4]);
+        }
+    }
+
+    #[test]
+    fn chromium_wave_c_advapi32_acl_helpers_obey_win32_layouts() {
+        let resolve = |name: &str| {
+            let Some(va) = resolve_advapi32_symbol(SymbolLookup::Name(name)) else {
+                panic!("missing advapi32.dll!{name}");
+            };
+            core::ptr::with_exposed_provenance::<()>(usize::try_from(va.as_u64()).unwrap_or(0))
+        };
+        // SAFETY: Alamat berasal dari `resolve_advapi32_symbol` ber-ABI `extern "win64"`.
+        unsafe {
+            let init_acl: extern "win64" fn(*mut u8, u32, u32) -> i32 =
+                core::mem::transmute(resolve("InitializeAcl"));
+            let mut acl = [0xFFu8; 32];
+            assert_eq!(init_acl(core::ptr::null_mut(), 32, 2), 0);
+            assert_eq!(init_acl(acl.as_mut_ptr(), 4, 2), 0);
+            assert_eq!(init_acl(acl.as_mut_ptr(), 32, 2), 1);
+            assert_eq!(acl[0], 2);
+            assert_eq!(u16::from_le_bytes([acl[2], acl[3]]), 32);
+
+            let init_sd: extern "win64" fn(*mut u8, u32) -> i32 =
+                core::mem::transmute(resolve("InitializeSecurityDescriptor"));
+            let mut sd = [0xFFu8; 40];
+            assert_eq!(init_sd(sd.as_mut_ptr(), 2), 0);
+            assert_eq!(init_sd(sd.as_mut_ptr(), 1), 1);
+            assert_eq!(sd[0], 1);
+
+            let set_dacl: extern "win64" fn(*mut u8, i32, *const u8, i32) -> i32 =
+                core::mem::transmute(resolve("SetSecurityDescriptorDacl"));
+            assert_eq!(set_dacl(sd.as_mut_ptr(), 1, acl.as_ptr(), 0), 1);
+            assert_ne!(u16::from_le_bytes([sd[2], sd[3]]) & 0x0004, 0);
+
+            let add_ace: extern "win64" fn(*mut u8, u32, u32, *const u8) -> i32 =
+                core::mem::transmute(resolve("AddAccessAllowedAce"));
+            assert_eq!(add_ace(acl.as_mut_ptr(), 2, 0x1000_0000, core::ptr::null()), 1);
+
+            let add_ace_ex: extern "win64" fn(*mut u8, u32, u32, u32, *const u8) -> i32 =
+                core::mem::transmute(resolve("AddAccessAllowedAceEx"));
+            assert_eq!(
+                add_ace_ex(acl.as_mut_ptr(), 2, 0, 0x1000_0000, core::ptr::null()),
+                1
+            );
+
+            let get_sid_len: extern "win64" fn(*const u8) -> u32 =
+                core::mem::transmute(resolve("GetLengthSid"));
+            let sid = [1u8, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 0x20, 2, 0, 0];
+            assert_eq!(get_sid_len(core::ptr::null()), 0);
+            assert_eq!(get_sid_len(sid.as_ptr()), 16);
         }
     }
 }
