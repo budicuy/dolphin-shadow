@@ -1173,6 +1173,54 @@ extern "win64" fn user32_set_window_pos(
 ///
 /// # Returns
 /// `Some(VirtualAddress)` jika simbol termasuk 25 simbol `user32.dll` Wave 2B.
+extern "win64" fn user32_get_class_name_w(hwnd: u64, buf: *mut u16, max_count: i32) -> i32 {
+    if hwnd == 0 || buf.is_null() || max_count <= 0 {
+        return 0;
+    }
+    let name = {
+        let g = state_lock().lock().unwrap_or_else(|e| e.into_inner());
+        g.registry.get(WindowHandle(hwnd)).map(|r| r.class_name.clone())
+    };
+    let Some(name) = name else {
+        return 0;
+    };
+    let cap = usize::try_from(max_count).unwrap_or(0).saturating_sub(1);
+    let copy_len = name.len().min(cap);
+    // SAFETY: `buf` non-null dan pemanggil menjamin kapasitas minimal `max_count` elemen `u16`.
+    unsafe {
+        if copy_len > 0 {
+            core::ptr::copy_nonoverlapping(name.as_ptr(), buf, copy_len);
+        }
+        buf.add(copy_len).write(0);
+    }
+    i32::try_from(copy_len).unwrap_or(0)
+}
+
+extern "win64" fn user32_get_class_name_a(hwnd: u64, buf: *mut u8, max_count: i32) -> i32 {
+    if hwnd == 0 || buf.is_null() || max_count <= 0 {
+        return 0;
+    }
+    let name = {
+        let g = state_lock().lock().unwrap_or_else(|e| e.into_inner());
+        g.registry.get(WindowHandle(hwnd)).map(|r| r.class_name.clone())
+    };
+    let Some(name) = name else {
+        return 0;
+    };
+    let utf8 = String::from_utf16_lossy(&name);
+    let bytes = utf8.as_bytes();
+    let cap = usize::try_from(max_count).unwrap_or(0).saturating_sub(1);
+    let copy_len = bytes.len().min(cap);
+    // SAFETY: `buf` non-null dan pemanggil menjamin kapasitas minimal `max_count` byte.
+    unsafe {
+        if copy_len > 0 {
+            core::ptr::copy_nonoverlapping(bytes.as_ptr(), buf, copy_len);
+        }
+        buf.add(copy_len).write(0);
+    }
+    i32::try_from(copy_len).unwrap_or(0)
+}
+
 extern "win64" fn user32_enum_thread_windows(
     _thread_id: u32,
     callback: Option<extern "win64" fn(u64, i64) -> i32>,
@@ -3249,9 +3297,11 @@ fn resolve_user32_wave3b(name: &str) -> Option<usize> {
         "CreateIconIndirect" => (u32_stub_create_icon as *const ()).addr(),
         "DialogBoxParamW" => (u32_stub_dialog_box as *const ()).addr(),
         "DispatchMessageA" | "DispatchMessageW" => (user32_dispatch_message_w as *const ()).addr(),
-        "DragDetect" | "EnumChildWindows" | "EnumWindows" | "FindWindowA" | "GetClassNameW"
+        "DragDetect" | "EnumChildWindows" | "EnumWindows" | "FindWindowA"
         | "LoadCursorA" | "LoadIconA" | "LoadIconW"
         | "SetCursor" => (user32_ret_zero as *const ()).addr(),
+        "GetClassNameA" => (user32_get_class_name_a as *const ()).addr(),
+        "GetClassNameW" => (user32_get_class_name_w as *const ()).addr(),
         "MapVirtualKeyA" => (user32_map_virtual_key_a as *const ()).addr(),
         "EmptyClipboard" => (u32_stub_empty_cb as *const ()).addr(),
         "EndDialog" => (u32_stub_end_dialog as *const ()).addr(),
@@ -3779,6 +3829,77 @@ mod tests {
         );
         assert_eq!(&out[..usize::try_from(n).unwrap_or(0)], b"id=42 hex=ab str=ok");
         assert_eq!(out[usize::try_from(n).unwrap_or(0)], 0);
+    }
+
+    #[test]
+    fn user32_get_class_name_a_and_w_return_registered_class_name() {
+        let Some(va_a) = resolve_user32_symbol(SymbolLookup::Name("GetClassNameA")) else {
+            panic!("missing user32.dll!GetClassNameA");
+        };
+        let Some(va_w) = resolve_user32_symbol(SymbolLookup::Name("GetClassNameW")) else {
+            panic!("missing user32.dll!GetClassNameW");
+        };
+        // SAFETY: Signature `GetClassNameA/W(HWND, LPSTR/LPWSTR, int) -> int`.
+        let get_a: extern "win64" fn(u64, *mut u8, i32) -> i32 = unsafe {
+            core::mem::transmute(core::ptr::with_exposed_provenance::<()>(
+                usize::try_from(va_a.as_u64()).unwrap_or(0),
+            ))
+        };
+        let get_w: extern "win64" fn(u64, *mut u16, i32) -> i32 = unsafe {
+            core::mem::transmute(core::ptr::with_exposed_provenance::<()>(
+                usize::try_from(va_w.as_u64()).unwrap_or(0),
+            ))
+        };
+        let cls_w: [u16; 9] = [
+            b'T' as u16, b'e' as u16, b's' as u16, b't' as u16, b'C' as u16, b'l' as u16,
+            b's' as u16, b'1' as u16, 0,
+        ];
+        let rect = RectLayout {
+            left: 0,
+            top: 0,
+            right: 100,
+            bottom: 100,
+        };
+        let hwnd = {
+            let mut g = state_lock().lock().unwrap_or_else(|e| e.into_inner());
+            let _atom = g.registry.register_class(WindowClassRecord {
+                class_name: SmallVec::from_slice(&cls_w[..8]),
+                window_proc: 0,
+                instance: 0,
+                style: 0,
+                cls_extra: 0,
+                wnd_extra: 0,
+            });
+            g.registry
+                .create_window(&cls_w[..8], &[], 0, 0, rect, rect, 0, 0)
+                .expect("create window")
+                .0
+        };
+        let mut buf_a = [0xFFu8; 16];
+        assert_eq!(get_a(hwnd, buf_a.as_mut_ptr(), 16), 8);
+        assert_eq!(&buf_a[..9], b"TestCls1\0");
+
+        let mut buf_w = [0xFFFFu16; 16];
+        assert_eq!(get_w(hwnd, buf_w.as_mut_ptr(), 16), 8);
+        assert_eq!(&buf_w[..9], &cls_w);
+
+        let mut small_a = [0xFFu8; 5];
+        assert_eq!(get_a(hwnd, small_a.as_mut_ptr(), 5), 4);
+        assert_eq!(&small_a, b"Test\0");
+
+        let mut small_w = [0xFFFFu16; 5];
+        assert_eq!(get_w(hwnd, small_w.as_mut_ptr(), 5), 4);
+        assert_eq!(
+            &small_w[..5],
+            &[b'T' as u16, b'e' as u16, b's' as u16, b't' as u16, 0]
+        );
+        assert_eq!(get_a(0, small_a.as_mut_ptr(), 5), 0);
+        assert_eq!(get_w(0, small_w.as_mut_ptr(), 5), 0);
+        assert_eq!(get_a(hwnd, core::ptr::null_mut(), 5), 0);
+        assert_eq!(get_a(hwnd, small_a.as_mut_ptr(), 0), 0);
+
+        let mut g = state_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let _ = g.registry.destroy_window(WindowHandle(hwnd));
     }
 
     #[test]
