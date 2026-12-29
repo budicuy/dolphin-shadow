@@ -9,14 +9,14 @@ use windows_runtime::nt_types::ModuleHandle;
 
 use crate::define_traced_stub;
 use crate::msvcrt_api::{
-    CrtFile, c_str_bytes, format_minimal_bytes, lookup_open_crt_fd_any, msvcrt_abort,
-    msvcrt_getc, msvcrt_iob_func, msvcrt_memchr, msvcrt_memcmp, msvcrt_memcpy, msvcrt_memmove,
-    msvcrt_memset, msvcrt_vfprintf, set_crt_errno,
+    CrtFile, c_str_bytes, count_format_args, format_minimal_bytes, lookup_open_crt_fd_any,
+    msvcrt_abort, msvcrt_getc, msvcrt_iob_func, msvcrt_memchr, msvcrt_memcmp, msvcrt_memcpy,
+    msvcrt_memmove, msvcrt_memset, msvcrt_vfprintf, set_crt_errno,
 };
 use crate::sync_primitives::FutexLock;
-use crate::syscall::{SEEK_CUR, SEEK_END, SEEK_SET, sys_close, sys_lseek};
-use crate::traced_stub::StubReturnKind;
-use crate::win64_api::trace_named_call;
+use crate::syscall::{FileDescriptor, SEEK_CUR, SEEK_END, SEEK_SET, sys_close, sys_lseek};
+use crate::traced_stub::{StubReturnKind, log_traced_stub_once};
+use crate::win64_api::{trace_named_call, with_active_runtime};
 
 /// Handle sintetis modul builtin `vcruntime140.dll` (`FallbackAfterDisk`).
 pub const BUILTIN_VCRUNTIME140_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0027);
@@ -25,13 +25,17 @@ pub const BUILTIN_MSVCP140_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_
 /// Handle sintetis modul builtin `concrt140.dll` (`FallbackAfterDisk`).
 pub const BUILTIN_CONCRT140_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0029);
 
+const CRT_EBADF: i32 = 9;
 const CRT_EINVAL: i32 = 22;
 const CRT_ENOENT: i32 = 2;
 
 type OnexitList = SmallVec<[(u64, u64); 32]>;
+type CrtOwnedFdList = SmallVec<[(i32, FileDescriptor); 16]>;
 
 static MAX_STDIO_LIMIT: AtomicI32 = AtomicI32::new(512);
 static ONEXIT_ENTRIES: FutexLock<Option<OnexitList>> = FutexLock::new(None);
+static NEXT_CRT_FD: AtomicI32 = AtomicI32::new(3);
+static CRT_OWNED_FDS: FutexLock<Option<CrtOwnedFdList>> = FutexLock::new(None);
 
 /// OnexitTableLayout - Layout ABI `_onexit_table_t` Windows x64 (`24` byte).
 #[repr(C)]
@@ -246,14 +250,15 @@ extern "win64" fn ucrt_stdio_common_vsprintf(
     let Some(fmt_bytes) = c_str_bytes(format) else {
         return -1;
     };
+    let needed = count_format_args(fmt_bytes);
     let mut args = [0u64; 16];
     if !arg_list.is_null() {
-        for (idx, dst) in args.iter_mut().enumerate() {
-            // SAFETY: Pemanggil Win64 menyediakan argumen variadik berurutan 8-byte.
+        for (idx, dst) in args.iter_mut().take(needed).enumerate() {
+            // SAFETY: Pemanggil Win64 menyediakan minimal `needed` slot argumen variadik 8-byte.
             *dst = unsafe { arg_list.add(idx).read() };
         }
     }
-    let formatted = format_minimal_bytes(fmt_bytes, &args);
+    let formatted = format_minimal_bytes(fmt_bytes, &args[..needed]);
     let total_len = i32::try_from(formatted.len()).unwrap_or(0);
     if !buffer.is_null() && buffer_count > 0 {
         let cap = usize::try_from(buffer_count).unwrap_or(0);
@@ -276,13 +281,23 @@ extern "win64" fn ucrt_cexit() {
 }
 
 extern "win64" fn ucrt_close(fd_num: i32) -> i32 {
-    if fd_num < 3 {
+    let real_fd = {
+        let mut guard = CRT_OWNED_FDS.lock();
+        guard.as_mut().and_then(|list| {
+            let pos = list.iter().position(|(id, _)| *id == fd_num)?;
+            Some(list.remove(pos).1)
+        })
+    };
+    let Some(fd) = real_fd else {
+        set_crt_errno(CRT_EBADF);
         return -1;
-    }
-    let fd = crate::syscall::FileDescriptor::from_raw(fd_num);
+    };
     match sys_close(fd) {
         Ok(()) => 0,
-        Err(_) => -1,
+        Err(_) => {
+            set_crt_errno(CRT_EBADF);
+            -1
+        }
     }
 }
 
@@ -375,7 +390,18 @@ extern "win64" fn ucrt_fseeki64(stream: *mut CrtFile, offset: i64, origin: i32) 
         }
     };
     match sys_lseek(fd, offset, whence) {
-        Ok(_) => 0,
+        Ok(_) => {
+            let _ = with_active_runtime(|state| {
+                if let Some(entry) = state.crt_files.iter_mut().find(|p| p.as_ptr() == stream) {
+                    // SAFETY: `entry` dimiliki dan dikelola oleh `state.crt_files`.
+                    unsafe {
+                        entry.as_mut().pushback = -1;
+                        entry.as_mut().pushback_w = -1;
+                    }
+                }
+            });
+            0
+        }
         Err(_) => -1,
     }
 }
@@ -449,10 +475,32 @@ extern "win64" fn ucrt_lock_file(_stream: *mut CrtFile) {}
 extern "win64" fn ucrt_unlock_file(_stream: *mut CrtFile) {}
 
 extern "win64" fn ucrt_open_osfhandle(osfhandle: i64, _flags: i32) -> i32 {
-    if osfhandle < 0 {
+    if osfhandle <= 0 {
+        set_crt_errno(CRT_EINVAL);
         return -1;
     }
-    i32::try_from(osfhandle).unwrap_or(-1)
+    let handle = windows_runtime::nt_types::Handle(u64::from_ne_bytes(osfhandle.to_ne_bytes()));
+    let owned_fd = with_active_runtime(|state| {
+        let windows_runtime::handle_table::HandleEntry::File(raw_fd) = state.handles.get(handle)?
+        else {
+            return None;
+        };
+        let _ = state.handles.remove(handle);
+        Some(FileDescriptor::from_raw(raw_fd.0))
+    })
+    .flatten();
+    let Some(real_fd) = owned_fd else {
+        set_crt_errno(CRT_EBADF);
+        return -1;
+    };
+    let crt_fd = NEXT_CRT_FD.fetch_add(1, Ordering::Relaxed);
+    if crt_fd < 3 {
+        set_crt_errno(CRT_EBADF);
+        return -1;
+    }
+    let mut guard = CRT_OWNED_FDS.lock();
+    guard.get_or_insert_with(SmallVec::new).push((crt_fd, real_fd));
+    crt_fd
 }
 
 extern "win64" fn ucrt_seh_filter_dll(_exception_num: u32, _info: *const u8) -> i32 {
@@ -628,8 +676,17 @@ extern "win64" fn vcr_cxx_frame_handler3(
     1 // ExceptionContinueSearch
 }
 
-define_traced_stub!(vcr_cxx_throw_exception, "vcruntime140.dll", "_CxxThrowException", StubReturnKind::Zero);
-define_traced_stub!(vcr_purecall, "vcruntime140.dll", "_purecall", StubReturnKind::Zero);
+extern "win64" fn vcr_cxx_throw_exception(_object: *const u8, _throw_info: *const u8) -> ! {
+    static SEEN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+    let _ = log_traced_stub_once("vcruntime140.dll", "_CxxThrowException", 0, &SEEN);
+    msvcrt_abort()
+}
+
+extern "win64" fn vcr_purecall() -> ! {
+    static SEEN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+    let _ = log_traced_stub_once("vcruntime140.dll", "_purecall", 0, &SEEN);
+    msvcrt_abort()
+}
 
 extern "win64" fn vcr_rt_dynamic_cast(
     _inptr: *const u8,
@@ -664,7 +721,25 @@ extern "win64" fn vcr_std_terminate() -> ! {
 }
 
 extern "win64" fn vcr_std_type_info_compare(lhs: *const u8, rhs: *const u8) -> i32 {
-    if lhs == rhs { 0 } else if lhs < rhs { -1 } else { 1 }
+    if lhs == rhs {
+        return 0;
+    }
+    if lhs.is_null() {
+        return -1;
+    }
+    if rhs.is_null() {
+        return 1;
+    }
+    // Layout `__std_type_info_data` MSVC x64: `_UndecoratedName` (8 byte @ +0), `_DecoratedName` dimulai `?` @ +8.
+    let mut idx = 0usize;
+    loop {
+        // SAFETY: Pemanggil `vcruntime140` menjamin `lhs`/`rhs` adalah `__std_type_info_data` valid berakhiran nol.
+        let (a, b) = unsafe { (lhs.byte_add(9 + idx).read(), rhs.byte_add(9 + idx).read()) };
+        if a != b || a == 0 {
+            return i32::from(a) - i32::from(b);
+        }
+        idx = idx.saturating_add(1);
+    }
 }
 
 extern "win64" fn vcr_std_type_info_destroy_list(_list: *mut u8) {}
@@ -1072,12 +1147,165 @@ mod tests {
         assert_eq!(ucrt_execute_onexit_table(&mut table), 0);
         assert_eq!(ONEXIT_HIT.load(Ordering::Relaxed), 21);
 
-        // Uji memcpy/memset/memcmp lewat vcruntime140.
+        // Uji resolusi melalui `resolve_vcruntime140_symbol` (termasuk `noreturn` & `_DecoratedName`).
         let mut buf = [0u8; 8];
         msvcrt_memset(buf.as_mut_ptr(), 0x5A, 8);
         assert_eq!(buf, [0x5Au8; 8]);
         let src = [1u8, 2, 3, 4];
         msvcrt_memcpy(buf.as_mut_ptr(), src.as_ptr(), 4);
         assert_eq!(msvcrt_memcmp(buf.as_ptr(), src.as_ptr(), 4), 0);
+    }
+
+    #[test]
+    fn crt_wave5a_review_fixes_fd_isolation_vsprintf_bound_type_info_and_fseek_pushback() {
+        // Finding #1: `_close(4)` tidak boleh menutup FD host arbitrer; `_open_osfhandle` hanya menerima HandleEntry::File valid.
+        let (read_fd, write_fd) = match crate::syscall::sys_pipe2(crate::syscall::O_CLOEXEC) {
+            Ok(fds) => fds,
+            Err(err) => panic!("pipe2 failed: {err:?}"),
+        };
+        assert_eq!(ucrt_close(read_fd.as_raw()), -1);
+        assert_eq!(crate::syscall::sys_write(write_fd, b"x"), Ok(1));
+        let mut probe = [0u8; 1];
+        assert_eq!(crate::syscall::sys_read(read_fd, &mut probe), Ok(1));
+        assert_eq!(probe[0], b'x');
+        let _ = crate::syscall::sys_close(read_fd);
+        let _ = crate::syscall::sys_close(write_fd);
+        assert_eq!(ucrt_open_osfhandle(-1, 0), -1);
+        assert_eq!(ucrt_open_osfhandle(0, 0), -1);
+
+        // Finding #1 (jalur kepemilikan sah): `_open_osfhandle` memindahkan kepemilikan dari HandleTable ke tabel CRT.
+        let ntsync = match crate::ntsync_device::LinuxNtSyncDevice::open() {
+            Ok(dev) => dev,
+            Err(err) => panic!("expected /dev/ntsync: {err:?}"),
+        };
+        let trap = match crate::trap_thunk::TrapTable::build(
+            SmallVec::new(),
+            crate::win64_api::common_trap_stub_address(),
+        ) {
+            Ok(t) => t,
+            Err(err) => panic!("expected TrapTable: {err:?}"),
+        };
+        let loader = crate::module_loader::ModuleLoader::new(
+            crate::filesystem::HostFilesystem::new(b"/tmp"),
+            crate::win64_api::common_trap_stub_address(),
+        );
+        let state = crate::win64_api::RuntimeState::new(
+            ntsync,
+            trap,
+            loader,
+            crate::image_loader::SymbolTraceMode::Disabled,
+            0x1_4000_0000,
+        );
+        let lock = FutexLock::new(state);
+        let _serial = crate::win64_api::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
+        let _guard = crate::win64_api::ActiveRuntimeGuard::install(&lock);
+
+        let (p_read, p_write) = match crate::syscall::sys_pipe2(crate::syscall::O_CLOEXEC) {
+            Ok(fds) => fds,
+            Err(err) => panic!("pipe2 failed: {err:?}"),
+        };
+        let Some(win_handle) = lock.lock().handles.insert(
+            windows_runtime::handle_table::HandleEntry::File(
+                windows_runtime::nt_types::FileDescriptorRaw(p_read.as_raw()),
+            ),
+        ) else {
+            panic!("failed to insert test handle");
+        };
+        let crt_fd = ucrt_open_osfhandle(i64::from_ne_bytes(win_handle.0.to_ne_bytes()), 0);
+        assert!(crt_fd >= 3);
+        assert!(lock.lock().handles.get(win_handle).is_none());
+        assert_eq!(ucrt_close(crt_fd), 0);
+        // Double-close wajib gagal aman dengan -1.
+        assert_eq!(ucrt_close(crt_fd), -1);
+        let _ = crate::syscall::sys_close(p_write);
+
+        // Finding #4: `count_format_args` hanya menghitung argumen yang benar-benar dikonsumsi.
+        assert_eq!(crate::msvcrt_api::count_format_args(b"hello %% world"), 0);
+        assert_eq!(crate::msvcrt_api::count_format_args(b"a=%d b=%lld c=%s"), 3);
+        let mut out = [0u8; 32];
+        assert_eq!(
+            ucrt_stdio_common_vsprintf(
+                0,
+                out.as_mut_ptr(),
+                32,
+                c"literal %%".as_ptr().cast::<u8>(),
+                core::ptr::null(),
+                core::ptr::null(),
+            ),
+            9
+        );
+        assert_eq!(&out[..9], b"literal %");
+
+        // Finding #6: `__std_type_info_compare` membandingkan `_DecoratedName + 1` (offset 9).
+        #[repr(C)]
+        struct FakeTypeInfo {
+            undecorated: u64,
+            decorated: [u8; 16],
+        }
+        let t1 = FakeTypeInfo {
+            undecorated: 0,
+            decorated: *b"?AVFoo@@\0\0\0\0\0\0\0\0",
+        };
+        let t2 = FakeTypeInfo {
+            undecorated: 0,
+            decorated: *b"?AVFoo@@\0\0\0\0\0\0\0\0",
+        };
+        let t3 = FakeTypeInfo {
+            undecorated: 0,
+            decorated: *b"?AVBar@@\0\0\0\0\0\0\0\0",
+        };
+        assert_eq!(
+            vcr_std_type_info_compare(
+                core::ptr::addr_of!(t1).cast::<u8>(),
+                core::ptr::addr_of!(t2).cast::<u8>(),
+            ),
+            0
+        );
+        assert!(
+            vcr_std_type_info_compare(
+                core::ptr::addr_of!(t1).cast::<u8>(),
+                core::ptr::addr_of!(t3).cast::<u8>(),
+            ) > 0
+        );
+
+        // Finding #7: `ucrt_fseeki64` wajib mereset `pushback`/`pushback_w`.
+        let tmp_path = c"/tmp/win64_ucrt_fseek_probe.bin";
+        let fd = match crate::syscall::sys_openat(
+            crate::syscall::FileDescriptor::AT_FDCWD,
+            tmp_path.to_bytes_with_nul(),
+            crate::syscall::O_CLOEXEC
+                | crate::syscall::O_RDWR
+                | crate::syscall::O_CREAT
+                | crate::syscall::O_TRUNC,
+            0o644,
+        ) {
+            Ok(f) => f,
+            Err(err) => panic!("open temp file failed: {err:?}"),
+        };
+        assert_eq!(crate::syscall::sys_write(fd, b"ABC"), Ok(3));
+        let mut fake_file = CrtFile {
+            fd,
+            open: true,
+            pushback: i32::from(b'Z'),
+            pushback_w: i32::from(b'Z'),
+            reserved: [0; 32],
+        };
+        let file_ptr = core::ptr::from_mut(&mut fake_file);
+        let nn = match core::ptr::NonNull::new(file_ptr) {
+            Some(p) => p,
+            None => panic!("non-null stack pointer"),
+        };
+        lock.lock().crt_files.push(nn);
+        assert_eq!(ucrt_fseeki64(file_ptr, 0, 0), 0);
+        assert_eq!(fake_file.pushback, -1);
+        assert_eq!(fake_file.pushback_w, -1);
+        assert_eq!(ucrt_fgetc(file_ptr), i32::from(b'A'));
+        lock.lock().crt_files.retain(|p| p.as_ptr() != file_ptr);
+        let _ = crate::syscall::sys_close(fd);
+        let _ = crate::syscall::sys_unlinkat(
+            crate::syscall::FileDescriptor::AT_FDCWD,
+            tmp_path.to_bytes_with_nul(),
+            0,
+        );
     }
 }

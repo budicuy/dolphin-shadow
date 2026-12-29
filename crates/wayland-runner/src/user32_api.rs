@@ -1988,26 +1988,28 @@ extern "win64" fn user32_load_cursor_w(_instance: u64, _cursor_name: u64) -> u64
 
 extern "win64" fn user32_msg_wait_for_multiple_objects_ex(
     count: u32,
-    handles: *const u64,
+    _handles: *const u64,
     milliseconds: u32,
     _wake_mask: u32,
     _flags: u32,
 ) -> u32 {
-    if count == 0 || handles.is_null() {
-        let has_msg = !state_lock()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .msg_queue
-            .is_empty();
-        if has_msg {
-            return 0; // WAIT_OBJECT_0 + count (count == 0)
-        }
-        if milliseconds > 0 && milliseconds != u32::MAX {
-            std::thread::sleep(std::time::Duration::from_millis(u64::from(milliseconds.min(10))));
-        }
-        return 0x0000_0102; // WAIT_TIMEOUT
+    let has_msg = !state_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .msg_queue
+        .is_empty();
+    if has_msg {
+        return count; // WAIT_OBJECT_0 + count
     }
-    0x0000_0102
+    if milliseconds > 0 {
+        let sleep_ms = if milliseconds == u32::MAX {
+            10
+        } else {
+            u64::from(milliseconds.min(10))
+        };
+        std::thread::sleep(std::time::Duration::from_millis(sleep_ms));
+    }
+    0x0000_0102 // WAIT_TIMEOUT
 }
 
 extern "win64" fn user32_post_message_w(
@@ -2638,5 +2640,25 @@ mod tests {
         assert_eq!(msg.message, 0x0401);
         assert_eq!(msg.w_param, 7);
         assert_eq!(msg.l_param, 9);
+
+        // Finding #5: MsgWaitForMultipleObjectsEx memeriksa msg_queue juga saat count > 0,
+        // dan tidak busy-spin saat queue kosong dengan INFINITE timeout.
+        assert_eq!(user32_post_message_w(0x100, 0x0402, 1, 2), 1);
+        let dummy_handle = 0x10u64;
+        assert_eq!(
+            user32_msg_wait_for_multiple_objects_ex(1, &dummy_handle, 0, 0xFFFF, 0),
+            1 // WAIT_OBJECT_0 + count (1)
+        );
+        let mut drained = MsgLayout::default();
+        assert_eq!(peek_message_inner(&mut drained, 0x100, 0x0402, 0x0402, 1), 1);
+        let t0 = std::time::Instant::now();
+        assert_eq!(
+            user32_msg_wait_for_multiple_objects_ex(0, core::ptr::null(), u32::MAX, 0xFFFF, 0),
+            0x0000_0102
+        );
+        assert!(
+            t0.elapsed() >= std::time::Duration::from_millis(5),
+            "expected bounded sleep instead of busy-spin on INFINITE"
+        );
     }
 }

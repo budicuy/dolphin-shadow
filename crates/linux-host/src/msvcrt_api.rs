@@ -1391,6 +1391,44 @@ impl core::fmt::Write for FmtBytes {
     }
 }
 
+/// count_format_args - Menghitung jumlah slot argumen variadik (maks 16) yang dikonsumsi `fmt`.
+///
+/// # Parameters
+/// - `fmt`: Byte format string gaya `printf` minimal.
+///
+/// # Returns
+/// Jumlah slot argumen `u64` yang aman dibaca dari `va_list` (`0..=16`).
+///
+/// # Context
+/// Mencegah over-read 128 byte ke luar `va_list` ketika format memiliki sedikit/nol specifier.
+pub(crate) fn count_format_args(fmt: &[u8]) -> usize {
+    let mut i = 0usize;
+    let mut count = 0usize;
+    while i < fmt.len() && count < 16 {
+        if fmt[i] != b'%' {
+            i += 1;
+            continue;
+        }
+        i += 1;
+        if i >= fmt.len() {
+            break;
+        }
+        if fmt[i] == b'%' {
+            i += 1;
+            continue;
+        }
+        while i < fmt.len() && fmt[i] == b'l' {
+            i += 1;
+        }
+        if i >= fmt.len() {
+            break;
+        }
+        i += 1;
+        count += 1;
+    }
+    count
+}
+
 pub(crate) fn format_minimal_bytes(fmt: &[u8], args: &[u64]) -> SmallVec<[u8; 256]> {
     let mut out = FmtBytes(SmallVec::<[u8; 256]>::new());
     let mut i = 0usize;
@@ -1505,14 +1543,15 @@ pub(crate) extern "win64" fn msvcrt_vfprintf(
     let Some(fd) = lookup_open_crt_fd_any(stream) else {
         return -1;
     };
+    let needed = count_format_args(fmt_bytes);
     let mut args = [0u64; 16];
     if !va_list.is_null() {
-        for (idx, dst) in args.iter_mut().enumerate() {
-            // SAFETY: Pemanggil Win64 menyediakan slot argumen variadik berurutan 8-byte.
+        for (idx, dst) in args.iter_mut().take(needed).enumerate() {
+            // SAFETY: Pemanggil Win64 menyediakan minimal `needed` slot argumen variadik 8-byte.
             *dst = unsafe { va_list.add(idx).read() };
         }
     }
-    let formatted = format_minimal_bytes(fmt_bytes, &args);
+    let formatted = format_minimal_bytes(fmt_bytes, &args[..needed]);
     if !write_all_fd(fd, &formatted) {
         return -1;
     }

@@ -760,6 +760,11 @@ impl ModuleLoader {
             .find(canonical_base)
             .or_else(|| self.builtins.find(basename))
         {
+            if builtin.priority == windows_runtime::module_table::BuiltinPriority::FallbackAfterDisk
+                && self.resolve_dll_path_with_fallbacks(name, basename).is_ok()
+            {
+                return None;
+            }
             return Some(builtin.handle);
         }
         if let Ok(ext_str) = core::str::from_utf8(&with_ext) {
@@ -769,6 +774,12 @@ impl ModuleLoader {
                 .find(canonical_ext)
                 .or_else(|| self.builtins.find(ext_str))
             {
+                if builtin.priority
+                    == windows_runtime::module_table::BuiltinPriority::FallbackAfterDisk
+                    && self.resolve_dll_path_with_fallbacks(name, ext_str).is_ok()
+                {
+                    return None;
+                }
                 return Some(builtin.handle);
             }
         }
@@ -2152,6 +2163,13 @@ mod tests {
             Ok(c) => c,
             Err(err) => panic!("thread ctx failed: {err:?}"),
         };
+        // Sebelum `LoadLibraryW`, `GetModuleHandleW` tidak boleh mengembalikan handle builtin
+        // bila berkas disk untuk modul `FallbackAfterDisk` tersedia.
+        assert_eq!(loader_with.get_module_handle_by_name("vcruntime140.dll"), None);
+        assert_eq!(
+            loader_with.get_module_handle_by_name("dinput8.dll"),
+            Some(ov_builtin)
+        );
         let loaded_fb = loader_with.load_library("vcruntime140.dll", &mut ctx);
         let Ok(disk_handle) = loaded_fb else {
             panic!("expected disk vcruntime140.dll loaded: {loaded_fb:?}");
