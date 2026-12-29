@@ -1,67 +1,67 @@
-# Zero-IPC Unified Input Fabric — Wave 1 (Pointer Core, Confined/Locked FSM, Scroll v8, & Drag) Implementation Plan
+# Rencana Implementasi: Zero-IPC Unified Input Fabric — Wave 1 (Pointer Core, FSM Confined/Locked, Scroll v8, & Drag)
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+> **Untuk eksekutor agen:** WAJIB GUNAKAN SKILL: `superpowers:subagent-driven-development` (rekomendasi subagent) atau `superpowers:executing-plans` (eksekusi native) untuk menjalankan rencana ini task demi task. Setiap langkah memakai sintaks kotak centang (`- [ ]`) untuk pelacakan.
 
-**Goal:** Build Wave 1 of the 100% clean-room Zero-IPC Unified Input Fabric: `#![no_std]` Miri-verified `PointerModeMachine` (`Free`/`Confined`/`Locked`) and `DualChannelCoalescer`, Wayland `wl_pointer` v8 (`wl_pointer.frame`, `axis_value120`, `confine_pointer`, `set_cursor_position_hint`), dedicated `input_hub.rs` with lock-free `AtomicKeyBitmap` + discriminated RawInput (`Mouse`/`Keyboard`/`HID`), and verified end-to-end click-hold-drag, 3D locked camera, and scroll wheel in `StarRail.exe`. (Waves 2 and 3 from the same spec will each get their own follow-up plan once Wave 1 is live-verified.)
+**Tujuan:** Membangun Wave 1 dari arsitektur **Zero-IPC Unified Input Fabric** 100% *clean-room*: `PointerModeMachine` (`Free`/`Confined`/`Locked`) dan `DualChannelCoalescer` murni `#![no_std]` terverifikasi Miri, protokol Wayland `wl_pointer` v8 (`wl_pointer.frame`, `axis_value120`, `confine_pointer`, `set_cursor_position_hint`), modul `input_hub.rs` terpisah dengan `AtomicKeyBitmap` bebas-lock + RawInput terdiskriminasi (`Mouse`/`Keyboard`/`HID`), serta verifikasi live tuntas untuk klik-tahan-drag, kamera 3D terkunci, dan scroll wheel di `StarRail.exe`. (Wave 2 — kursor `wl_shm` + GDI DIB, dan Wave 3 — `inotify`/`evdev` XInput + DirectInput 8 + HID/SetupAPI, masing-masing akan dibuatkan rencana terpisah setelah Wave 1 terverifikasi live.)
 
-**Architecture:** All deterministic state machines (`PointerModeMachine`, `DualChannelCoalescer`, `RawInputFlags`) live in `#![no_std]` `crates/windows-runtime/src/input_fabric.rs` and are verified under Miri. In `crates/wayland-runner`, `wayland_protocol.rs` and `wayland_client.rs` upgrade to `wl_pointer` v8 transactional frames and mutual-exclusion `confine_pointer`/`lock_pointer`, while a new `input_hub.rs` owns pointer/keyboard/raw-input state and projects into `user32_api.rs` with zero extra IPC hops and lock-free `AtomicU8[256]` hot-path reads.
+**Arsitektur:** Seluruh mesin state deterministik (`PointerModeMachine`, `RawInputRegFlags`, `FractionalAccumulator`, resolver scroll v8) berada di `crates/windows-runtime/src/input_fabric.rs` (`#![no_std]`) dan diverifikasi dengan Miri. Di `crates/wayland-runner`, `wayland_protocol.rs` dan `wayland_client.rs` ditingkatkan ke `wl_pointer` v8 transaksional dan constraint mutual-exclusion `confine_pointer`/`lock_pointer`, sedangkan modul baru `input_hub.rs` memegang state pointer/keyboard/raw-input dan memproyeksikannya ke `user32_api.rs` tanpa hop IPC tambahan serta pembacaan hot-path `AtomicU8[256]` bebas-lock.
 
-**Tech Stack:** Rust 2024 (`#![no_std]` in `windows-runtime`, `std` + `dlopen` `libwayland-client.so.0` + `libxkbcommon.so.0` in `wayland-runner`), Miri (`cargo +nightly miri test`), `cargo clippy -- -D warnings`.
+**Tech Stack:** Rust 2024 (`#![no_std]` di `windows-runtime`, `std` + `dlopen` `libwayland-client.so.0` + `libxkbcommon.so.0` di `wayland-runner`), Miri (`cargo +nightly miri test`), `cargo clippy -- -D warnings`.
 
-**Spec:** [docs/superpowers/specs/2026-12-30-universal-input-fabric-design.md](file:///home/budicuy/Dokumen/PROJEK/PROJEK/Dolphin-Shadow/docs/superpowers/specs/2026-12-30-universal-input-fabric-design.md) (`b7e6557`)
+**Spesifikasi Acuan:** [docs/superpowers/specs/2026-12-30-universal-input-fabric-design.md](file:///home/budicuy/Dokumen/PROJEK/PROJEK/Dolphin-Shadow/docs/superpowers/specs/2026-12-30-universal-input-fabric-design.md) (`b7e6557`)
 
-## Global Constraints
+## Batasan Global
 
-- 4 core crates (`portable-executable`, `windows-runtime`, `linux-host`, `executable-runner`) MUST remain 100% `#![no_std]`, zero `std`, zero `libc`, zero new external dependencies, zero `.unwrap()`/`.expect()`.
-- Every Rust source file MUST start with line 1: `// Copyright (c) budicuy by dolphin developer 2026`, and MUST NOT contain forbidden brand identifiers outside line 1 or any external compatibility-layer references in docs/comments.
-- Zero `#[allow(...)]` or `#![allow(...)]` anywhere; `dead_code = "deny"`; `cargo clippy --workspace --all-targets -- -D warnings` must pass.
-- Every ABI struct MUST be `#[repr(C)]` fixed-width with `const _: () = assert!(core::mem::size_of::<...>() == ...)` (and `offset_of!` where applicable); every `unsafe` block MUST carry `// SAFETY:`.
-- Lock ordering invariant: `USER32_STATE` -> `GDI_BITMAP_TABLE` -> `EVDEV_HUB`, and NEVER hold any mutex while invoking guest `WndProc` or blocking Wayland syscalls.
-- Zero game-specific hardcoding; never touch `dolphin-proton` or `/mnt/SSD_Data/GAME/HSR`; never push to remote.
+- 4 crate inti (`portable-executable`, `windows-runtime`, `linux-host`, `executable-runner`) WAJIB tetap 100% `#![no_std]`, nol `std`, nol `libc`, nol dependency crate eksternal baru, nol `.unwrap()`/`.expect()`.
+- Setiap file sumber Rust WAJIB diawali baris 1: `// Copyright (c) budicuy by dolphin developer 2026`, serta DILARANG memuat pengidentifikasi merek terlarang di luar baris 1 maupun referensi lapisan kompatibilitas eksternal di dokumentasi/komentar.
+- Nol `#[allow(...)]` maupun `#![allow(...)]` di mana pun; `dead_code = "deny"`; wajib lulus `cargo clippy --workspace --all-targets -- -D warnings`.
+- Seluruh struct ABI WAJIB `#[repr(C)]` fixed-width dengan `const _: () = assert!(core::mem::size_of::<...>() == ...)` (dan `offset_of!` bila relevan); setiap blok `unsafe` WAJIB memuat komentar `// SAFETY:`.
+- Urutan lock ketat: `USER32_STATE` -> `GDI_BITMAP_TABLE` -> `EVDEV_HUB`, dan DILARANG menahan mutex apa pun saat memanggil `WndProc` guest atau syscall Wayland yang blocking.
+- Nol hardcode nama game; dilarang menyentuh repo referensi eksternal maupun direktori instalasi game `/mnt/SSD_Data/GAME/HSR`; dilarang `git push` ke remote.
 
-## Review Focus
+## Fokus Review (Mode Kegagalan yang Dikunci Uji)
 
-1. **Software-cursor UI with `ClipCursor(&full_window_rect)` + `ShowCursor(FALSE)`:** Must remain `Confined` (never promoted to `Locked`) so `wl_pointer.motion` keeps updating `cursor_pos` and drag stays alive -> pinned in Task 1 (`input_fabric_confined_large_rect_stays_confined_even_when_cursor_hidden`).
-2. **8000Hz drag crossing a button transition:** `WM_MOUSEMOVE` coalescing MUST overwrite only an adjacent tail `WM_MOUSEMOVE` with identical `(hwnd, w_param)` and MUST NOT merge across `WM_LBUTTONDOWN`/`WM_LBUTTONUP` -> pinned in Task 1 (`window_types_coalesce_mousemove_merges_same_wparam_only_and_respects_button_boundary`).
-3. **Transient `wl_pointer.leave` while dragging near a window edge:** Must NOT clear `capture_hwnd` or `clip_rect` (only `FocusLost` / `WindowDestroyed` clears them) -> pinned in Task 1 & Task 4 (`user32_surface_leave_preserves_capture_and_clip_while_focus_lost_clears`).
-4. **Constraint transitions `Confined <-> Locked` on the same `(wl_surface, wl_pointer)`:** Must destroy the active constraint proxy (sending `zwp_locked_pointer_v1.set_cursor_position_hint` before unlocking) BEFORE creating the new constraint -> pinned in Task 2 (`wayland_client_constraint_transition_destroys_previous_before_creating_new`).
-5. **Variable-size `GetRawInputBuffer` mixing `RIM_TYPEMOUSE` (48B) + `RIM_TYPEKEYBOARD` (40B) and `RIDEV_NOLEGACY` / `RIDEV_REMOVE`:** Must write 8-byte-aligned structs, return struct count, report `ERROR_INSUFFICIENT_BUFFER (122)` when buffer is smaller than next entry, and suppress legacy `WM_*` when `RIDEV_NOLEGACY` is active -> pinned in Task 3 (`input_hub_raw_input_buffer_variable_stride_and_ridev_flags`).
-
----
-
-## File Structure
-
-- Create: `crates/windows-runtime/src/input_fabric.rs` — Pure `#![no_std]` Miri-verified `PointerModeMachine`, `PointerConstraintMode`, `PointerLockReason`, `PointerWarpTracker`, `RawInputRegFlags`, `RawDeviceKind`, `FractionalAccumulator`, and `scroll_delta_120_from_wayland`.
-- Modify: `crates/windows-runtime/src/window_types.rs` — Add `WM_MOUSEHWHEEL` (`0x020E`), `RIM_TYPEKEYBOARD` (`1`), `RIM_TYPEHID` (`2`), `MessageQueue::push_or_coalesce_mousemove`.
-- Modify: `crates/windows-runtime/src/lib.rs` — Export `pub mod input_fabric;` and new `window_types` constants.
-- Modify: `crates/wayland-runner/src/wayland_protocol.rs` — Raise `WL_SEAT_MAX_VERSION = 8`, expand `WlPointerListener` to 10 callbacks (80 bytes, adding `axis_value120`), add `ZWP_PTR_CONSTRAINTS_CONFINE_POINTER = 2`, `ZWP_LOCKED_PTR_SET_CURSOR_POSITION_HINT = 1`, `ZWP_CONFINED_PTR_DESTROY = 0`, `ZWP_CONFINED_PTR_SET_REGION = 1`, `ZwpConfinedPointerListener` (16 bytes), and `confined_pointer` interface in `UnstablePointerInterfaces`.
-- Modify: `crates/wayland-runner/src/wayland_client.rs` — Add `PendingPointerFrame` (`wl_pointer.frame` batching with `< v5` immediate fallback), `on_ptr_axis_value120`/`on_ptr_axis_discrete` scroll priority (vertical + horizontal), `WaylandInputEvent::PointerFrame`, `apply_pointer_constraint` (`Free`/`Confined`/`Locked` mutual-exclusion + `set_cursor_position_hint`), and clean `Drop` destruction of `confined_pointer`.
-- Create: `crates/wayland-runner/src/input_hub.rs` — Dedicated host input state module: lock-free `AtomicKeyBitmap` (`[AtomicU8; 256]`), `PointerModeMachine` wrapper, discriminated `RawInputPacket` (`Mouse` 48B / `Keyboard` 40B / `Hid` 48B), non-destructive 2048-entry `HRAWINPUT` store, 512-entry `GetRawInputBuffer` queue, `RegisterRawInputDevices` (`RIDEV_NOLEGACY`/`RIDEV_REMOVE`/`RIDEV_INPUTSINK`), `GetRawInputDeviceList` / `GetRawInputDeviceInfoW` (`RIDI_DEVICENAME`/`RIDI_DEVICEINFO`/`RIDI_PREPARSEDDATA`), `GetClipCursor`, `DragDetect`, and `SwapMouseButton`.
-- Modify: `crates/wayland-runner/src/user32_api.rs` & `crates/wayland-runner/src/main.rs` — Register `mod input_hub;`, delegate mouse/keyboard/pointer/raw-input state & Win32 entrypoints to `input_hub`, handle `WaylandInputEvent::PointerFrame` with coalesced `WM_MOUSEMOVE` + `WM_MOUSEHWHEEL`, and verify `SurfaceLeave` vs `FocusLost` capture semantics.
+1. **UI *software cursor* dengan `ClipCursor(&full_window_rect)` + `ShowCursor(FALSE)`:** Wajib tetap di mode `Confined` (tidak pernah dipromosikan paksa ke `Locked`) agar `wl_pointer.motion` tetap memperbarui `cursor_pos` dan drag tidak membeku -> dikunci di Task 1 (`input_fabric_confined_large_rect_stays_confined_even_when_cursor_hidden`).
+2. **Drag pada mouse polling rate tinggi (8000Hz) melintasi transisi tombol:** Coalescing `WM_MOUSEMOVE` WAJIB hanya menggabungkan `WM_MOUSEMOVE` berurutan di ekor dengan `(hwnd, w_param)` identik dan DILARANG melewati batas `WM_LBUTTONDOWN`/`WM_LBUTTONUP` -> dikunci di Task 1 (`window_types_coalesce_mousemove_merges_same_wparam_only_and_respects_button_boundary`).
+3. **Event transien `wl_pointer.leave` saat menyeret di tepi jendela:** DILARANG menghapus `capture_hwnd` maupun `clip_rect` (hanya `FocusLost` / `WindowDestroyed` yang boleh menghapusnya) -> dikunci di Task 1 & Task 4 (`user32_surface_leave_preserves_capture_and_clip_while_focus_lost_clears`).
+4. **Transisi constraint `Confined <-> Locked` pada pasangan `(wl_surface, wl_pointer)` yang sama:** Wajib menghancurkan proxy constraint aktif sebelumnya (mengirim `zwp_locked_pointer_v1.set_cursor_position_hint` terlebih dahulu saat melepas `Locked`) SEBELUM membuat constraint baru -> dikunci di Task 2 (`wayland_client_constraint_transition_destroys_previous_before_creating_new`).
+5. **`GetRawInputBuffer` berstride variabel yang mencampur `RIM_TYPEMOUSE` (48B) + `RIM_TYPEKEYBOARD` (40B) serta flag `RIDEV_NOLEGACY` / `RIDEV_REMOVE`:** Wajib menyelaraskan tiap entri pada batas 8 byte, mengembalikan jumlah struct, mengembalikan `ERROR_INSUFFICIENT_BUFFER (122)` saat buffer lebih kecil dari entri berikutnya, serta menekan pesan legacy `WM_*` saat `RIDEV_NOLEGACY` aktif -> dikunci di Task 3 (`input_hub_raw_input_buffer_variable_stride_and_ridev_flags`).
 
 ---
 
-### Task 1: `#![no_std]` `PointerModeMachine`, `MessageQueue` Coalescing, & Scroll/Warp Core
+## Struktur File
 
-**Files:**
-- Create: `crates/windows-runtime/src/input_fabric.rs`
-- Modify: `crates/windows-runtime/src/window_types.rs`
-- Modify: `crates/windows-runtime/src/lib.rs`
+- Buat: `crates/windows-runtime/src/input_fabric.rs` — Core `#![no_std]` terverifikasi Miri: `PointerModeMachine`, `PointerConstraintMode`, `PointerLockReason`, `RawInputRegFlags`, `FractionalAccumulator`, `ScrollAxisInput`, dan `resolve_scroll_delta_120`.
+- Ubah: `crates/windows-runtime/src/window_types.rs` — Tambah `WM_MOUSEHWHEEL` (`0x020E`), `RIM_TYPEKEYBOARD` (`1`), `RIM_TYPEHID` (`2`), dan `MessageQueue::push_or_coalesce_mousemove`.
+- Ubah: `crates/windows-runtime/src/lib.rs` — Ekspor `pub mod input_fabric;` beserta konstanta baru dari `window_types`.
+- Ubah: `crates/wayland-runner/src/wayland_protocol.rs` — Naikkan `WL_SEAT_MAX_VERSION = 8`, perluas `WlPointerListener` menjadi 10 callback (`80 byte`, menambah `axis_value120`), tambah `ZWP_PTR_CONSTRAINTS_CONFINE_POINTER = 2`, `ZWP_LOCKED_PTR_SET_CURSOR_POSITION_HINT = 1`, `ZWP_CONFINED_PTR_DESTROY = 0`, `ZWP_CONFINED_PTR_SET_REGION = 1`, `ZwpConfinedPointerListener` (`16 byte`), serta interface `confined_pointer` di `UnstablePointerInterfaces`.
+- Ubah: `crates/wayland-runner/src/wayland_client.rs` — Tambah `PendingPointerFrame` (batching `wl_pointer.frame` dengan fallback langsung bila versi `< 5`), prioritas scroll `on_ptr_axis_value120`/`on_ptr_axis_discrete` (vertikal + horizontal), `apply_pointer_constraint` (`Free`/`Confined`/`Locked` mutual-exclusion + `set_cursor_position_hint`), serta pembersihan `confined_pointer` di `Drop`.
+- Buat: `crates/wayland-runner/src/input_hub.rs` — Modul state input host terpisah: `AtomicKeyBitmap` (`[AtomicU8; 256]`) bebas-lock, pembungkus `PointerModeMachine`, `RawInputPacket` terdiskriminasi (`Mouse` 48B / `Keyboard` 40B / `Hid` 48B), store `HRAWINPUT` non-destruktif (2048 entri), antrean `GetRawInputBuffer` (512 entri), `RegisterRawInputDevices` (`RIDEV_NOLEGACY`/`RIDEV_REMOVE`/`RIDEV_INPUTSINK`), `GetRawInputDeviceList` / `GetRawInputDeviceInfoW` (`RIDI_DEVICENAME`/`RIDI_DEVICEINFO`/`RIDI_PREPARSEDDATA`), `GetClipCursor`, `DragDetect`, dan `SwapMouseButton`.
+- Ubah: `crates/wayland-runner/src/user32_api.rs` & `crates/wayland-runner/src/main.rs` — Daftarkan `mod input_hub;`, delegasikan state & entrypoint Win32 mouse/keyboard/pointer/raw-input ke `input_hub`, tangani `WM_MOUSEMOVE` ter-coalesce + `WM_MOUSEHWHEEL`, serta jaga semantik `SurfaceLeave` vs `FocusLost`.
 
-**Interfaces:**
-- Consumes: `crate::window_types::{MsgLayout, PointLayout, RectLayout, WM_MOUSEMOVE}`
-- Produces:
+---
+
+### Task 1: Core `#![no_std]` `PointerModeMachine`, Coalescing `MessageQueue`, & Resolver Scroll/Warp
+
+**File:**
+- Buat: `crates/windows-runtime/src/input_fabric.rs`
+- Ubah: `crates/windows-runtime/src/window_types.rs`
+- Ubah: `crates/windows-runtime/src/lib.rs`
+
+**Antarmuka:**
+- Mengonsumsi: `crate::window_types::{MsgLayout, PointLayout, RectLayout, WM_MOUSEMOVE}`
+- Menghasilkan:
   - `windows_runtime::window_types::{WM_MOUSEHWHEEL, RIM_TYPEKEYBOARD, RIM_TYPEHID}`
   - `MessageQueue::push_or_coalesce_mousemove(&mut self, msg: MsgLayout)`
   - `windows_runtime::input_fabric::{PointerLockReason, PointerConstraintMode, PointerModeMachine, RawInputRegFlags, FractionalAccumulator, ScrollAxisInput, resolve_scroll_delta_120}`
   - `PointerModeMachine`: `new()`, `mode() -> PointerConstraintMode`, `active_clip_rect() -> Option<RectLayout>`, `should_hide_os_cursor() -> bool`, `cursor_display_count() -> i32`, `current_cursor() -> u64`, `set_clip_cursor(rect: Option<RectLayout>)`, `show_cursor(show: bool) -> i32`, `set_cursor(hcursor: u64) -> u64`, `set_directinput_exclusive(active: bool)`, `note_pointer_motion()`, `on_set_cursor_pos(x: i32, y: i32, now_ms: u32)`, `on_focus_lost()`, `on_window_destroyed()`
-  - `RawInputRegFlags`: `RIDEV_REMOVE = 0x0000_0001`, `RIDEV_NOLEGACY = 0x0000_0030`, `RIDEV_INPUTSINK = 0x0000_0100`, plus `register_flags`, `is_registered()`, `suppress_legacy()`, `wants_inputsink()`
-  - `FractionalAccumulator::accumulate(&mut self, dx: f64, dy: f64) -> (i32, i32)` and `reset(&mut self)`
+  - `RawInputRegFlags`: `RIDEV_REMOVE = 0x0000_0001`, `RIDEV_NOLEGACY = 0x0000_0030`, `RIDEV_INPUTSINK = 0x0000_0100`, serta `apply_flags`, `is_registered()`, `suppress_legacy()`, `wants_inputsink()`
+  - `FractionalAccumulator::accumulate(&mut self, dx: f64, dy: f64) -> (i32, i32)` dan `reset(&mut self)`
   - `resolve_scroll_delta_120(input: ScrollAxisInput, invert_for_win32: bool) -> i16`
 
-- [ ] **Step 1: Write failing unit tests in `crates/windows-runtime/src/window_types.rs` and `crates/windows-runtime/src/input_fabric.rs`**
+- [ ] **Langkah 1: Tulis unit test yang gagal (RED) di `window_types.rs` dan `input_fabric.rs`**
 
-In `crates/windows-runtime/src/window_types.rs` tests, add:
+Di blok test `crates/windows-runtime/src/window_types.rs`, tambahkan:
 ```rust
 #[test]
 fn window_types_coalesce_mousemove_merges_same_wparam_only_and_respects_button_boundary() {
@@ -81,28 +81,28 @@ fn window_types_coalesce_mousemove_merges_same_wparam_only_and_respects_button_b
     assert_eq!(q.peek(0, 0, 0, PM_REMOVE).map(|m| m.pt.x), Some(30));
 }
 ```
-In `crates/windows-runtime/src/input_fabric.rs` tests, add tests asserting:
-1. `input_fabric_confined_large_rect_stays_confined_even_when_cursor_hidden`: `ClipCursor(Some(0,0,1920,1080))` -> `Confined`; `show_cursor(false)` (`count == -1`, `should_hide_os_cursor() == true`) STILL keeps `mode() == Confined` (protects software-cursor UIs!); `ClipCursor(Some(960,540,960,540))` -> `Locked(ClipPoint)`; `ClipCursor(None)` -> `Free`.
-2. `input_fabric_warp_detection_promotes_only_when_hidden_with_motion`: 3× `(note_pointer_motion() + on_set_cursor_pos(960, 540, t))` within 250ms while hidden -> `Locked(CursorWarp)`; `show_cursor(true)` drops back to `Confined(clip)` or `Free`; calling `on_set_cursor_pos` without motion or >250ms apart does NOT promote.
-3. `input_fabric_focus_lost_and_directinput_exclusive_and_scroll_priority`: `on_focus_lost()` resets `Locked`/`Confined` to `Free`; `set_directinput_exclusive(true)` locks with `DirectInputExclusive`; `resolve_scroll_delta_120` prefers `value120` (v8) -> `discrete * 120` (v5) -> `continuous * 8.0` (v1), negating vertical (`invert_for_win32 = true`) and preserving sign for horizontal (`invert_for_win32 = false`).
+Di `crates/windows-runtime/src/input_fabric.rs`, tambahkan test yang memverifikasi:
+1. `input_fabric_confined_large_rect_stays_confined_even_when_cursor_hidden`: `ClipCursor(Some(0,0,1920,1080))` -> `Confined`; `show_cursor(false)` (`count == -1`, `should_hide_os_cursor() == true`) TETAP menjaga `mode() == Confined` (melindungi UI *software cursor*); `ClipCursor(Some(960,540,960,540))` -> `Locked(ClipPoint)`; `ClipCursor(None)` -> `Free`.
+2. `input_fabric_warp_detection_promotes_only_when_hidden_with_motion`: 3× `(note_pointer_motion() + on_set_cursor_pos(960, 540, t))` dalam 250 ms saat tersembunyi -> `Locked(CursorWarp)`; `show_cursor(true)` turun kembali ke `Confined(clip)` atau `Free`; pemanggilan tanpa gerak mouse atau berjarak > 250 ms TIDAK mempromosikan ke `Locked`.
+3. `input_fabric_focus_lost_and_directinput_exclusive_and_scroll_priority`: `on_focus_lost()` mereset `Locked`/`Confined` ke `Free`; `set_directinput_exclusive(true)` mengunci dengan `DirectInputExclusive`; `resolve_scroll_delta_120` memprioritaskan `value120` (v8) -> `discrete * 120` (v5) -> `continuous * 8.0` (v1), menegasikan sumbu vertikal (`invert_for_win32 = true`) dan menjaga tanda sumbu horizontal (`invert_for_win32 = false`).
 
-- [ ] **Step 2: Run tests to verify RED failure**
+- [ ] **Langkah 2: Jalankan test untuk memastikan gagal (RED)**
 
-Run: `cargo test -p windows-runtime input_fabric`
-Expected: FAIL (module/functions not yet implemented).
+Perintah: `cargo test -p windows-runtime input_fabric`
+Hasil diharapkan: GAGAL (modul/fungsi belum diimplementasikan).
 
-- [ ] **Step 3: Implement `input_fabric.rs`, `window_types.rs` coalescer + constants, and `lib.rs` exports**
+- [ ] **Langkah 3: Implementasikan `input_fabric.rs`, coalescer + konstanta `window_types.rs`, dan ekspor `lib.rs`**
 
-- Add `WM_MOUSEHWHEEL = 0x020E`, `RIM_TYPEKEYBOARD = 1`, `RIM_TYPEHID = 2`, and `MessageQueue::push_or_coalesce_mousemove` (overwrites `self.items.last_mut()` only when `last.message == WM_MOUSEMOVE && last.hwnd == msg.hwnd && last.w_param == msg.w_param`).
-- Implement `crates/windows-runtime/src/input_fabric.rs` (`#![no_std]` safe Rust, zero `unsafe`, checked/saturating arithmetic, exact spec §6.1.1 transition rules).
-- Export `pub mod input_fabric;` in `crates/windows-runtime/src/lib.rs`.
+- Tambahkan `WM_MOUSEHWHEEL = 0x020E`, `RIM_TYPEKEYBOARD = 1`, `RIM_TYPEHID = 2`, serta `MessageQueue::push_or_coalesce_mousemove` (hanya menimpa `self.items.last_mut()` bila `last.message == WM_MOUSEMOVE && last.hwnd == msg.hwnd && last.w_param == msg.w_param`).
+- Implementasikan `crates/windows-runtime/src/input_fabric.rs` (`#![no_std]` Rust aman, nol `unsafe`, aritmetika saturating/checked, mengikuti aturan transisi §6.1.1 secara eksak).
+- Ekspor `pub mod input_fabric;` di `crates/windows-runtime/src/lib.rs`.
 
-- [ ] **Step 4: Run unit tests, Miri, and clippy to verify GREEN**
+- [ ] **Langkah 4: Jalankan unit test, Miri, dan clippy untuk memastikan lulus (GREEN)**
 
-Run: `cargo test -p windows-runtime --quiet && cargo clippy -p windows-runtime --all-targets -- -D warnings && cargo +nightly miri test -p windows-runtime input_fabric`
-Expected: PASS, 0 warnings, 0 Miri UB.
+Perintah: `cargo test -p windows-runtime --quiet && cargo clippy -p windows-runtime --all-targets -- -D warnings && cargo +nightly miri test -p windows-runtime input_fabric`
+Hasil diharapkan: LULUS, 0 warning, 0 UB di Miri.
 
-- [ ] **Step 5: Commit**
+- [ ] **Langkah 5: Commit**
 
 ```bash
 git add crates/windows-runtime/src/input_fabric.rs crates/windows-runtime/src/window_types.rs crates/windows-runtime/src/lib.rs
@@ -113,44 +113,44 @@ git commit -m "feat(windows-runtime): add #![no_std] PointerModeMachine, WM_MOUS
 
 ### Task 2: Wayland `wl_pointer` v8 (`wl_pointer.frame` + `axis_value120`) & `confine_pointer` / `set_cursor_position_hint`
 
-**Files:**
-- Modify: `crates/wayland-runner/src/wayland_protocol.rs`
-- Modify: `crates/wayland-runner/src/wayland_client.rs`
+**File:**
+- Ubah: `crates/wayland-runner/src/wayland_protocol.rs`
+- Ubah: `crates/wayland-runner/src/wayland_client.rs`
 
-**Interfaces:**
-- Consumes: `windows_runtime::input_fabric::{PointerConstraintMode, ScrollAxisInput, resolve_scroll_delta_120}`
-- Produces:
-  - `wayland_protocol`: `WL_SEAT_MAX_VERSION = 8`, `WlPointerListener` (10 callbacks, 80 bytes), `ZWP_PTR_CONSTRAINTS_CONFINE_POINTER = 2`, `ZWP_LOCKED_PTR_SET_CURSOR_POSITION_HINT = 1`, `ZWP_CONFINED_PTR_DESTROY = 0`, `ZWP_CONFINED_PTR_SET_REGION = 1`, `ZwpConfinedPointerListener` (16 bytes), `UnstablePointerInterfaces.confined_pointer`
-  - `wayland_client::WaylandInputEvent::PointerAxis { vertical_delta_120: i16, horizontal_delta_120: i16, time_ms: u32 }` (or batched `PointerFrame` carrying optional motion, buttons, vertical/horizontal scroll120)
-  - `WaylandConnection::apply_pointer_constraint(&mut self, window: &WaylandWindowHandle, mode: PointerConstraintMode, hint_logical_pos: Option<(f64, f64)>) -> bool`
-  - `WaylandConnection::unlock_pointer(&mut self)` (delegates to destroying both `locked_pointer` and `confined_pointer` cleanly)
+**Antarmuka:**
+- Mengonsumsi: `windows_runtime::input_fabric::{PointerConstraintMode, ScrollAxisInput, resolve_scroll_delta_120}`
+- Menghasilkan:
+  - `wayland_protocol`: `WL_SEAT_MAX_VERSION = 8`, `WlPointerListener` (10 callback, `80 byte`), `ZWP_PTR_CONSTRAINTS_CONFINE_POINTER = 2`, `ZWP_LOCKED_PTR_SET_CURSOR_POSITION_HINT = 1`, `ZWP_CONFINED_PTR_DESTROY = 0`, `ZWP_CONFINED_PTR_SET_REGION = 1`, `ZwpConfinedPointerListener` (`16 byte`), dan `UnstablePointerInterfaces.confined_pointer`.
+  - `wayland_client::WaylandInputEvent::PointerAxis { vertical_delta_120: i16, horizontal_delta_120: i16, time_ms: u32 }` (dipancarkan per-frame lewat batching `wl_pointer.frame` dengan fallback `< v5`).
+  - `WaylandConnection::apply_pointer_constraint(&mut self, window: &WaylandWindowHandle, mode: PointerConstraintMode, hint_logical_pos: Option<(f64, f64)>) -> bool`.
+  - `WaylandConnection::unlock_pointer(&mut self)` (menghancurkan `locked_pointer` maupun `confined_pointer` secara bersih).
 
-- [ ] **Step 1: Write failing protocol & constraint-transition tests**
+- [ ] **Langkah 1: Tulis unit test protokol & transisi constraint yang gagal (RED)**
 
-- In `wayland_protocol.rs` tests, update/add assertions:
+- Di test `wayland_protocol.rs`, perbarui/tambah assertion:
   - `WL_SEAT_MAX_VERSION == 8`, `size_of::<WlPointerListener>() == 80`, `size_of::<ZwpConfinedPointerListener>() == 16`, `ZWP_PTR_CONSTRAINTS_CONFINE_POINTER == 2`, `ZWP_LOCKED_PTR_SET_CURSOR_POSITION_HINT == 1`.
-  - Verify `UnstablePointerInterfaces::build` sets `pointer_constraints.method_count == 3` with REQ[2] `confine_pointer` signature `"noo?ou"`, `locked_pointer.method_count == 3` with REQ[1] `set_cursor_position_hint` signature `"ff"`, and `confined_pointer` (`version == 1`, `method_count == 2`, `event_count == 2`).
-- In `wayland_client.rs` tests, add:
-  - `wayland_client_pointer_frame_batches_axis_value120_and_falls_back_below_v5`: feeds `on_ptr_axis_value120(axis=0, 120)` + `on_ptr_axis(axis=0, 15*256)` + `on_ptr_frame` -> emits exactly one scroll event with `vertical_delta_120 == -120` (no duplicate!), and verifies `axis=1` horizontal scroll works.
-  - `wayland_client_constraint_transition_destroys_previous_before_creating_new`: verifies pure transition planner helper `plan_constraint_transition(current, desired)` always yields `destroy_existing = true` whenever switching `Locked <-> Confined` or changing target surface, and `send_position_hint = true` when leaving `Locked`.
+  - Verifikasi `UnstablePointerInterfaces::build` menyusun `pointer_constraints.method_count == 3` dengan REQ[2] `confine_pointer` ber-signature `"noo?ou"`, `locked_pointer.method_count == 3` dengan REQ[1] `set_cursor_position_hint` ber-signature `"ff"`, dan `confined_pointer` (`version == 1`, `method_count == 2`, `event_count == 2`).
+- Di test `wayland_client.rs`, tambahkan:
+  - `wayland_client_pointer_frame_batches_axis_value120_and_falls_back_below_v5`: memberi `on_ptr_axis_value120(axis=0, 120)` + `on_ptr_axis(axis=0, 15*256)` + `on_ptr_frame` -> menghasilkan tepat satu event scroll `vertical_delta_120 == -120` (tanpa duplikasi!), serta memverifikasi scroll horizontal `axis=1`.
+  - `wayland_client_constraint_transition_destroys_previous_before_creating_new`: memverifikasi fungsi murni `plan_constraint_transition(current, desired)` selalu menghasilkan `destroy_existing = true` setiap kali berpindah `Locked <-> Confined` atau berganti permukaan target, dan `send_position_hint = true` ketika keluar dari `Locked`.
 
-- [ ] **Step 2: Run tests to verify RED failure**
+- [ ] **Langkah 2: Jalankan test untuk memastikan gagal (RED)**
 
-Run: `cargo test -p wayland-runner wayland_protocol:: wayland_client::`
-Expected: FAIL (old v5/72-byte listener & missing `confined_pointer` / `plan_constraint_transition`).
+Perintah: `cargo test -p wayland-runner wayland_protocol:: wayland_client::`
+Hasil diharapkan: GAGAL (listener lama masih v5/72 byte & belum ada `confined_pointer` / `plan_constraint_transition`).
 
-- [ ] **Step 3: Implement `wayland_protocol.rs` v8 + `confined_pointer` and `wayland_client.rs` frame batching + `apply_pointer_constraint`**
+- [ ] **Langkah 3: Implementasikan `wayland_protocol.rs` v8 + `confined_pointer` dan `wayland_client.rs` batching frame + `apply_pointer_constraint`**
 
-- Update `WL_SEAT_MAX_VERSION = 8`, `WlPointerListener` (adding `axis_value120`), `ZwpConfinedPointerListener`, and `UnstablePointerInterfaces::build` (exact XML signatures verified from `/usr/share/wayland/wayland.xml` and `/usr/share/wayland-protocols/unstable/pointer-constraints/pointer-constraints-unstable-v1.xml`).
-- In `wayland_client.rs`, add `PendingPointerFrame` in `RegistryGlobals` (flushed on `on_ptr_frame`, or immediately when `pointer_version < 5`), wire `on_ptr_axis_discrete` & `on_ptr_axis_value120`, add `confined_pointer` proxy + `CONFINED_POINTER_LISTENER`, implement `apply_pointer_constraint` (sending `set_cursor_position_hint` before destroying `locked_pointer` when leaving `Locked`, always destroying existing `locked_pointer`/`confined_pointer` before creating the new constraint, and cleanly destroying `confined_pointer` in `Drop`).
-- Update `user32_api.rs` minimally if `WaylandInputEvent::PointerAxis` fields changed so `wayland-runner` compiles cleanly.
+- Perbarui `WL_SEAT_MAX_VERSION = 8`, `WlPointerListener` (menambah `axis_value120`), `ZwpConfinedPointerListener`, dan `UnstablePointerInterfaces::build` sesuai XML `/usr/share/wayland/wayland.xml` dan `/usr/share/wayland-protocols/unstable/pointer-constraints/pointer-constraints-unstable-v1.xml`.
+- Di `wayland_client.rs`, tambahkan `PendingPointerFrame` di `RegistryGlobals` (dikuras di `on_ptr_frame`, atau segera dipancarkan bila `pointer_version < 5`), hubungkan `on_ptr_axis_discrete` & `on_ptr_axis_value120`, tambahkan proxy `confined_pointer` + `CONFINED_POINTER_LISTENER`, implementasikan `apply_pointer_constraint` (mengirim `set_cursor_position_hint` sebelum menghancurkan `locked_pointer` saat keluar dari `Locked`, selalu menghancurkan constraint aktif sebelum membuat constraint baru, dan membersihkan `confined_pointer` pada `Drop`).
+- Sesuaikan sementara handler `PointerAxis` di `user32_api.rs` agar `wayland-runner` tetap bersih dikompilasi.
 
-- [ ] **Step 4: Run tests and clippy to verify GREEN**
+- [ ] **Langkah 4: Jalankan test dan clippy untuk memastikan lulus (GREEN)**
 
-Run: `cargo test -p wayland-runner wayland_protocol:: wayland_client:: --quiet && cargo clippy -p wayland-runner --no-deps --bin win64-wayland-runner -- -D warnings`
-Expected: PASS, 0 warnings.
+Perintah: `cargo test -p wayland-runner wayland_protocol:: wayland_client:: --quiet && cargo clippy -p wayland-runner --no-deps --bin win64-wayland-runner -- -D warnings`
+Hasil diharapkan: LULUS, 0 warning.
 
-- [ ] **Step 5: Commit**
+- [ ] **Langkah 5: Commit**
 
 ```bash
 git add crates/wayland-runner/src/wayland_protocol.rs crates/wayland-runner/src/wayland_client.rs crates/wayland-runner/src/user32_api.rs
@@ -159,51 +159,51 @@ git commit -m "feat(wayland): upgrade wl_pointer to v8 frame/axis_value120 and a
 
 ---
 
-### Task 3: Dedicated `crates/wayland-runner/src/input_hub.rs` — Lock-Free `AtomicKeyBitmap`, Discriminated RawInput, & Device Enumeration
+### Task 3: Modul Terpisah `crates/wayland-runner/src/input_hub.rs` — `AtomicKeyBitmap` Bebas-Lock, RawInput Terdiskriminasi, & Enumerasi Perangkat
 
-**Files:**
-- Create: `crates/wayland-runner/src/input_hub.rs`
-- Modify: `crates/wayland-runner/src/main.rs` (`mod input_hub;`)
+**File:**
+- Buat: `crates/wayland-runner/src/input_hub.rs`
+- Ubah: `crates/wayland-runner/src/main.rs` (`mod input_hub;`)
 
-**Interfaces:**
-- Consumes: `windows_runtime::input_fabric::{PointerModeMachine, PointerConstraintMode, RawInputRegFlags, FractionalAccumulator}`, `windows_runtime::window_types::{PointLayout, RectLayout, RIM_TYPEMOUSE, RIM_TYPEKEYBOARD, RIM_TYPEHID, MOUSE_MOVE_RELATIVE}`
-- Produces:
-  - `AtomicKeyBitmap` (`set_vk(vk: u8, pressed: bool)`, `is_down(vk: u8) -> bool`, `get_async_key_state(vk: u8) -> i16`, `get_key_state(vk: u8) -> i16`, `copy_to_256(&self, dst: &mut [u8; 256])`, `clear_non_locks()`)
-  - `RawKeyboardLayout` (`16 byte`, `#[repr(C)]`), `RawInputKeyboardLayout` (`40 byte`), `RawInputHidLayout` (`48 byte`), `RawDeviceListEntryLayout` (`16 byte`), `RidDeviceInfoLayout` (`32 byte`) — all with `size_of` / `offset_of!` compile-time asserts
-  - `RawInputPacket` enum (`Mouse`, `Keyboard`, `Hid`) with `byte_size() -> u32` (8-byte aligned: `48`, `40`, `48`) and `write_to(dst: *mut u8)`
-  - `InputHub`: owns `pointer_fsm: PointerModeMachine`, `rel_acc: FractionalAccumulator`, `mouse_reg: RawInputRegFlags`, `kbd_reg: RawInputRegFlags`, `hid_reg: RawInputRegFlags`, `raw_input_store: VecDeque<(u64, RawInputPacket)>` (cap 2048), `raw_buffer_queue: VecDeque<RawInputPacket>` (cap 512), `swap_mouse_buttons: bool`
-  - Methods: `register_raw_devices`, `push_raw_packet` (gated by registration + `RIDEV_INPUTSINK` focus check -> returns `Option<u64>` `hraw`), `read_raw_input_data(hraw, cmd, data, size)`, `drain_raw_input_buffer(data, size, hdr)`, `enumerate_raw_devices(list, count, cb_size)`, `get_raw_device_info_w(hdevice, cmd, data, size)`
+**Antarmuka:**
+- Mengonsumsi: `windows_runtime::input_fabric::{PointerModeMachine, PointerConstraintMode, RawInputRegFlags, FractionalAccumulator}`, `windows_runtime::window_types::{PointLayout, RectLayout, RIM_TYPEMOUSE, RIM_TYPEKEYBOARD, RIM_TYPEHID, MOUSE_MOVE_RELATIVE}`
+- Menghasilkan:
+  - `AtomicKeyBitmap`: `new()`, `set_vk(vk: u8, pressed: bool)`, `is_down(vk: u8) -> bool`, `get_async_key_state(vk: u8) -> i16`, `get_key_state(vk: u8) -> i16`, `copy_to_256(&self, dst: &mut [u8; 256])`, `clear_non_locks()`
+  - `RawKeyboardLayout` (`16 byte`, `#[repr(C)]`), `RawInputKeyboardLayout` (`40 byte`), `RawInputHidLayout` (`48 byte`), `RawDeviceListEntryLayout` (`16 byte`), `RidDeviceInfoLayout` (`32 byte`) — seluruhnya dilengkapi compile-time `size_of` / `offset_of!` assert.
+  - Enum `RawInputPacket` (`Mouse`, `Keyboard`, `Hid`) dengan `byte_size() -> u32` (ter-align 8 byte: `48`, `40`, `48`) dan `write_to(dst: *mut u8)`.
+  - `InputHub`: memiliki `pointer_fsm: PointerModeMachine`, `rel_acc: FractionalAccumulator`, `mouse_reg: RawInputRegFlags`, `kbd_reg: RawInputRegFlags`, `hid_reg: RawInputRegFlags`, `raw_input_store: VecDeque<(u64, RawInputPacket)>` (kapasitas 2048), `raw_buffer_queue: VecDeque<RawInputPacket>` (kapasitas 512), `swap_mouse_buttons: bool`.
+  - Method: `register_raw_devices`, `push_raw_packet` (dijaga registrasi + pengecekan fokus `RIDEV_INPUTSINK` -> mengembalikan `Option<(u64 /* hraw */, u64 /* w_param */)>`), `read_raw_input_data(hraw, cmd, data, size)`, `drain_raw_input_buffer(data, size, hdr)`, `enumerate_raw_devices(list, count, cb_size, hid_devs)`, `get_raw_device_info_w(hdevice, cmd, data, size, hid_devs)`.
 
-- [ ] **Step 1: Write failing unit tests in `crates/wayland-runner/src/input_hub.rs`**
+- [ ] **Langkah 1: Tulis unit test yang gagal (RED) di `crates/wayland-runner/src/input_hub.rs`**
 
-Add tests:
-1. `input_hub_atomic_key_bitmap_lockfree_press_toggle_and_clear`: tests `set_vk(0x41, true)` -> `get_async_key_state` has `0x8001` (`-32767`), `VK_CAPITAL (0x14)` toggles bit 0 on down, `clear_non_locks()` preserves Caps/Num lock bits while clearing `0x41` and `VK_LBUTTON (0x01)`.
+Tambahkan 3 test:
+1. `input_hub_atomic_key_bitmap_lockfree_press_toggle_and_clear`: menguji `set_vk(0x41, true)` -> `get_async_key_state` mengembalikan `0x8001` (`-32767`), `VK_CAPITAL (0x14)` men-toggle bit 0 saat tekan, dan `clear_non_locks()` mempertahankan bit Caps/Num Lock sambil membersihkan `0x41` serta `VK_LBUTTON (0x01)`.
 2. `input_hub_raw_input_buffer_variable_stride_and_ridev_flags`:
-   - Registers Mouse + Keyboard with `RIDEV_NOLEGACY` (`0x30`) -> verifies `mouse_reg.suppress_legacy() == true`.
-   - Pushes `RawInputPacket::Mouse` (48B) + `RawInputPacket::Keyboard` (40B) -> `drain_raw_input_buffer` writes `48 + 40 = 88` bytes at 8-byte aligned offsets (`0` and `48`), returns struct count **`2`**, verifies `dwType` (`0` then `1`) and `dwSize` (`48` then `40`).
-   - Boundary: buffer size `32` returns `u32::MAX` and writes required size `48` with `ERROR_INSUFFICIENT_BUFFER (122)`.
-   - `RIDEV_REMOVE` unregisters mouse -> subsequent mouse packets are NOT queued into `raw_buffer_queue`.
+   - Mendaftarkan Mouse + Keyboard dengan `RIDEV_NOLEGACY` (`0x30`) -> memverifikasi `mouse_reg.suppress_legacy() == true`.
+   - Memasukkan `RawInputPacket::Mouse` (48B) + `RawInputPacket::Keyboard` (40B) -> `drain_raw_input_buffer` menulis `48 + 40 = 88` byte pada offset ter-align 8 byte (`0` dan `48`), mengembalikan jumlah struct **`2`**, memverifikasi `dwType` (`0` lalu `1`) dan `dwSize` (`48` lalu `40`).
+   - Boundary: ukuran buffer `32` mengembalikan `u32::MAX`, menulis ukuran yang dibutuhkan `48`, dan menyetel `ERROR_INSUFFICIENT_BUFFER (122)`.
+   - `RIDEV_REMOVE` mencabut pendaftaran mouse -> paket mouse berikutnya TIDAK masuk ke `raw_buffer_queue`.
 3. `input_hub_raw_device_list_and_info_expose_mouse_and_keyboard`:
-   - `GetRawInputDeviceList(NULL, &count, 16)` writes `count >= 2` (Mouse `hDevice=1`, Keyboard `hDevice=2`), returns `0`.
-   - `GetRawInputDeviceInfoW(1, RIDI_DEVICEINFO, ...)` returns `32` with `dwType == RIM_TYPEMOUSE`; `RIDI_DEVICENAME` returns non-empty UTF-16 path.
+   - `enumerate_raw_devices(NULL, &count, 16, &[])` menulis `count == 2` (Mouse `hDevice=1`, Keyboard `hDevice=2`), mengembalikan `0`.
+   - `get_raw_device_info_w(1, RIDI_DEVICEINFO, ...)` mengembalikan `32` dengan `dwType == RIM_TYPEMOUSE`; `RIDI_DEVICENAME` mengembalikan path UTF-16 non-kosong.
 
-- [ ] **Step 2: Run tests to verify RED failure**
+- [ ] **Langkah 2: Jalankan test untuk memastikan gagal (RED)**
 
-Run: `cargo test -p wayland-runner input_hub::`
-Expected: FAIL (`input_hub` module does not exist).
+Perintah: `cargo test -p wayland-runner input_hub::`
+Hasil diharapkan: GAGAL (modul `input_hub` belum ada).
 
-- [ ] **Step 3: Implement `crates/wayland-runner/src/input_hub.rs` and register `mod input_hub;` in `main.rs`**
+- [ ] **Langkah 3: Implementasikan `crates/wayland-runner/src/input_hub.rs` dan daftarkan `mod input_hub;` di `main.rs`**
 
-- Keep every ABI struct `#[repr(C)]` with `const _: () = assert!(size_of::<...>() == ...)`.
-- Implement `AtomicKeyBitmap` with `Relaxed`/`Acquire`/`Release` atomic operations (zero mutex on `GetAsyncKeyState`/`GetKeyState`).
-- Implement `InputHub` methods cleanly; accept an optional slice of active HID gamepad descriptors (`&[(u64, u16, u16)]`, empty in Wave 1, populated by `evdev_hub` in Wave 3) so Wave 3 plugs in without breaking `input_hub` signatures.
+- Pastikan seluruh struct ABI `#[repr(C)]` memiliki compile-time `assert!(size_of::<...>() == ...)`.
+- Implementasikan `AtomicKeyBitmap` dengan operasi atomic `Relaxed`/`Acquire`/`Release` (nol mutex pada `GetAsyncKeyState`/`GetKeyState`).
+- Terima irisan opsional deskriptor gamepad HID aktif (`&[(u64, u16, u16)]`, kosong di Wave 1, akan disuplai `evdev_hub` di Wave 3) agar Wave 3 langsung terhubung tanpa memecah signature `input_hub`.
 
-- [ ] **Step 4: Run tests and clippy to verify GREEN**
+- [ ] **Langkah 4: Jalankan test dan clippy untuk memastikan lulus (GREEN)**
 
-Run: `cargo test -p wayland-runner input_hub:: --quiet && cargo clippy -p wayland-runner --no-deps --bin win64-wayland-runner -- -D warnings`
-Expected: PASS, 0 warnings.
+Perintah: `cargo test -p wayland-runner input_hub:: --quiet && cargo clippy -p wayland-runner --no-deps --bin win64-wayland-runner -- -D warnings`
+Hasil diharapkan: LULUS, 0 warning.
 
-- [ ] **Step 5: Commit**
+- [ ] **Langkah 5: Commit**
 
 ```bash
 git add crates/wayland-runner/src/input_hub.rs crates/wayland-runner/src/main.rs
@@ -212,50 +212,50 @@ git commit -m "feat(wayland-runner): add InputHub with lock-free AtomicKeyBitmap
 
 ---
 
-### Task 4: Wire `InputHub` into `user32_api.rs` — `Confined`/`Locked` `ClipCursor`, `GetClipCursor`, `DragDetect`, `SwapMouseButton`, & Coalesced Drag Pipeline
+### Task 4: Integrasi `InputHub` ke `user32_api.rs` — `ClipCursor` (`Confined`/`Locked`), `GetClipCursor`, `DragDetect`, `SwapMouseButton`, & Jalur Drag Ter-Coalesce
 
-**Files:**
-- Modify: `crates/wayland-runner/src/user32_api.rs`
+**File:**
+- Ubah: `crates/wayland-runner/src/user32_api.rs`
 
-**Interfaces:**
-- Consumes: `crate::input_hub::{AtomicKeyBitmap, InputHub, RawInputPacket, RawMousePacket, RawKeyboardPacket}`, `crate::wayland_client::WaylandConnection::apply_pointer_constraint`, `windows_runtime::window_types::{WM_MOUSEHWHEEL, MessageQueue::push_or_coalesce_mousemove}`
-- Produces:
-  - Exported Win32 symbols in `resolve_user32_wave3b`: `"GetClipCursor"`, `"DragDetect"`, `"SwapMouseButton"`, `"GetRawInputDeviceList"`, `"GetRawInputDeviceInfoW"`, `"GetRawInputBuffer"`, `"GetRawInputData"`, `"RegisterRawInputDevices"`, `"ClipCursor"`, `"ShowCursor"`, `"SetCursor"`, `"GetCursor"`, `"GetAsyncKeyState"`, `"GetKeyState"`.
+**Antarmuka:**
+- Mengonsumsi: `crate::input_hub::{AtomicKeyBitmap, InputHub, RawInputPacket, RawMousePacket, RawKeyboardPacket}`, `crate::wayland_client::WaylandConnection::apply_pointer_constraint`, `windows_runtime::window_types::{WM_MOUSEHWHEEL, MessageQueue::push_or_coalesce_mousemove}`
+- Menghasilkan:
+  - Simbol Win32 di `resolve_user32_wave3b`: `"GetClipCursor"`, `"DragDetect"`, `"SwapMouseButton"`, `"GetRawInputDeviceList"`, `"GetRawInputDeviceInfoW"`, `"GetRawInputBuffer"`, `"GetRawInputData"`, `"RegisterRawInputDevices"`, `"ClipCursor"`, `"ShowCursor"`, `"SetCursor"`, `"GetCursor"`, `"GetAsyncKeyState"`, `"GetKeyState"`.
 
-- [ ] **Step 1: Write failing integration tests in `crates/wayland-runner/src/user32_api.rs`**
+- [ ] **Langkah 1: Tulis integration test yang gagal (RED) di `crates/wayland-runner/src/user32_api.rs`**
 
-Add tests:
+Tambahkan 3 test:
 1. `user32_surface_leave_preserves_capture_and_clip_while_focus_lost_clears`:
-   - Sets `capture_hwnd = hwnd` and calls `ClipCursor(&full_rect)` (`1920×1080` -> `Confined`).
-   - Dispatches `WaylandInputEvent::PointerLeave` -> asserts `capture_hwnd == hwnd` AND `pointer_fsm.mode() == Confined(full_rect)` (NOT cleared!).
-   - Dispatches `WaylandInputEvent::FocusLost` -> asserts `capture_hwnd == 0`, `pointer_fsm.mode() == Free`, and `WM_LBUTTONUP` synthesized if left mouse button was held!
+   - Menyetel `capture_hwnd = hwnd` dan `ClipCursor(&full_rect)` (`1920×1080` -> `Confined`).
+   - Memasukkan `WaylandInputEvent::PointerLeave` -> memverifikasi `capture_hwnd == hwnd` DAN `hub.pointer_fsm.mode() == Confined(full_rect)` (TIDAK terhapus!).
+   - Memasukkan `WaylandInputEvent::FocusLost` -> memverifikasi `capture_hwnd == 0`, `hub.pointer_fsm.mode() == Free`, dan `WM_LBUTTONUP` disintesis bila tombol kiri masih tertahan.
 2. `user32_confined_clip_cursor_allows_drag_motion_and_get_clip_cursor_returns_rect`:
-   - Calls `ClipCursor(&full_rect)` -> `GetClipCursor(&out)` returns `1` with `out == full_rect`.
-   - `PointerButton(0x110, true)` + 3× `PointerMotion` -> coalesces to single `WM_MOUSEMOVE` with `MK_LBUTTON` set and final coordinates, while `GetAsyncKeyState(0x01)` reads `< 0` lock-free!
+   - `ClipCursor(&full_rect)` -> `GetClipCursor(&out)` mengembalikan `1` dengan `out == full_rect`.
+   - `PointerButton(0x110, true)` + 3× `PointerMotion` -> ter-coalesce menjadi tepat satu `WM_MOUSEMOVE` dengan `MK_LBUTTON` aktif dan koordinat terakhir, sementara `GetAsyncKeyState(0x01)` mengembalikan `< 0` tanpa lock.
 3. `user32_horizontal_scroll_emits_wm_mousehwheel_and_ri_mouse_hwheel`:
-   - Feeds `PointerAxis { vertical_delta_120: 0, horizontal_delta_120: 120, time_ms: 50 }` -> emits `WM_MOUSEHWHEEL (0x020E)` with `l_param = pack_point_lparam(cursor_pos)` and `RawInputPacket::Mouse` with `RI_MOUSE_HWHEEL (0x0800)`.
+   - Memasukkan `PointerAxis { vertical_delta_120: 0, horizontal_delta_120: 120, time_ms: 50 }` -> memancarkan `WM_MOUSEHWHEEL (0x020E)` dengan `l_param = pack_point_lparam(cursor_pos)` dan `RawInputPacket::Mouse` dengan `RI_MOUSE_HWHEEL (0x0800)`.
 
-- [ ] **Step 2: Run tests to verify RED failure**
+- [ ] **Langkah 2: Jalankan test untuk memastikan gagal (RED)**
 
-Run: `cargo test -p wayland-runner user32_surface_leave_preserves_capture user32_confined_clip_cursor_allows_drag user32_horizontal_scroll_emits`
-Expected: FAIL (`PointerLeave` currently clears lock/state, `GetClipCursor` not exported, `WM_MOUSEHWHEEL` missing).
+Perintah: `cargo test -p wayland-runner user32_surface_leave_preserves_capture user32_confined_clip_cursor_allows_drag user32_horizontal_scroll_emits`
+Hasil diharapkan: GAGAL (`PointerLeave` saat ini masih memanggil `unlock_pointer_state`, `GetClipCursor` belum diekspor, `WM_MOUSEHWHEEL` belum ada).
 
-- [ ] **Step 3: Refactor `user32_api.rs` to delegate input state to `InputHub` + `AtomicKeyBitmap`**
+- [ ] **Langkah 3: Refaktor `user32_api.rs` agar mendelegasikan state input ke `InputHub` + `AtomicKeyBitmap`**
 
-- Replace duplicated raw-input queues, `pointer_locked`, `cursor_display_count`, `current_cursor`, `rel_rem_x/y`, and `kbd_bytes` fields in `User32State` with `hub: InputHub` + static `GLOBAL_KEY_BITMAP: AtomicKeyBitmap`.
-- Route `user32_get_async_key_state` and `user32_get_key_state` directly to `GLOBAL_KEY_BITMAP` (zero mutex!).
-- Wire `user32_clip_cursor` -> `hub.pointer_fsm.set_clip_cursor(...)` -> `conn.apply_pointer_constraint(wl_win, mode, hint_pos)` + `sync_wayland_cursor_visibility`.
-- Wire `user32_set_cursor_pos` -> `hub.pointer_fsm.on_set_cursor_pos(x, y, now_ms)` (triggers `Locked(CursorWarp)` + `apply_pointer_constraint` when FPS warp heuristic fires!).
-- Wire `PointerMotion` -> `push_or_coalesce_mousemove` (honoring `hub.mouse_reg.suppress_legacy()`); wire `Key` -> `RawInputPacket::Keyboard` when `kbd_reg.is_registered()`; wire `PointerAxis` vertical + horizontal (`WM_MOUSEWHEEL` + `WM_MOUSEHWHEEL` + `RI_MOUSE_WHEEL` + `RI_MOUSE_HWHEEL`); wire `FocusLost` to synthesize `WM_*BUTTONUP` for held mouse buttons as well as `WM_KEYUP` for held keys.
-- Wire `PointerLeave` to NOT call `unlock_pointer_state` and NOT clear `capture_hwnd` / `clip_rect` (update existing `user32_focus_loss_and_destroy_window_release_pointer_lock` / `PointerLeave` test if it asserted the old behavior, documenting the spec §6.1.1 rule).
-- Implement & export `user32_get_clip_cursor`, `user32_drag_detect`, `user32_swap_mouse_button`, and delegate `GetRawInputDeviceList`/`GetRawInputDeviceInfoW`/`GetRawInputBuffer`/`GetRawInputData`/`RegisterRawInputDevices` to `hub`.
+- Ganti field duplikat antrean raw-input, `pointer_locked`, `cursor_display_count`, `current_cursor`, `rel_rem_x/y`, dan status tombol di `User32State` dengan `hub: InputHub` + statis `GLOBAL_KEY_BITMAP: AtomicKeyBitmap`.
+- Arahkan `user32_get_async_key_state` dan `user32_get_key_state` langsung membaca `GLOBAL_KEY_BITMAP` (nol mutex).
+- Hubungkan `user32_clip_cursor` -> `hub.pointer_fsm.set_clip_cursor(...)` -> `conn.apply_pointer_constraint(wl_win, mode, hint_pos)` + `sync_wayland_cursor_visibility`.
+- Hubungkan `user32_set_cursor_pos` -> `hub.pointer_fsm.on_set_cursor_pos(x, y, now_ms)` (memicu `Locked(CursorWarp)` + `apply_pointer_constraint` saat heuristik warp FPS terpenuhi).
+- Hubungkan `PointerMotion` -> `push_or_coalesce_mousemove` (menghormati `hub.mouse_reg.suppress_legacy()`); `Key` -> `RawInputPacket::Keyboard` saat `kbd_reg.is_registered()`; `PointerAxis` vertikal + horizontal (`WM_MOUSEWHEEL` + `WM_MOUSEHWHEEL` + `RI_MOUSE_WHEEL` + `RI_MOUSE_HWHEEL`); serta `FocusLost` mensintesis `WM_*BUTTONUP` untuk tombol mouse yang masih tertahan selain `WM_KEYUP`.
+- Ubah `PointerLeave` agar TIDAK memanggil `unlock_pointer_state` dan TIDAK menghapus `capture_hwnd`/`clip_rect` (perbarui test `PointerLeave` lama yang masih mengasumsikan perilaku lama sambil mencatat rujukan §6.1.1).
+- Implementasikan & ekspor `user32_get_clip_cursor`, `user32_drag_detect`, `user32_swap_mouse_button`, serta delegasikan `GetRawInputDeviceList`/`GetRawInputDeviceInfoW`/`GetRawInputBuffer`/`GetRawInputData`/`RegisterRawInputDevices` ke `hub`.
 
-- [ ] **Step 4: Run tests and clippy to verify GREEN**
+- [ ] **Langkah 4: Jalankan test dan clippy untuk memastikan lulus (GREEN)**
 
-Run: `cargo test -p wayland-runner user32_api:: input_hub:: --quiet && cargo clippy -p wayland-runner --no-deps --bin win64-wayland-runner -- -D warnings`
-Expected: PASS, 0 warnings.
+Perintah: `cargo test -p wayland-runner user32_api:: input_hub:: --quiet && cargo clippy -p wayland-runner --no-deps --bin win64-wayland-runner -- -D warnings`
+Hasil diharapkan: LULUS, 0 warning.
 
-- [ ] **Step 5: Commit**
+- [ ] **Langkah 5: Commit**
 
 ```bash
 git add crates/wayland-runner/src/user32_api.rs
@@ -264,17 +264,17 @@ git commit -m "refactor(user32): route mouse, keyboard, ClipCursor, and RawInput
 
 ---
 
-### Task 5: Live End-to-End Verification (`StarRail.exe` Drag-and-Drop, 3D Camera, Scroll) & Wave 1 Quality Gates
+### Task 5: Verifikasi Live End-to-End (`StarRail.exe` Drag Kartu, Kamera 3D, Scroll) & Gerbang Kualitas Wave 1
 
-**Files:**
-- Verify: `crates/windows-runtime`, `crates/wayland-runner` (plus any empirically diagnosed drag fix locked via TDD if live test surfaces an additional Win32 detail)
+**File:**
+- Verifikasi: `crates/windows-runtime`, `crates/wayland-runner` (ditambah perbaikan TDD tambahan bila pengujian live menemukan detail Win32 lain pada mekanisme drag)
 
-**Interfaces:**
-- Consumes: Release binary `target/release/win64-wayland-runner`
+**Antarmuka:**
+- Mengonsumsi: Biner release `target/release/win64-wayland-runner`
 
-- [ ] **Step 1: Build release binary and run full Wave 1 automated gates**
+- [ ] **Langkah 1: Build release & jalankan gerbang otomatis Wave 1**
 
-Run:
+Perintah:
 ```bash
 RUSTFLAGS="-C link-arg=-fuse-ld=mold" cargo build --release -p wayland-runner
 cargo test -p portable-executable -p windows-runtime --quiet
@@ -282,11 +282,11 @@ cargo +nightly miri test -p portable-executable -p windows-runtime input_fabric
 cargo clippy -p windows-runtime --all-targets -- -D warnings
 cargo clippy -p wayland-runner --no-deps --bin win64-wayland-runner -- -D warnings
 ```
-Expected: All PASS with 0 warnings and 0 Miri errors.
+Hasil diharapkan: Seluruh perintah LULUS, 0 warning, 0 error Miri.
 
-- [ ] **Step 2: Launch `StarRail.exe` live with `DXVK_HUD` and user-verify Wave 1 acceptance criteria**
+- [ ] **Langkah 2: Jalankan `StarRail.exe` live dengan `DXVK_HUD` dan verifikasi bersama pengguna**
 
-Run `win64-wayland-runner` preserving `/tmp/hsr_live` (`user_registry.bin` intact) with `DXVK_HUD` and confirm:
-1. 0 `<RI> Failed to get input data` errors and 0 crashes.
-2. User tests **klik-tahan-drag kartu hero di Perang Mata Uang (`GridFight`)**, **kamera 3D terkunci (`Locked`)**, **scroll wheel**, dan **Alt / Alt+Tab**.
-3. If click-hold-drag still fails in a specific scenario, capture exact runtime evidence (e.g., logging `ClipCursor`/`SetCapture`/`DragDetect`/`WM_LBUTTONDOWN` coordinates or `llvm-objdump` per `AGENTS.md` §9), lock the fix with a RED->GREEN TDD unit test, commit, and re-verify live before closing Wave 1.
+Jalankan `win64-wayland-runner` mempertahankan `/tmp/hsr_live` (`user_registry.bin` utuh) dengan `DXVK_HUD` lalu konfirmasi:
+1. 0 error `<RI> Failed to get input data` dan 0 crash.
+2. Pengguna menguji **klik-tahan-drag kartu hero di Perang Mata Uang (`GridFight`)**, **kamera 3D terkunci (`Locked`)**, **scroll wheel**, serta **Alt / Alt+Tab**.
+3. Jika klik-tahan-drag masih gagal pada skenario spesifik, tangkap bukti runtime eksak (mis. catatan transisi `ClipCursor`/`SetCapture`/`DragDetect`/`WM_LBUTTONDOWN` atau inspeksi `llvm-objdump` sesuai `AGENTS.md` §9), kunci perbaikannya via TDD RED->GREEN, commit rapi, dan verifikasi ulang live sebelum menutup Wave 1.
