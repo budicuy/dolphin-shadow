@@ -383,7 +383,6 @@ pub(crate) fn cancel_all_timers() {
     }
     TP_WORKS.lock().clear();
     IOCP_FILE_ASSOCS.lock().clear();
-    crate::cef_os_wave5b::cancel_all_named_pipes();
 }
 
 struct TpWorkDispatch {

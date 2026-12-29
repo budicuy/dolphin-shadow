@@ -55,6 +55,8 @@ use crate::trap_thunk::TrapTable;
 const FILE_TYPE_UNKNOWN: u32 = 0x0000;
 const FILE_TYPE_DISK: u32 = 0x0001;
 const FILE_TYPE_CHAR: u32 = 0x0002;
+const FILE_TYPE_PIPE: u32 = 0x0003;
+const ERROR_BROKEN_PIPE: u32 = 109;
 const HEAP_ZERO_MEMORY: u32 = 0x0000_0008;
 const MEM_COMMIT: u32 = 0x0000_1000;
 const MEM_RESERVE: u32 = 0x0000_2000;
@@ -459,8 +461,9 @@ impl Drop for RuntimeState {
                 }
             }
         }
-        // Batalkan timer aktif dan tunggu seluruh worker keluar sebelum melepas resource.
+        // Batalkan timer & named pipe milik runtime ini lalu tunggu seluruh worker keluar.
         crate::iocp_threadpool_api::cancel_all_timers();
+        crate::cef_os_wave5b::cancel_named_pipes_for_device(self.ntsync.device_fd());
         self.thread_manager.reap_all();
         for (ptr, size) in self.propagated_tls_blocks.drain(..) {
             if let Ok(layout) = Layout::from_size_align(size, 16) {
@@ -1046,6 +1049,15 @@ extern "win64" fn win64_write_file(
         trace_named_call("kernel32.dll", "WriteFile", 0);
         return 0;
     }
+    if crate::cef_os_wave5b::is_named_pipe_handle(handle) {
+        if !bytes_written.is_null() {
+            // SAFETY: Pemanggil Win64 menjamin `bytes_written` writable bila non-null.
+            unsafe { bytes_written.write(0) };
+        }
+        set_current_last_error(ERROR_BROKEN_PIPE);
+        trace_named_call("kernel32.dll", "WriteFile", 0);
+        return 0;
+    }
     let Some(fd) = with_runtime(|state| writable_fd(state, Handle(handle))).flatten() else {
         set_current_last_error(Win32Error::ERROR_INVALID_HANDLE.0);
         trace_named_call("kernel32.dll", "WriteFile", 0);
@@ -1134,6 +1146,11 @@ extern "win64" fn win64_write_console_w(
 }
 
 extern "win64" fn win64_get_file_type(handle: u64) -> u32 {
+    if crate::cef_os_wave5b::is_named_pipe_handle(handle) {
+        set_current_last_error(Win32Error::ERROR_SUCCESS.0);
+        trace_named_call("kernel32.dll", "GetFileType", u64::from(FILE_TYPE_PIPE));
+        return FILE_TYPE_PIPE;
+    }
     let file_type = with_runtime(|state| {
         if HandleTable::is_pseudo_console_handle(Handle(handle)).is_some() {
             (FILE_TYPE_CHAR, Win32Error::ERROR_SUCCESS.0)
@@ -2787,6 +2804,15 @@ extern "win64" fn win64_read_file(
 ) -> i32 {
     if buffer.is_null() && bytes_to_read > 0 {
         set_current_last_error(Win32Error::ERROR_INVALID_PARAMETER.0);
+        trace_named_call("kernel32.dll", "ReadFile", 0);
+        return 0;
+    }
+    if crate::cef_os_wave5b::is_named_pipe_handle(handle) {
+        if !bytes_read.is_null() {
+            // SAFETY: Pemanggil Win64 menjamin `bytes_read` writable bila non-null.
+            unsafe { bytes_read.write(0) };
+        }
+        set_current_last_error(ERROR_BROKEN_PIPE);
         trace_named_call("kernel32.dll", "ReadFile", 0);
         return 0;
     }

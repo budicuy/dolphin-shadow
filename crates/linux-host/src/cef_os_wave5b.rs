@@ -9,7 +9,9 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use portable_executable::{SymbolLookup, VirtualAddress};
 use windows_runtime::nt_types::Win32Error;
-use windows_runtime::ntsync::{EventResetMode, InitialEventState, NtSyncBackend, NtSyncObjectId};
+use windows_runtime::ntsync::{
+    EventResetMode, InitialEventState, NtSyncBackend, NtSyncObjectId, NtSyncWaitOutcome,
+};
 
 use crate::define_traced_stub;
 use crate::msvcrt_api::msvcrt_abort;
@@ -380,6 +382,8 @@ const ERROR_IO_PENDING: u32 = 997;
 struct NamedPipeRecord {
     handle: u64,
     wake_event: NtSyncObjectId,
+    owner_device_fd: i32,
+    default_timeout_ms: u32,
     closed: AtomicBool,
 }
 
@@ -394,17 +398,18 @@ impl Drop for NamedPipeRecord {
 static NEXT_NAMED_PIPE_ID: AtomicU64 = AtomicU64::new(1);
 static NAMED_PIPES: FutexLock<Vec<Arc<NamedPipeRecord>>> = FutexLock::new(Vec::new());
 
-fn create_named_pipe_inner(non_null_name: bool, api_name: &str) -> u64 {
+fn create_named_pipe_inner(non_null_name: bool, default_timeout_ms: u32, api_name: &str) -> u64 {
     if !non_null_name {
         set_last_error_code(ERROR_INVALID_PARAMETER);
         trace_named_call("kernel32.dll", api_name, INVALID_HANDLE_VALUE);
         return INVALID_HANDLE_VALUE;
     }
-    let Some(wake_event) = with_runtime(|state| {
-        state
+    let Some((wake_event, owner_device_fd)) = with_runtime(|state| {
+        let ev = state
             .ntsync
             .create_event(EventResetMode::Manual, InitialEventState::Nonsignaled)
-            .ok()
+            .ok()?;
+        Some((ev, state.ntsync.device_fd().as_raw()))
     })
     .flatten() else {
         set_last_error_code(Win32Error::ERROR_NOT_ENOUGH_MEMORY.0);
@@ -415,6 +420,8 @@ fn create_named_pipe_inner(non_null_name: bool, api_name: &str) -> u64 {
     NAMED_PIPES.lock().push(Arc::new(NamedPipeRecord {
         handle,
         wake_event,
+        owner_device_fd,
+        default_timeout_ms,
         closed: AtomicBool::new(false),
     }));
     trace_named_call("kernel32.dll", api_name, handle);
@@ -428,10 +435,10 @@ extern "win64" fn k32_create_named_pipe_a(
     _max_instances: u32,
     _out_buf_size: u32,
     _in_buf_size: u32,
-    _default_timeout: u32,
+    default_timeout: u32,
     _sec_attr: *const u8,
 ) -> u64 {
-    create_named_pipe_inner(!name.is_null(), "CreateNamedPipeA")
+    create_named_pipe_inner(!name.is_null(), default_timeout, "CreateNamedPipeA")
 }
 
 extern "win64" fn k32_create_named_pipe_w(
@@ -441,10 +448,10 @@ extern "win64" fn k32_create_named_pipe_w(
     _max_instances: u32,
     _out_buf_size: u32,
     _in_buf_size: u32,
-    _default_timeout: u32,
+    default_timeout: u32,
     _sec_attr: *const u8,
 ) -> u64 {
-    create_named_pipe_inner(!name.is_null(), "CreateNamedPipeW")
+    create_named_pipe_inner(!name.is_null(), default_timeout, "CreateNamedPipeW")
 }
 
 extern "win64" fn k32_connect_named_pipe(h_pipe: u64, lp_overlapped: *mut OverlappedLayout) -> i32 {
@@ -467,14 +474,39 @@ extern "win64" fn k32_connect_named_pipe(h_pipe: u64, lp_overlapped: *mut Overla
         trace_named_call("kernel32.dll", "ConnectNamedPipe", 0);
         return 0;
     }
+    let wait_ms = if pipe.default_timeout_ms == 0 {
+        200
+    } else {
+        pipe.default_timeout_ms.clamp(50, 200)
+    };
     if !pipe.closed.load(Ordering::Acquire)
         && let Some(device_fd) = with_runtime(|state| state.ntsync.device_fd())
     {
-        let _ = LinuxNtSyncDevice::wait_single_raw(device_fd, pipe.wake_event, u32::MAX);
+        let outcome = LinuxNtSyncDevice::wait_single_raw(device_fd, pipe.wake_event, wait_ms);
+        if matches!(outcome, Ok(NtSyncWaitOutcome::TimedOut))
+            && !pipe.closed.load(Ordering::Acquire)
+        {
+            trace_named_call("kernel32.dll", "ConnectNamedPipe", 1);
+            return 1;
+        }
     }
     set_last_error_code(ERROR_OPERATION_ABORTED);
     trace_named_call("kernel32.dll", "ConnectNamedPipe", 0);
     0
+}
+
+/// is_named_pipe_handle - Memeriksa apakah handle Win32 adalah handle named pipe aktif.
+///
+/// # Parameters
+/// - `handle`: Handle Win32 yang diuji oleh `ReadFile`, `WriteFile`, atau `GetFileType`.
+///
+/// # Returns
+/// `true` bila `handle` terdaftar di tabel named pipe aktif dan belum ditutup.
+pub(crate) fn is_named_pipe_handle(handle: u64) -> bool {
+    if (handle & 0xFFFF_FFFF_0000_0000) != NAMED_PIPE_HANDLE_TAG {
+        return false;
+    }
+    NAMED_PIPES.lock().iter().any(|r| r.handle == handle)
 }
 
 extern "win64" fn k32_disconnect_named_pipe(h_pipe: u64) -> i32 {
@@ -521,16 +553,28 @@ pub(crate) fn close_named_pipe_handle(handle: u64) -> bool {
     }
 }
 
-/// cancel_all_named_pipes - Membangunkan seluruh thread `ConnectNamedPipe` saat proses shutdown.
+/// cancel_named_pipes_for_device - Membangunkan thread `ConnectNamedPipe` milik runtime tertentu.
+///
+/// # Parameters
+/// - `device_fd`: File descriptor `/dev/ntsync` milik `SharedRuntimeState` yang sedang shutdown.
 ///
 /// # Context
-/// Dipanggil oleh `cancel_all_timers()` sebelum `reap_all()` saat `ExitProcess`.
-pub(crate) fn cancel_all_named_pipes() {
-    let drained: Vec<Arc<NamedPipeRecord>> = {
+/// Dipanggil sebelum `reap_all()` agar shutdown satu runtime tidak mengganggu runtime lain pada test paralel.
+pub(crate) fn cancel_named_pipes_for_device(device_fd: FileDescriptor) {
+    let target_fd = device_fd.as_raw();
+    let mut cancelled: Vec<Arc<NamedPipeRecord>> = Vec::new();
+    {
         let mut guard = NAMED_PIPES.lock();
-        guard.drain(..).collect()
-    };
-    for pipe in drained {
+        let mut idx = 0usize;
+        while idx < guard.len() {
+            if guard[idx].owner_device_fd == target_fd {
+                cancelled.push(guard.swap_remove(idx));
+            } else {
+                idx = idx.saturating_add(1);
+            }
+        }
+    }
+    for pipe in cancelled {
         pipe.closed.store(true, Ordering::Release);
         let _ = LinuxNtSyncDevice::set_event_raw(pipe.wake_event);
     }
@@ -1308,9 +1352,9 @@ mod tests {
 
     #[test]
     fn cef_os_wave5b_named_pipe_blocks_on_ntsync_and_wakes_on_close() {
+        let _serial = crate::win64_api::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
         let state = crate::win64_api::tests::make_test_state_for_sibling();
         let lock = crate::sync_primitives::FutexLock::new(state);
-        let _serial = crate::win64_api::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
         let _guard = crate::win64_api::ActiveRuntimeGuard::install(&lock);
 
         let Some(create_va) = resolve_kernel32_wave5b_symbol("CreateNamedPipeA") else {
@@ -1403,6 +1447,180 @@ mod tests {
             assert_eq!(crate::win64_api::win64_wait_for_single_object(th, 5000), 0);
             assert_eq!(WAITER_DONE.load(core::sync::atomic::Ordering::Acquire), 1);
             let _ = crate::win64_api::win64_close_handle(th);
+        }
+    }
+
+    #[test]
+    fn cef_os_wave5b_named_pipe_timeout_returns_true_and_io_reports_broken_pipe() {
+        let _serial = crate::win64_api::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
+        let state = crate::win64_api::tests::make_test_state_for_sibling();
+        let lock = crate::sync_primitives::FutexLock::new(state);
+        let _guard = crate::win64_api::ActiveRuntimeGuard::install(&lock);
+
+        let Some(create_va) = resolve_kernel32_wave5b_symbol("CreateNamedPipeA") else {
+            panic!("missing CreateNamedPipeA");
+        };
+        let Some(connect_va) = resolve_kernel32_wave5b_symbol("ConnectNamedPipe") else {
+            panic!("missing ConnectNamedPipe");
+        };
+        let Some(read_va) = crate::win64_api::resolve_kernel32_symbol(SymbolLookup::Name("ReadFile")) else {
+            panic!("missing ReadFile");
+        };
+        let Some(write_va) = crate::win64_api::resolve_kernel32_symbol(SymbolLookup::Name("WriteFile")) else {
+            panic!("missing WriteFile");
+        };
+        let Some(ftype_va) = crate::win64_api::resolve_kernel32_symbol(SymbolLookup::Name("GetFileType")) else {
+            panic!("missing GetFileType");
+        };
+
+        // SAFETY: Memanggil fungsi `extern "win64"` yang diresolusi dari tabel kernel32.
+        unsafe {
+            let create_pipe: extern "win64" fn(
+                *const u8,
+                u32,
+                u32,
+                u32,
+                u32,
+                u32,
+                u32,
+                *const u8,
+            ) -> u64 = core::mem::transmute(core::ptr::with_exposed_provenance::<()>(
+                usize::try_from(create_va.as_u64()).unwrap_or(0),
+            ));
+            let get_file_type: extern "win64" fn(u64) -> u32 = core::mem::transmute(
+                core::ptr::with_exposed_provenance::<()>(usize::try_from(ftype_va.as_u64()).unwrap_or(0)),
+            );
+
+            let h = create_pipe(
+                c"\\\\.\\pipe\\test_timeout_eof_pipe".as_ptr().cast::<u8>(),
+                3,
+                0,
+                1,
+                4096,
+                4096,
+                50,
+                core::ptr::null(),
+            );
+            assert_ne!(h, 0);
+            assert_ne!(h, u64::MAX);
+            assert_eq!(get_file_type(h), 3, "named pipe must report FILE_TYPE_PIPE (3)");
+
+            static CONNECT_RC: core::sync::atomic::AtomicI32 =
+                core::sync::atomic::AtomicI32::new(-1);
+            static READ_ERR: core::sync::atomic::AtomicU32 =
+                core::sync::atomic::AtomicU32::new(0);
+            static WRITE_ERR: core::sync::atomic::AtomicU32 =
+                core::sync::atomic::AtomicU32::new(0);
+            static CLOSED_READ_ERR: core::sync::atomic::AtomicU32 =
+                core::sync::atomic::AtomicU32::new(0);
+            static IO_OK_MASK: core::sync::atomic::AtomicU32 =
+                core::sync::atomic::AtomicU32::new(0);
+            static TIMEOUT_PIPE: core::sync::atomic::AtomicU64 =
+                core::sync::atomic::AtomicU64::new(0);
+            static READ_FN_ADDR: core::sync::atomic::AtomicU64 =
+                core::sync::atomic::AtomicU64::new(0);
+            static WRITE_FN_ADDR: core::sync::atomic::AtomicU64 =
+                core::sync::atomic::AtomicU64::new(0);
+
+            CONNECT_RC.store(-1, core::sync::atomic::Ordering::Release);
+            READ_ERR.store(0, core::sync::atomic::Ordering::Release);
+            WRITE_ERR.store(0, core::sync::atomic::Ordering::Release);
+            CLOSED_READ_ERR.store(0, core::sync::atomic::Ordering::Release);
+            IO_OK_MASK.store(0, core::sync::atomic::Ordering::Release);
+            TIMEOUT_PIPE.store(h, core::sync::atomic::Ordering::Release);
+            READ_FN_ADDR.store(read_va.as_u64(), core::sync::atomic::Ordering::Release);
+            WRITE_FN_ADDR.store(write_va.as_u64(), core::sync::atomic::Ordering::Release);
+
+            extern "win64" fn timeout_waiter(fn_raw: *mut u8) -> u32 {
+                // SAFETY: `fn_raw` dan alamat fungsi di static adalah simbol kernel32 valid.
+                unsafe {
+                    let connect_f: extern "win64" fn(
+                        u64,
+                        *mut crate::win64_api::OverlappedLayout,
+                    ) -> i32 = core::mem::transmute(fn_raw);
+                    let read_f: extern "win64" fn(u64, *mut u8, u32, *mut u32, *mut u8) -> i32 =
+                        core::mem::transmute(core::ptr::with_exposed_provenance::<()>(
+                            usize::try_from(READ_FN_ADDR.load(core::sync::atomic::Ordering::Acquire))
+                                .unwrap_or(0),
+                        ));
+                    let write_f: extern "win64" fn(u64, *const u8, u32, *mut u32, *mut u8) -> i32 =
+                        core::mem::transmute(core::ptr::with_exposed_provenance::<()>(
+                            usize::try_from(WRITE_FN_ADDR.load(core::sync::atomic::Ordering::Acquire))
+                                .unwrap_or(0),
+                        ));
+
+                    let pipe_h = TIMEOUT_PIPE.load(core::sync::atomic::Ordering::Acquire);
+                    let rc = connect_f(pipe_h, core::ptr::null_mut());
+                    CONNECT_RC.store(rc, core::sync::atomic::Ordering::Release);
+
+                    let mut mask = 0u32;
+                    let mut buf = [0u8; 8];
+                    let mut n_read = 99u32;
+                    if read_f(pipe_h, buf.as_mut_ptr(), 4, &mut n_read, core::ptr::null_mut()) == 0
+                        && n_read == 0
+                    {
+                        mask |= 1;
+                    }
+                    READ_ERR.store(
+                        crate::win64_api::win64_get_last_error(),
+                        core::sync::atomic::Ordering::Release,
+                    );
+
+                    let mut n_written = 99u32;
+                    if write_f(pipe_h, buf.as_ptr(), 4, &mut n_written, core::ptr::null_mut()) == 0
+                        && n_written == 0
+                    {
+                        mask |= 2;
+                    }
+                    WRITE_ERR.store(
+                        crate::win64_api::win64_get_last_error(),
+                        core::sync::atomic::Ordering::Release,
+                    );
+
+                    if crate::win64_api::win64_close_handle(pipe_h) == 1 {
+                        mask |= 4;
+                    }
+                    if read_f(pipe_h, buf.as_mut_ptr(), 4, &mut n_read, core::ptr::null_mut()) == 0
+                    {
+                        mask |= 8;
+                    }
+                    CLOSED_READ_ERR.store(
+                        crate::win64_api::win64_get_last_error(),
+                        core::sync::atomic::Ordering::Release,
+                    );
+                    IO_OK_MASK.store(mask, core::sync::atomic::Ordering::Release);
+                }
+                0
+            }
+
+            let th = crate::win64_api::win64_create_thread(
+                core::ptr::null_mut(),
+                0,
+                Some(timeout_waiter),
+                core::ptr::with_exposed_provenance_mut::<u8>(
+                    usize::try_from(connect_va.as_u64()).unwrap_or(0),
+                ),
+                0,
+                core::ptr::null_mut(),
+            );
+            assert_ne!(th, 0);
+            let wait_rc = crate::win64_api::win64_wait_for_single_object(th, 500);
+            if wait_rc != 0 {
+                let _ = crate::win64_api::win64_close_handle(h);
+                let _ = crate::win64_api::win64_wait_for_single_object(th, 2000);
+                let _ = crate::win64_api::win64_close_handle(th);
+                panic!("ConnectNamedPipe deadlocked past bounded timeout (wait_rc={wait_rc})");
+            }
+            let _ = crate::win64_api::win64_close_handle(th);
+            assert_eq!(
+                CONNECT_RC.load(core::sync::atomic::Ordering::Acquire),
+                1,
+                "ConnectNamedPipe must return TRUE after bounded wait when no client connects"
+            );
+            assert_eq!(IO_OK_MASK.load(core::sync::atomic::Ordering::Acquire), 0b1111);
+            assert_eq!(READ_ERR.load(core::sync::atomic::Ordering::Acquire), 109);
+            assert_eq!(WRITE_ERR.load(core::sync::atomic::Ordering::Acquire), 109);
+            assert_eq!(CLOSED_READ_ERR.load(core::sync::atomic::Ordering::Acquire), 6);
         }
     }
 }

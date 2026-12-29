@@ -1041,43 +1041,54 @@ extern "win64" fn user32_set_window_pos(
     cy: i32,
     flags: u32,
 ) -> i32 {
-    let mut guard = state_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let Some(rec) = guard.registry.get(WindowHandle(hwnd)) else {
-        linux_host::trace_named_call("user32.dll", "SetWindowPos", 0);
-        return 0;
-    };
-    let next_x = if (flags & SWP_NOMOVE) != 0 {
-        rec.window_rect.left
-    } else {
-        x
-    };
-    let next_y = if (flags & SWP_NOMOVE) != 0 {
-        rec.window_rect.top
-    } else {
-        y
-    };
-    let next_w = if (flags & SWP_NOSIZE) != 0 {
-        rec.client_rect.right.saturating_sub(rec.client_rect.left)
-    } else {
-        cx
-    };
-    let next_h = if (flags & SWP_NOSIZE) != 0 {
-        rec.client_rect.bottom.saturating_sub(rec.client_rect.top)
-    } else {
-        cy
-    };
-    let native_id = rec.native_handle;
-    let _ = guard
-        .registry
-        .set_window_rect(WindowHandle(hwnd), next_x, next_y, next_w, next_h);
-    if (flags & SWP_NOSIZE) == 0
-        && let Some(pos) = guard.windows.iter().position(|(id, _)| *id == native_id)
-    {
-        let mut wl_win = guard.windows.swap_remove(pos);
-        if let Some(conn) = guard.wayland.as_ref() {
-            conn.resize_window(&mut wl_win.1, next_w, next_h);
+    let (wnd_proc, resized, next_w, next_h) = {
+        let mut guard = state_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let Some(rec) = guard.registry.get(WindowHandle(hwnd)) else {
+            linux_host::trace_named_call("user32.dll", "SetWindowPos", 0);
+            return 0;
+        };
+        let wnd_proc = rec.window_proc;
+        let next_x = if (flags & SWP_NOMOVE) != 0 {
+            rec.window_rect.left
+        } else {
+            x
+        };
+        let next_y = if (flags & SWP_NOMOVE) != 0 {
+            rec.window_rect.top
+        } else {
+            y
+        };
+        let next_w = if (flags & SWP_NOSIZE) != 0 {
+            rec.client_rect.right.saturating_sub(rec.client_rect.left)
+        } else {
+            cx
+        };
+        let next_h = if (flags & SWP_NOSIZE) != 0 {
+            rec.client_rect.bottom.saturating_sub(rec.client_rect.top)
+        } else {
+            cy
+        };
+        let native_id = rec.native_handle;
+        let _ = guard
+            .registry
+            .set_window_rect(WindowHandle(hwnd), next_x, next_y, next_w, next_h);
+        if (flags & SWP_NOSIZE) == 0
+            && let Some(pos) = guard.windows.iter().position(|(id, _)| *id == native_id)
+        {
+            let mut wl_win = guard.windows.swap_remove(pos);
+            if let Some(conn) = guard.wayland.as_ref() {
+                conn.resize_window(&mut wl_win.1, next_w, next_h);
+            }
+            guard.windows.push(wl_win);
         }
-        guard.windows.push(wl_win);
+        (wnd_proc, (flags & SWP_NOSIZE) == 0, next_w, next_h)
+    };
+    if resized && wnd_proc != 0 {
+        let size_lp = i64::from(
+            ((u32::from_ne_bytes(next_h.max(0).to_ne_bytes()) & 0xFFFF) << 16)
+                | (u32::from_ne_bytes(next_w.max(0).to_ne_bytes()) & 0xFFFF),
+        );
+        let _ = call_wndproc_unlocked(wnd_proc, hwnd, WM_SIZE, 0, size_lp);
     }
     linux_host::trace_named_call("user32.dll", "SetWindowPos", 1);
     1
@@ -3452,5 +3463,78 @@ mod tests {
 
         assert_eq!(user32_destroy_window(msg_only_hwnd), 1);
         assert_eq!(user32_destroy_window(hidden_hwnd), 1);
+    }
+
+    #[test]
+    fn user32_set_window_pos_dispatches_wm_size_when_resized() {
+        static SIZE_EVENTS: std::sync::Mutex<Vec<(u32, i64, i32, i32)>> =
+            std::sync::Mutex::new(Vec::new());
+        extern "win64" fn resize_wndproc(hwnd: u64, msg: u32, _wp: u64, lp: i64) -> i64 {
+            if msg == WM_SIZE {
+                // Re-entrancy check: `GetClientRect` acquires `state_lock()`, proving the lock was released.
+                let mut rc = RectLayout::default();
+                let _ = user32_get_client_rect(hwnd, &mut rc);
+                SIZE_EVENTS.lock().unwrap_or_else(|e| e.into_inner()).push((
+                    msg,
+                    lp,
+                    rc.right - rc.left,
+                    rc.bottom - rc.top,
+                ));
+            }
+            0
+        }
+
+        SIZE_EVENTS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        let cls_name: Vec<u16> = "M5ResizeTestCls\0".encode_utf16().collect();
+        let wc = WndClassExWLayout {
+            cb_size: 80,
+            style: 0,
+            wnd_proc: u64::try_from((resize_wndproc as *const ()).addr()).unwrap_or(0),
+            cls_extra: 0,
+            wnd_extra: 0,
+            instance: 0,
+            icon: 0,
+            cursor: 0,
+            background: 0,
+            menu_name: core::ptr::null(),
+            class_name: cls_name.as_ptr(),
+            icon_sm: 0,
+        };
+        assert_ne!(user32_register_class_ex_w(&wc), 0);
+
+        let hwnd = user32_create_window_ex_w(
+            0,
+            cls_name.as_ptr(),
+            core::ptr::null(),
+            0,
+            0,
+            0,
+            320,
+            240,
+            0,
+            0,
+            0,
+            core::ptr::null_mut(),
+        );
+        assert_ne!(hwnd, 0);
+        SIZE_EVENTS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+
+        // SetWindowPos tanpa SWP_NOSIZE harus mengirim WM_SIZE(1920, 1080).
+        assert_eq!(user32_set_window_pos(hwnd, 0, 0, 0, 1920, 1080, 0x0150), 1);
+        {
+            let evs = SIZE_EVENTS.lock().unwrap_or_else(|e| e.into_inner());
+            let expected_lp = (1080i64 << 16) | 1920i64;
+            assert_eq!(evs.as_slice(), &[(WM_SIZE, expected_lp, 1920, 1080)]);
+        }
+
+        // SetWindowPos dengan SWP_NOSIZE tidak boleh mengirim WM_SIZE.
+        SIZE_EVENTS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        assert_eq!(
+            user32_set_window_pos(hwnd, 0, 10, 20, 800, 600, SWP_NOSIZE),
+            1
+        );
+        assert!(SIZE_EVENTS.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+
+        assert_eq!(user32_destroy_window(hwnd), 1);
     }
 }

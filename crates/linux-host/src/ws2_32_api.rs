@@ -1024,19 +1024,36 @@ extern "win64" fn ws2_getaddrinfo(
     } else {
         core::str::from_utf8(&svc_b).ok()
     };
-    let resolver_opt = *DNS_RESOLVER.lock();
-    let Some(resolver) = resolver_opt else {
-        return 11001; // WSAHOST_NOT_FOUND
-    };
-    let Ok(addrs) = resolver.resolve(node_s, svc_s) else {
-        return 11001;
-    };
-    let Some(chosen) = addrs
-        .iter()
-        .find(|r| matches!(r, DnsAddressRecord::Ipv4 { .. }))
-        .or_else(|| addrs.first())
-    else {
-        return 11001;
+    let chosen = if node_s.is_empty()
+        || node_s.eq_ignore_ascii_case("localhost")
+        || node_s.eq_ignore_ascii_case("linuxhost")
+    {
+        let port = match svc_s {
+            Some(s) if s.eq_ignore_ascii_case("http") => 80,
+            Some(s) if s.eq_ignore_ascii_case("https") => 443,
+            Some(s) => s.parse::<u16>().unwrap_or(0),
+            None => 0,
+        };
+        DnsAddressRecord::Ipv4 {
+            addr: [127, 0, 0, 1],
+            port_be: port.to_be(),
+        }
+    } else {
+        let resolver_opt = *DNS_RESOLVER.lock();
+        let Some(resolver) = resolver_opt else {
+            return 11001; // WSAHOST_NOT_FOUND
+        };
+        let Ok(addrs) = resolver.resolve(node_s, svc_s) else {
+            return 11001;
+        };
+        let Some(first) = addrs
+            .iter()
+            .find(|r| matches!(r, DnsAddressRecord::Ipv4 { .. }))
+            .or_else(|| addrs.first())
+        else {
+            return 11001;
+        };
+        *first
     };
     // Alokasikan satu struct `ADDRINFOA` (48 byte) + `sockaddr_in`/`sockaddr_in6` (maks 28 byte).
     let block = crate::win64_api::win64_heap_alloc(
@@ -1047,7 +1064,7 @@ extern "win64" fn ws2_getaddrinfo(
     if block.is_null() {
         return 8;
     }
-    let (family, sock_addr_ptr, sock_len) = match *chosen {
+    let (family, sock_addr_ptr, sock_len) = match chosen {
         DnsAddressRecord::Ipv4 { addr, port_be } => {
             let sa = SockAddrIn {
                 sin_family: AF_INET,
@@ -2397,5 +2414,38 @@ mod tests {
         let _ = ws2_closesocket(accepted);
         let _ = ws2_closesocket(client);
         let _ = ws2_closesocket(listener);
+    }
+
+    #[test]
+    fn ws2_getaddrinfo_resolves_empty_and_linuxhost_to_loopback() {
+        let _serial = crate::win64_api::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
+        let state = crate::win64_api::tests::make_test_state_for_sibling();
+        let lock = crate::sync_primitives::FutexLock::new(state);
+        let _guard = crate::win64_api::ActiveRuntimeGuard::install(&lock);
+
+        for node in [
+            c"".as_ptr().cast::<u8>(),
+            c"linuxhost".as_ptr().cast::<u8>(),
+            core::ptr::null(),
+        ] {
+            let mut ai: *mut u8 = core::ptr::null_mut();
+            let rc = ws2_getaddrinfo(node, c"443".as_ptr().cast::<u8>(), 0, &mut ai);
+            assert_eq!(rc, 0, "loopback host lookup must succeed");
+            assert!(!ai.is_null());
+            // SAFETY: `ws2_getaddrinfo` mengalokasikan `ADDRINFOA` 48 byte + `SockAddrIn` 16 byte.
+            unsafe {
+                let family = ai.add(4).cast::<i32>().read_unaligned();
+                let addrlen = ai.add(16).cast::<u64>().read_unaligned();
+                let sa_ptr = ai.add(32).cast::<*const SockAddrIn>().read_unaligned();
+                assert_eq!(family, 2);
+                assert_eq!(addrlen, 16);
+                assert!(!sa_ptr.is_null());
+                let sa = sa_ptr.read_unaligned();
+                assert_eq!(sa.sin_family, AF_INET);
+                assert_eq!(sa.sin_port, 443u16.to_be());
+                assert_eq!(sa.sin_addr, [127, 0, 0, 1]);
+            }
+            ws2_freeaddrinfo(ai);
+        }
     }
 }
