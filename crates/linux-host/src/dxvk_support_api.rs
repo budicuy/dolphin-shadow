@@ -1013,8 +1013,17 @@ extern "win64" fn advapi32_get_kernel_object_security(
     unsafe {
         core::ptr::write_bytes(sd_out, 0, usize::try_from(SD_SIZE).unwrap_or(40));
         sd_out.write(1); // Revision = 1
-        // SE_SELF_RELATIVE (0x8000) | SE_DACL_PRESENT (0x0004)
-        sd_out.add(2).cast::<u16>().write_unaligned(0x8004);
+        // SE_SELF_RELATIVE (0x8000) | SE_SACL_PRESENT (0x0010) | SE_DACL_PRESENT (0x0004)
+        sd_out.add(2).cast::<u16>().write_unaligned(0x8014);
+        // SECURITY_DESCRIPTOR_RELATIVE.Sacl = 20, .Dacl = 28.
+        sd_out.add(12).cast::<u32>().write_unaligned(20);
+        sd_out.add(16).cast::<u32>().write_unaligned(28);
+        // Empty SACL header at offset 20: ACL_REVISION=2, AclSize=8, AceCount=0.
+        sd_out.add(20).write(2);
+        sd_out.add(22).cast::<u16>().write_unaligned(8);
+        // Empty DACL header at offset 28: ACL_REVISION=2, AclSize=8, AceCount=0.
+        sd_out.add(28).write(2);
+        sd_out.add(30).cast::<u16>().write_unaligned(8);
     }
     trace_named_call("advapi32.dll", "GetKernelObjectSecurity", 1);
     1
@@ -1518,7 +1527,7 @@ mod tests {
                 core::mem::transmute(resolve("GetSecurityDescriptorSacl"));
             let mut present = -1i32;
             let mut defaulted = -1i32;
-            let mut sacl_ptr = sid.as_ptr();
+            let mut sacl_ptr = core::ptr::null();
             assert_eq!(
                 get_sacl(core::ptr::null(), &mut present, &mut sacl_ptr, &mut defaulted),
                 0
@@ -1527,8 +1536,19 @@ mod tests {
                 get_sacl(sec_buf.as_ptr(), &mut present, &mut sacl_ptr, &mut defaulted),
                 1
             );
-            assert_eq!(present, 0);
+            assert_eq!(present, 1);
             assert_eq!(defaulted, 0);
+            assert_eq!(sacl_ptr, sec_buf.as_ptr().add(20));
+            assert_eq!(*sacl_ptr, 2); // ACL_REVISION
+            assert_eq!(u16::from_le_bytes([*sacl_ptr.add(4), *sacl_ptr.add(5)]), 0); // AceCount = 0
+
+            // SD without SE_SACL_PRESENT still returns TRUE with present=0 and null SACL.
+            let no_sacl_sd = [1u8, 0, 0x04, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+            assert_eq!(
+                get_sacl(no_sacl_sd.as_ptr(), &mut present, &mut sacl_ptr, &mut defaulted),
+                1
+            );
+            assert_eq!(present, 0);
             assert!(sacl_ptr.is_null());
         }
     }
