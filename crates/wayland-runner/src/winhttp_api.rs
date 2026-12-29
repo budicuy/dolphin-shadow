@@ -202,6 +202,8 @@ struct RequestInner {
     timeout_ms: u64,
     headers: Vec<(String, String)>,
     body_to_send: Vec<u8>,
+    expected_total_len: usize,
+    dispatched: bool,
     context: u64,
     callback: Option<CallbackBinding>,
     response: Option<ResponseData>,
@@ -676,6 +678,15 @@ fn execute_http_with_redirects(req: &RequestInner) -> Result<ResponseData, u32> 
     Err(ERROR_WINHTTP_CANNOT_CONNECT)
 }
 
+fn trace_http_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("WIN64_TRACE_HTTP").is_some())
+}
+
+fn path_without_query(path: &str) -> &str {
+    path.split_once('?').map_or(path, |(p, _)| p)
+}
+
 fn invoke_callback_with_guest_teb(
     cb: CallbackBinding,
     req_handle: u64,
@@ -789,6 +800,8 @@ extern "win64" fn wh_open_request(
         timeout_ms: conn.timeout_ms,
         headers: Vec::new(),
         body_to_send: Vec::new(),
+        expected_total_len: 0,
+        dispatched: false,
         context: 0,
         callback: conn.callback,
         response: None,
@@ -829,21 +842,73 @@ extern "win64" fn wh_add_request_headers(
     }
 }
 
+fn execute_and_record(
+    shared: &RequestShared,
+    snapshot: &RequestInner,
+    is_async: bool,
+) -> Result<(), u32> {
+    let res = execute_http_with_redirects(snapshot);
+    if trace_http_enabled() {
+        let mode = if is_async { "async" } else { "sync" };
+        let clean_path = path_without_query(&snapshot.object_path);
+        match &res {
+            Ok(resp) => eprintln!(
+                "[WH] {mode} {} {}{} -> status={} body_len={} req_body={}",
+                snapshot.verb,
+                snapshot.host,
+                clean_path,
+                resp.status_code,
+                resp.body.len(),
+                snapshot.body_to_send.len()
+            ),
+            Err(code) => eprintln!(
+                "[WH] {mode} {} {}{} -> ERR={} req_body={}",
+                snapshot.verb,
+                snapshot.host,
+                clean_path,
+                code,
+                snapshot.body_to_send.len()
+            ),
+        }
+    }
+    let err_opt = res.as_ref().err().copied();
+    if let Ok(mut guard) = shared.0.lock() {
+        match res {
+            Ok(resp) => {
+                guard.response = Some(resp);
+                guard.last_error = None;
+            }
+            Err(code) => {
+                guard.last_error = Some(code);
+            }
+        }
+        guard.completed = true;
+        shared.1.notify_all();
+    }
+    match err_opt {
+        Some(code) => Err(code),
+        None => Ok(()),
+    }
+}
+
 extern "win64" fn wh_send_request(
     req_h: u64,
     headers_ptr: *const u16,
     headers_len: u32,
     optional_ptr: *const u8,
     optional_len: u32,
-    _total_len: u32,
+    total_len: u32,
     context: u64,
 ) -> i32 {
+    if trace_http_enabled() {
+        eprintln!("[WH] SendRequest req=0x{req_h:x} opt_len={optional_len} total_len={total_len}");
+    }
     let Some(shared) = get_request_shared(req_h) else {
         set_last_error_code(ERROR_INVALID_HANDLE);
         return 0;
     };
     let arc = &shared.0;
-    let (async_mode, cb, snapshot) = {
+    let (async_mode, cb, needs_more_body, snapshot) = {
         let Ok(mut req) = arc.lock() else {
             return 0;
         };
@@ -873,44 +938,25 @@ extern "win64" fn wh_send_request(
                 binding.context = context;
             }
         }
-        (req.async_mode, req.callback, req.clone())
+        req.expected_total_len = usize::try_from(total_len).unwrap_or(0);
+        let more = req.body_to_send.len() < req.expected_total_len;
+        req.dispatched = !more;
+        (req.async_mode, req.callback, more, req.clone())
     };
-    if async_mode {
-        let shared_bg = Arc::clone(&shared);
-        let _ = std::thread::spawn(move || {
-            let res = execute_http_with_redirects(&snapshot);
-            let err_opt = res.as_ref().err().copied();
-            let active_cb = if let Ok(mut guard) = shared_bg.0.lock() {
-                match res {
-                    Ok(resp) => {
-                        guard.response = Some(resp);
-                        guard.last_error = None;
-                    }
-                    Err(code) => {
-                        guard.last_error = Some(code);
-                    }
-                }
-                guard.completed = true;
-                shared_bg.1.notify_all();
-                if guard.closed { None } else { guard.callback }
-            } else {
-                None
-            };
-            if let Some(binding) = active_cb.or(cb.filter(|_| false)) {
-                if let Some(code) = err_opt {
-                    let async_res = WinHttpAsyncResultLayout {
-                        dw_result: 1, // API_SEND_REQUEST
-                        dw_error: code,
-                        padding0: 0,
-                    };
-                    invoke_callback_with_guest_teb(
-                        binding,
-                        req_h,
-                        WINHTTP_CALLBACK_STATUS_REQUEST_ERROR,
-                        core::ptr::from_ref(&async_res).cast::<u8>(),
-                        16,
-                    );
-                } else {
+    if trace_http_enabled() {
+        eprintln!(
+            "[WH] SendRequest dispatch req=0x{req_h:x} async={async_mode} cb={} deferred={needs_more_body}",
+            cb.is_some()
+        );
+    }
+    if needs_more_body {
+        // Tunda pengiriman TCP/TLS hingga body ditulis penuh lewat `WinHttpWriteData`
+        // dan diambil lewat `WinHttpReceiveResponse`.
+        if async_mode && let Some(binding) = cb {
+            let shared_bg = Arc::clone(&shared);
+            let _ = std::thread::spawn(move || {
+                let closed = shared_bg.0.lock().is_ok_and(|g| g.closed);
+                if !closed {
                     invoke_callback_with_guest_teb(
                         binding,
                         req_h,
@@ -919,22 +965,52 @@ extern "win64" fn wh_send_request(
                         0,
                     );
                 }
+            });
+        }
+        return 1;
+    }
+    if async_mode {
+        let shared_bg = Arc::clone(&shared);
+        let _ = std::thread::spawn(move || {
+            let outcome = execute_and_record(&shared_bg, &snapshot, true);
+            let active_cb = shared_bg
+                .0
+                .lock()
+                .ok()
+                .and_then(|g| if g.closed { None } else { g.callback });
+            if let Some(binding) = active_cb {
+                match outcome {
+                    Err(code) => {
+                        let async_res = WinHttpAsyncResultLayout {
+                            dw_result: 1, // API_SEND_REQUEST
+                            dw_error: code,
+                            padding0: 0,
+                        };
+                        invoke_callback_with_guest_teb(
+                            binding,
+                            req_h,
+                            WINHTTP_CALLBACK_STATUS_REQUEST_ERROR,
+                            core::ptr::from_ref(&async_res).cast::<u8>(),
+                            16,
+                        );
+                    }
+                    Ok(()) => {
+                        invoke_callback_with_guest_teb(
+                            binding,
+                            req_h,
+                            WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE,
+                            core::ptr::null(),
+                            0,
+                        );
+                    }
+                }
             }
         });
         1
     } else {
-        match execute_http_with_redirects(&snapshot) {
-            Ok(resp) => {
-                if let Ok(mut guard) = arc.lock() {
-                    guard.response = Some(resp);
-                    guard.last_error = None;
-                }
-                1
-            }
+        match execute_and_record(&shared, &snapshot, false) {
+            Ok(()) => 1,
             Err(code) => {
-                if let Ok(mut guard) = arc.lock() {
-                    guard.last_error = Some(code);
-                }
                 set_last_error_code(code);
                 0
             }
@@ -954,6 +1030,9 @@ extern "win64" fn wh_write_data(
     };
     let arc = &shared.0;
     let n = usize::try_from(bytes_to_write).unwrap_or(0);
+    if trace_http_enabled() {
+        eprintln!("[WH] WriteData req=0x{req_h:x} len={n}");
+    }
     let cb = if let Ok(mut req) = arc.lock() {
         if !buffer.is_null() && n > 0 {
             // SAFETY: `buffer` valid dibaca sepanjang `n` byte.
@@ -987,18 +1066,68 @@ extern "win64" fn wh_receive_response(req_h: u64, _reserved: u64) -> i32 {
         return 0;
     };
     let arc = &shared.0;
-    let (async_mode, cb, has_resp, err) = {
-        let Ok(guard) = arc.lock() else {
+    let (async_mode, cb, has_resp, err, deferred_snapshot) = {
+        let Ok(mut guard) = arc.lock() else {
             return 0;
+        };
+        let deferred = if !guard.dispatched {
+            guard.dispatched = true;
+            Some(guard.clone())
+        } else {
+            None
         };
         (
             guard.async_mode,
             guard.callback,
             guard.response.is_some(),
             guard.last_error,
+            deferred,
         )
     };
+    if trace_http_enabled() {
+        eprintln!(
+            "[WH] ReceiveResponse req=0x{req_h:x} async={async_mode} has_resp={has_resp} deferred={} err={err:?}",
+            deferred_snapshot.is_some()
+        );
+    }
     if async_mode {
+        if let Some(snapshot) = deferred_snapshot {
+            let shared_bg = Arc::clone(&shared);
+            let _ = std::thread::spawn(move || {
+                let outcome = execute_and_record(&shared_bg, &snapshot, true);
+                let active_cb = shared_bg
+                    .0
+                    .lock()
+                    .ok()
+                    .and_then(|g| if g.closed { None } else { g.callback });
+                if let Some(binding) = active_cb {
+                    match outcome {
+                        Ok(()) => invoke_callback_with_guest_teb(
+                            binding,
+                            req_h,
+                            WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE,
+                            core::ptr::null(),
+                            0,
+                        ),
+                        Err(code) => {
+                            let async_res = WinHttpAsyncResultLayout {
+                                dw_result: 2, // API_RECEIVE_RESPONSE
+                                dw_error: code,
+                                padding0: 0,
+                            };
+                            invoke_callback_with_guest_teb(
+                                binding,
+                                req_h,
+                                WINHTTP_CALLBACK_STATUS_REQUEST_ERROR,
+                                core::ptr::from_ref(&async_res).cast::<u8>(),
+                                16,
+                            );
+                        }
+                    }
+                }
+            });
+            return 1;
+        }
         if cb.is_some() {
             let shared_bg = Arc::clone(&shared);
             let _ = std::thread::spawn(move || {
@@ -1045,6 +1174,14 @@ extern "win64" fn wh_receive_response(req_h: u64, _reserved: u64) -> i32 {
             });
         }
         1
+    } else if let Some(snapshot) = deferred_snapshot {
+        match execute_and_record(&shared, &snapshot, false) {
+            Ok(()) => 1,
+            Err(code) => {
+                set_last_error_code(code);
+                0
+            }
+        }
     } else if has_resp {
         1
     } else {
@@ -1305,6 +1442,9 @@ extern "win64" fn wh_set_option(
     buffer: *const u8,
     len: u32,
 ) -> i32 {
+    if trace_http_enabled() {
+        eprintln!("[WH] SetOption handle=0x{handle:x} option={option} len={len}");
+    }
     const WINHTTP_OPTION_SECURITY_FLAGS: u32 = 31;
     const WINHTTP_OPTION_CONTEXT_VALUE: u32 = 45;
     if let Some(shared) = get_request_shared(handle)
@@ -1329,11 +1469,14 @@ extern "win64" fn wh_set_option(
 }
 
 extern "win64" fn wh_query_option(
-    _handle: u64,
-    _option: u32,
+    handle: u64,
+    option: u32,
     _buffer: *mut u8,
     buffer_len: *mut u32,
 ) -> i32 {
+    if trace_http_enabled() {
+        eprintln!("[WH] QueryOption handle=0x{handle:x} option={option}");
+    }
     if !buffer_len.is_null() {
         // SAFETY: `buffer_len` writable 4 byte.
         unsafe { buffer_len.write(0) };
@@ -1942,5 +2085,117 @@ mod tests {
         assert_eq!(required_len, 16);
         let ftp = encode_utf16_nul("ftp://example.com/file");
         assert_eq!(crack(ftp.as_ptr(), 0, 0, uc.as_mut_ptr()), 0);
+    }
+
+    #[test]
+    fn winhttp_send_request_waits_for_write_data_before_sending_post_body() {
+        let listener = match std::net::TcpListener::bind("127.0.0.1:0") {
+            Ok(l) => l,
+            Err(err) => panic!("bind failed: {err}"),
+        };
+        let port = match listener.local_addr() {
+            Ok(a) => a.port(),
+            Err(err) => panic!("local_addr failed: {err}"),
+        };
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 1024];
+                loop {
+                    match stream.read(&mut tmp) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            buf.extend_from_slice(&tmp[..n]);
+                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                let hdr = String::from_utf8_lossy(&buf[..pos]).to_lowercase();
+                                let cl = hdr
+                                    .lines()
+                                    .find_map(|l| l.strip_prefix("content-length:"))
+                                    .and_then(|v| v.trim().parse::<usize>().ok())
+                                    .unwrap_or(0);
+                                if buf.len() >= pos + 4 + cl {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                let _ = tx.send(String::from_utf8_lossy(&buf).into_owned());
+                let resp = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+                let _ = stream.write_all(resp);
+            }
+        });
+
+        let payload = b"{\"hello\":\"world\"}";
+        let payload_len = u32::try_from(payload.len()).unwrap_or(0);
+        let ua = encode_utf16_nul("test-agent");
+        let host = encode_utf16_nul("127.0.0.1");
+        let post = encode_utf16_nul("POST");
+        let path = encode_utf16_nul("/login");
+
+        // 1) Sync: SendRequest(opt_len=0, total_len=len) -> WriteData -> ReceiveResponse
+        let sess = wh_open(ua.as_ptr(), 0, core::ptr::null(), core::ptr::null(), 0);
+        let conn = wh_connect(sess, host.as_ptr(), port, 0);
+        let req = wh_open_request(
+            conn,
+            post.as_ptr(),
+            path.as_ptr(),
+            core::ptr::null(),
+            core::ptr::null(),
+            core::ptr::null(),
+            0,
+        );
+        assert_eq!(
+            wh_send_request(req, core::ptr::null(), 0, core::ptr::null(), 0, payload_len, 0),
+            1
+        );
+        let mut written = 0u32;
+        assert_eq!(wh_write_data(req, payload.as_ptr(), payload_len, &mut written), 1);
+        assert_eq!(written, payload_len);
+        assert_eq!(wh_receive_response(req, 0), 1);
+        let sync_raw = rx.recv_timeout(Duration::from_secs(2)).unwrap_or_default();
+        assert!(
+            sync_raw.ends_with("{\"hello\":\"world\"}"),
+            "sync POST missing body: {sync_raw:?}"
+        );
+        let _ = wh_close_handle(req);
+        let _ = wh_close_handle(conn);
+        let _ = wh_close_handle(sess);
+
+        // 2) Async: SendRequest(opt_len=0, total_len=len) -> WriteData -> ReceiveResponse
+        let a_sess = wh_open(ua.as_ptr(), 0, core::ptr::null(), core::ptr::null(), 0x1000_0000);
+        let _ = wh_set_status_callback(a_sess, Some(test_status_cb), 0xFFFF_FFFF, 0);
+        let a_conn = wh_connect(a_sess, host.as_ptr(), port, 0);
+        let a_req = wh_open_request(
+            a_conn,
+            post.as_ptr(),
+            path.as_ptr(),
+            core::ptr::null(),
+            core::ptr::null(),
+            core::ptr::null(),
+            0,
+        );
+        assert_eq!(
+            wh_send_request(a_req, core::ptr::null(), 0, core::ptr::null(), 0, payload_len, 0),
+            1
+        );
+        let mut a_written = 0u32;
+        assert_eq!(wh_write_data(a_req, payload.as_ptr(), payload_len, &mut a_written), 1);
+        assert_eq!(a_written, payload_len);
+        assert_eq!(wh_receive_response(a_req, 0), 1);
+        let async_raw = rx.recv_timeout(Duration::from_secs(2)).unwrap_or_default();
+        assert!(
+            async_raw.ends_with("{\"hello\":\"world\"}"),
+            "async POST missing body: {async_raw:?}"
+        );
+        let _ = wh_close_handle(a_req);
+        let _ = wh_close_handle(a_conn);
+        let _ = wh_close_handle(a_sess);
+        let _ = server.join();
     }
 }
