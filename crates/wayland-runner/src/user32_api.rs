@@ -35,6 +35,9 @@ const DM_PELSHEIGHT: u32 = 0x0010_0000;
 const DM_DISPLAYFREQUENCY: u32 = 0x0040_0000;
 const MONITORINFOF_PRIMARY: u32 = 1;
 const PRIMARY_MONITOR_HANDLE: u64 = 0x0002_0001;
+const DESKTOP_WINDOW_HANDLE: u64 = 0x0001_0001;
+const DC_HANDLE_BASE: u64 = 0x0040_0001;
+const MAX_TRACKED_DCS: usize = 4096;
 const SWP_NOSIZE: u32 = 0x0001;
 const SWP_NOMOVE: u32 = 0x0002;
 const ERROR_SUCCESS: u32 = 0;
@@ -351,6 +354,8 @@ struct User32State {
     focus_hwnd: u64,
     capture_hwnd: u64,
     message_only_hwnds: Vec<u64>,
+    dc_windows: Vec<(u64, u64)>,
+    next_dc_handle: u64,
 }
 
 impl User32State {
@@ -374,6 +379,8 @@ impl User32State {
             focus_hwnd: 0,
             capture_hwnd: 0,
             message_only_hwnds: Vec::new(),
+            dc_windows: Vec::new(),
+            next_dc_handle: DC_HANDLE_BASE,
         }
     }
 
@@ -788,6 +795,7 @@ extern "win64" fn user32_destroy_window(hwnd: u64) -> i32 {
         guard.capture_hwnd = 0;
     }
     guard.message_only_hwnds.retain(|&h| h != hwnd);
+    guard.dc_windows.retain(|&(_, h)| h != hwnd);
     linux_host::trace_named_call("user32.dll", "DestroyWindow", 1);
     1
 }
@@ -2604,12 +2612,31 @@ extern "win64" fn user32_release_capture() -> i32 {
     1
 }
 extern "win64" fn user32_get_desktop_window() -> u64 {
-    0x0001_0001
+    DESKTOP_WINDOW_HANDLE
 }
-extern "win64" fn user32_get_dc(_hwnd: u64) -> u64 {
-    0x0040_0001
+pub(crate) extern "win64" fn user32_get_dc(hwnd: u64) -> u64 {
+    let target_hwnd = if hwnd != 0 {
+        hwnd
+    } else {
+        DESKTOP_WINDOW_HANDLE
+    };
+    let mut g = state_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let hdc = g.next_dc_handle;
+    g.next_dc_handle = g.next_dc_handle.checked_add(1).unwrap_or(DC_HANDLE_BASE);
+    if g.dc_windows.len() >= MAX_TRACKED_DCS {
+        let _ = g.dc_windows.remove(0);
+    }
+    g.dc_windows.push((hdc, target_hwnd));
+    hdc
 }
-extern "win64" fn user32_release_dc(_hwnd: u64, _hdc: u64) -> i32 {
+extern "win64" fn user32_release_dc(_hwnd: u64, hdc: u64) -> i32 {
+    if hdc == 0 {
+        return 0;
+    }
+    let mut g = state_lock().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(pos) = g.dc_windows.iter().rposition(|&(h, _)| h == hdc) {
+        let _ = g.dc_windows.swap_remove(pos);
+    }
     1
 }
 extern "win64" fn user32_get_parent(_hwnd: u64) -> u64 {
@@ -3308,11 +3335,18 @@ extern "win64" fn user32_unregister_class_a(_class_name: *const u8, _instance: u
     1
 }
 
-extern "win64" fn user32_window_from_dc(_hdc: u64) -> u64 {
+extern "win64" fn user32_window_from_dc(hdc: u64) -> u64 {
+    if hdc == 0 {
+        return 0;
+    }
     state_lock()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .active_hwnd
+        .dc_windows
+        .iter()
+        .rev()
+        .find_map(|&(dc, hwnd)| if dc == hdc { Some(hwnd) } else { None })
+        .unwrap_or(0)
 }
 
 fn resolve_user32_wave3b(name: &str) -> Option<usize> {
@@ -4877,5 +4911,35 @@ mod tests {
         assert_eq!(msgs, vec![(0x0081, 0xCAFE_BABE), (0x0001, 0xCAFE_BABE)]);
         assert_eq!(user32_def_window_proc_w(hwnd, 0x0081, 0, 0), 1);
         let _ = user32_destroy_window(hwnd);
+    }
+
+    #[test]
+    fn user32_get_dc_and_window_from_dc_track_hwnd_and_desktop() {
+        {
+            let mut g = state_lock().lock().unwrap_or_else(|e| e.into_inner());
+            g.active_hwnd = 0;
+        }
+        let hdc_desktop = user32_get_dc(0);
+        assert_ne!(hdc_desktop, 0);
+        assert_eq!(
+            user32_window_from_dc(hdc_desktop),
+            user32_get_desktop_window()
+        );
+
+        let custom_hwnd = 0x0010_ABCD;
+        let hdc_win = user32_get_dc(custom_hwnd);
+        assert_ne!(hdc_win, 0);
+        assert_ne!(hdc_win, hdc_desktop);
+        assert_eq!(user32_window_from_dc(hdc_win), custom_hwnd);
+        assert_eq!(user32_window_from_dc(0), 0);
+
+        assert_eq!(user32_release_dc(custom_hwnd, hdc_win), 1);
+        assert_eq!(user32_window_from_dc(hdc_win), 0);
+        assert_eq!(
+            user32_window_from_dc(hdc_desktop),
+            user32_get_desktop_window()
+        );
+        assert_eq!(user32_release_dc(0, hdc_desktop), 1);
+        assert_eq!(user32_window_from_dc(hdc_desktop), 0);
     }
 }

@@ -277,7 +277,7 @@ extern "win64" fn u32_get_sys_color(_index: i32) -> u32 {
 }
 
 extern "win64" fn u32_get_window_dc(hwnd: u64) -> u64 {
-    if hwnd == 0 { 0 } else { 0x0002_0001 }
+    crate::user32_api::user32_get_dc(hwnd)
 }
 
 extern "win64" fn u32_is_window_enabled(_hwnd: u64) -> i32 {
