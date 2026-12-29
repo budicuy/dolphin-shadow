@@ -6,7 +6,8 @@ use smallvec::SmallVec;
 use crate::device_namespace::DeviceId;
 use crate::iocp_types::IocpId;
 use crate::nt_types::{
-    FileDescriptorRaw, FileMappingId, FindSearchId, Handle, ProcessObjectId, ThreadObjectId,
+    FileDescriptorRaw, FileMappingId, FindSearchId, Handle, NamedPipeId, ProcessObjectId,
+    ThreadObjectId,
 };
 use crate::ntsync::NtSyncObjectId;
 
@@ -46,6 +47,8 @@ pub enum HandleEntry {
     VirtualDevice(DeviceId),
     /// I/O Completion Port berbasis antrean FIFO + event manual-reset `/dev/ntsync`.
     IoCompletionPort(IocpId),
+    /// Named pipe lintas-proses berbasis socket `AF_UNIX` (`\\.\pipe\*`).
+    NamedPipe(NamedPipeId),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -401,6 +404,19 @@ mod tests {
         let entry = HandleEntry::IoCompletionPort(IocpId(7));
         let Some(handle) = table.insert(entry) else {
             panic!("expected iocp handle allocation");
+        };
+        assert_eq!(table.get(handle), Some(entry));
+        assert_eq!(table.remove(handle), Some(entry));
+        assert_eq!(table.get(handle), None);
+        assert_eq!(table.remove(handle), None);
+    }
+
+    #[test]
+    fn handle_table_stores_and_removes_named_pipe_entry() {
+        let mut table = HandleTable::new();
+        let entry = HandleEntry::NamedPipe(crate::nt_types::NamedPipeId(7));
+        let Some(handle) = table.insert(entry) else {
+            panic!("expected named pipe handle allocation");
         };
         assert_eq!(table.get(handle), Some(entry));
         assert_eq!(table.remove(handle), Some(entry));

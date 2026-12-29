@@ -70,9 +70,9 @@ pub use module_table::{
 };
 pub use nt_types::{
     FileAccessMode, FileCreationDisposition, FileDescriptorRaw, FileMappingId, FindSearchId,
-    Handle, INFINITE, MAX_STATIC_TLS_SLOTS, MemoryProtection, MemoryState, ModuleHandle, NtStatus,
-    ProcessId, ProcessObjectId, ThreadId, ThreadObjectId, WAIT_FAILED, WAIT_OBJECT_0,
-    WAIT_TIMEOUT, WaitMode, Win32Error,
+    Handle, INFINITE, MAX_STATIC_TLS_SLOTS, MemoryProtection, MemoryState, ModuleHandle,
+    NamedPipeId, NtStatus, ProcessId, ProcessObjectId, ThreadId, ThreadObjectId, WAIT_FAILED,
+    WAIT_OBJECT_0, WAIT_TIMEOUT, WaitMode, Win32Error,
 };
 pub use ntsync::{
     EventResetMode, EventSignalState, InitialEventState, NtSyncBackend, NtSyncError,

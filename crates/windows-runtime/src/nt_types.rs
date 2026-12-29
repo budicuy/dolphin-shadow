@@ -154,6 +154,13 @@ pub struct FileMappingId(pub u32);
 
 const _: () = assert!(core::mem::size_of::<FileMappingId>() == 4);
 
+/// NamedPipeId - Identifikator slot objek named pipe `CreateNamedPipe*` / `\\.\pipe\*`.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct NamedPipeId(pub u32);
+
+const _: () = assert!(core::mem::size_of::<NamedPipeId>() == 4);
+
 /// WaitMode - Mode tunggu untuk `WaitForMultipleObjects` (pengganti parameter `bool`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WaitMode {

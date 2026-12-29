@@ -74,8 +74,18 @@ impl Errno {
     pub const EINVAL: Self = Self(22);
     /// Nilai hasil meluap (`EOVERFLOW`).
     pub const EOVERFLOW: Self = Self(75);
+    /// Broken pipe (`EPIPE`).
+    pub const EPIPE: Self = Self(32);
+    /// Socket type tidak cocok untuk protokol (`EPROTOTYPE`).
+    pub const EPROTOTYPE: Self = Self(91);
+    /// Koneksi di-reset oleh peer (`ECONNRESET`).
+    pub const ECONNRESET: Self = Self(104);
+    /// Socket tidak terhubung (`ENOTCONN`).
+    pub const ENOTCONN: Self = Self(107);
     /// Operasi tunggu kehabisan waktu (`ETIMEDOUT`).
     pub const ETIMEDOUT: Self = Self(110);
+    /// Koneksi ditolak oleh peer (`ECONNREFUSED`).
+    pub const ECONNREFUSED: Self = Self(111);
 }
 
 /// Proteksi halaman: tanpa akses (`PROT_NONE`).
@@ -114,6 +124,41 @@ pub const O_RDWR: i32 = 2;
 pub const O_NONBLOCK: i32 = 0x800;
 /// Flag `openat`: tutup otomatis saat `execve` (`O_CLOEXEC`).
 pub const O_CLOEXEC: i32 = 0x8_0000;
+/// Flag `openat`: buka descriptor path tanpa akses isi (`O_PATH`).
+pub const O_PATH: i32 = 0x20_0000;
+
+/// Domain socket Unix lokal (`AF_UNIX`).
+pub const AF_UNIX: i32 = 1;
+/// Tipe socket byte stream (`SOCK_STREAM`).
+pub const SOCK_STREAM: i32 = 1;
+/// Tipe socket message-boundary (`SOCK_SEQPACKET`).
+pub const SOCK_SEQPACKET: i32 = 5;
+/// Flag socket non-blocking (`SOCK_NONBLOCK`).
+pub const SOCK_NONBLOCK: i32 = 0x800;
+/// Flag socket tutup otomatis saat `execve` (`SOCK_CLOEXEC`).
+pub const SOCK_CLOEXEC: i32 = 0x8_0000;
+
+/// Flag `recv`: intip data tanpa mengonsumsi (`MSG_PEEK`).
+pub const MSG_PEEK: i32 = 0x02;
+/// Flag `recv`/`send`: operasi non-blocking (`MSG_DONTWAIT`).
+pub const MSG_DONTWAIT: i32 = 0x40;
+/// Flag `send`: jangan kirim sinyal `SIGPIPE` saat peer tutup (`MSG_NOSIGNAL`).
+pub const MSG_NOSIGNAL: i32 = 0x4000;
+
+/// Flag `eventfd2`: non-blocking (`EFD_NONBLOCK`).
+pub const EFD_NONBLOCK: i32 = 0x800;
+/// Flag `eventfd2`: tutup otomatis saat `execve` (`EFD_CLOEXEC`).
+pub const EFD_CLOEXEC: i32 = 0x8_0000;
+
+/// Flag `memfd_create`: tutup otomatis saat `execve` (`MFD_CLOEXEC`).
+pub const MFD_CLOEXEC: u32 = 0x0001;
+
+/// Flag `pollfd`: data siap dibaca (`POLLIN`).
+pub const POLLIN: i16 = 0x0001;
+/// Flag `pollfd`: terjadi error pada fd (`POLLERR`).
+pub const POLLERR: i16 = 0x0008;
+/// Flag `pollfd`: peer menutup koneksi (`POLLHUP`).
+pub const POLLHUP: i16 = 0x0010;
 
 /// Konstanta `lseek`: relatif terhadap awal berkas (`SEEK_SET`).
 pub const SEEK_SET: i32 = 0;
@@ -195,8 +240,10 @@ const SYS_RENAMEAT: usize = 264;
 const SYS_SYMLINKAT: usize = 266;
 const SYS_READLINKAT: usize = 267;
 const SYS_ACCEPT4: usize = 288;
+const SYS_EVENTFD2: usize = 290;
 const SYS_PIPE2: usize = 293;
 const SYS_GETRANDOM: usize = 318;
+const SYS_MEMFD_CREATE: usize = 319;
 
 /// Flag `unlinkat`: hapus direktori kosong (`AT_REMOVEDIR`).
 pub const AT_REMOVEDIR: i32 = 0x200;
@@ -1980,6 +2027,67 @@ pub fn sys_poll(fds: &mut [PollFdLayout], timeout_ms: i32) -> Result<usize, Errn
         )
     };
     decode_result(ret)
+}
+
+/// sys_eventfd2 - Membuat objek `eventfd` kernel Linux untuk pembatalan `poll`.
+///
+/// # Parameters
+/// - `initval`: Nilai counter awal 32-bit.
+/// - `flags`: Kombinasi `EFD_NONBLOCK` / `EFD_CLOEXEC`.
+///
+/// # Returns
+/// `Ok(FileDescriptor)` jika berhasil.
+///
+/// # Errors
+/// Mengembalikan `Errno` dari kernel jika pembuatan gagal.
+///
+/// # Context
+/// Dipakai oleh named pipe untuk membangunkan `poll` secara instan saat `CloseHandle`/`DisconnectNamedPipe`.
+pub fn sys_eventfd2(initval: u32, flags: i32) -> Result<FileDescriptor, Errno> {
+    // SAFETY: Argumen skalar murni mengikuti ABI `eventfd2(initval, flags)`.
+    let ret = unsafe {
+        syscall2(
+            SYS_EVENTFD2,
+            usize::try_from(initval).unwrap_or(0),
+            i32_as_syscall_arg(flags),
+        )
+    };
+    let raw = decode_result(ret)?;
+    i32::try_from(raw)
+        .map(FileDescriptor::from_raw)
+        .map_err(|_| Errno::EOVERFLOW)
+}
+
+/// sys_memfd_create - Membuat berkas memori anonim Linux (`memfd_create`).
+///
+/// # Parameters
+/// - `name_nul`: Nama pendek berakhiran NUL untuk identifikasi di `/proc`.
+/// - `flags`: Kombinasi `MFD_*` seperti `MFD_CLOEXEC`.
+///
+/// # Returns
+/// `Ok(FileDescriptor)` untuk berkas memori anonim yang dapat di-`ftruncate` dan `MAP_SHARED`.
+///
+/// # Errors
+/// Mengembalikan `Errno::EINVAL` bila `name_nul` tidak berakhiran NUL, atau kode error kernel.
+///
+/// # Context
+/// Dipakai untuk `CreateFileMappingA/W` anonim agar bisa dibagikan lintas proses via `SCM_RIGHTS`.
+pub fn sys_memfd_create(name_nul: &[u8], flags: u32) -> Result<FileDescriptor, Errno> {
+    if name_nul.last() != Some(&0) {
+        return Err(Errno::EINVAL);
+    }
+    // SAFETY: `name_nul` sudah diverifikasi berakhiran NUL dan valid sepanjang slice.
+    let ret = unsafe {
+        syscall2(
+            SYS_MEMFD_CREATE,
+            name_nul.as_ptr().addr(),
+            usize::try_from(flags).unwrap_or(0),
+        )
+    };
+    let raw = decode_result(ret)?;
+    i32::try_from(raw)
+        .map(FileDescriptor::from_raw)
+        .map_err(|_| Errno::EOVERFLOW)
 }
 
 
