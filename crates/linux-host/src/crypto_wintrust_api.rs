@@ -375,17 +375,74 @@ fn cached_system_ca_arcs() -> Vec<Arc<[u8]>> {
     loaded
 }
 
+static OID_SHA256_WITH_RSA: &[u8] = b"1.2.840.113549.1.1.11\0";
+static OID_RSA_PUBLIC_KEY: &[u8] = b"1.2.840.113549.1.1.1\0";
+
 struct CertStoreState {
     handle: u64,
     certs: Vec<Arc<[u8]>>,
+    closed: bool,
 }
 
 static CERT_STORES: FutexLock<Vec<CertStoreState>> = FutexLock::new(Vec::new());
 
+/// store_has_live_contexts - Memeriksa apakah masih ada `CERT_CONTEXT` hidup yang merujuk `store`.
+///
+/// # Parameters
+/// - `ctxs`: Snapshot slice `CERT_CONTEXTS` di bawah lock `CERT_CONTEXTS`.
+/// - `store`: Handle store yang diperiksa.
+///
+/// # Returns
+/// `true` jika minimal satu konteks hidup memiliki `h_cert_store == store`.
+///
+/// # Context
+/// Dipanggil hanya saat lock `CERT_CONTEXTS` sedang dipegang (urutan lock: `CERT_CONTEXTS` -> `CERT_STORES`).
+fn store_has_live_contexts(ctxs: &[CertContextPtr], store: u64) -> bool {
+    if store == 0 {
+        return false;
+    }
+    ctxs.iter().any(|slot| {
+        // SAFETY: `slot.0` valid selama tersimpan di `CERT_CONTEXTS` di bawah lock.
+        let entry = unsafe { slot.0.as_ref() };
+        entry.ctx.h_cert_store == store
+    })
+}
+
+/// release_cert_ctx_and_gc_store - Menurunkan refcount konteks pada `pos` dan membersihkan store tertunda bila tak lagi dirujuk.
+///
+/// # Parameters
+/// - `ctxs`: Guard mutable vector `CERT_CONTEXTS`.
+/// - `pos`: Indeks valid `< ctxs.len()` konteks yang dilepas.
+///
+/// # Context
+/// Menjaga urutan lock tetap `CERT_CONTEXTS` -> `CERT_STORES` agar bebas deadlock dan race condition.
+fn release_cert_ctx_and_gc_store(ctxs: &mut Vec<CertContextPtr>, pos: usize) {
+    // SAFETY: `pos < ctxs.len()` dan `ctxs[pos].0` valid serta dimiliki eksklusif di bawah lock `CERT_CONTEXTS`.
+    let entry = unsafe { ctxs[pos].0.as_mut() };
+    if entry.refs <= 1 {
+        let removed = ctxs.swap_remove(pos);
+        // SAFETY: `removed.0` berasal dari `Box::into_raw` dan refcount mencapai 0.
+        let owned = unsafe { alloc::boxed::Box::from_raw(removed.0.as_ptr()) };
+        let store_h = owned.ctx.h_cert_store;
+        drop(owned);
+        if store_h != 0 && !store_has_live_contexts(ctxs, store_h) {
+            CERT_STORES
+                .lock()
+                .retain(|s| !(s.handle == store_h && s.closed));
+        }
+    } else {
+        entry.refs -= 1;
+    }
+}
+
 extern "win64" fn crypt32_open_system_store_w(_prov: u64, _name: *const u16) -> u64 {
     let handle = NEXT_STORE_HANDLE.fetch_add(1, Ordering::Relaxed);
     let certs = cached_system_ca_arcs();
-    CERT_STORES.lock().push(CertStoreState { handle, certs });
+    CERT_STORES.lock().push(CertStoreState {
+        handle,
+        certs,
+        closed: false,
+    });
     handle
 }
 
@@ -406,7 +463,11 @@ extern "win64" fn crypt32_open_store(
         7 | 9 | 10 | 12 | 13 | 14 => cached_system_ca_arcs(),
         _ => Vec::new(),
     };
-    CERT_STORES.lock().push(CertStoreState { handle, certs });
+    CERT_STORES.lock().push(CertStoreState {
+        handle,
+        certs,
+        closed: false,
+    });
     handle
 }
 
@@ -440,7 +501,22 @@ pub(crate) extern "win64" fn crypt32_add_store_to_collection(
 }
 
 extern "win64" fn crypt32_close_store(store: u64, _flags: u32) -> i32 {
-    CERT_STORES.lock().retain(|s| s.handle != store);
+    if store == 0 {
+        return 1;
+    }
+    // Kontrak Win32 `CERT_STORE_DEFER_CLOSE_UNTIL_LAST_FREE_FLAG`: pertahankan store
+    // selama masih ada `CERT_CONTEXT` hidup yang merujuknya agar `CertGetCertificateChain`
+    // tetap dapat membaca rantai intermediate dari `ctx->hCertStore`.
+    let ctxs = CERT_CONTEXTS.lock();
+    let has_refs = store_has_live_contexts(&ctxs, store);
+    let mut stores = CERT_STORES.lock();
+    if has_refs {
+        if let Some(st) = stores.iter_mut().find(|s| s.handle == store) {
+            st.closed = true;
+        }
+    } else {
+        stores.retain(|s| s.handle != store);
+    }
     1
 }
 
@@ -450,7 +526,13 @@ fn alloc_cert_context_from_arc(store: u64, cert_arc: Arc<[u8]>, index: usize) ->
     let mut cert_info = alloc::boxed::Box::new(CertInfoLayout {
         dw_version: 2, // CERT_V3
         padding0: 0,
-        body: [0u8; 184],
+        serial_number: [0u8; 16],
+        signature_algo_oid: OID_SHA256_WITH_RSA.as_ptr(),
+        signature_algo_params: [0u8; 16],
+        issuer_validity_subject: [0u8; 48],
+        subject_public_key_algo_oid: OID_RSA_PUBLIC_KEY.as_ptr(),
+        subject_public_key_rest: [0u8; 40],
+        unique_ids: [0u8; 48],
         c_extension: 0,
         padding1: 0,
         rg_extension: core::ptr::null(),
@@ -541,13 +623,23 @@ const _: () = assert!(core::mem::offset_of!(CertContextLayout, h_cert_store) == 
 struct CertInfoLayout {
     dw_version: u32,
     padding0: u32,
-    body: [u8; 184],
+    serial_number: [u8; 16],
+    /// `SignatureAlgorithm.pszObjId` (offset ABI `0x18`).
+    signature_algo_oid: *const u8,
+    signature_algo_params: [u8; 16],
+    issuer_validity_subject: [u8; 48],
+    /// `SubjectPublicKeyInfo.Algorithm.pszObjId` (offset ABI `0x60`).
+    subject_public_key_algo_oid: *const u8,
+    subject_public_key_rest: [u8; 40],
+    unique_ids: [u8; 48],
     c_extension: u32,
     padding1: u32,
     rg_extension: *const u8,
 }
 
 const _: () = assert!(core::mem::size_of::<CertInfoLayout>() == 208);
+const _: () = assert!(core::mem::offset_of!(CertInfoLayout, signature_algo_oid) == 0x18);
+const _: () = assert!(core::mem::offset_of!(CertInfoLayout, subject_public_key_algo_oid) == 0x60);
 const _: () = assert!(core::mem::offset_of!(CertInfoLayout, c_extension) == 0xC0);
 const _: () = assert!(core::mem::offset_of!(CertInfoLayout, rg_extension) == 0xC8);
 
@@ -662,16 +754,9 @@ extern "win64" fn crypt32_enum_certs_in_store(
             return core::ptr::null();
         };
         // SAFETY: `ctxs[pos].0` valid di bawah lock.
-        let entry = unsafe { ctxs[pos].0.as_mut() };
-        let next = entry.index.saturating_add(1);
+        let next = unsafe { ctxs[pos].0.as_ref().index.saturating_add(1) };
         // Kontrak Win32: `CertEnumCertificatesInStore` membebaskan `pPrevCertContext`.
-        if entry.refs <= 1 {
-            let removed = ctxs.swap_remove(pos);
-            // SAFETY: `removed.0` berasal dari `Box::into_raw` dan refcount mencapai 0.
-            unsafe { drop(alloc::boxed::Box::from_raw(removed.0.as_ptr())) };
-        } else {
-            entry.refs -= 1;
-        }
+        release_cert_ctx_and_gc_store(&mut ctxs, pos);
         next
     };
     let cert_arc = {
@@ -714,15 +799,7 @@ extern "win64" fn crypt32_free_cert_ctx(ctx: *const CertContextLayout) -> i32 {
         core::ptr::addr_eq(&entry.ctx, ctx)
     });
     if let Some(pos) = pos_opt {
-        // SAFETY: `ctxs[pos].0` valid dan dimiliki eksklusif di bawah lock.
-        let entry = unsafe { ctxs[pos].0.as_mut() };
-        if entry.refs <= 1 {
-            let removed = ctxs.swap_remove(pos);
-            // SAFETY: `removed.0` berasal dari `Box::into_raw` dan refcount mencapai 0.
-            unsafe { drop(alloc::boxed::Box::from_raw(removed.0.as_ptr())) };
-        } else {
-            entry.refs -= 1;
-        }
+        release_cert_ctx_and_gc_store(&mut ctxs, pos);
     }
     1
 }
@@ -1023,6 +1100,7 @@ extern "win64" fn crypt32_query_object(
             CERT_STORES.lock().push(CertStoreState {
                 handle: store_h,
                 certs: cert_arcs.clone(),
+                closed: false,
             });
             cert_store_out.write_unaligned(store_h);
         }
@@ -1629,9 +1707,11 @@ mod tests {
     }
 
     static RECORDING_VERIFIER: RecordingVerifier = RecordingVerifier;
+    static VERIFIER_TEST_LOCK: FutexLock<()> = FutexLock::new(());
 
     #[test]
     fn crypt32_authenticode_der_parser_intermediates_collection_and_wintrust_verify() {
+        let _verifier_guard = VERIFIER_TEST_LOCK.lock();
         let leaf_der = build_synthetic_x509_der(b"Test Signer Corp", &[0x01, 0x02, 0x03]);
         let inter_der = build_synthetic_x509_der(b"Intermediate CA", &[0x09, 0x0A]);
         let pkcs7 = build_synthetic_pkcs7_der(&leaf_der);
@@ -1871,5 +1951,128 @@ mod tests {
         crypt32_free_cert_chain(chain_raw);
         assert_eq!(crypt32_free_cert_ctx(ctx_ptr), 1);
         assert_eq!(crypt32_close_store(store, 0), 1);
+    }
+
+    #[test]
+    fn crypt32_deferred_close_store_preserves_intermediates_and_populates_oid_ptrs() {
+        let _verifier_guard = VERIFIER_TEST_LOCK.lock();
+
+        // Edge case: store kosong langsung dibuang saat CertCloseStore dan handle 0 aman.
+        assert_eq!(crypt32_close_store(0, 0), 1);
+        let empty_store = crypt32_open_store(2, 0, 0, 0x4, 0);
+        assert_ne!(empty_store, 0);
+        assert_eq!(crypt32_close_store(empty_store, 0), 1);
+        assert!(
+            !CERT_STORES.lock().iter().any(|s| s.handle == empty_store),
+            "empty store without live contexts must be removed immediately"
+        );
+
+        // Happy path Chromium `CreateCertContextWithCertStore`:
+        // CertOpenStore(CERT_STORE_PROV_MEMORY=2, CERT_STORE_DEFER_CLOSE_UNTIL_LAST_FREE_FLAG=0x4)
+        // -> add leaf (&leaf_ctx) + add intermediate (NULL) -> CertCloseStore(store) SEBELUM CertGetCertificateChain!
+        let store = crypt32_open_store(2, 0, 0, 0x4, 0);
+        assert_ne!(store, 0);
+        let leaf_der = build_synthetic_x509_der(b"Leaf Host", &[0x11, 0x22]);
+        let inter_der = build_synthetic_x509_der(b"Intermediate Host CA", &[0x33, 0x44]);
+
+        let mut leaf_ctx_raw = 0u64;
+        assert_eq!(
+            crypt32_add_encoded_cert(
+                store,
+                1,
+                leaf_der.as_ptr(),
+                u32::try_from(leaf_der.len()).unwrap_or(0),
+                4,
+                &mut leaf_ctx_raw,
+            ),
+            1
+        );
+        assert_ne!(leaf_ctx_raw, 0);
+        assert_eq!(
+            crypt32_add_encoded_cert(
+                store,
+                1,
+                inter_der.as_ptr(),
+                u32::try_from(inter_der.len()).unwrap_or(0),
+                4,
+                core::ptr::null_mut(),
+            ),
+            1
+        );
+        // Chromium menutup store segera setelah memasukkan leaf + intermediates.
+        assert_eq!(crypt32_close_store(store, 0), 1);
+
+        let leaf_ctx_ptr = core::ptr::with_exposed_provenance::<CertContextLayout>(
+            usize::try_from(leaf_ctx_raw).unwrap_or(0),
+        );
+        // SAFETY: `leaf_ctx_ptr` dikembalikan oleh `crypt32_add_encoded_cert` dan masih hidup.
+        let h_store_from_ctx = unsafe { (*leaf_ctx_ptr).h_cert_store };
+        assert_eq!(h_store_from_ctx, store);
+
+        VERIFIER_INTERMEDIATE_COUNT.store(0, Ordering::Release);
+        set_crypto_verifier(Some(&RECORDING_VERIFIER));
+        let mut chain_raw = 0u64;
+        assert_eq!(
+            crypt32_get_cert_chain(
+                0,
+                leaf_ctx_ptr,
+                0,
+                h_store_from_ctx,
+                0,
+                0,
+                0,
+                &mut chain_raw,
+            ),
+            1
+        );
+        let inter_seen = VERIFIER_INTERMEDIATE_COUNT.load(Ordering::Acquire);
+        set_crypto_verifier(None);
+        assert_eq!(
+            inter_seen, 1,
+            "deferred CertCloseStore must keep intermediates alive for CertGetCertificateChain"
+        );
+        assert_ne!(chain_raw, 0);
+
+        let chain_ptr =
+            core::ptr::with_exposed_provenance::<u8>(usize::try_from(chain_raw).unwrap_or(0));
+        // SAFETY: `chain_ptr` menunjuk `CERT_CHAIN_CONTEXT` valid dengan `c_chain == 1`.
+        unsafe {
+            let err_status = chain_ptr.add(4).cast::<u32>().read_unaligned();
+            assert_eq!(err_status, 0, "verified chain must report dwErrorStatus == 0");
+            let rgp_chain = chain_ptr.add(16).cast::<*const *const u8>().read_unaligned();
+            let simple = *rgp_chain;
+            let c_elem = simple.add(12).cast::<u32>().read_unaligned();
+            assert_eq!(c_elem, 2, "chain must include leaf + intermediate elements");
+            let rgp_elem = simple.add(16).cast::<*const *const u8>().read_unaligned();
+            for idx in 0..2usize {
+                let elem = *rgp_elem.add(idx);
+                let elem_ctx = elem.add(8).cast::<*const CertContextLayout>().read_unaligned();
+                assert!(!elem_ctx.is_null());
+                let p_info = (*elem_ctx).p_cert_info;
+                assert!(!p_info.is_null());
+                let sig_oid = p_info.add(0x18).cast::<*const u8>().read_unaligned();
+                let spki_oid = p_info.add(0x60).cast::<*const u8>().read_unaligned();
+                assert!(!sig_oid.is_null(), "CERT_INFO.SignatureAlgorithm.pszObjId @0x18 must be non-null");
+                assert!(
+                    !spki_oid.is_null(),
+                    "CERT_INFO.SubjectPublicKeyInfo.Algorithm.pszObjId @0x60 must be non-null"
+                );
+                assert_eq!(*sig_oid, b'1', "SignatureAlgorithm OID must start with ASCII '1'");
+                assert_eq!(*spki_oid, b'1', "SubjectPublicKeyInfo OID must start with ASCII '1'");
+            }
+        }
+
+        // Selama `leaf_ctx_ptr` belum dibebaskan, store tertutup masih dipertahankan.
+        crypt32_free_cert_chain(chain_raw);
+        assert!(
+            CERT_STORES.lock().iter().any(|s| s.handle == store),
+            "closed store must stay alive until the last referencing CERT_CONTEXT is freed"
+        );
+        // Setelah `leaf_ctx_ptr` dibebaskan, store tertutup otomatis dibersihkan (GC).
+        assert_eq!(crypt32_free_cert_ctx(leaf_ctx_ptr), 1);
+        assert!(
+            !CERT_STORES.lock().iter().any(|s| s.handle == store),
+            "closed store must be garbage-collected once its last CERT_CONTEXT is freed"
+        );
     }
 }
