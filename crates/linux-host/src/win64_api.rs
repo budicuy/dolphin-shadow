@@ -2259,7 +2259,15 @@ pub(crate) extern "win64" fn win64_reset_event(handle: u64) -> i32 {
     ok
 }
 
-pub(crate) extern "win64" fn win64_wait_for_single_object(handle: u64, timeout_ms: u32) -> u32 {
+/// win64_wait_for_single_object - Menunggu satu objek waitable (`/dev/ntsync`) dengan batas waktu milidetik.
+///
+/// # Parameters
+/// - `handle`: Handle Win32 objek waitable (event, mutex, semaphore, thread, proses, timer).
+/// - `timeout_ms`: Batas waktu tunggu dalam milidetik (`0xFFFF_FFFF` = `INFINITE`).
+///
+/// # Returns
+/// `WAIT_OBJECT_0` (`0`), `WAIT_TIMEOUT` (`0x102`), atau `WAIT_FAILED` (`0xFFFF_FFFF`).
+pub extern "win64" fn win64_wait_for_single_object(handle: u64, timeout_ms: u32) -> u32 {
     let Some((device_fd, object_id)) = with_runtime(|state| {
         let obj = resolve_waitable_ntsync(state, Handle(handle))?;
         Some((state.ntsync.device_fd(), obj))

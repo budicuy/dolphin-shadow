@@ -51,6 +51,7 @@ const WM_ACTIVATE: u32 = 0x0006;
 const WM_SETFOCUS: u32 = 0x0007;
 const WM_SHOWWINDOW: u32 = 0x0018;
 const WM_ACTIVATEAPP: u32 = 0x001C;
+const WM_TIMER: u32 = 0x0113;
 const MONITORINFOEXW_SIZE: u32 = 104;
 const MONITORINFOEXA_SIZE: u32 = 72;
 const DISPLAY_DEVICE_ACTIVE: u32 = 0x0000_0001;
@@ -335,6 +336,15 @@ const _: () = assert!(core::mem::offset_of!(DevModeWLayout, dm_pels_width) == 17
 const _: () = assert!(core::mem::offset_of!(DevModeWLayout, dm_pels_height) == 176);
 const _: () = assert!(core::mem::offset_of!(DevModeWLayout, dm_display_frequency) == 184);
 
+struct Win32Timer {
+    owner_tid: u32,
+    hwnd: u64,
+    id_event: u64,
+    elapse_ms: u32,
+    next_fire: std::time::Instant,
+    timer_proc: u64,
+}
+
 struct User32State {
     registry: WindowRegistry,
     wayland: Option<WaylandConnection>,
@@ -358,6 +368,8 @@ struct User32State {
     next_dc_handle: u64,
     hwnd_owner_tids: Vec<(u64, u32)>,
     thread_queues: Vec<(u32, MessageQueue)>,
+    timers: Vec<Win32Timer>,
+    next_timer_id: u64,
 }
 
 impl User32State {
@@ -385,6 +397,8 @@ impl User32State {
             next_dc_handle: DC_HANDLE_BASE,
             hwnd_owner_tids: Vec::new(),
             thread_queues: Vec::new(),
+            timers: Vec::new(),
+            next_timer_id: 1,
         }
     }
 
@@ -427,6 +441,44 @@ impl User32State {
             return true;
         }
         self.hwnd_owner_tids.is_empty() && !self.msg_queue.is_empty()
+    }
+
+    fn pump_expired_timers_for_tid(&mut self, tid: u32) {
+        let now = std::time::Instant::now();
+        let mut fired: Vec<(u64, u64, u64)> = Vec::new();
+        for timer in &mut self.timers {
+            if timer.owner_tid == tid && now >= timer.next_fire {
+                timer.next_fire = now + std::time::Duration::from_millis(u64::from(timer.elapse_ms));
+                fired.push((timer.hwnd, timer.id_event, timer.timer_proc));
+            }
+        }
+        if fired.is_empty() {
+            return;
+        }
+        let pt = self.cursor_pos;
+        let time = self.last_msg_time;
+        let queue = self.queue_for_tid_mut(tid);
+        for (hwnd, id_event, timer_proc) in fired {
+            queue.push(MsgLayout {
+                hwnd,
+                message: WM_TIMER,
+                padding0: 0,
+                w_param: id_event,
+                l_param: timer_proc.cast_signed(),
+                time,
+                pt,
+                padding1: 0,
+            });
+        }
+    }
+
+    fn next_timer_wait_for_tid(&self, tid: u32) -> Option<std::time::Duration> {
+        let now = std::time::Instant::now();
+        self.timers
+            .iter()
+            .filter(|t| t.owner_tid == tid)
+            .map(|t| t.next_fire.saturating_duration_since(now))
+            .min()
     }
 
     #[cfg(test)]
@@ -849,6 +901,7 @@ extern "win64" fn user32_destroy_window(hwnd: u64) -> i32 {
     guard.message_only_hwnds.retain(|&h| h != hwnd);
     guard.dc_windows.retain(|&(_, h)| h != hwnd);
     guard.hwnd_owner_tids.retain(|&(h, _)| h != hwnd);
+    guard.timers.retain(|t| t.hwnd != hwnd);
     linux_host::trace_named_call("user32.dll", "DestroyWindow", 1);
     1
 }
@@ -2424,6 +2477,7 @@ fn peek_message_inner(
     if should_pump_wayland {
         pump_wayland_into_state(&mut guard);
     }
+    guard.pump_expired_timers_for_tid(cur_tid);
     let found = guard
         .queue_for_tid_mut(cur_tid)
         .peek(hwnd, msg_min, msg_max, remove_flags)
@@ -2473,12 +2527,16 @@ extern "win64" fn user32_get_message_w(
             }
             return 1;
         }
-        let guard = state_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = state_lock().lock().unwrap_or_else(|e| e.into_inner());
+        guard.pump_expired_timers_for_tid(cur_tid);
         if guard.has_pending_msg_for_tid(cur_tid) {
             continue;
         }
-        let wait_ms = if guard.wayland.is_some() { 4 } else { 10 };
-        let _ = MSG_WAKE_CV.wait_timeout(guard, std::time::Duration::from_millis(wait_ms));
+        let base_wait = std::time::Duration::from_millis(if guard.wayland.is_some() { 4 } else { 10 });
+        let wait_dur = guard
+            .next_timer_wait_for_tid(cur_tid)
+            .map_or(base_wait, |t| t.min(base_wait));
+        let _ = MSG_WAKE_CV.wait_timeout(guard, wait_dur);
     }
 }
 extern "win64" fn user32_translate_message(_msg: *const MsgLayout) -> i32 {
@@ -2490,6 +2548,17 @@ extern "win64" fn user32_dispatch_message_w(msg_ptr: *const MsgLayout) -> i64 {
     }
     // SAFETY: `msg_ptr` readable 48 byte.
     let msg = unsafe { *msg_ptr };
+    if msg.message == WM_TIMER && msg.l_param != 0 {
+        let addr_u64 = msg.l_param.cast_unsigned();
+        if let Ok(addr) = usize::try_from(addr_u64) {
+            let ptr = core::ptr::with_exposed_provenance::<()>(addr);
+            // SAFETY: `msg.l_param` adalah `TIMERPROC` Win64 yang didaftarkan melalui `SetTimer`.
+            let timer_cb: extern "win64" fn(u64, u32, u64, u32) =
+                unsafe { core::mem::transmute(ptr) };
+            timer_cb(msg.hwnd, WM_TIMER, msg.w_param, msg.time);
+            return 0;
+        }
+    }
     let wnd_proc = {
         let guard = state_lock().lock().unwrap_or_else(|e| e.into_inner());
         guard
@@ -3355,15 +3424,80 @@ extern "win64" fn user32_get_class_info_w(
     0
 }
 
+extern "win64" fn user32_set_timer(
+    hwnd: u64,
+    n_id_event: u64,
+    u_elapse: u32,
+    lp_timer_func: u64,
+) -> u64 {
+    let cur_tid = linux_host::syscall::sys_gettid();
+    let elapse_ms = u_elapse.clamp(1, 0x7FFF_FFFF);
+    let next_fire = std::time::Instant::now() + std::time::Duration::from_millis(u64::from(elapse_ms));
+    let mut guard = state_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let owner_tid = if hwnd != 0 {
+        guard.owner_tid_for_hwnd(hwnd).unwrap_or(cur_tid)
+    } else {
+        cur_tid
+    };
+    let (id_event, ret_val) = if hwnd != 0 {
+        let ret = if n_id_event == 0 { 1 } else { n_id_event };
+        (n_id_event, ret)
+    } else if n_id_event != 0
+        && guard
+            .timers
+            .iter()
+            .any(|t| t.owner_tid == owner_tid && t.hwnd == 0 && t.id_event == n_id_event)
+    {
+        (n_id_event, n_id_event)
+    } else {
+        let alloc_id = guard.next_timer_id;
+        guard.next_timer_id = guard.next_timer_id.wrapping_add(1).max(1);
+        (alloc_id, alloc_id)
+    };
+    if let Some(existing) = guard
+        .timers
+        .iter_mut()
+        .find(|t| t.owner_tid == owner_tid && t.hwnd == hwnd && t.id_event == id_event)
+    {
+        existing.elapse_ms = elapse_ms;
+        existing.next_fire = next_fire;
+        existing.timer_proc = lp_timer_func;
+    } else {
+        guard.timers.push(Win32Timer {
+            owner_tid,
+            hwnd,
+            id_event,
+            elapse_ms,
+            next_fire,
+            timer_proc: lp_timer_func,
+        });
+    }
+    MSG_WAKE_CV.notify_all();
+    ret_val
+}
+
+extern "win64" fn user32_kill_timer(hwnd: u64, u_id_event: u64) -> i32 {
+    let cur_tid = linux_host::syscall::sys_gettid();
+    let mut guard = state_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let prev_len = guard.timers.len();
+    guard.timers.retain(|t| {
+        if hwnd != 0 {
+            !(t.hwnd == hwnd && t.id_event == u_id_event)
+        } else {
+            !(t.hwnd == 0 && t.owner_tid == cur_tid && t.id_event == u_id_event)
+        }
+    });
+    i32::from(guard.timers.len() != prev_len)
+}
+
 extern "win64" fn user32_get_queue_status(flags: u32) -> u32 {
     let cur_tid = linux_host::syscall::sys_gettid();
-    let has_msg = state_lock()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .has_pending_msg_for_tid(cur_tid);
+    let mut guard = state_lock().lock().unwrap_or_else(|e| e.into_inner());
+    guard.pump_expired_timers_for_tid(cur_tid);
+    let has_msg = guard.has_pending_msg_for_tid(cur_tid);
     if has_msg {
-        let qs_post_message = 0x0008u32;
-        let bits = qs_post_message & flags;
+        let qs_bits = 0x0008u32 | 0x0010u32; // QS_POSTMESSAGE | QS_TIMER
+        let bits = qs_bits & flags;
         (bits << 16) | bits
     } else {
         0
@@ -3378,40 +3512,73 @@ extern "win64" fn user32_load_cursor_w(_instance: u64, _cursor_name: u64) -> u64
     0x0001_0001
 }
 
+fn poll_wait_handles_nonblocking(count: u32, handles: *const u64) -> Option<u32> {
+    if count == 0 || handles.is_null() {
+        return None;
+    }
+    let n = usize::try_from(count).unwrap_or(0).min(64);
+    for idx in 0..n {
+        // SAFETY: Pemanggil Win32 menjamin `handles` readable minimal `count` entri `u64`.
+        let h = unsafe { handles.add(idx).read() };
+        if linux_host::win64_api::win64_wait_for_single_object(h, 0) == 0 {
+            return u32::try_from(idx).ok();
+        }
+    }
+    None
+}
+
 extern "win64" fn user32_msg_wait_for_multiple_objects_ex(
     count: u32,
-    _handles: *const u64,
+    handles: *const u64,
     milliseconds: u32,
     _wake_mask: u32,
     _flags: u32,
 ) -> u32 {
     let cur_tid = linux_host::syscall::sys_gettid();
+    if let Some(signaled_idx) = poll_wait_handles_nonblocking(count, handles) {
+        return signaled_idx;
+    }
     let mut guard = state_lock().lock().unwrap_or_else(|e| e.into_inner());
+    guard.pump_expired_timers_for_tid(cur_tid);
     if guard.has_pending_msg_for_tid(cur_tid) {
         return count; // WAIT_OBJECT_0 + count
     }
     if milliseconds > 0 {
-        let sleep_ms = if milliseconds == u32::MAX {
-            10
+        let total_ms = if milliseconds == u32::MAX {
+            10u64
         } else {
-            u64::from(milliseconds.min(10))
+            u64::from(milliseconds)
         };
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(sleep_ms);
-        while !guard.has_pending_msg_for_tid(cur_tid) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(total_ms);
+        loop {
+            if count > 0 {
+                drop(guard);
+                if let Some(signaled_idx) = poll_wait_handles_nonblocking(count, handles) {
+                    return signaled_idx;
+                }
+                guard = state_lock().lock().unwrap_or_else(|e| e.into_inner());
+            }
+            guard.pump_expired_timers_for_tid(cur_tid);
+            if guard.has_pending_msg_for_tid(cur_tid) {
+                return count;
+            }
             let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
                 break;
             };
             if rem.is_zero() {
                 break;
             }
-            let (g, res) = MSG_WAKE_CV
-                .wait_timeout(guard, rem)
+            let max_slice = std::time::Duration::from_millis(if count > 0 { 2 } else { 10 });
+            let wait_dur = guard
+                .next_timer_wait_for_tid(cur_tid)
+                .map_or(rem, |tr| rem.min(tr))
+                .min(max_slice);
+            let (g, _) = MSG_WAKE_CV
+                .wait_timeout(guard, wait_dur)
                 .unwrap_or_else(|e| e.into_inner());
             guard = g;
-            if res.timed_out() {
-                break;
-            }
         }
+        guard.pump_expired_timers_for_tid(cur_tid);
         if guard.has_pending_msg_for_tid(cur_tid) {
             return count;
         }
@@ -3511,8 +3678,10 @@ fn resolve_user32_wave3b(name: &str) -> Option<usize> {
         "SetProcessDPIAware" => (user32_set_process_dpi_aware as *const ()).addr(),
         "UnregisterClassA" => (user32_unregister_class_a as *const ()).addr(),
         "WindowFromDC" => (user32_window_from_dc as *const ()).addr(),
-        "AllowSetForegroundWindow" | "DestroyCursor" | "DestroyIcon" | "KillTimer"
-        | "SetWindowTextW" | "TrackMouseEvent" | "SetTimer" => {
+        "KillTimer" => (user32_kill_timer as *const ()).addr(),
+        "SetTimer" => (user32_set_timer as *const ()).addr(),
+        "AllowSetForegroundWindow" | "DestroyCursor" | "DestroyIcon"
+        | "SetWindowTextW" | "TrackMouseEvent" => {
             (user32_ret_one as *const ()).addr()
         }
         "SystemParametersInfoW" => (user32_system_parameters_info_w as *const ()).addr(),
@@ -5202,5 +5371,86 @@ mod tests {
         tx_a_done.send(()).expect("signal thread B");
         worker.join().expect("join thread B");
         let _ = user32_destroy_window(hwnd_a);
+    }
+
+    #[test]
+    fn user32_set_timer_delivers_wm_timer_and_kill_timer_stops_it() {
+        let handle = std::thread::spawn(|| {
+            const HWND_MESSAGE: u64 = 0xFFFF_FFFF_FFFF_FFFD;
+            const WM_TIMER_ID: u32 = 0x0113;
+
+            let class_name: Vec<u16> = "WaveCTimerMsgPumpClass\0".encode_utf16().collect();
+            let wc = WndClassExWLayout {
+                cb_size: 80,
+                style: 0,
+                wnd_proc: u64::try_from((user32_def_window_proc_w as *const ()).addr()).unwrap_or(0),
+                cls_extra: 0,
+                wnd_extra: 0,
+                instance: 0x1_4000_0000,
+                icon: 0,
+                cursor: 0,
+                background: 0,
+                menu_name: core::ptr::null(),
+                class_name: class_name.as_ptr(),
+                icon_sm: 0,
+            };
+            assert_ne!(user32_register_class_ex_w(&wc), 0);
+            let hwnd = user32_create_window_ex_w(
+                0,
+                class_name.as_ptr(),
+                class_name.as_ptr(),
+                0,
+                0,
+                0,
+                1,
+                1,
+                HWND_MESSAGE,
+                0,
+                0x1_4000_0000,
+                core::ptr::null_mut(),
+            );
+            assert_ne!(hwnd, 0);
+
+            let set_addr = resolve_user32_symbol(SymbolLookup::Name("SetTimer"))
+                .expect("SetTimer must resolve")
+                .as_u64();
+            let kill_addr = resolve_user32_symbol(SymbolLookup::Name("KillTimer"))
+                .expect("KillTimer must resolve")
+                .as_u64();
+            // SAFETY: `set_addr` dan `kill_addr` adalah pointer fungsi `extern "win64"` dari resolver user32.
+            let set_timer: extern "win64" fn(u64, u64, u32, u64) -> u64 = unsafe {
+                core::mem::transmute(core::ptr::with_exposed_provenance::<()>(
+                    usize::try_from(set_addr).unwrap_or(0),
+                ))
+            };
+            let kill_timer: extern "win64" fn(u64, u64) -> i32 = unsafe {
+                core::mem::transmute(core::ptr::with_exposed_provenance::<()>(
+                    usize::try_from(kill_addr).unwrap_or(0),
+                ))
+            };
+
+            assert_eq!(set_timer(hwnd, 42, 15, 0), 42);
+            // Tunggu lewat MsgWaitForMultipleObjectsEx sampai WM_TIMER terpicu.
+            let wait_rc =
+                user32_msg_wait_for_multiple_objects_ex(0, core::ptr::null(), 100, 0xFFFF, 0);
+            assert_eq!(
+                wait_rc, 0,
+                "MsgWaitForMultipleObjectsEx must wake with WAIT_OBJECT_0 when SetTimer expires"
+            );
+            let mut msg = MsgLayout::default();
+            assert_eq!(user32_peek_message_a(&mut msg, 0, 0, 0, 1), 1);
+            assert_eq!(msg.hwnd, hwnd);
+            assert_eq!(msg.message, WM_TIMER_ID);
+            assert_eq!(msg.w_param, 42);
+
+            // KillTimer menghentikan timer sehingga tidak ada WM_TIMER lagi.
+            assert_eq!(kill_timer(hwnd, 42), 1);
+            assert_eq!(kill_timer(hwnd, 42), 0);
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            let mut after_kill = MsgLayout::default();
+            assert_eq!(user32_peek_message_a(&mut after_kill, 0, 0, 0, 1), 0);
+            let _ = user32_destroy_window(hwnd);
+        });
+        handle.join().expect("timer test thread panicked");
     }
 }
