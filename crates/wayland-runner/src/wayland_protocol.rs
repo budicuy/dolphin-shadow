@@ -22,8 +22,8 @@ pub const WL_SEAT_GET_KEYBOARD: u32 = 1;
 pub const WL_POINTER_RELEASE: u32 = 1;
 /// Opcode `wl_keyboard.release` (since v3).
 pub const WL_KEYBOARD_RELEASE: u32 = 0;
-/// Versi maksimum `wl_seat`/`wl_pointer`/`wl_keyboard` yang di-bind agar listener cocok ABI v5.
-pub const WL_SEAT_MAX_VERSION: u32 = 5;
+/// Versi maksimum `wl_seat`/`wl_pointer`/`wl_keyboard` yang di-bind agar listener cocok ABI v8.
+pub const WL_SEAT_MAX_VERSION: u32 = 8;
 /// Bit kapabilitas `wl_seat`: pointer tersedia.
 pub const WL_SEAT_CAPABILITY_POINTER: u32 = 1;
 /// Bit kapabilitas `wl_seat`: keyboard tersedia.
@@ -114,8 +114,17 @@ pub const ZWP_REL_PTR_MGR_GET_RELATIVE_POINTER: u32 = 1;
 pub const ZWP_REL_PTR_DESTROY: u32 = 0;
 /// Opcode `zwp_pointer_constraints_v1.lock_pointer`.
 pub const ZWP_PTR_CONSTRAINTS_LOCK_POINTER: u32 = 1;
+/// Opcode `zwp_pointer_constraints_v1.confine_pointer`.
+pub const ZWP_PTR_CONSTRAINTS_CONFINE_POINTER: u32 = 2;
 /// Opcode `zwp_locked_pointer_v1.destroy`.
 pub const ZWP_LOCKED_PTR_DESTROY: u32 = 0;
+/// Opcode `zwp_locked_pointer_v1.set_cursor_position_hint`.
+pub const ZWP_LOCKED_PTR_SET_CURSOR_POSITION_HINT: u32 = 1;
+/// Opcode `zwp_confined_pointer_v1.destroy`.
+pub const ZWP_CONFINED_PTR_DESTROY: u32 = 0;
+/// Opcode `zwp_confined_pointer_v1.set_region`.
+#[cfg(test)]
+pub const ZWP_CONFINED_PTR_SET_REGION: u32 = 1;
 /// Lifetime `ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_PERSISTENT`.
 pub const ZWP_PTR_CONSTRAINTS_LIFETIME_PERSISTENT: u32 = 2;
 
@@ -247,7 +256,7 @@ pub struct WlSeatListener {
     pub name: unsafe extern "C" fn(*mut c_void, *mut c_void, *const c_char),
 }
 
-/// WlPointerListener - Callback event `wl_pointer` versi <= 5 (9 event = 72 byte).
+/// WlPointerListener - Callback event `wl_pointer` versi <= 8 (10 event = 80 byte).
 #[repr(C)]
 pub struct WlPointerListener {
     /// Event `[0] enter "uoff"`.
@@ -268,9 +277,11 @@ pub struct WlPointerListener {
     pub axis_stop: unsafe extern "C" fn(*mut c_void, *mut c_void, u32, u32),
     /// Event `[8] axis_discrete "5ui"`.
     pub axis_discrete: unsafe extern "C" fn(*mut c_void, *mut c_void, u32, i32),
+    /// Event `[9] axis_value120 "8ui"`.
+    pub axis_value120: unsafe extern "C" fn(*mut c_void, *mut c_void, u32, i32),
 }
 
-const _: () = assert!(core::mem::size_of::<WlPointerListener>() == 72);
+const _: () = assert!(core::mem::size_of::<WlPointerListener>() == 80);
 
 /// WlKeyboardListener - Callback event `wl_keyboard` versi <= 5 (6 event = 48 byte).
 #[repr(C)]
@@ -370,6 +381,17 @@ pub struct ZwpLockedPointerListener {
 }
 
 const _: () = assert!(core::mem::size_of::<ZwpLockedPointerListener>() == 16);
+
+/// ZwpConfinedPointerListener - Callback event `zwp_confined_pointer_v1` (2 event = 16 byte).
+#[repr(C)]
+pub struct ZwpConfinedPointerListener {
+    /// Event `[0] confined ""`.
+    pub confined: unsafe extern "C" fn(*mut c_void, *mut c_void),
+    /// Event `[1] unconfined ""`.
+    pub unconfined: unsafe extern "C" fn(*mut c_void, *mut c_void),
+}
+
+const _: () = assert!(core::mem::size_of::<ZwpConfinedPointerListener>() == 16);
 
 /// WpFractionalScaleListener - Callback event `wp_fractional_scale_v1` (1 event = 8 byte).
 #[repr(C)]
@@ -594,6 +616,8 @@ pub struct UnstablePointerInterfaces {
     pub pointer_constraints: *const WlInterface,
     /// Pointer `zwp_locked_pointer_v1_interface`.
     pub locked_pointer: *const WlInterface,
+    /// Pointer `zwp_confined_pointer_v1_interface`.
+    pub confined_pointer: *const WlInterface,
 }
 
 // SAFETY: Seluruh pointer merujuk alokasi `Box::leak` immutable di dalam `OnceLock`.
@@ -694,10 +718,32 @@ impl UnstablePointerInterfaces {
         let confined_ptr_iface = leak_interface(WlInterface {
             name: c"zwp_confined_pointer_v1".as_ptr(),
             version: 1,
-            method_count: 0,
-            methods: core::ptr::null(),
-            event_count: 0,
-            events: core::ptr::null(),
+            method_count: 2,
+            methods: leak_messages(vec![
+                WlMessage {
+                    name: c"destroy".as_ptr(),
+                    signature: c"".as_ptr(),
+                    types: null_types,
+                },
+                WlMessage {
+                    name: c"set_region".as_ptr(),
+                    signature: c"?o".as_ptr(),
+                    types: null_types,
+                },
+            ]),
+            event_count: 2,
+            events: leak_messages(vec![
+                WlMessage {
+                    name: c"confined".as_ptr(),
+                    signature: c"".as_ptr(),
+                    types: null_types,
+                },
+                WlMessage {
+                    name: c"unconfined".as_ptr(),
+                    signature: c"".as_ptr(),
+                    types: null_types,
+                },
+            ]),
         });
 
         let lock_types = leak_types(vec![
@@ -745,6 +791,7 @@ impl UnstablePointerInterfaces {
             relative_pointer: rel_ptr_iface,
             pointer_constraints: constraints_iface,
             locked_pointer: locked_ptr_iface,
+            confined_pointer: confined_ptr_iface,
         }
     }
 }
@@ -1070,12 +1117,13 @@ mod tests {
     }
 
     #[test]
-    fn wayland_protocol_seat_keyboard_pointer_listener_sizes_match_v5_abi() {
+    fn wayland_protocol_seat_keyboard_pointer_listener_sizes_match_v8_abi() {
         assert_eq!(core::mem::size_of::<WlSeatListener>(), 16);
-        assert_eq!(core::mem::size_of::<WlPointerListener>(), 72);
+        assert_eq!(core::mem::size_of::<WlPointerListener>(), 80);
         assert_eq!(core::mem::size_of::<WlKeyboardListener>(), 48);
-        assert_eq!(WL_SEAT_MAX_VERSION, 5);
-        assert_eq!(11u32.min(WL_SEAT_MAX_VERSION), 5);
+        assert_eq!(WL_SEAT_MAX_VERSION, 8);
+        assert_eq!(11u32.min(WL_SEAT_MAX_VERSION), 8);
+        assert_eq!(5u32.min(WL_SEAT_MAX_VERSION), 5);
         assert_eq!(3u32.min(WL_SEAT_MAX_VERSION), 3);
     }
 
@@ -1083,6 +1131,11 @@ mod tests {
     fn wayland_protocol_unstable_pointer_interfaces_match_xml_v1() {
         assert_eq!(core::mem::size_of::<ZwpRelativePointerListener>(), 8);
         assert_eq!(core::mem::size_of::<ZwpLockedPointerListener>(), 16);
+        assert_eq!(core::mem::size_of::<ZwpConfinedPointerListener>(), 16);
+        assert_eq!(ZWP_PTR_CONSTRAINTS_CONFINE_POINTER, 2);
+        assert_eq!(ZWP_LOCKED_PTR_SET_CURSOR_POSITION_HINT, 1);
+        assert_eq!(ZWP_CONFINED_PTR_DESTROY, 0);
+        assert_eq!(ZWP_CONFINED_PTR_SET_REGION, 1);
         let null_iface = core::ptr::null::<WlInterface>();
         let unstable = UnstablePointerInterfaces::build(null_iface, null_iface);
         // SAFETY: Pointer berasal dari `UnstablePointerInterfaces::build` yang hidup `'static`.
@@ -1101,10 +1154,21 @@ mod tests {
                 (*(*unstable.pointer_constraints).methods.add(1)).signature,
             );
             assert_eq!(lock_sig.to_bytes(), b"noo?ou");
+            let confine_sig = core::ffi::CStr::from_ptr(
+                (*(*unstable.pointer_constraints).methods.add(2)).signature,
+            );
+            assert_eq!(confine_sig.to_bytes(), b"noo?ou");
 
             assert_eq!((*unstable.locked_pointer).version, 1);
             assert_eq!((*unstable.locked_pointer).event_count, 2);
             assert_eq!((*unstable.locked_pointer).method_count, 3);
+            let hint_sig =
+                core::ffi::CStr::from_ptr((*(*unstable.locked_pointer).methods.add(1)).signature);
+            assert_eq!(hint_sig.to_bytes(), b"ff");
+
+            assert_eq!((*unstable.confined_pointer).version, 1);
+            assert_eq!((*unstable.confined_pointer).method_count, 2);
+            assert_eq!((*unstable.confined_pointer).event_count, 2);
         }
     }
 

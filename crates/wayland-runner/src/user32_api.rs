@@ -2554,18 +2554,11 @@ fn apply_wayland_event_to_state(state: &mut User32State, target_hwnd: u64, ev: W
             );
         }
         WaylandInputEvent::PointerAxis {
-            vertical_delta,
+            vertical_delta_120,
+            horizontal_delta_120: _,
             time_ms,
         } => {
-            let scaled = (-vertical_delta * 8.0).round() as i32;
-            let nonzero = if scaled == 0 && vertical_delta != 0.0 {
-                if vertical_delta > 0.0 { -1 } else { 1 }
-            } else {
-                scaled
-            };
-            let wheel_i16 = i16::try_from(nonzero.clamp(i32::from(i16::MIN), i32::from(i16::MAX)))
-                .unwrap_or(0);
-            let wheel_u16 = u16::from_ne_bytes(wheel_i16.to_ne_bytes());
+            let wheel_u16 = u16::from_ne_bytes(vertical_delta_120.to_ne_bytes());
             state.last_msg_time = time_ms;
             let wp = (u64::from(wheel_u16) << 16) | current_mouse_wparam(state);
             let pt = state.cursor_pos;
@@ -6449,7 +6442,8 @@ mod tests {
             &mut st,
             1,
             WaylandInputEvent::PointerAxis {
-                vertical_delta: 15.0,
+                vertical_delta_120: -120,
+                horizontal_delta_120: 0,
                 time_ms: 101,
             },
         );
@@ -6486,7 +6480,8 @@ mod tests {
                 &mut g,
                 1,
                 WaylandInputEvent::PointerAxis {
-                    vertical_delta: 15.0,
+                    vertical_delta_120: -120,
+                    horizontal_delta_120: 0,
                     time_ms: 101,
                 },
             );
