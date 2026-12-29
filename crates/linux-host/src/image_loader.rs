@@ -702,10 +702,25 @@ pub fn load_and_run_executable_with_options(
                 .map(|r| HandleEntry::NtSyncSemaphore(NtSyncObjectId(r))),
         };
         if let Some(ent) = entry {
-            let _ = runtime_lock
+            let inserted = runtime_lock
                 .lock()
                 .handles
                 .insert_at(Handle(spec.win32_handle), ent, true);
+            if !inserted {
+                match ent {
+                    HandleEntry::FileMapping(mid) => {
+                        crate::kernel32_wave3a::release_file_mapping(mid.0);
+                    }
+                    HandleEntry::NamedPipe(pid) => {
+                        crate::cef_os_wave5b::release_named_pipe(pid);
+                    }
+                    _ => {
+                        let _ = crate::syscall::sys_close(spec.fd);
+                    }
+                }
+            }
+        } else {
+            let _ = crate::syscall::sys_close(spec.fd);
         }
     }
 

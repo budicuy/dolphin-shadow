@@ -977,8 +977,7 @@ extern "win64" fn ws2_close_event(ev: u64) -> i32 {
         .lock()
         .retain(|b| b.event_handle != ev);
     with_active_runtime(|state| {
-        let (ok, _, _) = state.close_handle_inner(windows_runtime::nt_types::Handle(ev));
-        ok
+        state.close_handle_inner(windows_runtime::nt_types::Handle(ev)).ok
     })
     .unwrap_or(0)
 }

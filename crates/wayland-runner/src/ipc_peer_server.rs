@@ -35,6 +35,23 @@ pub struct PeerServerGuard {
     listener_ino: Option<u64>,
 }
 
+struct ExitPeerSocket {
+    proc_dir: Vec<u8>,
+    sock_file: Vec<u8>,
+    inode: u64,
+}
+
+static EXIT_PEER_SOCKET: std::sync::Mutex<Option<ExitPeerSocket>> = std::sync::Mutex::new(None);
+
+/// cleanup_peer_socket_on_exit - Menghapus socket kontrol peer `<pid>.sock` saat `ExitProcess`.
+pub fn cleanup_peer_socket_on_exit() {
+    if let Ok(mut guard) = EXIT_PEER_SOCKET.lock()
+        && let Some(entry) = guard.take()
+    {
+        let _ = unlink_if_inode_matches(&entry.proc_dir, &entry.sock_file, entry.inode);
+    }
+}
+
 impl PeerServerGuard {
     /// start - Membuka socket kontrol peer di `<ipc_root>/proc/<pid>.sock` dan memulai thread listener.
     pub fn start(ipc_root: &str, pid: u32) -> Result<Self, String> {
@@ -111,6 +128,16 @@ impl PeerServerGuard {
             let _ = sys_close(lfd);
         });
 
+        if let Some(ino) = listener_ino
+            && let Ok(mut guard) = EXIT_PEER_SOCKET.lock()
+        {
+            *guard = Some(ExitPeerSocket {
+                proc_dir: proc_dir_nul.clone(),
+                sock_file: sock_file_nul.clone(),
+                inode: ino,
+            });
+        }
+
         Ok(Self {
             stop_flag,
             stop_eventfd,
@@ -131,6 +158,15 @@ impl Drop for PeerServerGuard {
         }
         let _ = sys_close(self.stop_eventfd);
         if let Some(ino) = self.listener_ino {
+            if let Ok(mut guard) = EXIT_PEER_SOCKET.lock()
+                && guard.as_ref().is_some_and(|entry| {
+                    entry.inode == ino
+                        && entry.proc_dir == self.proc_dir_nul
+                        && entry.sock_file == self.sock_file_nul
+                })
+            {
+                *guard = None;
+            }
             let _ = unlink_if_inode_matches(&self.proc_dir_nul, &self.sock_file_nul, ino);
         }
     }

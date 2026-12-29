@@ -142,6 +142,8 @@ pub const SOCK_CLOEXEC: i32 = 0x8_0000;
 
 /// Flag `recv`: intip data tanpa mengonsumsi (`MSG_PEEK`).
 pub const MSG_PEEK: i32 = 0x02;
+/// Flag `recv`: buffer control message terpotong (`MSG_CTRUNC`).
+pub const MSG_CTRUNC: i32 = 0x08;
 /// Flag `recv`: kembalikan panjang datagram penuh meski buffer kecil (`MSG_TRUNC`).
 pub const MSG_TRUNC: i32 = 0x20;
 /// Flag `recv`/`send`: operasi non-blocking (`MSG_DONTWAIT`).

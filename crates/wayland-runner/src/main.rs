@@ -201,6 +201,7 @@ struct IpcTempDirGuard {
 static EXIT_IPC_TEMP_DIR: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
 fn cleanup_ipc_temp_dir_on_exit() {
+    ipc_peer_server::cleanup_peer_socket_on_exit();
     if let Ok(mut guard) = EXIT_IPC_TEMP_DIR.lock()
         && let Some(dir) = guard.take()
     {
@@ -441,18 +442,24 @@ fn run_cli() -> Result<i32, String> {
                 std::process::id(),
                 env_xdg.as_deref(),
             );
-            if should_cleanup_ipc {
-                if let Ok(mut guard) = EXIT_IPC_TEMP_DIR.lock() {
-                    *guard = Some(ipc_root.clone());
-                }
-                linux_host::ipc_namespace::set_exit_cleanup_hook(cleanup_ipc_temp_dir_on_exit);
+            if should_cleanup_ipc
+                && let Ok(mut guard) = EXIT_IPC_TEMP_DIR.lock()
+            {
+                *guard = Some(ipc_root.clone());
             }
+            linux_host::ipc_namespace::set_exit_cleanup_hook(cleanup_ipc_temp_dir_on_exit);
             let _ipc_cleanup_guard = IpcTempDirGuard {
                 path: should_cleanup_ipc.then(|| ipc_root.clone()),
             };
             let _ = linux_host::ipc_namespace::ensure_ipc_subdirs(ipc_root.as_bytes());
             let _peer_server_guard =
-                ipc_peer_server::PeerServerGuard::start(&ipc_root, std::process::id()).ok();
+                match ipc_peer_server::PeerServerGuard::start(&ipc_root, std::process::id()) {
+                    Ok(g) => Some(g),
+                    Err(err) => {
+                        eprintln!("[IPC] warning: peer DuplicateHandle server failed: {err}");
+                        None
+                    }
+                };
             posix_spawner::set_ipc_root(ipc_root.clone());
 
             let env_guest_cmdline = std::env::var("WIN64_GUEST_CMDLINE_UTF8")

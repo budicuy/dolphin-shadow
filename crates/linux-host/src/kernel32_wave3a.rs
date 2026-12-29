@@ -1690,7 +1690,7 @@ fn create_file_mapping_inner(
     }
 }
 
-extern "win64" fn k32_create_file_mapping_w(
+pub(crate) extern "win64" fn k32_create_file_mapping_w(
     file_handle: u64,
     sec: u64,
     _protect: u32,
@@ -2103,11 +2103,6 @@ pub(crate) extern "win64" fn k32_create_process_w(
     } else {
         None
     };
-    let inherited_specs = if inherit_handles != 0 {
-        collect_inheritable_specs(handle_list_opt.as_deref())
-    } else {
-        SmallVec::new()
-    };
     let target_wide = if !app_name.is_null() {
         read_wide_string(app_name)
     } else {
@@ -2116,6 +2111,11 @@ pub(crate) extern "win64" fn k32_create_process_w(
     let Some(target_bytes) = target_wide else {
         set_current_last_error(ERROR_FILE_NOT_FOUND);
         return 0;
+    };
+    let inherited_specs = if inherit_handles != 0 {
+        collect_inheritable_specs(handle_list_opt.as_deref())
+    } else {
+        SmallVec::new()
     };
     let cmd_bytes = read_wide_string(cmd_line.cast_const()).unwrap_or_else(|| target_bytes.clone());
     let target_str = core::str::from_utf8(&target_bytes).unwrap_or("");
@@ -2366,21 +2366,24 @@ extern "win64" fn k32_create_event_ex_w(
 }
 
 extern "win64" fn k32_create_semaphore_ex_w(
-    _sec: u64,
+    sec: u64,
     initial: i32,
     maximum: i32,
     _name: *const u16,
     _flags: u32,
     _access: u32,
 ) -> u64 {
+    let inheritable = crate::win64_api::security_attributes_inheritable(
+        core::ptr::with_exposed_provenance::<u8>(usize::try_from(sec).unwrap_or(0)),
+    );
     let init = u32::try_from(initial.max(0)).unwrap_or(0);
     let max_v = u32::try_from(maximum.max(1)).unwrap_or(1);
     with_active_runtime(|state| {
         let obj = state.ntsync.create_semaphore(init, max_v).ok()?;
-        match state
-            .handles
-            .insert(windows_runtime::handle_table::HandleEntry::NtSyncSemaphore(obj))
-        {
+        match state.handles.insert_with_inherit(
+            windows_runtime::handle_table::HandleEntry::NtSyncSemaphore(obj),
+            inheritable,
+        ) {
             Some(h) => Some(h.0),
             None => {
                 let _ = state.ntsync.close_object(obj);
@@ -2392,7 +2395,10 @@ extern "win64" fn k32_create_semaphore_ex_w(
     .unwrap_or(0)
 }
 
-extern "win64" fn k32_create_mutex_a(_sec: u64, initial_owner: i32, _name: *const u8) -> u64 {
+extern "win64" fn k32_create_mutex_a(sec: u64, initial_owner: i32, _name: *const u8) -> u64 {
+    let inheritable = crate::win64_api::security_attributes_inheritable(
+        core::ptr::with_exposed_provenance::<u8>(usize::try_from(sec).unwrap_or(0)),
+    );
     let owner = if initial_owner != 0 {
         Some(windows_runtime::nt_types::ThreadId(crate::syscall::sys_gettid()))
     } else {
@@ -2400,10 +2406,10 @@ extern "win64" fn k32_create_mutex_a(_sec: u64, initial_owner: i32, _name: *cons
     };
     with_active_runtime(|state| {
         let obj = state.ntsync.create_mutex(owner).ok()?;
-        match state
-            .handles
-            .insert(windows_runtime::handle_table::HandleEntry::NtSyncMutex(obj))
-        {
+        match state.handles.insert_with_inherit(
+            windows_runtime::handle_table::HandleEntry::NtSyncMutex(obj),
+            inheritable,
+        ) {
             Some(h) => Some(h.0),
             None => {
                 let _ = state.ntsync.close_object(obj);

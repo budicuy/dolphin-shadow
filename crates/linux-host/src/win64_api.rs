@@ -203,6 +203,24 @@ pub struct RuntimeState {
     pub(crate) allocator: MmapAllocator,
 }
 
+pub(crate) struct CloseOutcome {
+    pub(crate) ok: i32,
+    pub(crate) thread_ref: Option<NonNull<ThreadControlBlock>>,
+    pub(crate) pipe_ref: Option<windows_runtime::nt_types::NamedPipeId>,
+    pub(crate) job_ref: Option<windows_runtime::nt_types::JobObjectId>,
+}
+
+impl CloseOutcome {
+    const fn simple(ok: i32) -> Self {
+        Self {
+            ok,
+            thread_ref: None,
+            pipe_ref: None,
+            job_ref: None,
+        }
+    }
+}
+
 impl RuntimeState {
     /// new - Menyusun `RuntimeState` baru untuk satu sesi eksekusi PE32+.
     ///
@@ -367,73 +385,74 @@ impl RuntimeState {
         self.module_loader.detach_all_modules();
     }
 
-    pub(crate) fn close_handle_inner(
-        &mut self,
-        handle: Handle,
-    ) -> (
-        i32,
-        Option<NonNull<ThreadControlBlock>>,
-        Option<windows_runtime::nt_types::NamedPipeId>,
-    ) {
+    pub(crate) fn close_handle_inner(&mut self, handle: Handle) -> CloseOutcome {
         if HandleTable::is_pseudo_console_handle(handle).is_some() {
-            return (1, None, None);
+            return CloseOutcome::simple(1);
         }
         if crate::token_crypto_wave5c::is_token_handle(handle.0) {
-            return (
-                i32::from(crate::token_crypto_wave5c::close_token_handle(handle.0)),
-                None,
-                None,
-            );
+            return CloseOutcome::simple(i32::from(crate::token_crypto_wave5c::close_token_handle(
+                handle.0,
+            )));
         }
         let Some(entry) = self.handles.remove(handle) else {
-            return (0, None, None);
+            return CloseOutcome::simple(0);
         };
         match entry {
-            HandleEntry::ConsoleStream(_) => (1, None, None),
+            HandleEntry::ConsoleStream(_) | HandleEntry::RemoteProcess(_) => CloseOutcome::simple(1),
             HandleEntry::NtSyncEvent(id)
             | HandleEntry::NtSyncMutex(id)
             | HandleEntry::NtSyncSemaphore(id) => match self.ntsync.close_object(id) {
-                Ok(()) => (1, None, None),
-                Err(_) => (0, None, None),
+                Ok(()) => CloseOutcome::simple(1),
+                Err(_) => CloseOutcome::simple(0),
             },
             HandleEntry::Thread(thread_obj_id) => {
                 crate::thread_suspend::clear_cached_handle(handle.0);
-                let cb = self.thread_manager.get(thread_obj_id);
-                (1, cb, None)
+                CloseOutcome {
+                    ok: 1,
+                    thread_ref: self.thread_manager.get(thread_obj_id),
+                    pipe_ref: None,
+                    job_ref: None,
+                }
             }
             HandleEntry::File(raw_fd) => {
                 crate::iocp_threadpool_api::clear_iocp_assoc(handle.0);
                 match sys_close(FileDescriptor::from_raw(raw_fd.0)) {
-                    Ok(()) => (1, None, None),
-                    Err(_) => (0, None, None),
+                    Ok(()) => CloseOutcome::simple(1),
+                    Err(_) => CloseOutcome::simple(0),
                 }
             }
             HandleEntry::ChildProcess(proc_id) => {
                 self.process_manager.release_handle(proc_id, &mut self.ntsync);
-                (1, None, None)
+                CloseOutcome::simple(1)
             }
             HandleEntry::FindSearch(fid) => {
                 crate::kernel32_wave3a::release_find_or_snap_session(fid.0);
-                (1, None, None)
+                CloseOutcome::simple(1)
             }
             HandleEntry::FileMapping(mid) => {
                 crate::kernel32_wave3a::release_file_mapping(mid.0);
-                (1, None, None)
+                CloseOutcome::simple(1)
             }
             HandleEntry::VirtualDevice(dev_id) => {
                 self.device_namespace.close(dev_id);
-                (1, None, None)
+                CloseOutcome::simple(1)
             }
             HandleEntry::IoCompletionPort(iocp_id) => {
                 self.iocp_table.close_port(iocp_id, &mut self.ntsync);
-                (1, None, None)
+                CloseOutcome::simple(1)
             }
-            HandleEntry::NamedPipe(pipe_id) => (1, None, Some(pipe_id)),
-            HandleEntry::JobObject(job_id) => {
-                crate::job_object::release_job_object(job_id);
-                (1, None, None)
-            }
-            HandleEntry::RemoteProcess(_) => (1, None, None),
+            HandleEntry::NamedPipe(pipe_id) => CloseOutcome {
+                ok: 1,
+                thread_ref: None,
+                pipe_ref: Some(pipe_id),
+                job_ref: None,
+            },
+            HandleEntry::JobObject(job_id) => CloseOutcome {
+                ok: 1,
+                thread_ref: None,
+                pipe_ref: None,
+                job_ref: Some(job_id),
+            },
         }
     }
 }
@@ -2150,25 +2169,30 @@ pub(crate) extern "win64" fn win64_wait_for_single_object(handle: u64, timeout_m
 
 pub(crate) extern "win64" fn win64_close_handle(handle: u64) -> i32 {
     let outcome = with_runtime(|state| state.close_handle_inner(Handle(handle)));
-    let (ok, thread_ref, pipe_ref) = match outcome {
-        Some((res, cb, pid)) => {
-            if res == 1 {
+    let close_out = match outcome {
+        Some(out) => {
+            if out.ok == 1 {
                 set_current_last_error(Win32Error::ERROR_SUCCESS.0);
             } else {
                 set_current_last_error(Win32Error::ERROR_INVALID_HANDLE.0);
             }
-            (res, cb, pid)
+            out
         }
         None => {
             set_current_last_error(Win32Error::ERROR_INVALID_HANDLE.0);
-            (0, None, None)
+            CloseOutcome::simple(0)
         }
     };
-    if let Some(pipe_id) = pipe_ref {
+    let ok = close_out.ok;
+    if let Some(job_id) = close_out.job_ref {
+        // Lepas job (termasuk SIGTERM/poll/SIGKILL hingga 200 ms) di luar `FutexLock` runtime.
+        crate::job_object::release_job_object(job_id);
+    }
+    if let Some(pipe_id) = close_out.pipe_ref {
         // Lepas pipe & tunggu worker `async_accept_worker` di luar `FutexLock` runtime agar bebas deadlock.
         crate::cef_os_wave5b::release_named_pipe(pipe_id);
     }
-    if let Some(cb) = thread_ref {
+    if let Some(cb) = close_out.thread_ref {
         // Lepas referensi handle di luar `FutexLock` agar tidak deadlock bila ini referensi terakhir.
         // SAFETY: `HandleTable` memegang satu referensi `retain()` untuk entri ini.
         unsafe { ThreadControlBlock::release_raw(cb, true) };
@@ -3544,14 +3568,18 @@ fn duplicate_handle_inner(state: &mut RuntimeState, source: Handle) -> Option<Ha
             }
             HandleEntry::Thread(obj_id)
         }
+        HandleEntry::FileMapping(mid) => {
+            let (dup_fd, size) = crate::kernel32_wave3a::file_mapping_export_info(mid.0)?;
+            let new_mid = crate::kernel32_wave3a::register_inherited_file_mapping(dup_fd, size);
+            HandleEntry::FileMapping(windows_runtime::nt_types::FileMappingId(new_mid))
+        }
+        HandleEntry::RemoteProcess(pid) => HandleEntry::RemoteProcess(pid),
         HandleEntry::ChildProcess(_)
         | HandleEntry::FindSearch(_)
-        | HandleEntry::FileMapping(_)
         | HandleEntry::VirtualDevice(_)
         | HandleEntry::IoCompletionPort(_)
         | HandleEntry::NamedPipe(_)
-        | HandleEntry::JobObject(_)
-        | HandleEntry::RemoteProcess(_) => return None,
+        | HandleEntry::JobObject(_) => return None,
     };
     let inserted = state.handles.insert(duplicated)?;
     if let Some(tid) = duplicated_thread_tid {
@@ -3612,6 +3640,7 @@ fn resolve_process_target_pid(handle: u64) -> Option<Option<u32>> {
     }
     with_runtime(|state| match state.handles.get(Handle(handle)) {
         Some(HandleEntry::RemoteProcess(pid)) => Some(Some(pid.0)),
+        Some(HandleEntry::ChildProcess(cid)) => state.process_manager.pid_for(cid).map(Some),
         _ => None,
     })
     .flatten()
@@ -3646,28 +3675,51 @@ extern "win64" fn win64_duplicate_handle(
 
     let new_handle_opt: Option<u64> = match (src_kind, dst_kind) {
         (None, None) => {
-            let result = with_runtime(|state| {
-                let new_h = duplicate_handle_inner(state, Handle(source_handle))?;
-                let _ = state.handles.set_inheritable(new_h, inheritable);
-                let (close_ref, pipe_ref) = if close_source {
-                    let (_, cb, pid) = state.close_handle_inner(Handle(source_handle));
-                    (cb, pid)
-                } else {
-                    (None, None)
-                };
-                Some((new_h, close_ref, pipe_ref))
+            // Khusus `NamedPipe` (memerlukan lock `NAMED_PIPES` + `ntsync`), lakukan di luar `FutexLock` runtime.
+            let is_pipe = with_runtime(|state| match state.handles.get(Handle(source_handle)) {
+                Some(HandleEntry::NamedPipe(pid)) => Some(pid),
+                _ => None,
             })
             .flatten();
-            result.map(|(new_h, close_ref, pipe_ref)| {
-                if let Some(pipe_id) = pipe_ref {
-                    crate::cef_os_wave5b::release_named_pipe(pipe_id);
-                }
-                if let Some(cb) = close_ref {
-                    // SAFETY: Lepas referensi `DUPLICATE_CLOSE_SOURCE` di luar `FutexLock`.
-                    unsafe { ThreadControlBlock::release_raw(cb, true) };
-                }
-                new_h.0
-            })
+            if let Some(pipe_id) = is_pipe {
+                crate::cef_os_wave5b::named_pipe_export_info(pipe_id).and_then(|(dup_fd, is_msg)| {
+                    let h = crate::ipc_handle_passing::import_handle_fd(
+                        crate::ipc_handle_passing::InheritedHandleKind::NamedPipe,
+                        dup_fd,
+                        u64::from(is_msg),
+                        inheritable,
+                    );
+                    if h.is_some() && close_source {
+                        let _ = win64_close_handle(source_handle);
+                    }
+                    h
+                })
+            } else {
+                let result = with_runtime(|state| {
+                    let new_h = duplicate_handle_inner(state, Handle(source_handle))?;
+                    let _ = state.handles.set_inheritable(new_h, inheritable);
+                    let close_out = if close_source {
+                        state.close_handle_inner(Handle(source_handle))
+                    } else {
+                        CloseOutcome::simple(0)
+                    };
+                    Some((new_h, close_out))
+                })
+                .flatten();
+                result.map(|(new_h, close_out)| {
+                    if let Some(job_id) = close_out.job_ref {
+                        crate::job_object::release_job_object(job_id);
+                    }
+                    if let Some(pipe_id) = close_out.pipe_ref {
+                        crate::cef_os_wave5b::release_named_pipe(pipe_id);
+                    }
+                    if let Some(cb) = close_out.thread_ref {
+                        // SAFETY: Lepas referensi `DUPLICATE_CLOSE_SOURCE` di luar `FutexLock`.
+                        unsafe { ThreadControlBlock::release_raw(cb, true) };
+                    }
+                    new_h.0
+                })
+            }
         }
         (None, Some(dst_pid)) => {
             let exported = crate::ipc_handle_passing::export_handle_fd(source_handle);
@@ -3820,7 +3872,12 @@ pub(crate) extern "win64" fn win64_release_mutex(handle: u64) -> i32 {
     ok
 }
 
-fn create_semaphore_common(initial_count: i32, max_count: i32, api_name: &str) -> u64 {
+fn create_semaphore_common(
+    initial_count: i32,
+    max_count: i32,
+    inheritable: bool,
+    api_name: &str,
+) -> u64 {
     if initial_count < 0 || max_count <= 0 || initial_count > max_count {
         set_current_last_error(Win32Error::ERROR_INVALID_PARAMETER.0);
         trace_named_call("kernel32.dll", api_name, 0);
@@ -3836,7 +3893,7 @@ fn create_semaphore_common(initial_count: i32, max_count: i32, api_name: &str) -
         let object_id = state.ntsync.create_semaphore(init_u32, max_u32).ok()?;
         match state
             .handles
-            .insert(HandleEntry::NtSyncSemaphore(object_id))
+            .insert_with_inherit(HandleEntry::NtSyncSemaphore(object_id), inheritable)
         {
             Some(h) => Some(h),
             None => {
@@ -3858,21 +3915,23 @@ fn create_semaphore_common(initial_count: i32, max_count: i32, api_name: &str) -
 }
 
 extern "win64" fn win64_create_semaphore_a(
-    _attrs: *mut u8,
+    attrs: *mut u8,
     initial_count: i32,
     max_count: i32,
     _name: *const u8,
 ) -> u64 {
-    create_semaphore_common(initial_count, max_count, "CreateSemaphoreA")
+    let inheritable = security_attributes_inheritable(attrs.cast_const());
+    create_semaphore_common(initial_count, max_count, inheritable, "CreateSemaphoreA")
 }
 
 extern "win64" fn win64_create_semaphore_w(
-    _attrs: *mut u8,
+    attrs: *mut u8,
     initial_count: i32,
     max_count: i32,
     _name: *const u16,
 ) -> u64 {
-    create_semaphore_common(initial_count, max_count, "CreateSemaphoreW")
+    let inheritable = security_attributes_inheritable(attrs.cast_const());
+    create_semaphore_common(initial_count, max_count, inheritable, "CreateSemaphoreW")
 }
 
 pub(crate) extern "win64" fn win64_release_semaphore(
@@ -5377,7 +5436,7 @@ pub(crate) mod tests {
         let _serial = ACTIVE_RUNTIME_TEST_LOCK.lock();
         let mut state = make_test_state();
 
-        assert_eq!(state.close_handle_inner(Handle::STD_OUTPUT_HANDLE).0, 1);
+        assert_eq!(state.close_handle_inner(Handle::STD_OUTPUT_HANDLE).ok, 1);
 
         let object_id = match state
             .ntsync
@@ -5391,8 +5450,8 @@ pub(crate) mod tests {
             None => panic!("expected handle insert"),
         };
 
-        assert_eq!(state.close_handle_inner(handle).0, 1);
-        assert_eq!(state.close_handle_inner(handle).0, 0);
+        assert_eq!(state.close_handle_inner(handle).ok, 1);
+        assert_eq!(state.close_handle_inner(handle).ok, 0);
     }
 
     #[test]
@@ -5662,7 +5721,7 @@ pub(crate) mod tests {
             panic!("expected duplicated handle");
         };
         assert_ne!(h1, h2);
-        assert_eq!(state.close_handle_inner(h1).0, 1);
+        assert_eq!(state.close_handle_inner(h1).ok, 1);
         let Some(HandleEntry::NtSyncEvent(dup_id)) = state.handles.get(h2) else {
             panic!("expected dup event still live");
         };
@@ -5670,7 +5729,7 @@ pub(crate) mod tests {
             LinuxNtSyncDevice::wait_single_raw(state.ntsync.device_fd(), dup_id, 0),
             Ok(NtSyncWaitOutcome::Signaled)
         );
-        assert_eq!(state.close_handle_inner(h2).0, 1);
+        assert_eq!(state.close_handle_inner(h2).ok, 1);
     }
 
     #[test]
@@ -6467,5 +6526,59 @@ pub(crate) mod tests {
         if h_self != Handle::CURRENT_PROCESS.0 {
             let _ = win64_close_handle(h_self);
         }
+    }
+
+    #[test]
+    fn win64_duplicate_handle_supports_self_file_mapping_and_semaphore_inherit() {
+        let _serial = ACTIVE_RUNTIME_TEST_LOCK.lock();
+        let state = make_test_state_for_sibling();
+        let lock = crate::sync_primitives::FutexLock::new(state);
+        let _guard = ActiveRuntimeGuard::install(&lock);
+
+        #[repr(C)]
+        struct SecAttr {
+            len: u32,
+            pad: u32,
+            sd: u64,
+            inherit: i32,
+            pad2: i32,
+        }
+        let sa = SecAttr { len: 24, pad: 0, sd: 0, inherit: 1, pad2: 0 };
+        let h_sem = win64_create_semaphore_w(
+            core::ptr::from_ref(&sa).cast::<u8>().cast_mut(),
+            0,
+            1,
+            core::ptr::null(),
+        );
+        assert_ne!(h_sem, 0);
+        assert_eq!(with_runtime(|s| s.handles.is_inheritable(Handle(h_sem))).flatten(), Some(true));
+        let _ = win64_close_handle(h_sem);
+
+        let h_shm = crate::kernel32_wave3a::k32_create_file_mapping_w(
+            Handle::INVALID_HANDLE_VALUE.0,
+            0,
+            0x04,
+            0,
+            4096,
+            core::ptr::null(),
+        );
+        assert_ne!(h_shm, 0);
+        let mut h_dup = 0u64;
+        assert_eq!(
+            win64_duplicate_handle(
+                Handle::CURRENT_PROCESS.0,
+                h_shm,
+                Handle::CURRENT_PROCESS.0,
+                &mut h_dup,
+                0,
+                1,
+                0,
+            ),
+            1
+        );
+        assert_ne!(h_dup, 0);
+        assert_eq!(with_runtime(|s| s.handles.is_inheritable(Handle(h_dup))).flatten(), Some(true));
+        let _ = win64_close_handle(h_dup);
+        let _ = win64_close_handle(h_shm);
     }
 }

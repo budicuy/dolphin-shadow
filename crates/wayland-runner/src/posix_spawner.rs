@@ -120,6 +120,70 @@ fn split_cmd_tokens(cmd: &str) -> Vec<String> {
     out
 }
 
+struct DupFdGuard(Vec<linux_host::FileDescriptor>);
+
+impl Drop for DupFdGuard {
+    fn drop(&mut self) {
+        for fd in self.0.drain(..) {
+            let _ = linux_host::syscall::sys_close(fd);
+        }
+    }
+}
+
+struct PreparedInheritedFds {
+    ntsync_fd: i32,
+    remapped: smallvec::SmallVec<[linux_host::ipc_handle_passing::InheritedHandleSpec; 16]>,
+    parent_dups: Vec<linux_host::FileDescriptor>,
+}
+
+/// prepare_inherited_fd_dups - Menduplikasi fd NTSync dan handle terwarisi dengan `F_DUPFD_CLOEXEC >= 10`.
+///
+/// Seluruh descriptor hasil duplikasi tetap terbuka di induk sampai `Command::spawn()` selesai
+/// agar tidak dapat bertabrakan dengan pipe error internal `std::process::Command`.
+///
+/// # Parameters
+/// - `ntsync_fd`: Descriptor `/dev/ntsync` milik proses induk.
+/// - `specs`: Daftar handle terwarisi beserta fd sumber induk.
+///
+/// # Returns
+/// `PreparedInheritedFds` berisi fd NTSync terduplikasi, spec hasil remap, dan daftar fd induk sementara.
+///
+/// # Errors
+/// Mengembalikan `HostError::IoError` jika salah satu `fcntl(F_DUPFD_CLOEXEC)` gagal;
+/// seluruh fd sementara yang terlanjur dibuat otomatis ditutup lewat `DupFdGuard`.
+fn prepare_inherited_fd_dups(
+    ntsync_fd: linux_host::FileDescriptor,
+    specs: &[linux_host::ipc_handle_passing::InheritedHandleSpec],
+) -> Result<PreparedInheritedFds, HostError> {
+    use linux_host::FileDescriptor;
+    use linux_host::ipc_handle_passing::InheritedHandleSpec;
+    use linux_host::syscall::{F_DUPFD_CLOEXEC, sys_fcntl};
+
+    let mut dup_guard = DupFdGuard(Vec::with_capacity(specs.len() + 1));
+    let dup_ntsync = sys_fcntl(ntsync_fd, F_DUPFD_CLOEXEC, 10)
+        .map_err(|_| HostError::IoError("failed to duplicate ntsync fd"))?;
+    dup_guard.0.push(FileDescriptor::from_raw(dup_ntsync));
+
+    let mut remapped = smallvec::SmallVec::with_capacity(specs.len());
+    for spec in specs {
+        let dup_raw = sys_fcntl(spec.fd, F_DUPFD_CLOEXEC, 10)
+            .map_err(|_| HostError::IoError("failed to duplicate inherited handle fd"))?;
+        let dup_fd = FileDescriptor::from_raw(dup_raw);
+        dup_guard.0.push(dup_fd);
+        remapped.push(InheritedHandleSpec {
+            win32_handle: spec.win32_handle,
+            kind: spec.kind,
+            fd: dup_fd,
+            meta: spec.meta,
+        });
+    }
+    Ok(PreparedInheritedFds {
+        ntsync_fd: dup_ntsync,
+        remapped,
+        parent_dups: core::mem::take(&mut dup_guard.0),
+    })
+}
+
 impl ProcessSpawner for PosixProcessSpawner {
     fn owns_wait_reap(&self) -> bool {
         true
@@ -133,6 +197,7 @@ impl ProcessSpawner for PosixProcessSpawner {
         let exe_str = core::str::from_utf8(request.executable_host_path)
             .map_err(|_| HostError::IoError("invalid child executable UTF-8"))?;
         let is_pe_exe = exe_str.to_ascii_lowercase().ends_with(".exe");
+        let mut _dup_guard = DupFdGuard(Vec::new());
         let mut command = if is_pe_exe {
             let spec =
                 build_pe_child_launch_spec(request.executable_host_path, request.command_line_utf8)?;
@@ -144,30 +209,39 @@ impl ProcessSpawner for PosixProcessSpawner {
             if let Some(ipc_root) = &spec.ipc_root {
                 cmd.env("WIN64_IPC_ROOT", ipc_root);
             }
+            // Selalu bersihkan env warisan lama agar proses cucu dengan `bInheritHandles=FALSE`
+            // tidak pernah membaca nomor fd basi dari proses induk.
+            cmd.env_remove("WIN64_NTSYNC_DEVICE_FD");
+            cmd.env_remove("WIN64_INHERITED_HANDLES");
             if let Some(ntsync_fd) = request.ntsync_device_fd {
-                let (target_ntsync, remapped) = linux_host::ipc_handle_passing::plan_pre_exec_fd_remap(
-                    ntsync_fd,
-                    request.inherited_handles,
-                );
-                cmd.env("WIN64_NTSYNC_DEVICE_FD", target_ntsync.to_string());
+                let prepared = prepare_inherited_fd_dups(ntsync_fd, request.inherited_handles)?;
+                _dup_guard.0 = prepared.parent_dups;
+                let dup_ntsync = prepared.ntsync_fd;
+                let remapped = prepared.remapped;
+                cmd.env("WIN64_NTSYNC_DEVICE_FD", dup_ntsync.to_string());
                 if !remapped.is_empty() {
                     cmd.env(
                         "WIN64_INHERITED_HANDLES",
                         linux_host::ipc_handle_passing::serialize_inherited_handles(&remapped),
                     );
                 }
-                let mut pairs: Vec<(i32, i32)> = Vec::with_capacity(remapped.len() + 1);
-                pairs.push((ntsync_fd.as_raw(), target_ntsync));
-                for (src, dst) in request.inherited_handles.iter().zip(remapped.iter()) {
-                    pairs.push((src.fd.as_raw(), dst.fd.as_raw()));
+                let mut clear_cloexec_fds: Vec<i32> = Vec::with_capacity(remapped.len() + 1);
+                clear_cloexec_fds.push(dup_ntsync);
+                for item in &remapped {
+                    clear_cloexec_fds.push(item.fd.as_raw());
                 }
-                // SAFETY: `pre_exec` hanya menjalankan raw syscall `dup2` (async-signal-safe, nol alokasi).
+                // SAFETY: `pre_exec` hanya menjalankan raw `fcntl(fd, F_SETFD, 0)` pada fd yang
+                // sudah diduplikasi di induk sebelum `spawn()`, sehingga tidak mungkin bertabrakan
+                // dengan pipe error internal `std::process::Command`.
                 unsafe {
                     cmd.pre_exec(move || {
-                        for &(src, dst) in &pairs {
-                            let src_fd = linux_host::FileDescriptor::from_raw(src);
-                            let dst_fd = linux_host::FileDescriptor::from_raw(dst);
-                            if let Err(err) = linux_host::syscall::sys_dup2(src_fd, dst_fd) {
+                        for &fd_raw in &clear_cloexec_fds {
+                            let fd = linux_host::FileDescriptor::from_raw(fd_raw);
+                            if let Err(err) = linux_host::syscall::sys_fcntl(
+                                fd,
+                                linux_host::syscall::F_SETFD,
+                                0,
+                            ) {
                                 return Err(std::io::Error::from_raw_os_error(err.0));
                             }
                         }
@@ -609,5 +683,55 @@ mod tests {
 
         set_forwarded_runner_args(prev_flags);
         set_ipc_root(prev_root);
+    }
+
+    #[test]
+    fn posix_process_spawner_prepares_non_colliding_dup_fds() {
+        use linux_host::FileDescriptor;
+        use linux_host::ipc_handle_passing::{InheritedHandleKind, InheritedHandleSpec};
+        use linux_host::syscall::{
+            EFD_CLOEXEC, EFD_NONBLOCK, F_GETFD, FD_CLOEXEC, sys_eventfd2, sys_fcntl,
+        };
+
+        let ntsync_src = sys_eventfd2(0, EFD_NONBLOCK | EFD_CLOEXEC)
+            .unwrap_or_else(|err| panic!("eventfd ntsync failed: {err:?}"));
+        let handle_src = sys_eventfd2(0, EFD_NONBLOCK | EFD_CLOEXEC)
+            .unwrap_or_else(|err| panic!("eventfd handle failed: {err:?}"));
+        let _src_guard = DupFdGuard(vec![ntsync_src, handle_src]);
+
+        let specs = [InheritedHandleSpec {
+            win32_handle: 0x104,
+            kind: InheritedHandleKind::NtSyncEvent,
+            fd: handle_src,
+            meta: 0,
+        }];
+        let prepared = prepare_inherited_fd_dups(ntsync_src, &specs)
+            .unwrap_or_else(|err| panic!("prepare_inherited_fd_dups failed: {err:?}"));
+        let _dup_guard = DupFdGuard(prepared.parent_dups);
+        let dup_ntsync = prepared.ntsync_fd;
+        let remapped = prepared.remapped;
+
+        assert!(dup_ntsync >= 10);
+        assert_eq!(remapped.len(), 1);
+        let dup_handle = remapped[0].fd.as_raw();
+        assert!(dup_handle >= 10);
+        assert_ne!(dup_ntsync, dup_handle);
+        assert_ne!(dup_ntsync, ntsync_src.as_raw());
+        assert_ne!(dup_handle, handle_src.as_raw());
+        assert_eq!(remapped[0].win32_handle, 0x104);
+        assert_eq!(remapped[0].kind, InheritedHandleKind::NtSyncEvent);
+
+        // Seluruh dup tetap `FD_CLOEXEC` di induk sampai `pre_exec` child membersihkannya.
+        assert_eq!(
+            sys_fcntl(FileDescriptor::from_raw(dup_ntsync), F_GETFD, 0).map(|v| v & FD_CLOEXEC),
+            Ok(FD_CLOEXEC)
+        );
+        assert_eq!(
+            sys_fcntl(FileDescriptor::from_raw(dup_handle), F_GETFD, 0).map(|v| v & FD_CLOEXEC),
+            Ok(FD_CLOEXEC)
+        );
+        // Descriptor sumber asli di induk tetap hidup dan valid.
+        assert!(sys_fcntl(ntsync_src, F_GETFD, 0).is_ok());
+        assert!(sys_fcntl(handle_src, F_GETFD, 0).is_ok());
     }
 }
