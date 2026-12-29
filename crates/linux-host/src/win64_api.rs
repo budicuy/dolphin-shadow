@@ -515,9 +515,10 @@ impl Drop for RuntimeState {
                 | HandleEntry::RemoteProcess(_) => {}
             }
         }
-        // Batalkan timer & named pipe milik runtime ini lalu tunggu seluruh worker keluar.
+        // Batalkan timer, named pipe, & socket reactor milik runtime ini lalu tunggu seluruh worker keluar.
         crate::iocp_threadpool_api::cancel_all_timers();
         crate::cef_os_wave5b::cancel_named_pipes_for_device(self.ntsync.device_fd());
+        crate::ws2_32_api::shutdown_socket_reactors_for_device(self.ntsync.device_fd());
         self.thread_manager.reap_all();
         for (ptr, size) in self.propagated_tls_blocks.drain(..) {
             if let Ok(layout) = Layout::from_size_align(size, 16) {

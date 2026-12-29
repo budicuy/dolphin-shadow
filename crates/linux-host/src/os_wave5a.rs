@@ -615,16 +615,12 @@ pub fn resolve_shlwapi_wave5a_symbol(name: &str) -> Option<VirtualAddress> {
     Some(VirtualAddress::new(u64::try_from(addr).ok()?))
 }
 
-define_traced_stub!(ws2_stub_get_overlapped, "ws2_32.dll", "WSAGetOverlappedResult", StubReturnKind::Zero);
-define_traced_stub!(ws2_stub_recv_from, "ws2_32.dll", "WSARecvFrom", StubReturnKind::Win32Error(ERROR_CALL_NOT_IMPLEMENTED));
-define_traced_stub!(ws2_stub_send_to, "ws2_32.dll", "WSASendTo", StubReturnKind::Win32Error(ERROR_CALL_NOT_IMPLEMENTED));
-
 /// resolve_ws2_32_wave5a_symbol - Resolver 3 simbol tambahan `ws2_32.dll` Wave 5A.
 pub fn resolve_ws2_32_wave5a_symbol(name: &str) -> Option<VirtualAddress> {
     let addr = match name {
-        "WSAGetOverlappedResult" => (ws2_stub_get_overlapped as *const ()).addr(),
-        "WSARecvFrom" => (ws2_stub_recv_from as *const ()).addr(),
-        "WSASendTo" => (ws2_stub_send_to as *const ()).addr(),
+        "WSAGetOverlappedResult" => (crate::ws2_32_api::ws2_get_overlapped_result as *const ()).addr(),
+        "WSARecvFrom" => (crate::ws2_32_api::ws2_wsa_recv_from as *const ()).addr(),
+        "WSASendTo" => (crate::ws2_32_api::ws2_wsa_send_to as *const ()).addr(),
         _ => return None,
     };
     Some(VirtualAddress::new(u64::try_from(addr).ok()?))

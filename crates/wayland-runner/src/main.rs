@@ -107,7 +107,6 @@ fn parse_run_args(args: &[String]) -> Result<ParsedRunArgs, String> {
             forwarded_flags.push(arg.clone());
         } else if arg == "--block-first-net-req" {
             block_first_net = true;
-            forwarded_flags.push(arg.clone());
         } else if arg == "--stub-wintrust" {
             stub_wintrust = true;
             forwarded_flags.push(arg.clone());
@@ -337,7 +336,6 @@ fn run_cli() -> Result<i32, String> {
             }
             if !block_first_net && std::env::var("BLOCK_FIRST_REQ").as_deref() == Ok("1") {
                 block_first_net = true;
-                forwarded_flags.push("--block-first-net-req".to_string());
             }
             if !stub_wintrust && std::env::var("STUB_WINTRUST").as_deref() == Ok("1") {
                 stub_wintrust = true;
@@ -648,5 +646,28 @@ mod tests {
             out,
             "\"D:\\App\\app.exe\" \"--zfb-channel=\\\"a b\\\"\" \"C:\\dir with space\\\\\""
         );
+    }
+
+    #[test]
+    fn parse_run_args_does_not_forward_block_first_net_req_to_children() {
+        let args = vec![
+            "run".to_string(),
+            "--prefix=/tmp/pfx".to_string(),
+            "--block-first-net-req".to_string(),
+            "--stub-wintrust".to_string(),
+            "--".to_string(),
+            "app.exe".to_string(),
+        ];
+        let parsed = match parse_run_args(&args) {
+            Ok(p) => p,
+            Err(err) => panic!("parse_run_args failed: {err}"),
+        };
+        assert!(parsed.block_first_net);
+        assert!(
+            !parsed.forwarded_flags.iter().any(|f| f == "--block-first-net-req"),
+            "child processes must not inherit --block-first-net-req: {:?}",
+            parsed.forwarded_flags
+        );
+        assert!(parsed.forwarded_flags.iter().any(|f| f == "--stub-wintrust"));
     }
 }
