@@ -2348,10 +2348,30 @@ extern "win64" fn k32_get_exit_code_process(handle: u64, code_out: *mut u32) -> 
         Some(windows_runtime::handle_table::HandleEntry::ChildProcess(id)) => {
             state.process_manager.get_exit_code(id)
         }
-        Some(windows_runtime::handle_table::HandleEntry::RemoteProcess(pid))
-            if pid.0 == crate::syscall::sys_getpid() =>
-        {
-            Some(crate::process_manager::STILL_ACTIVE_EXIT_CODE)
+        Some(windows_runtime::handle_table::HandleEntry::RemoteProcess(pid)) => {
+            let self_pid = crate::syscall::sys_getpid();
+            if pid.0 == self_pid
+                || (pid.0 == crate::process_manager::SYNTHETIC_PARENT_PID
+                    && state
+                        .process_manager
+                        .compat_options()
+                        .parent_process_str()
+                        .is_some())
+            {
+                Some(crate::process_manager::STILL_ACTIVE_EXIT_CODE)
+            } else if let Ok(raw_pid) = i32::try_from(pid.0)
+                && raw_pid > 0
+            {
+                match crate::syscall::sys_kill(raw_pid, 0) {
+                    Ok(()) | Err(crate::syscall::Errno::EPERM) => {
+                        Some(crate::process_manager::STILL_ACTIVE_EXIT_CODE)
+                    }
+                    Err(crate::syscall::Errno::ESRCH) => Some(0),
+                    Err(_) => None,
+                }
+            } else {
+                None
+            }
         }
         _ => None,
     })
@@ -4637,6 +4657,66 @@ mod tests {
         assert_ne!(h_remote, Handle::CURRENT_PROCESS.0);
         assert_eq!(k32_get_process_id(h_remote), remote_pid);
         assert_eq!(crate::win64_api::win64_close_handle(h_remote), 1);
+    }
+
+    #[test]
+    fn k32_get_exit_code_process_reports_still_active_for_synthetic_parent_and_live_remote_pid() {
+        let _serial = crate::win64_api::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
+        let mut thread_ctx = match crate::thread_context::ThreadContext::allocate(
+            0x1_4000_0000,
+            0x7FFF_1000,
+            0x7FFF_0000,
+        ) {
+            Ok(c) => c,
+            Err(err) => panic!("ThreadContext failed: {err:?}"),
+        };
+        let self_ptr = core::ptr::from_mut(&mut thread_ctx);
+        thread_ctx.set_host_context_ptr(self_ptr);
+        assert_eq!(thread_ctx.install_gs(), Ok(()));
+
+        let mut state = crate::win64_api::tests::make_test_state_for_sibling();
+        let mut parent_name = smallvec::SmallVec::<[u8; 64]>::new();
+        parent_name.extend_from_slice(b"steam.exe");
+        state.process_manager = crate::process_manager::ProcessManager::new(
+            windows_runtime::CompatOptions {
+                parent_process_name: Some(parent_name),
+                ..windows_runtime::CompatOptions::default()
+            },
+        );
+        let lock = crate::FutexLock::new(state);
+        let _guard = crate::win64_api::ActiveRuntimeGuard::install(&lock);
+
+        // Happy path 1: synthetic parent PID wajib melaporkan STILL_ACTIVE (259) agar watchdog anak tidak langsung keluar.
+        let h_parent = k32_open_process(0x1000, 0, crate::process_manager::SYNTHETIC_PARENT_PID);
+        assert_ne!(h_parent, 0);
+        let mut code = 0u32;
+        assert_eq!(
+            k32_get_exit_code_process(h_parent, &mut code),
+            1,
+            "GetExitCodeProcess on synthetic parent must succeed"
+        );
+        assert_eq!(code, crate::process_manager::STILL_ACTIVE_EXIT_CODE);
+        assert_eq!(crate::win64_api::win64_close_handle(h_parent), 1);
+
+        // Happy path 2: PID sistem hidup (PID 1 / init) -> sys_kill(1, 0) Ok/EPERM -> STILL_ACTIVE.
+        let h_init = k32_open_process(0x1000, 0, 1);
+        assert_ne!(h_init, 0);
+        code = 0;
+        assert_eq!(k32_get_exit_code_process(h_init, &mut code), 1);
+        assert_eq!(code, crate::process_manager::STILL_ACTIVE_EXIT_CODE);
+        assert_eq!(crate::win64_api::win64_close_handle(h_init), 1);
+
+        // Boundary path: PID yang sudah tidak ada (ESRCH) -> berhasil dengan exit code 0 (bukan STILL_ACTIVE).
+        let h_dead = k32_open_process(0x1000, 0, u32::try_from(i32::MAX).unwrap_or(0x7FFF_FFFF));
+        assert_ne!(h_dead, 0);
+        code = crate::process_manager::STILL_ACTIVE_EXIT_CODE;
+        assert_eq!(k32_get_exit_code_process(h_dead, &mut code), 1);
+        assert_eq!(code, 0);
+        assert_eq!(crate::win64_api::win64_close_handle(h_dead), 1);
+
+        // Error path: pointer null dan handle tidak valid gagal.
+        assert_eq!(k32_get_exit_code_process(u64::MAX, core::ptr::null_mut()), 0);
+        assert_eq!(k32_get_exit_code_process(0xDEAD_BEEF, &mut code), 0);
     }
 
     #[test]
