@@ -3,11 +3,13 @@
 
 mod ffi;
 mod gdi32_api;
+mod gdi32_wave5b;
 mod net_crypto_hooks;
 mod ole_com_api;
 mod pipewire_audio;
 mod posix_spawner;
 mod user32_api;
+mod user32_wave5b;
 mod vulkan_bridge;
 mod vulkan_thunks;
 mod wayland_client;
@@ -63,7 +65,7 @@ fn run_cli() -> Result<i32, String> {
             inspect_executable_with_registry(
                 &bytes,
                 FileDescriptor::STANDARD_OUTPUT,
-                &SymbolRegistry::wave_five_a(),
+                &SymbolRegistry::wave_five_b(),
             )
             .map_err(|err| format!("inspect failed: {err:?}"))?;
             Ok(0)

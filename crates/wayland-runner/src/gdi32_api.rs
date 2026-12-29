@@ -233,7 +233,7 @@ pub fn resolve_gdi32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> 
         "StretchDIBits" => Some((gdi_stub_stretch_dibits as *const ()).addr()),
         "SwapBuffers" => Some((gdi32_swap_buffers as *const ()).addr()),
         "TextOutA" => Some((gdi_stub_text_out_a as *const ()).addr()),
-        _ => None,
+        _ => crate::gdi32_wave5b::resolve_gdi32_wave5b_symbol(name),
     };
     if let Some(raw) = wave3b {
         return Some(VirtualAddress::new(u64::try_from(raw).ok()?));

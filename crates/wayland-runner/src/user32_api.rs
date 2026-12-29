@@ -552,11 +552,14 @@ extern "win64" fn user32_enum_display_monitors(
     1
 }
 
-extern "win64" fn user32_enum_display_settings_w(
+pub(crate) extern "win64" fn user32_enum_display_settings_w(
     _device_name: *const u16,
-    _mode_num: u32,
+    mode_num: u32,
     dev_mode_out: *mut DevModeWLayout,
 ) -> i32 {
+    if mode_num != 0 && mode_num != u32::MAX && mode_num != u32::MAX - 1 {
+        return 0;
+    }
     if dev_mode_out.is_null() {
         linux_host::trace_named_call("user32.dll", "EnumDisplaySettingsW", 0);
         return 0;
@@ -2012,7 +2015,7 @@ extern "win64" fn user32_msg_wait_for_multiple_objects_ex(
     0x0000_0102 // WAIT_TIMEOUT
 }
 
-extern "win64" fn user32_post_message_w(
+pub(crate) extern "win64" fn user32_post_message_w(
     hwnd: u64,
     msg: u32,
     w_param: u64,
@@ -2167,7 +2170,7 @@ fn resolve_user32_wave3b(name: &str) -> Option<usize> {
         "UpdateWindow" => (user32_update_window as *const ()).addr(),
         "ValidateRect" => (user32_validate_rect as *const ()).addr(),
         "wsprintfW" => (user32_wsprintf_w as *const ()).addr(),
-        _ => return None,
+        _ => return crate::user32_wave5b::resolve_user32_wave5b_symbol(name),
     };
     Some(raw)
 }

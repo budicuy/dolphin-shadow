@@ -945,7 +945,21 @@ pub fn resolve_ole32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> 
     Some(VirtualAddress::new(u64::try_from(addr).ok()?))
 }
 
-/// resolve_oleaut32_symbol - Resolver builtin `oleaut32.dll` (9 ordinal standar Win64).
+linux_host::define_traced_stub!(oa_stub_10, "oleaut32.dll", "#10", linux_host::traced_stub::StubReturnKind::Hresult(E_NOTIMPL));
+linux_host::define_traced_stub!(oa_stub_16, "oleaut32.dll", "#16", linux_host::traced_stub::StubReturnKind::Hresult(E_NOTIMPL));
+linux_host::define_traced_stub!(oa_stub_17, "oleaut32.dll", "#17", linux_host::traced_stub::StubReturnKind::Hresult(E_NOTIMPL));
+linux_host::define_traced_stub!(oa_stub_19, "oleaut32.dll", "#19", linux_host::traced_stub::StubReturnKind::Hresult(E_NOTIMPL));
+linux_host::define_traced_stub!(oa_stub_20, "oleaut32.dll", "#20", linux_host::traced_stub::StubReturnKind::Hresult(E_NOTIMPL));
+linux_host::define_traced_stub!(oa_stub_26, "oleaut32.dll", "#26", linux_host::traced_stub::StubReturnKind::Hresult(E_NOTIMPL));
+linux_host::define_traced_stub!(oa_stub_77, "oleaut32.dll", "#77", linux_host::traced_stub::StubReturnKind::Hresult(E_NOTIMPL));
+linux_host::define_traced_stub!(oa_stub_161, "oleaut32.dll", "#161", linux_host::traced_stub::StubReturnKind::Hresult(E_NOTIMPL));
+linux_host::define_traced_stub!(oa_stub_162, "oleaut32.dll", "#162", linux_host::traced_stub::StubReturnKind::Hresult(E_NOTIMPL));
+linux_host::define_traced_stub!(oa_stub_185, "oleaut32.dll", "#185", linux_host::traced_stub::StubReturnKind::Hresult(E_NOTIMPL));
+linux_host::define_traced_stub!(oa_stub_277, "oleaut32.dll", "#277", linux_host::traced_stub::StubReturnKind::Zero);
+linux_host::define_traced_stub!(oa_stub_314, "oleaut32.dll", "#314", linux_host::traced_stub::StubReturnKind::Hresult(E_NOTIMPL));
+linux_host::define_traced_stub!(oa_stub_411, "oleaut32.dll", "#411", linux_host::traced_stub::StubReturnKind::Hresult(E_NOTIMPL));
+
+/// resolve_oleaut32_symbol - Resolver builtin `oleaut32.dll` (22 ordinal standar Win64).
 pub fn resolve_oleaut32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> {
     let SymbolLookup::Ordinal(ord) = lookup else {
         return None;
@@ -957,9 +971,22 @@ pub fn resolve_oleaut32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddres
         7 => (oa_sys_string_len as *const ()).addr(),
         8 => (oa_variant_init as *const ()).addr(),
         9 => (oa_variant_clear as *const ()).addr(),
+        10 => (oa_stub_10 as *const ()).addr(),
         12 => (oa_variant_change_type as *const ()).addr(),
+        16 => (oa_stub_16 as *const ()).addr(),
+        17 => (oa_stub_17 as *const ()).addr(),
+        19 => (oa_stub_19 as *const ()).addr(),
+        20 => (oa_stub_20 as *const ()).addr(),
         23 => (oa_safearray_access_data as *const ()).addr(),
         24 => (oa_safearray_unaccess_data as *const ()).addr(),
+        26 => (oa_stub_26 as *const ()).addr(),
+        77 => (oa_stub_77 as *const ()).addr(),
+        161 => (oa_stub_161 as *const ()).addr(),
+        162 => (oa_stub_162 as *const ()).addr(),
+        185 => (oa_stub_185 as *const ()).addr(),
+        277 => (oa_stub_277 as *const ()).addr(),
+        314 => (oa_stub_314 as *const ()).addr(),
+        411 => (oa_stub_411 as *const ()).addr(),
         _ => return None,
     };
     Some(VirtualAddress::new(u64::try_from(addr).ok()?))
@@ -1140,5 +1167,24 @@ mod tests {
         let mut cookie = 0u64;
         assert_eq!(ole_co_register_init_spy(core::ptr::null(), &mut cookie), S_OK);
         assert_eq!(ole_co_revoke_init_spy(cookie), S_OK);
+    }
+
+    #[test]
+    fn oleaut32_wave5b_resolves_all_22_ordinals_without_collision() {
+        let reg = windows_runtime::symbol_registry::SymbolRegistry::wave_five_b();
+        let mut seen = Vec::new();
+        let mut count = 0usize;
+        for entry in reg.ordinal_entries() {
+            if entry.library == "oleaut32.dll" {
+                let Some(va) = resolve_oleaut32_symbol(SymbolLookup::Ordinal(entry.ordinal)) else {
+                    panic!("missing oleaut32.dll!#{}", entry.ordinal);
+                };
+                assert_ne!(va.as_u64(), 0);
+                assert!(!seen.contains(&entry.ordinal));
+                seen.push(entry.ordinal);
+                count += 1;
+            }
+        }
+        assert_eq!(count, 22);
     }
 }
