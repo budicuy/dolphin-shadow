@@ -788,8 +788,7 @@ mod tests {
         )
         .ok()
         .and_then(|tmp| {
-            let ok = crate::ipc_namespace::connect_unix_socket_in_dir(&proc_dir, &sock_file, tmp).ok()?;
-            let _ = ok;
+            crate::ipc_namespace::connect_unix_socket_in_dir(&proc_dir, &sock_file, tmp).ok()?;
             let c = crate::syscall::sys_getsockopt_peercred(tmp).ok().map(|u| u.uid);
             let _ = crate::syscall::sys_close(tmp);
             c

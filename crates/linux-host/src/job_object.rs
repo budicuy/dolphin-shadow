@@ -229,8 +229,10 @@ pub(crate) extern "win64" fn k32_query_information_job_object(
     };
     match info_class {
         JOB_OBJECT_BASIC_LIMIT_INFO_CLASS if info_len >= 64 => {
-            let mut out = JobObjectBasicLimitInfoLayout::default();
-            out.limit_flags = flags;
+            let out = JobObjectBasicLimitInfoLayout {
+                limit_flags: flags,
+                ..JobObjectBasicLimitInfoLayout::default()
+            };
             // SAFETY: `info_ptr` non-null dan writable minimal 64 byte.
             unsafe {
                 info_ptr

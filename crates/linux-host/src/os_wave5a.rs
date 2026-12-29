@@ -342,7 +342,7 @@ extern "win64" fn k32_update_proc_thread_attribute(
         return 0;
     }
     if attribute == PROC_THREAD_ATTRIBUTE_HANDLE_LIST {
-        if value.is_null() || (size % 8) != 0 {
+        if value.is_null() || !size.is_multiple_of(8) {
             set_last_error_code(ERROR_INVALID_PARAMETER);
             return 0;
         }
@@ -392,7 +392,7 @@ pub(crate) fn read_handle_list_from_attr_list(
     if header.magic != PROC_ATTR_MAGIC
         || header.handle_list_ptr == 0
         || header.handle_list_bytes == 0
-        || (header.handle_list_bytes % 8) != 0
+        || !header.handle_list_bytes.is_multiple_of(8)
     {
         return None;
     }
