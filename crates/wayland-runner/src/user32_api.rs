@@ -2076,21 +2076,8 @@ pub(crate) fn copy_keyboard_state(out_buf: &mut [u8; 256]) {
 fn sync_global_key_bitmap(state: &User32State) {
     for (idx, &byte) in state.kbd_bytes.iter().enumerate() {
         if let Ok(vk) = u8::try_from(idx) {
-            let down = (byte & 0x80) != 0;
-            if GLOBAL_KEY_BITMAP.is_down(vk) != down {
-                GLOBAL_KEY_BITMAP.set_vk(vk, down);
-            }
+            GLOBAL_KEY_BITMAP.sync_byte(vk, byte);
         }
-    }
-    if (state.kbd_bytes[0x14] & 0x01) != ((GLOBAL_KEY_BITMAP.get_key_state(0x14) as u16 & 1) as u8)
-    {
-        GLOBAL_KEY_BITMAP.set_vk(0x14, true);
-        GLOBAL_KEY_BITMAP.set_vk(0x14, false);
-    }
-    if (state.kbd_bytes[0x90] & 0x01) != ((GLOBAL_KEY_BITMAP.get_key_state(0x90) as u16 & 1) as u8)
-    {
-        GLOBAL_KEY_BITMAP.set_vk(0x90, true);
-        GLOBAL_KEY_BITMAP.set_vk(0x90, false);
     }
 }
 
@@ -2293,13 +2280,19 @@ fn current_mouse_wparam(state: &User32State) -> u64 {
 }
 
 fn push_raw_packet(state: &mut User32State, target_hwnd: u64, pkt: RawInputPacket, time_ms: u32) {
-    let focused = state.focus_hwnd == 0 || state.focus_hwnd == target_hwnd;
+    let reg_target = state.hub.target_hwnd_for_packet(&pkt);
+    let dest_hwnd = if reg_target != 0 {
+        reg_target
+    } else {
+        target_hwnd
+    };
+    let focused = state.focus_hwnd == 0 || state.focus_hwnd == dest_hwnd;
     if let Some((hraw, wp)) = state.hub.push_raw_packet(pkt, focused) {
         let pt = state.cursor_pos;
         state.push_msg_for_hwnd(
-            target_hwnd,
+            dest_hwnd,
             MsgLayout {
-                hwnd: target_hwnd,
+                hwnd: dest_hwnd,
                 message: WM_INPUT,
                 padding0: 0,
                 w_param: wp,
@@ -2812,10 +2805,12 @@ fn apply_wayland_event_to_state(state: &mut User32State, target_hwnd: u64, ev: W
             }
             let caps_toggle = state.kbd_bytes[0x14] & 0x01;
             let num_toggle = state.kbd_bytes[0x90] & 0x01;
+            let scroll_toggle = state.kbd_bytes[0x91] & 0x01;
             state.key_state = KeyStateTable::new();
             state.kbd_bytes = [0u8; 256];
             state.kbd_bytes[0x14] = caps_toggle;
             state.kbd_bytes[0x90] = num_toggle;
+            state.kbd_bytes[0x91] = scroll_toggle;
             state.modifiers = ModifierFlags {
                 caps_lock: caps_toggle != 0,
                 num_lock: num_toggle != 0,
@@ -3587,31 +3582,55 @@ extern "win64" fn user32_get_clip_cursor(rect_out: *mut RectLayout) -> i32 {
     1
 }
 
-extern "win64" fn user32_drag_detect(_hwnd: u64, pt: PointLayout) -> i32 {
-    let mut down = GLOBAL_KEY_BITMAP.is_down(0x01);
-    if !down {
-        let guard = state_lock().lock().unwrap_or_else(|e| e.into_inner());
-        down = (guard.kbd_bytes[0x01] & 0x80) != 0;
+#[derive(Clone, Copy, Debug)]
+struct DragPollState {
+    button_down: bool,
+    cursor_pos: PointLayout,
+    cancelled: bool,
+}
+
+fn drag_detect_loop(pt: PointLayout, mut poll: impl FnMut() -> DragPollState) -> i32 {
+    loop {
+        let st = poll();
+        if !st.button_down || st.cancelled {
+            return 0;
+        }
+        let dx = st.cursor_pos.x.saturating_sub(pt.x).unsigned_abs();
+        let dy = st.cursor_pos.y.saturating_sub(pt.y).unsigned_abs();
+        if dx >= 4 || dy >= 4 {
+            return 1;
+        }
     }
-    if !down {
+}
+
+extern "win64" fn user32_drag_detect(_hwnd: u64, pt: PointLayout) -> i32 {
+    let (initial_down, start_focus) = {
+        let guard = state_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let down = GLOBAL_KEY_BITMAP.is_down(0x01) || (guard.kbd_bytes[0x01] & 0x80) != 0;
+        (down, guard.focus_hwnd)
+    };
+    if !initial_down {
         return 0;
     }
-    for _ in 0..20 {
-        {
-            let mut guard = state_lock().lock().unwrap_or_else(|e| e.into_inner());
-            pump_wayland_into_state(&mut guard);
-            if (guard.kbd_bytes[0x01] & 0x80) == 0 {
-                return 0;
-            }
-            let dx = guard.cursor_pos.x.saturating_sub(pt.x).unsigned_abs();
-            let dy = guard.cursor_pos.y.saturating_sub(pt.y).unsigned_abs();
-            if dx >= 4 || dy >= 4 {
-                return 1;
-            }
+    let mut first = true;
+    drag_detect_loop(pt, || {
+        if !first {
+            std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    0
+        first = false;
+        let mut guard = state_lock().lock().unwrap_or_else(|e| e.into_inner());
+        pump_wayland_into_state(&mut guard);
+        let focus_changed = start_focus != 0 && guard.focus_hwnd != start_focus;
+        let disconnected = guard
+            .wayland
+            .as_ref()
+            .is_some_and(WaylandConnection::is_disconnected);
+        DragPollState {
+            button_down: (guard.kbd_bytes[0x01] & 0x80) != 0,
+            cursor_pos: guard.cursor_pos,
+            cancelled: focus_changed || disconnected,
+        }
+    })
 }
 
 extern "win64" fn user32_swap_mouse_button(swap: i32) -> i32 {
@@ -4810,6 +4829,7 @@ mod tests {
             let mut g = state_lock().lock().unwrap_or_else(|e| e.into_inner());
             g.hub.raw_input_store.push_back((
                 1,
+                0,
                 RawInputPacket::Mouse(RawMousePacket {
                     dx: 12,
                     dy: -7,
@@ -6506,7 +6526,7 @@ mod tests {
                 time_ms: 11,
             },
         );
-        let ev = st.hub.raw_input_store.back().map(|(_, p)| match *p {
+        let ev = st.hub.raw_input_store.back().map(|(_, _, p)| match *p {
             RawInputPacket::Mouse(m) => (m.dx, m.dy),
             _ => (0, 0),
         });
@@ -6697,7 +6717,7 @@ mod tests {
             .raw_input_store
             .iter()
             .rev()
-            .find_map(|&(h, p)| if h == last_raw_handle { Some(p) } else { None });
+            .find_map(|&(h, _, p)| if h == last_raw_handle { Some(p) } else { None });
         let Some(drag_pkt) = drag_pkt else {
             panic!("HRAWINPUT untuk drag tidak tersimpan di raw_input_store");
         };
@@ -6732,7 +6752,7 @@ mod tests {
         let hraw_drag = 0x7777_0001u64;
         {
             let mut g = state_lock().lock().unwrap_or_else(|e| e.into_inner());
-            g.hub.raw_input_store.push_back((hraw_drag, drag_pkt));
+            g.hub.raw_input_store.push_back((hraw_drag, 0, drag_pkt));
         }
 
         // Dua pembacaan berurutan GetRawInputData pada hRawInput yang sama (seperti 2 WndProc Unity) harus sama-sama sukses.
@@ -6863,7 +6883,7 @@ mod tests {
             }
         }
         assert!(saw_hwheel_msg);
-        let saw_ri_hwheel = st.hub.raw_input_store.iter().any(|(_, pkt)| match *pkt {
+        let saw_ri_hwheel = st.hub.raw_input_store.iter().any(|(_, _, pkt)| match *pkt {
             RawInputPacket::Mouse(m) => m.button_flags == RI_MOUSE_HWHEEL && m.button_data == 120,
             _ => false,
         });
@@ -6872,5 +6892,160 @@ mod tests {
         assert!(resolve_user32_symbol(SymbolLookup::Name("SwapMouseButton")).is_some());
         assert_eq!(user32_swap_mouse_button(1), 0);
         assert_eq!(user32_swap_mouse_button(0), 1);
+    }
+
+    #[test]
+    fn user32_sync_global_key_bitmap_preserves_held_caps_num_and_scroll_toggle() {
+        let mut st = User32State::new_empty();
+        // Simulasikan VK_CAPITAL (0x14) sedang ditahan dengan toggle=1, VK_NUMLOCK (0x90)
+        // toggle=1, dan VK_SCROLL (0x91) toggle=1 saat GLOBAL_KEY_BITMAP berbeda.
+        st.kbd_bytes[0x14] = 0x81;
+        st.kbd_bytes[0x90] = 0x81;
+        st.kbd_bytes[0x91] = 0x01;
+        GLOBAL_KEY_BITMAP.set_vk(0x14, true); // down=1, toggle=1 -> paksa mismatch dengan melepas/ubah
+        let mut snap = [0u8; 256];
+        GLOBAL_KEY_BITMAP.copy_to_256(&mut snap);
+        // Set Caps di state ke 0x80 (down=1, toggle=0) agar berbeda dari bitmap (toggle=1).
+        st.kbd_bytes[0x14] = 0x80;
+        sync_global_key_bitmap(&st);
+        let mut after = [0u8; 256];
+        GLOBAL_KEY_BITMAP.copy_to_256(&mut after);
+        assert_eq!(after[0x14], 0x80, "VK_CAPITAL yang ditahan tidak boleh lepas/korup");
+        assert_eq!(after[0x90], 0x81, "VK_NUMLOCK yang ditahan harus sinkron 0x81");
+        assert_eq!(after[0x91], 0x01, "VK_SCROLL toggle bit harus ikut disinkronkan");
+
+        apply_wayland_event_to_state(&mut st, 1, WaylandInputEvent::FocusLost);
+        assert_eq!(
+            st.kbd_bytes[0x91] & 0x01,
+            0x01,
+            "FocusLost harus mempertahankan bit toggle VK_SCROLL (0x91)"
+        );
+        GLOBAL_KEY_BITMAP.clear_non_locks();
+    }
+
+    #[test]
+    fn user32_drag_detect_waits_past_200ms_until_threshold_crossed() {
+        {
+            let mut g = state_lock().lock().unwrap_or_else(|e| e.into_inner());
+            g.cursor_pos = PointLayout { x: 100, y: 100 };
+            g.kbd_bytes[0x01] = 0x80;
+            g.focus_hwnd = 0x2001;
+            GLOBAL_KEY_BITMAP.set_vk(0x01, true);
+        }
+        let mover = std::thread::spawn(|| {
+            std::thread::sleep(std::time::Duration::from_millis(260));
+            let mut g = state_lock().lock().unwrap_or_else(|e| e.into_inner());
+            g.cursor_pos = PointLayout { x: 112, y: 100 };
+        });
+        let detected = user32_drag_detect(0x2001, PointLayout { x: 100, y: 100 });
+        let _ = mover.join();
+        {
+            let mut g = state_lock().lock().unwrap_or_else(|e| e.into_inner());
+            g.kbd_bytes[0x01] = 0;
+            g.focus_hwnd = 0;
+            GLOBAL_KEY_BITMAP.set_vk(0x01, false);
+        }
+        assert_eq!(
+            detected, 1,
+            "DragDetect wajib menunggu hingga drag >=4px atau tombol dilepas walau >200ms"
+        );
+    }
+
+    #[test]
+    fn user32_raw_input_inputsink_routes_to_target_hwnd_with_rim_inputsink() {
+        use crate::input_hub::{RID_HEADER, RIM_INPUTSINK};
+        use windows_runtime::RawInputRegFlags;
+
+        let mut st = User32State::new_empty();
+        st.focus_hwnd = 0x1001;
+        let bg_hwnd = 0x2002u64;
+        let devs = [RawInputDeviceLayout {
+            us_usage_page: 1,
+            us_usage: 2,
+            dw_flags: RawInputRegFlags::RIDEV_INPUTSINK,
+            hwnd_target: bg_hwnd,
+        }];
+        assert_eq!(st.hub.register_raw_devices(&devs), 1);
+        apply_wayland_event_to_state(
+            &mut st,
+            0x1001,
+            WaylandInputEvent::PointerButton {
+                button: 0x110,
+                pressed: true,
+                time_ms: 99,
+            },
+        );
+        let mut wm_input = None;
+        while let Some(m) = st.msg_queue.peek(0, 0, 0, 1) {
+            if m.message == WM_INPUT {
+                wm_input = Some(m);
+            }
+        }
+        let Some(msg) = wm_input else {
+            panic!("WM_INPUT RIDEV_INPUTSINK tidak dikirim");
+        };
+        assert_eq!(msg.hwnd, bg_hwnd, "WM_INPUT harus diarahkan ke hwnd_target");
+        assert_eq!(msg.w_param, RIM_INPUTSINK, "wParam harus RIM_INPUTSINK (1)");
+
+        let hraw = u64::from_ne_bytes(msg.l_param.to_ne_bytes());
+        let mut hdr = RawInputHeaderLayout::default();
+        let mut sz = 24u32;
+        assert_eq!(
+            st.hub.read_raw_input_data(
+                hraw,
+                RID_HEADER,
+                core::ptr::from_mut(&mut hdr).cast::<u8>(),
+                &mut sz,
+            ),
+            24
+        );
+        assert_eq!(hdr.w_param, RIM_INPUTSINK);
+
+        let mut raw = RawInputMouseLayout::default();
+        let mut raw_sz = 48u32;
+        assert_eq!(
+            st.hub.read_raw_input_data(
+                hraw,
+                RID_INPUT,
+                core::ptr::from_mut(&mut raw).cast::<u8>(),
+                &mut raw_sz,
+            ),
+            48
+        );
+        assert_eq!(raw.header.w_param, RIM_INPUTSINK);
+    }
+
+    #[test]
+    fn user32_drag_detect_loop_handles_release_cancel_and_delayed_drag() {
+        let start = PointLayout { x: 50, y: 50 };
+        let mut ticks = 0u32;
+        let rc_drag = drag_detect_loop(start, || {
+            ticks = ticks.saturating_add(1);
+            DragPollState {
+                button_down: true,
+                cursor_pos: if ticks >= 50 {
+                    PointLayout { x: 54, y: 50 }
+                } else {
+                    start
+                },
+                cancelled: false,
+            }
+        });
+        assert_eq!(rc_drag, 1);
+        assert_eq!(ticks, 50);
+
+        let rc_release = drag_detect_loop(start, || DragPollState {
+            button_down: false,
+            cursor_pos: start,
+            cancelled: false,
+        });
+        assert_eq!(rc_release, 0);
+
+        let rc_cancel = drag_detect_loop(start, || DragPollState {
+            button_down: true,
+            cursor_pos: start,
+            cancelled: true,
+        });
+        assert_eq!(rc_cancel, 0);
     }
 }

@@ -190,18 +190,25 @@ impl MessageQueue {
     }
 
     /// push_or_coalesce_mousemove - Menggabungkan `WM_MOUSEMOVE` di ekor bila `(hwnd, w_param)` identik
-    /// tanpa pernah melompati batas pesan non-motion (seperti `WM_*BUTTONDOWN`/`WM_*BUTTONUP`).
+    /// sambil melompati hanya `WM_INPUT` yang terselip, tanpa pernah melompati batas pesan
+    /// tombol, roda, atau keyboard.
     pub fn push_or_coalesce_mousemove(&mut self, msg: MsgLayout) {
-        if msg.message == WM_MOUSEMOVE
-            && let Some(last) = self.items.last_mut()
-            && last.message == WM_MOUSEMOVE
-            && last.hwnd == msg.hwnd
-            && last.w_param == msg.w_param
-        {
-            last.l_param = msg.l_param;
-            last.time = msg.time;
-            last.pt = msg.pt;
-            return;
+        if msg.message == WM_MOUSEMOVE {
+            for item in self.items.iter_mut().rev() {
+                if item.message == WM_INPUT {
+                    continue;
+                }
+                if item.message == WM_MOUSEMOVE
+                    && item.hwnd == msg.hwnd
+                    && item.w_param == msg.w_param
+                {
+                    item.l_param = msg.l_param;
+                    item.time = msg.time;
+                    item.pt = msg.pt;
+                    return;
+                }
+                break;
+            }
         }
         self.items.push(msg);
     }
@@ -1043,5 +1050,49 @@ mod tests {
         assert_eq!(q.peek(0, 0, 0, PM_REMOVE).map(|m| m.pt.x), Some(20));
         assert_eq!(q.peek(0, 0, 0, PM_REMOVE).map(|m| m.message), Some(WM_LBUTTONUP));
         assert_eq!(q.peek(0, 0, 0, PM_REMOVE).map(|m| m.pt.x), Some(30));
+    }
+
+    #[test]
+    fn message_queue_coalesces_mousemove_across_interleaved_wm_input_only() {
+        let mut q = MessageQueue::new();
+        let mk = |message: u32, w_param: u64, x: i32, time: u32| MsgLayout {
+            hwnd: 7,
+            message,
+            w_param,
+            l_param: i64::from(x),
+            time,
+            pt: PointLayout { x, y: 5 },
+            padding0: 0,
+            padding1: 0,
+        };
+        q.push_or_coalesce_mousemove(mk(WM_MOUSEMOVE, 1, 10, 1));
+        q.push(mk(WM_INPUT, 0, 100, 2));
+        q.push_or_coalesce_mousemove(mk(WM_MOUSEMOVE, 1, 20, 3));
+        q.push(mk(WM_INPUT, 0, 200, 4));
+        q.push_or_coalesce_mousemove(mk(WM_MOUSEMOVE, 1, 30, 5));
+        q.push(mk(WM_LBUTTONUP, 0, 30, 6));
+        q.push_or_coalesce_mousemove(mk(WM_MOUSEMOVE, 1, 40, 7));
+
+        assert_eq!(q.len(), 5);
+        assert_eq!(
+            q.peek(0, 0, 0, PM_REMOVE).map(|m| (m.message, m.pt.x)),
+            Some((WM_MOUSEMOVE, 30))
+        );
+        assert_eq!(
+            q.peek(0, 0, 0, PM_REMOVE).map(|m| (m.message, m.pt.x)),
+            Some((WM_INPUT, 100))
+        );
+        assert_eq!(
+            q.peek(0, 0, 0, PM_REMOVE).map(|m| (m.message, m.pt.x)),
+            Some((WM_INPUT, 200))
+        );
+        assert_eq!(
+            q.peek(0, 0, 0, PM_REMOVE).map(|m| (m.message, m.pt.x)),
+            Some((WM_LBUTTONUP, 30))
+        );
+        assert_eq!(
+            q.peek(0, 0, 0, PM_REMOVE).map(|m| (m.message, m.pt.x)),
+            Some((WM_MOUSEMOVE, 40))
+        );
     }
 }

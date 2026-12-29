@@ -284,6 +284,7 @@ impl AtomicKeyBitmap {
     }
 
     /// set_vk - Memperbarui bit tekan (0x80) dan bit toggle (0x01) untuk lock keys (`VK_CAPITAL`/`VK_NUMLOCK`/`VK_SCROLL`).
+    #[cfg(test)]
     pub fn set_vk(&self, vk: u8, pressed: bool) {
         let slot = &self.bytes[usize::from(vk)];
         let is_lock = matches!(vk, 0x14 | 0x90 | 0x91);
@@ -300,6 +301,15 @@ impl AtomicKeyBitmap {
             next &= !0x80;
         }
         slot.store(next, Ordering::Release);
+    }
+
+    /// sync_byte - Menyinkronkan satu byte status tombol (`0x80` tekan, `0x01` toggle) dalam satu store atomik.
+    ///
+    /// # Parameters
+    /// - `vk`: Virtual key (`0..=255`).
+    /// - `byte`: Snapshot byte status tombol target.
+    pub fn sync_byte(&self, vk: u8, byte: u8) {
+        self.bytes[usize::from(vk)].store(byte, Ordering::Release);
     }
 
     /// is_down - `true` jika tombol `vk` sedang ditekan.
@@ -358,15 +368,21 @@ pub struct InputHub {
     pub rel_acc: FractionalAccumulator,
     /// Flag registrasi RawInput mouse (`usage_page=1, usage=2`).
     pub mouse_reg: RawInputRegFlags,
+    /// `hwndTarget` aktif untuk registrasi RawInput mouse (`0` = fokus aktif).
+    pub mouse_target_hwnd: u64,
     /// Flag registrasi RawInput keyboard (`usage_page=1, usage=6`).
     pub kbd_reg: RawInputRegFlags,
+    /// `hwndTarget` aktif untuk registrasi RawInput keyboard (`0` = fokus aktif).
+    pub kbd_target_hwnd: u64,
     /// Flag registrasi RawInput gamepad/joystick HID (`usage_page=1, usage=4|5`).
     pub hid_reg: RawInputRegFlags,
-    /// Store non-destruktif `(hraw, packet)` untuk pembacaan ulang `GetRawInputData`.
-    pub raw_input_store: VecDeque<(u64, RawInputPacket)>,
+    /// `hwndTarget` aktif untuk registrasi RawInput HID (`0` = fokus aktif).
+    pub hid_target_hwnd: u64,
+    /// Store non-destruktif `(hraw, w_param, packet)` untuk pembacaan ulang `GetRawInputData`.
+    pub raw_input_store: VecDeque<(u64, u64, RawInputPacket)>,
     next_raw_input_handle: u64,
-    /// Antrean FIFO untuk `GetRawInputBuffer` berstride variabel 8-byte aligned.
-    pub raw_buffer_queue: VecDeque<RawInputPacket>,
+    /// Antrean FIFO `(w_param, packet)` untuk `GetRawInputBuffer` berstride variabel 8-byte aligned.
+    pub raw_buffer_queue: VecDeque<(u64, RawInputPacket)>,
     /// Status `SwapMouseButton` (tukar tombol kiri/kanan).
     pub swap_mouse_buttons: bool,
 }
@@ -378,8 +394,11 @@ impl InputHub {
             pointer_fsm: PointerModeMachine::new(),
             rel_acc: FractionalAccumulator::new(),
             mouse_reg: RawInputRegFlags::default(),
+            mouse_target_hwnd: 0,
             kbd_reg: RawInputRegFlags::default(),
+            kbd_target_hwnd: 0,
             hid_reg: RawInputRegFlags::default(),
+            hid_target_hwnd: 0,
             raw_input_store: VecDeque::with_capacity(256),
             next_raw_input_handle: 1,
             raw_buffer_queue: VecDeque::with_capacity(64),
@@ -396,7 +415,20 @@ impl InputHub {
         }
     }
 
-    /// register_raw_devices - Memproses array `RAWINPUTDEVICE` dan memperbarui flag per jenis perangkat.
+    /// target_hwnd_for_packet - Mengembalikan `hwndTarget` terdaftar untuk jenis paket ini (`0` bila mengikuti fokus).
+    ///
+    /// # Parameters
+    /// - `pkt`: Paket RawInput yang akan dirutekan.
+    pub fn target_hwnd_for_packet(&self, pkt: &RawInputPacket) -> u64 {
+        match pkt {
+            RawInputPacket::Mouse(_) => self.mouse_target_hwnd,
+            RawInputPacket::Keyboard(_) => self.kbd_target_hwnd,
+            #[cfg(test)]
+            RawInputPacket::Hid(_) => self.hid_target_hwnd,
+        }
+    }
+
+    /// register_raw_devices - Memproses array `RAWINPUTDEVICE` dan memperbarui flag serta `hwndTarget` per jenis perangkat.
     pub fn register_raw_devices(&mut self, devices: &[RawInputDeviceLayout]) -> i32 {
         if devices.is_empty() {
             return 0;
@@ -405,10 +437,24 @@ impl InputHub {
             if dev.us_usage_page != 1 {
                 continue;
             }
+            let next_target = if (dev.dw_flags & RawInputRegFlags::RIDEV_REMOVE) != 0 {
+                0
+            } else {
+                dev.hwnd_target
+            };
             match dev.us_usage {
-                2 => self.mouse_reg.apply_flags(dev.dw_flags),
-                6 => self.kbd_reg.apply_flags(dev.dw_flags),
-                4 | 5 => self.hid_reg.apply_flags(dev.dw_flags),
+                2 => {
+                    self.mouse_reg.apply_flags(dev.dw_flags);
+                    self.mouse_target_hwnd = next_target;
+                }
+                6 => {
+                    self.kbd_reg.apply_flags(dev.dw_flags);
+                    self.kbd_target_hwnd = next_target;
+                }
+                4 | 5 => {
+                    self.hid_reg.apply_flags(dev.dw_flags);
+                    self.hid_target_hwnd = next_target;
+                }
                 _ => {}
             }
         }
@@ -425,18 +471,18 @@ impl InputHub {
         if !focused && !reg.wants_inputsink() {
             return None;
         }
+        let wp = if focused { RIM_INPUT } else { RIM_INPUTSINK };
         let hraw = self.next_raw_input_handle;
         let next = hraw.wrapping_add(1);
         self.next_raw_input_handle = if next == 0 { 1 } else { next };
         if self.raw_input_store.len() >= MAX_RAW_INPUT_STORE {
             let _ = self.raw_input_store.pop_front();
         }
-        self.raw_input_store.push_back((hraw, pkt));
+        self.raw_input_store.push_back((hraw, wp, pkt));
         if self.raw_buffer_queue.len() >= MAX_RAW_BUFFER_QUEUE {
             let _ = self.raw_buffer_queue.pop_front();
         }
-        self.raw_buffer_queue.push_back(pkt);
-        let wp = if focused { RIM_INPUT } else { RIM_INPUTSINK };
+        self.raw_buffer_queue.push_back((wp, pkt));
         Some((hraw, wp))
     }
 
@@ -456,12 +502,13 @@ impl InputHub {
             .raw_input_store
             .iter()
             .rev()
-            .find_map(|&(h, pkt)| if h == hraw { Some(pkt) } else { None });
+            .find_map(|&(h, wp, pkt)| if h == hraw { Some((wp, pkt)) } else { None });
         let hdr_size = u32::try_from(core::mem::size_of::<RawInputHeaderLayout>()).unwrap_or(24);
         if command == RID_HEADER {
-            let total_sz = found.map_or(48u32, |p| p.byte_size());
-            let dw_type = found.map_or(RIM_TYPEMOUSE, |p| p.dw_type());
-            let h_dev = found.map_or(RAW_DEVICE_MOUSE_HANDLE, |p| p.h_device());
+            let (wp, total_sz, dw_type, h_dev) = found.map_or(
+                (0u64, 48u32, RIM_TYPEMOUSE, RAW_DEVICE_MOUSE_HANDLE),
+                |(w, p)| (w, p.byte_size(), p.dw_type(), p.h_device()),
+            );
             if data.is_null() {
                 // SAFETY: `size` non-null dan writable 4 byte.
                 unsafe { size.write(hdr_size) };
@@ -479,7 +526,7 @@ impl InputHub {
                 dw_type,
                 dw_size: total_sz,
                 h_device: h_dev,
-                w_param: 0,
+                w_param: wp,
             };
             // SAFETY: `data` non-null dengan kapasitas `cap >= 24`.
             unsafe { data.cast::<RawInputHeaderLayout>().write_unaligned(hdr) };
@@ -492,7 +539,7 @@ impl InputHub {
             unsafe { size.write(0) };
             return 0;
         }
-        let Some(pkt) = found else {
+        let Some((wp, pkt)) = found else {
             if data.is_null() {
                 // SAFETY: `size` non-null dan writable 4 byte.
                 unsafe { size.write(48) };
@@ -518,7 +565,7 @@ impl InputHub {
             return u32::MAX;
         }
         // SAFETY: `data` non-null dengan kapasitas `cap >= needed`.
-        unsafe { pkt.write_to(data, RIM_INPUT) };
+        unsafe { pkt.write_to(data, wp) };
         // SAFETY: `size` non-null dan writable 4 byte.
         unsafe { size.write(needed) };
         needed
@@ -534,7 +581,10 @@ impl InputHub {
         if size.is_null() || hdr != hdr_size {
             return Err(ERROR_INVALID_PARAMETER);
         }
-        let next_needed = self.raw_buffer_queue.front().map_or(48u32, |p| p.byte_size());
+        let next_needed = self
+            .raw_buffer_queue
+            .front()
+            .map_or(48u32, |(_, p)| p.byte_size());
         if data.is_null() {
             // SAFETY: `size` non-null dan writable 4 byte.
             unsafe { size.write(next_needed) };
@@ -550,7 +600,7 @@ impl InputHub {
         let mut offset = 0usize;
         let cap_usize = usize::try_from(cap).unwrap_or(0);
         let mut written = 0u32;
-        while let Some(pkt) = self.raw_buffer_queue.front().copied() {
+        while let Some((wp, pkt)) = self.raw_buffer_queue.front().copied() {
             let entry_sz = usize::try_from(pkt.byte_size()).unwrap_or(0);
             let aligned_sz = (entry_sz.saturating_add(7)) & !7usize;
             if offset.saturating_add(entry_sz) > cap_usize {
@@ -558,7 +608,7 @@ impl InputHub {
             }
             let _ = self.raw_buffer_queue.pop_front();
             // SAFETY: `data` non-null dan `offset + entry_sz <= cap_usize`.
-            unsafe { pkt.write_to(data.add(offset), RIM_INPUT) };
+            unsafe { pkt.write_to(data.add(offset), wp) };
             offset = offset.saturating_add(aligned_sz);
             written = written.saturating_add(1);
         }
@@ -933,5 +983,57 @@ mod tests {
         );
         assert!(written > 1);
         assert_eq!(name_buf[usize::try_from(written - 1).unwrap_or(0)], 0);
+    }
+
+    #[test]
+    fn input_hub_preserves_rim_inputsink_in_buffer_and_header_and_sync_byte() {
+        let bmp = AtomicKeyBitmap::new();
+        bmp.set_vk(0x14, true); // down=1, toggle=1
+        bmp.sync_byte(0x14, 0x80); // down=1, toggle=0 (single atomic store)
+        assert!(bmp.is_down(0x14));
+        assert_eq!(bmp.get_key_state(0x14) & 1, 0);
+        bmp.sync_byte(0x91, 0x01);
+        assert_eq!(bmp.get_key_state(0x91) & 1, 1);
+
+        let mut hub = InputHub::new();
+        let dev = [RawInputDeviceLayout {
+            us_usage_page: 1,
+            us_usage: 2,
+            dw_flags: RawInputRegFlags::RIDEV_INPUTSINK,
+            hwnd_target: 0x2222,
+        }];
+        assert_eq!(hub.register_raw_devices(&dev), 1);
+        let pkt = RawInputPacket::Mouse(RawMousePacket {
+            dx: 3,
+            dy: -4,
+            button_flags: 0,
+            button_data: 0,
+            time_ms: 5,
+        });
+        assert_eq!(hub.target_hwnd_for_packet(&pkt), 0x2222);
+        let Some((hraw, wp)) = hub.push_raw_packet(pkt, false) else {
+            panic!("paket background RIDEV_INPUTSINK harus diterima");
+        };
+        assert_eq!(wp, RIM_INPUTSINK);
+
+        let mut hdr = RawInputHeaderLayout::default();
+        let mut hsz = 24u32;
+        assert_eq!(
+            hub.read_raw_input_data(
+                hraw,
+                RID_HEADER,
+                core::ptr::from_mut(&mut hdr).cast::<u8>(),
+                &mut hsz,
+            ),
+            24
+        );
+        assert_eq!(hdr.w_param, RIM_INPUTSINK);
+
+        let mut buf = [0u8; 64];
+        let mut bsz = 64u32;
+        assert_eq!(hub.drain_raw_input_buffer(buf.as_mut_ptr(), &mut bsz, 24), 1);
+        // SAFETY: `buf` berkapasitas 64 byte dan menyimpan 1 `RawInputMouseLayout` (48 byte).
+        let drained = unsafe { buf.as_ptr().cast::<RawInputMouseLayout>().read_unaligned() };
+        assert_eq!(drained.header.w_param, RIM_INPUTSINK);
     }
 }

@@ -404,6 +404,7 @@ struct RegistryGlobals {
     xkb: XkbKeymapState,
     input_events: Vec<WaylandInputEvent>,
     last_motion_time: u32,
+    disconnected: bool,
 }
 
 unsafe extern "C" fn on_output_geometry(
@@ -561,11 +562,14 @@ unsafe extern "C" fn on_ptr_enter(
         globals.pointer_enter_serial = serial;
         globals.pointer_inside = true;
         apply_wayland_cursor_visibility(globals);
-        globals.input_events.push(WaylandInputEvent::PointerMotion {
+        let ev = WaylandInputEvent::PointerMotion {
             x: f64::from(sx) / 256.0,
             y: f64::from(sy) / 256.0,
             time_ms: globals.last_motion_time,
-        });
+        };
+        globals
+            .pending_frame
+            .push_event(ev, globals.pointer_version, &mut globals.input_events);
     }
 }
 unsafe extern "C" fn on_ptr_leave(
@@ -578,7 +582,11 @@ unsafe extern "C" fn on_ptr_leave(
         // SAFETY: `data` menunjuk `Box<RegistryGlobals>` milik koneksi aktif.
         let globals = unsafe { &mut *data.cast::<RegistryGlobals>() };
         globals.pointer_inside = false;
-        globals.input_events.push(WaylandInputEvent::PointerLeave);
+        globals.pending_frame.push_event(
+            WaylandInputEvent::PointerLeave,
+            globals.pointer_version,
+            &mut globals.input_events,
+        );
     }
 }
 unsafe extern "C" fn on_ptr_motion(
@@ -592,11 +600,14 @@ unsafe extern "C" fn on_ptr_motion(
         // SAFETY: `data` menunjuk `Box<RegistryGlobals>` milik koneksi aktif.
         let globals = unsafe { &mut *data.cast::<RegistryGlobals>() };
         globals.last_motion_time = time_ms;
-        globals.input_events.push(WaylandInputEvent::PointerMotion {
+        let ev = WaylandInputEvent::PointerMotion {
             x: f64::from(sx) / 256.0,
             y: f64::from(sy) / 256.0,
             time_ms,
-        });
+        };
+        globals
+            .pending_frame
+            .push_event(ev, globals.pointer_version, &mut globals.input_events);
     }
 }
 unsafe extern "C" fn on_ptr_button(
@@ -610,36 +621,77 @@ unsafe extern "C" fn on_ptr_button(
     if !data.is_null() {
         // SAFETY: `data` menunjuk `Box<RegistryGlobals>` milik koneksi aktif.
         let globals = unsafe { &mut *data.cast::<RegistryGlobals>() };
-        globals.input_events.push(WaylandInputEvent::PointerButton {
+        let ev = WaylandInputEvent::PointerButton {
             button,
             pressed: state != 0,
             time_ms,
-        });
+        };
+        globals
+            .pending_frame
+            .push_event(ev, globals.pointer_version, &mut globals.input_events);
     }
 }
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
+enum PendingPointerItem {
+    Event(WaylandInputEvent),
+    AxisMarker,
+}
+
+#[derive(Clone, Debug, Default)]
 struct PendingPointerFrame {
     has_axis: bool,
     axis_time_ms: u32,
     vertical: ScrollAxisInput,
     horizontal: ScrollAxisInput,
+    ordered: Vec<PendingPointerItem>,
 }
 
 impl PendingPointerFrame {
-    fn flush_into(&mut self, events: &mut Vec<WaylandInputEvent>) {
+    fn mark_axis(&mut self) {
         if !self.has_axis {
+            self.has_axis = true;
+            self.ordered.push(PendingPointerItem::AxisMarker);
+        }
+    }
+
+    fn push_event(
+        &mut self,
+        ev: WaylandInputEvent,
+        pointer_version: u32,
+        out: &mut Vec<WaylandInputEvent>,
+    ) {
+        if pointer_version < 5 {
+            out.push(ev);
+        } else {
+            self.ordered.push(PendingPointerItem::Event(ev));
+        }
+    }
+
+    fn flush_into(&mut self, events: &mut Vec<WaylandInputEvent>) {
+        if self.ordered.is_empty() && !self.has_axis {
             return;
         }
         let v120 = resolve_scroll_delta_120(self.vertical, true);
         let h120 = resolve_scroll_delta_120(self.horizontal, false);
         let time_ms = self.axis_time_ms;
-        *self = Self::default();
-        if v120 != 0 || h120 != 0 {
-            events.push(WaylandInputEvent::PointerAxis {
-                vertical_delta_120: v120,
-                horizontal_delta_120: h120,
-                time_ms,
-            });
+        let ordered = core::mem::take(&mut self.ordered);
+        self.has_axis = false;
+        self.axis_time_ms = 0;
+        self.vertical = ScrollAxisInput::default();
+        self.horizontal = ScrollAxisInput::default();
+        for item in ordered {
+            match item {
+                PendingPointerItem::Event(ev) => events.push(ev),
+                PendingPointerItem::AxisMarker => {
+                    if v120 != 0 || h120 != 0 {
+                        events.push(WaylandInputEvent::PointerAxis {
+                            vertical_delta_120: v120,
+                            horizontal_delta_120: h120,
+                            time_ms,
+                        });
+                    }
+                }
+            }
         }
     }
 }
@@ -696,7 +748,7 @@ unsafe extern "C" fn on_ptr_axis(
     // SAFETY: `data` menunjuk `Box<RegistryGlobals>` milik koneksi aktif.
     let globals = unsafe { &mut *data.cast::<RegistryGlobals>() };
     let delta = f64::from(value) / 256.0;
-    globals.pending_frame.has_axis = true;
+    globals.pending_frame.mark_axis();
     globals.pending_frame.axis_time_ms = time_ms;
     match axis {
         0 => globals.pending_frame.vertical.continuous = Some(delta),
@@ -727,7 +779,7 @@ unsafe extern "C" fn on_ptr_axis_discrete(
     }
     // SAFETY: `data` menunjuk `Box<RegistryGlobals>` milik koneksi aktif.
     let globals = unsafe { &mut *data.cast::<RegistryGlobals>() };
-    globals.pending_frame.has_axis = true;
+    globals.pending_frame.mark_axis();
     match axis {
         0 => globals.pending_frame.vertical.discrete = Some(discrete),
         1 => globals.pending_frame.horizontal.discrete = Some(discrete),
@@ -745,7 +797,7 @@ unsafe extern "C" fn on_ptr_axis_value120(
     }
     // SAFETY: `data` menunjuk `Box<RegistryGlobals>` milik koneksi aktif.
     let globals = unsafe { &mut *data.cast::<RegistryGlobals>() };
-    globals.pending_frame.has_axis = true;
+    globals.pending_frame.mark_axis();
     match axis {
         0 => globals.pending_frame.vertical.value120 = Some(value120),
         1 => globals.pending_frame.horizontal.value120 = Some(value120),
@@ -1808,6 +1860,7 @@ impl WaylandConnection {
             xkb: XkbKeymapState::new(),
             input_events: Vec::new(),
             last_motion_time: 0,
+            disconnected: false,
         });
 
         let mut args = [WlArgument {
@@ -2299,36 +2352,61 @@ impl WaylandConnection {
         }
     }
 
+    fn emit_locked_pointer_teardown(
+        locked_ptr: *mut c_void,
+        locked_surface: *mut c_void,
+        hint_logical_pos: Option<(f64, f64)>,
+        mut marshal: impl FnMut(*mut c_void, u32, u32, *mut WlArgument),
+    ) {
+        if let Some((hx, hy)) = hint_logical_pos {
+            let mut hint_args = [
+                WlArgument {
+                    i: double_to_wl_fixed(hx),
+                },
+                WlArgument {
+                    i: double_to_wl_fixed(hy),
+                },
+            ];
+            marshal(
+                locked_ptr,
+                ZWP_LOCKED_PTR_SET_CURSOR_POSITION_HINT,
+                0,
+                hint_args.as_mut_ptr(),
+            );
+            if !locked_surface.is_null() {
+                // `set_cursor_position_hint` bersifat double-buffered; wajib commit surface
+                // sebelum proxy `zwp_locked_pointer_v1` dihancurkan agar compositor melakukan warp.
+                marshal(locked_surface, WL_SURFACE_COMMIT, 0, core::ptr::null_mut());
+            }
+        }
+        marshal(
+            locked_ptr,
+            ZWP_LOCKED_PTR_DESTROY,
+            WL_MARSHAL_FLAG_DESTROY,
+            core::ptr::null_mut(),
+        );
+    }
+
     fn destroy_active_constraint(&mut self, hint_logical_pos: Option<(f64, f64)>) {
         // SAFETY: Menghancurkan proxy child sebelum constraint baru dibuat atau permukaan dilepas.
         unsafe {
             if !self.globals.locked_pointer.is_null() {
                 let p = self.globals.locked_pointer;
-                if let Some((hx, hy)) = hint_logical_pos {
-                    let mut hint_args = [
-                        WlArgument {
-                            i: double_to_wl_fixed(hx),
-                        },
-                        WlArgument {
-                            i: double_to_wl_fixed(hy),
-                        },
-                    ];
-                    let _ = (self.lib.proxy_marshal_array_flags)(
-                        p,
-                        ZWP_LOCKED_PTR_SET_CURSOR_POSITION_HINT,
-                        core::ptr::null(),
-                        1,
-                        0,
-                        hint_args.as_mut_ptr(),
-                    );
-                }
-                let _ = (self.lib.proxy_marshal_array_flags)(
+                let surf = self.globals.locked_surface;
+                Self::emit_locked_pointer_teardown(
                     p,
-                    ZWP_LOCKED_PTR_DESTROY,
-                    core::ptr::null(),
-                    1,
-                    WL_MARSHAL_FLAG_DESTROY,
-                    core::ptr::null_mut(),
+                    surf,
+                    hint_logical_pos,
+                    |proxy, op, flags, args| {
+                        let _ = (self.lib.proxy_marshal_array_flags)(
+                            proxy,
+                            op,
+                            core::ptr::null(),
+                            1,
+                            flags,
+                            args,
+                        );
+                    },
                 );
                 self.globals.locked_pointer = core::ptr::null_mut();
             }
@@ -2688,6 +2766,11 @@ impl WaylandConnection {
         }
     }
 
+    /// is_disconnected - `true` jika socket compositor Wayland telah tertutup atau gagal dispatch.
+    pub fn is_disconnected(&self) -> bool {
+        self.globals.disconnected
+    }
+
     /// pump_events - Melakukan `poll` pada `wl_display_get_fd` hingga `timeout_ms` lalu menguras event input.
     pub fn pump_events(&mut self, timeout_ms: i32) -> Vec<WaylandInputEvent> {
         // SAFETY: `self.display` valid selama `WaylandConnection` hidup.
@@ -2704,10 +2787,13 @@ impl WaylandConnection {
                 let ready = poll(&mut pfd, 1, timeout_ms.max(0));
                 if ready > 0 && (pfd.revents & (0x0008 | 0x0010)) != 0 {
                     // Compositor menutup socket (POLLERR | POLLHUP); hentikan dispatch.
+                    self.globals.disconnected = true;
                     return core::mem::take(&mut self.globals.input_events);
                 }
                 if ready > 0 && (pfd.revents & 1) != 0 {
-                    let _ = (self.lib.display_dispatch)(self.display);
+                    if (self.lib.display_dispatch)(self.display) < 0 {
+                        self.globals.disconnected = true;
+                    }
                     let _ = (self.lib.display_flush)(self.display);
                 }
             }
@@ -3190,6 +3276,7 @@ mod tests {
             xkb: XkbKeymapState::new(),
             input_events: Vec::new(),
             last_motion_time: 0,
+            disconnected: false,
         }
     }
 
@@ -3332,5 +3419,72 @@ mod tests {
         assert!(unlock.destroy_existing);
         assert!(unlock.send_position_hint);
         assert!(!unlock.create_new);
+    }
+
+    #[test]
+    fn wayland_client_pointer_frame_preserves_order_of_axis_button_and_motion() {
+        let lib = match WaylandLibrary::get() {
+            Ok(l) => l,
+            Err(err) => panic!("expected libwayland-client.so.0: {err}"),
+        };
+        let mut globals = Box::new(make_test_globals(lib));
+        let data = core::ptr::from_mut(globals.as_mut()).cast::<c_void>();
+        globals.pointer_version = 8;
+        // SAFETY: `data` menunjuk `Box<RegistryGlobals>` lokal yang valid.
+        unsafe {
+            on_ptr_axis_value120(data, core::ptr::null_mut(), 0, -120);
+            on_ptr_axis(data, core::ptr::null_mut(), 91, 0, -15 * 256);
+            on_ptr_button(data, core::ptr::null_mut(), 1, 92, 0x110, 1);
+            on_ptr_motion(data, core::ptr::null_mut(), 93, 42 * 256, 84 * 256);
+            assert!(
+                globals.input_events.is_empty(),
+                "seluruh event pointer v5+ harus menunggu wl_pointer.frame"
+            );
+            on_ptr_frame(data, core::ptr::null_mut());
+        }
+        assert_eq!(globals.input_events.len(), 3);
+        assert!(matches!(
+            globals.input_events[0],
+            WaylandInputEvent::PointerAxis {
+                vertical_delta_120: 120,
+                horizontal_delta_120: 0,
+                time_ms: 91
+            }
+        ));
+        assert!(matches!(
+            globals.input_events[1],
+            WaylandInputEvent::PointerButton {
+                button: 0x110,
+                pressed: true,
+                time_ms: 92
+            }
+        ));
+        assert!(matches!(
+            globals.input_events[2],
+            WaylandInputEvent::PointerMotion { time_ms: 93, .. }
+        ));
+    }
+
+    #[test]
+    fn wayland_client_locked_pointer_teardown_commits_surface_after_hint() {
+        let locked_ptr = core::ptr::without_provenance_mut::<c_void>(0x3000);
+        let locked_surf = core::ptr::without_provenance_mut::<c_void>(0x4000);
+        let mut calls = Vec::new();
+        WaylandConnection::emit_locked_pointer_teardown(
+            locked_ptr,
+            locked_surf,
+            Some((120.5, 240.0)),
+            |proxy, op, flags, _args| {
+                calls.push((proxy, op, flags));
+            },
+        );
+        assert_eq!(
+            calls,
+            vec![
+                (locked_ptr, ZWP_LOCKED_PTR_SET_CURSOR_POSITION_HINT, 0),
+                (locked_surf, WL_SURFACE_COMMIT, 0),
+                (locked_ptr, ZWP_LOCKED_PTR_DESTROY, WL_MARSHAL_FLAG_DESTROY),
+            ]
+        );
     }
 }
