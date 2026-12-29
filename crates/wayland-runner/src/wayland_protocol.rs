@@ -119,6 +119,29 @@ pub const WP_CURSOR_SHAPE_MGR_GET_POINTER: u32 = 1;
 pub const WP_CURSOR_SHAPE_DEV_DESTROY: u32 = 0;
 /// Opcode `wp_cursor_shape_device_v1.set_shape`.
 pub const WP_CURSOR_SHAPE_DEV_SET_SHAPE: u32 = 1;
+
+// Opcode terverifikasi dari `/usr/share/wayland-protocols/staging/xdg-toplevel-icon/xdg-toplevel-icon-v1.xml` (v1).
+/// Opcode `xdg_toplevel_icon_manager_v1.destroy`.
+pub const XDG_TOPLEVEL_ICON_MGR_DESTROY: u32 = 0;
+/// Opcode `xdg_toplevel_icon_manager_v1.create_icon`.
+pub const XDG_TOPLEVEL_ICON_MGR_CREATE_ICON: u32 = 1;
+/// Opcode `xdg_toplevel_icon_manager_v1.set_icon`.
+pub const XDG_TOPLEVEL_ICON_MGR_SET_ICON: u32 = 2;
+/// Opcode `xdg_toplevel_icon_v1.destroy`.
+pub const XDG_TOPLEVEL_ICON_DESTROY: u32 = 0;
+/// Opcode `xdg_toplevel_icon_v1.add_buffer`.
+pub const XDG_TOPLEVEL_ICON_ADD_BUFFER: u32 = 2;
+
+/// XdgToplevelIconManagerListener - Layout ABI listener `xdg_toplevel_icon_manager_v1` v1 (16 byte).
+#[repr(C)]
+pub struct XdgToplevelIconManagerListener {
+    /// Event `icon_size(size)`.
+    pub icon_size: unsafe extern "C" fn(data: *mut c_void, mgr: *mut c_void, size: i32),
+    /// Event `done()`.
+    pub done: unsafe extern "C" fn(data: *mut c_void, mgr: *mut c_void),
+}
+
+const _: () = assert!(core::mem::size_of::<XdgToplevelIconManagerListener>() == 16);
 /// Nilai enum `wp_cursor_shape_device_v1.shape.default`.
 pub const WP_CURSOR_SHAPE_DEFAULT: u32 = 1;
 /// Nilai enum `wp_cursor_shape_device_v1.shape.help`.
@@ -652,6 +675,103 @@ impl CursorShapeInterfaces {
         Self {
             manager: manager_iface,
             device: device_iface,
+        }
+    }
+}
+
+/// ToplevelIconInterfaces - Kumpulan pointer `'static` `WlInterface` untuk `xdg-toplevel-icon-v1`.
+#[derive(Clone, Copy)]
+pub struct ToplevelIconInterfaces {
+    /// Pointer `xdg_toplevel_icon_manager_v1_interface`.
+    pub manager: *const WlInterface,
+    /// Pointer `xdg_toplevel_icon_v1_interface`.
+    pub icon: *const WlInterface,
+}
+
+// SAFETY: Seluruh pointer merujuk alokasi `Box::leak` immutable di dalam `OnceLock`.
+unsafe impl Send for ToplevelIconInterfaces {}
+// SAFETY: Seluruh pointer merujuk alokasi `Box::leak` immutable di dalam `OnceLock`.
+unsafe impl Sync for ToplevelIconInterfaces {}
+
+static TOPLEVEL_ICON_INTERFACES: OnceLock<ToplevelIconInterfaces> = OnceLock::new();
+
+impl ToplevelIconInterfaces {
+    /// init - Menginisialisasi descriptor `xdg-toplevel-icon-v1` sekali dan mengembalikannya.
+    pub fn init(
+        xdg_toplevel_iface: *const WlInterface,
+        wl_buffer_iface: *const WlInterface,
+    ) -> Self {
+        *TOPLEVEL_ICON_INTERFACES
+            .get_or_init(|| Self::build(xdg_toplevel_iface, wl_buffer_iface))
+    }
+
+    fn build(
+        xdg_toplevel_iface: *const WlInterface,
+        wl_buffer_iface: *const WlInterface,
+    ) -> Self {
+        let null_types = leak_types(vec![core::ptr::null(); 2]);
+        let icon_iface = leak_interface(WlInterface {
+            name: c"xdg_toplevel_icon_v1".as_ptr(),
+            version: 1,
+            method_count: 3,
+            methods: leak_messages(vec![
+                WlMessage {
+                    name: c"destroy".as_ptr(),
+                    signature: c"".as_ptr(),
+                    types: null_types,
+                },
+                WlMessage {
+                    name: c"set_name".as_ptr(),
+                    signature: c"s".as_ptr(),
+                    types: null_types,
+                },
+                WlMessage {
+                    name: c"add_buffer".as_ptr(),
+                    signature: c"oi".as_ptr(),
+                    types: leak_types(vec![wl_buffer_iface, core::ptr::null()]),
+                },
+            ]),
+            event_count: 0,
+            events: core::ptr::null(),
+        });
+        let manager_iface = leak_interface(WlInterface {
+            name: c"xdg_toplevel_icon_manager_v1".as_ptr(),
+            version: 1,
+            method_count: 3,
+            methods: leak_messages(vec![
+                WlMessage {
+                    name: c"destroy".as_ptr(),
+                    signature: c"".as_ptr(),
+                    types: null_types,
+                },
+                WlMessage {
+                    name: c"create_icon".as_ptr(),
+                    signature: c"n".as_ptr(),
+                    types: leak_types(vec![icon_iface]),
+                },
+                WlMessage {
+                    name: c"set_icon".as_ptr(),
+                    signature: c"o?o".as_ptr(),
+                    types: leak_types(vec![xdg_toplevel_iface, icon_iface]),
+                },
+            ]),
+            event_count: 2,
+            events: leak_messages(vec![
+                WlMessage {
+                    name: c"icon_size".as_ptr(),
+                    signature: c"i".as_ptr(),
+                    types: null_types,
+                },
+                WlMessage {
+                    name: c"done".as_ptr(),
+                    signature: c"".as_ptr(),
+                    types: null_types,
+                },
+            ]),
+        });
+        Self {
+            manager: manager_iface,
+            icon: icon_iface,
         }
     }
 }

@@ -11,7 +11,7 @@ use std::sync::OnceLock;
 use crate::ffi::DynamicLibrary;
 use crate::xkb_keymap::{ModifierFlags, XkbKeyText, XkbKeymapState};
 use crate::wayland_protocol::{
-    CursorShapeInterfaces, ScalingInterfaces, UnstablePointerInterfaces,
+    CursorShapeInterfaces, ScalingInterfaces, ToplevelIconInterfaces, UnstablePointerInterfaces,
     WL_BUFFER_DESTROY, WL_COMPOSITOR_CREATE_SURFACE, WL_DATA_DEVICE_MGR_GET_DATA_DEVICE,
     WL_DATA_DEVICE_MGR_MAX_VERSION, WL_DATA_DEVICE_RELEASE, WL_DATA_OFFER_DESTROY,
     WL_DATA_OFFER_RECEIVE, WL_DISPLAY_GET_REGISTRY, WL_KEYBOARD_RELEASE, WL_MARSHAL_FLAG_DESTROY,
@@ -27,11 +27,13 @@ use crate::wayland_protocol::{
     WlDataDeviceListener, WlDataOfferListener, WlInterface, WlKeyboardListener, WlOutputListener,
     WlPointerListener, WlRegistryListener, WlSeatListener, WpFractionalScaleListener,
     XDG_SHELL_VERSION, XDG_SURFACE_ACK_CONFIGURE, XDG_SURFACE_DESTROY, XDG_SURFACE_GET_TOPLEVEL,
-    XDG_SURFACE_SET_WINDOW_GEOMETRY, XDG_TOPLEVEL_DESTROY, XDG_TOPLEVEL_SET_APP_ID,
+    XDG_SURFACE_SET_WINDOW_GEOMETRY, XDG_TOPLEVEL_DESTROY, XDG_TOPLEVEL_ICON_ADD_BUFFER,
+    XDG_TOPLEVEL_ICON_DESTROY, XDG_TOPLEVEL_ICON_MGR_CREATE_ICON,
+    XDG_TOPLEVEL_ICON_MGR_DESTROY, XDG_TOPLEVEL_ICON_MGR_SET_ICON, XDG_TOPLEVEL_SET_APP_ID,
     XDG_TOPLEVEL_SET_FULLSCREEN, XDG_TOPLEVEL_SET_TITLE, XDG_TOPLEVEL_STATE_FULLSCREEN,
     XDG_TOPLEVEL_UNSET_FULLSCREEN, XDG_WM_BASE_DESTROY, XDG_WM_BASE_GET_XDG_SURFACE,
-    XDG_WM_BASE_PONG, XdgShellInterfaces, XdgSurfaceListener, XdgToplevelListener,
-    XdgWmBaseListener, ZWP_CONFINED_PTR_DESTROY, ZWP_LOCKED_PTR_DESTROY,
+    XDG_WM_BASE_PONG, XdgShellInterfaces, XdgSurfaceListener, XdgToplevelIconManagerListener,
+    XdgToplevelListener, XdgWmBaseListener, ZWP_CONFINED_PTR_DESTROY, ZWP_LOCKED_PTR_DESTROY,
     ZWP_LOCKED_PTR_SET_CURSOR_POSITION_HINT, ZWP_PTR_CONSTRAINTS_CONFINE_POINTER,
     ZWP_PTR_CONSTRAINTS_LIFETIME_PERSISTENT, ZWP_PTR_CONSTRAINTS_LOCK_POINTER, ZWP_REL_PTR_DESTROY,
     ZWP_REL_PTR_MGR_GET_RELATIVE_POINTER, ZwpConfinedPointerListener, ZwpLockedPointerListener,
@@ -266,6 +268,7 @@ struct WaylandLibrary {
     unstable_ptr: UnstablePointerInterfaces,
     scaling: ScalingInterfaces,
     cursor_shape: CursorShapeInterfaces,
+    toplevel_icon: ToplevelIconInterfaces,
 }
 
 // SAFETY: Seluruh pointer fungsi/interface berasal dari `libwayland-client.so.0` yang hidup `'static`.
@@ -336,6 +339,7 @@ impl WaylandLibrary {
             let unstable_ptr = UnstablePointerInterfaces::init(surface_iface, pointer_iface);
             let scaling = ScalingInterfaces::init(surface_iface);
             let cursor_shape = CursorShapeInterfaces::init(pointer_iface);
+            let toplevel_icon = ToplevelIconInterfaces::init(xdg.toplevel, buffer_iface);
 
             Ok(Self {
                 _lib: lib,
@@ -366,6 +370,7 @@ impl WaylandLibrary {
                 unstable_ptr,
                 scaling,
                 cursor_shape,
+                toplevel_icon,
             })
         }
     }
@@ -602,6 +607,7 @@ struct RegistryGlobals {
     fractional_scale_mgr_iface: *const WlInterface,
     cursor_shape_mgr_iface: *const WlInterface,
     cursor_shape_dev_iface: *const WlInterface,
+    toplevel_icon_mgr_iface: *const WlInterface,
     compositor: *mut c_void,
     shm: *mut c_void,
     wm_base: *mut c_void,
@@ -627,6 +633,7 @@ struct RegistryGlobals {
     fractional_scale_manager: *mut c_void,
     cursor_shape_manager: *mut c_void,
     cursor_shape_device: *mut c_void,
+    toplevel_icon_manager: *mut c_void,
     relative_pointer: *mut c_void,
     locked_pointer: *mut c_void,
     locked_surface: *mut c_void,
@@ -1891,6 +1898,20 @@ unsafe extern "C" fn on_registry_global(
                 ensure_cursor_shape_device(globals);
             }
         }
+        b"xdg_toplevel_icon_manager_v1" if globals.toplevel_icon_manager.is_null() => {
+            let mgr = bind_global(globals.toplevel_icon_mgr_iface, 1);
+            if !mgr.is_null() {
+                // SAFETY: `XDG_TOPLEVEL_ICON_MGR_LISTENER` statis dan handler no-op aman.
+                let _ = unsafe {
+                    (globals.proxy_add_listener)(
+                        mgr,
+                        core::ptr::from_ref(&XDG_TOPLEVEL_ICON_MGR_LISTENER).cast(),
+                        core::ptr::null_mut(),
+                    )
+                };
+                globals.toplevel_icon_manager = mgr;
+            }
+        }
         _ => {}
     }
 }
@@ -2095,6 +2116,21 @@ unsafe extern "C" fn on_xdg_toplevel_wm_capabilities(
 ) {
 }
 
+unsafe extern "C" fn on_xdg_toplevel_icon_size(
+    _data: *mut c_void,
+    _mgr: *mut c_void,
+    _size: i32,
+) {
+}
+
+unsafe extern "C" fn on_xdg_toplevel_icon_done(_data: *mut c_void, _mgr: *mut c_void) {}
+
+static XDG_TOPLEVEL_ICON_MGR_LISTENER: XdgToplevelIconManagerListener =
+    XdgToplevelIconManagerListener {
+        icon_size: on_xdg_toplevel_icon_size,
+        done: on_xdg_toplevel_icon_done,
+    };
+
 static XDG_TOPLEVEL_LISTENER: XdgToplevelListener = XdgToplevelListener {
     configure: on_xdg_toplevel_configure,
     close: on_xdg_toplevel_close,
@@ -2116,6 +2152,8 @@ pub struct WaylandWindowHandle {
     viewport: *mut u8,
     /// Pointer `wp_fractional_scale_v1*` opsional untuk menerima skala fraksional.
     fractional_scale: *mut u8,
+    icon_buffer: *mut c_void,
+    _icon_backing: Option<CursorShmBacking>,
     callback_ctx: Box<WindowCallbackCtx>,
 }
 
@@ -2311,6 +2349,7 @@ impl WaylandConnection {
             fractional_scale_mgr_iface: lib.scaling.fractional_scale_manager,
             cursor_shape_mgr_iface: lib.cursor_shape.manager,
             cursor_shape_dev_iface: lib.cursor_shape.device,
+            toplevel_icon_mgr_iface: lib.toplevel_icon.manager,
             compositor: core::ptr::null_mut(),
             shm: core::ptr::null_mut(),
             wm_base: core::ptr::null_mut(),
@@ -2336,6 +2375,7 @@ impl WaylandConnection {
             fractional_scale_manager: core::ptr::null_mut(),
             cursor_shape_manager: core::ptr::null_mut(),
             cursor_shape_device: core::ptr::null_mut(),
+            toplevel_icon_manager: core::ptr::null_mut(),
             relative_pointer: core::ptr::null_mut(),
             locked_pointer: core::ptr::null_mut(),
             locked_surface: core::ptr::null_mut(),
@@ -2632,8 +2672,9 @@ impl WaylandConnection {
                 title_args.as_mut_ptr(),
             )
         };
+        let app_id = crate::exe_icon::process_app_id();
         let mut app_id_args = [WlArgument {
-            s: c"win64-wayland-runner".as_ptr(),
+            s: app_id.as_ptr(),
         }];
         // SAFETY: `xdg_toplevel.set_app_id` signature `"s"` (opcode 3).
         let _ = unsafe {
@@ -2646,6 +2687,7 @@ impl WaylandConnection {
                 app_id_args.as_mut_ptr(),
             )
         };
+        let (icon_buffer, icon_backing) = self.attach_process_icon(xdg_toplevel);
         let (out_w, out_h) = self.output_dimensions();
         if should_be_fullscreen(w, h, out_w, out_h) {
             let mut fs_args = [WlArgument {
@@ -2774,8 +2816,159 @@ impl WaylandConnection {
             xdg_toplevel: xdg_toplevel.cast::<u8>(),
             viewport: viewport.cast::<u8>(),
             fractional_scale: fractional_scale.cast::<u8>(),
+            icon_buffer,
+            _icon_backing: icon_backing,
             callback_ctx,
         }))
+    }
+
+    fn attach_process_icon(
+        &self,
+        xdg_toplevel: *mut c_void,
+    ) -> (*mut c_void, Option<CursorShmBacking>) {
+        if self.globals.toplevel_icon_manager.is_null() || self.globals.shm.is_null() {
+            return (core::ptr::null_mut(), None);
+        }
+        let Some(icon_data) = crate::exe_icon::process_icon() else {
+            return (core::ptr::null_mut(), None);
+        };
+        let Some(backing) = CursorShmBacking::create(&icon_data.argb8888) else {
+            return (core::ptr::null_mut(), None);
+        };
+        let byte_len = i32::try_from(icon_data.argb8888.len()).unwrap_or(0);
+        let stride = icon_data.width.saturating_mul(4);
+        if byte_len <= 0 || stride <= 0 {
+            return (core::ptr::null_mut(), None);
+        }
+        let mut pool_args = [
+            WlArgument {
+                o: core::ptr::null_mut(),
+            },
+            WlArgument {
+                h: backing.fd.as_raw(),
+            },
+            WlArgument { i: byte_len },
+        ];
+        // SAFETY: `wl_shm.create_pool` signature `"nhi"` (opcode 0).
+        let pool = unsafe {
+            (self.lib.proxy_marshal_array_flags)(
+                self.globals.shm,
+                WL_SHM_CREATE_POOL,
+                self.lib.shm_pool_iface,
+                1,
+                0,
+                pool_args.as_mut_ptr(),
+            )
+        };
+        if pool.is_null() {
+            return (core::ptr::null_mut(), None);
+        }
+        let mut buf_args = [
+            WlArgument {
+                o: core::ptr::null_mut(),
+            },
+            WlArgument { i: 0 },
+            WlArgument { i: icon_data.width },
+            WlArgument {
+                i: icon_data.height,
+            },
+            WlArgument { i: stride },
+            WlArgument {
+                u: WL_SHM_FORMAT_ARGB8888,
+            },
+        ];
+        // SAFETY: `wl_shm_pool.create_buffer` signature `"niiiiu"` (opcode 0).
+        let wl_buf = unsafe {
+            (self.lib.proxy_marshal_array_flags)(
+                pool,
+                WL_SHM_POOL_CREATE_BUFFER,
+                self.lib.buffer_iface,
+                1,
+                0,
+                buf_args.as_mut_ptr(),
+            )
+        };
+        // SAFETY: Pool sementara dihancurkan segera setelah buffer dibuat.
+        unsafe {
+            let _ = (self.lib.proxy_marshal_array_flags)(
+                pool,
+                WL_SHM_POOL_DESTROY,
+                core::ptr::null(),
+                1,
+                WL_MARSHAL_FLAG_DESTROY,
+                core::ptr::null_mut(),
+            );
+        }
+        if wl_buf.is_null() {
+            return (core::ptr::null_mut(), None);
+        }
+        let mut create_icon_args = [WlArgument {
+            o: core::ptr::null_mut(),
+        }];
+        // SAFETY: `xdg_toplevel_icon_manager_v1.create_icon` signature `"n"` (opcode 1).
+        let xdg_icon = unsafe {
+            (self.lib.proxy_marshal_array_flags)(
+                self.globals.toplevel_icon_manager,
+                XDG_TOPLEVEL_ICON_MGR_CREATE_ICON,
+                self.lib.toplevel_icon.icon,
+                1,
+                0,
+                create_icon_args.as_mut_ptr(),
+            )
+        };
+        if xdg_icon.is_null() {
+            // SAFETY: Hancurkan `wl_buf` yang tidak terpakai.
+            unsafe {
+                let _ = (self.lib.proxy_marshal_array_flags)(
+                    wl_buf,
+                    WL_BUFFER_DESTROY,
+                    core::ptr::null(),
+                    1,
+                    WL_MARSHAL_FLAG_DESTROY,
+                    core::ptr::null_mut(),
+                );
+            }
+            return (core::ptr::null_mut(), None);
+        }
+        let mut add_buf_args = [WlArgument { o: wl_buf }, WlArgument { i: 1 }];
+        // SAFETY: `xdg_toplevel_icon_v1.add_buffer` signature `"oi"` (opcode 2).
+        let _ = unsafe {
+            (self.lib.proxy_marshal_array_flags)(
+                xdg_icon,
+                XDG_TOPLEVEL_ICON_ADD_BUFFER,
+                core::ptr::null(),
+                1,
+                0,
+                add_buf_args.as_mut_ptr(),
+            )
+        };
+        let mut set_icon_args = [
+            WlArgument { o: xdg_toplevel },
+            WlArgument { o: xdg_icon },
+        ];
+        // SAFETY: `xdg_toplevel_icon_manager_v1.set_icon` signature `"o?o"` (opcode 2).
+        let _ = unsafe {
+            (self.lib.proxy_marshal_array_flags)(
+                self.globals.toplevel_icon_manager,
+                XDG_TOPLEVEL_ICON_MGR_SET_ICON,
+                core::ptr::null(),
+                1,
+                0,
+                set_icon_args.as_mut_ptr(),
+            )
+        };
+        // SAFETY: `xdg_toplevel_icon_v1` aman dihancurkan setelah `set_icon` sesuai spesifikasi XML v1.
+        unsafe {
+            let _ = (self.lib.proxy_marshal_array_flags)(
+                xdg_icon,
+                XDG_TOPLEVEL_ICON_DESTROY,
+                core::ptr::null(),
+                1,
+                WL_MARSHAL_FLAG_DESTROY,
+                core::ptr::null_mut(),
+            );
+        }
+        (wl_buf, Some(backing))
     }
 
     /// resize_window - Memperbarui dimensi fisik, status fullscreen, dan viewport lalu melakukan commit.
@@ -3353,6 +3546,19 @@ impl WaylandConnection {
             window.xdg_surface.cast::<c_void>(),
             window.surface.cast::<c_void>(),
         );
+        if !window.icon_buffer.is_null() {
+            // SAFETY: `icon_buffer` adalah `wl_buffer*` milik jendela ini.
+            unsafe {
+                let _ = (self.lib.proxy_marshal_array_flags)(
+                    window.icon_buffer,
+                    WL_BUFFER_DESTROY,
+                    core::ptr::null(),
+                    1,
+                    WL_MARSHAL_FLAG_DESTROY,
+                    core::ptr::null_mut(),
+                );
+            }
+        }
         drop(window);
     }
 
@@ -3508,6 +3714,17 @@ impl Drop for WaylandConnection {
         }
         // SAFETY: Menutup seluruh proxy global lalu memutus `wl_display` tepat sekali saat `Drop`.
         unsafe {
+            if !self.globals.toplevel_icon_manager.is_null() {
+                let _ = (self.lib.proxy_marshal_array_flags)(
+                    self.globals.toplevel_icon_manager,
+                    XDG_TOPLEVEL_ICON_MGR_DESTROY,
+                    core::ptr::null(),
+                    1,
+                    WL_MARSHAL_FLAG_DESTROY,
+                    core::ptr::null_mut(),
+                );
+                self.globals.toplevel_icon_manager = core::ptr::null_mut();
+            }
             if !self.globals.cursor_viewport.is_null() {
                 let _ = (self.lib.proxy_marshal_array_flags)(
                     self.globals.cursor_viewport,
@@ -3981,6 +4198,7 @@ mod tests {
             fractional_scale_mgr_iface: lib.scaling.fractional_scale_manager,
             cursor_shape_mgr_iface: lib.cursor_shape.manager,
             cursor_shape_dev_iface: lib.cursor_shape.device,
+            toplevel_icon_mgr_iface: lib.toplevel_icon.manager,
             compositor: core::ptr::null_mut(),
             shm: core::ptr::null_mut(),
             wm_base: core::ptr::null_mut(),
@@ -4006,6 +4224,7 @@ mod tests {
             fractional_scale_manager: core::ptr::null_mut(),
             cursor_shape_manager: core::ptr::null_mut(),
             cursor_shape_device: core::ptr::null_mut(),
+            toplevel_icon_manager: core::ptr::null_mut(),
             relative_pointer: core::ptr::null_mut(),
             locked_pointer: core::ptr::null_mut(),
             locked_surface: core::ptr::null_mut(),

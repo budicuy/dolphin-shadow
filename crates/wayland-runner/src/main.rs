@@ -3,6 +3,7 @@
 
 mod dinput8_api;
 mod evdev_hub;
+mod exe_icon;
 mod ffi;
 mod gdi32_api;
 mod gdi32_wave5b;
@@ -496,6 +497,7 @@ fn run_cli() -> Result<i32, String> {
 
             let bytes =
                 std::fs::read(&path).map_err(|err| format!("failed to read {path}: {err}"))?;
+            exe_icon::init_from_main_exe(&path, &bytes);
             let extras = [
                 BuiltinRegistration {
                     name: "user32.dll",

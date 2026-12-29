@@ -52,6 +52,7 @@ const ERROR_SUCCESS: u32 = 0;
 const RID_INPUT: u32 = 0x1000_0003;
 const HWND_MESSAGE: u64 = 0xFFFF_FFFF_FFFF_FFFD;
 const WS_VISIBLE: u32 = 0x1000_0000;
+const WS_CHILD: u32 = 0x4000_0000;
 const WM_CREATE: u32 = 0x0001;
 const WM_NCCREATE: u32 = 0x0081;
 const WM_SIZE: u32 = 0x0005;
@@ -448,6 +449,7 @@ struct User32State {
     focus_hwnd: u64,
     capture_hwnd: u64,
     message_only_hwnds: Vec<u64>,
+    child_hwnds: Vec<u64>,
     dc_windows: Vec<(u64, u64)>,
     next_dc_handle: u64,
     hwnd_owner_tids: Vec<(u64, u32)>,
@@ -481,6 +483,7 @@ impl User32State {
             focus_hwnd: 0,
             capture_hwnd: 0,
             message_only_hwnds: Vec::new(),
+            child_hwnds: Vec::new(),
             dc_windows: Vec::new(),
             next_dc_handle: DC_HANDLE_BASE,
             hwnd_owner_tids: Vec::new(),
@@ -643,11 +646,52 @@ fn wide_to_utf8_string(units: &[u16]) -> String {
 ///
 /// # Returns
 /// `Some((wl_display, wl_surface))` bila jendela Wayland masih hidup.
+fn ensure_wayland_window_for_hwnd(
+    guard: &mut User32State,
+    hwnd: u64,
+) -> Option<(*mut u8, *mut u8)> {
+    if guard.message_only_hwnds.contains(&hwnd) || guard.child_hwnds.contains(&hwnd) {
+        return None;
+    }
+    if let Some(native_id) = lookup_native_window_id(&guard.registry, hwnd)
+        && native_id != 0
+        && let Some((_, wl_win)) = guard.windows.iter().find(|(id, _)| *id == native_id)
+    {
+        return Some((wl_win.display, wl_win.surface));
+    }
+    let (title_utf8, w, h) = {
+        let rec = guard.registry.get(WindowHandle(hwnd))?;
+        let title_utf8 = wide_to_utf8_string(&rec.title);
+        let w = rec.client_rect.right.saturating_sub(rec.client_rect.left);
+        let h = rec.client_rect.bottom.saturating_sub(rec.client_rect.top);
+        (title_utf8, w, h)
+    };
+    if w <= 1 || h <= 1 {
+        return None;
+    }
+    let wl_win = ensure_wayland(guard)
+        .and_then(|conn| conn.create_window(&title_utf8, w, h))
+        .ok()?;
+    let native_id = NEXT_NATIVE_ID.fetch_add(1, Ordering::Relaxed);
+    let ptrs = (wl_win.display, wl_win.surface);
+    if let Some(rec) = guard.registry.get_mut(WindowHandle(hwnd)) {
+        rec.native_handle = native_id;
+    } else {
+        if let Some(conn) = guard.wayland.as_mut() {
+            let _ = conn.dispatch_pending();
+            conn.destroy_window(wl_win);
+        }
+        return None;
+    }
+    guard.windows.push((native_id, wl_win));
+    guard.active_hwnd = hwnd;
+    guard.focus_hwnd = hwnd;
+    Some(ptrs)
+}
+
 pub fn lookup_wayland_window_ptrs(hwnd: u64) -> Option<(*mut u8, *mut u8)> {
-    let guard = state_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let native_id = lookup_native_window_id(&guard.registry, hwnd)?;
-    let (_, wl_win) = guard.windows.iter().find(|(id, _)| *id == native_id)?;
-    Some((wl_win.display, wl_win.surface))
+    let mut guard = state_lock().lock().unwrap_or_else(|e| e.into_inner());
+    ensure_wayland_window_for_hwnd(&mut guard, hwnd)
 }
 
 /// active_wayland_display_ptr - Mengembalikan `wl_display*` aktif bila koneksi Wayland sudah terbuka.
@@ -821,9 +865,10 @@ extern "win64" fn user32_create_window_ex_w(
     let title = read_wide_cstr(window_name_ptr, 128);
     let title_utf8 = wide_to_utf8_string(&title);
     let is_message_only = parent == HWND_MESSAGE;
-    let is_tiny_hidden =
-        (style & WS_VISIBLE) == 0 && width > 0 && height > 0 && width <= 1 && height <= 1;
-    let skip_wayland = is_message_only || is_tiny_hidden;
+    let is_child = (style & WS_CHILD) != 0 && parent != 0;
+    let is_hidden = (style & WS_VISIBLE) == 0;
+    let is_tiny = width > 0 && height > 0 && width <= 1 && height <= 1;
+    let skip_wayland = is_message_only || is_child || is_hidden || is_tiny;
     let w = if width > 0 { width } else { 1280 };
     let h = if height > 0 { height } else { 720 };
     let left = if x == i32::MIN { 0 } else { x };
@@ -862,6 +907,9 @@ extern "win64" fn user32_create_window_ex_w(
                     let _ = guard.queue_for_tid_mut(creator_tid);
                     if is_message_only {
                         guard.message_only_hwnds.push(hwnd.0);
+                    }
+                    if is_child {
+                        guard.child_hwnds.push(hwnd.0);
                     }
                     Some((hwnd.0, wnd_proc))
                 } else {
@@ -979,6 +1027,7 @@ extern "win64" fn user32_destroy_window(hwnd: u64) -> i32 {
     let mut guard = state_lock().lock().unwrap_or_else(|e| e.into_inner());
     release_pointer_lock_for_hwnd(&mut guard, hwnd);
     guard.dev_notifications.retain(|&(_, h, _, _)| h != hwnd);
+    guard.child_hwnds.retain(|&h| h != hwnd);
     let Some(native_id) = guard.registry.destroy_window(WindowHandle(hwnd)) else {
         linux_host::trace_named_call("user32.dll", "DestroyWindow", 0);
         return 0;
@@ -3419,6 +3468,7 @@ extern "win64" fn user32_show_window(hwnd: u64, cmd: i32) -> i32 {
             )
         });
         if rec_info.is_some() && cmd != 0 && !is_msg_only {
+            let _ = ensure_wayland_window_for_hwnd(&mut g, hwnd);
             g.active_hwnd = hwnd;
             g.focus_hwnd = hwnd;
         }
