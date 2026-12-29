@@ -42,6 +42,7 @@ const RID_INPUT: u32 = 0x1000_0003;
 const HWND_MESSAGE: u64 = 0xFFFF_FFFF_FFFF_FFFD;
 const WS_VISIBLE: u32 = 0x1000_0000;
 const WM_CREATE: u32 = 0x0001;
+const WM_NCCREATE: u32 = 0x0081;
 const WM_SIZE: u32 = 0x0005;
 const WM_ACTIVATE: u32 = 0x0006;
 const WM_SETFOCUS: u32 = 0x0007;
@@ -728,6 +729,7 @@ extern "win64" fn user32_create_window_ex_w(
                 .unwrap_or(0)
                 .to_ne_bytes(),
         );
+        let _ = call_wndproc_unlocked(wnd_proc, hwnd, WM_NCCREATE, 0, cs_lp);
         let _ = call_wndproc_unlocked(wnd_proc, hwnd, WM_CREATE, 0, cs_lp);
         if !skip_wayland && (style & WS_VISIBLE) != 0 {
             deliver_window_activation_messages(wnd_proc, hwnd, w, h);
@@ -754,12 +756,13 @@ fn deliver_window_activation_messages(wnd_proc: u64, hwnd: u64, w: i32, h: i32) 
 
 extern "win64" fn user32_def_window_proc_w(
     _hwnd: u64,
-    _msg: u32,
+    msg: u32,
     _wparam: u64,
     _lparam: i64,
 ) -> i64 {
-    linux_host::trace_named_call("user32.dll", "DefWindowProcW", 0);
-    0
+    let ret = i64::from(msg == WM_NCCREATE);
+    linux_host::trace_named_call("user32.dll", "DefWindowProcW", u64::try_from(ret).unwrap_or(0));
+    ret
 }
 
 extern "win64" fn user32_destroy_window(hwnd: u64) -> i32 {
@@ -4635,5 +4638,63 @@ mod tests {
         assert_eq!(us_qwerty_char_for_entry(np7_entry, false, false, true), Some(u32::from(b'7')));
         assert_eq!(us_qwerty_char_for_entry(np7_entry, true, false, true), None);
         assert_eq!(us_qwerty_char_for_entry(np7_entry, true, false, false), Some(u32::from(b'7')));
+    }
+
+    #[test]
+    fn user32_create_window_ex_w_dispatches_wm_nccreate_before_wm_create() {
+        static MSGS: std::sync::Mutex<Vec<(u32, u64)>> = std::sync::Mutex::new(Vec::new());
+        extern "win64" fn capture_wndproc(_hwnd: u64, msg: u32, _wp: u64, lp: i64) -> i64 {
+            let param = if (msg == 0x0081 || msg == 0x0001) && lp != 0 {
+                // SAFETY: `lp` menunjuk `CREATESTRUCTW` sementara selama `CreateWindowExW`.
+                unsafe {
+                    (*core::ptr::with_exposed_provenance::<CreateStructWLayout>(
+                        usize::try_from(u64::from_ne_bytes(lp.to_ne_bytes())).unwrap_or(0),
+                    ))
+                    .lp_create_params
+                }
+            } else {
+                0
+            };
+            MSGS.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((msg, param));
+            if msg == 0x0081 { 1 } else { 0 }
+        }
+        MSGS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        let cls_name: Vec<u16> = "WaveCNcCreateCls\0".encode_utf16().collect();
+        let wc = WndClassExWLayout {
+            cb_size: 80,
+            style: 0,
+            wnd_proc: u64::try_from((capture_wndproc as *const ()).addr()).unwrap_or(0),
+            cls_extra: 0,
+            wnd_extra: 0,
+            instance: 0x1_4000_0000,
+            icon: 0,
+            cursor: 0,
+            background: 0,
+            menu_name: core::ptr::null(),
+            class_name: cls_name.as_ptr(),
+            icon_sm: 0,
+        };
+        assert_ne!(user32_register_class_ex_w(&wc), 0);
+        let hwnd = user32_create_window_ex_w(
+            0,
+            cls_name.as_ptr(),
+            core::ptr::null(),
+            0,
+            0,
+            0,
+            1,
+            1,
+            HWND_MESSAGE,
+            0,
+            0x1_4000_0000,
+            core::ptr::with_exposed_provenance_mut(0xCAFE_BABEu64 as usize),
+        );
+        assert_ne!(hwnd, 0);
+        let msgs = MSGS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        assert_eq!(msgs, vec![(0x0081, 0xCAFE_BABE), (0x0001, 0xCAFE_BABE)]);
+        assert_eq!(user32_def_window_proc_w(hwnd, 0x0081, 0, 0), 1);
+        let _ = user32_destroy_window(hwnd);
     }
 }
