@@ -1485,6 +1485,16 @@ extern "win64" fn ole_co_revoke_init_spy(_cookie: u64) -> u32 {
     S_OK
 }
 
+extern "win64" fn ole_ro_init(init_type: u32) -> u32 {
+    const E_INVALIDARG: u32 = 0x8007_0057;
+    let coinit = match init_type {
+        0 => 0x2, // RO_INIT_SINGLETHREADED -> COINIT_APARTMENTTHREADED
+        1 => 0x0, // RO_INIT_MULTITHREADED -> COINIT_MULTITHREADED
+        _ => return E_INVALIDARG,
+    };
+    ole_co_init_ex(0, coinit)
+}
+
 /// resolve_ole32_symbol - Resolver builtin `ole32.dll` (16 simbol).
 pub fn resolve_ole32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> {
     let SymbolLookup::Name(name) = lookup else {
@@ -1508,6 +1518,8 @@ pub fn resolve_ole32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> 
         "OleUninitialize" => (ole_co_uninit as *const ()).addr(),
         "PropVariantClear" => (ole_prop_variant_clear as *const ()).addr(),
         "PropVariantCopy" => (ole_prop_variant_copy as *const ()).addr(),
+        "RoInitialize" => (ole_ro_init as *const ()).addr(),
+        "RoUninitialize" => (ole_co_uninit as *const ()).addr(),
         "StringFromGUID2" => (ole_string_from_guid2 as *const ()).addr(),
         _ => return None,
     };
@@ -1738,6 +1750,8 @@ mod tests {
         assert_eq!(ole_co_revoke_init_spy(cookie), S_OK);
         assert!(resolve_ole32_symbol(SymbolLookup::Name("OleInitialize")).is_some());
         assert!(resolve_ole32_symbol(SymbolLookup::Name("OleUninitialize")).is_some());
+        assert!(resolve_ole32_symbol(SymbolLookup::Name("RoInitialize")).is_some());
+        assert!(resolve_ole32_symbol(SymbolLookup::Name("RoUninitialize")).is_some());
     }
 
     #[test]

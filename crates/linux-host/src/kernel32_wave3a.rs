@@ -641,10 +641,59 @@ extern "win64" fn k32_load_library_ex_w(name: *const u16, _file: u64, _flags: u3
     win64_load_library_w(name)
 }
 
-extern "win64" fn k32_terminate_process(_process: u64, exit_code: u32) -> i32 {
-    crate::job_object::terminate_kill_on_close_jobs_on_exit();
-    crate::ipc_namespace::run_exit_cleanup_hook();
-    sys_exit_group(i32::from_ne_bytes(exit_code.to_ne_bytes()));
+extern "win64" fn k32_terminate_process(process: u64, exit_code: u32) -> i32 {
+    let self_pid = crate::syscall::sys_getpid();
+    let target_pid = if process == u64::MAX {
+        Some(self_pid)
+    } else {
+        with_active_runtime(|state| match state.handles.get(Handle(process)) {
+            Some(windows_runtime::handle_table::HandleEntry::ChildProcess(proc_id)) => {
+                state.process_manager.pid_for(proc_id)
+            }
+            Some(windows_runtime::handle_table::HandleEntry::RemoteProcess(pid)) => Some(pid.0),
+            _ => None,
+        })
+        .flatten()
+    };
+    let Some(tpid) = target_pid else {
+        set_current_last_error(windows_runtime::nt_types::Win32Error::ERROR_INVALID_HANDLE.0);
+        trace_named_call("kernel32.dll", "TerminateProcess", 0);
+        return 0;
+    };
+    if tpid == self_pid {
+        if crate::win64_api::is_loader_trace_enabled() {
+            let mut msg = SmallVec::<[u8; 96]>::new();
+            let _ = core::fmt::Write::write_fmt(
+                &mut crate::win64_api::StackFmtBuf(&mut msg),
+                format_args!("[EXIT pid={self_pid}] TerminateProcess(0x{exit_code:x})\n"),
+            );
+            let _ = crate::syscall::sys_write(
+                crate::syscall::FileDescriptor::STANDARD_ERROR,
+                &msg,
+            );
+        }
+        crate::job_object::terminate_kill_on_close_jobs_on_exit();
+        crate::ipc_namespace::run_exit_cleanup_hook();
+        sys_exit_group(i32::from_ne_bytes(exit_code.to_ne_bytes()));
+    }
+    if crate::win64_api::is_loader_trace_enabled() {
+        let mut msg = SmallVec::<[u8; 96]>::new();
+        let _ = core::fmt::Write::write_fmt(
+            &mut crate::win64_api::StackFmtBuf(&mut msg),
+            format_args!(
+                "[PROC pid={self_pid}] TerminateProcess(target_pid={tpid}, code=0x{exit_code:x})\n"
+            ),
+        );
+        let _ = crate::syscall::sys_write(crate::syscall::FileDescriptor::STANDARD_ERROR, &msg);
+    }
+    let ok = i32::from(
+        i32::try_from(tpid)
+            .ok()
+            .filter(|&p| p > 0)
+            .is_some_and(|p| crate::syscall::sys_kill(p, crate::syscall::SIGKILL).is_ok()),
+    );
+    trace_named_call("kernel32.dll", "TerminateProcess", u64::try_from(ok).unwrap_or(0));
+    ok
 }
 
 /// set_initial_command_line - Menetapkan command line proses awal dari path executable Windows.
@@ -4372,5 +4421,29 @@ mod tests {
         let _ = crate::win64_api::win64_close_handle(h_shm);
         let _ = crate::win64_api::win64_close_handle(h_ev2);
         let _ = crate::win64_api::win64_close_handle(h_ev1);
+    }
+
+    #[test]
+    fn k32_terminate_process_rejects_invalid_handle_instead_of_killing_self() {
+        let _serial = crate::win64_api::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
+        let mut thread_ctx = match crate::thread_context::ThreadContext::allocate(
+            0x1_4000_0000,
+            0x7FFF_1000,
+            0x7FFF_0000,
+        ) {
+            Ok(c) => c,
+            Err(err) => panic!("ThreadContext failed: {err:?}"),
+        };
+        let self_ptr = core::ptr::from_mut(&mut thread_ctx);
+        thread_ctx.set_host_context_ptr(self_ptr);
+        assert_eq!(thread_ctx.install_gs(), Ok(()));
+        let state = crate::win64_api::tests::make_test_state_for_sibling();
+        let lock = crate::FutexLock::new(state);
+        let _guard = crate::win64_api::ActiveRuntimeGuard::install(&lock);
+        assert_eq!(k32_terminate_process(0, 7), 0);
+        assert_eq!(
+            crate::win64_api::try_get_current_last_error(),
+            Some(windows_runtime::nt_types::Win32Error::ERROR_INVALID_HANDLE.0)
+        );
     }
 }
