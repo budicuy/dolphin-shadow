@@ -1244,7 +1244,7 @@ pub fn resolve_bcrypt_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress>
         let addr = (bcrypt_gen_random as *const ()).addr();
         return Some(VirtualAddress::new(u64::try_from(addr).ok()?));
     }
-    crate::crypto_provider::resolve_bcrypt_wave4c_symbol(name)
+    crate::win32::crypt32::resolve_bcrypt_wave4c_symbol(name)
         .or_else(|| crate::os_wave5a::resolve_bcrypt_wave5a_symbol(name))
 }
 

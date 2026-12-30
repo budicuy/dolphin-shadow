@@ -5,8 +5,6 @@
 
 pub mod platform;
 pub mod cef_os_wave5b;
-pub mod crypto_provider;
-pub mod crypto_wintrust_api;
 pub mod dxvk_support_api;
 pub mod runtime;
 pub mod win32;
@@ -19,7 +17,6 @@ pub mod os_wave5a;
 pub mod scm_device_api;
 pub mod token_crypto_wave5c;
 pub mod win64_api;
-pub mod ws2_32_api;
 
 use portable_executable::PortableExecutableError;
 
@@ -59,16 +56,16 @@ pub use win64_api::{
     close_win32_event_handle, dup_win32_event_handle, finalize_thread_exit_without_os_exit,
     set_last_error_code, signal_win32_event, trace_named_call, win64_heap_alloc, win64_heap_free,
 };
-pub use ws2_32_api::{
+pub use win32::ws2_32::{
     BUILTIN_WS2_32_HANDLE, DnsAddressRecord, DnsResolver, resolve_ws2_32_symbol,
     set_block_first_req_enabled, set_dns_resolver,
 };
-pub use crypto_provider::{CryptoProvider, CryptoProviderError, set_crypto_provider};
+pub use win32::crypt32::{CryptoProvider, CryptoProviderError, set_crypto_provider};
 pub use win32::misc::{
     BUILTIN_AVRT_HANDLE, BUILTIN_MFPLAT_HANDLE, BUILTIN_PROPSYS_HANDLE, BUILTIN_PSAPI_HANDLE,
     BUILTIN_RPCRT4_HANDLE,
 };
-pub use crypto_wintrust_api::{
+pub use win32::crypt32::{
     BUILTIN_CRYPT32_HANDLE, BUILTIN_WINTRUST_HANDLE, CryptoVerifier, load_system_ca_der_certs,
     resolve_crypt32_symbol, resolve_wintrust_symbol, set_crypto_verifier,
     set_stub_wintrust_enabled,

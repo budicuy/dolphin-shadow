@@ -355,7 +355,7 @@ define_traced_stub!(c32_verify_sig_ex, "crypt32.dll", "CryptVerifyCertificateSig
 /// resolve_crypt32_wave5a_symbol - Resolver 13 simbol tambahan `crypt32.dll` Wave 5A.
 pub fn resolve_crypt32_wave5a_symbol(name: &str) -> Option<VirtualAddress> {
     let addr = match name {
-        "CertAddStoreToCollection" => (crate::crypto_wintrust_api::crypt32_add_store_to_collection as *const ()).addr(),
+        "CertAddStoreToCollection" => (crate::win32::crypt32::crypt32_add_store_to_collection as *const ()).addr(),
         "CertCompareCertificateName" => (c32_cmp_cert_name as *const ()).addr(),
         "CertControlStore" => (c32_control_store as *const ()).addr(),
         "CertCreateCTLContext" => (c32_create_ctl as *const ()).addr(),
@@ -481,9 +481,9 @@ pub fn resolve_shlwapi_wave5a_symbol(name: &str) -> Option<VirtualAddress> {
 /// resolve_ws2_32_wave5a_symbol - Resolver 3 simbol tambahan `ws2_32.dll` Wave 5A.
 pub fn resolve_ws2_32_wave5a_symbol(name: &str) -> Option<VirtualAddress> {
     let addr = match name {
-        "WSAGetOverlappedResult" => (crate::ws2_32_api::ws2_get_overlapped_result as *const ()).addr(),
-        "WSARecvFrom" => (crate::ws2_32_api::ws2_wsa_recv_from as *const ()).addr(),
-        "WSASendTo" => (crate::ws2_32_api::ws2_wsa_send_to as *const ()).addr(),
+        "WSAGetOverlappedResult" => (crate::win32::ws2_32::ws2_get_overlapped_result as *const ()).addr(),
+        "WSARecvFrom" => (crate::win32::ws2_32::ws2_wsa_recv_from as *const ()).addr(),
+        "WSASendTo" => (crate::win32::ws2_32::ws2_wsa_send_to as *const ()).addr(),
         _ => return None,
     };
     Some(VirtualAddress::new(u64::try_from(addr).ok()?))

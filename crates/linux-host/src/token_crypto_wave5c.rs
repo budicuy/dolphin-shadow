@@ -9,7 +9,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use portable_executable::VirtualAddress;
 use windows_runtime::net_crypto::crypto_types::CryptoAlgorithm;
 
-use crate::crypto_provider::compute_hash_oneshot;
+use crate::win32::crypt32::compute_hash_oneshot;
 use crate::runtime::sync_primitives::FutexLock;
 use crate::win64_api::{set_last_error_code, trace_named_call};
 
@@ -726,7 +726,7 @@ pub fn resolve_token_crypto_wave5c_symbol(name: &str) -> Option<VirtualAddress> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::crypto_provider::{
+    use crate::win32::crypt32::{
         CRYPTO_PROVIDER_TEST_LOCK, CryptoProvider, CryptoProviderError, set_crypto_provider,
     };
     use crate::runtime::thread::ThreadContext;
