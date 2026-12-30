@@ -338,6 +338,27 @@ pub(super) unsafe extern "win64" fn resume_full_x64_context(context_record: *con
     );
 }
 
+/// win64_rtl_restore_context - Memulihkan register penuh dari `X64Context` dan melompat ke `rip`.
+///
+/// # Parameters
+/// - `context_record`: Pointer ke `CONTEXT` x64 sumber.
+/// - `_exception_record`: Parameter `ExceptionRecord` opsional Win32.
+///
+/// # Context
+/// ABI `extern "win64"` untuk `kernel32.dll!RtlRestoreContext` dan `ntdll.dll!RtlRestoreContext`.
+pub(crate) extern "win64" fn win64_rtl_restore_context(
+    context_record: *const X64Context,
+    _exception_record: *const ExceptionRecord,
+) {
+    if context_record.is_null() {
+        return;
+    }
+    trace_named_call("kernel32.dll", "RtlRestoreContext", 0);
+    // SAFETY: Pemanggil Win32 menjamin `context_record` memuat snapshot `X64Context` valid
+    // beserta `rsp` writable untuk trampoline `ret`.
+    unsafe { resume_full_x64_context(context_record) };
+}
+
 pub(super) fn lookup_function_entry_for_pc(
     control_pc: u64,
     is_return_address: bool,

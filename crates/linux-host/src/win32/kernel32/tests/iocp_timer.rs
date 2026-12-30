@@ -733,3 +733,92 @@ use super::*;
         drop(gs_guard);
     }
 
+    #[test]
+    fn kernel32_replace_file_a_path_cch_and_rtl_restore_context_resolve_and_operate() {
+        use crate::platform::syscall::{
+            O_CLOEXEC, O_CREAT, O_RDONLY, O_RDWR, O_TRUNC, sys_mkdirat, sys_openat, sys_read,
+            sys_write,
+        };
+        use windows_runtime::core::unicode::utf16le_to_utf8;
+
+        let Some(replace_a_va) = super::resolve_kernel32_symbol(SymbolLookup::Name("ReplaceFileA")) else {
+            panic!("missing kernel32.dll!ReplaceFileA");
+        };
+        let Some(combine_va) = super::resolve_kernel32_symbol(SymbolLookup::Name("PathCchCombineEx")) else {
+            panic!("missing kernel32.dll!PathCchCombineEx");
+        };
+        let Some(remove_va) = super::resolve_kernel32_symbol(SymbolLookup::Name("PathCchRemoveFileSpec")) else {
+            panic!("missing kernel32.dll!PathCchRemoveFileSpec");
+        };
+        assert!(super::resolve_kernel32_symbol(SymbolLookup::Name("RtlRestoreContext")).is_some());
+        assert!(crate::win32::ntdll::resolve_ntdll_symbol(SymbolLookup::Name("RtlRestoreContext")).is_some());
+
+        // SAFETY: Seluruh alamat berasal dari resolver fungsi `extern "win64"`.
+        let (replace_a, combine_ex, remove_spec) = unsafe {
+            (
+                core::mem::transmute::<
+                    *const (),
+                    extern "win64" fn(*const u8, *const u8, *const u8, u32, u64, u64) -> i32,
+                >(core::ptr::with_exposed_provenance::<()>(
+                    usize::try_from(replace_a_va.as_u64()).unwrap_or(0),
+                )),
+                core::mem::transmute::<
+                    *const (),
+                    extern "win64" fn(*mut u16, u64, *const u16, *const u16, u32) -> u32,
+                >(core::ptr::with_exposed_provenance::<()>(
+                    usize::try_from(combine_va.as_u64()).unwrap_or(0),
+                )),
+                core::mem::transmute::<
+                    *const (),
+                    extern "win64" fn(*mut u16, u64) -> u32,
+                >(core::ptr::with_exposed_provenance::<()>(
+                    usize::try_from(remove_va.as_u64()).unwrap_or(0),
+                )),
+            )
+        };
+
+        // PathCchCombineEx + PathCchRemoveFileSpec Win64 ABI check.
+        let mut out = [0u16; 64];
+        let base = utf8_to_utf16le("C:\\vkd3d\0");
+        let more = utf8_to_utf16le("cache\\d3d12.bin\0");
+        let out_cap = u64::try_from(out.len()).unwrap_or(0);
+        assert_eq!(combine_ex(out.as_mut_ptr(), out_cap, base.as_ptr(), more.as_ptr(), 0), 0);
+        assert_eq!(remove_spec(out.as_mut_ptr(), out_cap), 0);
+        let len = out.iter().position(|&c| c == 0).unwrap_or(out.len());
+        assert_eq!(utf16le_to_utf8(&out[..len]).as_slice(), b"C:\\vkd3d\\cache");
+
+        // ReplaceFileA check with backup.
+        let _serial = ACTIVE_RUNTIME_TEST_LOCK.lock();
+        let state = make_test_state_for_sibling();
+        let lock = FutexLock::new(state);
+        let _guard = ActiveRuntimeGuard::install(&lock);
+        let pid = crate::platform::syscall::sys_getpid();
+        let dir = alloc::format!("/tmp/win64_replacea_test_{pid}");
+        let mut dir_nul = dir.as_bytes().to_vec();
+        dir_nul.push(0);
+        let _ = sys_mkdirat(FileDescriptor::AT_FDCWD, &dir_nul, 0o755);
+        let p_dst = alloc::format!("{dir}/dst.bin\0");
+        let p_src = alloc::format!("{dir}/src.bin\0");
+        let p_bak = alloc::format!("{dir}/dst.bak\0");
+        for (p, data) in [(&p_dst, b"old".as_slice()), (&p_src, b"new".as_slice())] {
+            let Ok(fd) = sys_openat(FileDescriptor::AT_FDCWD, p.as_bytes(), O_CREAT | O_RDWR | O_TRUNC | O_CLOEXEC, 0o644) else {
+                panic!("create failed for {p}");
+            };
+            assert_eq!(sys_write(fd, data).ok(), Some(data.len()));
+            let _ = sys_close(fd);
+        }
+        assert_eq!(replace_a(p_dst.as_ptr(), p_src.as_ptr(), p_bak.as_ptr(), 0, 0, 0), 1);
+        for (p, expected) in [(&p_dst, b"new".as_slice()), (&p_bak, b"old".as_slice())] {
+            let Ok(fd) = sys_openat(FileDescriptor::AT_FDCWD, p.as_bytes(), O_RDONLY | O_CLOEXEC, 0) else {
+                panic!("open failed for {p}");
+            };
+            let mut buf = [0u8; 16];
+            let n = sys_read(fd, &mut buf).unwrap_or(0);
+            let _ = sys_close(fd);
+            assert_eq!(&buf[..n], expected);
+            let _ = sys_unlinkat(FileDescriptor::AT_FDCWD, p.as_bytes(), 0);
+        }
+        let _ = sys_unlinkat(FileDescriptor::AT_FDCWD, p_src.as_bytes(), 0);
+        let _ = sys_unlinkat(FileDescriptor::AT_FDCWD, &dir_nul, 0x200);
+    }
+

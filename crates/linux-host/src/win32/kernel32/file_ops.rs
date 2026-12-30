@@ -346,6 +346,93 @@ pub(crate) extern "win64" fn k32_replace_file_w(
     ret
 }
 
+/// k32_replace_file_a - Wrapper ANSI `ReplaceFileA` yang meneruskan ke `ReplaceFileW`.
+pub(crate) extern "win64" fn k32_replace_file_a(
+    replaced_ptr: *const u8,
+    replacement_ptr: *const u8,
+    backup_ptr: *const u8,
+    flags: u32,
+    exclude: u64,
+    reserved: u64,
+) -> i32 {
+    let (Some(dst_ansi), Some(src_ansi)) =
+        (read_ansi_bytes(replaced_ptr), read_ansi_bytes(replacement_ptr))
+    else {
+        set_current_last_error(ERROR_INVALID_PARAMETER);
+        trace_named_call("kernel32.dll", "ReplaceFileA", 0);
+        return 0;
+    };
+    let dst_w = ansi_to_wide_nul(&dst_ansi);
+    let src_w = ansi_to_wide_nul(&src_ansi);
+    let bak_w = read_ansi_bytes(backup_ptr).map(|b| ansi_to_wide_nul(&b));
+    let bak_ptr = bak_w.as_ref().map_or(core::ptr::null(), |b| b.as_ptr());
+    let ret = k32_replace_file_w(dst_w.as_ptr(), src_w.as_ptr(), bak_ptr, flags, exclude, reserved);
+    trace_named_call("kernel32.dll", "ReplaceFileA", u64::try_from(ret).unwrap_or(0));
+    ret
+}
+
+fn read_wide_slice(ptr: *const u16) -> Option<SmallVec<[u16; 256]>> {
+    if ptr.is_null() {
+        return None;
+    }
+    let mut out = SmallVec::<[u16; 256]>::new();
+    for offset in 0..32_767usize {
+        // SAFETY: Pemanggil Win32 menjamin `ptr` null-terminated UTF-16LE.
+        let ch = unsafe { ptr.add(offset).read_unaligned() };
+        if ch == 0 {
+            return Some(out);
+        }
+        out.push(ch);
+    }
+    None
+}
+
+/// k32_path_cch_combine_ex - Implementasi ABI Win64 untuk `PathCchCombineEx`.
+pub(crate) extern "win64" fn k32_path_cch_combine_ex(
+    out_ptr: *mut u16,
+    out_len: u64,
+    base_ptr: *const u16,
+    more_ptr: *const u16,
+    flags: u32,
+) -> u32 {
+    if out_ptr.is_null() || out_len == 0 {
+        return windows_runtime::core::path_cch::E_INVALIDARG;
+    }
+    let Ok(cap) = usize::try_from(out_len) else {
+        return windows_runtime::core::path_cch::E_INVALIDARG;
+    };
+    let base = read_wide_slice(base_ptr);
+    let more = read_wide_slice(more_ptr);
+    // SAFETY: `out_ptr` non-null dan pemanggil menjamin kapasitas `cap` elemen `u16`.
+    let out = unsafe { core::slice::from_raw_parts_mut(out_ptr, cap) };
+    let hr = windows_runtime::core::path_cch::path_cch_combine_ex(
+        out,
+        base.as_deref(),
+        more.as_deref(),
+        flags,
+    );
+    trace_named_call("kernel32.dll", "PathCchCombineEx", u64::from(hr));
+    hr
+}
+
+/// k32_path_cch_remove_file_spec - Implementasi ABI Win64 untuk `PathCchRemoveFileSpec`.
+pub(crate) extern "win64" fn k32_path_cch_remove_file_spec(
+    buf_ptr: *mut u16,
+    buf_len: u64,
+) -> u32 {
+    if buf_ptr.is_null() || buf_len == 0 {
+        return windows_runtime::core::path_cch::E_INVALIDARG;
+    }
+    let Ok(cap) = usize::try_from(buf_len) else {
+        return windows_runtime::core::path_cch::E_INVALIDARG;
+    };
+    // SAFETY: `buf_ptr` non-null dan pemanggil menjamin kapasitas `cap` elemen `u16`.
+    let buf = unsafe { core::slice::from_raw_parts_mut(buf_ptr, cap) };
+    let hr = windows_runtime::core::path_cch::path_cch_remove_file_spec(buf);
+    trace_named_call("kernel32.dll", "PathCchRemoveFileSpec", u64::from(hr));
+    hr
+}
+
 /// k32_copy_file_w - Menyalin isi berkas UTF-16 dari sumber ke tujuan.
 ///
 /// # Parameters

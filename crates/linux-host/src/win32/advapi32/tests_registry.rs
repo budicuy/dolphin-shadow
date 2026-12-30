@@ -535,3 +535,39 @@ fn advapi32_registry_persists_to_disk_and_enumerates_values_and_subkeys() {
     configure_registry_backing_file(b"");
     let _ = crate::platform::syscall::sys_unlinkat(FileDescriptor::AT_FDCWD, &path_nul, 0);
 }
+
+#[test]
+fn advapi32_reg_open_key_a_opens_existing_key_and_rejects_missing() {
+    let Some(va) = resolve_advapi32_ext_symbol("RegOpenKeyA") else {
+        panic!("missing advapi32.dll!RegOpenKeyA");
+    };
+    // SAFETY: Alamat berasal dari resolver ABI `extern "win64" fn(u64, *const u8, *mut u64) -> u32`.
+    let reg_open_key_a: extern "win64" fn(u64, *const u8, *mut u64) -> u32 = unsafe {
+        core::mem::transmute(core::ptr::with_exposed_provenance::<()>(
+            usize::try_from(va.as_u64()).unwrap_or(0),
+        ))
+    };
+    let mut created = 0u64;
+    let sub_w = utf8_to_utf16le("Software\\RegOpenKeyATest\0");
+    assert_eq!(
+        advapi32_reg_create_key_w(0x8000_0001, sub_w.as_ptr(), &mut created),
+        ERROR_SUCCESS
+    );
+    let mut opened = 0u64;
+    assert_eq!(
+        reg_open_key_a(0x8000_0001, c"Software\\RegOpenKeyATest".as_ptr().cast(), &mut opened),
+        ERROR_SUCCESS
+    );
+    assert_ne!(opened, 0);
+    // Null subkey opens root handle itself.
+    let mut self_h = 0u64;
+    assert_eq!(reg_open_key_a(0x8000_0001, core::ptr::null(), &mut self_h), ERROR_SUCCESS);
+    assert_eq!(self_h, 0x8000_0001);
+    // Missing subkey returns ERROR_FILE_NOT_FOUND and zeroes output.
+    let mut missing_h = 0xDEADu64;
+    assert_eq!(
+        reg_open_key_a(0x8000_0001, c"Software\\NoSuchRegOpenKeyA".as_ptr().cast(), &mut missing_h),
+        ERROR_FILE_NOT_FOUND
+    );
+    assert_eq!(missing_h, 0);
+}

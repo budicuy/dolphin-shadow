@@ -19,6 +19,21 @@ pub(super) extern "win64" fn advapi32_reg_delete_value_a(hkey: u64, val_name: *c
     }
 }
 
+pub(super) extern "win64" fn advapi32_reg_open_key_a(
+    hkey: u64,
+    sub_key: *const u8,
+    out_hkey: *mut u64,
+) -> u32 {
+    if sub_key.is_null() {
+        if !out_hkey.is_null() {
+            // SAFETY: Pemanggil Win32 menjamin `out_hkey` writable 8 byte.
+            unsafe { out_hkey.write(hkey) };
+        }
+        return ERROR_SUCCESS;
+    }
+    advapi32_reg_open_key_ex_a(hkey, sub_key, 0, 0x0002_0019, out_hkey)
+}
+
 pub(super) extern "win64" fn advapi32_reg_open_key_ex_a(
     hkey: u64,
     sub_key: *const u8,
@@ -601,6 +616,7 @@ pub fn resolve_advapi32_ext_symbol(name: &str) -> Option<VirtualAddress> {
     let addr = match name {
         "RegCreateKeyExW" => (advapi32_reg_create_key_ex_w as *const ()).addr(),
         "RegCreateKeyW" => (advapi32_reg_create_key_w as *const ()).addr(),
+        "RegOpenKeyA" => (advapi32_reg_open_key_a as *const ()).addr(),
         "RegOpenKeyExW" => (advapi32_reg_open_key_ex_w as *const ()).addr(),
         "RegOpenKeyExA" => (advapi32_reg_open_key_ex_a as *const ()).addr(),
         "RegQueryValueExW" => (advapi32_reg_query_value_ex_w as *const ()).addr(),

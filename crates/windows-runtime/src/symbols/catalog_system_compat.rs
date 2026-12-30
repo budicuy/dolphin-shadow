@@ -4,7 +4,7 @@
 use super::types::{OrdinalSymbolEntry, SymbolEntry, SymbolId};
 
 /// Jumlah simbol bernama tambahan domain kompatibilitas sistem di luar `FULL_SYMBOLS`.
-pub const SYSTEM_COMPAT_EXTRA_COUNT: usize = 17;
+pub const SYSTEM_COMPAT_EXTRA_COUNT: usize = 22;
 
 /// Jumlah entri simbol ordinal tambahan domain kompatibilitas sistem (`ws2_32`, `oleaut32`).
 pub const SYSTEM_COMPAT_ORDINAL_COUNT: usize = 2;
@@ -100,6 +100,32 @@ pub static SYSTEM_COMPAT_EXTRA_SYMBOLS: [SymbolEntry; SYSTEM_COMPAT_EXTRA_COUNT]
         id: SymbolId::SystemCompat(16),
         library: "pdh.dll",
         name: "PdhCloseQuery",
+    },
+    // Non-CRT Win32 additions for DX12 / vkd3d-proton (5)
+    SymbolEntry {
+        id: SymbolId::SystemCompat(17),
+        library: "advapi32.dll",
+        name: "RegOpenKeyA",
+    },
+    SymbolEntry {
+        id: SymbolId::SystemCompat(18),
+        library: "kernel32.dll",
+        name: "ReplaceFileA",
+    },
+    SymbolEntry {
+        id: SymbolId::SystemCompat(19),
+        library: "kernel32.dll",
+        name: "RtlRestoreContext",
+    },
+    SymbolEntry {
+        id: SymbolId::SystemCompat(20),
+        library: "kernel32.dll",
+        name: "PathCchCombineEx",
+    },
+    SymbolEntry {
+        id: SymbolId::SystemCompat(21),
+        library: "kernel32.dll",
+        name: "PathCchRemoveFileSpec",
     },
 ];
 

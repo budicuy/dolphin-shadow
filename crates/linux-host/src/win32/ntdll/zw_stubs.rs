@@ -278,6 +278,9 @@ pub(super) fn resolve_zw_symbol(name: &str) -> Option<VirtualAddress> {
         "ZwSetInformationProcess" => (ntdll_zw_set_information_process as *const ()).addr(),
         "ZwSetInformationThread" => (ntdll_nt_set_information_thread as *const ()).addr(),
         "ZwUnmapViewOfSection" => (ntdll_zw_unmap_view_of_section as *const ()).addr(),
+        "RtlRestoreContext" => {
+            (crate::win32::kernel32::win64_rtl_restore_context as *const ()).addr()
+        }
         _ => return None,
     };
     Some(VirtualAddress::new(u64::try_from(addr).ok()?))

@@ -7,6 +7,7 @@ pub mod handle_table;
 pub mod module_table;
 pub mod nt_types;
 pub mod path;
+pub mod path_cch;
 pub mod pe_synth;
 pub mod smbios;
 pub mod trace_filter;
