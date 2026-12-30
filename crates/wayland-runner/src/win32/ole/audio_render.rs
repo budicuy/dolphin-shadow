@@ -9,7 +9,81 @@ use linux_host::{
     close_win32_event_handle, dup_win32_event_handle, signal_win32_event,
 };
 
+fn is_mix_format_compatible(fmt: *const u8) -> bool {
+    if fmt.is_null() {
+        return true;
+    }
+    // SAFETY: `fmt` valid `WAVEFORMATEX` minimal 18 byte sesuai kontrak WASAPI.
+    let (tag, ch, rate, align, bits, cb) = unsafe {
+        (
+            fmt.cast::<u16>().read_unaligned(),
+            fmt.add(2).cast::<u16>().read_unaligned(),
+            fmt.add(4).cast::<u32>().read_unaligned(),
+            fmt.add(12).cast::<u16>().read_unaligned(),
+            fmt.add(14).cast::<u16>().read_unaligned(),
+            fmt.add(16).cast::<u16>().read_unaligned(),
+        )
+    };
+    if u32::from(ch) != CHANNELS
+        || rate != SAMPLE_RATE
+        || bits != BITS_PER_SAMPLE
+        || align != BLOCK_ALIGN
+    {
+        return false;
+    }
+    if tag == 0x0003 {
+        return true;
+    }
+    if tag == 0xFFFE && cb >= 22 {
+        // SAFETY: `cb >= 22` menjamin `WAVEFORMATEXTENSIBLE` 40 byte penuh (`SubFormat` @24).
+        let sub = unsafe { fmt.add(24).cast::<GuidLayout>().read_unaligned() };
+        return sub == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
+    }
+    false
+}
 
+/// ac_initialize - Memvalidasi kecocokan format mix audio sebelum inisialisasi stream WASAPI.
+pub(super) extern "win64" fn ac_initialize(
+    _this: *mut AudioClientObj,
+    _mode: u32,
+    _flags: u32,
+    _dur: i64,
+    _period: i64,
+    fmt: *const u8,
+    _session: *const GuidLayout,
+) -> u32 {
+    if !fmt.is_null() && !is_mix_format_compatible(fmt) {
+        return AUDCLNT_E_UNSUPPORTED_FORMAT;
+    }
+    S_OK
+}
+
+/// ac_is_format_supported - Memeriksa dukungan format mix WASAPI dan mengisi `*closest` pada mode shared.
+pub(super) extern "win64" fn ac_is_format_supported(
+    this: *mut AudioClientObj,
+    mode: u32,
+    fmt: *const u8,
+    closest: *mut *mut u8,
+) -> u32 {
+    if !closest.is_null() {
+        // SAFETY: `closest` writable 8 byte.
+        unsafe { closest.write(core::ptr::null_mut()) };
+    }
+    if fmt.is_null() || (mode == 0 && closest.is_null()) {
+        return E_POINTER;
+    }
+    if is_mix_format_compatible(fmt) {
+        return S_OK;
+    }
+    if mode == 0 {
+        let hr = ac_get_mix_format(this, closest);
+        if hr != S_OK {
+            return hr;
+        }
+        return S_FALSE;
+    }
+    AUDCLNT_E_UNSUPPORTED_FORMAT
+}
 
 pub(super) extern "win64" fn ac_start(this: *mut AudioClientObj) -> u32 {
     if this.is_null() {

@@ -821,5 +821,324 @@ mod cert_wintrust_tests {
             "closed store must be garbage-collected once its last CERT_CONTEXT is freed"
         );
     }
+
+    #[test]
+    fn wintrust_acquire_context_creates_catroot_and_calc_hash_works_when_stub_disabled() {
+        let mut thread_ctx = match crate::runtime::thread::ThreadContext::allocate(
+            0x1_4000_0000,
+            0x7FFF_1000,
+            0x7FFF_0000,
+        ) {
+            Ok(c) => c,
+            Err(err) => panic!("ThreadContext failed: {err:?}"),
+        };
+        let self_ptr = core::ptr::from_mut(&mut thread_ctx);
+        thread_ctx.set_host_context_ptr(self_ptr);
+        assert_eq!(thread_ctx.install_gs(), Ok(()));
+
+        let _serial = crate::win32::kernel32::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
+        let state = crate::win32::kernel32::tests::make_test_state_for_sibling();
+        let lock = crate::runtime::sync_primitives::FutexLock::new(state);
+        let _rt = crate::win32::kernel32::ActiveRuntimeGuard::install(&lock);
+
+        set_stub_wintrust_enabled(false);
+        let mut h_admin = 0u64;
+        assert_eq!(wintrust_acquire_context(&mut h_admin, 0, 0), 1);
+        assert_ne!(h_admin, 0);
+
+        // Pastikan folder catroot GUID tercipta di dalam prefix aktif.
+        let catroot_exists = crate::win32::kernel32::with_active_runtime(|st| {
+            let resolved = st.module_loader.filesystem().resolve_existing_path(
+                r"C:\windows\system32\catroot\{127d0a1d-4ef2-11d1-8608-00c04fc295ee}",
+            );
+            resolved.is_ok_and(|nul| {
+                crate::platform::syscall::sys_openat(
+                    crate::platform::syscall::FileDescriptor::AT_FDCWD,
+                    &nul,
+                    crate::platform::syscall::O_RDONLY | crate::platform::syscall::O_CLOEXEC,
+                    0,
+                )
+                .map(|fd| {
+                    let _ = crate::platform::syscall::sys_close(fd);
+                    true
+                })
+                .unwrap_or(false)
+            })
+        })
+        .unwrap_or(false);
+        assert!(catroot_exists, "CryptCATAdminAcquireContext must create catroot GUID directory");
+
+        // Buat file PE sementara lalu hitung hash 2 tahap via handle Win32.
+        let mut pe = alloc::vec![0u8; 0x400];
+        pe[0..2].copy_from_slice(b"MZ");
+        pe[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+        pe[0x86..0x88].copy_from_slice(&1u16.to_le_bytes());
+        pe[0x94..0x96].copy_from_slice(&0xF0u16.to_le_bytes());
+        let opt = 0x98usize;
+        pe[opt..opt + 2].copy_from_slice(&0x020Bu16.to_le_bytes());
+        pe[opt + 60..opt + 64].copy_from_slice(&0x200u32.to_le_bytes());
+        let sh = opt + 0xF0;
+        pe[sh..sh + 5].copy_from_slice(b".text");
+        pe[sh + 16..sh + 20].copy_from_slice(&0x200u32.to_le_bytes());
+        pe[sh + 20..sh + 24].copy_from_slice(&0x200u32.to_le_bytes());
+        pe[0x200] = 0xC3;
+
+        let expected = windows_runtime::net_crypto::digest::compute_pe_authenticode_digest(&pe, false);
+        let test_path_dos = r"C:\temp\wt_hash_test.exe";
+        let _ = crate::win32::kernel32::with_active_runtime(|st| {
+            let Some(c_map) = st
+                .module_loader
+                .filesystem()
+                .drive_map()
+                .find_drive(windows_runtime::core::path::DriveLetter::C)
+            else {
+                return;
+            };
+            let mut dir = smallvec::SmallVec::<[u8; 512]>::new();
+            dir.extend_from_slice(c_map.host_root());
+            if dir.last() != Some(&b'/') {
+                dir.push(b'/');
+            }
+            dir.extend_from_slice(b"temp\0");
+            let _ = crate::platform::syscall::sys_mkdirat(
+                crate::platform::syscall::FileDescriptor::AT_FDCWD,
+                &dir,
+                0o755,
+            );
+            if let Ok(nul) = st.module_loader.filesystem().resolve_path_for_create(test_path_dos)
+                && let Ok(fd) = crate::platform::syscall::sys_openat(
+                    crate::platform::syscall::FileDescriptor::AT_FDCWD,
+                    &nul,
+                    crate::platform::syscall::O_WRONLY
+                        | crate::platform::syscall::O_CREAT
+                        | crate::platform::syscall::O_TRUNC
+                        | crate::platform::syscall::O_CLOEXEC,
+                    0o644,
+                )
+            {
+                let _ = crate::platform::syscall::sys_write(fd, &pe);
+                let _ = crate::platform::syscall::sys_close(fd);
+            }
+        });
+        let wide_path = utf8_to_utf16le(test_path_dos);
+        let mut wide_nul = alloc::vec::Vec::with_capacity(wide_path.len() + 1);
+        wide_nul.extend_from_slice(&wide_path);
+        wide_nul.push(0);
+        let h_file = crate::win32::kernel32::win64_create_file_w(
+            wide_nul.as_ptr(),
+            0x8000_0000, // GENERIC_READ
+            1,
+            core::ptr::null_mut(),
+            3, // OPEN_EXISTING
+            0,
+            0,
+        );
+        assert_ne!(h_file, windows_runtime::core::nt_types::Handle::INVALID_HANDLE_VALUE.0);
+
+        let mut hash_len = 0u32;
+        assert_eq!(wintrust_calc_hash(h_file, &mut hash_len, core::ptr::null_mut(), 0), 1);
+        assert_eq!(hash_len, 20);
+        let mut hash_buf = [0u8; 20];
+        assert_eq!(wintrust_calc_hash(h_file, &mut hash_len, hash_buf.as_mut_ptr(), 0), 1);
+        assert_eq!(&hash_buf[..], expected.as_bytes());
+
+        // EnumCatalogFromHash pada catroot kosong wajib mengembalikan 0 dan ERROR_NOT_FOUND (1168).
+        assert_eq!(
+            wintrust_enum_catalog_from_hash(h_admin, hash_buf.as_ptr(), 20, 0, core::ptr::null_mut()),
+            0
+        );
+        assert_eq!(crate::win32::kernel32::win64_get_last_error(), 1168);
+        let _ = crate::win32::kernel32::win64_close_handle(h_file);
+        assert_eq!(wintrust_release_context(h_admin, 0), 1);
+        thread_ctx.clear_host_context_ptr();
+        thread_ctx.reset_gs();
+    }
+
+    #[test]
+    fn wintrust_win_verify_trust_populates_wthelper_state_and_rejects_unsigned_or_bad_digest() {
+        let _serial = crate::win32::kernel32::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
+        let state = crate::win32::kernel32::tests::make_test_state_for_sibling();
+        let lock = crate::runtime::sync_primitives::FutexLock::new(state);
+        let _rt = crate::win32::kernel32::ActiveRuntimeGuard::install(&lock);
+
+        // Pastikan seluruh simbol WTHelper* & WinVerifyTrustEx / CryptCATAdmin*2 teresolusi.
+        for sym in [
+            "CryptCATAdminAcquireContext2",
+            "CryptCATAdminCalcHashFromFileHandle2",
+            "WinVerifyTrustEx",
+            "WTHelperGetProvCertFromChain",
+            "WTHelperGetProvSignerFromChain",
+            "WTHelperProvDataFromStateData",
+        ] {
+            assert!(
+                resolve_wintrust_symbol(SymbolLookup::Name(sym)).is_some(),
+                "missing wintrust.dll!{sym}"
+            );
+        }
+
+        // Bangun PE unsigned dan PE signed dengan digest cocok vs tidak cocok.
+        let build_pe = |sig_digest_override: Option<[u8; 20]>| -> alloc::vec::Vec<u8> {
+            let mut pe = alloc::vec![0u8; 0x400];
+            pe[0..2].copy_from_slice(b"MZ");
+            pe[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+            pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+            pe[0x86..0x88].copy_from_slice(&1u16.to_le_bytes());
+            pe[0x94..0x96].copy_from_slice(&0xF0u16.to_le_bytes());
+            let opt = 0x98usize;
+            pe[opt..opt + 2].copy_from_slice(&0x020Bu16.to_le_bytes());
+            pe[opt + 60..opt + 64].copy_from_slice(&0x200u32.to_le_bytes());
+            let sh = opt + 0xF0;
+            pe[sh..sh + 5].copy_from_slice(b".text");
+            pe[sh + 16..sh + 20].copy_from_slice(&0x200u32.to_le_bytes());
+            pe[sh + 20..sh + 24].copy_from_slice(&0x200u32.to_le_bytes());
+            pe[0x200] = 0xC3;
+            let Some(dig) = sig_digest_override else {
+                return pe;
+            };
+            let cert = build_synthetic_x509_der(b"TestCodeSign", &[0x01]);
+            // SpcIndirectDataContent { data, messageDigest: DigestInfo { sha1, dig } }
+            let alg_sha1 = der_tlv(0x30, &der_tlv(0x06, &[0x2B, 0x0E, 0x03, 0x02, 0x1A]));
+            let mut di_body = alloc::vec::Vec::new();
+            di_body.extend_from_slice(&alg_sha1);
+            di_body.extend_from_slice(&der_tlv(0x04, &dig));
+            let mut spc_body = alloc::vec::Vec::new();
+            spc_body.extend_from_slice(&der_tlv(0x30, &[]));
+            spc_body.extend_from_slice(&der_tlv(0x30, &di_body));
+            let spc = der_tlv(0x30, &spc_body);
+            let mut eci_body = alloc::vec::Vec::new();
+            eci_body.extend_from_slice(&der_tlv(0x06, &[0x2B, 0x06, 0x01, 0x04, 0x01, 0x82, 0x37, 0x02, 0x01, 0x04]));
+            eci_body.extend_from_slice(&der_tlv(0xA0, &spc));
+            let mut sd_body = alloc::vec::Vec::new();
+            sd_body.extend_from_slice(&der_tlv(0x02, &[1]));
+            sd_body.extend_from_slice(&der_tlv(0x31, &[]));
+            sd_body.extend_from_slice(&der_tlv(0x30, &eci_body));
+            sd_body.extend_from_slice(&der_tlv(0xA0, &cert));
+            sd_body.extend_from_slice(&der_tlv(0x31, &[]));
+            let ci = der_tlv(0x30, &[
+                der_tlv(0x06, &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x07, 0x02]),
+                der_tlv(0xA0, &der_tlv(0x30, &sd_body)),
+            ].concat());
+            let mut wc = alloc::vec::Vec::new();
+            let dw_len = u32::try_from(8 + ci.len()).unwrap_or(8);
+            wc.extend_from_slice(&dw_len.to_le_bytes());
+            wc.extend_from_slice(&0x0200u16.to_le_bytes());
+            wc.extend_from_slice(&0x0002u16.to_le_bytes()); // WIN_CERT_TYPE_PKCS_SIGNED_DATA
+            wc.extend_from_slice(&ci);
+            let cert_off = u32::try_from(pe.len()).unwrap_or(0);
+            let cert_sz = u32::try_from(wc.len()).unwrap_or(0);
+            pe[opt + 112 + 32..opt + 112 + 36].copy_from_slice(&cert_off.to_le_bytes());
+            pe[opt + 112 + 36..opt + 112 + 40].copy_from_slice(&cert_sz.to_le_bytes());
+            pe.extend_from_slice(&wc);
+            pe
+        };
+
+        let write_temp = |dos: &str, bytes: &[u8]| {
+            let _ = crate::win32::kernel32::with_active_runtime(|st| {
+                let Some(c_map) = st
+                    .module_loader
+                    .filesystem()
+                    .drive_map()
+                    .find_drive(windows_runtime::core::path::DriveLetter::C)
+                else {
+                    return;
+                };
+                let mut dir = smallvec::SmallVec::<[u8; 512]>::new();
+                dir.extend_from_slice(c_map.host_root());
+                if dir.last() != Some(&b'/') {
+                    dir.push(b'/');
+                }
+                dir.extend_from_slice(b"temp\0");
+                let _ = crate::platform::syscall::sys_mkdirat(
+                    crate::platform::syscall::FileDescriptor::AT_FDCWD,
+                    &dir,
+                    0o755,
+                );
+                if let Ok(nul) = st.module_loader.filesystem().resolve_path_for_create(dos)
+                    && let Ok(fd) = crate::platform::syscall::sys_openat(
+                        crate::platform::syscall::FileDescriptor::AT_FDCWD,
+                        &nul,
+                        crate::platform::syscall::O_WRONLY
+                            | crate::platform::syscall::O_CREAT
+                            | crate::platform::syscall::O_TRUNC
+                            | crate::platform::syscall::O_CLOEXEC,
+                        0o644,
+                    )
+                {
+                    let _ = crate::platform::syscall::sys_write(fd, bytes);
+                    let _ = crate::platform::syscall::sys_close(fd);
+                }
+            });
+        };
+
+        let unsigned = build_pe(None);
+        let good_dig = match windows_runtime::net_crypto::digest::compute_pe_authenticode_digest(&unsigned, false) {
+            windows_runtime::net_crypto::digest::AuthenticodeDigest::Sha1(d) => d,
+            _ => [0u8; 20],
+        };
+        let bad_signed = build_pe(Some([0x55u8; 20]));
+        let good_signed = build_pe(Some(good_dig));
+
+        write_temp(r"C:\temp\wt_unsigned.exe", &unsigned);
+        write_temp(r"C:\temp\wt_bad.exe", &bad_signed);
+        write_temp(r"C:\temp\wt_good.exe", &good_signed);
+
+        // 1. Unsigned -> TRUST_E_NOSIGNATURE (0x800B0100)
+        set_stub_wintrust_enabled(false);
+        let run_wvt = |dos: &str, action: u32, prev_state: u64| -> (u32, u64) {
+            let w = utf8_to_utf16le(dos);
+            let mut wn = alloc::vec::Vec::with_capacity(w.len() + 1);
+            wn.extend_from_slice(&w);
+            wn.push(0);
+            let fi = super::super::authenticode::WinTrustFileInfoLayout {
+                cb_struct: 32,
+                padding0: 0,
+                pcwsz_file_path: wn.as_ptr().addr() as u64,
+                h_file: 0,
+                pg_known_subject: 0,
+            };
+            let mut wd = super::super::authenticode::WinTrustDataLayout {
+                cb_struct: 88,
+                padding0: 0,
+                p_policy_callback_data: 0,
+                p_sip_client_data: 0,
+                dw_ui_choice: 2,
+                fdw_revocation_checks: 0,
+                dw_union_choice: 1, // WTD_CHOICE_FILE
+                padding1: 0,
+                p_union: core::ptr::from_ref(&fi).addr() as u64,
+                dw_state_action: action,
+                padding2: 0,
+                h_wvt_state_data: prev_state,
+                pwsz_url_reference: 0,
+                dw_prov_flags: 0,
+                dw_ui_context: 0,
+                p_signature_settings: 0,
+            };
+            let rc = wintrust_win_verify_trust(0, 0, core::ptr::from_mut(&mut wd).addr() as u64);
+            (rc, wd.h_wvt_state_data)
+        };
+
+        let (rc_u, _) = run_wvt(r"C:\temp\wt_unsigned.exe", 0, 0);
+        assert_eq!(rc_u, 0x800B_0100);
+        let (rc_b, _) = run_wvt(r"C:\temp\wt_bad.exe", 0, 0);
+        assert_eq!(rc_b, 0x8009_6010);
+
+        for stub_mode in [false, true] {
+            set_stub_wintrust_enabled(stub_mode);
+            let (rc_g, st_h) = run_wvt(r"C:\temp\wt_good.exe", 1, 0);
+            assert_eq!(rc_g, 0, "stub_mode={stub_mode}");
+            assert_ne!(st_h, 0, "hWVTStateData must be non-null");
+            let prov = wintrust_helper_prov_data_from_state_data(st_h);
+            assert_ne!(prov, 0);
+            let sgnr = wintrust_helper_get_prov_signer_from_chain(prov, 0, 0, 0);
+            assert_ne!(sgnr, 0);
+            let (rc_c, cleared) = run_wvt(r"C:\temp\wt_good.exe", 2, st_h);
+            assert_eq!(rc_c, 0);
+            assert_eq!(cleared, 0);
+            assert_eq!(wintrust_helper_prov_data_from_state_data(st_h), 0);
+        }
+        set_stub_wintrust_enabled(false);
+    }
     
 }

@@ -2,6 +2,7 @@
 //! Subsistem `kernel32.dll`: memori, file, proses/thread, sinkronisasi NTSync, SEH, IOCP, dan kompatibilitas.
 
 mod common;
+mod compat_ansi;
 pub mod compat;
 mod dispatch;
 pub mod ext_a;

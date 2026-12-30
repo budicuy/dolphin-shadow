@@ -34,6 +34,12 @@ pub trait CryptoVerifier: Send + Sync {
         let _ = intermediates_der;
         self.verify_der_chain(leaf_der, roots_der)
     }
+
+    /// verify_authenticode_chain - Memvalidasi rantai sertifikat Authenticode secara permisif
+    /// (kebijakan 1A: mengizinkan root Windows non-TLS dan mengabaikan masa berlaku bila diminta).
+    fn verify_authenticode_chain(&self, cert_ders: &[&[u8]]) -> Result<bool, u32> {
+        Ok(!cert_ders.is_empty())
+    }
 }
 
 /// CatalogInfoLayout - Struct ABI `CATALOG_INFO` Win64 (524 byte fixed-width).

@@ -451,3 +451,74 @@ use portable_executable::SymbolLookup;
             assert_eq!(((*(*enumerator).vtbl).release)(enumerator), 0);
         }
     }
+
+    #[test]
+    fn wasapi_is_format_supported_rejects_16ch_with_s_false_and_closest_2ch_mix_format() {
+        let mut enum_raw: *mut u8 = core::ptr::null_mut();
+        assert_eq!(
+            ole_co_create_instance(
+                &CLSID_MMDEVICE_ENUMERATOR,
+                core::ptr::null_mut(),
+                1,
+                &IID_IMMDEVICE_ENUMERATOR,
+                &mut enum_raw,
+            ),
+            S_OK
+        );
+        let enumerator = enum_raw.cast::<MmDeviceEnumeratorObj>();
+        // SAFETY: Vtable COM statis valid.
+        unsafe {
+            let mut dev: *mut MmDeviceObj = core::ptr::null_mut();
+            assert_eq!(
+                ((*(*enumerator).vtbl).get_default_audio_endpoint)(enumerator, 0, 0, &mut dev),
+                S_OK
+            );
+            let mut client_raw: *mut u8 = core::ptr::null_mut();
+            assert_eq!(
+                ((*(*dev).vtbl).activate)(dev, &IID_IAUDIO_CLIENT, 1, core::ptr::null(), &mut client_raw),
+                S_OK
+            );
+            let client = client_raw.cast::<AudioClientObj>();
+            // Build 16-ch 48kHz 32-bit IEEE float WAVEFORMATEX (CriWare probe).
+            let mut fmt16 = [0u8; 40];
+            fmt16[0..2].copy_from_slice(&0x0003u16.to_le_bytes()); // WAVE_FORMAT_IEEE_FLOAT
+            fmt16[2..4].copy_from_slice(&16u16.to_le_bytes()); // nChannels = 16
+            fmt16[4..8].copy_from_slice(&48_000u32.to_le_bytes()); // nSamplesPerSec = 48000
+            fmt16[8..12].copy_from_slice(&(48_000u32 * 64).to_le_bytes());
+            fmt16[12..14].copy_from_slice(&64u16.to_le_bytes()); // nBlockAlign = 64
+            fmt16[14..16].copy_from_slice(&32u16.to_le_bytes()); // wBitsPerSample = 32
+
+            let mut closest: *mut u8 = core::ptr::null_mut();
+            let hr_sup = ((*(*client).vtbl).is_format_supported)(
+                client,
+                0, // AUDCLNT_SHAREMODE_SHARED
+                fmt16.as_ptr(),
+                &mut closest,
+            );
+            assert_eq!(hr_sup, 1, "16-ch shared probe must return S_FALSE (1)");
+            assert!(!closest.is_null(), "closest match must be populated");
+            let closest_ch = closest.add(2).cast::<u16>().read_unaligned();
+            let closest_rate = closest.add(4).cast::<u32>().read_unaligned();
+            assert_eq!(closest_ch, 2);
+            assert_eq!(closest_rate, 48_000);
+            ole_co_task_mem_free(closest);
+
+            let hr_init = ((*(*client).vtbl).initialize)(
+                client,
+                0,
+                0,
+                0,
+                0,
+                fmt16.as_ptr(),
+                core::ptr::null(),
+            );
+            assert_eq!(
+                hr_init, 0x8889_0008,
+                "Initialize with unsupported 16-ch format must return AUDCLNT_E_UNSUPPORTED_FORMAT"
+            );
+
+            assert_eq!(((*(*client).vtbl).release)(client), 0);
+            assert_eq!(((*(*dev).vtbl).release)(dev), 0);
+            assert_eq!(((*(*enumerator).vtbl).release)(enumerator), 0);
+        }
+    }

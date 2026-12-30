@@ -4,4 +4,5 @@
 pub mod cert_pem;
 pub mod crt_helpers;
 pub mod crypto_types;
+pub mod digest;
 pub mod net_types;

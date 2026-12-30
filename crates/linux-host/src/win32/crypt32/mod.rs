@@ -1,6 +1,7 @@
 // Copyright (c) budicuy by dolphin developer 2026
 //! Subsistem kriptografi & verifikasi tanda tangan: `crypt32.dll`, `wintrust.dll`, dan `CryptoProvider`.
 
+mod authenticode;
 pub mod bcrypt;
 mod cert_chain;
 mod cert_store;

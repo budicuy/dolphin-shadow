@@ -792,3 +792,28 @@ use super::*;
         }
     }
 
+    #[test]
+    fn kernel32_compat_ansi_and_find_resource_ex_and_affinity_resolve() {
+        for sym in [
+            "FindResourceExW",
+            "FindResourceExA",
+            "EnumResourceNamesA",
+            "EnumResourceLanguagesA",
+            "EnumResourceLanguagesW",
+            "EnumResourceTypesA",
+            "EnumResourceTypesW",
+            "SetProcessAffinityMask",
+            "GetEnvironmentStrings",
+            "FreeEnvironmentStringsA",
+            "LCMapStringA",
+            "GetStringTypeA",
+            "GetLocaleInfoA",
+        ] {
+            assert!(
+                super::resolve_kernel32_symbol(portable_executable::SymbolLookup::Name(sym))
+                    .is_some(),
+                "missing kernel32!{sym}"
+            );
+        }
+    }
+

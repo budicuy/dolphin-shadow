@@ -23,6 +23,7 @@ pub use linux_host::win32::handles::BUILTIN_OLE32_HANDLE;
 pub use linux_host::win32::handles::BUILTIN_OLEAUT32_HANDLE;
 
 pub(super) const S_OK: u32 = 0;
+pub(super) const S_FALSE: u32 = 1;
 pub(super) const E_NOTIMPL: u32 = 0x8000_4001;
 pub(super) const E_NOINTERFACE: u32 = 0x8000_4002;
 pub(super) const E_POINTER: u32 = 0x8000_4003;
@@ -30,7 +31,8 @@ pub(super) const E_INVALIDARG: u32 = 0x8007_0057;
 pub(super) const CLASS_E_CLASSNOTAVAILABLE: u32 = 0x8004_0111;
 pub(super) const CO_E_NOTINITIALIZED: u32 = 0x8004_01F0;
 pub(super) const AUDCLNT_E_BUFFER_TOO_LARGE: u32 = 0x8889_0006;
-pub(super) const AUDCLNT_E_OUTOFORDER: u32 = 0x8889_0008;
+pub(super) const AUDCLNT_E_OUTOFORDER: u32 = 0x8889_0007;
+pub(super) const AUDCLNT_E_UNSUPPORTED_FORMAT: u32 = 0x8889_0008;
 
 pub(super) const IID_IUNKNOWN: GuidLayout = GuidLayout {
     data1: 0x0000_0000,
@@ -887,9 +889,6 @@ pub(super) extern "win64" fn ac_release(this: *mut AudioClientObj) -> u32 {
         prev.saturating_sub(1)
     }
 }
-pub(super) extern "win64" fn ac_initialize(_this: *mut AudioClientObj, _mode: u32, _flags: u32, _dur: i64, _period: i64, _fmt: *const u8, _session: *const GuidLayout) -> u32 {
-    S_OK
-}
 pub(super) extern "win64" fn ac_get_buffer_size(this: *mut AudioClientObj, out: *mut u32) -> u32 {
     if this.is_null() || out.is_null() {
         return E_POINTER;
@@ -915,13 +914,6 @@ pub(super) extern "win64" fn ac_get_padding(this: *mut AudioClientObj, out: *mut
     let pad = unsafe { (*this).sink.padding_frames() };
     // SAFETY: `out` writable 4 byte.
     unsafe { out.write(pad) };
-    S_OK
-}
-pub(super) extern "win64" fn ac_is_format_supported(_this: *mut AudioClientObj, _mode: u32, _fmt: *const u8, closest: *mut *mut u8) -> u32 {
-    if !closest.is_null() {
-        // SAFETY: `closest` writable 8 byte.
-        unsafe { closest.write(core::ptr::null_mut()) };
-    }
     S_OK
 }
 pub(super) extern "win64" fn ac_get_mix_format(_this: *mut AudioClientObj, out: *mut *mut u8) -> u32 {

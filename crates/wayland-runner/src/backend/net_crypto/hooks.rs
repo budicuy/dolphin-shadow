@@ -112,9 +112,7 @@ impl DnsResolver for GlibcDnsResolver {
                 ..hints
             };
             // SAFETY: fallback tanpa `AI_ADDRCONFIG` untuk lingkungan loopback-only.
-            rc = unsafe {
-                getaddrinfo(c_node.as_ptr(), service_ptr, &fallback_hints, &mut res_head)
-            };
+            rc = unsafe { getaddrinfo(c_node.as_ptr(), service_ptr, &fallback_hints, &mut res_head) };
         }
         if rc != 0 || res_head.is_null() {
             return Err(11001);
@@ -250,6 +248,10 @@ pub static OPENSSL_CRYPTO_VERIFIER: OpenSslCryptoVerifier = OpenSslCryptoVerifie
 impl CryptoVerifier for OpenSslCryptoVerifier {
     fn verify_der_chain(&self, leaf_der: &[u8], roots_der: &[Vec<u8>]) -> bool {
         self.verify_der_chain_with_intermediates(leaf_der, &[], roots_der)
+    }
+
+    fn verify_authenticode_chain(&self, cert_ders: &[&[u8]]) -> Result<bool, u32> {
+        super::authenticode::verify_authenticode_cert_chain(cert_ders)
     }
 
     fn verify_der_chain_with_intermediates(
