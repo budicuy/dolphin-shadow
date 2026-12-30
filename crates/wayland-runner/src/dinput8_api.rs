@@ -14,7 +14,7 @@ use windows_runtime::input::hid_gamepad::{
 };
 use windows_runtime::core::nt_types::ModuleHandle;
 
-use crate::evdev_hub::global_evdev_hub;
+use crate::backend::input::evdev::global_evdev_hub;
 use crate::user32_api::{set_directinput_mouse_exclusive, snapshot_dinput_mouse_keyboard};
 
 /// Handle sintetis modul builtin `dinput8.dll` (dibagikan dengan `linux-host::os_wave5a`).

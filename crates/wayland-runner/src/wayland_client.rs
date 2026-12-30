@@ -9,7 +9,7 @@ use std::ffi::CString;
 use std::sync::OnceLock;
 
 use crate::backend::process::ffi::DynamicLibrary;
-use crate::xkb_keymap::{ModifierFlags, XkbKeyText, XkbKeymapState};
+use crate::backend::input::xkb::{ModifierFlags, XkbKeyText, XkbKeymapState};
 use crate::wayland_protocol::{
     CursorShapeInterfaces, ScalingInterfaces, ToplevelIconInterfaces, UnstablePointerInterfaces,
     WL_BUFFER_DESTROY, WL_COMPOSITOR_CREATE_SURFACE, WL_DATA_DEVICE_MGR_GET_DATA_DEVICE,
@@ -4256,8 +4256,8 @@ mod tests {
         };
         let mut globals = Box::new(make_test_globals(lib));
         let data = core::ptr::from_mut(globals.as_mut()).cast::<c_void>();
-        let bytes = crate::xkb_keymap::tests::MINIMAL_US_KEYMAP.as_bytes();
-        let fd = crate::xkb_keymap::tests::write_pipe_fd(bytes);
+        let bytes = crate::backend::input::xkb::tests::MINIMAL_US_KEYMAP.as_bytes();
+        let fd = crate::backend::input::xkb::tests::write_pipe_fd(bytes);
         let len = u32::try_from(bytes.len()).unwrap_or(0);
         // SAFETY: `data` menunjuk `Box<RegistryGlobals>` lokal yang valid.
         unsafe {

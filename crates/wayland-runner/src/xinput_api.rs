@@ -12,7 +12,7 @@ use windows_runtime::input::xinput_types::{
     XInputVibrationLayout,
 };
 
-use crate::evdev_hub::global_evdev_hub;
+use crate::backend::input::evdev::global_evdev_hub;
 
 /// Handle sintetis modul builtin `xinput1_4.dll` (dibagikan oleh alias `1_3` & `9_1_0`).
 pub use linux_host::win32::handles::BUILTIN_XINPUT_HANDLE;
@@ -252,7 +252,7 @@ pub fn resolve_xinput_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::evdev_hub::{EvdevHub, FfEffectLayout, InputAbsInfoLayout, InputEventLayout};
+    use crate::backend::input::evdev::{EvdevHub, FfEffectLayout, InputAbsInfoLayout, InputEventLayout};
     use std::path::Path;
 
     #[test]

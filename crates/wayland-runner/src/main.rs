@@ -3,12 +3,10 @@
 
 mod backend;
 mod dinput8_api;
-mod evdev_hub;
 mod gdi32_api;
 mod gdi32_wave5b;
 mod gdi_bitmap;
 mod hid_api;
-mod input_hub;
 mod ole_com_api;
 mod setupapi_hid_api;
 mod user32_api;
@@ -17,7 +15,6 @@ mod wayland_client;
 mod wayland_protocol;
 mod winhttp_api;
 mod xinput_api;
-mod xkb_keymap;
 
 use std::path::Path;
 use std::process::ExitCode;
@@ -570,7 +567,7 @@ fn run_cli() -> Result<i32, String> {
                 dns_resolver: Some(&backend::net_crypto::hooks::GLIBC_DNS_RESOLVER),
                 crypto_verifier: Some(&backend::net_crypto::hooks::OPENSSL_CRYPTO_VERIFIER),
                 crypto_provider: Some(&backend::net_crypto::hooks::OPENSSL_CRYPTO_PROVIDER),
-                hid_device_hook: Some(&evdev_hub::EVDEV_HID_HOOK),
+                hid_device_hook: Some(&backend::input::evdev::EVDEV_HID_HOOK),
                 extra_builtins: &extras,
                 compat_options,
                 drive_map: drive_map_opt,

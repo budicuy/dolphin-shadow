@@ -13,7 +13,7 @@ use windows_runtime::input::hid_gamepad::{
 use windows_runtime::core::nt_types::ModuleHandle;
 use windows_runtime::utf8_to_utf16le;
 
-use crate::evdev_hub::global_evdev_hub;
+use crate::backend::input::evdev::global_evdev_hub;
 
 /// Handle modul builtin `setupapi.dll` (berbagi slot dengan stub DXVK `linux-host`).
 pub const BUILTIN_SETUPAPI_HANDLE: ModuleHandle = dxvk_base::BUILTIN_SETUPAPI_HANDLE;

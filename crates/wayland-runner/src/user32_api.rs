@@ -19,7 +19,7 @@ use windows_runtime::input::window_types::{
 };
 use windows_runtime::Win32Error;
 
-use crate::input_hub::{
+use crate::backend::input::hub::{
     AtomicKeyBitmap, InputHub, RawDeviceListEntryLayout, RawInputPacket, RawKeyboardPacket,
     RawMousePacket,
 };
@@ -30,7 +30,7 @@ use crate::wayland_client::{
     FractionalScale120, WaylandConnection, WaylandInputEvent, WaylandWindowHandle,
     logical_coord_to_physical,
 };
-use crate::xkb_keymap::{ModifierFlags, XkbKeyText};
+use crate::backend::input::xkb::{ModifierFlags, XkbKeyText};
 
 /// Handle sintetis modul builtin `user32.dll`.
 pub use linux_host::win32::handles::BUILTIN_USER32_HANDLE;
@@ -3147,7 +3147,7 @@ fn dispatch_gamepad_hotplug_messages(
                 target_hwnd
             };
             if ri_hwnd != 0 {
-                let h_device = crate::input_hub::RAW_DEVICE_HID_HANDLE_BASE
+                let h_device = crate::backend::input::hub::RAW_DEVICE_HID_HANDLE_BASE
                     .saturating_add(u64::try_from(slot).unwrap_or(0));
                 state.push_msg_for_hwnd(
                     ri_hwnd,
@@ -3180,7 +3180,7 @@ fn pump_wayland_into_state(state: &mut User32State) {
         apply_wayland_event_to_state(state, target_hwnd, ev);
     }
     let wants_hid_packets = state.hub.hid_reg.is_registered();
-    let (hotplug, hid_reports) = if let Ok(mut ev_hub) = crate::evdev_hub::global_evdev_hub().lock()
+    let (hotplug, hid_reports) = if let Ok(mut ev_hub) = crate::backend::input::evdev::global_evdev_hub().lock()
     {
         let hp = ev_hub.drain_hotplug_events();
         let reports = if wants_hid_packets {
@@ -3198,12 +3198,12 @@ fn pump_wayland_into_state(state: &mut User32State) {
     if !hid_reports.is_empty() {
         let time_ms = state.last_msg_time;
         for (slot, report) in hid_reports {
-            let h_device = crate::input_hub::RAW_DEVICE_HID_HANDLE_BASE
+            let h_device = crate::backend::input::hub::RAW_DEVICE_HID_HANDLE_BASE
                 .saturating_add(u64::try_from(slot).unwrap_or(0));
             push_raw_packet(
                 state,
                 target_hwnd,
-                RawInputPacket::Hid(crate::input_hub::RawHidPacket { h_device, report }),
+                RawInputPacket::Hid(crate::backend::input::hub::RawHidPacket { h_device, report }),
                 time_ms,
             );
         }
@@ -4181,14 +4181,14 @@ extern "win64" fn user32_destroy_icon(hicon: u64) -> i32 {
     i32::from(removed)
 }
 fn collect_raw_hid_devices() -> Vec<(u64, u16, u16)> {
-    let Ok(mut ev) = crate::evdev_hub::global_evdev_hub().lock() else {
+    let Ok(mut ev) = crate::backend::input::evdev::global_evdev_hub().lock() else {
         return Vec::new();
     };
     ev.active_slots()
         .into_iter()
         .map(|(slot, st)| {
             (
-                crate::input_hub::RAW_DEVICE_HID_HANDLE_BASE.saturating_add(u64::try_from(slot).unwrap_or(0)),
+                crate::backend::input::hub::RAW_DEVICE_HID_HANDLE_BASE.saturating_add(u64::try_from(slot).unwrap_or(0)),
                 st.hid_vendor_id,
                 st.hid_product_id,
             )
@@ -4197,7 +4197,7 @@ fn collect_raw_hid_devices() -> Vec<(u64, u16, u16)> {
 }
 
 /// snapshot_dinput_mouse_keyboard - Mengambil snapshot delta mouse & tabel `DIK_*` untuk `dinput8.dll`.
-pub(crate) fn snapshot_dinput_mouse_keyboard() -> crate::input_hub::DirectInputSnapshot {
+pub(crate) fn snapshot_dinput_mouse_keyboard() -> crate::backend::input::hub::DirectInputSnapshot {
     let mut guard = state_lock().lock().unwrap_or_else(|e| e.into_inner());
     pump_wayland_into_state(&mut guard);
     let kbd = guard.kbd_bytes;
@@ -7598,7 +7598,7 @@ mod tests {
 
     #[test]
     fn user32_raw_input_inputsink_routes_to_target_hwnd_with_rim_inputsink() {
-        use crate::input_hub::{RID_HEADER, RIM_INPUTSINK};
+        use crate::backend::input::hub::{RID_HEADER, RIM_INPUTSINK};
         use windows_runtime::RawInputRegFlags;
 
         let mut st = User32State::new_empty();

@@ -22,7 +22,7 @@ use windows_runtime::input::hid_gamepad::{
 use windows_runtime::core::nt_types::ModuleHandle;
 use windows_runtime::utf8_to_utf16le;
 
-use crate::evdev_hub::global_evdev_hub;
+use crate::backend::input::evdev::global_evdev_hub;
 
 /// Handle modul builtin `hid.dll` (berbagi slot dengan stub `linux-host`).
 pub const BUILTIN_HID_HANDLE: ModuleHandle = misc::BUILTIN_HID_HANDLE;

@@ -2,6 +2,7 @@
 //! Lapisan backend OS/display/audio/GPU/input/jaringan untuk `wayland-runner`.
 
 pub mod audio;
+pub mod input;
 pub mod net_crypto;
 pub mod process;
 pub mod vulkan;
