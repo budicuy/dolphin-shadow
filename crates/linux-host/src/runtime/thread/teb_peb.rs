@@ -174,11 +174,14 @@ pub(super) struct StaticTlsBlock {
     pub(super) size: usize,
 }
 
+pub(super) const PEB_FAST_PEB_LOCK_OFFSET: usize = 0x38;
+pub(super) const PEB_LOADER_LOCK_OFFSET: usize = 0xA0;
 pub(super) const PEB_NUMBER_OF_PROCESSORS_OFFSET: usize = 0xB8;
 pub(super) const PEB_OS_MAJOR_VERSION_OFFSET: usize = 0x118;
 pub(super) const PEB_OS_MINOR_VERSION_OFFSET: usize = 0x11C;
 pub(super) const PEB_OS_BUILD_NUMBER_OFFSET: usize = 0x120;
 pub(super) const PEB_OS_PLATFORM_ID_OFFSET: usize = 0x124;
+pub(super) const PEB_SESSION_ID_OFFSET: usize = 0x2C0;
 pub(super) const PEB_LDR_DATA_OFFSET: usize = 0x700;
 pub(super) const PEB_PROCESS_PARAMETERS_OFFSET: usize = 0x800;
 pub(super) const PEB_PROCESS_PARAMETERS_BLOCK_SIZE: u32 = 0x400;
@@ -246,6 +249,78 @@ pub struct RtlUserProcessParameters {
 
 const _: () = assert!(core::mem::size_of::<RtlUserProcessParameters>() == 16);
 const _: () = assert!(core::mem::offset_of!(RtlUserProcessParameters, flags) == 0x08);
+
+/// RtlUserProcessParametersFull - Layout penuh `RTL_USER_PROCESS_PARAMETERS` Windows x64 (`0x400` byte).
+#[repr(C)]
+pub struct RtlUserProcessParametersFull {
+    /// Ukuran maksimum blok parameter dalam byte (`+0x00`).
+    pub maximum_length: u32,
+    /// Ukuran terpakai blok parameter dalam byte (`+0x04`).
+    pub length: u32,
+    /// Bitflag parameter proses (`+0x08`, `1 = PROCESS_PARAMS_FLAG_NORMALIZED`).
+    pub flags: u32,
+    /// Bitflag debug (`+0x0C`).
+    pub debug_flags: u32,
+    /// Handle konsol (`+0x10`).
+    pub console_handle: u64,
+    /// Flag konsol (`+0x18`).
+    pub console_flags: u32,
+    /// Padding penyelarasan 4 byte (`+0x1C`).
+    pub padding0: u32,
+    /// Handle `stdin` (`+0x20`).
+    pub std_input: u64,
+    /// Handle `stdout` (`+0x28`).
+    pub std_output: u64,
+    /// Handle `stderr` (`+0x30`).
+    pub std_error: u64,
+    /// Path DOS direktori kerja aktif (`+0x38`).
+    pub current_dir_dos_path: crate::runtime::process_manager::UnicodeStringLayout,
+    /// Handle direktori kerja aktif (`+0x48`).
+    pub current_dir_handle: u64,
+    /// Daftar path pencarian DLL (`+0x50`).
+    pub dll_path: crate::runtime::process_manager::UnicodeStringLayout,
+    /// Path DOS executable utama (`+0x60`).
+    pub image_path_name: crate::runtime::process_manager::UnicodeStringLayout,
+    /// Command line DOS lengkap (`+0x70`).
+    pub command_line: crate::runtime::process_manager::UnicodeStringLayout,
+    /// Pointer blok environment UTF-16LE (`+0x80`).
+    pub environment: u64,
+    /// Field posisi/ukuran/flag jendela (`+0x88..+0xB0`).
+    pub window_fields: [u32; 10],
+    /// Judul jendela proses (`+0xB0`).
+    pub window_title: crate::runtime::process_manager::UnicodeStringLayout,
+    /// Info desktop (`+0xC0`, mis. `WinSta0\Default`).
+    pub desktop_info: crate::runtime::process_manager::UnicodeStringLayout,
+    /// Info shell (`+0xD0`).
+    pub shell_info: crate::runtime::process_manager::UnicodeStringLayout,
+    /// Data runtime opsional (`+0xE0`).
+    pub runtime_data: crate::runtime::process_manager::UnicodeStringLayout,
+    /// Reserved / array `DLCurrentDirectory` (`+0xF0..+0x3F0`).
+    pub dl_current_dir: [u8; 0x300],
+    /// Ukuran blok environment dalam byte (`+0x3F0`).
+    pub environment_size: u64,
+    /// Nomor versi perubahan environment (`+0x3F8`).
+    pub environment_version: u64,
+}
+
+const _: () = assert!(core::mem::size_of::<RtlUserProcessParametersFull>() == 0x400);
+const _: () = assert!(core::mem::offset_of!(RtlUserProcessParametersFull, flags) == 0x08);
+const _: () = assert!(core::mem::offset_of!(RtlUserProcessParametersFull, std_input) == 0x20);
+const _: () = assert!(core::mem::offset_of!(RtlUserProcessParametersFull, std_output) == 0x28);
+const _: () = assert!(core::mem::offset_of!(RtlUserProcessParametersFull, std_error) == 0x30);
+const _: () =
+    assert!(core::mem::offset_of!(RtlUserProcessParametersFull, current_dir_dos_path) == 0x38);
+const _: () =
+    assert!(core::mem::offset_of!(RtlUserProcessParametersFull, current_dir_handle) == 0x48);
+const _: () = assert!(core::mem::offset_of!(RtlUserProcessParametersFull, dll_path) == 0x50);
+const _: () =
+    assert!(core::mem::offset_of!(RtlUserProcessParametersFull, image_path_name) == 0x60);
+const _: () = assert!(core::mem::offset_of!(RtlUserProcessParametersFull, command_line) == 0x70);
+const _: () = assert!(core::mem::offset_of!(RtlUserProcessParametersFull, environment) == 0x80);
+const _: () = assert!(core::mem::offset_of!(RtlUserProcessParametersFull, window_title) == 0xB0);
+const _: () = assert!(core::mem::offset_of!(RtlUserProcessParametersFull, desktop_info) == 0xC0);
+const _: () =
+    assert!(core::mem::offset_of!(RtlUserProcessParametersFull, environment_size) == 0x3F0);
 
 /// ProcessEnvironmentBlock - Layout minimal PEB Windows x64 fixed-width.
 #[repr(C)]

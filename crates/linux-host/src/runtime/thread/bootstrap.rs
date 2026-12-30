@@ -53,8 +53,12 @@ pub fn prepare_child_bootstrap(
     stack_top: u64,
     stack_limit: u64,
 ) -> Result<NonNull<u8>, HostError> {
-    let mut thread_context =
-        ThreadContext::allocate(request.peb_image_base, stack_top, stack_limit)?;
+    let shared_peb = super::process_peb::active_peb_addr();
+    let mut thread_context = if shared_peb != 0 {
+        ThreadContext::allocate_with_shared_peb(shared_peb, stack_top, stack_limit)?
+    } else {
+        ThreadContext::allocate(request.peb_image_base, stack_top, stack_limit)?
+    };
     for tpl in &request.tls_templates {
         thread_context.allocate_static_tls_block(tpl.slot, &tpl.data, tpl.zero_fill)?;
     }
@@ -214,6 +218,7 @@ pub unsafe fn run_child_bootstrap_and_return(
             .control_block
             .as_ref()
             .set_stack_range(resolved_limit, resolved_base);
+        bootstrap.control_block.as_ref().set_teb_base(ctx.teb().self_pointer);
     }
     if let Some(slot) = ready_tid {
         slot.store(tid, Ordering::Release);
@@ -340,7 +345,12 @@ pub fn spawn_guest_thread(
     let stack_limit = u64::try_from(stack_limit_ptr.addr()).unwrap_or(0);
     let stack_top = u64::try_from(stack_top_ptr.addr()).unwrap_or(0);
 
-    let mut thread_context = match ThreadContext::allocate(peb_image_base, stack_top, stack_limit) {
+    let shared_peb = super::process_peb::active_peb_addr();
+    let mut thread_context = match if shared_peb != 0 {
+        ThreadContext::allocate_with_shared_peb(shared_peb, stack_top, stack_limit)
+    } else {
+        ThreadContext::allocate(peb_image_base, stack_top, stack_limit)
+    } {
         Ok(ctx) => ctx,
         Err(err) => {
             let _ = sys_munmap(stack_base, total_len);
@@ -399,6 +409,7 @@ pub fn spawn_guest_thread(
             join_handle: AtomicPtr::new(core::ptr::null_mut()),
             join_fn_addr: AtomicUsize::new(0),
             tls_array_ptr: AtomicU64::new(tls_array_ptr),
+            teb_base: AtomicU64::new(0),
             // 1 untuk registri `ThreadManager` + 1 untuk thread child itu sendiri.
             ref_count: AtomicU32::new(2),
             has_exited: AtomicBool::new(false),

@@ -346,3 +346,129 @@ fn thread_context_fast_current_tid_and_rdgsbase_match_os_tid() {
     ctx.clear_host_context_ptr();
     ctx.reset_gs();
 }
+
+#[test]
+fn process_peb_shared_across_threads_and_populates_dos_process_parameters() {
+    let peb = match ProcessPeb::allocate(0x1_4000_0000, 8) {
+        Ok(p) => p,
+        Err(err) => panic!("expected ProcessPeb: {err:?}"),
+    };
+    peb.populate_process_parameters(
+        r"D:\Game\App.exe",
+        r#""D:\Game\App.exe" -force-d3d11"#,
+        r"D:\Game\",
+        "AppWindow",
+        &[0u16, 0u16],
+        [0u64; 3],
+    );
+    let _guard = ActiveProcessPebGuard::install(&peb);
+    let ctx1 = match ThreadContext::allocate_with_shared_peb(peb.peb_addr(), 0x7FFF_1000, 0x7FFF_0000) {
+        Ok(c) => c,
+        Err(err) => panic!("ctx1 alloc failed: {err:?}"),
+    };
+    let ctx2 = match ThreadContext::allocate_with_shared_peb(peb.peb_addr(), 0x7FFE_1000, 0x7FFE_0000) {
+        Ok(c) => c,
+        Err(err) => panic!("ctx2 alloc failed: {err:?}"),
+    };
+    assert_eq!(ctx1.teb().process_environment_block, peb.peb_addr());
+    assert_eq!(ctx2.teb().process_environment_block, peb.peb_addr());
+    assert_eq!(active_peb_addr(), peb.peb_addr());
+    assert!(active_peb_image_path_utf16().is_some_and(|s| !s.is_empty()));
+
+    // Verifikasi `RTL_USER_PROCESS_PARAMETERS` (+0x38 CWD, +0x60 ImagePathName, +0x70 CommandLine, +0xB0 WindowTitle).
+    let peb_ptr = core::ptr::with_exposed_provenance::<u8>(
+        usize::try_from(peb.peb_addr()).unwrap_or(0),
+    );
+    // SAFETY: `peb` masih hidup selama test berlangsung.
+    let params_addr = unsafe { peb_ptr.add(0x20).cast::<u64>().read_unaligned() };
+    assert_ne!(params_addr, 0);
+    let params_ptr = core::ptr::with_exposed_provenance::<u8>(
+        usize::try_from(params_addr).unwrap_or(0),
+    );
+    for off in [0x38usize, 0x60, 0x70, 0xB0] {
+        // SAFETY: Setiap field `UNICODE_STRING` berada dalam `RTL_USER_PROCESS_PARAMETERS`.
+        let (len, buf) = unsafe {
+            (
+                params_ptr.add(off).cast::<u16>().read_unaligned(),
+                params_ptr.add(off + 8).cast::<u64>().read_unaligned(),
+            )
+        };
+        assert!(len > 0, "UNICODE_STRING at +0x{off:x} must have non-zero length");
+        assert_ne!(buf, 0, "UNICODE_STRING at +0x{off:x} must have non-null buffer");
+    }
+}
+
+#[test]
+fn child_thread_bootstrap_populates_stack_range_and_teb_base() {
+    use core::sync::atomic::AtomicU32;
+    use smallvec::SmallVec;
+    use windows_runtime::core::nt_types::ThreadObjectId;
+    use windows_runtime::sync::ntsync::{EventResetMode, InitialEventState, NtSyncBackend};
+    use crate::runtime::module_loader::{DllCallReason, PendingModuleCallback};
+
+    extern "win64" fn noop_worker(_param: *mut u8) -> u32 {
+        42
+    }
+    fn no_callbacks(_reason: DllCallReason) -> SmallVec<[PendingModuleCallback; 16]> {
+        SmallVec::new()
+    }
+    extern "C" fn noop_exit(_code: u32) -> ! {
+        unreachable!("run_child_bootstrap_and_return does not invoke exit_hook")
+    }
+
+    let mut ntsync = match crate::platform::ntsync_device::LinuxNtSyncDevice::open() {
+        Ok(d) => d,
+        Err(err) => panic!("expected /dev/ntsync: {err:?}"),
+    };
+    let done = match ntsync.create_event(EventResetMode::Manual, InitialEventState::Nonsignaled) {
+        Ok(ev) => ev,
+        Err(err) => panic!("expected event: {err:?}"),
+    };
+    let cb = match ThreadControlBlock::new_for_external(ThreadObjectId(9001), done) {
+        Ok(p) => p,
+        Err(err) => panic!("expected TCB: {err:?}"),
+    };
+    let req = ThreadLaunchRequest {
+        id: ThreadObjectId(9001),
+        done_event: done,
+        peb_image_base: 0x1_4000_0000,
+        tls_templates: Default::default(),
+        stack_size_bytes: 0,
+        start_routine: noop_worker,
+        parameter: core::ptr::null_mut(),
+        callbacks_provider: no_callbacks,
+        exit_hook: noop_exit,
+    };
+    let arg = match prepare_child_bootstrap(&req, cb, 0, 0) {
+        Ok(p) => p,
+        Err(err) => panic!("expected bootstrap: {err:?}"),
+    };
+    let ready = AtomicU32::new(0);
+    // SAFETY: `arg` valid dari `prepare_child_bootstrap`; dijalankan sekali dan dibersihkan.
+    let (res, tcb_limit, tcb_base, tcb_teb_base) = unsafe {
+        let res = run_child_bootstrap_and_return(arg.as_ptr(), 0, 0, Some(&ready));
+        let (lim, base) = cb.as_ref().stack_range();
+        let teb_b = cb.as_ref().teb_base();
+        if let Some(ctx_ptr) = ThreadContext::current_thread_context() {
+            (*ctx_ptr).clear_host_context_ptr();
+            (*ctx_ptr).reset_gs();
+            core::ptr::drop_in_place(ctx_ptr);
+            if let Ok(layout) = Layout::new::<ThreadContext>().align_to(16) {
+                MmapAllocator::new().dealloc(ctx_ptr.cast::<u8>(), layout);
+            }
+        }
+        (res, lim, base, teb_b)
+    };
+    assert_eq!(res, BootstrapExit::Returned(42));
+    assert!(
+        tcb_limit > 0 && tcb_base > tcb_limit,
+        "stack_limit < stack_base expected: ({tcb_limit:#x}, {tcb_base:#x})"
+    );
+    assert_ne!(tcb_teb_base, 0, "teb_base must be populated in TCB");
+    // SAFETY: Lepas kedua referensi (`ref_count == 2`) TCB milik test.
+    unsafe {
+        ThreadControlBlock::release_raw(cb, false);
+        ThreadControlBlock::release_raw(cb, true);
+    }
+    let _ = ntsync.close_object(done);
+}

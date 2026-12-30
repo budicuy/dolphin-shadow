@@ -227,6 +227,14 @@ fn run_cli() -> Result<i32, String> {
                 };
             backend::process::spawner::set_ipc_root(ipc_root.clone());
 
+            let exe_dos_display = drive_map_opt
+                .as_ref()
+                .and_then(|map| {
+                    let fs = HostFilesystem::new_with_drives(map.clone(), prefix_mode);
+                    fs.host_path_to_windows_path(exe_abs_str.as_bytes())
+                        .and_then(|b| String::from_utf8(b.into_vec()).ok())
+                })
+                .unwrap_or_else(|| exe_abs_str.clone());
             let env_guest_cmdline = std::env::var("WIN64_GUEST_CMDLINE_UTF8")
                 .ok()
                 .filter(|s| !s.is_empty());
@@ -234,7 +242,7 @@ fn run_cli() -> Result<i32, String> {
                 if guest_args.is_empty() {
                     None
                 } else {
-                    Some(cli::build_quoted_cmdline(&exe_abs_str, &guest_args))
+                    Some(cli::build_quoted_cmdline(&exe_dos_display, &guest_args))
                 }
             });
 

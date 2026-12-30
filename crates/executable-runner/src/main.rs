@@ -278,7 +278,15 @@ extern "C" fn runner_main(argc: usize, argv: *const *const u8) -> ! {
             };
             let mut rebuilt_cmdline = alloc::string::String::new();
             let guest_cmdline_opt = if !guest_args.is_empty() {
-                let exe_s = core::str::from_utf8(exe_trimmed).unwrap_or("app.exe");
+                let exe_dos_buf = drive_map_opt.as_ref().and_then(|map| {
+                    let fs = HostFilesystem::new_with_drives(map.clone(), prefix_mode);
+                    fs.host_path_to_windows_path(exe_trimmed)
+                });
+                let exe_s = exe_dos_buf
+                    .as_deref()
+                    .and_then(|b| core::str::from_utf8(b).ok())
+                    .or_else(|| core::str::from_utf8(exe_trimmed).ok())
+                    .unwrap_or("app.exe");
                 quote_windows_arg(exe_s, true, &mut rebuilt_cmdline);
                 for arg_raw in &guest_args {
                     let arg_trim = arg_raw.strip_suffix(&[0]).unwrap_or(arg_raw);

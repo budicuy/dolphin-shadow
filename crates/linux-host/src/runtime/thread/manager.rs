@@ -133,6 +133,7 @@ pub struct ThreadControlBlock {
     pub(super) join_handle: AtomicPtr<u8>,
     pub(super) join_fn_addr: AtomicUsize,
     pub(super) tls_array_ptr: AtomicU64,
+    pub(super) teb_base: AtomicU64,
     pub(super) ref_count: AtomicU32,
     pub(super) has_exited: AtomicBool,
 }
@@ -189,6 +190,16 @@ impl ThreadControlBlock {
             self.stack_range_low.load(Ordering::Acquire),
             self.stack_range_high.load(Ordering::Acquire),
         )
+    }
+
+    /// set_teb_base - Mencatat alamat basis `TEB` thread ini.
+    pub fn set_teb_base(&self, teb: u64) {
+        self.teb_base.store(teb, Ordering::Release);
+    }
+
+    /// teb_base - Mengembalikan alamat basis `TEB` thread ini.
+    pub fn teb_base(&self) -> u64 {
+        self.teb_base.load(Ordering::Acquire)
     }
 
     /// done_event - Mengembalikan event manual-reset `/dev/ntsync` penanda selesai thread.
@@ -309,6 +320,7 @@ impl ThreadControlBlock {
                 join_handle: AtomicPtr::new(core::ptr::null_mut()),
                 join_fn_addr: AtomicUsize::new(0),
                 tls_array_ptr: AtomicU64::new(0),
+                teb_base: AtomicU64::new(0),
                 ref_count: AtomicU32::new(2),
                 has_exited: AtomicBool::new(false),
             });
@@ -362,6 +374,7 @@ impl ThreadControlBlock {
                 join_handle: AtomicPtr::new(core::ptr::null_mut()),
                 join_fn_addr: AtomicUsize::new(0),
                 tls_array_ptr: AtomicU64::new(0),
+                teb_base: AtomicU64::new(0),
                 ref_count: AtomicU32::new(1),
                 has_exited: AtomicBool::new(false),
             });

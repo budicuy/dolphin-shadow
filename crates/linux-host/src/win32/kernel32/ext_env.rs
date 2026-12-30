@@ -364,6 +364,9 @@ pub(super) extern "win64" fn k32_set_current_dir_w(path: *const u16) -> i32 {
     let mut guard = CURRENT_DIR.lock();
     guard.clear();
     guard.extend_from_slice(&bytes);
+    if let Ok(s) = core::str::from_utf8(&bytes) {
+        crate::runtime::thread::update_active_current_directory(s);
+    }
     1
 }
 

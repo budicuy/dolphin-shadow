@@ -694,7 +694,12 @@ pub(super) fn invoke_callback_with_guest_teb(
     info_len: u32,
 ) {
     let bounds = pthread_current_stack_bounds().unwrap_or((0x1000, 0x10_0000));
-    let mut temp_ctx = ThreadContext::allocate(0, bounds.1, bounds.0).ok();
+    let shared_peb = linux_host::active_peb_addr();
+    let mut temp_ctx = if shared_peb != 0 {
+        ThreadContext::allocate_with_shared_peb(shared_peb, bounds.1, bounds.0).ok()
+    } else {
+        ThreadContext::allocate(0, bounds.1, bounds.0).ok()
+    };
     if let Some(ctx) = temp_ctx.as_mut() {
         let ptr = core::ptr::from_mut(ctx);
         ctx.set_host_context_ptr(ptr);

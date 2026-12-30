@@ -240,6 +240,111 @@ impl ThreadContext {
         })
     }
 
+    /// allocate_with_shared_peb - Mengalokasikan `TEB` dan array TLS sambil meminjam halaman `PEB` bersama proses.
+    ///
+    /// # Parameters
+    /// - `peb_addr`: Alamat virtual 64-bit halaman `ProcessPeb` bersama (`owns_peb = false`).
+    /// - `stack_base`: Batas atas stack thread.
+    /// - `stack_limit`: Batas bawah stack thread.
+    ///
+    /// # Returns
+    /// Instance `ThreadContext` yang menunjuk `PEB` bersama dan tidak meng-`munmap` `PEB` saat `Drop`.
+    ///
+    /// # Errors
+    /// Mengembalikan `HostError::SyscallFailed` bila `mmap` gagal atau `peb_addr == 0`.
+    pub fn allocate_with_shared_peb(
+        peb_addr: u64,
+        stack_base: u64,
+        stack_limit: u64,
+    ) -> Result<Self, HostError> {
+        let peb_usize = usize::try_from(peb_addr)
+            .map_err(|_| HostError::IoError("shared PEB address exceeds pointer width"))?;
+        let Some(peb_mapping) =
+            NonNull::new(core::ptr::with_exposed_provenance_mut::<u8>(peb_usize))
+        else {
+            return Err(HostError::IoError("shared PEB address must be non-null"));
+        };
+        let Some(teb_len) = NonZeroUsize::new(TEB_PAGE_SIZE) else {
+            return Err(HostError::IoError("invalid TEB mapping size"));
+        };
+        let teb_mapping = sys_mmap(
+            None,
+            teb_len,
+            PROT_READ | PROT_WRITE,
+            MAP_PRIVATE | MAP_ANONYMOUS,
+            None,
+            0,
+        )
+        .map_err(HostError::SyscallFailed)?;
+
+        let Some(tls_array_len) =
+            NonZeroUsize::new(MAX_STATIC_TLS_SLOTS * core::mem::size_of::<u64>())
+        else {
+            let _ = sys_munmap(teb_mapping, teb_len);
+            return Err(HostError::IoError("invalid static TLS array size"));
+        };
+        let static_tls_array_mapping = match sys_mmap(
+            None,
+            tls_array_len,
+            PROT_READ | PROT_WRITE,
+            MAP_PRIVATE | MAP_ANONYMOUS,
+            None,
+            0,
+        ) {
+            Ok(ptr) => ptr,
+            Err(err) => {
+                let _ = sys_munmap(teb_mapping, teb_len);
+                return Err(HostError::SyscallFailed(err));
+            }
+        };
+
+        let teb_addr = u64::try_from(teb_mapping.as_ptr().addr())
+            .map_err(|_| HostError::IoError("TEB address exceeds 64-bit"))?;
+        let tls_array_addr = u64::try_from(static_tls_array_mapping.as_ptr().addr())
+            .map_err(|_| HostError::IoError("static TLS array address exceeds 64-bit"))?;
+
+        // SAFETY: `teb_mapping` berukuran 8192 byte dan unik, cukup untuk `ThreadEnvironmentBlock` (0x1680 byte).
+        unsafe {
+            let teb_ptr = teb_mapping.cast::<ThreadEnvironmentBlock>().as_ptr();
+            (*teb_ptr).stack_base = stack_base;
+            (*teb_ptr).stack_limit = stack_limit;
+            (*teb_ptr).self_pointer = teb_addr;
+            (*teb_ptr).process_id = u64::from(sys_getpid());
+            (*teb_ptr).thread_id = u64::from(sys_gettid());
+            (*teb_ptr).thread_local_storage_pointer = tls_array_addr;
+            (*teb_ptr).process_environment_block = peb_addr;
+        }
+
+        Ok(Self {
+            teb_mapping,
+            peb_mapping,
+            static_tls_array_mapping,
+            static_tls_blocks: [const { None }; MAX_STATIC_TLS_SLOTS],
+            tls_allocated_mask: 0,
+            tls_ptrs: [core::ptr::null_mut(); TLS_SLOT_COUNT],
+            tls_generations: [0; TLS_SLOT_COUNT],
+            fls_slots: [FlsSlot {
+                allocated: false,
+                value: core::ptr::null_mut(),
+                callback: None,
+            }; FLS_SLOT_COUNT],
+            fls_generations: [0; FLS_SLOT_COUNT],
+            gs_installed: false,
+            owns_peb: false,
+            control_block_ptr: core::ptr::null_mut(),
+            alt_stack: None,
+            call_ring: [ApiCallRecord::empty(); CALL_RING_CAPACITY],
+            call_ring_seq: AtomicUsize::new(0),
+            exception_dispatch_stack: [None; MAX_EXCEPTION_DISPATCH_DEPTH],
+            exception_dispatch_depth: 0,
+        })
+    }
+
+    /// peb_addr - Mengembalikan alamat virtual 64-bit halaman `PEB` yang terpasang pada `TEB` ini.
+    pub fn peb_addr(&self) -> u64 {
+        self.teb().process_environment_block
+    }
+
     /// set_host_context_ptr - Menyimpan pointer `ThreadContext` pada tail `HostTebPage`.
     ///
     /// # Parameters

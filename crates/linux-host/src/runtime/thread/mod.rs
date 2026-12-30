@@ -4,6 +4,7 @@
 mod bootstrap;
 mod context;
 mod manager;
+mod process_peb;
 pub mod suspend;
 mod teb_peb;
 #[cfg(test)]
@@ -24,8 +25,12 @@ pub use manager::{
     ThreadCallbackProvider, ThreadControlBlock, ThreadExitHook, ThreadJoinFn,
     ThreadLaunchRequest, ThreadManager, ThreadSpawner,
 };
+pub use process_peb::{
+    ActiveProcessPebGuard, ProcessPeb, active_peb_addr, active_peb_image_path_utf16,
+    update_active_current_directory,
+};
 pub use suspend::install_suspend_signal_handler;
 pub use teb_peb::{
     FlsCallbackFn, ListEntry64, PebLdrData, ProcessEnvironmentBlock, RtlUserProcessParameters,
-    ThreadEnvironmentBlock,
+    RtlUserProcessParametersFull, ThreadEnvironmentBlock,
 };

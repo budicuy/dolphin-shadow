@@ -378,7 +378,36 @@ pub fn load_and_run_executable_with_options(
                 current_rsp.saturating_add(0xFFF) & !0xFFF,
             )
         };
-    let mut main_thread_context = ThreadContext::allocate(0, stack_base, stack_limit)?;
+    let process_peb = crate::runtime::thread::ProcessPeb::allocate(0, 8)?;
+    let _active_peb_guard = crate::runtime::thread::ActiveProcessPebGuard::install(&process_peb);
+    let init_cwd = if let Some(pos) = main_display_str.rfind(['\\', '/'])
+        && let Some(dir) = main_display_str.get(..=pos)
+    {
+        if dir.len() > 3 {
+            dir.trim_end_matches(['\\', '/'])
+        } else {
+            dir
+        }
+    } else {
+        r"C:\"
+    };
+    let cmdline_display = options.guest_command_line.unwrap_or(main_display_str);
+    let env_empty = [0u16, 0u16];
+    let stdio_handles = [
+        windows_runtime::core::nt_types::Handle::STD_INPUT_HANDLE.0,
+        windows_runtime::core::nt_types::Handle::STD_OUTPUT_HANDLE.0,
+        windows_runtime::core::nt_types::Handle::STD_ERROR_HANDLE.0,
+    ];
+    process_peb.populate_process_parameters(
+        main_display_str,
+        cmdline_display,
+        init_cwd,
+        main_display_str,
+        &env_empty,
+        stdio_handles,
+    );
+    let mut main_thread_context =
+        ThreadContext::allocate_with_shared_peb(process_peb.peb_addr(), stack_base, stack_limit)?;
     let main_ctx_ptr = core::ptr::from_mut(&mut main_thread_context);
     main_thread_context.set_host_context_ptr(main_ctx_ptr);
     main_thread_context.install_gs()?;

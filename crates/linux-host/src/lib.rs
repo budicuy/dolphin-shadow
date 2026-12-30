@@ -37,10 +37,11 @@ pub use runtime::sync_primitives::{
 };
 pub use platform::syscall::{Errno, FileDescriptor};
 pub use runtime::thread::{
-    BootstrapExit, GuestThreadStart, RAW_CLONE_SPAWNER, RawCloneSpawner, STILL_ACTIVE,
-    SpawnedThreadHandle, ThreadControlBlock, ThreadJoinFn, ThreadLaunchRequest, ThreadManager,
-    ThreadSpawner, destroy_unused_child_bootstrap, prepare_child_bootstrap,
-    run_child_bootstrap_and_return,
+    ActiveProcessPebGuard, BootstrapExit, GuestThreadStart, ProcessPeb, RAW_CLONE_SPAWNER,
+    RawCloneSpawner, STILL_ACTIVE, SpawnedThreadHandle, ThreadControlBlock, ThreadJoinFn,
+    ThreadLaunchRequest, ThreadManager, ThreadSpawner, active_peb_addr,
+    active_peb_image_path_utf16, destroy_unused_child_bootstrap, prepare_child_bootstrap,
+    run_child_bootstrap_and_return, update_active_current_directory,
 };
 pub use win32::kernel32::{
     close_win32_event_handle, dup_win32_event_handle, finalize_thread_exit_without_os_exit,
