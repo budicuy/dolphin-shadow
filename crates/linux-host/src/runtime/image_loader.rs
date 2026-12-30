@@ -408,48 +408,48 @@ pub fn load_and_run_executable_with_options(
     );
     loader.builtins_mut().register(
         "winmm.dll",
-        crate::media_stubs_wave3b::BUILTIN_WINMM_HANDLE,
-        crate::media_stubs_wave3b::resolve_winmm_symbol,
+        crate::win32::misc::BUILTIN_WINMM_HANDLE,
+        crate::win32::misc::resolve_winmm_symbol,
     );
     loader.builtins_mut().register(
         "hid.dll",
-        crate::media_stubs_wave3b::BUILTIN_HID_HANDLE,
-        crate::media_stubs_wave3b::resolve_hid_symbol,
+        crate::win32::misc::BUILTIN_HID_HANDLE,
+        crate::win32::misc::resolve_hid_symbol,
     );
     loader.builtins_mut().register(
         "imm32.dll",
-        crate::media_stubs_wave3b::BUILTIN_IMM32_HANDLE,
-        crate::media_stubs_wave3b::resolve_imm32_symbol,
+        crate::win32::misc::BUILTIN_IMM32_HANDLE,
+        crate::win32::misc::resolve_imm32_symbol,
     );
     loader.builtins_mut().register(
         "opengl32.dll",
-        crate::media_stubs_wave3b::BUILTIN_OPENGL32_HANDLE,
-        crate::media_stubs_wave3b::resolve_opengl32_symbol,
+        crate::win32::misc::BUILTIN_OPENGL32_HANDLE,
+        crate::win32::misc::resolve_opengl32_symbol,
     );
     loader.builtins_mut().register(
         "avrt.dll",
-        crate::thin_modules_wave4c::BUILTIN_AVRT_HANDLE,
-        crate::thin_modules_wave4c::resolve_avrt_symbol,
+        crate::win32::misc::BUILTIN_AVRT_HANDLE,
+        crate::win32::misc::resolve_avrt_symbol,
     );
     loader.builtins_mut().register(
         "psapi.dll",
-        crate::thin_modules_wave4c::BUILTIN_PSAPI_HANDLE,
-        crate::thin_modules_wave4c::resolve_psapi_symbol,
+        crate::win32::misc::BUILTIN_PSAPI_HANDLE,
+        crate::win32::misc::resolve_psapi_symbol,
     );
     loader.builtins_mut().register(
         "rpcrt4.dll",
-        crate::thin_modules_wave4c::BUILTIN_RPCRT4_HANDLE,
-        crate::thin_modules_wave4c::resolve_rpcrt4_symbol,
+        crate::win32::misc::BUILTIN_RPCRT4_HANDLE,
+        crate::win32::misc::resolve_rpcrt4_symbol,
     );
     loader.builtins_mut().register(
         "propsys.dll",
-        crate::thin_modules_wave4c::BUILTIN_PROPSYS_HANDLE,
-        crate::thin_modules_wave4c::resolve_propsys_symbol,
+        crate::win32::misc::BUILTIN_PROPSYS_HANDLE,
+        crate::win32::misc::resolve_propsys_symbol,
     );
     loader.builtins_mut().register(
         "mfplat.dll",
-        crate::thin_modules_wave4c::BUILTIN_MFPLAT_HANDLE,
-        crate::thin_modules_wave4c::resolve_mfplat_symbol,
+        crate::win32::misc::BUILTIN_MFPLAT_HANDLE,
+        crate::win32::misc::resolve_mfplat_symbol,
     );
     loader.builtins_mut().register_with_priority(
         "vcruntime140.dll",
@@ -501,38 +501,38 @@ pub fn load_and_run_executable_with_options(
     );
     loader.builtins_mut().register(
         "comctl32.dll",
-        crate::cef_thin_modules_wave5b::BUILTIN_COMCTL32_HANDLE,
-        crate::cef_thin_modules_wave5b::resolve_comctl32_symbol,
+        crate::win32::misc::BUILTIN_COMCTL32_HANDLE,
+        crate::win32::misc::resolve_comctl32_symbol,
     );
     loader.builtins_mut().register(
         "comdlg32.dll",
-        crate::cef_thin_modules_wave5b::BUILTIN_COMDLG32_HANDLE,
-        crate::cef_thin_modules_wave5b::resolve_comdlg32_symbol,
+        crate::win32::misc::BUILTIN_COMDLG32_HANDLE,
+        crate::win32::misc::resolve_comdlg32_symbol,
     );
     loader.builtins_mut().register(
         "credui.dll",
-        crate::cef_thin_modules_wave5b::BUILTIN_CREDUI_HANDLE,
-        crate::cef_thin_modules_wave5b::resolve_credui_symbol,
+        crate::win32::misc::BUILTIN_CREDUI_HANDLE,
+        crate::win32::misc::resolve_credui_symbol,
     );
     loader.builtins_mut().register(
         "cryptui.dll",
-        crate::cef_thin_modules_wave5b::BUILTIN_CRYPTUI_HANDLE,
-        crate::cef_thin_modules_wave5b::resolve_cryptui_symbol,
+        crate::win32::misc::BUILTIN_CRYPTUI_HANDLE,
+        crate::win32::misc::resolve_cryptui_symbol,
     );
     loader.builtins_mut().register(
         "d3d9.dll",
-        crate::cef_thin_modules_wave5b::BUILTIN_D3D9_HANDLE,
-        crate::cef_thin_modules_wave5b::resolve_d3d9_symbol,
+        crate::win32::misc::BUILTIN_D3D9_HANDLE,
+        crate::win32::misc::resolve_d3d9_symbol,
     );
     loader.builtins_mut().register(
         "dhcpcsvc.dll",
-        crate::cef_thin_modules_wave5b::BUILTIN_DHCPCSVC_HANDLE,
-        crate::cef_thin_modules_wave5b::resolve_dhcpcsvc_symbol,
+        crate::win32::misc::BUILTIN_DHCPCSVC_HANDLE,
+        crate::win32::misc::resolve_dhcpcsvc_symbol,
     );
     loader.builtins_mut().register(
         "dwmapi.dll",
-        crate::cef_thin_modules_wave5b::BUILTIN_DWMAPI_HANDLE,
-        crate::cef_thin_modules_wave5b::resolve_dwmapi_symbol,
+        crate::win32::misc::BUILTIN_DWMAPI_HANDLE,
+        crate::win32::misc::resolve_dwmapi_symbol,
     );
     loader.builtins_mut().register(
         "dwrite.dll",
@@ -541,63 +541,63 @@ pub fn load_and_run_executable_with_options(
     );
     loader.builtins_mut().register(
         "dxva2.dll",
-        crate::cef_thin_modules_wave5b::BUILTIN_DXVA2_HANDLE,
-        crate::cef_thin_modules_wave5b::resolve_dxva2_symbol,
+        crate::win32::misc::BUILTIN_DXVA2_HANDLE,
+        crate::win32::misc::resolve_dxva2_symbol,
     );
     loader.builtins_mut().register(
         "esent.dll",
-        crate::cef_thin_modules_wave5b::BUILTIN_ESENT_HANDLE,
-        crate::cef_thin_modules_wave5b::resolve_esent_symbol,
+        crate::win32::misc::BUILTIN_ESENT_HANDLE,
+        crate::win32::misc::resolve_esent_symbol,
     );
     loader.builtins_mut().register(
         "ncrypt.dll",
-        crate::cef_thin_modules_wave5b::BUILTIN_NCRYPT_HANDLE,
-        crate::cef_thin_modules_wave5b::resolve_ncrypt_symbol,
+        crate::win32::misc::BUILTIN_NCRYPT_HANDLE,
+        crate::win32::misc::resolve_ncrypt_symbol,
     );
     loader.builtins_mut().register(
         "netapi32.dll",
-        crate::cef_thin_modules_wave5b::BUILTIN_NETAPI32_HANDLE,
-        crate::cef_thin_modules_wave5b::resolve_netapi32_symbol,
+        crate::win32::misc::BUILTIN_NETAPI32_HANDLE,
+        crate::win32::misc::resolve_netapi32_symbol,
     );
     loader.builtins_mut().register(
         "oleacc.dll",
-        crate::cef_thin_modules_wave5b::BUILTIN_OLEACC_HANDLE,
-        crate::cef_thin_modules_wave5b::resolve_oleacc_symbol,
+        crate::win32::misc::BUILTIN_OLEACC_HANDLE,
+        crate::win32::misc::resolve_oleacc_symbol,
     );
     loader.builtins_mut().register(
         "uiautomationcore.dll",
-        crate::cef_thin_modules_wave5b::BUILTIN_UIAUTOMATIONCORE_HANDLE,
-        crate::cef_thin_modules_wave5b::resolve_uiautomationcore_symbol,
+        crate::win32::misc::BUILTIN_UIAUTOMATIONCORE_HANDLE,
+        crate::win32::misc::resolve_uiautomationcore_symbol,
     );
     loader.builtins_mut().register(
         "urlmon.dll",
-        crate::cef_thin_modules_wave5b::BUILTIN_URLMON_HANDLE,
-        crate::cef_thin_modules_wave5b::resolve_urlmon_symbol,
+        crate::win32::misc::BUILTIN_URLMON_HANDLE,
+        crate::win32::misc::resolve_urlmon_symbol,
     );
     loader.builtins_mut().register(
         "usp10.dll",
-        crate::cef_thin_modules_wave5b::BUILTIN_USP10_HANDLE,
-        crate::cef_thin_modules_wave5b::resolve_usp10_symbol,
+        crate::win32::misc::BUILTIN_USP10_HANDLE,
+        crate::win32::misc::resolve_usp10_symbol,
     );
     loader.builtins_mut().register(
         "uxtheme.dll",
-        crate::cef_thin_modules_wave5b::BUILTIN_UXTHEME_HANDLE,
-        crate::cef_thin_modules_wave5b::resolve_uxtheme_symbol,
+        crate::win32::misc::BUILTIN_UXTHEME_HANDLE,
+        crate::win32::misc::resolve_uxtheme_symbol,
     );
     loader.builtins_mut().register(
         "wevtapi.dll",
-        crate::cef_thin_modules_wave5b::BUILTIN_WEVTAPI_HANDLE,
-        crate::cef_thin_modules_wave5b::resolve_wevtapi_symbol,
+        crate::win32::misc::BUILTIN_WEVTAPI_HANDLE,
+        crate::win32::misc::resolve_wevtapi_symbol,
     );
     loader.builtins_mut().register(
         "winspool.drv",
-        crate::cef_thin_modules_wave5b::BUILTIN_WINSPOOL_HANDLE,
-        crate::cef_thin_modules_wave5b::resolve_winspool_symbol,
+        crate::win32::misc::BUILTIN_WINSPOOL_HANDLE,
+        crate::win32::misc::resolve_winspool_symbol,
     );
     loader.builtins_mut().register(
         "wtsapi32.dll",
-        crate::cef_thin_modules_wave5b::BUILTIN_WTSAPI32_HANDLE,
-        crate::cef_thin_modules_wave5b::resolve_wtsapi32_symbol,
+        crate::win32::misc::BUILTIN_WTSAPI32_HANDLE,
+        crate::win32::misc::resolve_wtsapi32_symbol,
     );
     crate::ws2_32_api::set_dns_resolver(options.dns_resolver);
     crate::ws2_32_api::set_block_first_req_enabled(options.compat_options.block_first_net_req);

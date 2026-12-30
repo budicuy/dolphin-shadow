@@ -563,7 +563,7 @@ fn module_loader_preserves_drv_extension_for_winspool_builtin_and_ordinal_lookup
     loader.builtins_mut().register(
         "winspool.drv",
         spool_handle,
-        crate::cef_thin_modules_wave5b::resolve_winspool_symbol,
+        crate::win32::misc::resolve_winspool_symbol,
     );
     assert_eq!(
         core::str::from_utf8(&ensure_dll_extension("WINSPOOL.DRV")).ok(),

@@ -1,5 +1,5 @@
 // Copyright (c) budicuy by dolphin developer 2026
-//! 20 modul builtin tipis baru Wave 5B kelompok Chromium/CEF (`0x2B..0x3E`, 82 bernama + 2 ordinal).
+//! 19 modul builtin tipis desktop/GUI kelompok Chromium (`comctl32`..`wtsapi32`, selain `dwrite`).
 
 use portable_executable::{SymbolLookup, VirtualAddress};
 
@@ -8,7 +8,7 @@ use crate::runtime::traced_stub::StubReturnKind;
 
 const S_OK: u32 = 0;
 const E_INVALIDARG: u32 = 0x8007_0057;
-const E_NOTIMPL: u32 = 0x8000_4001;
+pub(super) const E_NOTIMPL: u32 = 0x8000_4001;
 const E_NOINTERFACE: u32 = 0x8000_4002;
 const NTE_NOT_SUPPORTED: u32 = 0x8009_0029;
 const ERROR_CALL_NOT_IMPLEMENTED: u32 = 120;
@@ -32,7 +32,6 @@ pub use crate::win32::handles::BUILTIN_DWMAPI_HANDLE;
 /// Handle sintetis modul builtin `dwrite.dll`.
 pub use crate::win32::handles::BUILTIN_DWRITE_HANDLE;
 
-pub use crate::win32::dwrite::{dwrite_module_handle, resolve_dwrite_symbol};
 /// Handle sintetis modul builtin `dxva2.dll`.
 pub use crate::win32::handles::BUILTIN_DXVA2_HANDLE;
 /// Handle sintetis modul builtin `esent.dll`.
@@ -58,11 +57,11 @@ pub use crate::win32::handles::BUILTIN_WINSPOOL_HANDLE;
 /// Handle sintetis modul builtin `wtsapi32.dll`.
 pub use crate::win32::handles::BUILTIN_WTSAPI32_HANDLE;
 
-extern "win64" fn comctl32_init_common_controls_ex(_icce: *const u8) -> i32 {
+pub(super) extern "win64" fn comctl32_init_common_controls_ex(_icce: *const u8) -> i32 {
     1
 }
 
-extern "win64" fn dwm_is_composition_enabled(pf_enabled: *mut i32) -> u32 {
+pub(super) extern "win64" fn dwm_is_composition_enabled(pf_enabled: *mut i32) -> u32 {
     if pf_enabled.is_null() {
         return E_INVALIDARG;
     }
@@ -71,7 +70,7 @@ extern "win64" fn dwm_is_composition_enabled(pf_enabled: *mut i32) -> u32 {
     S_OK
 }
 
-extern "win64" fn d3d9_direct3d_create9_ex(_sdk_version: u32, pp_d3d9: *mut u64) -> u32 {
+pub(super) extern "win64" fn d3d9_direct3d_create9_ex(_sdk_version: u32, pp_d3d9: *mut u64) -> u32 {
     if !pp_d3d9.is_null() {
         // SAFETY: `pp_d3d9` non-null dan writable 8 byte.
         unsafe { pp_d3d9.write(0) };
@@ -142,7 +141,7 @@ extern "win64" fn oleacc_create_std_accessible_object(
     E_NOTIMPL
 }
 
-extern "win64" fn winspool_open_printer_w(
+pub(super) extern "win64" fn winspool_open_printer_w(
     _name: *const u16,
     printer_out: *mut u64,
     _defaults: *const u8,
@@ -673,112 +672,3 @@ pub fn resolve_wtsapi32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddres
     Some(VirtualAddress::new(u64::try_from(addr).ok()?))
 }
 
-#[cfg(test)]
-mod tests {
-    use portable_executable::SymbolLookup;
-    use windows_runtime::symbols::SymbolRegistry;
-
-    use super::*;
-
-    #[test]
-    fn cef_thin_modules_wave5b_resolves_all_82_named_and_2_ordinals_with_safe_out_params() {
-        let mut enabled = 1i32;
-        assert_eq!(dwm_is_composition_enabled(&mut enabled), 0);
-        assert_eq!(enabled, 0);
-        assert_eq!(dwm_is_composition_enabled(core::ptr::null_mut()), 0x8007_0057);
-        assert_eq!(comctl32_init_common_controls_ex(core::ptr::null()), 1);
-        let mut d3d9_out = 0xDEAD_BEEFu64;
-        assert_eq!(d3d9_direct3d_create9_ex(32, &mut d3d9_out), 0x8000_4002);
-        assert_eq!(d3d9_out, 0);
-        let mut dw_out = 0xDEAD_BEEFu64;
-        assert_eq!(
-            crate::win32::dwrite::dwrite_create_factory_impl(0, core::ptr::null(), &mut dw_out),
-            0x8000_4001
-        );
-        assert_eq!(dw_out, 0);
-        // IID_IDWriteFactory: b859ee5a-d838-4b5b-a2e8-1adc7d93db48
-        let iid_dwrite_factory: [u8; 16] = [
-            0x5a, 0xee, 0x59, 0xb8, 0x38, 0xd8, 0x5b, 0x4b, 0xa2, 0xe8, 0x1a, 0xdc, 0x7d, 0x93,
-            0xdb, 0x48,
-        ];
-        assert_eq!(
-            crate::win32::dwrite::dwrite_create_factory_impl(0, iid_dwrite_factory.as_ptr(), &mut dw_out),
-            0
-        );
-        assert_ne!(dw_out, 0);
-        // Verify QueryInterface(IID_IDWriteFactory) and Release work cleanly.
-        let vtbl_ptr = core::ptr::with_exposed_provenance::<*const *const ()>(
-            usize::try_from(dw_out).unwrap_or(0),
-        );
-        // SAFETY: `dw_out` menunjuk objek COM `IDWriteFactory` statis dengan vtable valid.
-        unsafe {
-            let vtbl = *vtbl_ptr;
-            let qi: extern "win64" fn(u64, *const u8, *mut u64) -> u32 =
-                core::mem::transmute(*vtbl);
-            let rel: extern "win64" fn(u64) -> u32 = core::mem::transmute(*vtbl.add(2));
-            let mut qi_out = 0u64;
-            assert_eq!(qi(dw_out, iid_dwrite_factory.as_ptr(), &mut qi_out), 0);
-            assert_eq!(qi_out, dw_out);
-            assert_eq!(rel(qi_out), 1);
-            let get_fonts: extern "win64" fn(u64, *mut u64, i32) -> u32 =
-                core::mem::transmute(*vtbl.add(3));
-            let mut coll = 0u64;
-            assert_eq!(get_fonts(dw_out, &mut coll, 0), 0);
-            assert_ne!(coll, 0);
-            let coll_vtbl = *core::ptr::with_exposed_provenance::<*const *const ()>(
-                usize::try_from(coll).unwrap_or(0),
-            );
-            let get_count: extern "win64" fn(u64) -> u32 =
-                core::mem::transmute(*coll_vtbl.add(3));
-            assert_eq!(get_count(coll), 1);
-        }
-        let mut printer_out = 0xDEAD_BEEFu64;
-        assert_eq!(winspool_open_printer_w(core::ptr::null(), &mut printer_out, core::ptr::null()), 0);
-        assert_eq!(printer_out, 0);
-
-        let reg = SymbolRegistry::full();
-        let mut named_count = 0usize;
-        for entry in reg.entries() {
-            let va = match entry.library {
-                "comctl32.dll" => resolve_comctl32_symbol(SymbolLookup::Name(entry.name)),
-                "comdlg32.dll" => resolve_comdlg32_symbol(SymbolLookup::Name(entry.name)),
-                "credui.dll" => resolve_credui_symbol(SymbolLookup::Name(entry.name)),
-                "cryptui.dll" => resolve_cryptui_symbol(SymbolLookup::Name(entry.name)),
-                "d3d9.dll" => resolve_d3d9_symbol(SymbolLookup::Name(entry.name)),
-                "dhcpcsvc.dll" => resolve_dhcpcsvc_symbol(SymbolLookup::Name(entry.name)),
-                "dwmapi.dll" => resolve_dwmapi_symbol(SymbolLookup::Name(entry.name)),
-                "dwrite.dll" => resolve_dwrite_symbol(SymbolLookup::Name(entry.name)),
-                "dxva2.dll" => resolve_dxva2_symbol(SymbolLookup::Name(entry.name)),
-                "esent.dll" => resolve_esent_symbol(SymbolLookup::Name(entry.name)),
-                "ncrypt.dll" => resolve_ncrypt_symbol(SymbolLookup::Name(entry.name)),
-                "netapi32.dll" => resolve_netapi32_symbol(SymbolLookup::Name(entry.name)),
-                "oleacc.dll" => resolve_oleacc_symbol(SymbolLookup::Name(entry.name)),
-                "uiautomationcore.dll" => resolve_uiautomationcore_symbol(SymbolLookup::Name(entry.name)),
-                "urlmon.dll" => resolve_urlmon_symbol(SymbolLookup::Name(entry.name)),
-                "usp10.dll" => resolve_usp10_symbol(SymbolLookup::Name(entry.name)),
-                "uxtheme.dll" => resolve_uxtheme_symbol(SymbolLookup::Name(entry.name)),
-                "wevtapi.dll" => resolve_wevtapi_symbol(SymbolLookup::Name(entry.name)),
-                "winspool.drv" => resolve_winspool_symbol(SymbolLookup::Name(entry.name)),
-                "wtsapi32.dll" => resolve_wtsapi32_symbol(SymbolLookup::Name(entry.name)),
-                _ => continue,
-            };
-            let Some(addr) = va else {
-                panic!("missing thin module symbol {}!{}", entry.library, entry.name);
-            };
-            assert_ne!(addr.as_u64(), 0);
-            named_count += 1;
-        }
-        assert_eq!(named_count, 82);
-        assert!(resolve_uxtheme_symbol(SymbolLookup::Ordinal(47)).is_some());
-        assert!(resolve_winspool_symbol(SymbolLookup::Ordinal(203)).is_some());
-
-        // Critical #2, #3 & Important #4: esent negative JET_ERR, winspool!#203 FALSE, PrintDlgExW/uxtheme E_NOTIMPL, credui ERROR_CANCELLED.
-        let jet_rc = i32::from_ne_bytes(u32::try_from(thin5b_esent_018() & 0xFFFF_FFFF).unwrap_or(0).to_ne_bytes());
-        assert!(jet_rc < 0, "JetInit must return negative JET_ERR, got {jet_rc}");
-        assert_eq!(thin5b_winspool_ord_203(), 0);
-        assert_eq!(thin5b_comdlg32_002(), u64::from(E_NOTIMPL));
-        assert_eq!(thin5b_credui_003(), 1223);
-        assert_eq!(thin5b_uxtheme_052(), u64::from(E_NOTIMPL));
-    }
-
-}

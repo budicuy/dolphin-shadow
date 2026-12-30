@@ -2,360 +2,27 @@
 //! 5 modul builtin baru (`dinput8`, `secur32`, `userenv`, `wininet`, `cfgmgr32`) dan perluasan OS Wave 5A.
 
 use core::sync::atomic::{AtomicU32, Ordering};
-use portable_executable::{SymbolLookup, VirtualAddress};
+use portable_executable::VirtualAddress;
 
 use crate::define_traced_stub;
 use crate::runtime::sync_primitives::SrwLockLayout;
-use crate::thin_modules_wave4c::ProcessMemoryCountersLayout;
+use crate::win32::misc::ProcessMemoryCountersLayout;
 use crate::runtime::traced_stub::StubReturnKind;
 
-/// Handle sintetis modul builtin `dinput8.dll`.
-pub use crate::win32::handles::BUILTIN_DINPUT8_HANDLE;
-/// Handle sintetis modul builtin `secur32.dll`.
-pub use crate::win32::handles::BUILTIN_SECUR32_HANDLE;
-/// Handle sintetis modul builtin `security.dll` (alias forwarder Win32 ke `secur32.dll`).
-pub use crate::win32::handles::BUILTIN_SECURITY_HANDLE;
-/// Handle sintetis modul builtin `userenv.dll`.
-pub use crate::win32::handles::BUILTIN_USERENV_HANDLE;
-/// Handle sintetis modul builtin `wininet.dll`.
-pub use crate::win32::handles::BUILTIN_WININET_HANDLE;
-/// Handle sintetis modul builtin `cfgmgr32.dll`.
-pub use crate::win32::handles::BUILTIN_CFGMGR32_HANDLE;
+/// Handle sintetis modul builtin `dinput8.dll`..`cfgmgr32.dll` (diekspor ulang dari `win32::misc`).
+pub use crate::win32::misc::{
+    BUILTIN_CFGMGR32_HANDLE, BUILTIN_DINPUT8_HANDLE, BUILTIN_SECUR32_HANDLE,
+    BUILTIN_SECURITY_HANDLE, BUILTIN_USERENV_HANDLE, BUILTIN_WININET_HANDLE,
+    resolve_cfgmgr32_symbol, resolve_dinput8_symbol, resolve_secur32_symbol,
+    resolve_userenv_symbol, resolve_wininet_symbol,
+};
 
-const E_NOINTERFACE: u32 = 0x8000_4002;
 const ES_CONTINUOUS: u32 = 0x8000_0000;
 const PRODUCT_PROFESSIONAL: u32 = 0x0000_0030;
-const CR_NO_SUCH_DEVNODE: u32 = 13;
-const SEC_E_UNSUPPORTED_FUNCTION: u32 = 0x8009_0302;
 const ERROR_CALL_NOT_IMPLEMENTED: u32 = 120;
 const ERROR_NO_MORE_ITEMS: u32 = 259;
 
 static THREAD_EXECUTION_STATE: AtomicU32 = AtomicU32::new(ES_CONTINUOUS);
-
-// --- `dinput8.dll` (1 simbol) ---
-
-extern "win64" fn dinput8_direct_input8_create(
-    _hinst: u64,
-    _dw_version: u32,
-    _riidltf: *const u8,
-    ppv_out: *mut u64,
-    _punk_outer: u64,
-) -> u32 {
-    if !ppv_out.is_null() {
-        // SAFETY: Kontrak `DirectInput8Create` menjamin `ppv_out` writable 8 byte.
-        unsafe { ppv_out.write(0) };
-    }
-    E_NOINTERFACE
-}
-
-/// resolve_dinput8_symbol - Resolver modul builtin `dinput8.dll` (1 simbol).
-pub fn resolve_dinput8_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> {
-    let SymbolLookup::Name("DirectInput8Create") = lookup else {
-        return None;
-    };
-    let addr = (dinput8_direct_input8_create as *const ()).addr();
-    Some(VirtualAddress::new(u64::try_from(addr).ok()?))
-}
-
-// --- `secur32.dll` / `security.dll` (SSPI dispatch table + traced stubs) ---
-
-define_traced_stub!(sec32_acquire_creds, "secur32.dll", "AcquireCredentialsHandleW", StubReturnKind::Hresult(SEC_E_UNSUPPORTED_FUNCTION));
-define_traced_stub!(sec32_delete_ctx, "secur32.dll", "DeleteSecurityContext", StubReturnKind::Hresult(SEC_E_UNSUPPORTED_FUNCTION));
-define_traced_stub!(sec32_free_buf, "secur32.dll", "FreeContextBuffer", StubReturnKind::Zero);
-define_traced_stub!(sec32_free_creds, "secur32.dll", "FreeCredentialsHandle", StubReturnKind::Hresult(SEC_E_UNSUPPORTED_FUNCTION));
-define_traced_stub!(sec32_init_ctx, "secur32.dll", "InitializeSecurityContextW", StubReturnKind::Hresult(SEC_E_UNSUPPORTED_FUNCTION));
-define_traced_stub!(sec32_query_attr, "secur32.dll", "QueryContextAttributesW", StubReturnKind::Hresult(SEC_E_UNSUPPORTED_FUNCTION));
-define_traced_stub!(sec32_query_pkg, "secur32.dll", "QuerySecurityPackageInfoW", StubReturnKind::Hresult(SEC_E_UNSUPPORTED_FUNCTION));
-define_traced_stub!(sec32_enum_pkgs, "secur32.dll", "EnumerateSecurityPackagesW", StubReturnKind::Hresult(SEC_E_UNSUPPORTED_FUNCTION));
-define_traced_stub!(sec32_query_cred_attr, "secur32.dll", "QueryCredentialsAttributesW", StubReturnKind::Hresult(SEC_E_UNSUPPORTED_FUNCTION));
-define_traced_stub!(sec32_accept_ctx, "secur32.dll", "AcceptSecurityContext", StubReturnKind::Hresult(SEC_E_UNSUPPORTED_FUNCTION));
-define_traced_stub!(sec32_complete_auth, "secur32.dll", "CompleteAuthToken", StubReturnKind::Hresult(SEC_E_UNSUPPORTED_FUNCTION));
-define_traced_stub!(sec32_apply_ctrl, "secur32.dll", "ApplyControlToken", StubReturnKind::Hresult(SEC_E_UNSUPPORTED_FUNCTION));
-define_traced_stub!(sec32_impersonate_ctx, "secur32.dll", "ImpersonateSecurityContext", StubReturnKind::Hresult(SEC_E_UNSUPPORTED_FUNCTION));
-define_traced_stub!(sec32_revert_ctx, "secur32.dll", "RevertSecurityContext", StubReturnKind::Hresult(SEC_E_UNSUPPORTED_FUNCTION));
-define_traced_stub!(sec32_make_sig, "secur32.dll", "MakeSignature", StubReturnKind::Hresult(SEC_E_UNSUPPORTED_FUNCTION));
-define_traced_stub!(sec32_verify_sig, "secur32.dll", "VerifySignature", StubReturnKind::Hresult(SEC_E_UNSUPPORTED_FUNCTION));
-define_traced_stub!(sec32_export_ctx, "secur32.dll", "ExportSecurityContext", StubReturnKind::Hresult(SEC_E_UNSUPPORTED_FUNCTION));
-define_traced_stub!(sec32_import_ctx, "secur32.dll", "ImportSecurityContextW", StubReturnKind::Hresult(SEC_E_UNSUPPORTED_FUNCTION));
-define_traced_stub!(sec32_add_creds, "secur32.dll", "AddCredentialsW", StubReturnKind::Hresult(SEC_E_UNSUPPORTED_FUNCTION));
-define_traced_stub!(sec32_query_ctx_tok, "secur32.dll", "QuerySecurityContextToken", StubReturnKind::Hresult(SEC_E_UNSUPPORTED_FUNCTION));
-define_traced_stub!(sec32_encrypt_msg, "secur32.dll", "EncryptMessage", StubReturnKind::Hresult(SEC_E_UNSUPPORTED_FUNCTION));
-define_traced_stub!(sec32_decrypt_msg, "secur32.dll", "DecryptMessage", StubReturnKind::Hresult(SEC_E_UNSUPPORTED_FUNCTION));
-define_traced_stub!(sec32_set_ctx_attr, "secur32.dll", "SetContextAttributesW", StubReturnKind::Hresult(SEC_E_UNSUPPORTED_FUNCTION));
-define_traced_stub!(sec32_set_cred_attr, "secur32.dll", "SetCredentialsAttributesW", StubReturnKind::Hresult(SEC_E_UNSUPPORTED_FUNCTION));
-define_traced_stub!(sec32_change_pwd, "secur32.dll", "ChangeAccountPasswordW", StubReturnKind::Hresult(SEC_E_UNSUPPORTED_FUNCTION));
-
-type SspiStubFn = extern "win64" fn() -> u64;
-
-/// SecurityFunctionTableLayout - Layout ABI x64 Win32 `SecurityFunctionTable{A,W}` (264 byte).
-#[repr(C)]
-pub struct SecurityFunctionTableLayout {
-    /// Versi tabel SSPI (`SECURITY_SUPPORT_PROVIDER_INTERFACE_VERSION = 1`).
-    pub dw_version: u32,
-    /// Padding alignment x64.
-    pub _pad0: u32,
-    /// Slot `+0x08`: `EnumerateSecurityPackages`.
-    pub enumerate_security_packages: SspiStubFn,
-    /// Slot `+0x10`: `QueryCredentialsAttributes`.
-    pub query_credentials_attributes: SspiStubFn,
-    /// Slot `+0x18`: `AcquireCredentialsHandle`.
-    pub acquire_credentials_handle: SspiStubFn,
-    /// Slot `+0x20`: `FreeCredentialsHandle`.
-    pub free_credentials_handle: SspiStubFn,
-    /// Slot `+0x28`: `Reserved2`.
-    pub reserved2: usize,
-    /// Slot `+0x30`: `InitializeSecurityContext`.
-    pub initialize_security_context: SspiStubFn,
-    /// Slot `+0x38`: `AcceptSecurityContext`.
-    pub accept_security_context: SspiStubFn,
-    /// Slot `+0x40`: `CompleteAuthToken`.
-    pub complete_auth_token: SspiStubFn,
-    /// Slot `+0x48`: `DeleteSecurityContext`.
-    pub delete_security_context: SspiStubFn,
-    /// Slot `+0x50`: `ApplyControlToken`.
-    pub apply_control_token: SspiStubFn,
-    /// Slot `+0x58`: `QueryContextAttributes`.
-    pub query_context_attributes: SspiStubFn,
-    /// Slot `+0x60`: `ImpersonateSecurityContext`.
-    pub impersonate_security_context: SspiStubFn,
-    /// Slot `+0x68`: `RevertSecurityContext`.
-    pub revert_security_context: SspiStubFn,
-    /// Slot `+0x70`: `MakeSignature`.
-    pub make_signature: SspiStubFn,
-    /// Slot `+0x78`: `VerifySignature`.
-    pub verify_signature: SspiStubFn,
-    /// Slot `+0x80`: `FreeContextBuffer`.
-    pub free_context_buffer: SspiStubFn,
-    /// Slot `+0x88`: `QuerySecurityPackageInfo`.
-    pub query_security_package_info: SspiStubFn,
-    /// Slot `+0x90`: `Reserved3`.
-    pub reserved3: usize,
-    /// Slot `+0x98`: `Reserved4`.
-    pub reserved4: usize,
-    /// Slot `+0xA0`: `ExportSecurityContext`.
-    pub export_security_context: SspiStubFn,
-    /// Slot `+0xA8`: `ImportSecurityContext`.
-    pub import_security_context: SspiStubFn,
-    /// Slot `+0xB0`: `AddCredentials`.
-    pub add_credentials: SspiStubFn,
-    /// Slot `+0xB8`: `Reserved8`.
-    pub reserved8: usize,
-    /// Slot `+0xC0`: `QuerySecurityContextToken`.
-    pub query_security_context_token: SspiStubFn,
-    /// Slot `+0xC8`: `EncryptMessage`.
-    pub encrypt_message: SspiStubFn,
-    /// Slot `+0xD0`: `DecryptMessage`.
-    pub decrypt_message: SspiStubFn,
-    /// Slot `+0xD8`: `SetContextAttributes`.
-    pub set_context_attributes: SspiStubFn,
-    /// Slot `+0xE0`: `SetCredentialsAttributes`.
-    pub set_credentials_attributes: SspiStubFn,
-    /// Slot `+0xE8`: `ChangeAccountPassword`.
-    pub change_account_password: SspiStubFn,
-    /// Slot `+0xF0`: `Reserved9`.
-    pub reserved9: usize,
-    /// Slot `+0xF8`: `QueryContextAttributesEx`.
-    pub query_context_attributes_ex: SspiStubFn,
-    /// Slot `+0x100`: `QueryCredentialsAttributesEx`.
-    pub query_credentials_attributes_ex: SspiStubFn,
-}
-
-const _: () = assert!(core::mem::size_of::<SecurityFunctionTableLayout>() == 0x108);
-const _: () = assert!(core::mem::offset_of!(SecurityFunctionTableLayout, acquire_credentials_handle) == 0x18);
-const _: () = assert!(core::mem::offset_of!(SecurityFunctionTableLayout, free_credentials_handle) == 0x20);
-const _: () = assert!(core::mem::offset_of!(SecurityFunctionTableLayout, initialize_security_context) == 0x30);
-const _: () = assert!(core::mem::offset_of!(SecurityFunctionTableLayout, delete_security_context) == 0x48);
-const _: () = assert!(core::mem::offset_of!(SecurityFunctionTableLayout, query_context_attributes) == 0x58);
-const _: () = assert!(core::mem::offset_of!(SecurityFunctionTableLayout, free_context_buffer) == 0x80);
-const _: () = assert!(core::mem::offset_of!(SecurityFunctionTableLayout, query_security_package_info) == 0x88);
-const _: () = assert!(core::mem::offset_of!(SecurityFunctionTableLayout, encrypt_message) == 0xC8);
-const _: () = assert!(core::mem::offset_of!(SecurityFunctionTableLayout, decrypt_message) == 0xD0);
-
-static SECURITY_FUNCTION_TABLE: SecurityFunctionTableLayout = SecurityFunctionTableLayout {
-    dw_version: 1,
-    _pad0: 0,
-    enumerate_security_packages: sec32_enum_pkgs,
-    query_credentials_attributes: sec32_query_cred_attr,
-    acquire_credentials_handle: sec32_acquire_creds,
-    free_credentials_handle: sec32_free_creds,
-    reserved2: 0,
-    initialize_security_context: sec32_init_ctx,
-    accept_security_context: sec32_accept_ctx,
-    complete_auth_token: sec32_complete_auth,
-    delete_security_context: sec32_delete_ctx,
-    apply_control_token: sec32_apply_ctrl,
-    query_context_attributes: sec32_query_attr,
-    impersonate_security_context: sec32_impersonate_ctx,
-    revert_security_context: sec32_revert_ctx,
-    make_signature: sec32_make_sig,
-    verify_signature: sec32_verify_sig,
-    free_context_buffer: sec32_free_buf,
-    query_security_package_info: sec32_query_pkg,
-    reserved3: 0,
-    reserved4: 0,
-    export_security_context: sec32_export_ctx,
-    import_security_context: sec32_import_ctx,
-    add_credentials: sec32_add_creds,
-    reserved8: 0,
-    query_security_context_token: sec32_query_ctx_tok,
-    encrypt_message: sec32_encrypt_msg,
-    decrypt_message: sec32_decrypt_msg,
-    set_context_attributes: sec32_set_ctx_attr,
-    set_credentials_attributes: sec32_set_cred_attr,
-    change_account_password: sec32_change_pwd,
-    reserved9: 0,
-    query_context_attributes_ex: sec32_query_attr,
-    query_credentials_attributes_ex: sec32_query_cred_attr,
-};
-
-extern "win64" fn sec32_init_security_interface() -> *const SecurityFunctionTableLayout {
-    core::ptr::from_ref(&SECURITY_FUNCTION_TABLE)
-}
-
-/// resolve_secur32_symbol - Resolver modul builtin `secur32.dll` dan alias `security.dll`.
-pub fn resolve_secur32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> {
-    let SymbolLookup::Name(name) = lookup else {
-        return None;
-    };
-    let addr = match name {
-        "InitSecurityInterfaceA" | "InitSecurityInterfaceW" => {
-            (sec32_init_security_interface as *const ()).addr()
-        }
-        "AcquireCredentialsHandleW" => (sec32_acquire_creds as *const ()).addr(),
-        "DeleteSecurityContext" => (sec32_delete_ctx as *const ()).addr(),
-        "FreeContextBuffer" => (sec32_free_buf as *const ()).addr(),
-        "FreeCredentialsHandle" => (sec32_free_creds as *const ()).addr(),
-        "InitializeSecurityContextW" => (sec32_init_ctx as *const ()).addr(),
-        "QueryContextAttributesA" | "QueryContextAttributesW" => {
-            (sec32_query_attr as *const ()).addr()
-        }
-        "QuerySecurityPackageInfoA" | "QuerySecurityPackageInfoW" => {
-            (sec32_query_pkg as *const ()).addr()
-        }
-        "EnumerateSecurityPackagesA" | "EnumerateSecurityPackagesW" => {
-            (sec32_enum_pkgs as *const ()).addr()
-        }
-        "QueryCredentialsAttributesA" | "QueryCredentialsAttributesW" => {
-            (sec32_query_cred_attr as *const ()).addr()
-        }
-        "ApplyControlToken" => (sec32_apply_ctrl as *const ()).addr(),
-        "EncryptMessage" => (sec32_encrypt_msg as *const ()).addr(),
-        "DecryptMessage" => (sec32_decrypt_msg as *const ()).addr(),
-        _ => return crate::cef_os_wave5b::resolve_secur32_wave5b_symbol(name),
-    };
-    Some(VirtualAddress::new(u64::try_from(addr).ok()?))
-}
-
-// --- `userenv.dll` (1 simbol) ---
-
-extern "win64" fn userenv_get_user_profile_directory_w(
-    _token: u64,
-    out_buf: *mut u16,
-    cch_size: *mut u32,
-) -> i32 {
-    let profile = windows_runtime::core::unicode::utf8_to_utf16le(r"C:\users\player");
-    let needed = u32::try_from(profile.len().saturating_add(1)).unwrap_or(0);
-    if cch_size.is_null() {
-        return 0;
-    }
-    // SAFETY: `cch_size` non-null dan readable/writable 4 byte.
-    let cap = unsafe { cch_size.read() };
-    // SAFETY: Menulis ukuran buffer yang dibutuhkan.
-    unsafe { cch_size.write(needed) };
-    if out_buf.is_null() || cap < needed {
-        return 0;
-    }
-    // SAFETY: `out_buf` writable sepanjang `needed` unit UTF-16LE.
-    unsafe {
-        core::ptr::copy_nonoverlapping(profile.as_ptr(), out_buf, profile.len());
-        out_buf.add(profile.len()).write(0);
-    }
-    1
-}
-
-/// resolve_userenv_symbol - Resolver modul builtin `userenv.dll` (1 simbol).
-pub fn resolve_userenv_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> {
-    let SymbolLookup::Name(name) = lookup else {
-        return None;
-    };
-    if name == "GetUserProfileDirectoryW" {
-        let addr = (userenv_get_user_profile_directory_w as *const ()).addr();
-        return Some(VirtualAddress::new(u64::try_from(addr).ok()?));
-    }
-    crate::cef_os_wave5b::resolve_userenv_wave5b_symbol(name)
-}
-
-// --- `wininet.dll` (11 traced stubs) ---
-
-define_traced_stub!(inet_add_hdr, "wininet.dll", "HttpAddRequestHeadersA", StubReturnKind::Zero);
-define_traced_stub!(inet_end_req, "wininet.dll", "HttpEndRequestA", StubReturnKind::Zero);
-define_traced_stub!(inet_open_req, "wininet.dll", "HttpOpenRequestA", StubReturnKind::Win32Error(ERROR_CALL_NOT_IMPLEMENTED));
-define_traced_stub!(inet_query_info, "wininet.dll", "HttpQueryInfoA", StubReturnKind::Zero);
-define_traced_stub!(inet_send_req_ex, "wininet.dll", "HttpSendRequestExA", StubReturnKind::Zero);
-define_traced_stub!(inet_close_h, "wininet.dll", "InternetCloseHandle", StubReturnKind::One);
-define_traced_stub!(inet_connect_a, "wininet.dll", "InternetConnectA", StubReturnKind::Win32Error(ERROR_CALL_NOT_IMPLEMENTED));
-define_traced_stub!(inet_open_a, "wininet.dll", "InternetOpenA", StubReturnKind::Win32Error(ERROR_CALL_NOT_IMPLEMENTED));
-define_traced_stub!(inet_read_file, "wininet.dll", "InternetReadFile", StubReturnKind::Zero);
-define_traced_stub!(inet_set_opt, "wininet.dll", "InternetSetOptionA", StubReturnKind::One);
-define_traced_stub!(inet_write_file, "wininet.dll", "InternetWriteFile", StubReturnKind::Zero);
-
-/// resolve_wininet_symbol - Resolver modul builtin `wininet.dll` (11 traced stubs).
-pub fn resolve_wininet_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> {
-    let SymbolLookup::Name(name) = lookup else {
-        return None;
-    };
-    let addr = match name {
-        "HttpAddRequestHeadersA" => (inet_add_hdr as *const ()).addr(),
-        "HttpEndRequestA" => (inet_end_req as *const ()).addr(),
-        "HttpOpenRequestA" => (inet_open_req as *const ()).addr(),
-        "HttpQueryInfoA" => (inet_query_info as *const ()).addr(),
-        "HttpSendRequestExA" => (inet_send_req_ex as *const ()).addr(),
-        "InternetCloseHandle" => (inet_close_h as *const ()).addr(),
-        "InternetConnectA" => (inet_connect_a as *const ()).addr(),
-        "InternetOpenA" => (inet_open_a as *const ()).addr(),
-        "InternetReadFile" => (inet_read_file as *const ()).addr(),
-        "InternetSetOptionA" => (inet_set_opt as *const ()).addr(),
-        "InternetWriteFile" => (inet_write_file as *const ()).addr(),
-        _ => return crate::cef_os_wave5b::resolve_wininet_wave5b_symbol(name),
-    };
-    Some(VirtualAddress::new(u64::try_from(addr).ok()?))
-}
-
-// --- `cfgmgr32.dll` (11 traced stubs) ---
-
-define_traced_stub!(cm_get_child, "cfgmgr32.dll", "CM_Get_Child", StubReturnKind::Hresult(CR_NO_SUCH_DEVNODE));
-define_traced_stub!(cm_get_devnode_property_w, "cfgmgr32.dll", "CM_Get_DevNode_PropertyW", StubReturnKind::Hresult(CR_NO_SUCH_DEVNODE));
-define_traced_stub!(cm_get_devnode_prop_w, "cfgmgr32.dll", "CM_Get_DevNode_Registry_PropertyW", StubReturnKind::Hresult(CR_NO_SUCH_DEVNODE));
-define_traced_stub!(cm_get_devnode_status, "cfgmgr32.dll", "CM_Get_DevNode_Status", StubReturnKind::Hresult(CR_NO_SUCH_DEVNODE));
-define_traced_stub!(cm_get_device_id_w, "cfgmgr32.dll", "CM_Get_Device_IDW", StubReturnKind::Hresult(CR_NO_SUCH_DEVNODE));
-define_traced_stub!(cm_get_device_id_list_w, "cfgmgr32.dll", "CM_Get_Device_ID_ListW", StubReturnKind::Hresult(CR_NO_SUCH_DEVNODE));
-define_traced_stub!(cm_get_device_id_list_size_w, "cfgmgr32.dll", "CM_Get_Device_ID_List_SizeW", StubReturnKind::Hresult(CR_NO_SUCH_DEVNODE));
-define_traced_stub!(cm_get_parent, "cfgmgr32.dll", "CM_Get_Parent", StubReturnKind::Hresult(CR_NO_SUCH_DEVNODE));
-define_traced_stub!(cm_get_sibling, "cfgmgr32.dll", "CM_Get_Sibling", StubReturnKind::Hresult(CR_NO_SUCH_DEVNODE));
-define_traced_stub!(cm_locate_devnode_w, "cfgmgr32.dll", "CM_Locate_DevNodeW", StubReturnKind::Hresult(CR_NO_SUCH_DEVNODE));
-define_traced_stub!(cm_open_devnode_key, "cfgmgr32.dll", "CM_Open_DevNode_Key", StubReturnKind::Hresult(CR_NO_SUCH_DEVNODE));
-
-/// resolve_cfgmgr32_symbol - Resolver modul builtin `cfgmgr32.dll` (11 traced stubs).
-pub fn resolve_cfgmgr32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> {
-    let SymbolLookup::Name(name) = lookup else {
-        return None;
-    };
-    let addr = match name {
-        "CM_Get_Child" => (cm_get_child as *const ()).addr(),
-        "CM_Get_DevNode_PropertyW" => (cm_get_devnode_property_w as *const ()).addr(),
-        "CM_Get_DevNode_Registry_PropertyW" => (cm_get_devnode_prop_w as *const ()).addr(),
-        "CM_Get_DevNode_Status" => (cm_get_devnode_status as *const ()).addr(),
-        "CM_Get_Device_IDW" => (cm_get_device_id_w as *const ()).addr(),
-        "CM_Get_Device_ID_ListW" => (cm_get_device_id_list_w as *const ()).addr(),
-        "CM_Get_Device_ID_List_SizeW" => (cm_get_device_id_list_size_w as *const ()).addr(),
-        "CM_Get_Parent" => (cm_get_parent as *const ()).addr(),
-        "CM_Get_Sibling" => (cm_get_sibling as *const ()).addr(),
-        "CM_Locate_DevNodeW" => (cm_locate_devnode_w as *const ()).addr(),
-        "CM_Open_DevNode_Key" => (cm_open_devnode_key as *const ()).addr(),
-        _ => return None,
-    };
-    Some(VirtualAddress::new(u64::try_from(addr).ok()?))
-}
 
 // --- Perluasan `kernel32.dll` (+21 simbol Wave 5A) ---
 
@@ -402,7 +69,7 @@ extern "win64" fn k32_k32_get_process_memory_info(
     counters: *mut ProcessMemoryCountersLayout,
     cb: u32,
 ) -> i32 {
-    crate::thin_modules_wave4c::psapi_get_process_memory_info(process, counters, cb)
+    crate::win32::misc::psapi_get_process_memory_info(process, counters, cb)
 }
 
 extern "win64" fn k32_get_process_times(
@@ -826,15 +493,21 @@ pub fn resolve_ws2_32_wave5a_symbol(name: &str) -> Option<VirtualAddress> {
 mod tests {
     use windows_runtime::symbols::SymbolRegistry;
 
+    use portable_executable::SymbolLookup;
     use super::*;
 
     #[test]
     fn os_wave5a_dinput8_execution_state_strcmp_w_and_all_79_os_symbols_resolve() {
         let mut out_ptr = 0xDEAD_BEEFu64;
-        assert_eq!(
-            dinput8_direct_input8_create(0, 0x0800, core::ptr::null(), &mut out_ptr, 0),
-            0x8000_4002
-        );
+        let di_va = resolve_dinput8_symbol(SymbolLookup::Name("DirectInput8Create"))
+            .unwrap_or_else(|| panic!("missing DirectInput8Create"));
+        // SAFETY: Alamat berasal dari resolver `dinput8.dll` ber-ABI `extern "win64"`.
+        let di_create: extern "win64" fn(u64, u32, *const u8, *mut u64, u64) -> u32 = unsafe {
+            core::mem::transmute(core::ptr::with_exposed_provenance::<()>(
+                usize::try_from(di_va.as_u64()).unwrap_or(0),
+            ))
+        };
+        assert_eq!(di_create(0, 0x0800, core::ptr::null(), &mut out_ptr, 0), 0x8000_4002);
         assert_eq!(out_ptr, 0);
 
         // Reset dan uji SetThreadExecutionState.
@@ -881,7 +554,15 @@ mod tests {
 
         let mut buf = [0u16; 64];
         let mut len = 64u32;
-        assert_eq!(userenv_get_user_profile_directory_w(0, buf.as_mut_ptr(), &mut len), 1);
+        let ue_va = resolve_userenv_symbol(SymbolLookup::Name("GetUserProfileDirectoryW"))
+            .unwrap_or_else(|| panic!("missing GetUserProfileDirectoryW"));
+        // SAFETY: Alamat berasal dari resolver `userenv.dll` ber-ABI `extern "win64"`.
+        let ue_get: extern "win64" fn(u64, *mut u16, *mut u32) -> i32 = unsafe {
+            core::mem::transmute(core::ptr::with_exposed_provenance::<()>(
+                usize::try_from(ue_va.as_u64()).unwrap_or(0),
+            ))
+        };
+        assert_eq!(ue_get(0, buf.as_mut_ptr(), &mut len), 1);
         assert!(len > 10);
 
         let reg = SymbolRegistry::crt_plugins();
@@ -985,7 +666,7 @@ mod tests {
                     usize::try_from(acquire_ptr).unwrap_or(0),
                 ),
             );
-            assert_eq!(acquire_fn(), SEC_E_UNSUPPORTED_FUNCTION);
+            assert_eq!(acquire_fn(), 0x8009_0302);
             // Offset 0x80 (slot 16): FreeContextBuffer harus mengembalikan SEC_E_OK (0)
             let free_buf_ptr = tbl_a.add(16).read();
             assert_ne!(free_buf_ptr, 0, "FreeContextBuffer slot (+0x80) must be non-null");

@@ -1,0 +1,18 @@
+// Copyright (c) budicuy by dolphin developer 2026
+//! DLL pendukung kecil & thin stubs terkelompok (`winmm`, `secur32`, `cfgmgr32`, `desktop_stubs`, `system_stubs`).
+
+pub mod cfgmgr32;
+pub mod desktop_stubs;
+pub mod secur32;
+pub mod system_stubs;
+#[cfg(test)]
+mod tests;
+pub mod winmm;
+
+pub use cfgmgr32::{BUILTIN_CFGMGR32_HANDLE, resolve_cfgmgr32_symbol};
+pub use desktop_stubs::*;
+pub use secur32::{
+    BUILTIN_SECUR32_HANDLE, BUILTIN_SECURITY_HANDLE, resolve_secur32_symbol,
+};
+pub use system_stubs::*;
+pub use winmm::{BUILTIN_WINMM_HANDLE, resolve_winmm_symbol};

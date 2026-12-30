@@ -6,7 +6,7 @@ use std::ffi::c_void;
 use std::sync::{Mutex, OnceLock};
 
 use linux_host::runtime::hid_hook::active_hid_hook;
-use linux_host::media_stubs_wave3b;
+use linux_host::win32::misc;
 use linux_host::set_last_error_code;
 use portable_executable::{SymbolLookup, VirtualAddress};
 use windows_runtime::input::hid_gamepad::{
@@ -25,7 +25,7 @@ use windows_runtime::utf8_to_utf16le;
 use crate::evdev_hub::global_evdev_hub;
 
 /// Handle modul builtin `hid.dll` (berbagi slot dengan stub `linux-host`).
-pub const BUILTIN_HID_HANDLE: ModuleHandle = media_stubs_wave3b::BUILTIN_HID_HANDLE;
+pub const BUILTIN_HID_HANDLE: ModuleHandle = misc::BUILTIN_HID_HANDLE;
 
 const HIDP_INPUT: u32 = 0;
 const ERROR_INVALID_HANDLE: u32 = 6;
@@ -647,7 +647,7 @@ extern "win64" fn hid_d_get_feature(
 /// resolve_hid_symbol - Resolver modul builtin `hid.dll` lengkap (19 simbol + fallback `linux-host`).
 pub fn resolve_hid_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> {
     let SymbolLookup::Name(name) = lookup else {
-        return media_stubs_wave3b::resolve_hid_symbol(lookup);
+        return misc::resolve_hid_symbol(lookup);
     };
     let addr = match name {
         "HidD_GetHidGuid" => (hid_d_get_hid_guid as *const ()).addr(),
@@ -669,7 +669,7 @@ pub fn resolve_hid_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> {
         "HidP_SetUsageValue" => (hid_p_set_usage_value as *const ()).addr(),
         "HidD_SetOutputReport" => (hid_d_set_output_report as *const ()).addr(),
         "HidD_GetFeature" => (hid_d_get_feature as *const ()).addr(),
-        _ => return media_stubs_wave3b::resolve_hid_symbol(lookup),
+        _ => return misc::resolve_hid_symbol(lookup),
     };
     Some(VirtualAddress::new(u64::try_from(addr).ok()?))
 }

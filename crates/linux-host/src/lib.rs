@@ -5,7 +5,6 @@
 
 pub mod platform;
 pub mod cef_os_wave5b;
-pub mod cef_thin_modules_wave5b;
 pub mod crt_wave5a;
 pub mod crypto_provider;
 pub mod crypto_wintrust_api;
@@ -16,12 +15,10 @@ pub mod ipc;
 pub mod iocp_threadpool_api;
 pub mod kernel32_wave3a;
 mod kernel32_wave3a_stubs;
-pub mod media_stubs_wave3b;
 pub mod msvcrt_api;
 pub mod os_builtins_wave3a;
 pub mod os_wave5a;
 pub mod scm_device_api;
-pub mod thin_modules_wave4c;
 pub mod token_crypto_wave5c;
 pub mod win64_api;
 pub mod ws2_32_api;
@@ -69,7 +66,7 @@ pub use ws2_32_api::{
     set_block_first_req_enabled, set_dns_resolver,
 };
 pub use crypto_provider::{CryptoProvider, CryptoProviderError, set_crypto_provider};
-pub use thin_modules_wave4c::{
+pub use win32::misc::{
     BUILTIN_AVRT_HANDLE, BUILTIN_MFPLAT_HANDLE, BUILTIN_PROPSYS_HANDLE, BUILTIN_PSAPI_HANDLE,
     BUILTIN_RPCRT4_HANDLE,
 };
