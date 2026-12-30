@@ -7,8 +7,8 @@ use windows_runtime::core::nt_types::{Handle, Win32Error};
 use windows_runtime::core::unwind::{CONTEXT_FULL, X64Context};
 
 use crate::HostError;
-use crate::crash_handler::signal_restorer;
-use crate::syscall::{
+use crate::platform::crash_handler::signal_restorer;
+use crate::platform::syscall::{
     SA_ONSTACK, SA_RESTART, SA_RESTORER, SA_SIGINFO, SigAction, sys_futex_wait, sys_futex_wake,
     sys_getpid, sys_gettid, sys_rt_sigaction, sys_tgkill,
 };
@@ -470,7 +470,7 @@ pub(crate) extern "win64" fn k32_get_thread_context(handle: u64, ctx_ptr: *mut X
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::syscall::{
+    use crate::platform::syscall::{
         MAP_ANONYMOUS, MAP_PRIVATE, PROT_READ, PROT_WRITE, sys_mmap, sys_munmap, sys_nanosleep,
     };
     use core::num::NonZeroUsize;
@@ -493,7 +493,7 @@ mod tests {
         while !WORKER_SYNC.stop.load(Ordering::Acquire) {
             let _ = sys_nanosleep(1_000_000);
         }
-        crate::syscall::sys_exit_thread(0);
+        crate::platform::syscall::sys_exit_thread(0);
     }
 
     #[test]

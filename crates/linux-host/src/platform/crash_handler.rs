@@ -5,7 +5,7 @@ use core::num::NonZeroUsize;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
 use crate::HostError;
-use crate::syscall::{
+use crate::platform::syscall::{
     FileDescriptor, MAP_ANONYMOUS, MAP_PRIVATE, O_CLOEXEC, O_RDONLY, PROT_READ, PROT_WRITE,
     SA_ONSTACK, SA_RESTORER, SA_SIGINFO, SigAction, SigAltStack, sys_close, sys_exit_group,
     sys_mmap, sys_munmap, sys_openat, sys_read, sys_rt_sigaction, sys_sigaltstack, sys_write,
@@ -364,7 +364,7 @@ extern "C" fn crash_signal_handler(sig: i32, siginfo: *const u8, ucontext: *cons
         SIGSEGV => b"SIGSEGV",
         _ => b"SIGNAL",
     };
-    let pid = crate::syscall::sys_getpid();
+    let pid = crate::platform::syscall::sys_getpid();
     let rip = read_greg(ucontext, REG_RIP);
     let si_addr = read_si_addr(siginfo);
     let si_code = read_si_code(siginfo);

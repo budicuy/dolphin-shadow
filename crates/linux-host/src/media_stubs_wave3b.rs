@@ -5,7 +5,7 @@ use portable_executable::{SymbolLookup, VirtualAddress};
 use windows_runtime::core::nt_types::ModuleHandle;
 
 use crate::define_traced_stub;
-use crate::syscall::sys_clock_gettime_monotonic_ns;
+use crate::platform::syscall::sys_clock_gettime_monotonic_ns;
 use crate::traced_stub::StubReturnKind;
 
 /// Handle sintetis modul builtin `winmm.dll`.

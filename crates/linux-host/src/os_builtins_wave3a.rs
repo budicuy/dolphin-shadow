@@ -14,7 +14,7 @@ use windows_runtime::core::unicode::{utf8_to_utf16le, utf16le_to_utf8};
 
 use crate::define_traced_stub;
 use crate::sync_primitives::FutexLock;
-use crate::syscall::{
+use crate::platform::syscall::{
     FileDescriptor, O_CLOEXEC, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY, sys_close, sys_getrandom,
     sys_openat, sys_read, sys_renameat, sys_write,
 };
@@ -141,7 +141,7 @@ fn persist_reg_store_snapshot(store: &[RegKeyNode]) {
                 break;
             }
             Ok(n) => written = written.saturating_add(n),
-            Err(crate::syscall::Errno::EINTR) => continue,
+            Err(crate::platform::syscall::Errno::EINTR) => continue,
             Err(_) => {
                 ok = false;
                 break;
@@ -198,7 +198,7 @@ pub fn configure_registry_backing_file(path: &[u8]) {
                     break;
                 }
             }
-            Err(crate::syscall::Errno::EINTR) => continue,
+            Err(crate::platform::syscall::Errno::EINTR) => continue,
             Err(_) => break,
         }
     }
@@ -965,7 +965,7 @@ extern "win64" fn advapi32_crypt_gen_random(_prov: u64, len: u32, buf: *mut u8) 
 /// fill_random_with - Mengisi seluruh `buf` sambil mengulang short read dan `EINTR`.
 fn fill_random_with<F>(buf: &mut [u8], mut fill: F) -> bool
 where
-    F: FnMut(&mut [u8]) -> Result<usize, crate::syscall::Errno>,
+    F: FnMut(&mut [u8]) -> Result<usize, crate::platform::syscall::Errno>,
 {
     let mut filled = 0usize;
     while filled < buf.len() {
@@ -983,7 +983,7 @@ where
                 };
                 filled = next;
             }
-            Err(err) if err == crate::syscall::Errno::EINTR => continue,
+            Err(err) if err == crate::platform::syscall::Errno::EINTR => continue,
             Err(_) => return false,
         }
     }
@@ -1924,17 +1924,17 @@ fn parse_ipv4_octets(s: &str) -> Option<[u8; 4]> {
 }
 
 fn read_system_dns_ipv4() -> [u8; 4] {
-    let Ok(fd) = crate::syscall::sys_openat(
-        crate::syscall::FileDescriptor::AT_FDCWD,
+    let Ok(fd) = crate::platform::syscall::sys_openat(
+        crate::platform::syscall::FileDescriptor::AT_FDCWD,
         b"/etc/resolv.conf\0",
-        crate::syscall::O_RDONLY | crate::syscall::O_CLOEXEC,
+        crate::platform::syscall::O_RDONLY | crate::platform::syscall::O_CLOEXEC,
         0,
     ) else {
         return [127, 0, 0, 1];
     };
     let mut buf = [0u8; 512];
-    let n = crate::syscall::sys_read(fd, &mut buf).unwrap_or(0);
-    let _ = crate::syscall::sys_close(fd);
+    let n = crate::platform::syscall::sys_read(fd, &mut buf).unwrap_or(0);
+    let _ = crate::platform::syscall::sys_close(fd);
     if let Ok(text) = core::str::from_utf8(&buf[..n]) {
         for line in text.lines() {
             let trimmed = line.trim();
@@ -2426,7 +2426,7 @@ mod tests {
                     dst[..200].fill(0x11);
                     Ok(200)
                 }
-                2 => Err(crate::syscall::Errno::EINTR),
+                2 => Err(crate::platform::syscall::Errno::EINTR),
                 3 => {
                     dst[..300].fill(0x22);
                     Ok(300)
@@ -2446,7 +2446,7 @@ mod tests {
 
         let mut eof_buf = [0u8; 16];
         assert!(!fill_random_with(&mut eof_buf, |_| Ok(0)));
-        assert!(!fill_random_with(&mut eof_buf, |_| Err(crate::syscall::Errno::EAGAIN)));
+        assert!(!fill_random_with(&mut eof_buf, |_| Err(crate::platform::syscall::Errno::EAGAIN)));
     }
 
     #[test]
@@ -2638,11 +2638,11 @@ mod tests {
 
     #[test]
     fn advapi32_registry_persists_to_disk_and_enumerates_values_and_subkeys() {
-        let pid = crate::syscall::sys_getpid();
+        let pid = crate::platform::syscall::sys_getpid();
         let path = alloc::format!("/tmp/win64_reg_test_{pid}.bin");
         let mut path_nul = path.as_bytes().to_vec();
         path_nul.push(0);
-        let _ = crate::syscall::sys_unlinkat(FileDescriptor::AT_FDCWD, &path_nul, 0);
+        let _ = crate::platform::syscall::sys_unlinkat(FileDescriptor::AT_FDCWD, &path_nul, 0);
 
         configure_registry_backing_file(path.as_bytes());
         let mut hkey = 0u64;
@@ -2731,6 +2731,6 @@ mod tests {
         );
 
         configure_registry_backing_file(b"");
-        let _ = crate::syscall::sys_unlinkat(FileDescriptor::AT_FDCWD, &path_nul, 0);
+        let _ = crate::platform::syscall::sys_unlinkat(FileDescriptor::AT_FDCWD, &path_nul, 0);
     }
 }

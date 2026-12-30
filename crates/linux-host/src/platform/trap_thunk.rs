@@ -7,7 +7,7 @@ use portable_executable::VirtualAddress;
 use smallvec::SmallVec;
 
 use crate::HostError;
-use crate::syscall::{
+use crate::platform::syscall::{
     MAP_ANONYMOUS, MAP_PRIVATE, PROT_EXEC, PROT_READ, PROT_WRITE, sys_mmap, sys_mprotect,
     sys_munmap,
 };

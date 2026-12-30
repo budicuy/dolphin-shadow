@@ -14,7 +14,7 @@ use crate::msvcrt_api::{
     msvcrt_memmove, msvcrt_memset, msvcrt_vfprintf, set_crt_errno,
 };
 use crate::sync_primitives::FutexLock;
-use crate::syscall::{FileDescriptor, SEEK_CUR, SEEK_END, SEEK_SET, sys_close, sys_lseek};
+use crate::platform::syscall::{FileDescriptor, SEEK_CUR, SEEK_END, SEEK_SET, sys_close, sys_lseek};
 use crate::traced_stub::{StubReturnKind, log_traced_stub_once};
 use crate::win64_api::{trace_named_call, with_active_runtime};
 
@@ -1159,26 +1159,26 @@ mod tests {
     #[test]
     fn crt_wave5a_review_fixes_fd_isolation_vsprintf_bound_type_info_and_fseek_pushback() {
         // Finding #1: `_close(4)` tidak boleh menutup FD host arbitrer; `_open_osfhandle` hanya menerima HandleEntry::File valid.
-        let (read_fd, write_fd) = match crate::syscall::sys_pipe2(crate::syscall::O_CLOEXEC) {
+        let (read_fd, write_fd) = match crate::platform::syscall::sys_pipe2(crate::platform::syscall::O_CLOEXEC) {
             Ok(fds) => fds,
             Err(err) => panic!("pipe2 failed: {err:?}"),
         };
         assert_eq!(ucrt_close(read_fd.as_raw()), -1);
-        assert_eq!(crate::syscall::sys_write(write_fd, b"x"), Ok(1));
+        assert_eq!(crate::platform::syscall::sys_write(write_fd, b"x"), Ok(1));
         let mut probe = [0u8; 1];
-        assert_eq!(crate::syscall::sys_read(read_fd, &mut probe), Ok(1));
+        assert_eq!(crate::platform::syscall::sys_read(read_fd, &mut probe), Ok(1));
         assert_eq!(probe[0], b'x');
-        let _ = crate::syscall::sys_close(read_fd);
-        let _ = crate::syscall::sys_close(write_fd);
+        let _ = crate::platform::syscall::sys_close(read_fd);
+        let _ = crate::platform::syscall::sys_close(write_fd);
         assert_eq!(ucrt_open_osfhandle(-1, 0), -1);
         assert_eq!(ucrt_open_osfhandle(0, 0), -1);
 
         // Finding #1 (jalur kepemilikan sah): `_open_osfhandle` memindahkan kepemilikan dari HandleTable ke tabel CRT.
-        let ntsync = match crate::ntsync_device::LinuxNtSyncDevice::open() {
+        let ntsync = match crate::platform::ntsync_device::LinuxNtSyncDevice::open() {
             Ok(dev) => dev,
             Err(err) => panic!("expected /dev/ntsync: {err:?}"),
         };
-        let trap = match crate::trap_thunk::TrapTable::build(
+        let trap = match crate::platform::trap_thunk::TrapTable::build(
             SmallVec::new(),
             crate::win64_api::common_trap_stub_address(),
         ) {
@@ -1186,7 +1186,7 @@ mod tests {
             Err(err) => panic!("expected TrapTable: {err:?}"),
         };
         let loader = crate::module_loader::ModuleLoader::new(
-            crate::filesystem::HostFilesystem::new(b"/tmp"),
+            crate::platform::filesystem::HostFilesystem::new(b"/tmp"),
             crate::win64_api::common_trap_stub_address(),
         );
         let state = crate::win64_api::RuntimeState::new(
@@ -1200,7 +1200,7 @@ mod tests {
         let _serial = crate::win64_api::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
         let _guard = crate::win64_api::ActiveRuntimeGuard::install(&lock);
 
-        let (p_read, p_write) = match crate::syscall::sys_pipe2(crate::syscall::O_CLOEXEC) {
+        let (p_read, p_write) = match crate::platform::syscall::sys_pipe2(crate::platform::syscall::O_CLOEXEC) {
             Ok(fds) => fds,
             Err(err) => panic!("pipe2 failed: {err:?}"),
         };
@@ -1217,7 +1217,7 @@ mod tests {
         assert_eq!(ucrt_close(crt_fd), 0);
         // Double-close wajib gagal aman dengan -1.
         assert_eq!(ucrt_close(crt_fd), -1);
-        let _ = crate::syscall::sys_close(p_write);
+        let _ = crate::platform::syscall::sys_close(p_write);
 
         // Finding #4: `count_format_args` hanya menghitung argumen yang benar-benar dikonsumsi.
         assert_eq!(crate::msvcrt_api::count_format_args(b"hello %% world"), 0);
@@ -1270,19 +1270,19 @@ mod tests {
 
         // Finding #7: `ucrt_fseeki64` wajib mereset `pushback`/`pushback_w`.
         let tmp_path = c"/tmp/win64_ucrt_fseek_probe.bin";
-        let fd = match crate::syscall::sys_openat(
-            crate::syscall::FileDescriptor::AT_FDCWD,
+        let fd = match crate::platform::syscall::sys_openat(
+            crate::platform::syscall::FileDescriptor::AT_FDCWD,
             tmp_path.to_bytes_with_nul(),
-            crate::syscall::O_CLOEXEC
-                | crate::syscall::O_RDWR
-                | crate::syscall::O_CREAT
-                | crate::syscall::O_TRUNC,
+            crate::platform::syscall::O_CLOEXEC
+                | crate::platform::syscall::O_RDWR
+                | crate::platform::syscall::O_CREAT
+                | crate::platform::syscall::O_TRUNC,
             0o644,
         ) {
             Ok(f) => f,
             Err(err) => panic!("open temp file failed: {err:?}"),
         };
-        assert_eq!(crate::syscall::sys_write(fd, b"ABC"), Ok(3));
+        assert_eq!(crate::platform::syscall::sys_write(fd, b"ABC"), Ok(3));
         let mut fake_file = CrtFile {
             fd,
             open: true,
@@ -1301,9 +1301,9 @@ mod tests {
         assert_eq!(fake_file.pushback_w, -1);
         assert_eq!(ucrt_fgetc(file_ptr), i32::from(b'A'));
         lock.lock().crt_files.retain(|p| p.as_ptr() != file_ptr);
-        let _ = crate::syscall::sys_close(fd);
-        let _ = crate::syscall::sys_unlinkat(
-            crate::syscall::FileDescriptor::AT_FDCWD,
+        let _ = crate::platform::syscall::sys_close(fd);
+        let _ = crate::platform::syscall::sys_unlinkat(
+            crate::platform::syscall::FileDescriptor::AT_FDCWD,
             tmp_path.to_bytes_with_nul(),
             0,
         );

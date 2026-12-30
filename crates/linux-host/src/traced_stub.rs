@@ -5,7 +5,7 @@ use core::fmt::Write as _;
 use core::sync::atomic::{AtomicBool, Ordering};
 use smallvec::SmallVec;
 
-use crate::syscall::{FileDescriptor, sys_write};
+use crate::platform::syscall::{FileDescriptor, sys_write};
 
 /// StubReturnKind - Nilai kembalian aman untuk stub API dingin terinstrumentasi.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

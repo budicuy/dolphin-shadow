@@ -4,7 +4,7 @@
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::sync_primitives::FutexLock;
-use crate::syscall::{sys_futex_wait, sys_futex_wake};
+use crate::platform::syscall::{sys_futex_wait, sys_futex_wake};
 use crate::win64_api::{
     OverlappedLayout, complete_overlapped_io, complete_overlapped_io_error, set_current_last_error,
 };

@@ -10,8 +10,8 @@ use windows_runtime::MAX_STATIC_TLS_SLOTS;
 use windows_runtime::core::unwind::X64Context;
 
 use crate::HostError;
-use crate::allocator::MmapAllocator;
-use crate::syscall::{
+use crate::platform::allocator::MmapAllocator;
+use crate::platform::syscall::{
     ARCH_SET_GS, FileDescriptor, MAP_ANONYMOUS, MAP_PRIVATE, O_CLOEXEC, O_RDONLY, PROT_READ,
     PROT_WRITE, sys_arch_prctl, sys_arch_prctl_get_gs, sys_close, sys_getpid, sys_gettid,
     sys_mmap, sys_munmap, sys_openat, sys_read, sys_write,
@@ -359,7 +359,7 @@ pub struct ThreadContext {
     gs_installed: bool,
     owns_peb: bool,
     control_block_ptr: *mut u8,
-    alt_stack: Option<crate::crash_handler::CrashAltStackGuard>,
+    alt_stack: Option<crate::platform::crash_handler::CrashAltStackGuard>,
     call_ring: [ApiCallRecord; CALL_RING_CAPACITY],
     call_ring_seq: AtomicUsize,
     exception_dispatch_stack: [Option<X64Context>; MAX_EXCEPTION_DISPATCH_DEPTH],
@@ -612,7 +612,7 @@ impl ThreadContext {
     ///
     /// # Parameters
     /// - `guard`: Guard `CrashAltStackGuard` milik thread ini.
-    pub fn set_alt_stack_guard(&mut self, guard: Option<crate::crash_handler::CrashAltStackGuard>) {
+    pub fn set_alt_stack_guard(&mut self, guard: Option<crate::platform::crash_handler::CrashAltStackGuard>) {
         self.alt_stack = guard;
     }
 
@@ -2003,7 +2003,7 @@ mod tests {
 
     #[test]
     fn thread_context_fast_current_tid_and_rdgsbase_match_os_tid() {
-        let os_tid = crate::syscall::sys_gettid();
+        let os_tid = crate::platform::syscall::sys_gettid();
         // Tanpa GS terpasang, fallback `fast_current_tid` tetap mengembalikan TID OS yang benar.
         assert_eq!(ThreadContext::fast_current_tid(), os_tid);
 

@@ -7,7 +7,7 @@ use alloc::string::String;
 use core::fmt::Write as _;
 use smallvec::SmallVec;
 
-use crate::syscall::{
+use crate::platform::syscall::{
     AF_UNIX, CMsgHdrLayout, Errno, FileDescriptor, IoVecLayout, MSG_CTRUNC, MSG_NOSIGNAL,
     MsgHdrLayout, SCM_RIGHTS, SOCK_CLOEXEC, SOCK_SEQPACKET, SOL_SOCKET, sys_close,
     sys_getsockopt_peercred, sys_kill, sys_nanosleep, sys_recvmsg, sys_sendmsg, sys_socket,
@@ -469,7 +469,7 @@ pub(crate) fn export_handle_fd(handle: u64) -> Option<(InheritedHandleKind, File
     let entry = crate::win64_api::with_runtime(|s| s.handles.get(Handle(handle))).flatten()?;
     match entry {
         HandleEntry::File(raw_fd) => {
-            let dup = crate::syscall::sys_dup(FileDescriptor::from_raw(raw_fd.0)).ok()?;
+            let dup = crate::platform::syscall::sys_dup(FileDescriptor::from_raw(raw_fd.0)).ok()?;
             Some((InheritedHandleKind::File, dup, 0))
         }
         HandleEntry::FileMapping(mid) => {
@@ -485,15 +485,15 @@ pub(crate) fn export_handle_fd(handle: u64) -> Option<(InheritedHandleKind, File
             Some((InheritedHandleKind::NamedPipe, dup, u64::from(is_msg)))
         }
         HandleEntry::NtSyncEvent(id) => {
-            let dup = crate::syscall::sys_dup(FileDescriptor::from_raw(i32::try_from(id.0).ok()?)).ok()?;
+            let dup = crate::platform::syscall::sys_dup(FileDescriptor::from_raw(i32::try_from(id.0).ok()?)).ok()?;
             Some((InheritedHandleKind::NtSyncEvent, dup, 0))
         }
         HandleEntry::NtSyncMutex(id) => {
-            let dup = crate::syscall::sys_dup(FileDescriptor::from_raw(i32::try_from(id.0).ok()?)).ok()?;
+            let dup = crate::platform::syscall::sys_dup(FileDescriptor::from_raw(i32::try_from(id.0).ok()?)).ok()?;
             Some((InheritedHandleKind::NtSyncMutex, dup, 0))
         }
         HandleEntry::NtSyncSemaphore(id) => {
-            let dup = crate::syscall::sys_dup(FileDescriptor::from_raw(i32::try_from(id.0).ok()?)).ok()?;
+            let dup = crate::platform::syscall::sys_dup(FileDescriptor::from_raw(i32::try_from(id.0).ok()?)).ok()?;
             Some((InheritedHandleKind::NtSyncSemaphore, dup, 0))
         }
         _ => None,
@@ -731,7 +731,7 @@ mod tests {
         plan_pre_exec_fd_remap, pull_handle_from_remote, push_handle_to_remote,
         recv_packet_with_optional_fd, send_packet_with_optional_fd, serialize_inherited_handles,
     };
-    use crate::syscall::{Errno, FileDescriptor};
+    use crate::platform::syscall::{Errno, FileDescriptor};
 
     #[test]
     fn ipc_handle_passing_round_trips_specs_and_avoids_fd_collisions() {
@@ -789,7 +789,7 @@ mod tests {
         let lock = crate::sync_primitives::FutexLock::new(state);
         let _guard = crate::win64_api::ActiveRuntimeGuard::install(&lock);
 
-        let pid = crate::syscall::sys_getpid();
+        let pid = crate::platform::syscall::sys_getpid();
         let mut root = smallvec::SmallVec::<[u8; 128]>::new();
         root.extend_from_slice(b"/tmp/win64_pdup_");
         let mut d = [0u8; 12];
@@ -819,9 +819,9 @@ mod tests {
         let sock_file = format_proc_socket_filename(pid);
         let _ = crate::ipc_namespace::unlink_in_dir(&proc_dir, &sock_file);
 
-        let Ok(srv_fd) = crate::syscall::sys_socket(
-            crate::syscall::AF_UNIX,
-            crate::syscall::SOCK_SEQPACKET | crate::syscall::SOCK_CLOEXEC,
+        let Ok(srv_fd) = crate::platform::syscall::sys_socket(
+            crate::platform::syscall::AF_UNIX,
+            crate::platform::syscall::SOCK_SEQPACKET | crate::platform::syscall::SOCK_CLOEXEC,
             0,
         ) else {
             panic!("socket failed");
@@ -830,38 +830,38 @@ mod tests {
             crate::ipc_namespace::bind_unix_socket_in_dir(&proc_dir, &sock_file, srv_fd),
             Ok(())
         );
-        assert_eq!(crate::syscall::sys_listen(srv_fd, 4), Ok(()));
+        assert_eq!(crate::platform::syscall::sys_listen(srv_fd, 4), Ok(()));
 
         // Uji push_handle_to_remote ke PID tidak ada -> Err tanpa crash/SIGPIPE.
-        let Ok(dummy_mem) = crate::syscall::sys_memfd_create(b"pdup-dummy\0", crate::syscall::MFD_CLOEXEC) else {
+        let Ok(dummy_mem) = crate::platform::syscall::sys_memfd_create(b"pdup-dummy\0", crate::platform::syscall::MFD_CLOEXEC) else {
             panic!("memfd failed");
         };
-        assert_eq!(crate::syscall::sys_ftruncate(dummy_mem, 64), Ok(()));
-        assert_eq!(crate::syscall::sys_write(dummy_mem, b"peer-data"), Ok(9));
+        assert_eq!(crate::platform::syscall::sys_ftruncate(dummy_mem, 64), Ok(()));
+        assert_eq!(crate::platform::syscall::sys_write(dummy_mem, b"peer-data"), Ok(9));
         assert!(push_handle_to_remote(999_999, InheritedHandleKind::FileMapping, dummy_mem, 64, false).is_err());
 
         static SRV_FD_RAW: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(-1);
         static EXPECT_UID: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
         SRV_FD_RAW.store(srv_fd.as_raw(), core::sync::atomic::Ordering::Release);
-        let my_uid = crate::syscall::sys_socket(
-            crate::syscall::AF_UNIX,
-            crate::syscall::SOCK_SEQPACKET | crate::syscall::SOCK_CLOEXEC,
+        let my_uid = crate::platform::syscall::sys_socket(
+            crate::platform::syscall::AF_UNIX,
+            crate::platform::syscall::SOCK_SEQPACKET | crate::platform::syscall::SOCK_CLOEXEC,
             0,
         )
         .ok()
         .and_then(|tmp| {
             crate::ipc_namespace::connect_unix_socket_in_dir(&proc_dir, &sock_file, tmp).ok()?;
-            let c = crate::syscall::sys_getsockopt_peercred(tmp).ok().map(|u| u.uid);
-            let _ = crate::syscall::sys_close(tmp);
+            let c = crate::platform::syscall::sys_getsockopt_peercred(tmp).ok().map(|u| u.uid);
+            let _ = crate::platform::syscall::sys_close(tmp);
             c
         })
         .unwrap_or(0);
         // Drain probe connection.
         // SAFETY: Argumen null valid untuk `accept4`.
         if let Ok(probe_acc) = unsafe {
-            crate::syscall::sys_accept4(srv_fd, core::ptr::null_mut(), core::ptr::null_mut(), crate::syscall::SOCK_CLOEXEC)
+            crate::platform::syscall::sys_accept4(srv_fd, core::ptr::null_mut(), core::ptr::null_mut(), crate::platform::syscall::SOCK_CLOEXEC)
         } {
-            let _ = crate::syscall::sys_close(probe_acc);
+            let _ = crate::platform::syscall::sys_close(probe_acc);
         }
         EXPECT_UID.store(my_uid, core::sync::atomic::Ordering::Release);
 
@@ -870,17 +870,17 @@ mod tests {
             for _ in 0..3 {
                 // SAFETY: Argumen null valid untuk `accept4`.
                 let Ok(conn) = (unsafe {
-                    crate::syscall::sys_accept4(
+                    crate::platform::syscall::sys_accept4(
                         sfd,
                         core::ptr::null_mut(),
                         core::ptr::null_mut(),
-                        crate::syscall::SOCK_CLOEXEC,
+                        crate::platform::syscall::SOCK_CLOEXEC,
                     )
                 }) else {
                     break;
                 };
                 handle_peer_dup_connection(conn, EXPECT_UID.load(core::sync::atomic::Ordering::Acquire));
-                let _ = crate::syscall::sys_close(conn);
+                let _ = crate::platform::syscall::sys_close(conn);
             }
             0
         }
@@ -907,9 +907,9 @@ mod tests {
         assert_eq!(kind, InheritedHandleKind::FileMapping);
         assert_eq!(meta, 64);
         let mut readback = [0u8; 9];
-        assert_eq!(crate::syscall::sys_pread64(pulled_fd, &mut readback, 0), Ok(9));
+        assert_eq!(crate::platform::syscall::sys_pread64(pulled_fd, &mut readback, 0), Ok(9));
         assert_eq!(&readback, b"peer-data");
-        let _ = crate::syscall::sys_close(pulled_fd);
+        let _ = crate::platform::syscall::sys_close(pulled_fd);
 
         // Pull kedua pada handle yang sama setelah close_source=true wajib gagal.
         assert!(pull_handle_from_remote(pid, pushed, false).is_err());
@@ -918,29 +918,29 @@ mod tests {
         let _ = crate::win64_api::win64_close_handle(th);
 
         // Uji penolakan UID berbeda tanpa panic/leak.
-        if let Ok(bad_cli) = crate::syscall::sys_socket(
-            crate::syscall::AF_UNIX,
-            crate::syscall::SOCK_SEQPACKET | crate::syscall::SOCK_CLOEXEC,
+        if let Ok(bad_cli) = crate::platform::syscall::sys_socket(
+            crate::platform::syscall::AF_UNIX,
+            crate::platform::syscall::SOCK_SEQPACKET | crate::platform::syscall::SOCK_CLOEXEC,
             0,
         ) && crate::ipc_namespace::connect_unix_socket_in_dir(&proc_dir, &sock_file, bad_cli).is_ok()
             && let Ok(bad_acc) =
                 // SAFETY: Argumen null valid untuk `accept4`.
                 (unsafe {
-                    crate::syscall::sys_accept4(
+                    crate::platform::syscall::sys_accept4(
                         srv_fd,
                         core::ptr::null_mut(),
                         core::ptr::null_mut(),
-                        crate::syscall::SOCK_CLOEXEC,
+                        crate::platform::syscall::SOCK_CLOEXEC,
                     )
                 })
         {
             handle_peer_dup_connection(bad_acc, u32::MAX);
-            let _ = crate::syscall::sys_close(bad_acc);
-            let _ = crate::syscall::sys_close(bad_cli);
+            let _ = crate::platform::syscall::sys_close(bad_acc);
+            let _ = crate::platform::syscall::sys_close(bad_cli);
         }
 
-        let _ = crate::syscall::sys_close(dummy_mem);
-        let _ = crate::syscall::sys_close(srv_fd);
+        let _ = crate::platform::syscall::sys_close(dummy_mem);
+        let _ = crate::platform::syscall::sys_close(srv_fd);
         let _ = crate::ipc_namespace::unlink_in_dir(&proc_dir, &sock_file);
         let mut pipes_dir = root.clone();
         pipes_dir.extend_from_slice(b"/pipes\0");
@@ -948,16 +948,16 @@ mod tests {
         shm_dir.extend_from_slice(b"/shm\0");
         let mut root_nul = root.clone();
         root_nul.push(0);
-        let _ = crate::syscall::sys_unlinkat(FileDescriptor::AT_FDCWD, &pipes_dir, crate::syscall::AT_REMOVEDIR);
-        let _ = crate::syscall::sys_unlinkat(FileDescriptor::AT_FDCWD, &shm_dir, crate::syscall::AT_REMOVEDIR);
-        let _ = crate::syscall::sys_unlinkat(FileDescriptor::AT_FDCWD, &proc_dir, crate::syscall::AT_REMOVEDIR);
-        let _ = crate::syscall::sys_unlinkat(FileDescriptor::AT_FDCWD, &root_nul, crate::syscall::AT_REMOVEDIR);
+        let _ = crate::platform::syscall::sys_unlinkat(FileDescriptor::AT_FDCWD, &pipes_dir, crate::platform::syscall::AT_REMOVEDIR);
+        let _ = crate::platform::syscall::sys_unlinkat(FileDescriptor::AT_FDCWD, &shm_dir, crate::platform::syscall::AT_REMOVEDIR);
+        let _ = crate::platform::syscall::sys_unlinkat(FileDescriptor::AT_FDCWD, &proc_dir, crate::platform::syscall::AT_REMOVEDIR);
+        let _ = crate::platform::syscall::sys_unlinkat(FileDescriptor::AT_FDCWD, &root_nul, crate::platform::syscall::AT_REMOVEDIR);
         crate::ipc_namespace::set_active_ipc_root(&prev_root);
     }
 
     #[test]
     fn ipc_peer_dup_rejects_excess_fds_truncated_payload_and_unknown_opcode() {
-        use crate::syscall::{
+        use crate::platform::syscall::{
             AF_UNIX, CMsgHdrLayout, IoVecLayout, MFD_CLOEXEC, MSG_NOSIGNAL, MsgHdrLayout,
             SCM_RIGHTS, SOCK_CLOEXEC, SOCK_SEQPACKET, SOL_SOCKET, sys_accept4, sys_close,
             sys_listen, sys_memfd_create, sys_sendmsg, sys_socket,
@@ -966,7 +966,7 @@ mod tests {
         assert_eq!(decode_dup_status_error(i32::MIN), Errno(i32::MAX));
         assert_eq!(decode_dup_status_error(-22), Errno(22));
 
-        let pid = crate::syscall::sys_getpid();
+        let pid = crate::platform::syscall::sys_getpid();
         let mut root = smallvec::SmallVec::<[u8; 128]>::new();
         root.extend_from_slice(b"/tmp/win64_pdup_neg_");
         let mut d = [0u8; 12];
@@ -1004,7 +1004,7 @@ mod tests {
         let Ok(acc) = (unsafe { sys_accept4(srv, core::ptr::null_mut(), core::ptr::null_mut(), SOCK_CLOEXEC) }) else {
             panic!("accept4 failed");
         };
-        let Ok(cred) = crate::syscall::sys_getsockopt_peercred(acc) else {
+        let Ok(cred) = crate::platform::syscall::sys_getsockopt_peercred(acc) else {
             panic!("peercred failed");
         };
 
@@ -1079,10 +1079,10 @@ mod tests {
         shm_dir.extend_from_slice(b"/shm\0");
         let mut root_nul = root.clone();
         root_nul.push(0);
-        let _ = crate::syscall::sys_unlinkat(FileDescriptor::AT_FDCWD, &pipes_dir, crate::syscall::AT_REMOVEDIR);
-        let _ = crate::syscall::sys_unlinkat(FileDescriptor::AT_FDCWD, &shm_dir, crate::syscall::AT_REMOVEDIR);
-        let _ = crate::syscall::sys_unlinkat(FileDescriptor::AT_FDCWD, &proc_dir, crate::syscall::AT_REMOVEDIR);
-        let _ = crate::syscall::sys_unlinkat(FileDescriptor::AT_FDCWD, &root_nul, crate::syscall::AT_REMOVEDIR);
+        let _ = crate::platform::syscall::sys_unlinkat(FileDescriptor::AT_FDCWD, &pipes_dir, crate::platform::syscall::AT_REMOVEDIR);
+        let _ = crate::platform::syscall::sys_unlinkat(FileDescriptor::AT_FDCWD, &shm_dir, crate::platform::syscall::AT_REMOVEDIR);
+        let _ = crate::platform::syscall::sys_unlinkat(FileDescriptor::AT_FDCWD, &proc_dir, crate::platform::syscall::AT_REMOVEDIR);
+        let _ = crate::platform::syscall::sys_unlinkat(FileDescriptor::AT_FDCWD, &root_nul, crate::platform::syscall::AT_REMOVEDIR);
     }
 
     #[test]
@@ -1091,7 +1091,7 @@ mod tests {
         use alloc::boxed::Box;
         use alloc::vec::Vec;
         use core::fmt::Write as _;
-        use crate::syscall::{
+        use crate::platform::syscall::{
             AF_UNIX, SOCK_CLOEXEC, SOCK_SEQPACKET, sys_accept4, sys_close, sys_getpid, sys_listen,
             sys_nanosleep, sys_socket,
         };
@@ -1169,10 +1169,10 @@ mod tests {
         shm_dir.extend_from_slice(b"/shm\0");
         let mut root_nul = root.clone();
         root_nul.push(0);
-        let _ = crate::syscall::sys_unlinkat(FileDescriptor::AT_FDCWD, &pipes_dir, crate::syscall::AT_REMOVEDIR);
-        let _ = crate::syscall::sys_unlinkat(FileDescriptor::AT_FDCWD, &shm_dir, crate::syscall::AT_REMOVEDIR);
-        let _ = crate::syscall::sys_unlinkat(FileDescriptor::AT_FDCWD, &proc_dir, crate::syscall::AT_REMOVEDIR);
-        let _ = crate::syscall::sys_unlinkat(FileDescriptor::AT_FDCWD, &root_nul, crate::syscall::AT_REMOVEDIR);
+        let _ = crate::platform::syscall::sys_unlinkat(FileDescriptor::AT_FDCWD, &pipes_dir, crate::platform::syscall::AT_REMOVEDIR);
+        let _ = crate::platform::syscall::sys_unlinkat(FileDescriptor::AT_FDCWD, &shm_dir, crate::platform::syscall::AT_REMOVEDIR);
+        let _ = crate::platform::syscall::sys_unlinkat(FileDescriptor::AT_FDCWD, &proc_dir, crate::platform::syscall::AT_REMOVEDIR);
+        let _ = crate::platform::syscall::sys_unlinkat(FileDescriptor::AT_FDCWD, &root_nul, crate::platform::syscall::AT_REMOVEDIR);
 
         assert!(
             res.is_ok(),

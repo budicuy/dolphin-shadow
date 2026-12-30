@@ -11,20 +11,20 @@ use windows_runtime::symbols::SymbolRegistry;
 use windows_runtime::core::trace_filter::TraceFilter;
 
 use crate::HostError;
-use crate::crash_handler::install_crash_handlers;
+use crate::platform::crash_handler::install_crash_handlers;
 use crate::dxvk_support_api::{
     BUILTIN_ADVAPI32_HANDLE, BUILTIN_NTDLL_HANDLE, BUILTIN_SETUPAPI_HANDLE, BUILTIN_VERSION_HANDLE,
     resolve_advapi32_symbol, resolve_ntdll_symbol, resolve_setupapi_symbol, resolve_version_symbol,
     set_process_shutdown_in_progress,
 };
-use crate::filesystem::HostFilesystem;
+use crate::platform::filesystem::HostFilesystem;
 use crate::module_loader::ModuleLoader;
 use crate::msvcrt_api::resolve_msvcrt_symbol;
-use crate::ntsync_device::LinuxNtSyncDevice;
+use crate::platform::ntsync_device::LinuxNtSyncDevice;
 use crate::sync_primitives::FutexLock;
-use crate::syscall::{FileDescriptor, sys_write};
+use crate::platform::syscall::{FileDescriptor, sys_write};
 use crate::thread_context::ThreadContext;
-use crate::trap_thunk::TrapTable;
+use crate::platform::trap_thunk::TrapTable;
 use crate::win64_api::{
     ActiveRuntimeGuard, BUILTIN_KERNEL32_HANDLE, BUILTIN_MSVCRT_HANDLE, RuntimeState,
     common_trap_stub_address, resolve_kernel32_symbol,
@@ -652,7 +652,7 @@ pub fn load_and_run_executable_with_options(
         windows_runtime::sync::ntsync::InitialEventState::Nonsignaled,
     ) {
         let main_id = state.thread_manager.allocate_id();
-        let main_tid = windows_runtime::core::nt_types::ThreadId(crate::syscall::sys_gettid());
+        let main_tid = windows_runtime::core::nt_types::ThreadId(crate::platform::syscall::sys_gettid());
         if let Ok(main_cb) = crate::thread_manager::ThreadControlBlock::new_for_main_thread(
             main_id,
             main_done_ev,
@@ -728,12 +728,12 @@ pub fn load_and_run_executable_with_options(
                         crate::cef_os_wave5b::release_named_pipe(pid);
                     }
                     _ => {
-                        let _ = crate::syscall::sys_close(spec.fd);
+                        let _ = crate::platform::syscall::sys_close(spec.fd);
                     }
                 }
             }
         } else {
-            let _ = crate::syscall::sys_close(spec.fd);
+            let _ = crate::platform::syscall::sys_close(spec.fd);
         }
     }
 
@@ -786,19 +786,19 @@ pub fn map_kuser_shared_data() -> Result<(), HostError> {
     let Some(len) = core::num::NonZeroUsize::new(KUSER_SIZE) else {
         return Err(HostError::IoError("invalid KUSER_SHARED_DATA size"));
     };
-    let res = crate::syscall::sys_mmap(
+    let res = crate::platform::syscall::sys_mmap(
         Some(portable_executable::VirtualAddress::new(KUSER_ADDR)),
         len,
-        crate::syscall::PROT_READ | crate::syscall::PROT_WRITE,
-        crate::syscall::MAP_PRIVATE
-            | crate::syscall::MAP_ANONYMOUS
-            | crate::syscall::MAP_FIXED_NOREPLACE,
+        crate::platform::syscall::PROT_READ | crate::platform::syscall::PROT_WRITE,
+        crate::platform::syscall::MAP_PRIVATE
+            | crate::platform::syscall::MAP_ANONYMOUS
+            | crate::platform::syscall::MAP_FIXED_NOREPLACE,
         None,
         0,
     );
     let freshly_mapped = match res {
         Ok(ptr) => ptr.as_ptr().addr() == usize::try_from(KUSER_ADDR).unwrap_or(0),
-        Err(crate::syscall::Errno::EEXIST) => false,
+        Err(crate::platform::syscall::Errno::EEXIST) => false,
         Err(err) => return Err(HostError::SyscallFailed(err)),
     };
     if freshly_mapped {

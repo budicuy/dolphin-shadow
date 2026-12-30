@@ -24,9 +24,9 @@ use crate::kernel32_wave3a::{
     SListHeaderLayout, k32_create_process_w, k32_get_full_path_name_w,
     k32_init_once_begin_initialize, k32_init_once_complete, k32_map_view_of_file,
 };
-use crate::ntsync_device::LinuxNtSyncDevice;
+use crate::platform::ntsync_device::LinuxNtSyncDevice;
 use crate::sync_primitives::FutexLock;
-use crate::syscall::{
+use crate::platform::syscall::{
     Errno, FileDescriptor, O_CLOEXEC, O_CREAT, O_PATH, O_RDONLY, O_TRUNC, O_WRONLY,
     sys_clock_gettime_monotonic_ns, sys_close, sys_openat, sys_read, sys_renameat, sys_symlinkat,
     sys_unlinkat, sys_write,
@@ -229,7 +229,7 @@ impl Drop for OwnedNtSyncFd {
 
 fn dup_ntsync_object(obj: NtSyncObjectId) -> Option<OwnedNtSyncFd> {
     let raw = i32::try_from(obj.0).ok()?;
-    let dup_fd = crate::syscall::sys_dup(FileDescriptor::from_raw(raw)).ok()?;
+    let dup_fd = crate::platform::syscall::sys_dup(FileDescriptor::from_raw(raw)).ok()?;
     let dup_id = u32::try_from(dup_fd.as_raw()).ok()?;
     Some(OwnedNtSyncFd(NtSyncObjectId(dup_id)))
 }
@@ -586,7 +586,7 @@ fn filetime_timeout_to_ms(pft: *const i64) -> u32 {
         u32::try_from(ms).unwrap_or(INFINITE - 1)
     } else {
         const EPOCH_DIFF_100NS: u128 = 116_444_736_000_000_000;
-        let unix_ns = crate::syscall::sys_clock_gettime_realtime_ns().unwrap_or(0);
+        let unix_ns = crate::platform::syscall::sys_clock_gettime_realtime_ns().unwrap_or(0);
         let now_100ns = (u128::try_from(unix_ns.max(0)).unwrap_or(0) / 100)
             .saturating_add(EPOCH_DIFF_100NS);
         let target_100ns = u128::from(val.unsigned_abs());
@@ -2790,10 +2790,10 @@ mod tests {
         let mut state = make_test_state_for_sibling();
         let path_nul = b"/tmp/win64_m5_overlapped_iocp.bin\0";
         let _ = sys_unlinkat(FileDescriptor::AT_FDCWD, path_nul, 0);
-        let Ok(fd) = crate::syscall::sys_openat(
+        let Ok(fd) = crate::platform::syscall::sys_openat(
             FileDescriptor::AT_FDCWD,
             path_nul,
-            crate::syscall::O_RDWR | crate::syscall::O_CREAT | crate::syscall::O_TRUNC | crate::syscall::O_CLOEXEC,
+            crate::platform::syscall::O_RDWR | crate::platform::syscall::O_CREAT | crate::platform::syscall::O_TRUNC | crate::platform::syscall::O_CLOEXEC,
             0o600,
         ) else {
             panic!("openat temp file failed");
@@ -2912,7 +2912,7 @@ mod tests {
                 {
                     break;
                 }
-                let _ = crate::syscall::sys_nanosleep(2_000_000);
+                let _ = crate::platform::syscall::sys_nanosleep(2_000_000);
             }
             assert!(TP_WORK_HIT.load(Ordering::Acquire) >= 1, "ThreadpoolWork did not run");
             assert!(TP_TIMER_HIT.load(Ordering::Acquire) >= 1, "ThreadpoolTimer did not fire");
@@ -2931,7 +2931,7 @@ mod tests {
             SLOW_CB_DONE.store(0, Ordering::Release);
             extern "win64" fn slow_wait_cb(_ctx: *mut u8, _timed_out: u8) {
                 SLOW_CB_ENTERED.store(1, Ordering::Release);
-                let _ = crate::syscall::sys_nanosleep(30_000_000);
+                let _ = crate::platform::syscall::sys_nanosleep(30_000_000);
                 SLOW_CB_DONE.store(1, Ordering::Release);
             }
             let ev2 = with_runtime(|s| {
@@ -2955,7 +2955,7 @@ mod tests {
                 if SLOW_CB_ENTERED.load(Ordering::Acquire) != 0 {
                     break;
                 }
-                let _ = crate::syscall::sys_nanosleep(2_000_000);
+                let _ = crate::platform::syscall::sys_nanosleep(2_000_000);
             }
             assert_eq!(SLOW_CB_ENTERED.load(Ordering::Acquire), 1);
             assert_eq!(unreg_wait(wait2, u64::MAX), 1);
@@ -3051,7 +3051,7 @@ mod tests {
                 "expected WAITABLE_TIMERS entry evicted after CloseHandle"
             );
         }
-        let _ = crate::syscall::sys_nanosleep(60_000_000);
+        let _ = crate::platform::syscall::sys_nanosleep(60_000_000);
     }
 
     static TP_DEFERRED_RC_INSIDE_CB: AtomicU32 = AtomicU32::new(0);
@@ -3124,7 +3124,7 @@ mod tests {
                     break;
                 }
             }
-            let _ = crate::syscall::sys_nanosleep(2_000_000);
+            let _ = crate::platform::syscall::sys_nanosleep(2_000_000);
         }
         k32_close_threadpool_work(work);
         assert_eq!(
@@ -3145,7 +3145,7 @@ mod tests {
 
     #[test]
     fn iocp_move_file_w_ex_replace_and_copy_file_w_work_on_real_files() {
-        use crate::syscall::{O_CLOEXEC, O_CREAT, O_RDONLY, O_RDWR, O_TRUNC, sys_mkdirat, sys_openat, sys_read, sys_write};
+        use crate::platform::syscall::{O_CLOEXEC, O_CREAT, O_RDONLY, O_RDWR, O_TRUNC, sys_mkdirat, sys_openat, sys_read, sys_write};
         use crate::thread_context::ThreadContext;
         use crate::win64_api::win64_get_last_error;
 
@@ -3214,7 +3214,7 @@ mod tests {
             )
         };
 
-        let pid = crate::syscall::sys_getpid();
+        let pid = crate::platform::syscall::sys_getpid();
         let dir = alloc::format!("/tmp/win64_movefile_test_{pid}");
         let mut dir_nul = dir.as_bytes().to_vec();
         dir_nul.push(0);

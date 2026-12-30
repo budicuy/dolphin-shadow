@@ -10,7 +10,7 @@ use windows_runtime::core::handle_table::HandleEntry;
 use windows_runtime::core::nt_types::{Handle, JobObjectId, Win32Error};
 
 use crate::sync_primitives::FutexLock;
-use crate::syscall::{SIGKILL, SIGTERM, sys_kill, sys_poll};
+use crate::platform::syscall::{SIGKILL, SIGTERM, sys_kill, sys_poll};
 use crate::win64_api::{security_attributes_inheritable, set_last_error_code, with_runtime};
 
 /// Flag Win32 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
@@ -114,7 +114,7 @@ fn terminate_pids(pids: &[u32]) {
 
 fn resolve_process_pid(h_proc: u64) -> Option<u32> {
     if h_proc == Handle::CURRENT_PROCESS.0 {
-        return Some(crate::syscall::sys_getpid());
+        return Some(crate::platform::syscall::sys_getpid());
     }
     with_runtime(|s| match s.handles.get(Handle(h_proc)) {
         Some(HandleEntry::ChildProcess(cid)) => s.process_manager.pid_for(cid),
@@ -435,7 +435,7 @@ mod tests {
         k32_create_job_object_w, k32_is_process_in_job, k32_query_information_job_object,
         k32_set_information_job_object, k32_terminate_job_object,
     };
-    use crate::syscall::{SIGKILL, sys_execve, sys_fork, sys_kill, sys_wait4};
+    use crate::platform::syscall::{SIGKILL, sys_execve, sys_fork, sys_kill, sys_wait4};
 
     fn spawn_sleep_child() -> u32 {
         // SAFETY: Langsung memanggil `execve("/bin/sleep", ...)` atau `exit_group` di child.
@@ -452,7 +452,7 @@ mod tests {
             unsafe {
                 let _ = sys_execve(arg0, argv.as_ptr(), envp.as_ptr());
             }
-            crate::syscall::sys_exit_group(127);
+            crate::platform::syscall::sys_exit_group(127);
         }
         u32::try_from(pid_i32).unwrap_or(0)
     }
@@ -469,7 +469,7 @@ mod tests {
                 Err(_) => return true,
                 _ => {}
             }
-            let _ = crate::syscall::sys_poll(&mut [], 10);
+            let _ = crate::platform::syscall::sys_poll(&mut [], 10);
             elapsed = elapsed.saturating_add(10);
         }
         false

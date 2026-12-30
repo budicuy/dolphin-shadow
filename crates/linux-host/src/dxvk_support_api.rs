@@ -39,7 +39,7 @@ static GROWABLE_FUNCTION_TABLES: FutexLock<Vec<GrowableFunctionTableRecord>> =
     FutexLock::new(Vec::new());
 
 fn mark_current_thread_hidden_from_debugger() {
-    let tid = crate::syscall::sys_gettid();
+    let tid = crate::platform::syscall::sys_gettid();
     if tid == 0 {
         return;
     }
@@ -59,7 +59,7 @@ fn mark_current_thread_hidden_from_debugger() {
 }
 
 fn is_current_thread_hidden_from_debugger() -> bool {
-    let tid = crate::syscall::sys_gettid();
+    let tid = crate::platform::syscall::sys_gettid();
     tid != 0
         && HIDDEN_DEBUGGER_TIDS
             .iter()
@@ -191,7 +191,7 @@ extern "win64" fn ntdll_nt_query_information_thread(
             &mut crate::win64_api::StackFmtBuf(&mut line),
             format_args!("[NTQIT] unsupported class={info_class} len={info_len}\n"),
         );
-        let _ = crate::syscall::sys_write(crate::syscall::FileDescriptor::from_raw(2), &line);
+        let _ = crate::platform::syscall::sys_write(crate::platform::syscall::FileDescriptor::from_raw(2), &line);
     }
     trace_named_call("ntdll.dll", "NtQueryInformationThread", u64::from(status));
     status
@@ -278,7 +278,7 @@ extern "win64" fn ntdll_nt_delay_execution(_alertable: u8, delay_interval: *cons
         if interval < 0 {
             let rel_ns = interval.unsigned_abs().saturating_mul(100);
             if rel_ns > 0 {
-                let _ = crate::syscall::sys_nanosleep(rel_ns);
+                let _ = crate::platform::syscall::sys_nanosleep(rel_ns);
             }
         }
     }
@@ -320,7 +320,7 @@ extern "win64" fn ntdll_nt_query_system_information(
     // SystemProcessInformation (5)
     if info_class == 5 {
         let len_usize = usize::try_from(info_len).unwrap_or(0);
-        let pid = crate::syscall::sys_getpid();
+        let pid = crate::platform::syscall::sys_getpid();
         let res = crate::win64_api::with_active_runtime(|state| {
             let mut slice_buf: &mut [u8] = if info_buf.is_null() || len_usize == 0 {
                 &mut []
@@ -601,11 +601,11 @@ extern "win64" fn ntdll_nt_query_object(
         let entry = state.handles.get(windows_runtime::Handle(handle))?;
         let access = match entry {
             windows_runtime::core::handle_table::HandleEntry::File(raw_fd) => {
-                let fd = crate::syscall::FileDescriptor::from_raw(raw_fd.0);
-                match crate::syscall::sys_fcntl(fd, F_GETFL, 0) {
+                let fd = crate::platform::syscall::FileDescriptor::from_raw(raw_fd.0);
+                match crate::platform::syscall::sys_fcntl(fd, F_GETFL, 0) {
                     Ok(flags) => match flags & O_ACCMODE {
-                        crate::syscall::O_RDONLY => FILE_GENERIC_READ,
-                        crate::syscall::O_WRONLY => FILE_GENERIC_WRITE,
+                        crate::platform::syscall::O_RDONLY => FILE_GENERIC_READ,
+                        crate::platform::syscall::O_WRONLY => FILE_GENERIC_WRITE,
                         _ => FILE_ALL_ACCESS,
                     },
                     Err(_) => FILE_GENERIC_READ,
@@ -1863,10 +1863,10 @@ mod tests {
                 core::mem::transmute(core::ptr::with_exposed_provenance::<()>(
                     usize::try_from(va.as_u64()).unwrap_or(0),
                 ));
-            let fd_ro = crate::syscall::sys_openat(
-                crate::syscall::FileDescriptor::AT_FDCWD,
+            let fd_ro = crate::platform::syscall::sys_openat(
+                crate::platform::syscall::FileDescriptor::AT_FDCWD,
                 b"/dev/null\0",
-                crate::syscall::O_RDONLY | crate::syscall::O_CLOEXEC,
+                crate::platform::syscall::O_RDONLY | crate::platform::syscall::O_CLOEXEC,
                 0,
             );
             let Ok(fd_ro) = fd_ro else {
@@ -1895,10 +1895,10 @@ mod tests {
             assert_eq!(granted_ro & 0x000D_0116, 0);
             assert_ne!(granted_ro, 0);
 
-            let fd_rw = crate::syscall::sys_openat(
-                crate::syscall::FileDescriptor::AT_FDCWD,
+            let fd_rw = crate::platform::syscall::sys_openat(
+                crate::platform::syscall::FileDescriptor::AT_FDCWD,
                 b"/dev/null\0",
-                crate::syscall::O_RDWR | crate::syscall::O_CLOEXEC,
+                crate::platform::syscall::O_RDWR | crate::platform::syscall::O_CLOEXEC,
                 0,
             );
             let Ok(fd_rw) = fd_rw else {

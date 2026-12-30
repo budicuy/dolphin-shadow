@@ -13,7 +13,7 @@ use windows_runtime::core::nt_types::{FileAccessMode, FileCreationDisposition};
 use windows_runtime::symbols::{SymbolId, SymbolRegistry};
 use windows_runtime::core::unicode::utf16le_to_utf8;
 
-use crate::syscall::{
+use crate::platform::syscall::{
     FileDescriptor, SEEK_CUR, SEEK_END, SEEK_SET, sys_close, sys_fstat_size, sys_fsync, sys_lseek,
     sys_read, sys_write,
 };
@@ -769,13 +769,13 @@ extern "win64" fn msvcrt_wcsicmp(left: *const u16, right: *const u16) -> i32 {
 pub(crate) extern "win64" fn msvcrt_abort() -> ! {
     trace_named_call("msvcrt.dll", "abort", 134);
     if crate::win64_api::is_loader_trace_enabled() {
-        let pid = crate::syscall::sys_getpid();
+        let pid = crate::platform::syscall::sys_getpid();
         let mut msg = SmallVec::<[u8; 96]>::new();
         let _ = core::fmt::Write::write_fmt(
             &mut crate::win64_api::StackFmtBuf(&mut msg),
             format_args!("[ABORT pid={pid}] msvcrt!abort() (134)\n"),
         );
-        let _ = crate::syscall::sys_write(crate::syscall::FileDescriptor::STANDARD_ERROR, &msg);
+        let _ = crate::platform::syscall::sys_write(crate::platform::syscall::FileDescriptor::STANDARD_ERROR, &msg);
         // SAFETY: Membaca `ThreadContext` thread aktif hanya untuk dump diagnostik sebelum `exit_group`.
         if let Some(ctx) = unsafe { crate::thread_context::ThreadContext::current_thread_context() }
         {
@@ -783,7 +783,7 @@ pub(crate) extern "win64" fn msvcrt_abort() -> ! {
             unsafe { (*ctx).dump_call_ring_to_stderr() };
         }
     }
-    crate::syscall::sys_exit_group(134)
+    crate::platform::syscall::sys_exit_group(134)
 }
 
 /// # Safety
@@ -868,13 +868,13 @@ extern "win64" fn msvcrt_amsg_exit(code: i32) -> ! {
         u64::from_ne_bytes(i64::from(code).to_ne_bytes()),
     );
     if crate::win64_api::is_loader_trace_enabled() {
-        let pid = crate::syscall::sys_getpid();
+        let pid = crate::platform::syscall::sys_getpid();
         let mut msg = SmallVec::<[u8; 96]>::new();
         let _ = core::fmt::Write::write_fmt(
             &mut crate::win64_api::StackFmtBuf(&mut msg),
             format_args!("[ABORT pid={pid}] msvcrt!_amsg_exit({code})\n"),
         );
-        let _ = crate::syscall::sys_write(crate::syscall::FileDescriptor::STANDARD_ERROR, &msg);
+        let _ = crate::platform::syscall::sys_write(crate::platform::syscall::FileDescriptor::STANDARD_ERROR, &msg);
         // SAFETY: Membaca `ThreadContext` thread aktif hanya untuk dump diagnostik sebelum `exit_group`.
         if let Some(ctx) = unsafe { crate::thread_context::ThreadContext::current_thread_context() }
         {
@@ -882,7 +882,7 @@ extern "win64" fn msvcrt_amsg_exit(code: i32) -> ! {
             unsafe { (*ctx).dump_call_ring_to_stderr() };
         }
     }
-    crate::syscall::sys_exit_group(if code == 0 { 3 } else { code })
+    crate::platform::syscall::sys_exit_group(if code == 0 { 3 } else { code })
 }
 
 extern "win64" fn msvcrt_fdopen(fd_raw: i32, _mode: *const u8) -> *mut CrtFile {
@@ -2017,7 +2017,7 @@ mod tests {
 
     #[test]
     fn msvcrt_aligned_malloc_and_free_honors_sixty_four_byte_alignment() {
-        let ntsync = match crate::ntsync_device::LinuxNtSyncDevice::open() {
+        let ntsync = match crate::platform::ntsync_device::LinuxNtSyncDevice::open() {
             Ok(dev) => dev,
             Err(err) => panic!("expected /dev/ntsync: {err:?}"),
         };
@@ -2029,7 +2029,7 @@ mod tests {
             Ok(c) => c,
             Err(err) => panic!("expected ThreadContext: {err:?}"),
         };
-        let trap = match crate::trap_thunk::TrapTable::build(
+        let trap = match crate::platform::trap_thunk::TrapTable::build(
             SmallVec::new(),
             crate::win64_api::common_trap_stub_address(),
         ) {
@@ -2037,7 +2037,7 @@ mod tests {
             Err(err) => panic!("expected TrapTable: {err:?}"),
         };
         let loader = crate::module_loader::ModuleLoader::new(
-            crate::filesystem::HostFilesystem::new(b"/tmp"),
+            crate::platform::filesystem::HostFilesystem::new(b"/tmp"),
             crate::win64_api::common_trap_stub_address(),
         );
         let state = crate::win64_api::RuntimeState::new(

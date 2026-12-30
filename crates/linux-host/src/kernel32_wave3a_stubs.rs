@@ -358,7 +358,7 @@ extern "win64" fn k32_get_file_information_by_handle(
         );
         return 0;
     };
-    let Ok(st) = crate::syscall::sys_fstat_info(fd) else {
+    let Ok(st) = crate::platform::syscall::sys_fstat_info(fd) else {
         crate::win64_api::set_current_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     };
@@ -376,7 +376,7 @@ extern "win64" fn k32_get_file_information_by_handle(
     let (a_lo, a_hi) = to_ft(st.st_atime_sec);
     let (w_lo, w_hi) = to_ft(st.st_mtime_sec);
     let size_u64 = u64::try_from(st.st_size.max(0)).unwrap_or(0);
-    let is_dir = (st.st_mode & crate::syscall::S_IFMT) == crate::syscall::S_IFDIR;
+    let is_dir = (st.st_mode & crate::platform::syscall::S_IFMT) == crate::platform::syscall::S_IFDIR;
     let out = ByHandleFileInformationLayout {
         dw_file_attributes: if is_dir { 0x10 } else { 0x80 },
         ft_creation_low: c_lo,

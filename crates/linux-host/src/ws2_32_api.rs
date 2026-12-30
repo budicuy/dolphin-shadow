@@ -17,9 +17,9 @@ use windows_runtime::core::nt_types::{ModuleHandle, ThreadId};
 use windows_runtime::sync::ntsync::{EventResetMode, InitialEventState, NtSyncBackend, NtSyncObjectId};
 
 use crate::define_traced_stub;
-use crate::ntsync_device::LinuxNtSyncDevice;
+use crate::platform::ntsync_device::LinuxNtSyncDevice;
 use crate::sync_primitives::FutexLock;
-use crate::syscall::{
+use crate::platform::syscall::{
     EFD_CLOEXEC, EFD_NONBLOCK, Errno, FileDescriptor, PollFdLayout, sys_accept4, sys_bind,
     sys_close, sys_connect, sys_eventfd2, sys_getpeername, sys_getsockname, sys_getsockopt,
     sys_ioctl, sys_listen, sys_poll, sys_read, sys_recvfrom, sys_sendto, sys_setsockopt,
@@ -2199,7 +2199,7 @@ extern "win64" fn ws2_select(
     }
     if pfds.is_empty() {
         if timeout_ms > 0 {
-            let _ = crate::syscall::sys_nanosleep(u64::try_from(timeout_ms).unwrap_or(0).saturating_mul(1_000_000));
+            let _ = crate::platform::syscall::sys_nanosleep(u64::try_from(timeout_ms).unwrap_or(0).saturating_mul(1_000_000));
         }
         return 0;
     }
@@ -2410,7 +2410,7 @@ fn check_ntsync_event_signaled(ev_handle: u64) -> Option<bool> {
         }
     })
     .flatten()?;
-    match crate::ntsync_device::LinuxNtSyncDevice::wait_single_raw(device_fd, obj_id, 0) {
+    match crate::platform::ntsync_device::LinuxNtSyncDevice::wait_single_raw(device_fd, obj_id, 0) {
         Ok(windows_runtime::sync::ntsync::NtSyncWaitOutcome::Signaled) => Some(true),
         Ok(windows_runtime::sync::ntsync::NtSyncWaitOutcome::TimedOut) => Some(false),
         Err(_) => Some(false),
@@ -2434,7 +2434,7 @@ extern "win64" fn ws2_wait_for_multiple_events(
         // SAFETY: `events_ptr` non-null dan valid `n` handle `u64`.
         handles.push(unsafe { events_ptr.add(i).read_unaligned() });
     }
-    let start_ns = crate::syscall::sys_clock_gettime_monotonic_ns().unwrap_or(0);
+    let start_ns = crate::platform::syscall::sys_clock_gettime_monotonic_ns().unwrap_or(0);
     let infinite = timeout_ms == WSA_INFINITE;
     let deadline_ns = if infinite {
         u64::MAX
@@ -2497,7 +2497,7 @@ extern "win64" fn ws2_wait_for_multiple_events(
                 return u32::try_from(idx).unwrap_or(0);
             }
         }
-        let now_ns = crate::syscall::sys_clock_gettime_monotonic_ns().unwrap_or(0);
+        let now_ns = crate::platform::syscall::sys_clock_gettime_monotonic_ns().unwrap_or(0);
         if !infinite && now_ns >= deadline_ns {
             return WSA_WAIT_TIMEOUT;
         }
@@ -2525,7 +2525,7 @@ extern "win64" fn ws2_wait_for_multiple_events(
                 }
             }
         } else {
-            let _ = crate::syscall::sys_nanosleep(sleep_ms.saturating_mul(1_000_000));
+            let _ = crate::platform::syscall::sys_nanosleep(sleep_ms.saturating_mul(1_000_000));
         }
     }
 }
@@ -2578,7 +2578,7 @@ static HOSTENT_BY_TID: FutexLock<Vec<(u32, alloc::boxed::Box<StaticHostEntBuf>)>
     FutexLock::new(Vec::new());
 
 fn current_thread_hostent_ptr() -> *mut StaticHostEntBuf {
-    let tid = crate::syscall::sys_gettid();
+    let tid = crate::platform::syscall::sys_gettid();
     let mut table = HOSTENT_BY_TID.lock();
     if let Some((_, boxed)) = table.iter_mut().find(|(entry_tid, _)| *entry_tid == tid) {
         return core::ptr::from_mut(boxed.as_mut());

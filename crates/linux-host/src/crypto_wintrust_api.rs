@@ -13,7 +13,7 @@ use windows_runtime::core::unicode::utf8_to_utf16le;
 
 use crate::define_traced_stub;
 use crate::sync_primitives::FutexLock;
-use crate::syscall::{FileDescriptor, O_CLOEXEC, O_RDONLY, sys_close, sys_fstat_size, sys_openat, sys_read};
+use crate::platform::syscall::{FileDescriptor, O_CLOEXEC, O_RDONLY, sys_close, sys_fstat_size, sys_openat, sys_read};
 use crate::traced_stub::StubReturnKind;
 
 /// Handle sintetis modul builtin `crypt32.dll`.
@@ -330,7 +330,7 @@ fn read_file_raw(path_nul: &[u8]) -> Option<Vec<u8>> {
                 break;
             }
             Ok(n) => off = off.saturating_add(n),
-            Err(crate::syscall::Errno::EINTR) => continue,
+            Err(crate::platform::syscall::Errno::EINTR) => continue,
             Err(_) => {
                 let _ = sys_close(fd);
                 return None;

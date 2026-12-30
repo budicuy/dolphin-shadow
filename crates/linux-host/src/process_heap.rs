@@ -4,7 +4,7 @@
 use core::num::NonZeroUsize;
 use core::ptr::NonNull;
 
-use crate::syscall::{MAP_ANONYMOUS, MAP_PRIVATE, PROT_READ, PROT_WRITE, sys_mmap, sys_munmap};
+use crate::platform::syscall::{MAP_ANONYMOUS, MAP_PRIVATE, PROT_READ, PROT_WRITE, sys_mmap, sys_munmap};
 
 const SLAB_HEADER_SIZE: usize = 16;
 const LARGE_HEADER_SIZE: usize = 32;

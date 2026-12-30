@@ -8,7 +8,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use smallvec::SmallVec;
 
 use crate::sync_primitives::FutexLock;
-use crate::syscall::{
+use crate::platform::syscall::{
     AF_UNIX, Errno, FileDescriptor, O_CLOEXEC, O_DIRECTORY, O_PATH, sys_bind, sys_close,
     sys_connect, sys_fstat_info, sys_mkdirat, sys_openat, sys_unlinkat,
 };
@@ -452,7 +452,7 @@ mod tests {
         bind_unix_socket_in_dir, connect_unix_socket_in_dir, ensure_ipc_subdirs,
         format_pipe_filename, normalize_ipc_object_hash, unlink_in_dir,
     };
-    use crate::syscall::{
+    use crate::platform::syscall::{
         AF_UNIX, AT_REMOVEDIR, EFD_CLOEXEC, EFD_NONBLOCK, FileDescriptor, MFD_CLOEXEC,
         SOCK_CLOEXEC, SOCK_STREAM, sys_close, sys_eventfd2, sys_ftruncate, sys_getpid, sys_listen,
         sys_memfd_create, sys_socket, sys_unlinkat,

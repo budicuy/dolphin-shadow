@@ -33,13 +33,13 @@ use windows_runtime::core::virtual_memory::{
     MemoryBasicInformation, VirtualMemoryTracker, WIN64_MAX_USER_ADDRESS,
 };
 
-use crate::allocator::MmapAllocator;
+use crate::platform::allocator::MmapAllocator;
 use crate::image_loader::SymbolTraceMode;
 use crate::module_loader::{DllCallReason, ModuleLoader, PendingModuleCallback};
 use crate::msvcrt_api::CrtFile;
 use crate::process_heap::ProcessHeapPool;
-use crate::ntsync_device::LinuxNtSyncDevice;
-use crate::seh_host::{
+use crate::platform::ntsync_device::LinuxNtSyncDevice;
+use crate::platform::seh_host::{
     EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_MAXIMUM_PARAMETERS, ExceptionPointers, ExceptionRecord,
     VectoredExceptionHandlerFn, VectoredHandlerOrder, VectoredHandlerTable,
     dispatch_vectored_handlers,
@@ -47,7 +47,7 @@ use crate::seh_host::{
 use crate::sync_primitives::{
     ConditionVariableLayout, CriticalSectionLayout, FutexLock, LockMode, SrwLockLayout,
 };
-use crate::syscall::{
+use crate::platform::syscall::{
     Errno, FileDescriptor, MADV_DONTNEED, MAP_ANONYMOUS, MAP_PRIVATE, PROT_EXEC, PROT_NONE,
     PROT_READ, PROT_WRITE, SEEK_CUR, SEEK_END, SEEK_SET, sys_clock_gettime_monotonic_ns,
     sys_clock_gettime_realtime_ns, sys_close, sys_dup, sys_exit_group, sys_fstat_size, sys_fsync,
@@ -56,7 +56,7 @@ use crate::syscall::{
 };
 use crate::thread_context::{FlsCallbackFn, ThreadContext};
 use crate::thread_manager::{GuestThreadStart, ThreadControlBlock, ThreadManager};
-use crate::trap_thunk::TrapTable;
+use crate::platform::trap_thunk::TrapTable;
 
 const FILE_TYPE_UNKNOWN: u32 = 0x0000;
 const FILE_TYPE_DISK: u32 = 0x0001;
@@ -1088,12 +1088,12 @@ fn pwrite64_all(fd: FileDescriptor, data: &[u8], base_offset: i64) -> Result<usi
         let Some(tail) = data.get(written..) else {
             return Err(());
         };
-        match crate::syscall::sys_pwrite64(fd, tail, off) {
+        match crate::platform::syscall::sys_pwrite64(fd, tail, off) {
             Ok(0) => return Err(()),
             Ok(n) => {
                 written = written.checked_add(n).ok_or(())?;
             }
-            Err(crate::syscall::Errno::EINTR) => {}
+            Err(crate::platform::syscall::Errno::EINTR) => {}
             Err(_) => return Err(()),
         }
     }
@@ -1416,7 +1416,7 @@ fn exit_stack_slot_in_bounds(addr: u64, stack_limit: u64, stack_base: u64) -> bo
 extern "win64" fn win64_exit_process(exit_code: u32) -> ! {
     if is_loader_trace_enabled() {
         let mut msg = SmallVec::<[u8; 96]>::new();
-        let pid = crate::syscall::sys_getpid();
+        let pid = crate::platform::syscall::sys_getpid();
         let _ = core::fmt::Write::write_fmt(
             &mut StackFmtBuf(&mut msg),
             format_args!("[EXIT pid={pid}] ExitProcess(0x{exit_code:x})"),
@@ -1443,7 +1443,7 @@ extern "win64" fn win64_exit_process(exit_code: u32) -> ! {
             let ptr = core::ptr::with_exposed_provenance::<u64>(ptr_usize);
             // SAFETY: Membaca slot stack aktif di atas `rsp` thread ini untuk pencetakan backtrace.
             let candidate = unsafe { ptr.read_unaligned() };
-            let n = crate::crash_handler::format_fault_location(candidate, &mut loc_buf);
+            let n = crate::platform::crash_handler::format_fault_location(candidate, &mut loc_buf);
             if n > 0
                 && !loc_buf[..n].starts_with(b"unknown")
                 && let Ok(loc) = core::str::from_utf8(&loc_buf[..n])
@@ -1963,10 +1963,10 @@ enum ProcMapsLookup {
 /// query_proc_self_maps_region_or_next - Memindai `/proc/self/maps` untuk VMA yang mencakup
 /// `page_addr` atau alamat awal VMA terdekat di atas `page_addr` agar celah `MEM_FREE` akurat.
 fn query_proc_self_maps_region_or_next(page_addr: u64) -> ProcMapsLookup {
-    let Ok(fd) = crate::syscall::sys_openat(
+    let Ok(fd) = crate::platform::syscall::sys_openat(
         FileDescriptor::AT_FDCWD,
         b"/proc/self/maps\0",
-        crate::syscall::O_RDONLY | crate::syscall::O_CLOEXEC,
+        crate::platform::syscall::O_RDONLY | crate::platform::syscall::O_CLOEXEC,
         0,
     ) else {
         return ProcMapsLookup::FreeUntil(WIN64_MAX_USER_ADDRESS);
@@ -1977,9 +1977,9 @@ fn query_proc_self_maps_region_or_next(page_addr: u64) -> ProcMapsLookup {
     let mut hit: Option<MemoryBasicInformation> = None;
     let mut next_start = WIN64_MAX_USER_ADDRESS;
     loop {
-        let n = match crate::syscall::sys_read(fd, &mut read_buf) {
+        let n = match crate::platform::syscall::sys_read(fd, &mut read_buf) {
             Ok(bytes) => bytes,
-            Err(crate::syscall::Errno::EINTR) => continue,
+            Err(crate::platform::syscall::Errno::EINTR) => continue,
             Err(_) => break,
         };
         if n == 0 {
@@ -2022,7 +2022,7 @@ fn query_proc_self_maps_region_or_next(page_addr: u64) -> ProcMapsLookup {
             break;
         }
     }
-    let _ = crate::syscall::sys_close(fd);
+    let _ = crate::platform::syscall::sys_close(fd);
     match hit {
         Some(mbi) => ProcMapsLookup::Hit(mbi),
         None => ProcMapsLookup::FreeUntil(next_start),
@@ -2305,7 +2305,7 @@ pub fn dup_win32_event_handle(handle: u64) -> Option<u64> {
             return None;
         };
         let raw = i32::try_from(orig_id.0).ok()?;
-        let dup_fd = crate::syscall::sys_dup(FileDescriptor::from_raw(raw)).ok()?;
+        let dup_fd = crate::platform::syscall::sys_dup(FileDescriptor::from_raw(raw)).ok()?;
         let new_id = NtSyncObjectId(u32::try_from(dup_fd.as_raw()).ok()?);
         let Some(new_handle) = state.handles.insert(HandleEntry::NtSyncEvent(new_id)) else {
             let _ = sys_close(dup_fd);
@@ -3255,7 +3255,7 @@ extern "win64" fn win64_read_file(
         let (off_lo, off_hi) = unsafe { ((*ov).offset_low, (*ov).offset_high) };
         let offset_u64 = (u64::from(off_hi) << 32) | u64::from(off_lo);
         match i64::try_from(offset_u64) {
-            Ok(off_i64) => crate::syscall::sys_pread64(fd, slice, off_i64).map_err(|_| ()),
+            Ok(off_i64) => crate::platform::syscall::sys_pread64(fd, slice, off_i64).map_err(|_| ()),
             Err(_) => Err(()),
         }
     } else {
@@ -3956,7 +3956,7 @@ fn resolve_process_target_pid(handle: u64) -> Option<Option<u32>> {
     if handle == Handle::CURRENT_PROCESS.0 {
         return Some(None);
     }
-    let self_pid = crate::syscall::sys_getpid();
+    let self_pid = crate::platform::syscall::sys_getpid();
     with_runtime(|state| match state.handles.get(Handle(handle)) {
         Some(HandleEntry::RemoteProcess(pid)) if pid.0 == self_pid => Some(None),
         Some(HandleEntry::RemoteProcess(pid)) => Some(Some(pid.0)),
@@ -4027,14 +4027,14 @@ extern "win64" fn win64_duplicate_handle(
     const STATUS_INVALID_HANDLE: u32 = 0xC000_0008;
     const STATUS_PROCESS_IS_TERMINATING: u32 = 0xC000_010A;
     let mut remote_fail_status: Option<(u32, u32)> = None;
-    let is_peer_gone = |err: crate::syscall::Errno| -> bool {
+    let is_peer_gone = |err: crate::platform::syscall::Errno| -> bool {
         matches!(
             err,
-            crate::syscall::Errno::ESRCH
-                | crate::syscall::Errno::ENOENT
-                | crate::syscall::Errno::ECONNREFUSED
-                | crate::syscall::Errno::EPIPE
-                | crate::syscall::Errno::ECONNRESET
+            crate::platform::syscall::Errno::ESRCH
+                | crate::platform::syscall::Errno::ENOENT
+                | crate::platform::syscall::Errno::ECONNREFUSED
+                | crate::platform::syscall::Errno::EPIPE
+                | crate::platform::syscall::Errno::ECONNRESET
         )
     };
     let new_handle_opt: Option<u64> = match (src_kind, dst_kind) {
@@ -5294,9 +5294,9 @@ extern "win64" fn raise_exception_impl(
         }
     }
 
-    let pid = crate::syscall::sys_getpid();
+    let pid = crate::platform::syscall::sys_getpid();
     let mut loc_buf = [0u8; 128];
-    let loc_len = crate::crash_handler::format_fault_location(caller_rip, &mut loc_buf);
+    let loc_len = crate::platform::crash_handler::format_fault_location(caller_rip, &mut loc_buf);
     let loc_str = core::str::from_utf8(&loc_buf[..loc_len]).unwrap_or("unknown");
     let mut msg = StackWriter::new();
     let _ = core::fmt::Write::write_fmt(
@@ -5841,7 +5841,7 @@ pub(crate) mod tests {
     /// Serializes unit tests that install global `ACTIVE_RUNTIME` or assert closed FD numbers.
     pub(crate) static ACTIVE_RUNTIME_TEST_LOCK: FutexLock<()> = FutexLock::new(());
     use super::*;
-    use crate::filesystem::HostFilesystem;
+    use crate::platform::filesystem::HostFilesystem;
     use windows_runtime::symbols::CRT_CORE_SYMBOLS;
 
     #[test]
@@ -5931,7 +5931,7 @@ pub(crate) mod tests {
         drop(state);
 
         assert_eq!(
-            crate::syscall::sys_close(FileDescriptor::from_raw(
+            crate::platform::syscall::sys_close(FileDescriptor::from_raw(
                 i32::try_from(object_id.0).unwrap_or(-1)
             )),
             Err(Errno(9))
@@ -6348,11 +6348,11 @@ pub(crate) mod tests {
         let Some(page_len) = NonZeroUsize::new(4096) else {
             panic!("constant page size");
         };
-        let Ok(base) = crate::syscall::sys_mmap(
+        let Ok(base) = crate::platform::syscall::sys_mmap(
             None,
             page_len,
-            crate::syscall::PROT_READ | crate::syscall::PROT_WRITE,
-            crate::syscall::MAP_PRIVATE | crate::syscall::MAP_ANONYMOUS,
+            crate::platform::syscall::PROT_READ | crate::platform::syscall::PROT_WRITE,
+            crate::platform::syscall::MAP_PRIVATE | crate::platform::syscall::MAP_ANONYMOUS,
             None,
             0,
         ) else {
@@ -6442,11 +6442,11 @@ pub(crate) mod tests {
         let Some(page_len) = NonZeroUsize::new(4096) else {
             panic!("constant page size");
         };
-        let Ok(base) = crate::syscall::sys_mmap(
+        let Ok(base) = crate::platform::syscall::sys_mmap(
             None,
             page_len,
-            crate::syscall::PROT_READ | crate::syscall::PROT_WRITE,
-            crate::syscall::MAP_PRIVATE | crate::syscall::MAP_ANONYMOUS,
+            crate::platform::syscall::PROT_READ | crate::platform::syscall::PROT_WRITE,
+            crate::platform::syscall::MAP_PRIVATE | crate::platform::syscall::MAP_ANONYMOUS,
             None,
             0,
         ) else {
@@ -6649,11 +6649,11 @@ pub(crate) mod tests {
         let Some(mod_len) = core::num::NonZeroUsize::new(0x2000) else {
             panic!("const size");
         };
-        let Ok(mod_base) = crate::syscall::sys_mmap(
+        let Ok(mod_base) = crate::platform::syscall::sys_mmap(
             None,
             mod_len,
-            crate::syscall::PROT_READ | crate::syscall::PROT_WRITE,
-            crate::syscall::MAP_PRIVATE | crate::syscall::MAP_ANONYMOUS,
+            crate::platform::syscall::PROT_READ | crate::platform::syscall::PROT_WRITE,
+            crate::platform::syscall::MAP_PRIVATE | crate::platform::syscall::MAP_ANONYMOUS,
             None,
             0,
         ) else {
@@ -6944,7 +6944,7 @@ pub(crate) mod tests {
         let lock = crate::sync_primitives::FutexLock::new(state);
         let _guard = ActiveRuntimeGuard::install(&lock);
 
-        let cur_pid = crate::syscall::sys_getpid();
+        let cur_pid = crate::platform::syscall::sys_getpid();
         let h_self = crate::kernel32_wave3a::k32_open_process(0, 0, cur_pid);
         assert_ne!(h_self, 0);
         let h_ev = win64_create_event_w(core::ptr::null_mut(), 1, 0, core::ptr::null());

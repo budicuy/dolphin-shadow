@@ -16,9 +16,9 @@ use windows_runtime::sync::ntsync::{EventResetMode, InitialEventState, NtSyncBac
 
 use crate::define_traced_stub;
 use crate::msvcrt_api::msvcrt_abort;
-use crate::ntsync_device::LinuxNtSyncDevice;
+use crate::platform::ntsync_device::LinuxNtSyncDevice;
 use crate::sync_primitives::FutexLock;
-use crate::syscall::{
+use crate::platform::syscall::{
     AF_UNIX, EFD_CLOEXEC, EFD_NONBLOCK, Errno, FileDescriptor, MSG_DONTWAIT, MSG_NOSIGNAL,
     MSG_PEEK, MSG_TRUNC, O_CLOEXEC, O_DIRECTORY, O_PATH, POLLERR, POLLHUP, POLLIN, PollFdLayout,
     SHUT_RDWR, SOCK_CLOEXEC, SOCK_NONBLOCK, SOCK_SEQPACKET, SOCK_STREAM, sys_accept4,
@@ -1005,14 +1005,14 @@ fn log_pipe_event(action: &str, name: &str, is_message_mode: bool, result: &str)
     if !crate::win64_api::is_loader_trace_enabled() {
         return;
     }
-    let pid = crate::syscall::sys_getpid();
+    let pid = crate::platform::syscall::sys_getpid();
     let mode = if is_message_mode { "msg" } else { "byte" };
     let mut buf = alloc::string::String::with_capacity(name.len().saturating_add(80));
     let _ = core::fmt::Write::write_fmt(
         &mut buf,
         format_args!("[PIPE pid={pid}] {action} name=\"{name}\" mode={mode} res={result}\n"),
     );
-    let _ = crate::syscall::sys_write(FileDescriptor::STANDARD_ERROR, buf.as_bytes());
+    let _ = crate::platform::syscall::sys_write(FileDescriptor::STANDARD_ERROR, buf.as_bytes());
 }
 
 fn create_named_pipe_inner(
@@ -1213,7 +1213,7 @@ pub(crate) fn register_inherited_named_pipe(
 pub(crate) fn named_pipe_export_info(id: NamedPipeId) -> Option<(FileDescriptor, bool)> {
     let pipe = lookup_pipe_by_id(id)?;
     let sock = pipe.connected_fd.lock().clone()?;
-    let dup_fd = crate::syscall::sys_dup(sock.fd()).ok()?;
+    let dup_fd = crate::platform::syscall::sys_dup(sock.fd()).ok()?;
     Some((dup_fd, pipe.is_message_mode))
 }
 
@@ -2924,11 +2924,11 @@ mod tests {
     fn cef_os_wave5b_review_fixes_global_size_heaps_write_pm_path_ext_and_stub_returns() {
         // Critical #1: GlobalSize(0) & invalid pointer return 0 (never u64::MAX).
         assert_eq!(k32_global_size(0), 0);
-        let ntsync = match crate::ntsync_device::LinuxNtSyncDevice::open() {
+        let ntsync = match crate::platform::ntsync_device::LinuxNtSyncDevice::open() {
             Ok(dev) => dev,
             Err(err) => panic!("expected /dev/ntsync: {err:?}"),
         };
-        let trap = match crate::trap_thunk::TrapTable::build(
+        let trap = match crate::platform::trap_thunk::TrapTable::build(
             smallvec::SmallVec::new(),
             crate::win64_api::common_trap_stub_address(),
         ) {
@@ -2936,7 +2936,7 @@ mod tests {
             Err(err) => panic!("expected TrapTable: {err:?}"),
         };
         let loader = crate::module_loader::ModuleLoader::new(
-            crate::filesystem::HostFilesystem::new(b"/tmp"),
+            crate::platform::filesystem::HostFilesystem::new(b"/tmp"),
             crate::win64_api::common_trap_stub_address(),
         );
         let state = crate::win64_api::RuntimeState::new(
@@ -3087,7 +3087,7 @@ mod tests {
                 core::ptr::null_mut(),
             );
             assert_ne!(th, 0);
-            let _ = crate::syscall::sys_nanosleep(15_000_000);
+            let _ = crate::platform::syscall::sys_nanosleep(15_000_000);
             assert_eq!(
                 WAITER_DONE.load(core::sync::atomic::Ordering::Acquire),
                 0,
@@ -3119,7 +3119,7 @@ mod tests {
         let lock = crate::sync_primitives::FutexLock::new(state);
         let _guard = crate::win64_api::ActiveRuntimeGuard::install(&lock);
 
-        let pid = crate::syscall::sys_getpid();
+        let pid = crate::platform::syscall::sys_getpid();
         let mut root = smallvec::SmallVec::<[u8; 128]>::new();
         root.extend_from_slice(b"/tmp/win64_pipe_test_");
         let mut digits = [0u8; 12];
@@ -3455,25 +3455,25 @@ mod tests {
         proc_dir.extend_from_slice(b"/proc\0");
         let mut root_nul = root.clone();
         root_nul.push(0);
-        let _ = crate::syscall::sys_unlinkat(
+        let _ = crate::platform::syscall::sys_unlinkat(
             FileDescriptor::AT_FDCWD,
             &pipes_dir,
-            crate::syscall::AT_REMOVEDIR,
+            crate::platform::syscall::AT_REMOVEDIR,
         );
-        let _ = crate::syscall::sys_unlinkat(
+        let _ = crate::platform::syscall::sys_unlinkat(
             FileDescriptor::AT_FDCWD,
             &shm_dir,
-            crate::syscall::AT_REMOVEDIR,
+            crate::platform::syscall::AT_REMOVEDIR,
         );
-        let _ = crate::syscall::sys_unlinkat(
+        let _ = crate::platform::syscall::sys_unlinkat(
             FileDescriptor::AT_FDCWD,
             &proc_dir,
-            crate::syscall::AT_REMOVEDIR,
+            crate::platform::syscall::AT_REMOVEDIR,
         );
-        let _ = crate::syscall::sys_unlinkat(
+        let _ = crate::platform::syscall::sys_unlinkat(
             FileDescriptor::AT_FDCWD,
             &root_nul,
-            crate::syscall::AT_REMOVEDIR,
+            crate::platform::syscall::AT_REMOVEDIR,
         );
         crate::ipc_namespace::set_active_ipc_root(&prev_root);
     }
@@ -3497,7 +3497,7 @@ mod tests {
         let lock = crate::sync_primitives::FutexLock::new(state);
         let _guard = crate::win64_api::ActiveRuntimeGuard::install(&lock);
 
-        let pid = crate::syscall::sys_getpid();
+        let pid = crate::platform::syscall::sys_getpid();
         let mut root = smallvec::SmallVec::<[u8; 128]>::new();
         root.extend_from_slice(b"/tmp/win64_pipe_rev_");
         let mut digits = [0u8; 12];
@@ -3739,25 +3739,25 @@ mod tests {
         proc_dir.extend_from_slice(b"/proc\0");
         let mut root_nul = root.clone();
         root_nul.push(0);
-        let _ = crate::syscall::sys_unlinkat(
+        let _ = crate::platform::syscall::sys_unlinkat(
             FileDescriptor::AT_FDCWD,
             &pipes_dir,
-            crate::syscall::AT_REMOVEDIR,
+            crate::platform::syscall::AT_REMOVEDIR,
         );
-        let _ = crate::syscall::sys_unlinkat(
+        let _ = crate::platform::syscall::sys_unlinkat(
             FileDescriptor::AT_FDCWD,
             &shm_dir,
-            crate::syscall::AT_REMOVEDIR,
+            crate::platform::syscall::AT_REMOVEDIR,
         );
-        let _ = crate::syscall::sys_unlinkat(
+        let _ = crate::platform::syscall::sys_unlinkat(
             FileDescriptor::AT_FDCWD,
             &proc_dir,
-            crate::syscall::AT_REMOVEDIR,
+            crate::platform::syscall::AT_REMOVEDIR,
         );
-        let _ = crate::syscall::sys_unlinkat(
+        let _ = crate::platform::syscall::sys_unlinkat(
             FileDescriptor::AT_FDCWD,
             &root_nul,
-            crate::syscall::AT_REMOVEDIR,
+            crate::platform::syscall::AT_REMOVEDIR,
         );
         crate::ipc_namespace::set_active_ipc_root(&prev_root);
     }
@@ -3994,7 +3994,7 @@ mod tests {
         static WRITE_H_CLI: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
         WRITE_H_CLI.store(h_cli, Ordering::Release);
         extern "win64" fn delayed_writer(_arg: *mut u8) -> u32 {
-            let _ = crate::syscall::sys_poll(&mut [], 80);
+            let _ = crate::platform::syscall::sys_poll(&mut [], 80);
             let hc = WRITE_H_CLI.load(Ordering::Acquire);
             let cli_id = with_runtime(|rt| match rt.handles.get(Handle(hc)) {
                 Some(HandleEntry::NamedPipe(id)) => Some(id),
@@ -4033,7 +4033,7 @@ mod tests {
             offset_high: 0,
             h_event: 0,
         };
-        let t0 = crate::syscall::sys_clock_gettime_monotonic_ns().unwrap_or(0);
+        let t0 = crate::platform::syscall::sys_clock_gettime_monotonic_ns().unwrap_or(0);
         let rc = read_file(
             h_srv,
             buf.as_mut_ptr(),
@@ -4041,7 +4041,7 @@ mod tests {
             &mut read_n,
             core::ptr::addr_of_mut!(ov).cast::<u8>(),
         );
-        let elapsed_ms = crate::syscall::sys_clock_gettime_monotonic_ns()
+        let elapsed_ms = crate::platform::syscall::sys_clock_gettime_monotonic_ns()
             .unwrap_or(t0)
             .saturating_sub(t0)
             / 1_000_000;

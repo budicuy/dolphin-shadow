@@ -6,7 +6,7 @@ use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use windows_runtime::INFINITE;
 
-use crate::syscall::{Errno, sys_clock_gettime_monotonic_ns, sys_futex_wait, sys_futex_wake};
+use crate::platform::syscall::{Errno, sys_clock_gettime_monotonic_ns, sys_futex_wait, sys_futex_wake};
 use crate::thread_context::ThreadContext;
 
 const CS_UNLOCKED: u32 = u32::MAX;
@@ -777,7 +777,7 @@ mod tests {
     use windows_runtime::INFINITE;
 
     use super::*;
-    use crate::syscall::{
+    use crate::platform::syscall::{
         CLONE_CHILD_CLEARTID, CLONE_FILES, CLONE_FS, CLONE_SIGHAND, CLONE_SYSVSEM, CLONE_THREAD,
         CLONE_VM, MAP_ANONYMOUS, MAP_PRIVATE, PROT_READ, PROT_WRITE, sys_clone_thread,
         sys_exit_thread, sys_futex_wait_cleartid, sys_mmap, sys_munmap,

@@ -9,7 +9,7 @@ use windows_runtime::core::path::{
 };
 
 use crate::HostError;
-use crate::syscall::{
+use crate::platform::syscall::{
     Errno, FileDescriptor, O_APPEND, O_CLOEXEC, O_CREAT, O_DIRECTORY, O_EXCL, O_PATH, O_RDONLY,
     O_RDWR, O_TRUNC, O_WRONLY, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG, sys_close, sys_getdents64,
     sys_lstat, sys_mkdirat, sys_openat, sys_symlinkat,
@@ -725,11 +725,11 @@ impl HostFilesystem {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::syscall::{SEEK_SET, sys_ftruncate, sys_lseek, sys_nanosleep, sys_read, sys_write};
+    use crate::platform::syscall::{SEEK_SET, sys_ftruncate, sys_lseek, sys_nanosleep, sys_read, sys_write};
 
     #[test]
     fn filesystem_resolves_case_insensitive_nested_path_and_creates_directory() {
-        let pid = crate::syscall::sys_getpid();
+        let pid = crate::platform::syscall::sys_getpid();
         let mut root = SmallVec::<[u8; 64]>::new();
         root.extend_from_slice(b"/tmp/win64_fs_test_");
         let mut num_buf = [0u8; 16];
@@ -797,7 +797,7 @@ mod tests {
 
     #[test]
     fn host_filesystem_flat_legacy_has_zero_side_effects_on_dir() {
-        let pid = crate::syscall::sys_getpid();
+        let pid = crate::platform::syscall::sys_getpid();
         let mut root = SmallVec::<[u8; 64]>::new();
         root.extend_from_slice(b"/tmp/win64_flat_legacy_");
         let mut num_buf = [0u8; 16];
@@ -832,7 +832,7 @@ mod tests {
 
     #[test]
     fn host_filesystem_thin_prefix_creates_layout_maps_non_z_and_syncs_fonts_safely() {
-        let pid = crate::syscall::sys_getpid();
+        let pid = crate::platform::syscall::sys_getpid();
         let mut base = SmallVec::<[u8; 96]>::new();
         base.extend_from_slice(b"/tmp/win64_thin_pfx_");
         let mut num_buf = [0u8; 16];
@@ -872,7 +872,7 @@ mod tests {
         }
         let mut loop_link_nul = font_src.clone();
         loop_link_nul.extend_from_slice(b"/loop\0");
-        let _ = crate::syscall::sys_symlinkat(b".\0", FileDescriptor::AT_FDCWD, &loop_link_nul);
+        let _ = crate::platform::syscall::sys_symlinkat(b".\0", FileDescriptor::AT_FDCWD, &loop_link_nul);
 
         let mut game_file_nul = game.clone();
         game_file_nul.extend_from_slice(b"/game.dat\0");
@@ -907,7 +907,7 @@ mod tests {
     #[test]
     fn filesystem_stat_entry_and_filtered_listing_resolve_exact_and_ci() {
         extern crate alloc;
-        let pid = crate::syscall::sys_getpid();
+        let pid = crate::platform::syscall::sys_getpid();
         let dir = alloc::format!("/tmp/win64_fs_fast_{pid}");
         let mut dir_nul = dir.as_bytes().to_vec();
         dir_nul.push(0);
@@ -954,8 +954,8 @@ mod tests {
         for p in [&f1, &f2] {
             let mut nul = p.as_bytes().to_vec();
             nul.push(0);
-            let _ = crate::syscall::sys_unlinkat(FileDescriptor::AT_FDCWD, &nul, 0);
+            let _ = crate::platform::syscall::sys_unlinkat(FileDescriptor::AT_FDCWD, &nul, 0);
         }
-        let _ = crate::syscall::sys_unlinkat(FileDescriptor::AT_FDCWD, &dir_nul, 0x200);
+        let _ = crate::platform::syscall::sys_unlinkat(FileDescriptor::AT_FDCWD, &dir_nul, 0x200);
     }
 }

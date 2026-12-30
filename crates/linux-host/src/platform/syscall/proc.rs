@@ -1,0 +1,384 @@
+// Copyright (c) budicuy by dolphin developer 2026
+//! Syscall proses, thread (`clone`), sinyal, `arch_prctl`, dan waktu.
+
+use super::*;
+
+/// sys_arch_prctl - Mengatur parameter arsitektur thread (mis. `ARCH_SET_GS`).
+///
+/// # Parameters
+/// - `code`: Kode operasi `arch_prctl`.
+/// - `addr`: Nilai alamat basis 64-bit.
+///
+/// # Returns
+/// `Ok(())` bila berhasil.
+///
+/// # Errors
+/// Mengembalikan `Errno` bila kernel menolak nilai register.
+///
+/// # Context
+/// Syscall Linux x86-64 `arch_prctl` (`SYS_ARCH_PRCTL`).
+pub fn sys_arch_prctl(code: i32, addr: u64) -> Result<(), Errno> {
+    let addr_usize = usize::try_from(addr).map_err(|_| Errno::EINVAL)?;
+    // SAFETY: Pemanggil menjamin `addr` menunjuk TEB valid selama `GS` digunakan.
+    let raw = unsafe {
+        syscall2(
+            SYS_ARCH_PRCTL,
+            usize::from_ne_bytes(i64::from(code).to_ne_bytes()),
+            addr_usize,
+        )
+    };
+    decode_result(raw).map(|_| ())
+}
+
+/// sys_arch_prctl_get_gs - Membaca basis register segmen `GS` thread aktif.
+///
+/// # Returns
+/// Alamat basis `GS` 64-bit (`0` bila belum terpasang).
+///
+/// # Errors
+/// Mengembalikan `Errno` bila kernel menolak pembacaan.
+///
+/// # Context
+/// Syscall Linux x86-64 `arch_prctl(ARCH_GET_GS, &out)`.
+pub fn sys_arch_prctl_get_gs() -> Result<u64, Errno> {
+    let mut addr: u64 = 0;
+    // SAFETY: `addr` valid di stack sepanjang 8 byte dan writable oleh kernel.
+    let raw = unsafe {
+        syscall2(
+            SYS_ARCH_PRCTL,
+            usize::from_ne_bytes(i64::from(ARCH_GET_GS).to_ne_bytes()),
+            core::ptr::from_mut(&mut addr).addr(),
+        )
+    };
+    decode_result(raw)?;
+    Ok(addr)
+}
+
+/// sys_clock_gettime_monotonic_ns - Membaca waktu monotonik kernel dalam nanodetik.
+///
+/// # Returns
+/// Timestamp monotonik `u64` dalam nanodetik.
+///
+/// # Errors
+/// Mengembalikan `Errno` bila syscall gagal atau timestamp negatif.
+///
+/// # Context
+/// Syscall Linux x86-64 `clock_gettime(CLOCK_MONOTONIC, ...)`.
+pub fn sys_clock_gettime_monotonic_ns() -> Result<u64, Errno> {
+    let mut ts = LinuxTimespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `ts` dialokasikan di stack dan writable sepanjang 16 byte.
+    let raw = unsafe {
+        syscall2(
+            SYS_CLOCK_GETTIME,
+            usize::from_ne_bytes(i64::from(CLOCK_MONOTONIC).to_ne_bytes()),
+            core::ptr::from_mut(&mut ts).addr(),
+        )
+    };
+    decode_result(raw)?;
+    let secs = u64::try_from(ts.tv_sec).map_err(|_| Errno::EINVAL)?;
+    let nsecs = u64::try_from(ts.tv_nsec).map_err(|_| Errno::EINVAL)?;
+    secs.checked_mul(1_000_000_000)
+        .and_then(|ns| ns.checked_add(nsecs))
+        .ok_or(Errno::EINVAL)
+}
+
+/// sys_getpid - Mengembalikan Process ID Linux saat ini sebagai `u32`.
+///
+/// # Returns
+/// PID proses aktif.
+///
+/// # Context
+/// Syscall Linux x86-64 `getpid` (`SYS_GETPID`).
+pub fn sys_getpid() -> u32 {
+    // SAFETY: `getpid` tidak mengambil pointer dan selalu berhasil di Linux.
+    let raw = unsafe { syscall1(SYS_GETPID, 0) };
+    u32::try_from(raw).unwrap_or(0)
+}
+
+/// sys_gettid - Mengembalikan Thread ID Linux saat ini sebagai `u32`.
+///
+/// # Returns
+/// TID thread aktif.
+///
+/// # Context
+/// Syscall Linux x86-64 `gettid` (`SYS_GETTID`).
+pub fn sys_gettid() -> u32 {
+    // SAFETY: `gettid` tidak mengambil pointer dan selalu berhasil di Linux.
+    let raw = unsafe { syscall1(SYS_GETTID, 0) };
+    u32::try_from(raw).unwrap_or(0)
+}
+
+/// sys_clone_thread - Membuat thread OS baru menggunakan stack privat yang sudah dipetakan.
+///
+/// # Parameters
+/// - `flags`: Bitmask `CLONE_*`.
+/// - `stack_top`: Batas atas stack child (wajib ter-align 16 byte dan writable).
+/// - `parent_tid`: Pointer penerima TID pada parent bila `CLONE_PARENT_SETTID`.
+/// - `child_tid`: Pointer futex cleartid bila `CLONE_CHILD_CLEARTID`.
+/// - `entry`: Titik masuk thread child yang tidak pernah kembali.
+/// - `arg`: Argumen pointer mentah yang diteruskan ke `entry`.
+///
+/// # Returns
+/// TID child pada proses pemanggil.
+///
+/// # Errors
+/// Mengembalikan `Errno` bila alignment invalid atau `clone` ditolak kernel.
+///
+/// # Safety
+/// Pemanggil menjamin `stack_top` valid/writable minimal 16 byte ke bawah, pointer TID valid selama
+/// thread aktif, serta `entry` aman dijalankan pada thread baru dengan argumen `arg`.
+pub unsafe fn sys_clone_thread(
+    flags: u64,
+    stack_top: *mut u8,
+    parent_tid: *mut u32,
+    child_tid: *mut u32,
+    entry: extern "C" fn(*mut u8) -> !,
+    arg: *mut u8,
+) -> Result<u32, Errno> {
+    if stack_top.is_null() || (stack_top.addr() & 0xF) != 0 {
+        return Err(Errno::EINVAL);
+    }
+    let flags_usize = usize::try_from(flags).map_err(|_| Errno::EINVAL)?;
+    let entry_addr = (entry as *const ()).addr();
+    let arg_addr = arg.addr();
+    // SAFETY: Pemanggil menjamin minimal 16 byte writable di bawah `stack_top`.
+    // Menyimpan `(arg, entry)` di stack child menghindari pembacaan frame stack parent oleh child.
+    let child_sp = unsafe {
+        let slot_entry = stack_top.byte_sub(8).cast::<usize>();
+        let slot_arg = stack_top.byte_sub(16).cast::<usize>();
+        slot_entry.write(entry_addr);
+        slot_arg.write(arg_addr);
+        slot_arg.cast::<u8>()
+    };
+    let ret: isize;
+    // SAFETY: ABI `SYS_CLONE` Linux x86-64: `rdi=flags`, `rsi=child_sp`, `rdx=parent_tid`,
+    // `r10=child_tid`, `r8=tls(0)`. Pada branch child (`rax == 0`), `pop rdi; pop rax; call rax`
+    // langsung masuk ke `entry(arg)` pada stack child ter-align 16 byte tanpa kembali.
+    unsafe {
+        asm!(
+            "syscall",
+            "test rax, rax",
+            "jnz 2f",
+            "pop rdi",
+            "pop rax",
+            "and rsp, -16",
+            "call rax",
+            "ud2",
+            "2:",
+            inlateout("rax") SYS_CLONE => ret,
+            in("rdi") flags_usize,
+            in("rsi") child_sp.addr(),
+            in("rdx") parent_tid.addr(),
+            in("r10") child_tid.addr(),
+            in("r8") 0usize,
+            out("rcx") _,
+            out("r11") _,
+            options(nostack),
+        );
+    }
+    let tid_usize = decode_result(ret)?;
+    u32::try_from(tid_usize).map_err(|_| Errno::EINVAL)
+}
+
+/// sys_exit_thread - Mengakhiri hanya thread aktif saat ini (bukan seluruh proses).
+///
+/// # Parameters
+/// - `code`: Exit code thread Linux.
+///
+/// # Context
+/// Syscall Linux x86-64 `exit` (`SYS_EXIT`); tidak pernah kembali.
+pub fn sys_exit_thread(code: i32) -> ! {
+    // SAFETY: `exit` segera mengakhiri thread saat ini dan tidak pernah kembali.
+    let _ = unsafe { syscall1(SYS_EXIT, usize::from_ne_bytes(i64::from(code).to_ne_bytes())) };
+    loop {
+        core::hint::spin_loop();
+    }
+}
+
+/// sys_rt_sigaction - Memasang handler sinyal kernel Linux x86-64.
+///
+/// # Parameters
+/// - `sig`: Nomor sinyal POSIX (mis. `11` untuk `SIGSEGV`).
+/// - `act`: Pointer `SigAction` baru (boleh null bila hanya membaca).
+/// - `old_act`: Pointer keluaran `SigAction` sebelumnya (boleh null).
+///
+/// # Returns
+/// `Ok(())` bila berhasil.
+///
+/// # Errors
+/// Mengembalikan `Errno` jika nomor sinyal atau argumen ditolak kernel.
+///
+/// # Safety
+/// Pemanggil wajib memastikan `act`/`old_act` valid sesuai ukuran `SigAction` dan handler
+/// bersifat async-signal-safe.
+pub unsafe fn sys_rt_sigaction(
+    sig: i32,
+    act: *const SigAction,
+    old_act: *mut SigAction,
+) -> Result<(), Errno> {
+    let sig_usize = usize::from_ne_bytes(i64::from(sig).to_ne_bytes());
+    // SAFETY: ABI `SYS_rt_sigaction` Linux x86-64 memakai `sigsetsize = 8`.
+    let raw = unsafe { syscall4(SYS_RT_SIGACTION, sig_usize, act.addr(), old_act.addr(), 8) };
+    decode_result(raw).map(|_| ())
+}
+
+/// sys_tgkill - Mengirim sinyal POSIX ke satu thread spesifik di grup proses aktif.
+///
+/// # Parameters
+/// - `tgid`: Process ID (`sys_getpid()`).
+/// - `tid`: Linux thread ID target (`sys_gettid()`).
+/// - `sig`: Nomor sinyal POSIX (mis. `12` untuk `SIGUSR2`).
+///
+/// # Returns
+/// `Ok(())` bila kernel menerima pengiriman sinyal.
+///
+/// # Errors
+/// Mengembalikan `Errno` jika `tid` sudah keluar atau parameter tidak valid.
+pub fn sys_tgkill(tgid: u32, tid: u32, sig: i32) -> Result<(), Errno> {
+    let tgid_u = usize::try_from(tgid).unwrap_or(0);
+    let tid_u = usize::try_from(tid).unwrap_or(0);
+    let sig_u = usize::from_ne_bytes(i64::from(sig).to_ne_bytes());
+    // SAFETY: `SYS_tgkill` tidak mendereferensikan pointer pengguna.
+    let raw = unsafe { syscall3(SYS_TGKILL, tgid_u, tid_u, sig_u) };
+    decode_result(raw).map(|_| ())
+}
+
+/// sys_sigaltstack - Memasang stack alternatif sinyal untuk thread aktif.
+///
+/// # Parameters
+/// - `ss`: Pointer `SigAltStack` baru.
+/// - `old_ss`: Pointer keluaran `SigAltStack` sebelumnya (boleh null).
+///
+/// # Returns
+/// `Ok(())` bila berhasil.
+///
+/// # Errors
+/// Mengembalikan `Errno` jika buffer terlalu kecil atau stack sedang dipakai.
+///
+/// # Safety
+/// Buffer `ss.ss_sp..ss.ss_sp + ss.ss_size` wajib valid dan tetap hidup selama handler aktif.
+pub unsafe fn sys_sigaltstack(
+    ss: *const SigAltStack,
+    old_ss: *mut SigAltStack,
+) -> Result<(), Errno> {
+    // SAFETY: ABI `SYS_sigaltstack` Linux x86-64 meneruskan `(ss, old_ss)`.
+    let raw = unsafe { syscall2(SYS_SIGALTSTACK, ss.addr(), old_ss.addr()) };
+    decode_result(raw).map(|_| ())
+}
+
+/// sys_clock_gettime_realtime_ns - Membaca waktu `CLOCK_REALTIME` dalam nanodetik sejak Unix epoch.
+///
+/// # Returns
+/// Nanodetik bertanda sejak 1970-01-01T00:00:00Z.
+///
+/// # Errors
+/// Mengembalikan `Errno` bila kernel menolak pembacaan jam.
+///
+/// # Context
+/// Dipakai oleh `GetSystemTimeAsFileTime`.
+pub fn sys_clock_gettime_realtime_ns() -> Result<i128, Errno> {
+    let mut ts = LinuxTimespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    let clock_usize = usize::from_ne_bytes(i64::from(CLOCK_REALTIME).to_ne_bytes());
+    // SAFETY: `ts` valid dan writable pada stack selama `clock_gettime`.
+    let raw = unsafe {
+        syscall2(
+            SYS_CLOCK_GETTIME,
+            clock_usize,
+            core::ptr::from_mut(&mut ts).addr(),
+        )
+    };
+    decode_result(raw)?;
+    Ok(i128::from(ts.tv_sec) * 1_000_000_000 + i128::from(ts.tv_nsec))
+}
+
+/// sys_exit_group - Mengakhiri seluruh thread proses dengan exit code `code`.
+///
+/// # Parameters
+/// - `code`: Exit code proses Linux.
+///
+/// # Context
+/// Syscall Linux x86-64 `exit_group` (`SYS_EXIT_GROUP`); tidak pernah kembali.
+pub fn sys_exit_group(code: i32) -> ! {
+    // SAFETY: `exit_group` segera mengakhiri proses dan tidak pernah kembali.
+    let _ = unsafe {
+        syscall1(
+            SYS_EXIT_GROUP,
+            usize::from_ne_bytes(i64::from(code).to_ne_bytes()),
+        )
+    };
+    loop {
+        core::hint::spin_loop();
+    }
+}
+
+/// sys_fork - Membuat proses anak Linux (`0` di anak, PID anak di induk).
+///
+/// # Safety
+/// Tidak aman dipanggil jika thread lain memegang lock atau memakai glibc TLS;
+/// wajib langsung memanggil `sys_execve` atau `sys_exit_group` di proses anak.
+pub unsafe fn sys_fork() -> Result<i32, Errno> {
+    // SAFETY: Pemanggil menjamin invarian async-signal-safe sebelum `execve`.
+    let ret = unsafe { syscall1(SYS_FORK, 0) };
+    let raw = decode_result(ret)?;
+    i32::try_from(raw).map_err(|_| Errno::EOVERFLOW)
+}
+
+/// sys_execve - Mengganti image proses aktif dengan executable `path_nul`.
+///
+/// # Safety
+/// `argv` dan `envp` wajib diakhiri pointer null dan menunjuk string C valid.
+pub unsafe fn sys_execve(
+    path_nul: &[u8],
+    argv: *const *const u8,
+    envp: *const *const u8,
+) -> Result<(), Errno> {
+    if path_nul.last() != Some(&0) {
+        return Err(Errno::EINVAL);
+    }
+    // SAFETY: Pemanggil menjamin `argv` dan `envp` null-terminated valid.
+    let ret = unsafe {
+        syscall3(
+            SYS_EXECVE,
+            path_nul.as_ptr().addr(),
+            argv.addr(),
+            envp.addr(),
+        )
+    };
+    decode_result(ret).map(|_| ())
+}
+
+/// sys_wait4 - Menunggu status berakhirnya proses anak `pid`.
+pub fn sys_wait4(pid: i32, status_out: &mut i32, options: i32) -> Result<i32, Errno> {
+    // SAFETY: `status_out` writable 4 byte dan `rusage` null.
+    let ret = unsafe {
+        syscall4(
+            SYS_WAIT4,
+            usize::from_ne_bytes(i64::from(pid).to_ne_bytes()),
+            core::ptr::from_mut(status_out).addr(),
+            usize::from_ne_bytes(i64::from(options).to_ne_bytes()),
+            0,
+        )
+    };
+    let raw = decode_result(ret)?;
+    i32::try_from(raw).map_err(|_| Errno::EOVERFLOW)
+}
+
+/// sys_kill - Mengirim sinyal POSIX (`SIGTERM`/`SIGKILL`) ke proses `pid`.
+pub fn sys_kill(pid: i32, sig: i32) -> Result<(), Errno> {
+    // SAFETY: Argumen skalar murni mengikuti ABI `kill(pid, sig)`.
+    let ret = unsafe {
+        syscall2(
+            SYS_KILL,
+            i32_as_syscall_arg(pid),
+            i32_as_syscall_arg(sig),
+        )
+    };
+    decode_result(ret).map(|_| ())
+}
+

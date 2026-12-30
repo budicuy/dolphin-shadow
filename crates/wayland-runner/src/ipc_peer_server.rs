@@ -11,7 +11,7 @@ use linux_host::ipc_namespace::{
     bind_unix_socket_in_dir, ensure_ipc_subdirs, stat_inode_in_dir, unlink_if_inode_matches,
     unlink_in_dir,
 };
-use linux_host::syscall::{
+use linux_host::platform::syscall::{
     AF_UNIX, EFD_CLOEXEC, EFD_NONBLOCK, POLLERR, POLLHUP, POLLIN, PollFdLayout, SOCK_CLOEXEC,
     SOCK_SEQPACKET, sys_accept4, sys_close, sys_eventfd2, sys_listen, sys_poll, sys_socket,
     sys_write,

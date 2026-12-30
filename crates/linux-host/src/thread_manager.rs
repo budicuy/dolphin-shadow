@@ -13,11 +13,11 @@ use windows_runtime::core::nt_types::{ThreadId, ThreadObjectId};
 use windows_runtime::sync::ntsync::NtSyncObjectId;
 
 use crate::HostError;
-use crate::allocator::MmapAllocator;
+use crate::platform::allocator::MmapAllocator;
 use crate::module_loader::{
     DllCallReason, PendingModuleCallback, StaticTlsTemplate, execute_pending_callbacks,
 };
-use crate::syscall::{
+use crate::platform::syscall::{
     CLONE_CHILD_CLEARTID, CLONE_FILES, CLONE_FS, CLONE_PARENT_SETTID, CLONE_SIGHAND,
     CLONE_SYSVSEM, CLONE_THREAD, CLONE_VM, MAP_ANONYMOUS, MAP_PRIVATE, PROT_NONE, PROT_READ,
     PROT_WRITE, sys_clone_thread, sys_close, sys_futex_wait_cleartid, sys_gettid, sys_mmap,
@@ -122,7 +122,7 @@ impl ThreadSpawner for RawCloneSpawner {
     }
 
     fn exit_current_thread(&self, _code: u32) -> ! {
-        crate::syscall::sys_exit_thread(0);
+        crate::platform::syscall::sys_exit_thread(0);
     }
 }
 
@@ -454,7 +454,7 @@ impl ThreadControlBlock {
                 let _ = sys_munmap(stack_base, stack_total_len);
             }
             if let Ok(fd) = i32::try_from(block.done_event.0) {
-                let _ = sys_close(crate::syscall::FileDescriptor::from_raw(fd));
+                let _ = sys_close(crate::platform::syscall::FileDescriptor::from_raw(fd));
             }
             let allocator = MmapAllocator::new();
             if let Ok(layout) = Layout::new::<Self>().align_to(16) {
@@ -823,7 +823,7 @@ pub unsafe fn run_child_bootstrap_and_return(
         value
     };
 
-    let alt_stack = crate::crash_handler::install_current_thread_sigaltstack().ok();
+    let alt_stack = crate::platform::crash_handler::install_current_thread_sigaltstack().ok();
     let child_rsp: u64;
     // SAFETY: Membaca register `rsp` aktual milik thread child ini.
     unsafe {
@@ -855,7 +855,7 @@ pub unsafe fn run_child_bootstrap_and_return(
             let _ = crate::win64_api::with_active_runtime(|_| {
                 bootstrap.control_block.as_ref().clear_tls_array_ptr();
             });
-            let _ = crate::ntsync_device::LinuxNtSyncDevice::set_event_raw(done_event);
+            let _ = crate::platform::ntsync_device::LinuxNtSyncDevice::set_event_raw(done_event);
             ThreadControlBlock::release_raw(bootstrap.control_block, false);
             core::ptr::drop_in_place(bootstrap.thread_context_ptr.as_ptr());
             if let Ok(layout) = Layout::new::<ThreadContext>().align_to(16) {
@@ -883,7 +883,7 @@ pub unsafe fn run_child_bootstrap_and_return(
 extern "C" fn child_thread_trampoline(arg: *mut u8) -> ! {
     let allocator = MmapAllocator::new();
     let Some(bootstrap_ptr) = NonNull::new(arg.cast::<ChildBootstrap>()) else {
-        crate::syscall::sys_exit_thread(1);
+        crate::platform::syscall::sys_exit_thread(1);
     };
     // SAFETY: `bootstrap_ptr` dialokasikan khusus oleh `spawn_guest_thread` dan diambil alih tunggal di sini.
     let mut bootstrap = unsafe {
@@ -894,7 +894,7 @@ extern "C" fn child_thread_trampoline(arg: *mut u8) -> ! {
         value
     };
 
-    let alt_stack = crate::crash_handler::install_current_thread_sigaltstack().ok();
+    let alt_stack = crate::platform::crash_handler::install_current_thread_sigaltstack().ok();
     // SAFETY: `thread_context_ptr` dimiliki tunggal oleh thread baru ini hingga `exit_hook` melepasnya.
     unsafe {
         let ctx = bootstrap.thread_context_ptr.as_mut();
@@ -909,13 +909,13 @@ extern "C" fn child_thread_trampoline(arg: *mut u8) -> ! {
             let _ = crate::win64_api::with_active_runtime(|_| {
                 bootstrap.control_block.as_ref().clear_tls_array_ptr();
             });
-            let _ = crate::ntsync_device::LinuxNtSyncDevice::set_event_raw(done_event);
+            let _ = crate::platform::ntsync_device::LinuxNtSyncDevice::set_event_raw(done_event);
             ThreadControlBlock::release_raw(bootstrap.control_block, false);
             core::ptr::drop_in_place(bootstrap.thread_context_ptr.as_ptr());
             if let Ok(layout) = Layout::new::<ThreadContext>().align_to(16) {
                 allocator.dealloc(bootstrap.thread_context_ptr.cast::<u8>().as_ptr(), layout);
             }
-            crate::syscall::sys_exit_thread(1);
+            crate::platform::syscall::sys_exit_thread(1);
         }
         ctx.refresh_thread_id();
         let tid = sys_gettid();
@@ -1131,8 +1131,8 @@ pub fn spawn_guest_thread(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ntsync_device::LinuxNtSyncDevice;
-    use crate::syscall::sys_exit_thread;
+    use crate::platform::ntsync_device::LinuxNtSyncDevice;
+    use crate::platform::syscall::sys_exit_thread;
     use crate::thread_context::ThreadContext;
     use windows_runtime::core::nt_types::WaitMode;
     use windows_runtime::sync::ntsync::{EventResetMode, InitialEventState, NtSyncBackend, NtSyncWaitMultipleOutcome};
@@ -1288,7 +1288,7 @@ mod tests {
     static SLEEPING_WORKER_DONE: AtomicU32 = AtomicU32::new(0);
 
     extern "win64" fn sleeping_worker(_param: *mut u8) -> u32 {
-        let _ = crate::syscall::sys_nanosleep(15_000_000);
+        let _ = crate::platform::syscall::sys_nanosleep(15_000_000);
         SLEEPING_WORKER_DONE.store(1, Ordering::Release);
         77
     }

@@ -125,7 +125,7 @@ struct DupFdGuard(Vec<linux_host::FileDescriptor>);
 impl Drop for DupFdGuard {
     fn drop(&mut self) {
         for fd in self.0.drain(..) {
-            let _ = linux_host::syscall::sys_close(fd);
+            let _ = linux_host::platform::syscall::sys_close(fd);
         }
     }
 }
@@ -157,7 +157,7 @@ fn prepare_inherited_fd_dups(
 ) -> Result<PreparedInheritedFds, HostError> {
     use linux_host::FileDescriptor;
     use linux_host::ipc_handle_passing::InheritedHandleSpec;
-    use linux_host::syscall::{F_DUPFD_CLOEXEC, sys_fcntl};
+    use linux_host::platform::syscall::{F_DUPFD_CLOEXEC, sys_fcntl};
 
     let mut dup_guard = DupFdGuard(Vec::with_capacity(specs.len() + 1));
     let dup_ntsync = sys_fcntl(ntsync_fd, F_DUPFD_CLOEXEC, 10)
@@ -237,9 +237,9 @@ impl ProcessSpawner for PosixProcessSpawner {
                     cmd.pre_exec(move || {
                         for &fd_raw in &clear_cloexec_fds {
                             let fd = linux_host::FileDescriptor::from_raw(fd_raw);
-                            if let Err(err) = linux_host::syscall::sys_fcntl(
+                            if let Err(err) = linux_host::platform::syscall::sys_fcntl(
                                 fd,
-                                linux_host::syscall::F_SETFD,
+                                linux_host::platform::syscall::F_SETFD,
                                 0,
                             ) {
                                 return Err(std::io::Error::from_raw_os_error(err.0));
@@ -278,7 +278,7 @@ impl ProcessSpawner for PosixProcessSpawner {
                 Ordering::AcqRel,
                 Ordering::Acquire,
             );
-            let _ = linux_host::ntsync_device::LinuxNtSyncDevice::set_event_raw_fd(
+            let _ = linux_host::platform::ntsync_device::LinuxNtSyncDevice::set_event_raw_fd(
                 shared.done_event_fd,
             );
         });
@@ -408,7 +408,7 @@ impl ThreadSpawner for PosixThreadSpawner {
             // oleh `finalize_thread_exit_without_os_exit`.
             unsafe { siglongjmp_now(jmp_ptr) };
         }
-        linux_host::syscall::sys_exit_thread(0);
+        linux_host::platform::syscall::sys_exit_thread(0);
     }
 }
 
@@ -416,7 +416,7 @@ impl ThreadSpawner for PosixThreadSpawner {
 mod tests {
     use super::*;
     use core::arch::asm;
-    use linux_host::ntsync_device::LinuxNtSyncDevice;
+    use linux_host::platform::ntsync_device::LinuxNtSyncDevice;
     use linux_host::thread_context::ThreadContext;
     use linux_host::thread_manager::ThreadManager;
     use linux_host::{DllCallReason, module_loader::PendingModuleCallback};
@@ -456,7 +456,7 @@ mod tests {
                 }
             }
         }
-        let _ = linux_host::syscall::sys_nanosleep(15_000_000);
+        let _ = linux_host::platform::syscall::sys_nanosleep(15_000_000);
         SLEEP_DONE.fetch_add(1, Ordering::AcqRel);
         marker.saturating_mul(3)
     }
@@ -537,7 +537,7 @@ mod tests {
     static CHILD_STACK_OK: AtomicU32 = AtomicU32::new(0);
 
     extern "win64" fn exit_early_worker(_param: *mut u8) -> u32 {
-        let real_tid = linux_host::syscall::sys_gettid();
+        let real_tid = linux_host::platform::syscall::sys_gettid();
         CHILD_REAL_TID.store(real_tid, Ordering::Release);
         let cur_rsp: u64;
         // SAFETY: Membaca `rsp` aktif milik thread POSIX child.
@@ -689,7 +689,7 @@ mod tests {
     fn posix_process_spawner_prepares_non_colliding_dup_fds() {
         use linux_host::FileDescriptor;
         use linux_host::ipc_handle_passing::{InheritedHandleKind, InheritedHandleSpec};
-        use linux_host::syscall::{
+        use linux_host::platform::syscall::{
             EFD_CLOEXEC, EFD_NONBLOCK, F_GETFD, FD_CLOEXEC, sys_eventfd2, sys_fcntl,
         };
 

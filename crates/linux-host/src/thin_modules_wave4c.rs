@@ -5,7 +5,7 @@ use portable_executable::{SymbolLookup, VirtualAddress};
 use windows_runtime::core::nt_types::ModuleHandle;
 
 use crate::define_traced_stub;
-use crate::syscall::{
+use crate::platform::syscall::{
     FileDescriptor, O_CLOEXEC, O_RDONLY, sys_close, sys_getrandom, sys_openat, sys_read,
 };
 use crate::traced_stub::StubReturnKind;

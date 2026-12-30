@@ -11,7 +11,7 @@ mod memory_intrinsics;
 
 use alloc::vec::Vec;
 use core::fmt::Write as _;
-use linux_host::syscall::{
+use linux_host::platform::syscall::{
     FileDescriptor, O_CLOEXEC, O_RDONLY, sys_close, sys_exit_group, sys_fstat_size, sys_openat,
     sys_read, sys_write,
 };

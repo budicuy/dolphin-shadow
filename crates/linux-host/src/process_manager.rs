@@ -12,8 +12,8 @@ use windows_runtime::sync::ntsync::{EventResetMode, InitialEventState, NtSyncBac
 use windows_runtime::core::unicode::utf8_to_utf16le;
 
 use crate::HostError;
-use crate::ntsync_device::LinuxNtSyncDevice;
-use crate::syscall::{FileDescriptor, sys_wait4};
+use crate::platform::ntsync_device::LinuxNtSyncDevice;
+use crate::platform::syscall::{FileDescriptor, sys_wait4};
 
 /// PID sintetis untuk emulasi proses induk opt-in (mis. `--emulate-parent-process=steam.exe`).
 pub const SYNTHETIC_PARENT_PID: u32 = 4000;
@@ -281,7 +281,7 @@ pub struct ChildExitShared {
 impl Drop for ChildExitShared {
     fn drop(&mut self) {
         if self.done_event_fd.as_raw() >= 0 {
-            let _ = crate::syscall::sys_close(self.done_event_fd);
+            let _ = crate::platform::syscall::sys_close(self.done_event_fd);
         }
     }
 }
@@ -650,7 +650,7 @@ mod tests {
     use windows_runtime::core::compat_config::CompatOptions;
 
     use super::*;
-    use crate::ntsync_device::LinuxNtSyncDevice;
+    use crate::platform::ntsync_device::LinuxNtSyncDevice;
 
     struct FakeSpawner;
 

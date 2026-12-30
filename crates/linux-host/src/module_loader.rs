@@ -24,13 +24,13 @@ use windows_runtime::symbols::SymbolRegistry;
 use windows_runtime::core::unicode::utf8_to_utf16le;
 
 use crate::HostError;
-use crate::filesystem::HostFilesystem;
-use crate::syscall::{
+use crate::platform::filesystem::HostFilesystem;
+use crate::platform::syscall::{
     MAP_ANONYMOUS, MAP_PRIVATE, O_CLOEXEC, O_RDONLY, PROT_EXEC, PROT_NONE, PROT_READ, PROT_WRITE,
     sys_close, sys_fstat_size, sys_mmap, sys_mprotect, sys_munmap, sys_openat, sys_read,
 };
 use crate::thread_context::ThreadContext;
-use crate::trap_thunk::{MissingSymbolDescriptor, TrapTable};
+use crate::platform::trap_thunk::{MissingSymbolDescriptor, TrapTable};
 
 const PAGE_SIZE: usize = 4096;
 const MAX_FORWARD_DEPTH: usize = 16;
@@ -135,7 +135,7 @@ fn signed_delta(actual: VirtualAddress, preferred: VirtualAddress) -> i64 {
 
 fn read_file_bytes(path_nul: &[u8]) -> Result<Vec<u8>, HostError> {
     let fd = sys_openat(
-        crate::syscall::FileDescriptor::AT_FDCWD,
+        crate::platform::syscall::FileDescriptor::AT_FDCWD,
         path_nul,
         O_RDONLY | O_CLOEXEC,
         0,
@@ -1289,7 +1289,7 @@ impl ModuleLoader {
         {
             return Ok(path);
         }
-        Err(HostError::SyscallFailed(crate::syscall::Errno::ENOENT))
+        Err(HostError::SyscallFailed(crate::platform::syscall::Errno::ENOENT))
     }
 
     fn load_library_inner(
@@ -1362,7 +1362,7 @@ impl ModuleLoader {
     }
 
     fn rollback_failed_module(&mut self, handle: ModuleHandle) {
-        crate::crash_handler::remove_module_snapshot(handle.0);
+        crate::platform::crash_handler::remove_module_snapshot(handle.0);
         self.module_section_prots.retain(|(h, _, _, _)| *h != handle);
         self.module_page_prots.retain(|(h, _, _)| *h != handle);
         let _ = self.modules.remove_by_handle(handle);
@@ -1497,7 +1497,7 @@ impl ModuleLoader {
             pdata_dir,
             readable_spans,
         });
-        crate::crash_handler::publish_module_snapshot(
+        crate::platform::crash_handler::publish_module_snapshot(
             handle.0,
             u64::from(executable.size_of_image()),
             display_name,
@@ -1954,7 +1954,7 @@ mod tests {
 
     #[test]
     fn module_loader_builtin_overrides_disk_dll_even_with_full_path_and_resolves_ordinal() {
-        let pid = crate::syscall::sys_getpid();
+        let pid = crate::platform::syscall::sys_getpid();
         let mut game_dir = SmallVec::<[u8; 96]>::new();
         game_dir.extend_from_slice(b"/tmp/win64_override_");
         let mut num_buf = [0u8; 16];
@@ -1970,20 +1970,20 @@ mod tests {
         }
         let mut dir_nul = game_dir.clone();
         dir_nul.push(0);
-        let _ = crate::syscall::sys_mkdirat(
-            crate::syscall::FileDescriptor::AT_FDCWD,
+        let _ = crate::platform::syscall::sys_mkdirat(
+            crate::platform::syscall::FileDescriptor::AT_FDCWD,
             &dir_nul,
             0o755,
         );
         let mut decoy_nul = game_dir.clone();
         decoy_nul.extend_from_slice(b"/probe_override.dll\0");
         if let Ok(fd) = sys_openat(
-            crate::syscall::FileDescriptor::AT_FDCWD,
+            crate::platform::syscall::FileDescriptor::AT_FDCWD,
             &decoy_nul,
-            O_CLOEXEC | crate::syscall::O_WRONLY | crate::syscall::O_CREAT | crate::syscall::O_TRUNC,
+            O_CLOEXEC | crate::platform::syscall::O_WRONLY | crate::platform::syscall::O_CREAT | crate::platform::syscall::O_TRUNC,
             0o644,
         ) {
-            let _ = crate::syscall::sys_write(fd, b"NOT_A_VALID_PE_DECOY");
+            let _ = crate::platform::syscall::sys_write(fd, b"NOT_A_VALID_PE_DECOY");
             let _ = sys_close(fd);
         }
 
@@ -2020,7 +2020,7 @@ mod tests {
     fn module_loader_searches_exe_directory_for_sibling_dll() {
         let mut pfx_dir = SmallVec::<[u8; 256]>::new();
         pfx_dir.extend_from_slice(b"/tmp/win64_exe_dir_pfx_");
-        let mut pid = crate::syscall::sys_getpid();
+        let mut pid = crate::platform::syscall::sys_getpid();
         let mut digits = [0u8; 16];
         let mut dlen = 0usize;
         if pid == 0 {
@@ -2045,25 +2045,25 @@ mod tests {
         pfx_nul.push(0);
         let mut game_nul = game_dir.clone();
         game_nul.push(0);
-        let _ = crate::syscall::sys_mkdirat(
-            crate::syscall::FileDescriptor::AT_FDCWD,
+        let _ = crate::platform::syscall::sys_mkdirat(
+            crate::platform::syscall::FileDescriptor::AT_FDCWD,
             &pfx_nul,
             0o755,
         );
-        let _ = crate::syscall::sys_mkdirat(
-            crate::syscall::FileDescriptor::AT_FDCWD,
+        let _ = crate::platform::syscall::sys_mkdirat(
+            crate::platform::syscall::FileDescriptor::AT_FDCWD,
             &game_nul,
             0o755,
         );
         let mut dll_nul = game_dir.clone();
         dll_nul.extend_from_slice(b"/sibling_probe.dll\0");
         if let Ok(fd) = sys_openat(
-            crate::syscall::FileDescriptor::AT_FDCWD,
+            crate::platform::syscall::FileDescriptor::AT_FDCWD,
             &dll_nul,
-            O_CLOEXEC | crate::syscall::O_WRONLY | crate::syscall::O_CREAT | crate::syscall::O_TRUNC,
+            O_CLOEXEC | crate::platform::syscall::O_WRONLY | crate::platform::syscall::O_CREAT | crate::platform::syscall::O_TRUNC,
             0o644,
         ) {
-            let _ = crate::syscall::sys_write(fd, b"DUMMY");
+            let _ = crate::platform::syscall::sys_write(fd, b"DUMMY");
             let _ = sys_close(fd);
         }
 
@@ -2225,7 +2225,7 @@ mod tests {
     fn module_loader_fallback_after_disk_loads_disk_dll_when_present_and_builtin_when_absent() {
         let mut dir = SmallVec::<[u8; 256]>::new();
         dir.extend_from_slice(b"/tmp/win64_fb_disk_");
-        let mut pid = crate::syscall::sys_getpid();
+        let mut pid = crate::platform::syscall::sys_getpid();
         let mut digits = [0u8; 16];
         let mut dlen = 0usize;
         if pid == 0 {
@@ -2243,8 +2243,8 @@ mod tests {
         }
         let mut dir_nul = dir.clone();
         dir_nul.push(0);
-        let _ = crate::syscall::sys_mkdirat(
-            crate::syscall::FileDescriptor::AT_FDCWD,
+        let _ = crate::platform::syscall::sys_mkdirat(
+            crate::platform::syscall::FileDescriptor::AT_FDCWD,
             &dir_nul,
             0o755,
         );
@@ -2256,12 +2256,12 @@ mod tests {
         ov_dll_nul.extend_from_slice(b"/dinput8.dll\0");
         for path in [&fb_dll_nul, &ov_dll_nul] {
             if let Ok(fd) = sys_openat(
-                crate::syscall::FileDescriptor::AT_FDCWD,
+                crate::platform::syscall::FileDescriptor::AT_FDCWD,
                 path,
-                O_CLOEXEC | crate::syscall::O_WRONLY | crate::syscall::O_CREAT | crate::syscall::O_TRUNC,
+                O_CLOEXEC | crate::platform::syscall::O_WRONLY | crate::platform::syscall::O_CREAT | crate::platform::syscall::O_TRUNC,
                 0o644,
             ) {
-                let _ = crate::syscall::sys_write(fd, &pe_bytes);
+                let _ = crate::platform::syscall::sys_write(fd, &pe_bytes);
                 let _ = sys_close(fd);
             }
         }
@@ -2316,13 +2316,13 @@ mod tests {
         );
 
         // Bersihkan file disk sementara.
-        let _ = crate::syscall::sys_unlinkat(
-            crate::syscall::FileDescriptor::AT_FDCWD,
+        let _ = crate::platform::syscall::sys_unlinkat(
+            crate::platform::syscall::FileDescriptor::AT_FDCWD,
             &fb_dll_nul,
             0,
         );
-        let _ = crate::syscall::sys_unlinkat(
-            crate::syscall::FileDescriptor::AT_FDCWD,
+        let _ = crate::platform::syscall::sys_unlinkat(
+            crate::platform::syscall::FileDescriptor::AT_FDCWD,
             &ov_dll_nul,
             0,
         );
@@ -2341,8 +2341,8 @@ mod tests {
             loader_without.load_library("vcruntime140.dll", &mut ctx),
             Ok(fb_builtin)
         );
-        let _ = crate::syscall::sys_unlinkat(
-            crate::syscall::FileDescriptor::AT_FDCWD,
+        let _ = crate::platform::syscall::sys_unlinkat(
+            crate::platform::syscall::FileDescriptor::AT_FDCWD,
             &dir_nul,
             0x200, // AT_REMOVEDIR
         );
@@ -2398,11 +2398,11 @@ mod tests {
         let Some(len) = core::num::NonZeroUsize::new(0x3000) else {
             panic!("constant size");
         };
-        let Ok(base_ptr) = crate::syscall::sys_mmap(
+        let Ok(base_ptr) = crate::platform::syscall::sys_mmap(
             None,
             len,
-            crate::syscall::PROT_READ | crate::syscall::PROT_WRITE,
-            crate::syscall::MAP_PRIVATE | crate::syscall::MAP_ANONYMOUS,
+            crate::platform::syscall::PROT_READ | crate::platform::syscall::PROT_WRITE,
+            crate::platform::syscall::MAP_PRIVATE | crate::platform::syscall::MAP_ANONYMOUS,
             None,
             0,
         ) else {

@@ -902,7 +902,7 @@ extern "win64" fn user32_create_window_ex_w(
                     0,
                 );
                 if let Some(hwnd) = created {
-                    let creator_tid = linux_host::syscall::sys_gettid();
+                    let creator_tid = linux_host::platform::syscall::sys_gettid();
                     guard.hwnd_owner_tids.push((hwnd.0, creator_tid));
                     let _ = guard.queue_for_tid_mut(creator_tid);
                     if is_message_only {
@@ -932,7 +932,7 @@ extern "win64" fn user32_create_window_ex_w(
                             native_id,
                         );
                         if let Some(hwnd) = created {
-                            let creator_tid = linux_host::syscall::sys_gettid();
+                            let creator_tid = linux_host::platform::syscall::sys_gettid();
                             guard.hwnd_owner_tids.push((hwnd.0, creator_tid));
                             let _ = guard.queue_for_tid_mut(creator_tid);
                             guard.windows.push((native_id, wl_win));
@@ -3232,7 +3232,7 @@ fn peek_message_inner(
     msg_max: u32,
     remove_flags: u32,
 ) -> i32 {
-    let cur_tid = linux_host::syscall::sys_gettid();
+    let cur_tid = linux_host::platform::syscall::sys_gettid();
     let mut guard = state_lock().lock().unwrap_or_else(|e| e.into_inner());
     let primary_hwnd = pick_primary_hwnd(&guard);
     let should_pump_wayland = guard.wayland.is_some()
@@ -3286,7 +3286,7 @@ extern "win64" fn user32_get_message_w(
     min: u32,
     max: u32,
 ) -> i32 {
-    let cur_tid = linux_host::syscall::sys_gettid();
+    let cur_tid = linux_host::platform::syscall::sys_gettid();
     loop {
         if peek_message_inner(msg_out, hwnd, min, max, 1) != 0 {
             if !msg_out.is_null() {
@@ -3376,7 +3376,7 @@ extern "win64" fn user32_call_window_proc_w(
     call_wndproc_unlocked(prev, hwnd, msg, wp, lp)
 }
 extern "win64" fn user32_post_quit_message(exit_code: i32) {
-    let cur_tid = linux_host::syscall::sys_gettid();
+    let cur_tid = linux_host::platform::syscall::sys_gettid();
     let mut guard = state_lock().lock().unwrap_or_else(|e| e.into_inner());
     let pt = guard.cursor_pos;
     let time = guard.last_msg_time;
@@ -3601,7 +3601,7 @@ extern "win64" fn user32_get_parent(_hwnd: u64) -> u64 {
     0
 }
 extern "win64" fn user32_get_window_thread_process_id(hwnd: u64, pid_out: *mut u32) -> u32 {
-    let pid = linux_host::syscall::sys_getpid();
+    let pid = linux_host::platform::syscall::sys_getpid();
     if !pid_out.is_null() {
         // SAFETY: `pid_out` writable 4 byte.
         unsafe { pid_out.write(pid) };
@@ -3610,7 +3610,7 @@ extern "win64" fn user32_get_window_thread_process_id(hwnd: u64, pid_out: *mut u
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .owner_tid_for_hwnd(hwnd)
-        .unwrap_or_else(linux_host::syscall::sys_gettid)
+        .unwrap_or_else(linux_host::platform::syscall::sys_gettid)
 }
 extern "win64" fn user32_monitor_from_window(_hwnd: u64, _flags: u32) -> u64 {
     PRIMARY_MONITOR_HANDLE
@@ -4693,7 +4693,7 @@ extern "win64" fn user32_set_timer(
     u_elapse: u32,
     lp_timer_func: u64,
 ) -> u64 {
-    let cur_tid = linux_host::syscall::sys_gettid();
+    let cur_tid = linux_host::platform::syscall::sys_gettid();
     let elapse_ms = u_elapse.clamp(1, 0x7FFF_FFFF);
     let next_fire = std::time::Instant::now() + std::time::Duration::from_millis(u64::from(elapse_ms));
     let mut guard = state_lock().lock().unwrap_or_else(|e| e.into_inner());
@@ -4740,7 +4740,7 @@ extern "win64" fn user32_set_timer(
 }
 
 extern "win64" fn user32_kill_timer(hwnd: u64, u_id_event: u64) -> i32 {
-    let cur_tid = linux_host::syscall::sys_gettid();
+    let cur_tid = linux_host::platform::syscall::sys_gettid();
     let mut guard = state_lock().lock().unwrap_or_else(|e| e.into_inner());
     let prev_len = guard.timers.len();
     guard.timers.retain(|t| {
@@ -4754,7 +4754,7 @@ extern "win64" fn user32_kill_timer(hwnd: u64, u_id_event: u64) -> i32 {
 }
 
 extern "win64" fn user32_get_queue_status(flags: u32) -> u32 {
-    let cur_tid = linux_host::syscall::sys_gettid();
+    let cur_tid = linux_host::platform::syscall::sys_gettid();
     let mut guard = state_lock().lock().unwrap_or_else(|e| e.into_inner());
     guard.pump_expired_timers_for_tid(cur_tid);
     let has_msg = guard.has_pending_msg_for_tid(cur_tid);
@@ -4806,7 +4806,7 @@ extern "win64" fn user32_msg_wait_for_multiple_objects_ex(
     _wake_mask: u32,
     _flags: u32,
 ) -> u32 {
-    let cur_tid = linux_host::syscall::sys_gettid();
+    let cur_tid = linux_host::platform::syscall::sys_gettid();
     if let Some(signaled_idx) = poll_wait_handles_nonblocking(count, handles) {
         return signaled_idx;
     }
@@ -4867,7 +4867,7 @@ pub(crate) extern "win64" fn user32_post_message_w(
     let mut g = state_lock().lock().unwrap_or_else(|e| e.into_inner());
     let target_tid = g
         .owner_tid_for_hwnd(hwnd)
-        .unwrap_or_else(linux_host::syscall::sys_gettid);
+        .unwrap_or_else(linux_host::platform::syscall::sys_gettid);
     g.queue_for_tid_mut(target_tid).push(MsgLayout {
         hwnd,
         message: msg,
@@ -4892,7 +4892,7 @@ pub(crate) extern "win64" fn user32_post_thread_message_w(
     let target_tid = if thread_id != 0 {
         thread_id
     } else {
-        linux_host::syscall::sys_gettid()
+        linux_host::platform::syscall::sys_gettid()
     };
     let mut g = state_lock().lock().unwrap_or_else(|e| e.into_inner());
     g.queue_for_tid_mut(target_tid).push(MsgLayout {
@@ -6654,7 +6654,7 @@ mod tests {
         };
         assert_ne!(user32_register_class_ex_w(&wc), 0);
 
-        let tid_a = linux_host::syscall::sys_gettid();
+        let tid_a = linux_host::platform::syscall::sys_gettid();
         let hwnd_a = user32_create_window_ex_w(
             0,
             cls_name.as_ptr(),
@@ -6679,7 +6679,7 @@ mod tests {
         let (tx_b_ready, rx_b_ready) = std::sync::mpsc::channel::<(u32, u64)>();
         let (tx_a_done, rx_a_done) = std::sync::mpsc::channel::<()>();
         let worker = std::thread::spawn(move || {
-            let tid_b = linux_host::syscall::sys_gettid();
+            let tid_b = linux_host::platform::syscall::sys_gettid();
             let hwnd_b = user32_create_window_ex_w(
                 0,
                 cls_clone.as_ptr(),

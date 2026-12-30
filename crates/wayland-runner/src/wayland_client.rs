@@ -40,7 +40,7 @@ use crate::wayland_protocol::{
     ZwpRelativePointerListener,
 };
 use linux_host::FileDescriptor;
-use linux_host::syscall::{
+use linux_host::platform::syscall::{
     MAP_SHARED, MFD_CLOEXEC, PROT_READ, PROT_WRITE, sys_close, sys_ftruncate, sys_memfd_create,
     sys_mmap, sys_munmap,
 };
@@ -170,7 +170,7 @@ unsafe extern "C" {
     fn close(fd: c_int) -> c_int;
     fn pipe2(fds: *mut c_int, flags: c_int) -> c_int;
     fn read(fd: c_int, buf: *mut c_void, count: usize) -> isize;
-    fn poll(fds: *mut linux_host::syscall::PollFdLayout, nfds: usize, timeout: c_int) -> c_int;
+    fn poll(fds: *mut linux_host::platform::syscall::PollFdLayout, nfds: usize, timeout: c_int) -> c_int;
 }
 
 /// WaylandInputEvent - Event input mentah dari `wl_keyboard` / `wl_pointer` versi <= 5.
@@ -3632,7 +3632,7 @@ impl WaylandConnection {
         while collected.len() < MAX_CLIPBOARD_BYTES
             && start.elapsed() < std::time::Duration::from_millis(120)
         {
-            let mut pfd = linux_host::syscall::PollFdLayout {
+            let mut pfd = linux_host::platform::syscall::PollFdLayout {
                 fd: read_fd,
                 events: 1, // POLLIN
                 revents: 0,
@@ -3681,7 +3681,7 @@ impl WaylandConnection {
             let _ = (self.lib.display_dispatch_pending)(self.display);
             let fd = (self.lib.display_get_fd)(self.display);
             if fd >= 0 {
-                let mut pfd = linux_host::syscall::PollFdLayout {
+                let mut pfd = linux_host::platform::syscall::PollFdLayout {
                     fd,
                     events: 1, // POLLIN
                     revents: 0,

@@ -10,12 +10,12 @@ use windows_runtime::core::nt_types::{FileDescriptorRaw, Handle};
 use windows_runtime::sync::ntsync::{EventResetMode, InitialEventState, NtSyncBackend};
 use windows_runtime::core::unicode::{utf8_to_utf16le, utf16le_to_utf8};
 
-use crate::filesystem::DirectoryEntryKind;
+use crate::platform::filesystem::DirectoryEntryKind;
 use crate::process_manager::{
     ModuleEntry32WLayout, ProcessEntry32WLayout, ProcessInformationLayout, ProcessSpawnRequest,
     StartupInfoWLayout, ThreadEntry32Layout,
 };
-use crate::syscall::{
+use crate::platform::syscall::{
     AT_REMOVEDIR, Errno, FileDescriptor, MAP_ANONYMOUS, MAP_PRIVATE, MFD_CLOEXEC, O_CLOEXEC,
     O_CREAT, O_DIRECTORY, O_EXCL, O_PATH, O_RDONLY, O_RDWR, PROT_READ, PROT_WRITE, S_IFDIR,
     S_IFMT, SEEK_CUR, SEEK_END, SEEK_SET, sys_clock_gettime_monotonic_ns,
@@ -54,7 +54,7 @@ static NEXT_MAP_ID: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU3
 // Penyimpanan ringan untuk sesi FindFirstFile/NextFile & snapshot Toolhelp32 (tanpa lock berat).
 struct FindSession {
     id: u32,
-    entries: SmallVec<[crate::filesystem::DirectoryEntryInfo; 32]>,
+    entries: SmallVec<[crate::platform::filesystem::DirectoryEntryInfo; 32]>,
     pattern_lower: SmallVec<[u8; 64]>,
     cursor: usize,
 }
@@ -126,7 +126,7 @@ pub(crate) fn file_mapping_export_info(id: u32) -> Option<(FileDescriptor, usize
         let rec = guard.iter().find(|r| r.id == id)?;
         (rec.fd?, rec.size, rec.writable)
     };
-    let dup_fd = crate::syscall::sys_dup(fd).ok()?;
+    let dup_fd = crate::platform::syscall::sys_dup(fd).ok()?;
     Some((dup_fd, size, writable))
 }
 
@@ -569,7 +569,7 @@ pub(crate) extern "win64" fn k32_init_once_begin_initialize(
                 return 1;
             }
         } else {
-            let _ = crate::syscall::sys_sched_yield();
+            let _ = crate::platform::syscall::sys_sched_yield();
         }
     }
 }
@@ -668,7 +668,7 @@ extern "win64" fn k32_load_library_ex_w(name: *const u16, _file: u64, _flags: u3
 }
 
 extern "win64" fn k32_terminate_process(process: u64, exit_code: u32) -> i32 {
-    let self_pid = crate::syscall::sys_getpid();
+    let self_pid = crate::platform::syscall::sys_getpid();
     let target_pid = if process == u64::MAX {
         Some(self_pid)
     } else {
@@ -693,8 +693,8 @@ extern "win64" fn k32_terminate_process(process: u64, exit_code: u32) -> i32 {
                 &mut crate::win64_api::StackFmtBuf(&mut msg),
                 format_args!("[EXIT pid={self_pid}] TerminateProcess(0x{exit_code:x})\n"),
             );
-            let _ = crate::syscall::sys_write(
-                crate::syscall::FileDescriptor::STANDARD_ERROR,
+            let _ = crate::platform::syscall::sys_write(
+                crate::platform::syscall::FileDescriptor::STANDARD_ERROR,
                 &msg,
             );
         }
@@ -710,13 +710,13 @@ extern "win64" fn k32_terminate_process(process: u64, exit_code: u32) -> i32 {
                 "[PROC pid={self_pid}] TerminateProcess(target_pid={tpid}, code=0x{exit_code:x})\n"
             ),
         );
-        let _ = crate::syscall::sys_write(crate::syscall::FileDescriptor::STANDARD_ERROR, &msg);
+        let _ = crate::platform::syscall::sys_write(crate::platform::syscall::FileDescriptor::STANDARD_ERROR, &msg);
     }
     let ok = i32::from(
         i32::try_from(tpid)
             .ok()
             .filter(|&p| p > 0)
-            .is_some_and(|p| crate::syscall::sys_kill(p, crate::syscall::SIGKILL).is_ok()),
+            .is_some_and(|p| crate::platform::syscall::sys_kill(p, crate::platform::syscall::SIGKILL).is_ok()),
     );
     trace_named_call("kernel32.dll", "TerminateProcess", u64::try_from(ok).unwrap_or(0));
     ok
@@ -901,17 +901,17 @@ pub fn set_env_value(key: &[u8], val: &[u8]) {
 
 fn load_proc_environ_once() -> alloc::vec::Vec<u8> {
     let mut raw = alloc::vec::Vec::new();
-    let Ok(fd) = crate::syscall::sys_openat(
+    let Ok(fd) = crate::platform::syscall::sys_openat(
         FileDescriptor::AT_FDCWD,
         b"/proc/self/environ\0",
-        crate::syscall::O_RDONLY | O_CLOEXEC,
+        crate::platform::syscall::O_RDONLY | O_CLOEXEC,
         0,
     ) else {
         return raw;
     };
     let mut chunk = [0u8; 4096];
     loop {
-        match crate::syscall::sys_read(fd, &mut chunk) {
+        match crate::platform::syscall::sys_read(fd, &mut chunk) {
             Ok(0) => break,
             Ok(n) => {
                 raw.extend_from_slice(&chunk[..n]);
@@ -919,7 +919,7 @@ fn load_proc_environ_once() -> alloc::vec::Vec<u8> {
                     break;
                 }
             }
-            Err(crate::syscall::Errno::EINTR) => continue,
+            Err(crate::platform::syscall::Errno::EINTR) => continue,
             Err(_) => break,
         }
     }
@@ -1214,7 +1214,7 @@ extern "win64" fn k32_get_disk_free_space_ex_a(
     k32_get_disk_free_space_ex_w(core::ptr::null(), avail, total, free)
 }
 
-fn fill_find_data_w(dst: *mut Win32FindDataWLayout, entry: &crate::filesystem::DirectoryEntryInfo) {
+fn fill_find_data_w(dst: *mut Win32FindDataWLayout, entry: &crate::platform::filesystem::DirectoryEntryInfo) {
     let ft = unix_sec_to_filetime(entry.mtime_sec);
     let mut data = Win32FindDataWLayout {
         dw_file_attributes: match entry.kind {
@@ -1236,7 +1236,7 @@ fn fill_find_data_w(dst: *mut Win32FindDataWLayout, entry: &crate::filesystem::D
     unsafe { dst.write(data) };
 }
 
-fn fill_find_data_a(dst: *mut Win32FindDataALayout, entry: &crate::filesystem::DirectoryEntryInfo) {
+fn fill_find_data_a(dst: *mut Win32FindDataALayout, entry: &crate::platform::filesystem::DirectoryEntryInfo) {
     let ft = unix_sec_to_filetime(entry.mtime_sec);
     let mut data = Win32FindDataALayout {
         dw_file_attributes: match entry.kind {
@@ -1256,7 +1256,7 @@ fn fill_find_data_a(dst: *mut Win32FindDataALayout, entry: &crate::filesystem::D
     unsafe { dst.write(data) };
 }
 
-fn begin_find_session(win_path: &str) -> Option<(u64, crate::filesystem::DirectoryEntryInfo)> {
+fn begin_find_session(win_path: &str) -> Option<(u64, crate::platform::filesystem::DirectoryEntryInfo)> {
     let (dir, pat) = split_dir_and_pattern(win_path);
     let fs = with_active_runtime(|state| state.module_loader.filesystem().clone())?;
     let pat_bytes = pat.as_bytes();
@@ -1264,7 +1264,7 @@ fn begin_find_session(win_path: &str) -> Option<(u64, crate::filesystem::Directo
     let entries = if !has_wildcard && !pat_bytes.is_empty() {
         // Jalur cepat O(1) tanpa scan direktori: `File.Exists`/`FindFirstFile` nama berkas tunggal.
         let single = fs.stat_entry(win_path).ok()?;
-        let mut one = SmallVec::<[crate::filesystem::DirectoryEntryInfo; 32]>::new();
+        let mut one = SmallVec::<[crate::platform::filesystem::DirectoryEntryInfo; 32]>::new();
         one.push(single);
         one
     } else {
@@ -1293,7 +1293,7 @@ fn begin_find_session(win_path: &str) -> Option<(u64, crate::filesystem::Directo
     Some((handle, first_entry))
 }
 
-fn next_find_entry(handle: u64) -> Option<crate::filesystem::DirectoryEntryInfo> {
+fn next_find_entry(handle: u64) -> Option<crate::platform::filesystem::DirectoryEntryInfo> {
     let id = with_active_runtime(|state| match state.handles.get(Handle(handle)) {
         Some(windows_runtime::core::handle_table::HandleEntry::FindSearch(fid)) => Some(fid.0),
         _ => None,
@@ -1666,7 +1666,7 @@ fn wait_for_nonzero_shm_size(fd: FileDescriptor) -> u64 {
         if cur > 0 {
             return cur;
         }
-        let _ = crate::syscall::sys_poll(&mut [], 1);
+        let _ = crate::platform::syscall::sys_poll(&mut [], 1);
     }
     0
 }
@@ -1778,7 +1778,7 @@ fn create_file_mapping_inner(
             })
             .flatten();
             let fd = match orig_fd {
-                Some(fd) => match crate::syscall::sys_dup(fd) {
+                Some(fd) => match crate::platform::syscall::sys_dup(fd) {
                     Ok(dup_fd) => dup_fd,
                     Err(_) => {
                         set_current_last_error(ERROR_INVALID_HANDLE);
@@ -2247,7 +2247,7 @@ fn log_proc_spawn_trace(inherit: bool, child_pid: Option<u32>, cmd: &str, err_co
     if !crate::win64_api::is_loader_trace_enabled() {
         return;
     }
-    let pid = crate::syscall::sys_getpid();
+    let pid = crate::platform::syscall::sys_getpid();
     let short_cmd = truncate_utf8_boundary(cmd, 256);
     let mut buf = alloc::string::String::with_capacity(short_cmd.len().saturating_add(96));
     let _ = match child_pid {
@@ -2264,7 +2264,7 @@ fn log_proc_spawn_trace(inherit: bool, child_pid: Option<u32>, cmd: &str, err_co
             ),
         ),
     };
-    let _ = crate::syscall::sys_write(crate::syscall::FileDescriptor::STANDARD_ERROR, buf.as_bytes());
+    let _ = crate::platform::syscall::sys_write(crate::platform::syscall::FileDescriptor::STANDARD_ERROR, buf.as_bytes());
 }
 
 pub(crate) extern "win64" fn k32_create_process_w(
@@ -2409,7 +2409,7 @@ extern "win64" fn k32_get_exit_code_process(handle: u64, code_out: *mut u32) -> 
             state.process_manager.get_exit_code(id)
         }
         Some(windows_runtime::core::handle_table::HandleEntry::RemoteProcess(pid)) => {
-            let self_pid = crate::syscall::sys_getpid();
+            let self_pid = crate::platform::syscall::sys_getpid();
             if pid.0 == self_pid
                 || (pid.0 == crate::process_manager::SYNTHETIC_PARENT_PID
                     && state
@@ -2422,11 +2422,11 @@ extern "win64" fn k32_get_exit_code_process(handle: u64, code_out: *mut u32) -> 
             } else if let Ok(raw_pid) = i32::try_from(pid.0)
                 && raw_pid > 0
             {
-                match crate::syscall::sys_kill(raw_pid, 0) {
-                    Ok(()) | Err(crate::syscall::Errno::EPERM) => {
+                match crate::platform::syscall::sys_kill(raw_pid, 0) {
+                    Ok(()) | Err(crate::platform::syscall::Errno::EPERM) => {
                         Some(crate::process_manager::STILL_ACTIVE_EXIT_CODE)
                     }
-                    Err(crate::syscall::Errno::ESRCH) => Some(0),
+                    Err(crate::platform::syscall::Errno::ESRCH) => Some(0),
                     Err(_) => None,
                 }
             } else {
@@ -2450,7 +2450,7 @@ extern "win64" fn k32_get_exit_code_process(handle: u64, code_out: *mut u32) -> 
 }
 
 extern "win64" fn k32_create_toolhelp32_snapshot(_flags: u32, _pid: u32) -> u64 {
-    let pid = crate::syscall::sys_getpid();
+    let pid = crate::platform::syscall::sys_getpid();
     let items = with_active_runtime(|state| {
         state.process_manager.build_process_snapshot(pid, "app.exe")
     })
@@ -2624,7 +2624,7 @@ extern "win64" fn k32_create_mutex_a(sec: u64, initial_owner: i32, _name: *const
         core::ptr::with_exposed_provenance::<u8>(usize::try_from(sec).unwrap_or(0)),
     );
     let owner = if initial_owner != 0 {
-        Some(windows_runtime::core::nt_types::ThreadId(crate::syscall::sys_gettid()))
+        Some(windows_runtime::core::nt_types::ThreadId(crate::platform::syscall::sys_gettid()))
     } else {
         None
     };
@@ -2691,7 +2691,7 @@ extern "win64" fn k32_wait_multiple_ex(
         return u32::MAX;
     };
     let mode = windows_runtime::core::nt_types::WaitMode::from_win32_flag(wait_all);
-    match crate::ntsync_device::LinuxNtSyncDevice::wait_multiple_raw(fd, &ids, mode, timeout_ms) {
+    match crate::platform::ntsync_device::LinuxNtSyncDevice::wait_multiple_raw(fd, &ids, mode, timeout_ms) {
         Ok(windows_runtime::sync::ntsync::NtSyncWaitMultipleOutcome::Signaled(idx)) => idx,
         Ok(windows_runtime::sync::ntsync::NtSyncWaitMultipleOutcome::TimedOut) => 0x0000_0102,
         Err(_) => u32::MAX,
@@ -2812,7 +2812,7 @@ pub(crate) fn system_time_fields_to_filetime(st: [u16; 8]) -> Option<u64> {
 extern "win64" fn k32_get_system_time(out: *mut [u16; 8]) {
     if !out.is_null() {
         const EPOCH_DIFF_100NS: u128 = 116_444_736_000_000_000;
-        let unix_ns = crate::syscall::sys_clock_gettime_realtime_ns().unwrap_or(0);
+        let unix_ns = crate::platform::syscall::sys_clock_gettime_realtime_ns().unwrap_or(0);
         let unix_100ns = u128::try_from(unix_ns.max(0)).unwrap_or(0) / 100;
         let ft = u64::try_from(unix_100ns.saturating_add(EPOCH_DIFF_100NS)).unwrap_or(0);
         let fields = filetime_to_system_time_fields(ft);
@@ -3246,7 +3246,7 @@ extern "win64" fn k32_get_console_cp() -> u32 {
 extern "win64" fn k32_get_process_id(handle: u64) -> u32 {
     if handle == Handle::CURRENT_PROCESS.0 {
         set_current_last_error(0);
-        return crate::syscall::sys_getpid();
+        return crate::platform::syscall::sys_getpid();
     }
     let pid = with_active_runtime(|state| match state.handles.get(Handle(handle)) {
         Some(windows_runtime::core::handle_table::HandleEntry::ChildProcess(id)) => {
@@ -3307,13 +3307,13 @@ pub(crate) extern "win64" fn k32_open_process(_access: u32, inherit: i32, pid: u
 
 extern "win64" fn k32_output_debug_string_a(msg: *const u8) {
     if let Some(bytes) = read_ansi_string(msg) {
-        let _ = crate::syscall::sys_write(FileDescriptor::STANDARD_ERROR, &bytes);
+        let _ = crate::platform::syscall::sys_write(FileDescriptor::STANDARD_ERROR, &bytes);
     }
 }
 
 extern "win64" fn k32_output_debug_string_w(msg: *const u16) {
     if let Some(bytes) = read_wide_string(msg) {
-        let _ = crate::syscall::sys_write(FileDescriptor::STANDARD_ERROR, &bytes);
+        let _ = crate::platform::syscall::sys_write(FileDescriptor::STANDARD_ERROR, &bytes);
     }
 }
 
@@ -3602,7 +3602,7 @@ extern "win64" fn k32_write_console_a(
     let len = usize::try_from(count).unwrap_or(0);
     // SAFETY: `buf` readable sepanjang `len`.
     let slice = unsafe { core::slice::from_raw_parts(buf, len) };
-    let ok = crate::syscall::sys_write(FileDescriptor::STANDARD_OUTPUT, slice).unwrap_or(0);
+    let ok = crate::platform::syscall::sys_write(FileDescriptor::STANDARD_OUTPUT, slice).unwrap_or(0);
     if !written.is_null() {
         // SAFETY: writable 4 byte.
         unsafe { written.write(u32::try_from(ok).unwrap_or(0)) };
@@ -3830,7 +3830,7 @@ extern "win64" fn k32_get_file_information_by_handle_ex(
         trace_named_call("kernel32.dll", "GetFileInformationByHandleEx", 0);
         return 0;
     };
-    let Ok(stat) = crate::syscall::sys_fstat_info(fd) else {
+    let Ok(stat) = crate::platform::syscall::sys_fstat_info(fd) else {
         set_last_error_code(Win32Error::ERROR_INVALID_HANDLE.0);
         trace_named_call("kernel32.dll", "GetFileInformationByHandleEx", 0);
         return 0;
@@ -4312,16 +4312,16 @@ mod tests {
         let _serial = crate::win64_api::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
         let mut state = crate::win64_api::tests::make_test_state_for_sibling();
         let path_nul = b"/tmp/win64_w4b_file_info_ex_test.bin\0";
-        let _ = crate::syscall::sys_unlinkat(FileDescriptor::AT_FDCWD, path_nul, 0);
-        let Ok(fd) = crate::syscall::sys_openat(
+        let _ = crate::platform::syscall::sys_unlinkat(FileDescriptor::AT_FDCWD, path_nul, 0);
+        let Ok(fd) = crate::platform::syscall::sys_openat(
             FileDescriptor::AT_FDCWD,
             path_nul,
-            crate::syscall::O_RDWR | crate::syscall::O_CREAT | crate::syscall::O_CLOEXEC,
+            crate::platform::syscall::O_RDWR | crate::platform::syscall::O_CREAT | crate::platform::syscall::O_CLOEXEC,
             0o600,
         ) else {
             panic!("openat temp file failed");
         };
-        let _ = crate::syscall::sys_write(fd, b"hello-wave4b-data");
+        let _ = crate::platform::syscall::sys_write(fd, b"hello-wave4b-data");
         let Some(file_handle) = state
             .handles
             .insert(windows_runtime::core::handle_table::HandleEntry::File(windows_runtime::core::nt_types::FileDescriptorRaw(fd.as_raw())))
@@ -4332,11 +4332,11 @@ mod tests {
         let Some(page_len) = core::num::NonZeroUsize::new(4096) else {
             panic!("constant page size");
         };
-        let Ok(base) = crate::syscall::sys_mmap(
+        let Ok(base) = crate::platform::syscall::sys_mmap(
             None,
             page_len,
-            crate::syscall::PROT_READ | crate::syscall::PROT_WRITE,
-            crate::syscall::MAP_PRIVATE | crate::syscall::MAP_ANONYMOUS,
+            crate::platform::syscall::PROT_READ | crate::platform::syscall::PROT_WRITE,
+            crate::platform::syscall::MAP_PRIVATE | crate::platform::syscall::MAP_ANONYMOUS,
             None,
             0,
         ) else {
@@ -4415,7 +4415,7 @@ mod tests {
             assert_eq!(get_mod_info(Handle::CURRENT_PROCESS.0, mod_h.0, minfo.as_mut_ptr(), 12), 0);
             assert_eq!(get_mod_info(Handle::CURRENT_PROCESS.0, 0xDEAD, minfo.as_mut_ptr(), 24), 0);
         }
-        let _ = crate::syscall::sys_unlinkat(FileDescriptor::AT_FDCWD, path_nul, 0);
+        let _ = crate::platform::syscall::sys_unlinkat(FileDescriptor::AT_FDCWD, path_nul, 0);
     }
 
     #[test]
@@ -4446,14 +4446,14 @@ mod tests {
         let Some(enum_ex_va) = resolve_kernel32_wave3a_symbol("K32EnumProcessModulesEx") else {
             panic!("missing K32EnumProcessModulesEx");
         };
-        let Ok(ntsync) = crate::ntsync_device::LinuxNtSyncDevice::open() else {
+        let Ok(ntsync) = crate::platform::ntsync_device::LinuxNtSyncDevice::open() else {
             return;
         };
         let common_trap = crate::win64_api::common_trap_stub_address();
-        let Ok(trap_table) = crate::trap_thunk::TrapTable::build(smallvec::SmallVec::new(), common_trap) else {
+        let Ok(trap_table) = crate::platform::trap_thunk::TrapTable::build(smallvec::SmallVec::new(), common_trap) else {
             panic!("trap table failed");
         };
-        let fs = crate::filesystem::HostFilesystem::new(b"/tmp");
+        let fs = crate::platform::filesystem::HostFilesystem::new(b"/tmp");
         let mut loader = crate::module_loader::ModuleLoader::new(fs, common_trap);
         loader.builtins_mut().register(
             "kernel32.dll",
@@ -4666,7 +4666,7 @@ mod tests {
         let lock = crate::sync_primitives::FutexLock::new(state);
         let _guard = crate::win64_api::ActiveRuntimeGuard::install(&lock);
 
-        let pid = crate::syscall::sys_getpid();
+        let pid = crate::platform::syscall::sys_getpid();
         let mut root = SmallVec::<[u8; 128]>::new();
         root.extend_from_slice(b"/tmp/win64_shm_test_");
         let mut digits = [0u8; 12];
@@ -4902,7 +4902,7 @@ mod tests {
         let lock = crate::FutexLock::new(state);
         let _guard = crate::win64_api::ActiveRuntimeGuard::install(&lock);
 
-        let cur_pid = crate::syscall::sys_getpid();
+        let cur_pid = crate::platform::syscall::sys_getpid();
         assert_eq!(k32_get_process_id(Handle::CURRENT_PROCESS.0), cur_pid);
         assert_eq!(k32_get_process_id(0), 0);
 

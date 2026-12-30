@@ -15,8 +15,8 @@ use linux_host::ipc_namespace::{
     bind_unix_socket_in_dir, connect_unix_socket_in_dir, ensure_ipc_subdirs, format_pipe_filename,
     format_shm_filename, set_active_ipc_root,
 };
-use linux_host::ntsync_device::LinuxNtSyncDevice;
-use linux_host::syscall::{
+use linux_host::platform::ntsync_device::LinuxNtSyncDevice;
+use linux_host::platform::syscall::{
     AF_UNIX, CMsgHdrLayout, IoVecLayout, MFD_CLOEXEC, MSG_NOSIGNAL, MsgHdrLayout,
     O_CLOEXEC, O_CREAT, O_DIRECTORY, O_PATH, O_RDWR, PROT_READ, PROT_WRITE, SCM_RIGHTS,
     SOCK_CLOEXEC, SOCK_SEQPACKET, SOCK_STREAM, SOL_SOCKET, sys_accept4, sys_close, sys_dup2,

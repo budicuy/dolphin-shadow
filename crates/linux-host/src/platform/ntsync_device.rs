@@ -10,7 +10,7 @@ use windows_runtime::sync::ntsync::{
 use windows_runtime::INFINITE;
 
 use crate::HostError;
-use crate::syscall::{
+use crate::platform::syscall::{
     Errno, FileDescriptor, O_CLOEXEC, O_NONBLOCK, O_RDWR, sys_close,
     sys_clock_gettime_monotonic_ns, sys_gettid, sys_ioctl, sys_openat,
 };
