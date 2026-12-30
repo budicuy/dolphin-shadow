@@ -6,3 +6,4 @@ pub mod input;
 pub mod net_crypto;
 pub mod process;
 pub mod vulkan;
+pub mod wayland;

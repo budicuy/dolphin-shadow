@@ -26,7 +26,7 @@ use crate::backend::input::hub::{
 #[cfg(test)]
 use windows_runtime::input::window_types::{MOUSE_MOVE_RELATIVE, RIM_TYPEMOUSE};
 
-use crate::wayland_client::{
+use crate::backend::wayland::{
     FractionalScale120, WaylandConnection, WaylandInputEvent, WaylandWindowHandle,
     logical_coord_to_physical,
 };
@@ -363,7 +363,7 @@ enum CursorRecord {
 }
 
 fn system_cursor_table() -> &'static [(u64, u32)] {
-    use crate::wayland_protocol::{
+    use crate::backend::wayland::protocol::{
         WP_CURSOR_SHAPE_ALL_SCROLL, WP_CURSOR_SHAPE_CROSSHAIR, WP_CURSOR_SHAPE_DEFAULT,
         WP_CURSOR_SHAPE_EW_RESIZE, WP_CURSOR_SHAPE_HELP, WP_CURSOR_SHAPE_NESW_RESIZE,
         WP_CURSOR_SHAPE_NOT_ALLOWED, WP_CURSOR_SHAPE_NS_RESIZE, WP_CURSOR_SHAPE_NWSE_RESIZE,
@@ -2473,7 +2473,7 @@ fn sync_active_cursor_to_wayland(state: &mut User32State) {
                 }
                 None => {
                     let shape = system_shape_for_handle(hcur)
-                        .unwrap_or(crate::wayland_protocol::WP_CURSOR_SHAPE_DEFAULT);
+                        .unwrap_or(crate::backend::wayland::protocol::WP_CURSOR_SHAPE_DEFAULT);
                     conn.set_system_cursor_shape(shape);
                 }
             }
@@ -6027,7 +6027,7 @@ mod tests {
 
     #[test]
     fn user32_pointer_motion_and_buttons_scale_logical_coords_and_pack_lparam() {
-        let scale_125 = crate::wayland_client::FractionalScale120::from_raw_or_unity(150);
+        let scale_125 = crate::backend::wayland::FractionalScale120::from_raw_or_unity(150);
         // Tengah layar logis 1536x864 @ 1.25x -> tepat tengah fisik 1920x1080 = (960, 540).
         let mid = map_logical_pointer_to_client(768.0, 432.0, scale_125, 1920, 1080);
         assert_eq!(mid, PointLayout { x: 960, y: 540 });
@@ -7758,7 +7758,7 @@ mod tests {
 
     #[test]
     fn user32_load_cursor_maps_standard_idc_shapes_and_resolves_get_icon_info() {
-        use crate::wayland_protocol::{
+        use crate::backend::wayland::protocol::{
             WP_CURSOR_SHAPE_CROSSHAIR, WP_CURSOR_SHAPE_DEFAULT, WP_CURSOR_SHAPE_POINTER,
             WP_CURSOR_SHAPE_TEXT, WP_CURSOR_SHAPE_WAIT,
         };

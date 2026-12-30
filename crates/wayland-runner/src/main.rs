@@ -11,8 +11,6 @@ mod ole_com_api;
 mod setupapi_hid_api;
 mod user32_api;
 mod user32_wave5b;
-mod wayland_client;
-mod wayland_protocol;
 mod winhttp_api;
 mod xinput_api;
 
@@ -273,7 +271,7 @@ fn run_cli() -> Result<i32, String> {
     };
     match cmd {
         "--wayland-check" if args.len() == 1 => {
-            let mut conn = wayland_client::WaylandConnection::connect()?;
+            let mut conn = backend::wayland::WaylandConnection::connect()?;
             let (w, h) = conn.output_dimensions();
             let mut win = conn.create_window("win64-wayland-check", 64, 64)?;
             conn.resize_window(&mut win, 64, 64);
