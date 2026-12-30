@@ -9,3 +9,5 @@
 *.obj
 /.superpowers/
 /.worktrees/
+/build/
+/dist/
