@@ -1,0 +1,227 @@
+# Copyright (c) budicuy by dolphin developer 2026
+name: CI & Release Build
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+# Untuk saat ini hanya berjalan di branch `main` (tanpa publish GitHub Release).
+# Saat siap merilis publik, tambahkan trigger `push.tags: ['v*']` dan job publish
+# yang bergantung pada `package-release`.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # Incremental compilation harus mati agar sccache dapat melakukan cache hit antar run.
+  CARGO_INCREMENTAL: "0"
+  # sccache bertindak sebagai padanan ccache untuk rustc sekaligus cc/clang di GitHub Actions.
+  RUSTC_WRAPPER: sccache
+  SCCACHE_GHA_ENABLED: "true"
+
+jobs:
+  clippy:
+    name: Clippy (Workspace)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: mozilla-actions/sccache-action@v0.0.11
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: clippy
+          cache-on-failure: true
+
+      - name: Run workspace clippy (-D warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Show sccache stats
+        if: always()
+        run: sccache --show-stats
+
+  test-core:
+    name: Unit Tests (no_std core)
+    runs-on: ubuntu-24.04
+    # linux-host / executable-runner / wayland-runner membutuhkan kernel >= 6.14 (/dev/ntsync)
+    # yang belum tersedia di runner GitHub ubuntu-24.04.
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: mozilla-actions/sccache-action@v0.0.11
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: test-core
+          cache-on-failure: true
+
+      - name: Test portable-executable and windows-runtime
+        run: cargo test -p portable-executable -p windows-runtime
+
+      - name: Show sccache stats
+        if: always()
+        run: sccache --show-stats
+
+  miri:
+    name: Miri (${{ matrix.crate }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        crate:
+          - portable-executable
+          - windows-runtime
+    env:
+      # Miri tidak kompatibel dengan sccache wrapper.
+      RUSTC_WRAPPER: ""
+      SCCACHE_GHA_ENABLED: "false"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri, rust-src
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: miri-${{ matrix.crate }}
+          cache-on-failure: true
+
+      - name: Setup Miri sysroot
+        run: cargo +nightly miri setup
+
+      - name: Run Miri on ${{ matrix.crate }}
+        run: cargo +nightly miri test -p ${{ matrix.crate }}
+
+  fetch-dlls:
+    name: Fetch Graphics DLLs (Cached)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install zstd
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends zstd
+
+      - name: Restore runtime DLLs cache
+        id: dll-cache
+        uses: actions/cache@v4
+        with:
+          path: build/runtime-dlls
+          key: runtime-dlls-linux-x86_64-${{ hashFiles('versions.env') }}
+
+      - name: Fetch and verify DXVK & vkd3d-proton DLLs
+        if: steps.dll-cache.outputs.cache-hit != 'true'
+        run: bash scripts/fetch-graphics-dlls.sh
+
+      - name: Upload staged runtime DLLs artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: runtime-dlls
+          path: build/runtime-dlls
+          if-no-files-found: error
+          retention-days: 7
+
+  build-fixtures:
+    name: Build PE64 Fixtures (steam-shim & dx12-smoke)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Install LLVM/LLD tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends llvm lld
+          command -v llvm-dlltool && command -v lld-link
+
+      - name: Build steam.exe shim
+        run: bash tools/steam-shim/build.sh
+
+      - name: Build dx12_smoke.exe fixture
+        run: bash fixtures/dx12-smoke/build.sh
+
+  package-release:
+    name: Package Tarball (linux-x86_64)
+    runs-on: ubuntu-24.04
+    needs: [fetch-dlls]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - uses: mozilla-actions/sccache-action@v0.0.11
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: package-release
+          cache-on-failure: true
+
+      - name: Install build & packaging tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends llvm lld zstd file
+          command -v llvm-dlltool && command -v lld-link && command -v zstd
+
+      - name: Download staged runtime DLLs
+        uses: actions/download-artifact@v4
+        with:
+          name: runtime-dlls
+          path: build/runtime-dlls
+
+      - name: Build and package tarball (--no-fetch)
+        run: bash scripts/package-release.sh --no-fetch
+
+      - name: Verify tarball checksum, debuginfo policy, and contents
+        run: |
+          set -euo pipefail
+          (cd dist && sha256sum -c *.sha256)
+          file target/release/dolphin-shadow | grep -q "with debug_info"
+          TMP_CHK="$(mktemp -d)"
+          trap 'rm -rf "${TMP_CHK}"' EXIT
+          tar --zstd -xf dist/*.tar.zst -C "${TMP_CHK}"
+          PKG_DIR="$(find "${TMP_CHK}" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
+          test -x "${PKG_DIR}/dolphin-shadow"
+          test -f "${PKG_DIR}/steam.exe"
+          test -f "${PKG_DIR}/THIRD_PARTY_NOTICES.md"
+          test -f "${PKG_DIR}/version"
+          for dll in d3d11.dll dxgi.dll d3d10core.dll d3d9.dll; do
+            test -s "${PKG_DIR}/lib/dxvk/${dll}"
+          done
+          for dll in d3d12.dll d3d12core.dll; do
+            test -s "${PKG_DIR}/lib/vkd3d-proton/${dll}"
+          done
+          "${PKG_DIR}/dolphin-shadow" --help
+
+      - name: Upload release tarball artifact (no GitHub Release published yet)
+        uses: actions/upload-artifact@v4
+        with:
+          name: dolphin-shadow-linux-x86_64
+          path: |
+            dist/*.tar.zst
+            dist/*.sha256
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Show sccache stats
+        if: always()
+        run: sccache --show-stats
