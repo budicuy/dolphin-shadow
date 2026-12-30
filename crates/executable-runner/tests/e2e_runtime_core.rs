@@ -8,15 +8,15 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Once;
 
-static BUILD_M1_FIXTURES: Once = Once::new();
+static BUILD_RUNTIME_FIXTURES: Once = Once::new();
 
-fn m1_fixture_path(name: &str) -> PathBuf {
+fn runtime_fixture_path(name: &str) -> PathBuf {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("..")
         .join("..")
         .join("fixtures")
         .join("windows-m1");
-    BUILD_M1_FIXTURES.call_once(|| {
+    BUILD_RUNTIME_FIXTURES.call_once(|| {
         let script = root.join("build_fixtures.sh");
         let status = match Command::new("bash").arg(&script).status() {
             Ok(st) => st,
@@ -30,7 +30,7 @@ fn m1_fixture_path(name: &str) -> PathBuf {
 
 #[test]
 fn win64_runner_run_module_loader_test_exercises_dlls_forwarders_and_dllmain() {
-    let exe = m1_fixture_path("module_loader_test.exe");
+    let exe = runtime_fixture_path("module_loader_test.exe");
     let output = match Command::new(runner_binary()).arg("run").arg(&exe).output() {
         Ok(out) => out,
         Err(err) => panic!("failed to run module_loader_test.exe: {err}"),
@@ -50,7 +50,7 @@ fn win64_runner_run_module_loader_test_exercises_dlls_forwarders_and_dllmain() {
 
 #[test]
 fn win64_runner_run_crt_fs_tls_test_exercises_tls_fls_fs_time_and_msvcrt() {
-    let exe = m1_fixture_path("crt_fs_tls_test.exe");
+    let exe = runtime_fixture_path("crt_fs_tls_test.exe");
     let prefix = std::env::temp_dir().join(format!("win64_m1_prefix_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&prefix);
     assert!(std::fs::create_dir_all(&prefix).is_ok());
@@ -77,7 +77,7 @@ fn win64_runner_run_crt_fs_tls_test_exercises_tls_fls_fs_time_and_msvcrt() {
 
 #[test]
 fn threads_sync_vm_fixture_succeeds() {
-    let exe = m1_fixture_path("threads_sync_vm_test.exe");
+    let exe = runtime_fixture_path("threads_sync_vm_test.exe");
     let output = match Command::new(runner_binary()).arg("run").arg(&exe).output() {
         Ok(out) => out,
         Err(err) => panic!("failed to run threads_sync_vm_test.exe: {err}"),
@@ -99,7 +99,7 @@ fn threads_sync_vm_fixture_succeeds() {
 
 #[test]
 fn threads_sync_vm_trace_reports_key_symbols() {
-    let exe = m1_fixture_path("threads_sync_vm_test.exe");
+    let exe = runtime_fixture_path("threads_sync_vm_test.exe");
     let output = match Command::new(runner_binary())
         .args(["run", "--trace-symbols"])
         .arg(&exe)
@@ -128,7 +128,7 @@ fn threads_sync_vm_trace_reports_key_symbols() {
 
 #[test]
 fn seh_unwind_fixture_succeeds() {
-    let exe = m1_fixture_path("seh_unwind_test.exe");
+    let exe = runtime_fixture_path("seh_unwind_test.exe");
     let output = match Command::new(runner_binary()).arg("run").arg(&exe).output() {
         Ok(out) => out,
         Err(err) => panic!("failed to run seh_unwind_test.exe: {err}"),
@@ -216,7 +216,7 @@ fn external_windows_pe_smoke_check() {
 
 #[test]
 fn dxvk_prep_fixture_and_trace_module_filter_succeed() {
-    let exe = m1_fixture_path("wave2a_dxvk_prep_test.exe");
+    let exe = runtime_fixture_path("wave2a_dxvk_prep_test.exe");
     let prefix = std::env::temp_dir().join(format!("win64_w2a_prefix_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&prefix);
     assert!(std::fs::create_dir_all(&prefix).is_ok());
