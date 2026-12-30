@@ -535,7 +535,7 @@ pub fn resolve_advapi32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddres
     }
     // Prioritaskan implementasi registry in-memory Wave 3A agar `RegOpenKeyExA`/
     // `RegQueryValueEx*`/`RegCloseKey` melihat kunci yang dibuat via `RegCreateKeyExW`.
-    if let Some(addr) = crate::os_builtins_wave3a::resolve_advapi32_wave3a_symbol(name) {
+    if let Some(addr) = crate::win32::advapi32::resolve_advapi32_ext_symbol(name) {
         return Some(addr);
     }
     let id = SymbolRegistry::dxvk_prep().resolve("advapi32.dll", name)?;
@@ -559,7 +559,7 @@ pub fn resolve_setupapi_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddres
     if let Some(id) = SymbolRegistry::dxvk_prep().resolve("setupapi.dll", name) {
         return handler_address(id);
     }
-    crate::os_builtins_wave3a::resolve_setupapi_wave3a_symbol(name)
+    crate::win32::misc::os_support::resolve_setupapi_wave3a_symbol(name)
 }
 
 /// resolve_version_symbol - Callback `BuiltinModuleRegistry` untuk `version.dll`.
@@ -579,6 +579,6 @@ pub fn resolve_version_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress
     if let Some(id) = SymbolRegistry::dxvk_prep().resolve("version.dll", name) {
         return handler_address(id);
     }
-    crate::os_builtins_wave3a::resolve_version_wave3a_symbol(name)
+    crate::win32::misc::os_support::resolve_version_wave3a_symbol(name)
 }
 

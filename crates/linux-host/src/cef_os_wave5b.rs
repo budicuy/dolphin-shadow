@@ -1214,8 +1214,8 @@ mod tests {
             ("shlwapi.dll", 437),
         ] {
             let va = match dll {
-                "shell32.dll" => crate::os_builtins_wave3a::resolve_shell32_symbol(SymbolLookup::Ordinal(ord)),
-                "shlwapi.dll" => crate::os_builtins_wave3a::resolve_shlwapi_symbol(SymbolLookup::Ordinal(ord)),
+                "shell32.dll" => crate::win32::shell::resolve_shell32_symbol(SymbolLookup::Ordinal(ord)),
+                "shlwapi.dll" => crate::win32::shell::resolve_shlwapi_symbol(SymbolLookup::Ordinal(ord)),
                 _ => None,
             };
             assert!(va.is_some(), "missing ordinal {dll}!#{ord}");

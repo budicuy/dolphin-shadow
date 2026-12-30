@@ -1,6 +1,7 @@
 // Copyright (c) budicuy by dolphin developer 2026
 //! Subsistem kriptografi & verifikasi tanda tangan: `crypt32.dll`, `wintrust.dll`, dan `CryptoProvider`.
 
+pub mod bcrypt;
 mod cert_chain;
 mod cert_store;
 pub mod provider;
@@ -8,6 +9,8 @@ pub mod provider;
 mod tests;
 mod wintrust;
 
+pub use bcrypt::resolve_bcrypt_symbol;
+pub use crate::win32::handles::BUILTIN_BCRYPT_HANDLE;
 pub use cert_chain::resolve_crypt32_symbol;
 pub(crate) use cert_store::crypt32_add_store_to_collection;
 pub use cert_store::{

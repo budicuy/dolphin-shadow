@@ -2296,7 +2296,7 @@ pub(crate) extern "win64" fn k32_create_process_w(
                 0
             }
         };
-        crate::os_wave5a::read_handle_list_from_attr_list(attr_list_ptr)
+        crate::win32::kernel32::ext_a::read_handle_list_from_attr_list(attr_list_ptr)
     } else {
         None
     };
@@ -4142,7 +4142,7 @@ pub fn resolve_kernel32_wave3a_symbol(name: &str) -> Option<VirtualAddress> {
             if let Some(va) = crate::iocp_threadpool_api::resolve_kernel32_wave4c_symbol(name) {
                 return Some(va);
             }
-            if let Some(va) = crate::os_wave5a::resolve_kernel32_wave5a_symbol(name) {
+            if let Some(va) = crate::win32::kernel32::ext_a::resolve_kernel32_wave5a_symbol(name) {
                 return Some(va);
             }
             if let Some(va) = crate::cef_os_wave5b::resolve_kernel32_wave5b_symbol(name) {

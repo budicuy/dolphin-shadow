@@ -11,8 +11,6 @@ pub mod ipc;
 pub mod iocp_threadpool_api;
 pub mod kernel32_wave3a;
 mod kernel32_wave3a_stubs;
-pub mod os_builtins_wave3a;
-pub mod os_wave5a;
 pub mod win64_api;
 
 use portable_executable::PortableExecutableError;

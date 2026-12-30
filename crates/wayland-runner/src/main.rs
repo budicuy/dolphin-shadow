@@ -421,7 +421,7 @@ fn run_cli() -> Result<i32, String> {
                 let _ = fs_init.initialize_thin_prefix();
                 let _ = fs_init.sync_system_fonts();
                 let reg_backing = format!("{pfx_str}/user_registry.bin");
-                linux_host::os_builtins_wave3a::configure_registry_backing_file(
+                linux_host::win32::advapi32::configure_registry_backing_file(
                     reg_backing.as_bytes(),
                 );
                 if std::env::var_os("DXVK_STATE_CACHE_PATH").is_none() {

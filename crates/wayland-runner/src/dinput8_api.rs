@@ -18,7 +18,7 @@ use crate::evdev_hub::global_evdev_hub;
 use crate::user32_api::{set_directinput_mouse_exclusive, snapshot_dinput_mouse_keyboard};
 
 /// Handle sintetis modul builtin `dinput8.dll` (dibagikan dengan `linux-host::os_wave5a`).
-pub const BUILTIN_DINPUT8_HANDLE: ModuleHandle = linux_host::os_wave5a::BUILTIN_DINPUT8_HANDLE;
+pub const BUILTIN_DINPUT8_HANDLE: ModuleHandle = linux_host::win32::misc::BUILTIN_DINPUT8_HANDLE;
 
 const DI_OK: u32 = 0;
 const S_FALSE: u32 = 1;

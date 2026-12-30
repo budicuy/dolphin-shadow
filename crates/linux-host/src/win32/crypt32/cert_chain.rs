@@ -623,7 +623,7 @@ pub fn resolve_crypt32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress
         "CryptQueryObject" => (crypt32_query_object as *const ()).addr(),
         "CryptUnprotectMemory" => (c32_stub_unprot as *const ()).addr(),
         _ => {
-            return crate::os_wave5a::resolve_crypt32_wave5a_symbol(name)
+            return crate::win32::kernel32::ext_a::resolve_crypt32_wave5a_symbol(name)
                 .or_else(|| crate::cef_os_wave5b::resolve_crypt32_wave5b_symbol(name));
         }
     };

@@ -7,5 +7,7 @@ pub mod dwrite;
 pub mod handles;
 pub mod misc;
 pub mod msvcrt;
+pub mod kernel32;
 pub mod ntdll;
+pub mod shell;
 pub mod ws2_32;

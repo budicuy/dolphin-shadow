@@ -350,48 +350,48 @@ pub fn load_and_run_executable_with_options(
         .register("ntdll.dll", BUILTIN_NTDLL_HANDLE, resolve_ntdll_symbol);
     loader.builtins_mut().register(
         "shell32.dll",
-        crate::os_builtins_wave3a::BUILTIN_SHELL32_HANDLE,
-        crate::os_builtins_wave3a::resolve_shell32_symbol,
+        crate::win32::shell::BUILTIN_SHELL32_HANDLE,
+        crate::win32::shell::resolve_shell32_symbol,
     );
     loader.builtins_mut().register(
         "shlwapi.dll",
-        crate::os_builtins_wave3a::BUILTIN_SHLWAPI_HANDLE,
-        crate::os_builtins_wave3a::resolve_shlwapi_symbol,
+        crate::win32::shell::BUILTIN_SHLWAPI_HANDLE,
+        crate::win32::shell::resolve_shlwapi_symbol,
     );
     loader.builtins_mut().register(
         "bcrypt.dll",
-        crate::os_builtins_wave3a::BUILTIN_BCRYPT_HANDLE,
-        crate::os_builtins_wave3a::resolve_bcrypt_symbol,
+        crate::win32::crypt32::BUILTIN_BCRYPT_HANDLE,
+        crate::win32::crypt32::resolve_bcrypt_symbol,
     );
     loader.builtins_mut().register(
         "normaliz.dll",
-        crate::os_builtins_wave3a::BUILTIN_NORMALIZ_HANDLE,
-        crate::os_builtins_wave3a::resolve_normaliz_symbol,
+        crate::win32::misc::os_support::BUILTIN_NORMALIZ_HANDLE,
+        crate::win32::misc::os_support::resolve_normaliz_symbol,
     );
     loader.builtins_mut().register(
         "wldap32.dll",
-        crate::os_builtins_wave3a::BUILTIN_WLDAP32_HANDLE,
-        crate::os_builtins_wave3a::resolve_wldap32_symbol,
+        crate::win32::misc::os_support::BUILTIN_WLDAP32_HANDLE,
+        crate::win32::misc::os_support::resolve_wldap32_symbol,
     );
     loader.builtins_mut().register(
         "dbghelp.dll",
-        crate::os_builtins_wave3a::BUILTIN_DBGHELP_HANDLE,
-        crate::os_builtins_wave3a::resolve_dbghelp_symbol,
+        crate::win32::misc::os_support::BUILTIN_DBGHELP_HANDLE,
+        crate::win32::misc::os_support::resolve_dbghelp_symbol,
     );
     loader.builtins_mut().register(
         "powrprof.dll",
-        crate::os_builtins_wave3a::BUILTIN_POWRPROF_HANDLE,
-        crate::os_builtins_wave3a::resolve_powrprof_symbol,
+        crate::win32::misc::os_support::BUILTIN_POWRPROF_HANDLE,
+        crate::win32::misc::os_support::resolve_powrprof_symbol,
     );
     loader.builtins_mut().register(
         "wlanapi.dll",
-        crate::os_builtins_wave3a::BUILTIN_WLANAPI_HANDLE,
-        crate::os_builtins_wave3a::resolve_wlanapi_symbol,
+        crate::win32::misc::os_support::BUILTIN_WLANAPI_HANDLE,
+        crate::win32::misc::os_support::resolve_wlanapi_symbol,
     );
     loader.builtins_mut().register(
         "iphlpapi.dll",
-        crate::os_builtins_wave3a::BUILTIN_IPHLPAPI_HANDLE,
-        crate::os_builtins_wave3a::resolve_iphlpapi_symbol,
+        crate::win32::misc::os_support::BUILTIN_IPHLPAPI_HANDLE,
+        crate::win32::misc::os_support::resolve_iphlpapi_symbol,
     );
     loader.builtins_mut().register(
         "ws2_32.dll",
@@ -473,33 +473,33 @@ pub fn load_and_run_executable_with_options(
     );
     loader.builtins_mut().register(
         "dinput8.dll",
-        crate::os_wave5a::BUILTIN_DINPUT8_HANDLE,
-        crate::os_wave5a::resolve_dinput8_symbol,
+        crate::win32::misc::BUILTIN_DINPUT8_HANDLE,
+        crate::win32::misc::resolve_dinput8_symbol,
     );
     loader.builtins_mut().register(
         "secur32.dll",
-        crate::os_wave5a::BUILTIN_SECUR32_HANDLE,
-        crate::os_wave5a::resolve_secur32_symbol,
+        crate::win32::misc::BUILTIN_SECUR32_HANDLE,
+        crate::win32::misc::resolve_secur32_symbol,
     );
     loader.builtins_mut().register(
         "security.dll",
-        crate::os_wave5a::BUILTIN_SECURITY_HANDLE,
-        crate::os_wave5a::resolve_secur32_symbol,
+        crate::win32::misc::BUILTIN_SECURITY_HANDLE,
+        crate::win32::misc::resolve_secur32_symbol,
     );
     loader.builtins_mut().register(
         "userenv.dll",
-        crate::os_wave5a::BUILTIN_USERENV_HANDLE,
-        crate::os_wave5a::resolve_userenv_symbol,
+        crate::win32::misc::BUILTIN_USERENV_HANDLE,
+        crate::win32::misc::resolve_userenv_symbol,
     );
     loader.builtins_mut().register(
         "wininet.dll",
-        crate::os_wave5a::BUILTIN_WININET_HANDLE,
-        crate::os_wave5a::resolve_wininet_symbol,
+        crate::win32::misc::BUILTIN_WININET_HANDLE,
+        crate::win32::misc::resolve_wininet_symbol,
     );
     loader.builtins_mut().register(
         "cfgmgr32.dll",
-        crate::os_wave5a::BUILTIN_CFGMGR32_HANDLE,
-        crate::os_wave5a::resolve_cfgmgr32_symbol,
+        crate::win32::misc::BUILTIN_CFGMGR32_HANDLE,
+        crate::win32::misc::resolve_cfgmgr32_symbol,
     );
     loader.builtins_mut().register(
         "comctl32.dll",
