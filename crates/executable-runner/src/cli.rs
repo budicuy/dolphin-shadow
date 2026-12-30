@@ -11,7 +11,7 @@ use smallvec::SmallVec;
 
 /// Pesan penggunaan ringkas CLI `win64-runner`.
 pub const USAGE_TEXT: &str =
-    "Usage:\n  win64-runner inspect <path.exe>\n  win64-runner run [--trace-symbols | --trace-module=<list>] [--trace-loader] [--prefix <dir> | --prefix=<dir>] [--drive=<L>=<path>] [--emulate-parent-process=<name>] [--block-first-net-req] [--stub-wintrust] [--driver-mode=safe|host] [--] <path.exe> [guest-args...]\n";
+    "Usage:\n  win64-runner inspect <path.exe>\n  win64-runner run [--trace-symbols | --trace-module=<list>] [--trace-loader] [--prefix <dir> | --prefix=<dir>] [--drive=<L>=<path>] [--emulate-parent-process=<name>] [--block-first-net-req] [--stub-wintrust] [--compat-builtin-dos-stub] [--driver-mode=safe|host] [--] <path.exe> [guest-args...]\n";
 
 /// Command - Perintah CLI yang sudah tervalidasi.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -35,6 +35,8 @@ pub enum Command<'a> {
         block_first_net_req: bool,
         /// Flag opt-in `STUB_WINTRUST`.
         stub_wintrust: bool,
+        /// Flag eksperimen opt-in `COMPAT_BUILTIN_DOS_STUB`.
+        compat_builtin_dos_stub: bool,
         /// Mode Virtual SCM / perangkat virtual (`safe` atau `host`).
         driver_mode: DriverMode,
         /// Kebijakan pelacakan panggilan API Win64 pada `stderr`.
@@ -72,6 +74,7 @@ pub fn parse_args<'a>(args: &[&'a [u8]]) -> Result<Command<'a>, &'static str> {
             let mut parent_process: Option<&'a [u8]> = None;
             let mut block_first_net_req = false;
             let mut stub_wintrust = false;
+            let mut compat_builtin_dos_stub = false;
             let mut driver_mode = DriverMode::Safe;
             let mut target_path: Option<&'a [u8]> = None;
             let mut guest_args: Vec<&'a [u8]> = Vec::new();
@@ -150,6 +153,9 @@ pub fn parse_args<'a>(args: &[&'a [u8]]) -> Result<Command<'a>, &'static str> {
                 } else if token == b"--stub-wintrust" {
                     stub_wintrust = true;
                     index += 1;
+                } else if token == b"--compat-builtin-dos-stub" {
+                    compat_builtin_dos_stub = true;
+                    index += 1;
                 } else if let Some(mode_bytes) = token.strip_prefix(b"--driver-mode=") {
                     let Ok(mode_str) = core::str::from_utf8(mode_bytes) else {
                         return Err(USAGE_TEXT);
@@ -176,6 +182,7 @@ pub fn parse_args<'a>(args: &[&'a [u8]]) -> Result<Command<'a>, &'static str> {
                 parent_process,
                 block_first_net_req,
                 stub_wintrust,
+                compat_builtin_dos_stub,
                 driver_mode,
                 trace_filter,
                 loader_trace,

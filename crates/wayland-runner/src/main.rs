@@ -18,7 +18,7 @@ use windows_runtime::core::compat_config::{
 use windows_runtime::core::path::{DriveLetter, DriveMap};
 use windows_runtime::symbols::SymbolRegistry;
 
-const USAGE: &str = "usage: win64-wayland-runner <inspect <file> | run [--prefix=<dir>] [--drive=<L>=<path>] [--emulate-parent-process=<name>] [--block-first-net-req] [--stub-wintrust] [--driver-mode=safe|host] [--trace-loader] [--trace-symbols | --trace-module=<csv>] [--] <exe> [guest-args...] | --wayland-check>\n";
+const USAGE: &str = "usage: win64-wayland-runner <inspect <file> | run [--prefix=<dir>] [--drive=<L>=<path>] [--use-steam-shim] [--steam-shim-path=<path>] [--emulate-parent-process=<name>] [--block-first-net-req] [--stub-wintrust] [--compat-builtin-dos-stub] [--driver-mode=safe|host] [--trace-loader] [--trace-symbols | --trace-module=<csv>] [--] <exe> [guest-args...] | --wayland-check>\n";
 
 
 fn run_cli() -> Result<i32, String> {
@@ -68,9 +68,12 @@ fn run_cli() -> Result<i32, String> {
             let parsed = cli::parse_run_args(&args)?;
             let mut prefix_override = parsed.prefix_override;
             let drive_specs = parsed.drive_specs;
+            let mut use_steam_shim = parsed.use_steam_shim;
+            let mut steam_shim_path = parsed.steam_shim_path;
             let mut parent_proc = parsed.parent_proc;
             let mut block_first_net = parsed.block_first_net;
             let mut stub_wintrust = parsed.stub_wintrust;
+            let mut compat_builtin_dos_stub = parsed.compat_builtin_dos_stub;
             let driver_mode = parsed.driver_mode;
             let trace_symbols = parsed.trace_symbols;
             let trace_loader = parsed.trace_loader;
@@ -86,11 +89,19 @@ fn run_cli() -> Result<i32, String> {
                 forwarded_flags.push(format!("--prefix={env_pfx}"));
                 prefix_override = Some(env_pfx);
             }
+            if !use_steam_shim && std::env::var("WIN64_USE_STEAM_SHIM").as_deref() == Ok("1") {
+                use_steam_shim = true;
+            }
+            if steam_shim_path.is_none()
+                && let Ok(env_shim) = std::env::var("WIN64_STEAM_SHIM_PATH")
+                && !env_shim.is_empty()
+            {
+                steam_shim_path = Some(env_shim);
+            }
             if parent_proc.is_none()
                 && let Ok(env_parent) = std::env::var("WIN64_PARENT_PROCESS")
                 && !env_parent.is_empty()
             {
-                forwarded_flags.push(format!("--emulate-parent-process={env_parent}"));
                 parent_proc = Some(env_parent);
             }
             if !block_first_net && std::env::var("BLOCK_FIRST_REQ").as_deref() == Ok("1") {
@@ -99,6 +110,12 @@ fn run_cli() -> Result<i32, String> {
             if !stub_wintrust && std::env::var("STUB_WINTRUST").as_deref() == Ok("1") {
                 stub_wintrust = true;
                 forwarded_flags.push("--stub-wintrust".to_string());
+            }
+            if !compat_builtin_dos_stub
+                && std::env::var("COMPAT_BUILTIN_DOS_STUB").as_deref() == Ok("1")
+            {
+                compat_builtin_dos_stub = true;
+                forwarded_flags.push("--compat-builtin-dos-stub".to_string());
             }
             let driver_mode = if let Some(cli_mode) = driver_mode {
                 cli_mode
@@ -193,7 +210,7 @@ fn run_cli() -> Result<i32, String> {
                 block_first_net_req: block_first_net,
                 stub_wintrust,
                 driver_mode,
-                compat_builtin_dos_stub: false,
+                compat_builtin_dos_stub,
             };
             let env_ipc = std::env::var("WIN64_IPC_ROOT").ok();
             let env_xdg = std::env::var("XDG_RUNTIME_DIR").ok();
@@ -236,22 +253,70 @@ fn run_cli() -> Result<i32, String> {
                         .and_then(|b| String::from_utf8(b.into_vec()).ok())
                 })
                 .unwrap_or_else(|| exe_abs_str.clone());
+            let mut launch_exe_abs = exe_abs_str.clone();
+            let mut launch_bytes_path = path.clone();
             let env_guest_cmdline = std::env::var("WIN64_GUEST_CMDLINE_UTF8")
                 .ok()
                 .filter(|s| !s.is_empty());
-            let guest_cmdline_owned = env_guest_cmdline.or_else(|| {
-                if guest_args.is_empty() {
-                    None
-                } else {
-                    Some(cli::build_quoted_cmdline(&exe_dos_display, &guest_args))
+            let guest_cmdline_owned = if use_steam_shim {
+                if prefix_mode != PrefixMode::ThinPrefix {
+                    return Err("--use-steam-shim requires --prefix=<dir> (ThinPrefix)".to_string());
                 }
-            });
+                let plan = cli::build_steam_shim_launch_plan(
+                    &prefix_dir,
+                    &exe_dos_display,
+                    &guest_args,
+                    block_first_net,
+                );
+                let runner_dir_shim = std::env::current_exe()
+                    .ok()
+                    .and_then(|p| p.parent().map(|d| d.join("steam.exe")));
+                let candidates: Vec<std::path::PathBuf> = [
+                    steam_shim_path.map(std::path::PathBuf::from),
+                    runner_dir_shim,
+                    Some(std::path::PathBuf::from(&plan.shim_prefix_dest)),
+                    Some(std::path::PathBuf::from("tools/steam-shim/build/steam.exe")),
+                ]
+                .into_iter()
+                .flatten()
+                .collect();
+                let Some(src_shim) = candidates.into_iter().find(|p| p.is_file()) else {
+                    return Err("steam.exe shim not found; build tools/steam-shim/build.sh or pass --steam-shim-path".to_string());
+                };
+                let dest_shim = std::path::Path::new(&plan.shim_prefix_dest);
+                if let Some(parent) = dest_shim.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let src_canon = std::fs::canonicalize(&src_shim).unwrap_or_else(|_| src_shim.clone());
+                let dst_canon = std::fs::canonicalize(dest_shim).unwrap_or_else(|_| dest_shim.to_path_buf());
+                if src_canon != dst_canon {
+                    let tmp_shim = dest_shim.with_extension(format!("exe.tmp.{}", std::process::id()));
+                    std::fs::copy(&src_shim, &tmp_shim)
+                        .map_err(|err| format!("failed to copy temp steam.exe shim: {err}"))?;
+                    if let Err(err) = std::fs::rename(&tmp_shim, dest_shim) {
+                        let _ = std::fs::remove_file(&tmp_shim);
+                        return Err(format!("failed to atomically stage steam.exe shim: {err}"));
+                    }
+                }
+                backend::process::spawner::set_one_hop_child_args(plan.one_hop_child_args);
+                launch_exe_abs = plan.shim_prefix_dest.clone();
+                launch_bytes_path = plan.shim_prefix_dest;
+                Some(plan.guest_cmdline)
+            } else {
+                env_guest_cmdline.or_else(|| {
+                    if guest_args.is_empty() {
+                        None
+                    } else {
+                        Some(cli::build_quoted_cmdline(&exe_dos_display, &guest_args))
+                    }
+                })
+            };
 
             backend::process::spawner::set_forwarded_runner_args(forwarded_flags);
 
-            let bytes =
-                std::fs::read(&path).map_err(|err| format!("failed to read {path}: {err}"))?;
-            backend::process::exe_icon::init_from_main_exe(&path, &bytes);
+            let bytes = std::fs::read(&launch_bytes_path)
+                .map_err(|err| format!("failed to read {launch_bytes_path}: {err}"))?;
+            backend::process::exe_icon::init_from_main_exe(&path, &std::fs::read(&path).unwrap_or_else(|_| bytes.clone()));
             let extras = win32::graphics_builtins();
             let inherited_ntsync_fd = std::env::var("WIN64_NTSYNC_DEVICE_FD")
                 .ok()
@@ -262,6 +327,10 @@ fn run_cli() -> Result<i32, String> {
                 .ok()
                 .map(|s| linux_host::ipc::handle_passing::parse_inherited_handles(&s))
                 .unwrap_or_default();
+            let real_parent_pid = std::env::var("WIN64_PARENT_PID")
+                .ok()
+                .and_then(|s| s.parse::<u32>().ok())
+                .filter(|&p| p != 0);
             let options = RunnerOptions {
                 trace_filter,
                 loader_trace,
@@ -274,11 +343,12 @@ fn run_cli() -> Result<i32, String> {
                 extra_builtins: &extras,
                 compat_options,
                 drive_map: drive_map_opt,
-                main_exe_host_path: Some(exe_abs_str.as_bytes()),
+                main_exe_host_path: Some(launch_exe_abs.as_bytes()),
                 guest_command_line: guest_cmdline_owned.as_deref(),
                 ipc_root_dir: Some(ipc_root.as_bytes()),
                 inherited_ntsync_fd,
                 inherited_handles: &inherited_handles,
+                real_parent_pid,
             };
             load_and_run_executable_with_options(&bytes, prefix_dir.as_bytes(), options)
                 .map_err(|err| format!("execution failed: {err:?}"))

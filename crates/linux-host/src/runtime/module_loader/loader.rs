@@ -668,8 +668,20 @@ impl ModuleLoader {
             );
             return Some((old_handle, existing_size));
         }
-        let (new_handle, image_size, _disk_bytes) =
+        let (new_handle, image_size, disk_bytes) =
             crate::win32::pe_export_image::cached_mapped_builtin_for(canonical_name, resolver)?;
+        let cfg = crate::win32::pe_export_image::current_pe_synth_config();
+        let stamp = crate::platform::prefix_materializer::stamp_key_for_pe(
+            canonical_name,
+            &disk_bytes,
+            cfg.compat_builtin_dos_stub,
+        );
+        let _ = crate::platform::prefix_materializer::materialize_builtin_pe_on_disk(
+            &self.filesystem,
+            canonical_name,
+            &disk_bytes,
+            stamp,
+        );
         let mut win_path = SmallVec::<[u8; 128]>::new();
         win_path.extend_from_slice(br"C:\windows\system32\");
         win_path.extend_from_slice(canonical_name.as_bytes());

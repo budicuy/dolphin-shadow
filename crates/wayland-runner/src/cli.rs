@@ -9,15 +9,18 @@ use windows_runtime::core::compat_config::{
 };
 use windows_runtime::core::path::DriveLetter;
 
-const USAGE: &str = "usage: win64-wayland-runner <inspect <file> | run [--prefix=<dir>] [--drive=<L>=<path>] [--emulate-parent-process=<name>] [--block-first-net-req] [--stub-wintrust] [--driver-mode=safe|host] [--trace-loader] [--trace-symbols | --trace-module=<csv>] [--] <exe> [guest-args...] | --wayland-check>\n";
+const USAGE: &str = "usage: win64-wayland-runner <inspect <file> | run [--prefix=<dir>] [--drive=<L>=<path>] [--use-steam-shim] [--steam-shim-path=<path>] [--emulate-parent-process=<name>] [--block-first-net-req] [--stub-wintrust] [--compat-builtin-dos-stub] [--driver-mode=safe|host] [--trace-loader] [--trace-symbols | --trace-module=<csv>] [--] <exe> [guest-args...] | --wayland-check>\n";
 
 
 pub(crate) struct ParsedRunArgs {
     pub(crate) prefix_override: Option<String>,
     pub(crate) drive_specs: Vec<(DriveLetter, String)>,
+    pub(crate) use_steam_shim: bool,
+    pub(crate) steam_shim_path: Option<String>,
     pub(crate) parent_proc: Option<String>,
     pub(crate) block_first_net: bool,
     pub(crate) stub_wintrust: bool,
+    pub(crate) compat_builtin_dos_stub: bool,
     pub(crate) driver_mode: Option<DriverMode>,
     pub(crate) trace_symbols: bool,
     pub(crate) trace_loader: bool,
@@ -30,9 +33,12 @@ pub(crate) struct ParsedRunArgs {
 pub(crate) fn parse_run_args(args: &[String]) -> Result<ParsedRunArgs, String> {
     let mut prefix_override: Option<String> = None;
     let mut drive_specs: Vec<(DriveLetter, String)> = Vec::new();
+    let mut use_steam_shim = false;
+    let mut steam_shim_path: Option<String> = None;
     let mut parent_proc: Option<String> = None;
     let mut block_first_net = false;
     let mut stub_wintrust = false;
+    let mut compat_builtin_dos_stub = false;
     let mut driver_mode: Option<DriverMode> = None;
     let mut trace_symbols = false;
     let mut trace_loader = false;
@@ -77,16 +83,25 @@ pub(crate) fn parse_run_args(args: &[String]) -> Result<ParsedRunArgs, String> {
                 .map_err(|_| "invalid UTF-8 in --drive path".to_string())?;
             drive_specs.push((letter, host_s.to_string()));
             forwarded_flags.push(arg.clone());
+        } else if arg == "--use-steam-shim" {
+            use_steam_shim = true;
+        } else if let Some(shim_p) = arg.strip_prefix("--steam-shim-path=") {
+            if shim_p.is_empty() {
+                return Err(USAGE.to_string());
+            }
+            steam_shim_path = Some(shim_p.to_string());
         } else if let Some(parent) = arg.strip_prefix("--emulate-parent-process=") {
             if parent.is_empty() {
                 return Err(USAGE.to_string());
             }
             parent_proc = Some(parent.to_string());
-            forwarded_flags.push(arg.clone());
         } else if arg == "--block-first-net-req" {
             block_first_net = true;
         } else if arg == "--stub-wintrust" {
             stub_wintrust = true;
+            forwarded_flags.push(arg.clone());
+        } else if arg == "--compat-builtin-dos-stub" {
+            compat_builtin_dos_stub = true;
             forwarded_flags.push(arg.clone());
         } else if let Some(mode_raw) = arg.strip_prefix("--driver-mode=") {
             let parsed = parse_driver_mode(mode_raw)
@@ -106,6 +121,7 @@ pub(crate) fn parse_run_args(args: &[String]) -> Result<ParsedRunArgs, String> {
                 return Err(USAGE.to_string());
             }
             trace_module = Some(csv.to_string());
+            forwarded_flags.push(arg.clone());
         } else if arg.starts_with("--") {
             return Err(USAGE.to_string());
         } else {
@@ -120,9 +136,12 @@ pub(crate) fn parse_run_args(args: &[String]) -> Result<ParsedRunArgs, String> {
     Ok(ParsedRunArgs {
         prefix_override,
         drive_specs,
+        use_steam_shim,
+        steam_shim_path,
         parent_proc,
         block_first_net,
         stub_wintrust,
+        compat_builtin_dos_stub,
         driver_mode,
         trace_symbols,
         trace_loader,
@@ -247,6 +266,43 @@ pub(crate) fn build_quoted_cmdline(exe_display: &str, guest_args: &[String]) -> 
     out
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SteamShimLaunchPlan {
+    pub(crate) shim_prefix_dest: String,
+    pub(crate) guest_cmdline: String,
+    pub(crate) one_hop_child_args: Vec<String>,
+    pub(crate) strip_block_first_env_for_children: bool,
+}
+
+pub(crate) fn build_steam_shim_launch_plan(
+    prefix_dir: &str,
+    game_dos_path: &str,
+    guest_args: &[String],
+    block_first_net: bool,
+) -> SteamShimLaunchPlan {
+    let trimmed = prefix_dir.trim_end_matches('/');
+    let shim_prefix_dest = format!("{trimmed}/drive_c/windows/system32/steam.exe");
+    let mut guest_cmdline = String::new();
+    quote_windows_arg(r"C:\windows\system32\steam.exe", true, &mut guest_cmdline);
+    guest_cmdline.push(' ');
+    quote_windows_arg(game_dos_path, true, &mut guest_cmdline);
+    for a in guest_args {
+        guest_cmdline.push(' ');
+        quote_windows_arg(a, false, &mut guest_cmdline);
+    }
+    let one_hop_child_args = if block_first_net {
+        vec!["--block-first-net-req".to_string()]
+    } else {
+        Vec::new()
+    };
+    SteamShimLaunchPlan {
+        shim_prefix_dest,
+        guest_cmdline,
+        one_hop_child_args,
+        strip_block_first_env_for_children: block_first_net,
+    }
+}
+
 
 #[cfg(test)]
 mod tests {
@@ -360,5 +416,96 @@ mod tests {
         assert_eq!(win_path, r"C:\dxvk_cache");
         assert!(tmp.join("drive_c").join("dxvk_cache").is_dir());
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn cli_parses_compat_builtin_dos_stub_and_forwards_it() {
+        let args = vec![
+            "run".to_string(),
+            "--compat-builtin-dos-stub".to_string(),
+            "--".to_string(),
+            "app.exe".to_string(),
+        ];
+        let parsed = match parse_run_args(&args) {
+            Ok(p) => p,
+            Err(err) => panic!("parse_run_args failed: {err}"),
+        };
+        assert!(parsed.compat_builtin_dos_stub);
+        assert!(parsed.forwarded_flags.iter().any(|f| f == "--compat-builtin-dos-stub"));
+    }
+
+    #[test]
+    fn parse_run_args_use_steam_shim_is_not_forwarded_and_strips_emulate_parent() {
+        let args = vec![
+            "run".to_string(),
+            "--prefix=/tmp/pfx".to_string(),
+            "--use-steam-shim".to_string(),
+            "--emulate-parent-process=steam.exe".to_string(),
+            "--".to_string(),
+            "game.exe".to_string(),
+        ];
+        let parsed = match parse_run_args(&args) {
+            Ok(p) => p,
+            Err(err) => panic!("parse_run_args failed: {err}"),
+        };
+        assert!(parsed.use_steam_shim);
+        assert!(!parsed.forwarded_flags.iter().any(|f| f == "--use-steam-shim"));
+        assert!(!parsed.forwarded_flags.iter().any(|f| f.starts_with("--emulate-parent-process=")));
+    }
+
+    #[test]
+    fn build_steam_shim_launch_plan_computes_dos_cmdline_and_one_hop_block_flag() {
+        let plan = super::build_steam_shim_launch_plan(
+            "/tmp/pfx",
+            r"D:\Game.exe",
+            &["-force-d3d11".to_string()],
+            true,
+        );
+        assert_eq!(plan.shim_prefix_dest, "/tmp/pfx/drive_c/windows/system32/steam.exe");
+        assert_eq!(
+            plan.guest_cmdline,
+            "\"C:\\windows\\system32\\steam.exe\" \"D:\\Game.exe\" -force-d3d11"
+        );
+        assert_eq!(plan.one_hop_child_args, vec!["--block-first-net-req".to_string()]);
+        assert!(plan.strip_block_first_env_for_children);
+    }
+
+    #[test]
+    fn steam_shim_plan_forwards_block_first_net_one_hop_and_strips_emulate_parent() {
+        let args = vec![
+            "run".to_string(),
+            "--prefix=/tmp/pfx".to_string(),
+            "--use-steam-shim".to_string(),
+            "--block-first-net-req".to_string(),
+            "--emulate-parent-process=steam.exe".to_string(),
+            "--stub-wintrust".to_string(),
+            "--".to_string(),
+            "D:\\Game\\game.exe".to_string(),
+            "-force-d3d11".to_string(),
+        ];
+        let parsed = match parse_run_args(&args) {
+            Ok(p) => p,
+            Err(err) => panic!("parse_run_args failed: {err}"),
+        };
+        assert!(parsed.use_steam_shim);
+        assert!(parsed.block_first_net);
+        assert!(!parsed
+            .forwarded_flags
+            .iter()
+            .any(|f| f.starts_with("--emulate-parent-process")));
+        assert!(!parsed
+            .forwarded_flags
+            .iter()
+            .any(|f| f == "--block-first-net-req"));
+        assert!(parsed.forwarded_flags.iter().any(|f| f == "--stub-wintrust"));
+
+        let plan = super::build_steam_shim_launch_plan(
+            "/tmp/pfx",
+            &parsed.exe_path,
+            &parsed.guest_args,
+            parsed.block_first_net,
+        );
+        assert_eq!(plan.one_hop_child_args, vec!["--block-first-net-req".to_string()]);
+        assert!(plan.strip_block_first_env_for_children);
     }
 }

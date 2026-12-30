@@ -98,6 +98,8 @@ pub struct RunnerOptions<'a> {
     pub inherited_ntsync_fd: Option<FileDescriptor>,
     /// Daftar handle yang diwariskan lintas `exec` (`WIN64_INHERITED_HANDLES`).
     pub inherited_handles: &'a [crate::ipc::handle_passing::InheritedHandleSpec],
+    /// PID proses induk OS nyata (`WIN64_PARENT_PID`).
+    pub real_parent_pid: Option<u32>,
 }
 
 impl Default for RunnerOptions<'_> {
@@ -119,6 +121,7 @@ impl Default for RunnerOptions<'_> {
             ipc_root_dir: None,
             inherited_ntsync_fd: None,
             inherited_handles: &[],
+            real_parent_pid: None,
         }
     }
 }
@@ -320,13 +323,11 @@ pub fn load_and_run_executable_with_options(
     crate::win32::pe_export_image::set_compat_builtin_dos_stub(
         options.compat_options.compat_builtin_dos_stub,
     );
+    let _ = crate::platform::prefix_materializer::materialize_thin_prefix_layout(loader.filesystem());
     crate::win32::register_core_builtins(loader.builtins_mut());
     for (core_name, core_resolver) in [
-        (
-            "ntdll.dll",
-            crate::win32::ntdll::resolve_ntdll_symbol
-                as fn(portable_executable::SymbolLookup<'_>) -> Option<portable_executable::VirtualAddress>,
-        ),
+        ("ntdll.dll", crate::win32::ntdll::resolve_ntdll_symbol
+            as fn(portable_executable::SymbolLookup<'_>) -> Option<portable_executable::VirtualAddress>),
         ("kernel32.dll", crate::win32::kernel32::resolve_kernel32_symbol),
         ("kernelbase.dll", crate::win32::kernel32::resolve_kernel32_symbol),
         ("advapi32.dll", crate::win32::advapi32::resolve_advapi32_symbol),
@@ -336,7 +337,7 @@ pub fn load_and_run_executable_with_options(
         ("msvcrt.dll", crate::win32::msvcrt::resolve_msvcrt_symbol),
         ("ucrtbase.dll", crate::win32::msvcrt::resolve_msvcrt_symbol),
     ] {
-        if let Some((export_h, export_sz, _)) =
+        if let Some((export_h, export_sz, disk_bytes)) =
             crate::win32::pe_export_image::cached_mapped_builtin_for(core_name, core_resolver)
         {
             let mut win_path = SmallVec::<[u8; 128]>::new();
@@ -351,6 +352,17 @@ pub fn load_and_run_executable_with_options(
                 0,
                 &win_path,
             );
+            let stamp = crate::platform::prefix_materializer::stamp_key_for_pe(
+                core_name,
+                &disk_bytes,
+                options.compat_options.compat_builtin_dos_stub,
+            );
+            let _ = crate::platform::prefix_materializer::materialize_builtin_pe_on_disk(
+                loader.filesystem(),
+                core_name,
+                &disk_bytes,
+                stamp,
+            );
         }
     }
     crate::win32::ws2_32::set_dns_resolver(options.dns_resolver);
@@ -361,7 +373,7 @@ pub fn load_and_run_executable_with_options(
     crate::win32::crypt32::set_stub_wintrust_enabled(options.compat_options.stub_wintrust);
     set_process_shutdown_in_progress(false);
     for extra in options.extra_builtins {
-        if let Some((export_h, export_sz, _)) =
+        if let Some((export_h, export_sz, disk_bytes)) =
             crate::win32::pe_export_image::cached_mapped_builtin_for(extra.name, extra.resolver)
         {
             let mut win_path = SmallVec::<[u8; 128]>::new();
@@ -375,6 +387,17 @@ pub fn load_and_run_executable_with_options(
                 export_sz,
                 0,
                 &win_path,
+            );
+            let stamp = crate::platform::prefix_materializer::stamp_key_for_pe(
+                extra.name,
+                &disk_bytes,
+                options.compat_options.compat_builtin_dos_stub,
+            );
+            let _ = crate::platform::prefix_materializer::materialize_builtin_pe_on_disk(
+                loader.filesystem(),
+                extra.name,
+                &disk_bytes,
+                stamp,
             );
         } else {
             let handle = crate::win32::handles::pe64_module_handle_for(extra.handle);
@@ -478,7 +501,22 @@ pub fn load_and_run_executable_with_options(
     state.set_main_thread_tls_array_ptr(main_thread_context.static_tls_array_ptr());
     state.set_thread_spawner(options.thread_spawner);
     state.driver_mode = options.compat_options.driver_mode;
+    let mut proc_reg_path = SmallVec::<[u8; 256]>::new();
+    proc_reg_path.extend_from_slice(main_display_str.as_bytes());
+    let _proc_reg_guard = options.ipc_root_dir.map(|ipc_root| {
+        let now_ns = crate::platform::syscall::sys_clock_gettime_realtime_ns().unwrap_or(0);
+        let ft = u64::try_from((now_ns / 100).saturating_add(116_444_736_000_000_000)).unwrap_or(0);
+        let rec = crate::ipc::process_registry::ProcessMetaRecord {
+            pid: crate::platform::syscall::sys_getpid(),
+            ppid: options.real_parent_pid.unwrap_or(0),
+            session_id: 1,
+            creation_time_100ns: ft,
+            windows_image_path: proc_reg_path,
+        };
+        crate::ipc::process_registry::ProcessRegistryGuard::register(ipc_root, &rec)
+    });
     state.process_manager = crate::runtime::process_manager::ProcessManager::new(options.compat_options);
+    state.process_manager.set_real_parent_pid(options.real_parent_pid);
     state.process_manager.set_spawner(options.process_spawner);
     let runtime_lock = FutexLock::new(state);
     let _runtime_guard = ActiveRuntimeGuard::install(&runtime_lock);
@@ -545,15 +583,17 @@ pub fn load_and_run_executable_with_options(
 
     let (main_handle, entry_va, pending_callbacks) = {
         let mut guard = runtime_lock.lock();
-        let loaded = guard.module_loader.load_executable_bytes(
-            pe_bytes,
-            main_display_str,
-            &mut main_thread_context,
-        )?;
-        guard.set_main_module(loaded.0);
-        guard.set_peb_image_base(loaded.0.0);
-        main_thread_context.set_peb_image_base(loaded.0.0);
-        for core_dll in ["ntdll.dll", "kernel32.dll", "kernelbase.dll"] {
+        for core_dll in [
+            "ntdll.dll",
+            "kernel32.dll",
+            "kernelbase.dll",
+            "advapi32.dll",
+            "ws2_32.dll",
+            "wintrust.dll",
+            "crypt32.dll",
+            "msvcrt.dll",
+            "ucrtbase.dll",
+        ] {
             if let Some(entry) = guard.module_loader.builtins().find(core_dll) {
                 let base_w = windows_runtime::core::unicode::utf8_to_utf16le(core_dll);
                 process_peb.append_ldr_module(
@@ -567,6 +607,14 @@ pub fn load_and_run_executable_with_options(
                 );
             }
         }
+        let loaded = guard.module_loader.load_executable_bytes(
+            pe_bytes,
+            main_display_str,
+            &mut main_thread_context,
+        )?;
+        guard.set_main_module(loaded.0);
+        guard.set_peb_image_base(loaded.0.0);
+        main_thread_context.set_peb_image_base(loaded.0.0);
         loaded
     };
     let _ = main_handle;
@@ -584,6 +632,7 @@ pub fn load_and_run_executable_with_options(
     let detach_callbacks = runtime_lock.lock().module_loader.take_detach_callbacks();
     crate::runtime::module_loader::execute_pending_callbacks(&detach_callbacks);
     crate::win32::kernel32::run_current_thread_fls_destructors(&mut main_thread_context);
+    crate::platform::nt_syscall_trap::disable_nt_syscall_trap_for_current_thread();
     main_thread_context.clear_host_context_ptr();
     main_thread_context.reset_gs();
     Ok(i32::from_ne_bytes(exit_code.to_ne_bytes()))

@@ -222,6 +222,7 @@ extern "C" fn runner_main(argc: usize, argv: *const *const u8) -> ! {
             parent_process,
             block_first_net_req,
             stub_wintrust,
+            compat_builtin_dos_stub,
             driver_mode,
             trace_filter,
             loader_trace,
@@ -275,7 +276,7 @@ extern "C" fn runner_main(argc: usize, argv: *const *const u8) -> ! {
                 block_first_net_req,
                 stub_wintrust,
                 driver_mode,
-                compat_builtin_dos_stub: false,
+                compat_builtin_dos_stub,
             };
             let mut rebuilt_cmdline = alloc::string::String::new();
             let guest_cmdline_opt = if !guest_args.is_empty() {

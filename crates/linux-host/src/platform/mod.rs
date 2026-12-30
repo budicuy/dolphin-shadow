@@ -6,6 +6,7 @@ pub mod crash_handler;
 pub mod filesystem;
 pub mod nt_syscall_trap;
 pub mod ntsync_device;
+pub mod prefix_materializer;
 pub mod seh_host;
 pub mod syscall;
 pub mod trap_thunk;

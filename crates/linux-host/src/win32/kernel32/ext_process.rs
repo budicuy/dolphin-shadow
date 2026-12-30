@@ -373,6 +373,99 @@ pub(super) extern "win64" fn k32_process32_next_w(handle: u64, entry: *mut Proce
     1
 }
 
+#[repr(C)]
+pub struct ProcessEntry32ALayout {
+    pub dw_size: u32,
+    pub cnt_usage: u32,
+    pub th32_process_id: u32,
+    pub padding0: u32,
+    pub th32_default_heap_id: u64,
+    pub th32_module_id: u32,
+    pub cnt_threads: u32,
+    pub th32_parent_process_id: u32,
+    pub pc_pri_class_base: i32,
+    pub dw_flags: u32,
+    pub sz_exe_file: [u8; 260],
+}
+
+impl Default for ProcessEntry32ALayout {
+    fn default() -> Self {
+        Self {
+            dw_size: 304,
+            cnt_usage: 0,
+            th32_process_id: 0,
+            padding0: 0,
+            th32_default_heap_id: 0,
+            th32_module_id: 0,
+            cnt_threads: 1,
+            th32_parent_process_id: 0,
+            pc_pri_class_base: 8,
+            dw_flags: 0,
+            sz_exe_file: [0u8; 260],
+        }
+    }
+}
+
+pub(super) extern "win64" fn k32_process32_first(handle: u64, entry: *mut ProcessEntry32ALayout) -> i32 {
+    if entry.is_null() {
+        return 0;
+    }
+    let Some(snap_id) = snap_session_id(handle) else {
+        set_current_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    };
+    let mut guard = SNAP_SESSIONS.lock();
+    let Some(session) = guard.iter_mut().find(|s| s.id == snap_id) else {
+        return 0;
+    };
+    session.cursor = 0;
+    let Some(item) = session.items.first() else {
+        return 0;
+    };
+    session.cursor = 1;
+    let mut out = ProcessEntry32ALayout {
+        th32_process_id: item.pid,
+        th32_parent_process_id: item.parent_pid,
+        ..ProcessEntry32ALayout::default()
+    };
+    let bytes = item.exe_name_str().as_bytes();
+    let copy_len = bytes.len().min(259);
+    out.sz_exe_file[..copy_len].copy_from_slice(&bytes[..copy_len]);
+    // SAFETY: `entry` non-null writable 304 byte.
+    unsafe { entry.write_unaligned(out) };
+    1
+}
+
+pub(super) extern "win64" fn k32_process32_next(handle: u64, entry: *mut ProcessEntry32ALayout) -> i32 {
+    if entry.is_null() {
+        return 0;
+    }
+    let Some(snap_id) = snap_session_id(handle) else {
+        set_current_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    };
+    let mut guard = SNAP_SESSIONS.lock();
+    let Some(session) = guard.iter_mut().find(|s| s.id == snap_id) else {
+        return 0;
+    };
+    let Some(item) = session.items.get(session.cursor) else {
+        set_current_last_error(ERROR_NO_MORE_FILES);
+        return 0;
+    };
+    session.cursor += 1;
+    let mut out = ProcessEntry32ALayout {
+        th32_process_id: item.pid,
+        th32_parent_process_id: item.parent_pid,
+        ..ProcessEntry32ALayout::default()
+    };
+    let bytes = item.exe_name_str().as_bytes();
+    let copy_len = bytes.len().min(259);
+    out.sz_exe_file[..copy_len].copy_from_slice(&bytes[..copy_len]);
+    // SAFETY: `entry` non-null writable 304 byte.
+    unsafe { entry.write_unaligned(out) };
+    1
+}
+
 pub(super) extern "win64" fn k32_module32_first_w(_handle: u64, _entry: *mut ModuleEntry32WLayout) -> i32 {
     0
 }
@@ -530,4 +623,135 @@ pub(super) extern "win64" fn k32_free_library_and_exit_thread(_module: u64, exit
 pub(super) extern "win64" fn k32_get_tick_count() -> u32 {
     let ns = sys_clock_gettime_monotonic_ns().unwrap_or(0);
     u32::try_from((ns / 1_000_000) & 0xFFFF_FFFF).unwrap_or(0)
+}
+
+pub(crate) extern "win64" fn k32_k32_get_module_file_name_ex_w(
+    proc_handle: u64,
+    module: u64,
+    buf: *mut u16,
+    cap: u32,
+) -> u32 {
+    if buf.is_null() || cap == 0 {
+        set_current_last_error(ERROR_INVALID_PARAMETER);
+        trace_named_call("kernel32.dll", "K32GetModuleFileNameExW", 0);
+        return 0;
+    }
+    if module == 0 && proc_handle != 0 && proc_handle != u64::MAX {
+        let mut len = cap;
+        let ok = k32_query_full_process_image_name_w(proc_handle, 0, buf, &mut len);
+        let ret = if ok != 0 { len } else { 0 };
+        trace_named_call("kernel32.dll", "K32GetModuleFileNameExW", u64::from(ret));
+        return ret;
+    }
+    let ret = win64_get_module_file_name_w(module, buf, cap);
+    trace_named_call("kernel32.dll", "K32GetModuleFileNameExW", u64::from(ret));
+    ret
+}
+
+pub(crate) extern "win64" fn k32_k32_get_module_file_name_ex_a(
+    proc_handle: u64,
+    module: u64,
+    buf: *mut u8,
+    cap: u32,
+) -> u32 {
+    if buf.is_null() || cap == 0 {
+        set_current_last_error(ERROR_INVALID_PARAMETER);
+        trace_named_call("kernel32.dll", "K32GetModuleFileNameExA", 0);
+        return 0;
+    }
+    if module == 0 && proc_handle != 0 && proc_handle != u64::MAX {
+        let mut len = cap;
+        let ok = k32_query_full_process_image_name_a(proc_handle, 0, buf, &mut len);
+        let ret = if ok != 0 { len } else { 0 };
+        trace_named_call("kernel32.dll", "K32GetModuleFileNameExA", u64::from(ret));
+        return ret;
+    }
+    let ret = win64_get_module_file_name_a(module, buf, cap);
+    trace_named_call("kernel32.dll", "K32GetModuleFileNameExA", u64::from(ret));
+    ret
+}
+
+pub(crate) extern "win64" fn k32_query_full_process_image_name_w(
+    proc_handle: u64,
+    _flags: u32,
+    buf: *mut u16,
+    size_ptr: *mut u32,
+) -> i32 {
+    if size_ptr.is_null() {
+        return 0;
+    }
+    // SAFETY: `size_ptr` readable/writable 4 byte.
+    let cap = unsafe { size_ptr.read() };
+    let self_pid = crate::platform::syscall::sys_getpid();
+    let remote_pid = if proc_handle == 0 || proc_handle == u64::MAX {
+        None
+    } else {
+        with_active_runtime(|state| match state.handles.get(Handle(proc_handle)) {
+            Some(windows_runtime::core::handle_table::HandleEntry::RemoteProcess(pid))
+                if pid.0 != self_pid =>
+            {
+                Some(pid.0)
+            }
+            Some(windows_runtime::core::handle_table::HandleEntry::ChildProcess(cid)) => {
+                state.process_manager.pid_for(cid).filter(|&p| p != self_pid)
+            }
+            _ => None,
+        })
+        .flatten()
+    };
+    if let Some(rpid) = remote_pid {
+        let ipc_root = crate::ipc::namespace::active_ipc_root();
+        let path_opt = crate::ipc::process_registry::lookup_live_process(&ipc_root, rpid)
+            .or_else(|| {
+                if rpid == 0x20 {
+                    crate::ipc::process_registry::list_live_processes(&ipc_root)
+                        .into_iter()
+                        .find(|rec| rec.ppid == 0)
+                } else {
+                    None
+                }
+            })
+            .and_then(|r| {
+                let s = core::str::from_utf8(&r.windows_image_path).ok()?;
+                Some(windows_runtime::core::unicode::utf8_to_utf16le(s))
+            })
+            .or_else(|| {
+                let mut full = smallvec::SmallVec::<[u8; 256]>::new();
+                with_active_runtime(|state| {
+                    if rpid == crate::runtime::process_manager::SYNTHETIC_PARENT_PID {
+                        let parent = state.process_manager.compat_options().parent_process_str()?;
+                        full.extend_from_slice(br"C:\windows\system32\");
+                        full.extend_from_slice(parent.as_bytes());
+                        Some(())
+                    } else {
+                        None
+                    }
+                })
+                .flatten()?;
+                let s = core::str::from_utf8(&full).ok()?;
+                Some(windows_runtime::core::unicode::utf8_to_utf16le(s))
+            });
+        if let Some(wide) = path_opt {
+            let cap_usize = usize::try_from(cap).unwrap_or(0);
+            if buf.is_null() || cap_usize <= wide.len() {
+                set_current_last_error(ERROR_INSUFFICIENT_BUFFER);
+                // SAFETY: `size_ptr` non-null writable.
+                unsafe { size_ptr.write(u32::try_from(wide.len()).unwrap_or(0)) };
+                return 0;
+            }
+            // SAFETY: `buf` writable minimal `wide.len() + 1` words.
+            unsafe {
+                for (i, &w) in wide.iter().enumerate() {
+                    buf.add(i).write_unaligned(w);
+                }
+                buf.add(wide.len()).write_unaligned(0);
+                size_ptr.write(u32::try_from(wide.len()).unwrap_or(0));
+            }
+            return 1;
+        }
+    }
+    let written = win64_get_module_file_name_w(0, buf, cap);
+    // SAFETY: `size_ptr` telah divalidasi non-null dan writable 4 byte.
+    unsafe { size_ptr.write(written) };
+    i32::from(written > 0)
 }

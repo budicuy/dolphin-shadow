@@ -232,7 +232,7 @@ pub(super) extern "win64" fn k32_lstrcmpi_a(lhs: *const u8, rhs: *const u8) -> i
 }
 
 /// k32_query_full_process_image_name_a - Mengembalikan path citra proses dalam ANSI null-terminated.
-pub(super) extern "win64" fn k32_query_full_process_image_name_a(
+pub(crate) extern "win64" fn k32_query_full_process_image_name_a(
     process: u64,
     flags: u32,
     exe_name: *mut u8,

@@ -1,7 +1,9 @@
 /target
 /fixtures/windows-hello/build/
 /fixtures/windows-m1/build/
+/tools/steam-shim/build/
 *.exe
+*.pdb
 *.dll
 *.lib
 *.obj

@@ -333,36 +333,11 @@ impl HostFilesystem {
         host_path_to_windows_path(host_path, &self.drive_map)
     }
 
-    /// initialize_thin_prefix - Membuat struktur folder `drive_c/` dan `dxvk_cache/` hanya pada `ThinPrefix`.
+    /// initialize_thin_prefix - Membuat struktur folder `drive_c/` standar hanya pada `ThinPrefix`.
     ///
     /// Pada `PrefixMode::FlatLegacy`, fungsi ini langsung mengembalikan `Ok(())` tanpa menyentuh disk.
     pub fn initialize_thin_prefix(&self) -> Result<(), HostError> {
-        if self.prefix_mode != PrefixMode::ThinPrefix {
-            return Ok(());
-        }
-        let rel_dirs = [
-            b"drive_c".as_slice(),
-            b"drive_c/windows".as_slice(),
-            b"drive_c/windows/system32".as_slice(),
-            b"drive_c/windows/Fonts".as_slice(),
-            b"drive_c/users".as_slice(),
-            b"drive_c/users/player".as_slice(),
-            b"drive_c/users/player/AppData".as_slice(),
-            b"drive_c/users/player/AppData/Local".as_slice(),
-            b"drive_c/users/player/AppData/LocalLow".as_slice(),
-            b"drive_c/users/player/AppData/Roaming".as_slice(),
-            b"dxvk_cache".as_slice(),
-        ];
-        for rel in rel_dirs {
-            let mut full = self.prefix_root.clone();
-            push_segment(&mut full, rel);
-            let nul = push_nul(&full);
-            match sys_mkdirat(FileDescriptor::AT_FDCWD, &nul, 0o755) {
-                Ok(()) | Err(Errno::EEXIST) => {}
-                Err(err) => return Err(HostError::SyscallFailed(err)),
-            }
-        }
-        Ok(())
+        crate::platform::prefix_materializer::materialize_thin_prefix_layout(self)
     }
 
     /// sync_system_fonts - Menyinkronkan symlink font `.ttf`/`.otf`/`.ttc` dari folder font sistem Linux.
@@ -393,6 +368,9 @@ impl HostFilesystem {
             src_buf.extend_from_slice(src.strip_suffix(&[0]).unwrap_or(src));
             count = count.saturating_add(sync_fonts_dir_bounded(&src_buf, &fonts_dest, 0));
         }
+        count = count.saturating_add(
+            crate::platform::prefix_materializer::sync_windows_ui_font_aliases(self),
+        );
         count
     }
 

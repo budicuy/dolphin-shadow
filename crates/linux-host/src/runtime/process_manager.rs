@@ -560,7 +560,25 @@ impl ProcessManager {
         current_exe_name: &str,
     ) -> SmallVec<[ProcessSnapshotItem; 4]> {
         let mut items = SmallVec::new();
-        let saw_self = false;
+        let ipc_root = crate::ipc::namespace::active_ipc_root();
+        let live = if !ipc_root.is_empty() {
+            crate::ipc::process_registry::list_live_processes(&ipc_root)
+        } else {
+            alloc::vec::Vec::new()
+        };
+        let mut saw_self = false;
+        for rec in &live {
+            if rec.pid == current_pid {
+                saw_self = true;
+            }
+            let mut name_buf = SmallVec::<[u8; 64]>::new();
+            name_buf.extend_from_slice(rec.exe_basename_str().as_bytes());
+            items.push(ProcessSnapshotItem {
+                pid: rec.pid,
+                parent_pid: rec.ppid,
+                exe_name: name_buf,
+            });
+        }
         if !saw_self {
             let parent_pid = if let Some(ppid) = self.real_parent_pid
                 && ppid != 0

@@ -37,11 +37,19 @@ pub struct PosixProcessSpawner;
 pub static POSIX_PROCESS_SPAWNER: PosixProcessSpawner = PosixProcessSpawner;
 
 static FORWARDED_CHILD_ARGS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static ONE_HOP_CHILD_ARGS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static ACTIVE_IPC_ROOT: Mutex<String> = Mutex::new(String::new());
 
 /// set_forwarded_runner_args - Menyimpan flag runner (`--prefix`, `--drive`, opt-in) untuk child `.exe`.
 pub fn set_forwarded_runner_args(args: Vec<String>) {
     if let Ok(mut guard) = FORWARDED_CHILD_ARGS.lock() {
+        *guard = args;
+    }
+}
+
+/// set_one_hop_child_args - Menyimpan flag satu-lompatan (mis. `--block-first-net-req` dari shim ke game).
+pub fn set_one_hop_child_args(args: Vec<String>) {
+    if let Ok(mut guard) = ONE_HOP_CHILD_ARGS.lock() {
         *guard = args;
     }
 }
@@ -83,6 +91,11 @@ pub(crate) fn build_pe_child_launch_spec(
     if let Ok(guard) = FORWARDED_CHILD_ARGS.lock() {
         for flag in guard.iter() {
             args.push(flag.clone());
+        }
+    }
+    if let Ok(mut guard) = ONE_HOP_CHILD_ARGS.lock() {
+        for flag in guard.drain(..) {
+            args.push(flag);
         }
     }
     args.push("--".to_string());
@@ -206,6 +219,9 @@ impl ProcessSpawner for PosixProcessSpawner {
                 cmd.arg(arg);
             }
             cmd.env("WIN64_GUEST_CMDLINE_UTF8", &spec.guest_cmdline_utf8);
+            cmd.env("WIN64_PARENT_PID", std::process::id().to_string());
+            cmd.env_remove("BLOCK_FIRST_REQ");
+            cmd.env_remove("WIN64_USE_STEAM_SHIM");
             if let Some(ipc_root) = &spec.ipc_root {
                 cmd.env("WIN64_IPC_ROOT", ipc_root);
             }

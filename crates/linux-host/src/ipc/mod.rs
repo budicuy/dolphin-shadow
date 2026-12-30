@@ -4,3 +4,4 @@
 pub mod handle_passing;
 pub mod named_pipe;
 pub mod namespace;
+pub mod process_registry;

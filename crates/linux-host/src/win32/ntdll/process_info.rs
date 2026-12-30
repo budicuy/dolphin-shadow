@@ -57,7 +57,10 @@ fn resolve_target_pid_and_parent(process_handle: u64) -> Option<(u32, u32)> {
         }
     })
     .flatten()?;
-    Some((remote, 0))
+    let ipc_root = crate::ipc::namespace::active_ipc_root();
+    let rppid = crate::ipc::process_registry::lookup_live_process(&ipc_root, remote)
+        .map_or(0, |r| r.ppid);
+    Some((remote, rppid))
 }
 
 fn write_unicode_image_name(
@@ -79,7 +82,21 @@ fn write_unicode_image_name(
             unsafe { write_ret_len(ret_len, 0) };
             return STATUS_INVALID_HANDLE;
         };
-        if rpid == crate::runtime::process_manager::SYNTHETIC_PARENT_PID {
+        let ipc_root = crate::ipc::namespace::active_ipc_root();
+        if let Some(rec) = crate::ipc::process_registry::lookup_live_process(&ipc_root, rpid)
+            .or_else(|| {
+                if rpid == 0x20 {
+                    crate::ipc::process_registry::list_live_processes(&ipc_root)
+                        .into_iter()
+                        .find(|r| r.ppid == 0)
+                } else {
+                    None
+                }
+            })
+            && let Ok(path_s) = core::str::from_utf8(&rec.windows_image_path)
+        {
+            words.extend_from_slice(&utf8_to_utf16le(path_s));
+        } else if rpid == crate::runtime::process_manager::SYNTHETIC_PARENT_PID {
             let mut full = SmallVec::<[u8; 256]>::new();
             let got = crate::win32::kernel32::with_active_runtime(|state| {
                 let parent = state.process_manager.compat_options().parent_process_str()?;

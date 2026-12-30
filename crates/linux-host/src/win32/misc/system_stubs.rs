@@ -111,12 +111,66 @@ pub(crate) extern "win64" fn psapi_get_process_memory_info(
     1
 }
 
-/// resolve_psapi_symbol - Resolver modul builtin `psapi.dll` (1 simbol).
+extern "win64" fn psapi_get_process_image_file_name_w(
+    proc_handle: u64,
+    buf: *mut u16,
+    cap: u32,
+) -> u32 {
+    let mut len = cap;
+    let ok = crate::win32::kernel32::k32_query_full_process_image_name_w(
+        proc_handle,
+        0,
+        buf,
+        &mut len,
+    );
+    let ret = if ok != 0 { len } else { 0 };
+    trace_named_call("psapi.dll", "GetProcessImageFileNameW", u64::from(ret));
+    ret
+}
+
+extern "win64" fn psapi_get_process_image_file_name_a(
+    proc_handle: u64,
+    buf: *mut u8,
+    cap: u32,
+) -> u32 {
+    let mut len = cap;
+    let ok = crate::win32::kernel32::k32_query_full_process_image_name_a(
+        proc_handle,
+        0,
+        buf,
+        &mut len,
+    );
+    let ret = if ok != 0 { len } else { 0 };
+    trace_named_call("psapi.dll", "GetProcessImageFileNameA", u64::from(ret));
+    ret
+}
+
+/// resolve_psapi_symbol - Resolver modul builtin `psapi.dll` (forwarding standar ke `kernel32!K32*`).
 pub fn resolve_psapi_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> {
-    let SymbolLookup::Name("GetProcessMemoryInfo") = lookup else {
+    let SymbolLookup::Name(name) = lookup else {
         return None;
     };
-    let addr = (psapi_get_process_memory_info as *const ()).addr();
+    let addr = match name {
+        "GetProcessMemoryInfo" => (psapi_get_process_memory_info as *const ()).addr(),
+        "GetModuleFileNameExA" => {
+            (crate::win32::kernel32::k32_k32_get_module_file_name_ex_a as *const ()).addr()
+        }
+        "GetModuleFileNameExW" => {
+            (crate::win32::kernel32::k32_k32_get_module_file_name_ex_w as *const ()).addr()
+        }
+        "GetProcessImageFileNameA" => (psapi_get_process_image_file_name_a as *const ()).addr(),
+        "GetProcessImageFileNameW" => (psapi_get_process_image_file_name_w as *const ()).addr(),
+        "EnumProcessModules" => {
+            (crate::win32::kernel32::stubs::k32_enum_process_modules as *const ()).addr()
+        }
+        "EnumProcessModulesEx" => {
+            (crate::win32::kernel32::stubs::k32_enum_process_modules_ex as *const ()).addr()
+        }
+        "GetModuleInformation" => {
+            (crate::win32::kernel32::k32_get_module_information as *const ()).addr()
+        }
+        _ => return None,
+    };
     Some(VirtualAddress::new(u64::try_from(addr).ok()?))
 }
 

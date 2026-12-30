@@ -39,10 +39,12 @@ pub(crate) extern "win64" fn k32_open_process(_access: u32, inherit: i32, pid: u
     match inserted {
         Some(h) => {
             set_current_last_error(0);
+            trace_named_call("kernel32.dll", "OpenProcess", h);
             h
         }
         None => {
             set_current_last_error(ERROR_INVALID_PARAMETER);
+            trace_named_call("kernel32.dll", "OpenProcess", 0);
             0
         }
     }
@@ -70,41 +72,6 @@ pub(super) extern "win64" fn k32_get_process_affinity_mask(_proc: u64, proc_mask
         unsafe { sys_mask.write(0x00FF) };
     }
     1
-}
-
-pub(super) extern "win64" fn k32_k32_get_module_file_name_ex_w(
-    _proc: u64,
-    module: u64,
-    buf: *mut u16,
-    cap: u32,
-) -> u32 {
-    win64_get_module_file_name_w(module, buf, cap)
-}
-
-pub(super) extern "win64" fn k32_k32_get_module_file_name_ex_a(
-    _proc: u64,
-    module: u64,
-    buf: *mut u8,
-    cap: u32,
-) -> u32 {
-    win64_get_module_file_name_a(module, buf, cap)
-}
-
-pub(super) extern "win64" fn k32_query_full_process_image_name_w(
-    _proc: u64,
-    _flags: u32,
-    buf: *mut u16,
-    size_ptr: *mut u32,
-) -> i32 {
-    if size_ptr.is_null() {
-        return 0;
-    }
-    // SAFETY: `size_ptr` readable/writable 4 byte.
-    let cap = unsafe { size_ptr.read() };
-    let written = win64_get_module_file_name_w(0, buf, cap);
-    // SAFETY: `size_ptr` telah divalidasi non-null dan writable 4 byte.
-    unsafe { size_ptr.write(written) };
-    i32::from(written > 0)
 }
 
 pub(super) extern "win64" fn k32_get_large_page_minimum() -> u64 {
@@ -691,7 +658,7 @@ pub(super) extern "win64" fn k32_get_locale_info_ex(
     needed
 }
 
-pub(super) extern "win64" fn k32_get_module_information(
+pub(crate) extern "win64" fn k32_get_module_information(
     _process: u64,
     module: u64,
     modinfo: *mut u8,
@@ -727,6 +694,11 @@ pub(super) extern "win64" fn k32_get_module_information(
 }
 
 /// resolve_kernel32_ext_symbol - Meresolusi 247 simbol tambahan `kernel32.dll` Wave 3A.
+pub(crate) extern "win64" fn k32_set_process_affinity_mask(_process: u64, _mask: u64) -> i32 {
+    trace_named_call("kernel32.dll", "SetProcessAffinityMask", 1);
+    1
+}
+
 pub fn resolve_kernel32_ext_symbol(name: &str) -> Option<VirtualAddress> {
     let addr = match name {
         "InitializeSListHead" => (k32_initialize_slist_head as *const ()).addr(),
@@ -802,6 +774,8 @@ pub fn resolve_kernel32_ext_symbol(name: &str) -> Option<VirtualAddress> {
         "CreateToolhelp32Snapshot" => (k32_create_toolhelp32_snapshot as *const ()).addr(),
         "Process32FirstW" => (k32_process32_first_w as *const ()).addr(),
         "Process32NextW" => (k32_process32_next_w as *const ()).addr(),
+        "Process32First" => (k32_process32_first as *const ()).addr(),
+        "Process32Next" => (k32_process32_next as *const ()).addr(),
         "Module32FirstW" => (k32_module32_first_w as *const ()).addr(),
         "Thread32First" => (k32_thread32_first as *const ()).addr(),
         "CreateEventExW" => (k32_create_event_ex_w as *const ()).addr(),
@@ -849,6 +823,7 @@ pub fn resolve_kernel32_ext_symbol(name: &str) -> Option<VirtualAddress> {
         "OutputDebugStringA" => (k32_output_debug_string_a as *const ()).addr(),
         "OutputDebugStringW" => (k32_output_debug_string_w as *const ()).addr(),
         "GetProcessAffinityMask" => (k32_get_process_affinity_mask as *const ()).addr(),
+        "SetProcessAffinityMask" => (k32_set_process_affinity_mask as *const ()).addr(),
         "K32GetModuleFileNameExW" => (k32_k32_get_module_file_name_ex_w as *const ()).addr(),
         "K32GetModuleFileNameExA" => (k32_k32_get_module_file_name_ex_a as *const ()).addr(),
         "QueryFullProcessImageNameW" => (k32_query_full_process_image_name_w as *const ()).addr(),
