@@ -182,10 +182,10 @@ pub(crate) extern "win64" fn ntdll_nt_read_file(
         return STATUS_INVALID_HANDLE;
     };
     let len = usize::try_from(length).unwrap_or(0);
-    // SAFETY: Pemanggil menjamin `buffer` writable sepanjang `len` byte.
     let slice = if len == 0 {
         &mut []
     } else {
+        // SAFETY: Pemanggil menjamin `buffer` writable sepanjang `len` byte.
         unsafe { core::slice::from_raw_parts_mut(buffer, len) }
     };
     let res = if !byte_offset.is_null() {
@@ -243,10 +243,10 @@ pub(crate) extern "win64" fn ntdll_nt_write_file(
         return STATUS_INVALID_HANDLE;
     };
     let len = usize::try_from(length).unwrap_or(0);
-    // SAFETY: Pemanggil menjamin `buffer` readable sepanjang `len` byte.
     let slice = if len == 0 {
         &[]
     } else {
+        // SAFETY: Pemanggil menjamin `buffer` readable sepanjang `len` byte.
         unsafe { core::slice::from_raw_parts(buffer, len) }
     };
     let res = if !byte_offset.is_null() {

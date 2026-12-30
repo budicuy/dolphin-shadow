@@ -384,26 +384,28 @@ fn write_greg(ucontext: *mut u8, index: usize, value: u64) {
 }
 
 fn build_x64_context_from_ucontext(ucontext: *const u8) -> windows_runtime::core::unwind::X64Context {
-    let mut ctx = windows_runtime::core::unwind::X64Context::default();
-    ctx.context_flags = windows_runtime::core::unwind::CONTEXT_FULL;
-    ctx.rax = read_greg(ucontext, REG_RAX);
-    ctx.rcx = read_greg(ucontext, REG_RCX);
-    ctx.rdx = read_greg(ucontext, REG_RDX);
-    ctx.rbx = read_greg(ucontext, REG_RBX);
-    ctx.rsp = read_greg(ucontext, REG_RSP);
-    ctx.rbp = read_greg(ucontext, REG_RBP);
-    ctx.rsi = read_greg(ucontext, REG_RSI);
-    ctx.rdi = read_greg(ucontext, REG_RDI);
-    ctx.r8 = read_greg(ucontext, REG_R8);
-    ctx.r9 = read_greg(ucontext, REG_R9);
-    ctx.r10 = read_greg(ucontext, REG_R10);
-    ctx.r11 = read_greg(ucontext, REG_R11);
-    ctx.r12 = read_greg(ucontext, REG_R12);
-    ctx.r13 = read_greg(ucontext, REG_R13);
-    ctx.r14 = read_greg(ucontext, REG_R14);
-    ctx.r15 = read_greg(ucontext, REG_R15);
-    ctx.rip = read_greg(ucontext, REG_RIP);
-    ctx.eflags = u32::try_from(read_greg(ucontext, REG_EFL) & 0xFFFF_FFFF).unwrap_or(0);
+    let mut ctx = windows_runtime::core::unwind::X64Context {
+        context_flags: windows_runtime::core::unwind::CONTEXT_FULL,
+        rax: read_greg(ucontext, REG_RAX),
+        rcx: read_greg(ucontext, REG_RCX),
+        rdx: read_greg(ucontext, REG_RDX),
+        rbx: read_greg(ucontext, REG_RBX),
+        rsp: read_greg(ucontext, REG_RSP),
+        rbp: read_greg(ucontext, REG_RBP),
+        rsi: read_greg(ucontext, REG_RSI),
+        rdi: read_greg(ucontext, REG_RDI),
+        r8: read_greg(ucontext, REG_R8),
+        r9: read_greg(ucontext, REG_R9),
+        r10: read_greg(ucontext, REG_R10),
+        r11: read_greg(ucontext, REG_R11),
+        r12: read_greg(ucontext, REG_R12),
+        r13: read_greg(ucontext, REG_R13),
+        r14: read_greg(ucontext, REG_R14),
+        r15: read_greg(ucontext, REG_R15),
+        rip: read_greg(ucontext, REG_RIP),
+        eflags: u32::try_from(read_greg(ucontext, REG_EFL) & 0xFFFF_FFFF).unwrap_or(0),
+        ..windows_runtime::core::unwind::X64Context::default()
+    };
     if !ucontext.is_null() {
         // SAFETY: `uc_mcontext.fpregs` berada di offset 224 pada Linux x86-64.
         let fp_ptr = unsafe {

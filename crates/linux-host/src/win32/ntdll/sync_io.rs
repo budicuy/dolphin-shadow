@@ -10,12 +10,12 @@ pub(crate) extern "win64" fn ntdll_rtl_set_last_win32_error(err: u32) {
 
 /// ntdll_wine_get_version - Mengembalikan string versi ABI kompatibilitas.
 pub(crate) extern "win64" fn ntdll_wine_get_version() -> *const u8 {
-    b"11.0\0".as_ptr()
+    c"11.0".as_ptr().cast::<u8>()
 }
 
 /// ntdll_wine_get_build_id - Mengembalikan pengenal build kompatibilitas.
 pub(crate) extern "win64" fn ntdll_wine_get_build_id() -> *const u8 {
-    b"wine-11.0\0".as_ptr()
+    c"wine-11.0".as_ptr().cast::<u8>()
 }
 
 /// ntdll_wine_get_host_version - Mengisi pointer nama dan rilis kernel OS host.
@@ -25,11 +25,11 @@ pub(crate) extern "win64" fn ntdll_wine_get_host_version(
 ) {
     if !sysname.is_null() {
         // SAFETY: Pemanggil Win64 menjamin `sysname` writable 8 byte bila non-null.
-        unsafe { sysname.write_unaligned(b"Linux\0".as_ptr()) };
+        unsafe { sysname.write_unaligned(c"Linux".as_ptr().cast::<u8>()) };
     }
     if !release.is_null() {
         // SAFETY: Pemanggil Win64 menjamin `release` writable 8 byte bila non-null.
-        unsafe { release.write_unaligned(b"6.12.0\0".as_ptr()) };
+        unsafe { release.write_unaligned(c"6.12.0".as_ptr().cast::<u8>()) };
     }
 }
 
