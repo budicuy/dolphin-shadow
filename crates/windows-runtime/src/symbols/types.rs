@@ -547,6 +547,10 @@ pub enum SymbolId {
     BrowserGui(u16),
     /// Simbol ordinal domain browser dan GUI (berindeks ke `BROWSER_GUI_ORDINALS`).
     BrowserGuiOrdinal(u16),
+    /// Simbol bernama domain kompatibilitas sistem dan telemetri (`SYSTEM_COMPAT_EXTRA_SYMBOLS`).
+    SystemCompat(u16),
+    /// Simbol ordinal domain kompatibilitas sistem (`SYSTEM_COMPAT_ORDINALS`).
+    SystemCompatOrdinal(u16),
 }
 
 

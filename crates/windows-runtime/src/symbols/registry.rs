@@ -342,9 +342,61 @@ const fn build_full_ordinals() -> [OrdinalSymbolEntry; FULL_TOTAL_ORDINALS] {
 pub static FULL_SYMBOLS: [SymbolEntry; FULL_TOTAL_NAMED] =
     build_full_symbols();
 
-/// FULL_ALL_ORDINALS - Daftar statis seluruh 110 entri ordinal M0–M5 Wave 5B.
+/// FULL_ALL_ORDINALS - Daftar statis seluruh 110 entri ordinal lapisan sebelumnya.
 pub static FULL_ALL_ORDINALS: [OrdinalSymbolEntry; FULL_TOTAL_ORDINALS] =
     build_full_ordinals();
+
+const SYSTEM_COMPAT_TOTAL_NAMED: usize =
+    FULL_TOTAL_NAMED + super::catalog_system_compat::SYSTEM_COMPAT_EXTRA_COUNT;
+const SYSTEM_COMPAT_TOTAL_ORDINALS: usize =
+    FULL_TOTAL_ORDINALS + super::catalog_system_compat::SYSTEM_COMPAT_ORDINAL_COUNT;
+
+const fn build_system_compat_symbols() -> [SymbolEntry; SYSTEM_COMPAT_TOTAL_NAMED] {
+    let mut out = [SymbolEntry {
+        id: SymbolId::GetStdHandle,
+        library: "kernel32.dll",
+        name: "GetStdHandle",
+    }; SYSTEM_COMPAT_TOTAL_NAMED];
+    let mut i = 0usize;
+    while i < FULL_TOTAL_NAMED {
+        out[i] = FULL_SYMBOLS[i];
+        i += 1;
+    }
+    let mut j = 0usize;
+    while j < super::catalog_system_compat::SYSTEM_COMPAT_EXTRA_SYMBOLS.len() {
+        out[FULL_TOTAL_NAMED + j] = super::catalog_system_compat::SYSTEM_COMPAT_EXTRA_SYMBOLS[j];
+        j += 1;
+    }
+    out
+}
+
+const fn build_system_compat_ordinals() -> [OrdinalSymbolEntry; SYSTEM_COMPAT_TOTAL_ORDINALS] {
+    let mut out = [OrdinalSymbolEntry {
+        id: SymbolId::OsCoreOrdinal(0),
+        library: "wldap32.dll",
+        ordinal: 0,
+        canonical_name: "",
+    }; SYSTEM_COMPAT_TOTAL_ORDINALS];
+    let mut i = 0usize;
+    while i < FULL_TOTAL_ORDINALS {
+        out[i] = FULL_ALL_ORDINALS[i];
+        i += 1;
+    }
+    let mut j = 0usize;
+    while j < super::catalog_system_compat::SYSTEM_COMPAT_ORDINALS.len() {
+        out[FULL_TOTAL_ORDINALS + j] = super::catalog_system_compat::SYSTEM_COMPAT_ORDINALS[j];
+        j += 1;
+    }
+    out
+}
+
+/// SYSTEM_COMPAT_SYMBOLS - Daftar statis seluruh 1.730 simbol bernama termasuk domain kompatibilitas sistem.
+pub static SYSTEM_COMPAT_SYMBOLS: [SymbolEntry; SYSTEM_COMPAT_TOTAL_NAMED] =
+    build_system_compat_symbols();
+
+/// SYSTEM_COMPAT_ALL_ORDINALS - Daftar statis seluruh 112 entri ordinal termasuk domain kompatibilitas sistem.
+pub static SYSTEM_COMPAT_ALL_ORDINALS: [OrdinalSymbolEntry; SYSTEM_COMPAT_TOTAL_ORDINALS] =
+    build_system_compat_ordinals();
 
 /// SymbolRegistry - Tabel resolusi simbol host dan auditor impor PE32+.
 #[derive(Clone, Copy, Debug)]
@@ -498,17 +550,17 @@ impl SymbolRegistry {
         }
     }
 
-    /// wave_five_b - Membuat registri seluruh simbol M0–M5 Wave 5B (1.713 nama + 110 ordinal).
+    /// full - Membuat registri seluruh simbol aktif (1.730 nama + 112 ordinal).
     ///
     /// # Returns
-    /// `SymbolRegistry` yang merujuk pada `FULL_SYMBOLS` dan `FULL_ALL_ORDINALS`.
+    /// `SymbolRegistry` yang merujuk pada `SYSTEM_COMPAT_SYMBOLS` dan `SYSTEM_COMPAT_ALL_ORDINALS`.
     ///
     /// # Context
     /// Fungsi `no_std` tanpa alokasi heap.
     pub fn full() -> Self {
         Self {
-            entries: &FULL_SYMBOLS,
-            ordinal_entries: &FULL_ALL_ORDINALS,
+            entries: &SYSTEM_COMPAT_SYMBOLS,
+            ordinal_entries: &SYSTEM_COMPAT_ALL_ORDINALS,
         }
     }
 

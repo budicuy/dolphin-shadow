@@ -517,10 +517,10 @@ pub static BROWSER_GUI_EXTRA_SYMBOLS: [SymbolEntry; BROWSER_GUI_EXTRA_COUNT] = [
 pub static BROWSER_GUI_ORDINALS: [OrdinalSymbolEntry; BROWSER_GUI_ORDINAL_COUNT] = [
     // oleaut32.dll (13)
     OrdinalSymbolEntry { id: SymbolId::BrowserGuiOrdinal(0), library: "oleaut32.dll", ordinal: 10, canonical_name: "VariantCopy" },
-    OrdinalSymbolEntry { id: SymbolId::BrowserGuiOrdinal(1), library: "oleaut32.dll", ordinal: 16, canonical_name: "SafeArrayDestroyData" },
+    OrdinalSymbolEntry { id: SymbolId::BrowserGuiOrdinal(1), library: "oleaut32.dll", ordinal: 16, canonical_name: "SafeArrayDestroy" },
     OrdinalSymbolEntry { id: SymbolId::BrowserGuiOrdinal(2), library: "oleaut32.dll", ordinal: 17, canonical_name: "SafeArrayGetDim" },
-    OrdinalSymbolEntry { id: SymbolId::BrowserGuiOrdinal(3), library: "oleaut32.dll", ordinal: 19, canonical_name: "SafeArrayGetLBound" },
-    OrdinalSymbolEntry { id: SymbolId::BrowserGuiOrdinal(4), library: "oleaut32.dll", ordinal: 20, canonical_name: "SafeArrayGetUBound" },
+    OrdinalSymbolEntry { id: SymbolId::BrowserGuiOrdinal(3), library: "oleaut32.dll", ordinal: 19, canonical_name: "SafeArrayGetUBound" },
+    OrdinalSymbolEntry { id: SymbolId::BrowserGuiOrdinal(4), library: "oleaut32.dll", ordinal: 20, canonical_name: "SafeArrayGetLBound" },
     OrdinalSymbolEntry { id: SymbolId::BrowserGuiOrdinal(5), library: "oleaut32.dll", ordinal: 26, canonical_name: "SafeArrayPutElement" },
     OrdinalSymbolEntry { id: SymbolId::BrowserGuiOrdinal(6), library: "oleaut32.dll", ordinal: 77, canonical_name: "VarBstrFromUI4" },
     OrdinalSymbolEntry { id: SymbolId::BrowserGuiOrdinal(7), library: "oleaut32.dll", ordinal: 161, canonical_name: "LoadTypeLib" },

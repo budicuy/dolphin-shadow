@@ -534,11 +534,11 @@ fn symbol_registry_crt_plugins_forwards_ucrt_and_resolves_all_1249_named_without
 }
 
 #[test]
-fn symbol_registry_full_resolves_all_1713_named_and_110_ordinals_without_duplicates() {
+fn symbol_registry_full_resolves_all_1730_named_and_112_ordinals_without_duplicates() {
     extern crate alloc;
     let registry = SymbolRegistry::full();
-    assert_eq!(registry.entries().len(), 1713);
-    assert_eq!(registry.ordinal_entries().len(), 110);
+    assert_eq!(registry.entries().len(), 1730);
+    assert_eq!(registry.ordinal_entries().len(), 112);
 
     for (dll, name) in [
         ("comctl32.dll", "InitCommonControlsEx"),
@@ -650,4 +650,51 @@ fn symbol_registry_canonicalizes_appmodel_and_downlevel_shell32() {
         SymbolRegistry::canonicalize_library_name("combase.dll"),
         "ole32.dll"
     );
+}
+
+#[test]
+fn symbol_registry_system_compat_resolves_all_19_entries_and_fixes_oleaut_labels() {
+    let registry = SymbolRegistry::full();
+    assert_eq!(registry.entries().len(), 1730);
+    assert_eq!(registry.ordinal_entries().len(), 112);
+    for (dll, name) in [
+        ("kernel32.dll", "QueryFullProcessImageNameA"),
+        ("kernel32.dll", "GetNumaNodeProcessorMask"),
+        ("kernel32.dll", "GetActiveProcessorGroupCount"),
+        ("kernel32.dll", "SetThreadGroupAffinity"),
+        ("user32.dll", "EnumDisplaySettingsA"),
+        ("user32.dll", "MapVirtualKeyExA"),
+        ("user32.dll", "wsprintfA"),
+        ("advapi32.dll", "LookupPrivilegeValueA"),
+        ("advapi32.dll", "ConvertStringSecurityDescriptorToSecurityDescriptorW"),
+        ("advapi32.dll", "MakeAbsoluteSD"),
+        ("ws2_32.dll", "WSASocketA"),
+        ("pdh.dll", "PdhOpenQueryW"),
+        ("pdh.dll", "PdhAddEnglishCounterW"),
+        ("pdh.dll", "PdhCollectQueryData"),
+        ("pdh.dll", "PdhGetFormattedCounterValue"),
+        ("pdh.dll", "PdhEnumObjectItemsW"),
+        ("pdh.dll", "PdhCloseQuery"),
+    ] {
+        assert!(registry.resolve(dll, name).is_some(), "missing {dll}!{name}");
+    }
+    assert_eq!(
+        registry.resolve_ordinal("ws2_32.dll", 53),
+        Some(SymbolId::SystemCompatOrdinal(0))
+    );
+    assert_eq!(
+        registry.resolve_ordinal("oleaut32.dll", 15),
+        Some(SymbolId::SystemCompatOrdinal(1))
+    );
+    let ord_name = |ord: u16| -> Option<&'static str> {
+        registry
+            .ordinal_entries()
+            .iter()
+            .find(|e| e.library == "oleaut32.dll" && e.ordinal == ord)
+            .map(|e| e.canonical_name)
+    };
+    assert_eq!(ord_name(16), Some("SafeArrayDestroy"));
+    assert_eq!(ord_name(19), Some("SafeArrayGetUBound"));
+    assert_eq!(ord_name(20), Some("SafeArrayGetLBound"));
+    assert_eq!(registry.resolve("pdh.dll", "NonExistentPdhFn"), None);
 }

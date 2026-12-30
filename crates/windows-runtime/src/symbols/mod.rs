@@ -10,6 +10,7 @@ mod catalog_input_xinput;
 mod catalog_net_media;
 mod catalog_os_core;
 mod catalog_sdk_crypto;
+mod catalog_system_compat;
 mod registry;
 #[cfg(test)]
 mod tests;
@@ -21,7 +22,8 @@ pub use catalog_graphics::{DXVK_PREP_SYMBOLS, GRAPHICS_BASE_SYMBOLS};
 pub use registry::{
     CRT_PLUGINS_SYMBOLS, FULL_ALL_ORDINALS, FULL_SYMBOLS, INPUT_XINPUT_ALL_ORDINALS,
     INPUT_XINPUT_SYMBOLS, LOADER_EXT_SYMBOLS, NET_MEDIA_ALL_ORDINALS, NET_MEDIA_SYMBOLS,
-    OS_CORE_SYMBOLS, SDK_CRYPTO_ALL_ORDINALS, SDK_CRYPTO_SYMBOLS, SymbolRegistry,
+    OS_CORE_SYMBOLS, SDK_CRYPTO_ALL_ORDINALS, SDK_CRYPTO_SYMBOLS, SYSTEM_COMPAT_ALL_ORDINALS,
+    SYSTEM_COMPAT_SYMBOLS, SymbolRegistry,
 };
 pub use types::{
     AuditedSymbol, ImportAuditReport, OrdinalSymbolEntry, SymbolEntry, SymbolId, SymbolStatus,
