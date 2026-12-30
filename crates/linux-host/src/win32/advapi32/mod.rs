@@ -5,6 +5,7 @@ pub mod dxvk_base;
 pub mod registry_api;
 pub mod registry_store;
 pub mod scm;
+pub mod security_sd;
 #[cfg(test)]
 mod tests_dxvk;
 #[cfg(test)]

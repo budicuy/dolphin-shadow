@@ -611,6 +611,17 @@ pub fn resolve_advapi32_ext_symbol(name: &str) -> Option<VirtualAddress> {
         "LookupAccountNameW" => (adv_stub_lk_acct_n as *const ()).addr(),
         "LookupAccountSidW" => (adv_stub_lk_acct_s as *const ()).addr(),
         "LookupPrivilegeValueW" => (adv_stub_lk_priv as *const ()).addr(),
+        "LookupPrivilegeValueA" => {
+            (crate::win32::advapi32::security_sd::advapi32_lookup_privilege_value_a as *const ())
+                .addr()
+        }
+        "ConvertStringSecurityDescriptorToSecurityDescriptorW" => {
+            (crate::win32::advapi32::security_sd::advapi32_convert_string_sd_to_sd_w as *const ())
+                .addr()
+        }
+        "MakeAbsoluteSD" => {
+            (crate::win32::advapi32::security_sd::advapi32_make_absolute_sd as *const ()).addr()
+        }
         "OpenSCManagerW" => (crate::win32::advapi32::scm::advapi32_open_sc_manager_w as *const ()).addr(),
         "OpenServiceW" => (crate::win32::advapi32::scm::advapi32_open_service_w as *const ()).addr(),
         "OpenThreadToken" => (adv_stub_open_ttok as *const ()).addr(),

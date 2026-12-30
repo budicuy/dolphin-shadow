@@ -719,3 +719,50 @@ fn ws2_ioctl_rejects_extension_function_pointer_cleanly() {
     assert_eq!(out_len, 0);
     let _ = ws2_closesocket(sock);
 }
+
+#[test]
+fn ws2_32_getprotobyname_ordinal_53_resolves_known_protocols_and_rejects_unknown() {
+    let Some(va) = resolve_ws2_32_symbol(SymbolLookup::Ordinal(53)) else {
+        panic!("missing ws2_32.dll!#53 (getprotobyname)");
+    };
+    // SAFETY: Alamat berasal dari `resolve_ws2_32_symbol` ber-ABI `extern "win64"`.
+    let getprotobyname: extern "win64" fn(*const u8) -> *const ProtoEntLayout = unsafe {
+        core::mem::transmute(core::ptr::with_exposed_provenance::<()>(
+            usize::try_from(va.as_u64()).unwrap_or(0),
+        ))
+    };
+    for (name, expected_proto) in [
+        (b"tcp\0".as_slice(), 6i16),
+        (b"UDP\0".as_slice(), 17i16),
+        (b"icmp\0".as_slice(), 1i16),
+        (b"ip\0".as_slice(), 0i16),
+    ] {
+        let ptr = getprotobyname(name.as_ptr());
+        assert!(!ptr.is_null());
+        // SAFETY: `getprotobyname` mengembalikan pointer statis `ProtoEntLayout` valid.
+        let proto = unsafe { (*ptr).p_proto };
+        assert_eq!(proto, expected_proto);
+    }
+    assert!(getprotobyname(b"unknown\0".as_ptr()).is_null());
+    assert!(getprotobyname(core::ptr::null()).is_null());
+}
+
+#[test]
+fn ws2_32_wsa_socket_a_delegates_and_closes_cleanly() {
+    let Some(va) = resolve_ws2_32_symbol(SymbolLookup::Name("WSASocketA")) else {
+        panic!("missing ws2_32.dll!WSASocketA");
+    };
+    // SAFETY: Alamat berasal dari `resolve_ws2_32_symbol` ber-ABI `extern "win64"`.
+    let wsa_socket_a: extern "win64" fn(i32, i32, i32, *const u8, u32, u32) -> u64 = unsafe {
+        core::mem::transmute(core::ptr::with_exposed_provenance::<()>(
+            usize::try_from(va.as_u64()).unwrap_or(0),
+        ))
+    };
+    let sock = wsa_socket_a(2, 1, 6, core::ptr::null(), 0, 0);
+    assert_ne!(sock, INVALID_SOCKET);
+    assert_eq!(ws2_closesocket(sock), 0);
+    assert_eq!(
+        wsa_socket_a(-1, 1, 6, core::ptr::null(), 0, 0),
+        INVALID_SOCKET
+    );
+}

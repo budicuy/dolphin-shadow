@@ -370,6 +370,7 @@ pub fn resolve_ws2_32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress>
             "WSASend" => (ws2_wsa_send as *const ()).addr(),
             "WSASendDisconnect" => (ws2_stub_send_disc as *const ()).addr(),
             "WSASocketW" => (ws2_socket_w as *const ()).addr(),
+            "WSASocketA" => (ws2_wsa_socket_a as *const ()).addr(),
             "WSAWaitForMultipleEvents" => (ws2_wait_for_multiple_events as *const ()).addr(),
             "freeaddrinfo" => (ws2_freeaddrinfo as *const ()).addr(),
             "getaddrinfo" => (ws2_getaddrinfo as *const ()).addr(),
@@ -408,6 +409,7 @@ pub fn resolve_ws2_32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress>
             23 => (ws2_socket as *const ()).addr(),
             51 => (ws2_stub_gethostbyaddr as *const ()).addr(),
             52 => (ws2_gethostbyname as *const ()).addr(),
+            53 => (ws2_getprotobyname as *const ()).addr(),
             55 => (ws2_stub_getservbyname as *const ()).addr(),
             56 => (ws2_stub_getservbyport as *const ()).addr(),
             57 => (ws2_gethostname as *const ()).addr(),
@@ -428,6 +430,102 @@ pub fn resolve_ws2_32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress>
 
 extern "win64" fn ws2_wsa_set_event(event: u64) -> i32 {
     crate::win32::kernel32::win64_set_event(event)
+}
+
+/// ProtoEntLayout - Representasi ABI `struct protoent` Windows x64 (24 byte fixed-width).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ProtoEntLayout {
+    /// Nama resmi protokol null-terminated ASCII.
+    pub p_name: *const u8,
+    /// Array pointer alias null-terminated.
+    pub p_aliases: *const *const u8,
+    /// Nomor protokol IANA (`IP=0`, `ICMP=1`, `TCP=6`, `UDP=17`).
+    pub p_proto: i16,
+    /// Padding penyelarasan 8-byte.
+    pub _pad: [u16; 3],
+}
+
+const _: () = assert!(core::mem::size_of::<ProtoEntLayout>() == 24);
+const _: () = assert!(core::mem::offset_of!(ProtoEntLayout, p_aliases) == 8);
+const _: () = assert!(core::mem::offset_of!(ProtoEntLayout, p_proto) == 16);
+
+#[repr(transparent)]
+struct StaticProtoEnt(ProtoEntLayout);
+// SAFETY: Seluruh pointer di dalam `StaticProtoEnt` menunjuk string/array statis immutable.
+unsafe impl Sync for StaticProtoEnt {}
+
+#[repr(transparent)]
+struct StaticAliasList([*const u8; 1]);
+// SAFETY: Daftar alias hanya berisi pointer null statis immutable.
+unsafe impl Sync for StaticAliasList {}
+
+static EMPTY_ALIASES: StaticAliasList = StaticAliasList([core::ptr::null()]);
+static PROTO_IP: StaticProtoEnt = StaticProtoEnt(ProtoEntLayout {
+    p_name: b"ip\0".as_ptr(),
+    p_aliases: EMPTY_ALIASES.0.as_ptr(),
+    p_proto: 0,
+    _pad: [0; 3],
+});
+static PROTO_ICMP: StaticProtoEnt = StaticProtoEnt(ProtoEntLayout {
+    p_name: b"icmp\0".as_ptr(),
+    p_aliases: EMPTY_ALIASES.0.as_ptr(),
+    p_proto: 1,
+    _pad: [0; 3],
+});
+static PROTO_TCP: StaticProtoEnt = StaticProtoEnt(ProtoEntLayout {
+    p_name: b"tcp\0".as_ptr(),
+    p_aliases: EMPTY_ALIASES.0.as_ptr(),
+    p_proto: 6,
+    _pad: [0; 3],
+});
+static PROTO_UDP: StaticProtoEnt = StaticProtoEnt(ProtoEntLayout {
+    p_name: b"udp\0".as_ptr(),
+    p_aliases: EMPTY_ALIASES.0.as_ptr(),
+    p_proto: 17,
+    _pad: [0; 3],
+});
+
+/// ws2_getprotobyname - Implementasi ordinal `#53` (`getprotobyname`) berbasis tabel statis immutable.
+pub(super) extern "win64" fn ws2_getprotobyname(name: *const u8) -> *const ProtoEntLayout {
+    if name.is_null() {
+        LAST_WSA_ERROR.store(11001, Ordering::Release); // WSAHOST_NOT_FOUND
+        return core::ptr::null();
+    }
+    let mut buf = [0u8; 16];
+    let mut len = 0usize;
+    while len < buf.len() {
+        // SAFETY: Membaca string ASCII null-terminated dari `name` (dibatasi 16 byte).
+        let b = unsafe { name.add(len).read_unaligned() };
+        if b == 0 {
+            break;
+        }
+        buf[len] = b.to_ascii_lowercase();
+        len += 1;
+    }
+    let entry = match &buf[..len] {
+        b"ip" => &PROTO_IP.0,
+        b"icmp" => &PROTO_ICMP.0,
+        b"tcp" => &PROTO_TCP.0,
+        b"udp" => &PROTO_UDP.0,
+        _ => {
+            LAST_WSA_ERROR.store(11001, Ordering::Release); // WSAHOST_NOT_FOUND
+            return core::ptr::null();
+        }
+    };
+    core::ptr::from_ref(entry)
+}
+
+/// ws2_wsa_socket_a - Wrapper ANSI `WSASocketA` yang mendelegasikan pembuatan socket ke `ws2_socket_w`.
+pub(super) extern "win64" fn ws2_wsa_socket_a(
+    af: i32,
+    sock_type: i32,
+    protocol: i32,
+    _protocol_info: *const u8,
+    group: u32,
+    flags: u32,
+) -> u64 {
+    ws2_socket_w(af, sock_type, protocol, 0, group, flags)
 }
 
 // --- `ws2_32.dll` (+9 bernama, +0 ordinal) ---
