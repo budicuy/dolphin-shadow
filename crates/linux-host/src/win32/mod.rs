@@ -86,7 +86,7 @@ pub fn register_core_builtins(builtins: &mut BuiltinModuleRegistry) {
     register_pe64(builtins, "comdlg32.dll", handles::BUILTIN_COMDLG32_HANDLE, misc::resolve_comdlg32_symbol);
     register_pe64(builtins, "credui.dll", handles::BUILTIN_CREDUI_HANDLE, misc::resolve_credui_symbol);
     register_pe64(builtins, "cryptui.dll", handles::BUILTIN_CRYPTUI_HANDLE, misc::resolve_cryptui_symbol);
-    register_pe64(builtins, "d3d9.dll", handles::BUILTIN_D3D9_HANDLE, misc::resolve_d3d9_symbol);
+    register_pe64_with_priority(builtins, "d3d9.dll", handles::BUILTIN_D3D9_HANDLE, misc::resolve_d3d9_symbol, BuiltinPriority::FallbackAfterDisk);
     register_pe64(builtins, "dhcpcsvc.dll", handles::BUILTIN_DHCPCSVC_HANDLE, misc::resolve_dhcpcsvc_symbol);
     register_pe64(builtins, "dwmapi.dll", handles::BUILTIN_DWMAPI_HANDLE, misc::resolve_dwmapi_symbol);
     builtins.register("dwrite.dll", dwrite::dwrite_module_handle(), dwrite::resolve_dwrite_symbol);

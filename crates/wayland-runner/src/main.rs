@@ -3,6 +3,7 @@
 
 mod backend;
 mod cli;
+mod graphics_sync;
 mod profile;
 mod win32;
 
@@ -190,6 +191,11 @@ fn run_executable(args: &[String]) -> Result<i32, String> {
         .unwrap_or_else(|_| std::path::PathBuf::from(&path));
     let exe_abs_str = exe_abs.to_string_lossy().to_string();
 
+    let real_parent_pid = std::env::var("WIN64_PARENT_PID")
+        .ok()
+        .and_then(|s| s.parse::<u32>().ok())
+        .filter(|&p| p != 0);
+    let cwd_dir = std::env::current_dir().ok();
     let (prefix_dir, prefix_mode, drive_map_opt) = if let Some(pfx) = prefix_override {
         let pfx_abs = std::fs::canonicalize(&pfx)
             .unwrap_or_else(|_| std::path::PathBuf::from(&pfx));
@@ -221,6 +227,26 @@ fn run_executable(args: &[String]) -> Result<i32, String> {
         let fs_init = HostFilesystem::new_with_drives(map.clone(), PrefixMode::ThinPrefix);
         let _ = fs_init.initialize_thin_prefix();
         let _ = fs_init.sync_system_fonts();
+        let env_dxvk = std::env::var("WIN64_DXVK_DIR").ok();
+        let env_vkd3d = std::env::var("WIN64_VKD3D_DIR").ok();
+        let dxvk_src = graphics_sync::resolve_component_source(
+            env_dxvk.as_deref(),
+            "dxvk",
+            runner_exe_dir.as_deref(),
+            cwd_dir.as_deref(),
+        );
+        let vkd3d_src = graphics_sync::resolve_component_source(
+            env_vkd3d.as_deref(),
+            "vkd3d-proton",
+            runner_exe_dir.as_deref(),
+            cwd_dir.as_deref(),
+        );
+        let _sync_report = graphics_sync::sync_graphics_dlls_to_prefix(
+            Path::new(&pfx_str),
+            real_parent_pid.is_some(),
+            &dxvk_src,
+            &vkd3d_src,
+        )?;
         let reg_backing = format!("{pfx_str}/user_registry.bin");
         linux_host::win32::advapi32::configure_registry_backing_file(
             reg_backing.as_bytes(),
@@ -359,10 +385,6 @@ fn run_executable(args: &[String]) -> Result<i32, String> {
         .ok()
         .map(|s| linux_host::ipc::handle_passing::parse_inherited_handles(&s))
         .unwrap_or_default();
-    let real_parent_pid = std::env::var("WIN64_PARENT_PID")
-        .ok()
-        .and_then(|s| s.parse::<u32>().ok())
-        .filter(|&p| p != 0);
     let options = RunnerOptions {
         trace_filter,
         loader_trace,

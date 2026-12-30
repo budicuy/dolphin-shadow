@@ -207,5 +207,18 @@ mod thin_core_tests {
             }
         }
     }
+
+    #[test]
+    fn d3d9_builtin_uses_fallback_after_disk_priority() {
+        let mut builtins = windows_runtime::core::module_table::BuiltinModuleRegistry::new();
+        crate::win32::register_core_builtins(&mut builtins);
+        let Some(entry) = builtins.find("d3d9.dll") else {
+            panic!("d3d9.dll must be registered in core builtins");
+        };
+        assert_eq!(
+            entry.priority,
+            windows_runtime::core::module_table::BuiltinPriority::FallbackAfterDisk
+        );
+    }
     
 }
