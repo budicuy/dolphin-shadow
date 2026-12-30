@@ -13,6 +13,7 @@ use windows_runtime::symbols::SymbolRegistry;
 
 use crate::platform::syscall::{
     MAP_ANONYMOUS, MAP_PRIVATE, PROT_EXEC, PROT_READ, PROT_WRITE, sys_mmap, sys_mprotect,
+    sys_munmap,
 };
 
 const PAGE_SIZE: usize = 4096;
@@ -80,6 +81,13 @@ pub fn build_pe64_export_image(
     dll_name: &str,
     exports: &[(&str, VirtualAddress)],
 ) -> Option<ModuleHandle> {
+    build_pe64_export_image_with_len(dll_name, exports).map(|(handle, _)| handle)
+}
+
+fn build_pe64_export_image_with_len(
+    dll_name: &str,
+    exports: &[(&str, VirtualAddress)],
+) -> Option<(ModuleHandle, NonZeroUsize)> {
     if exports.is_empty() {
         return None;
     }
@@ -112,6 +120,13 @@ pub fn build_pe64_export_image(
     let image_len = NonZeroUsize::new(image_size)?;
 
     let mapping = sys_mmap(None, image_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, None, 0).ok()?;
+    let base_u64 = match u64::try_from(mapping.as_ptr().addr()) {
+        Ok(v) => v,
+        Err(_) => {
+            let _ = sys_munmap(mapping, image_len);
+            return None;
+        }
+    };
     // SAFETY: `mapping` baru dialokasikan unik sepanjang `image_size` byte dengan akses `RW`.
     let img = unsafe { core::slice::from_raw_parts_mut(mapping.as_ptr(), image_size) };
     img.fill(0);
@@ -128,22 +143,18 @@ pub fn build_pe64_export_image(
     write_u16(img, 0x54, 0x00F0);
     write_u16(img, 0x56, 0x2022);
 
-    // IMAGE_OPTIONAL_HEADER64.
+    // IMAGE_OPTIONAL_HEADER64 (mulai di `0x58`).
     write_u16(img, 0x58, 0x020B);
-    write_u32(img, 0x74, u32::try_from(text_rva).ok()?); // BaseOfCode
-    write_u64(
-        img,
-        0x78,
-        u64::try_from(mapping.as_ptr().addr()).ok()?,
-    ); // ImageBase
-    write_u32(img, 0x78 + 8, u32::try_from(PAGE_SIZE).ok()?); // SectionAlignment
-    write_u32(img, 0x78 + 12, u32::try_from(PAGE_SIZE).ok()?); // FileAlignment
-    write_u32(img, 0x90, u32::try_from(image_size).ok()?); // SizeOfImage
-    write_u32(img, 0x94, u32::try_from(HEADERS_SIZE).ok()?); // SizeOfHeaders
+    write_u32(img, 0x6C, u32::try_from(text_rva).unwrap_or(0)); // BaseOfCode
+    write_u64(img, 0x70, base_u64); // ImageBase
+    write_u32(img, 0x78, u32::try_from(PAGE_SIZE).unwrap_or(0)); // SectionAlignment
+    write_u32(img, 0x7C, u32::try_from(PAGE_SIZE).unwrap_or(0)); // FileAlignment
+    write_u32(img, 0x90, u32::try_from(image_size).unwrap_or(0)); // SizeOfImage
+    write_u32(img, 0x94, u32::try_from(HEADERS_SIZE).unwrap_or(0)); // SizeOfHeaders
     write_u32(img, 0xC4, 16); // NumberOfRvaAndSizes
     // DataDirectory[0] (Export Directory) berada di `e_lfanew + 0x88` = `0xC8`.
-    write_u32(img, 0xC8, u32::try_from(EXPORT_DIR_RVA).ok()?);
-    write_u32(img, 0xCC, u32::try_from(edata_size).ok()?);
+    write_u32(img, 0xC8, u32::try_from(EXPORT_DIR_RVA).unwrap_or(0));
+    write_u32(img, 0xCC, u32::try_from(edata_size).unwrap_or(0));
 
     // Section headers mulai di `0x58 + 0xF0 = 0x148`.
     write_section_header(
@@ -203,14 +214,23 @@ pub fn build_pe64_export_image(
     }
 
     // W^X: Header + `.edata` menjadi `PROT_READ`, `.text` menjadi `PROT_READ | PROT_EXEC`.
-    let ro_len = NonZeroUsize::new(text_rva)?;
-    let rx_len = NonZeroUsize::new(text_span)?;
-    let _ = sys_mprotect(mapping, ro_len, PROT_READ);
+    let (Some(ro_len), Some(rx_len)) = (NonZeroUsize::new(text_rva), NonZeroUsize::new(text_span))
+    else {
+        let _ = sys_munmap(mapping, image_len);
+        return None;
+    };
+    if sys_mprotect(mapping, ro_len, PROT_READ).is_err() {
+        let _ = sys_munmap(mapping, image_len);
+        return None;
+    }
     // SAFETY: `mapping.add(text_rva)` berada di batas halaman dan masih di dalam `mapping`.
     let text_ptr = unsafe { core::ptr::NonNull::new_unchecked(mapping.as_ptr().add(text_rva)) };
-    let _ = sys_mprotect(text_ptr, rx_len, PROT_READ | PROT_EXEC);
+    if sys_mprotect(text_ptr, rx_len, PROT_READ | PROT_EXEC).is_err() {
+        let _ = sys_munmap(mapping, image_len);
+        return None;
+    }
 
-    ModuleHandle(u64::try_from(mapping.as_ptr().addr()).ok()?).into()
+    Some((ModuleHandle(base_u64), image_len))
 }
 
 /// build_builtin_export_handle - Membangun citra PE64 export dari katalog simbol dan resolver host.
@@ -219,6 +239,14 @@ pub fn build_builtin_export_handle(
     registry: &SymbolRegistry,
     resolver: fn(SymbolLookup<'_>) -> Option<VirtualAddress>,
 ) -> Option<ModuleHandle> {
+    build_builtin_export_handle_with_len(dll_name, registry, resolver).map(|(h, _)| h)
+}
+
+fn build_builtin_export_handle_with_len(
+    dll_name: &str,
+    registry: &SymbolRegistry,
+    resolver: fn(SymbolLookup<'_>) -> Option<VirtualAddress>,
+) -> Option<(ModuleHandle, NonZeroUsize)> {
     let mut exports: Vec<(&str, VirtualAddress)> = Vec::new();
     for entry in registry.entries() {
         if entry.library.eq_ignore_ascii_case(dll_name)
@@ -234,7 +262,7 @@ pub fn build_builtin_export_handle(
             }
         }
     }
-    build_pe64_export_image(dll_name, &exports)
+    build_pe64_export_image_with_len(dll_name, &exports)
 }
 
 static CACHED_K32_EXPORT_HANDLE: AtomicU64 = AtomicU64::new(0);
@@ -259,10 +287,20 @@ pub(crate) fn cached_export_handle_for(
     if existing != 0 {
         return Some(ModuleHandle(existing));
     }
-    let built = build_builtin_export_handle(dll_name, &SymbolRegistry::full(), resolver)?;
+    let (built, built_len) =
+        build_builtin_export_handle_with_len(dll_name, &SymbolRegistry::full(), resolver)?;
     match slot.compare_exchange(0, built.0, Ordering::AcqRel, Ordering::Acquire) {
         Ok(_) => Some(built),
-        Err(winner) => Some(ModuleHandle(winner)),
+        Err(winner) => {
+            if let Ok(addr) = usize::try_from(built.0)
+                && let Some(ptr) = core::ptr::NonNull::new(
+                    core::ptr::with_exposed_provenance_mut::<u8>(addr),
+                )
+            {
+                let _ = sys_munmap(ptr, built_len);
+            }
+            Some(ModuleHandle(winner))
+        }
     }
 }
 
@@ -304,6 +342,19 @@ mod tests {
             let exp_rva = usize::try_from(base.add(e_lfanew + 0x88).cast::<u32>().read_unaligned()).unwrap_or(0);
             let exp_size = usize::try_from(base.add(e_lfanew + 0x8C).cast::<u32>().read_unaligned()).unwrap_or(0);
             assert!(exp_rva > 0 && exp_size >= 40);
+
+            // Verify PE32+ IMAGE_OPTIONAL_HEADER64 offsets (not shifted +8 bytes).
+            assert_eq!(base.add(0x6C).cast::<u32>().read_unaligned(), 0x2000); // BaseOfCode
+            assert_eq!(base.add(0x70).cast::<u64>().read_unaligned(), handle.0); // ImageBase
+            assert_eq!(base.add(0x78).cast::<u32>().read_unaligned(), 0x1000); // SectionAlignment
+            assert_eq!(base.add(0x7C).cast::<u32>().read_unaligned(), 0x1000); // FileAlignment
+            assert_eq!(base.add(0x80).cast::<u32>().read_unaligned(), 0); // OS version not overwritten
+            let size_of_image = usize::try_from(base.add(0x90).cast::<u32>().read_unaligned()).unwrap_or(0);
+            let full_bytes = core::slice::from_raw_parts(base, size_of_image);
+            assert!(
+                portable_executable::PortableExecutable::parse(full_bytes).is_ok(),
+                "synthetic PE64 export image must pass PortableExecutable::parse"
+            );
 
             let dir = base.add(exp_rva);
             let num_funcs = usize::try_from(dir.add(20).cast::<u32>().read_unaligned()).unwrap_or(0);

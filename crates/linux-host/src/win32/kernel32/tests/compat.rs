@@ -307,6 +307,30 @@ use crate::win32::ws2_32::resolve_ws2_32_ext_symbol;
         let self_ptr = core::ptr::from_mut(&mut thread_ctx);
         thread_ctx.set_host_context_ptr(self_ptr);
         assert_eq!(thread_ctx.install_gs(), Ok(()));
+        let mut state = super::make_test_state_for_sibling();
+        let main_handle = windows_runtime::core::nt_types::ModuleHandle(0x1_4000_0000);
+        let mut cname = smallvec::SmallVec::<[u8; 64]>::new();
+        cname.extend_from_slice(b"main_app.exe");
+        let mut wpath = smallvec::SmallVec::<[u16; 128]>::new();
+        wpath.extend_from_slice(&windows_runtime::core::unicode::utf8_to_utf16le(
+            r"D:\App\main_app.exe",
+        ));
+        state
+            .module_loader
+            .modules_mut()
+            .insert(windows_runtime::ModuleEntry {
+                handle: main_handle,
+                canonical_name: cname,
+                full_path_utf16: wpath,
+                image_size: 0x1000,
+                ref_count: 1,
+                tls_slot_index: None,
+                origin: windows_runtime::ModuleOrigin::MappedImage,
+                state: windows_runtime::ModuleInitState::Attached,
+            });
+        state.set_main_module(main_handle);
+        let lock = crate::runtime::sync_primitives::FutexLock::new(state);
+        let _guard = ActiveRuntimeGuard::install(&lock);
         f();
     }
 
@@ -339,38 +363,42 @@ use crate::win32::ws2_32::resolve_ws2_32_ext_symbol;
             );
             assert_eq!(get_current_last_error(), ERROR_INVALID_PARAMETER);
 
-            let mut wide = [0u16; 512];
-            let mut wide_len = 512u32;
-            let has_image = k32_query_full_process_image_name_w(
-                u64::MAX,
-                0,
-                wide.as_mut_ptr(),
-                &mut wide_len,
-            ) != 0
-                && wide_len > 0;
             let ret =
                 k32_query_full_process_image_name_a(u64::MAX, 0, buf.as_mut_ptr(), &mut size);
-            if has_image {
-                assert_eq!(ret, 1);
-                assert!(size > 0 && usize::try_from(size).unwrap_or(512) < buf.len());
-                assert_eq!(buf[usize::try_from(size).unwrap_or(0)], 0);
-                let mut small = [0u8; 4];
-                let mut small_len = 4u32;
-                set_current_last_error(0);
-                assert_eq!(
-                    k32_query_full_process_image_name_a(
-                        u64::MAX,
-                        0,
-                        small.as_mut_ptr(),
-                        &mut small_len,
-                    ),
-                    0
-                );
-                assert_eq!(get_current_last_error(), ERROR_INSUFFICIENT_BUFFER);
-            } else {
-                assert_eq!(ret, 0);
-                assert_eq!(size, 0);
-            }
+            assert_eq!(ret, 1);
+            let expected = b"D:\\App\\main_app.exe";
+            assert_eq!(size, u32::try_from(expected.len()).unwrap_or(0));
+            assert_eq!(&buf[..expected.len()], expected);
+            assert_eq!(buf[expected.len()], 0);
+
+            // Boundary: `cap == len` (no room for NUL) must fail with ERROR_INSUFFICIENT_BUFFER.
+            let mut exact_no_nul = [0u8; 64];
+            let mut cap_no_nul = u32::try_from(expected.len()).unwrap_or(0);
+            set_current_last_error(0);
+            assert_eq!(
+                k32_query_full_process_image_name_a(
+                    u64::MAX,
+                    0,
+                    exact_no_nul.as_mut_ptr(),
+                    &mut cap_no_nul,
+                ),
+                0
+            );
+            assert_eq!(get_current_last_error(), ERROR_INSUFFICIENT_BUFFER);
+
+            // Boundary: `cap == len + 1` succeeds cleanly.
+            let mut cap_with_nul = u32::try_from(expected.len() + 1).unwrap_or(0);
+            assert_eq!(
+                k32_query_full_process_image_name_a(
+                    u64::MAX,
+                    0,
+                    exact_no_nul.as_mut_ptr(),
+                    &mut cap_with_nul,
+                ),
+                1
+            );
+            assert_eq!(cap_with_nul, u32::try_from(expected.len()).unwrap_or(0));
+            assert_eq!(exact_no_nul[expected.len()], 0);
             assert!(
                 resolve_kernel32_symbol(SymbolLookup::Name("QueryFullProcessImageNameA")).is_some()
             );

@@ -133,16 +133,19 @@ pub(super) extern "win64" fn advapi32_make_absolute_sd(
     }
     // SAFETY: `absolute_sd_size` sudah diverifikasi non-null.
     let cap = unsafe { absolute_sd_size.read_unaligned() };
-    // SAFETY: Pemanggil menyediakan minimal 1 byte header revisi pada `self_relative_sd`.
-    let src_control = unsafe {
-        self_relative_sd
-            .cast::<SecurityDescriptorLayout>()
-            .read_unaligned()
-            .control
-    };
+    // SAFETY: `self_relative_sd` memiliki minimal 4 byte header (`Revision`, `Sbz1`, `Control`);
+    // baca hanya `Control` (`u16` di offset 2) agar aman terhadap `SECURITY_DESCRIPTOR_RELATIVE` 20 byte.
+    let src_control = unsafe { self_relative_sd.add(2).cast::<u16>().read_unaligned() };
     if absolute_sd.is_null() || cap < SECURITY_DESCRIPTOR_SIZE {
-        // SAFETY: `absolute_sd_size` non-null dan writable 4 byte.
-        unsafe { absolute_sd_size.write_unaligned(SECURITY_DESCRIPTOR_SIZE) };
+        // SAFETY: `absolute_sd_size` non-null dan setiap pointer ukuran opsional writable 4 byte bila non-null.
+        unsafe {
+            absolute_sd_size.write_unaligned(SECURITY_DESCRIPTOR_SIZE);
+            for sz_ptr in [dacl_size, sacl_size, owner_size, primary_group_size] {
+                if !sz_ptr.is_null() {
+                    sz_ptr.write_unaligned(0);
+                }
+            }
+        }
         set_current_last_error(ERROR_INSUFFICIENT_BUFFER);
         trace_named_call("advapi32.dll", "MakeAbsoluteSD", 0);
         return 0;
@@ -338,11 +341,20 @@ mod tests {
             );
             assert_eq!(get_current_last_error(), ERROR_INSUFFICIENT_BUFFER);
             assert_eq!(abs_len, 40);
+            assert_eq!(
+                [dacl_len, sacl_len, owner_len, group_len],
+                [0, 0, 0, 0],
+                "sizing call must zero all non-null sub-component sizes"
+            );
 
+            // Verifikasi juga `SECURITY_DESCRIPTOR_RELATIVE` 20 byte tidak memicu over-read.
+            let mut rel_20 = [0u8; 20];
+            rel_20[0] = 1;
+            rel_20[2..4].copy_from_slice(&0x8004u16.to_le_bytes()); // SE_SELF_RELATIVE | SE_DACL_PRESENT
             let mut dst = SecurityDescriptorLayout::default();
             assert_eq!(
                 advapi32_make_absolute_sd(
-                    core::ptr::from_ref(&src).cast(),
+                    rel_20.as_ptr(),
                     core::ptr::from_mut(&mut dst).cast(),
                     &mut abs_len,
                     core::ptr::null_mut(),
@@ -357,7 +369,7 @@ mod tests {
                 1
             );
             assert_eq!(dst.revision, 1);
-            assert_eq!(dst.control & 0x8000, 0);
+            assert_eq!(dst.control, 0x0004);
             assert_eq!([dacl_len, sacl_len, owner_len, group_len], [0, 0, 0, 0]);
             assert!(resolve_advapi32_symbol(SymbolLookup::Name("MakeAbsoluteSD")).is_some());
         });

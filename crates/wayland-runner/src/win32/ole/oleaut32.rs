@@ -341,8 +341,11 @@ pub(super) extern "win64" fn oa_safearray_create(
         (*sa).c_locks = 0;
         (*sa)._pad = 0;
         (*sa).pv_data = data_ptr;
-        let dst_bounds = raw_desc.add(24).cast::<SafeArrayBoundLayout>();
-        core::ptr::copy_nonoverlapping(rgsabound, dst_bounds, dims_usize);
+        core::ptr::copy_nonoverlapping(
+            rgsabound.cast::<u8>(),
+            raw_desc.add(24),
+            dims_usize.saturating_mul(core::mem::size_of::<SafeArrayBoundLayout>()),
+        );
         sa
     }
 }

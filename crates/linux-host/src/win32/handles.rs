@@ -221,9 +221,12 @@ const fn build_minimal_pe64_stub() -> AlignedPeStub {
     b[0x54] = 0xF0;
     b[0x56] = 0x22;
     b[0x57] = 0x20;
-    // IMAGE_OPTIONAL_HEADER64: Magic=0x020B, SizeOfImage=0x1000, SizeOfHeaders=0x200, 16 dirs.
+    // IMAGE_OPTIONAL_HEADER64: Magic=0x020B, SectionAlignment=0x1000, FileAlignment=0x200,
+    // SizeOfImage=0x1000, SizeOfHeaders=0x200, NumberOfRvaAndSizes=16.
     b[0x58] = 0x0B;
     b[0x59] = 0x02;
+    b[0x79] = 0x10;
+    b[0x7D] = 0x02;
     b[0x91] = 0x10;
     b[0x95] = 0x02;
     b[0xC4] = 16;
@@ -315,6 +318,16 @@ mod tests {
                 assert_eq!(
                     ptr.add(e_lfanew + 0x18).cast::<u16>().read_unaligned(),
                     0x020B
+                );
+                assert_eq!(
+                    ptr.add(0x78).cast::<u32>().read_unaligned(),
+                    0x1000,
+                    "SectionAlignment must be 0x1000"
+                );
+                assert_eq!(
+                    ptr.add(0x7C).cast::<u32>().read_unaligned(),
+                    0x0200,
+                    "FileAlignment must be 0x200"
                 );
                 assert_eq!(
                     ptr.add(e_lfanew + 0x88).cast::<u32>().read_unaligned(),
