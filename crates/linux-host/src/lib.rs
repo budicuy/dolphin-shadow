@@ -5,7 +5,6 @@
 
 pub mod platform;
 pub mod cef_os_wave5b;
-pub mod dxvk_support_api;
 pub mod runtime;
 pub mod win32;
 pub mod ipc;
@@ -14,8 +13,6 @@ pub mod kernel32_wave3a;
 mod kernel32_wave3a_stubs;
 pub mod os_builtins_wave3a;
 pub mod os_wave5a;
-pub mod scm_device_api;
-pub mod token_crypto_wave5c;
 pub mod win64_api;
 
 use portable_executable::PortableExecutableError;

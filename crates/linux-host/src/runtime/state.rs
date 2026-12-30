@@ -328,8 +328,8 @@ impl RuntimeState {
         if HandleTable::is_pseudo_console_handle(handle).is_some() {
             return CloseOutcome::simple(1);
         }
-        if crate::token_crypto_wave5c::is_token_handle(handle.0) {
-            return CloseOutcome::simple(i32::from(crate::token_crypto_wave5c::close_token_handle(
+        if crate::win32::advapi32::token_crypto::is_token_handle(handle.0) {
+            return CloseOutcome::simple(i32::from(crate::win32::advapi32::token_crypto::close_token_handle(
                 handle.0,
             )));
         }

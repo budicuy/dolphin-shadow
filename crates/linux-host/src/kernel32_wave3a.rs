@@ -4177,7 +4177,7 @@ mod tests {
                 checked_k32 += 1;
             } else if entry.library == "ntdll.dll" {
                 assert!(
-                    crate::dxvk_support_api::resolve_ntdll_symbol(SymbolLookup::Name(entry.name))
+                    crate::win32::ntdll::resolve_ntdll_symbol(SymbolLookup::Name(entry.name))
                         .is_some(),
                     "missing ntdll.dll!{}",
                     entry.name
@@ -4251,7 +4251,7 @@ mod tests {
         let get_ver_addr = lookup_k32("GetVersion");
         let heap_destroy_addr = lookup_k32("HeapDestroy");
 
-        let setup_inst_w = match crate::dxvk_support_api::resolve_setupapi_symbol(
+        let setup_inst_w = match crate::win32::advapi32::dxvk_base::resolve_setupapi_symbol(
             SymbolLookup::Name("SetupDiGetDeviceInstanceIdW"),
         ) {
             Some(va) => {

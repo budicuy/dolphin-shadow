@@ -583,7 +583,7 @@ extern "win64" fn win64_exit_process(exit_code: u32) -> ! {
         let _ = sys_write(FileDescriptor::from_raw(2), &msg);
         let _ = with_current_thread(|ctx| ctx.dump_call_ring_to_stderr());
     }
-    crate::dxvk_support_api::set_process_shutdown_in_progress(true);
+    crate::win32::ntdll::set_process_shutdown_in_progress(true);
     // Kumpulkan callback di dalam borrow singkat, lalu eksekusi DI LUAR `with_runtime`
     // agar `DllMain(DLL_PROCESS_DETACH)` / destructor FLS tidak memicu deadlock maupun aliasing.
     let detach_callbacks = with_runtime(|state| state.module_loader.take_detach_callbacks());
@@ -2562,7 +2562,7 @@ pub fn handler_address(id: SymbolId) -> VirtualAddress {
     if let Some(addr) = crate::win32::msvcrt::handler_address(id) {
         return addr;
     }
-    if let Some(addr) = crate::dxvk_support_api::handler_address(id) {
+    if let Some(addr) = crate::win32::advapi32::dxvk_base::handler_address(id) {
         return addr;
     }
     let raw = match id {
@@ -4642,7 +4642,7 @@ pub(crate) extern "win64" fn win64_device_io_control(
     })
     .flatten()
     {
-        return crate::scm_device_api::handle_virtual_device_ioctl(
+        return crate::win32::advapi32::scm::handle_virtual_device_ioctl(
             dev_id,
             io_control_code,
             in_size,
@@ -6204,7 +6204,7 @@ pub(crate) mod tests {
         let lock = crate::runtime::sync_primitives::FutexLock::new(state);
         let _guard = ActiveRuntimeGuard::install(&lock);
 
-        let Some(rtl_status_va) = crate::dxvk_support_api::resolve_ntdll_symbol(
+        let Some(rtl_status_va) = crate::win32::ntdll::resolve_ntdll_symbol(
             portable_executable::SymbolLookup::Name("RtlGetLastNtStatus"),
         ) else {
             panic!("ntdll.dll!RtlGetLastNtStatus must resolve");

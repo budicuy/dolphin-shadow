@@ -12,10 +12,12 @@ use windows_runtime::core::trace_filter::TraceFilter;
 
 use crate::HostError;
 use crate::platform::crash_handler::install_crash_handlers;
-use crate::dxvk_support_api::{
-    BUILTIN_ADVAPI32_HANDLE, BUILTIN_NTDLL_HANDLE, BUILTIN_SETUPAPI_HANDLE, BUILTIN_VERSION_HANDLE,
-    resolve_advapi32_symbol, resolve_ntdll_symbol, resolve_setupapi_symbol, resolve_version_symbol,
-    set_process_shutdown_in_progress,
+use crate::win32::advapi32::dxvk_base::{
+    BUILTIN_ADVAPI32_HANDLE, BUILTIN_SETUPAPI_HANDLE, BUILTIN_VERSION_HANDLE,
+    resolve_advapi32_symbol, resolve_setupapi_symbol, resolve_version_symbol,
+};
+use crate::win32::ntdll::{
+    BUILTIN_NTDLL_HANDLE, resolve_ntdll_symbol, set_process_shutdown_in_progress,
 };
 use crate::platform::filesystem::HostFilesystem;
 use crate::runtime::module_loader::ModuleLoader;

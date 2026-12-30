@@ -1161,32 +1161,32 @@ pub fn resolve_advapi32_wave3a_symbol(name: &str) -> Option<VirtualAddress> {
         "CryptGenRandom" => (advapi32_crypt_gen_random as *const ()).addr(),
         "SystemFunction036" => (advapi32_system_function_036 as *const ()).addr(),
         "AdjustTokenPrivileges" => (adv_stub_adj_tok as *const ()).addr(),
-        "ChangeServiceConfigW" => (crate::scm_device_api::advapi32_change_service_config_w as *const ()).addr(),
-        "CloseServiceHandle" => (crate::scm_device_api::advapi32_close_service_handle as *const ()).addr(),
-        "ControlService" => (crate::scm_device_api::advapi32_control_service as *const ()).addr(),
+        "ChangeServiceConfigW" => (crate::win32::advapi32::scm::advapi32_change_service_config_w as *const ()).addr(),
+        "CloseServiceHandle" => (crate::win32::advapi32::scm::advapi32_close_service_handle as *const ()).addr(),
+        "ControlService" => (crate::win32::advapi32::scm::advapi32_control_service as *const ()).addr(),
         "ConvertSidToStringSidW" => (advapi32_convert_sid_to_string_sid_w as *const ()).addr(),
-        "CreateServiceW" => (crate::scm_device_api::advapi32_create_service_w as *const ()).addr(),
+        "CreateServiceW" => (crate::win32::advapi32::scm::advapi32_create_service_w as *const ()).addr(),
         "CryptDecrypt" => (adv_stub_crypt_dec as *const ()).addr(),
         "CryptDeriveKey" => (adv_stub_crypt_der as *const ()).addr(),
         "CryptDestroyKey" => (adv_stub_crypt_dk as *const ()).addr(),
         "CryptEncrypt" => (adv_stub_crypt_enc as *const ()).addr(),
         "CryptSetKeyParam" => (adv_stub_crypt_skp as *const ()).addr(),
-        "DeleteService" => (crate::scm_device_api::advapi32_delete_service as *const ()).addr(),
+        "DeleteService" => (crate::win32::advapi32::scm::advapi32_delete_service as *const ()).addr(),
         "DeregisterEventSource" => (adv_stub_dereg_ev as *const ()).addr(),
-        "EnumServicesStatusExW" => (crate::scm_device_api::advapi32_enum_services_status_ex_w as *const ()).addr(),
+        "EnumServicesStatusExW" => (crate::win32::advapi32::scm::advapi32_enum_services_status_ex_w as *const ()).addr(),
         "GetCurrentHwProfileA" => (adv_stub_hw_prof as *const ()).addr(),
         "GetSidSubAuthority" => (adv_stub_sid_sub as *const ()).addr(),
         "LookupAccountNameW" => (adv_stub_lk_acct_n as *const ()).addr(),
         "LookupAccountSidW" => (adv_stub_lk_acct_s as *const ()).addr(),
         "LookupPrivilegeValueW" => (adv_stub_lk_priv as *const ()).addr(),
-        "OpenSCManagerW" => (crate::scm_device_api::advapi32_open_sc_manager_w as *const ()).addr(),
-        "OpenServiceW" => (crate::scm_device_api::advapi32_open_service_w as *const ()).addr(),
+        "OpenSCManagerW" => (crate::win32::advapi32::scm::advapi32_open_sc_manager_w as *const ()).addr(),
+        "OpenServiceW" => (crate::win32::advapi32::scm::advapi32_open_service_w as *const ()).addr(),
         "OpenThreadToken" => (adv_stub_open_ttok as *const ()).addr(),
-        "QueryServiceStatus" => (crate::scm_device_api::advapi32_query_service_status as *const ()).addr(),
-        "QueryServiceStatusEx" => (crate::scm_device_api::advapi32_query_service_status_ex as *const ()).addr(),
+        "QueryServiceStatus" => (crate::win32::advapi32::scm::advapi32_query_service_status as *const ()).addr(),
+        "QueryServiceStatusEx" => (crate::win32::advapi32::scm::advapi32_query_service_status_ex as *const ()).addr(),
         "RegisterEventSourceW" => (adv_stub_reg_ev as *const ()).addr(),
         "ReportEventW" => (adv_stub_rep_ev as *const ()).addr(),
-        "StartServiceW" => (crate::scm_device_api::advapi32_start_service_w as *const ()).addr(),
+        "StartServiceW" => (crate::win32::advapi32::scm::advapi32_start_service_w as *const ()).addr(),
         "RegOpenKeyW" => (advapi32_reg_open_key_w as *const ()).addr(),
         "RegDeleteValueW" => (advapi32_reg_delete_value_w as *const ()).addr(),
         "RegEnumKeyExA" => (advapi32_reg_enum_key_ex_a as *const ()).addr(),
@@ -1202,7 +1202,7 @@ pub fn resolve_advapi32_wave3a_symbol(name: &str) -> Option<VirtualAddress> {
         "CryptSetHashParam" => (adv_stub_crypt_set_hp as *const ()).addr(),
         "CryptSignHashW" => (adv_stub_crypt_sign_hw as *const ()).addr(),
         _ => {
-            if let Some(va) = crate::token_crypto_wave5c::resolve_token_crypto_wave5c_symbol(name) {
+            if let Some(va) = crate::win32::advapi32::resolve_token_crypto_symbol(name) {
                 return Some(va);
             }
             return crate::os_wave5a::resolve_advapi32_wave5a_symbol(name);
@@ -2216,13 +2216,13 @@ mod tests {
         let registry = SymbolRegistry::os_core();
         let resolve = |lib: &str, name: &str| match lib {
             "advapi32.dll" => {
-                crate::dxvk_support_api::resolve_advapi32_symbol(SymbolLookup::Name(name))
+                crate::win32::advapi32::dxvk_base::resolve_advapi32_symbol(SymbolLookup::Name(name))
             }
             "version.dll" => {
-                crate::dxvk_support_api::resolve_version_symbol(SymbolLookup::Name(name))
+                crate::win32::advapi32::dxvk_base::resolve_version_symbol(SymbolLookup::Name(name))
             }
             "setupapi.dll" => {
-                crate::dxvk_support_api::resolve_setupapi_symbol(SymbolLookup::Name(name))
+                crate::win32::advapi32::dxvk_base::resolve_setupapi_symbol(SymbolLookup::Name(name))
             }
             "shell32.dll" => resolve_shell32_symbol(SymbolLookup::Name(name)),
             "shlwapi.dll" => resolve_shlwapi_symbol(SymbolLookup::Name(name)),
@@ -2355,7 +2355,7 @@ mod tests {
         );
         assert_eq!(cb_tiny, 4);
 
-        let open_a_addr = match crate::dxvk_support_api::resolve_advapi32_symbol(
+        let open_a_addr = match crate::win32::advapi32::dxvk_base::resolve_advapi32_symbol(
             SymbolLookup::Name("RegOpenKeyExA"),
         ) {
             Some(va) => va.as_u64(),
@@ -2390,7 +2390,7 @@ mod tests {
 
     #[test]
     fn advapi32_system_function_036_fills_random_bytes_and_handles_null_or_zero() {
-        let Some(va) = crate::dxvk_support_api::resolve_advapi32_symbol(
+        let Some(va) = crate::win32::advapi32::dxvk_base::resolve_advapi32_symbol(
             SymbolLookup::Name("SystemFunction036"),
         ) else {
             panic!("missing advapi32.dll!SystemFunction036");
@@ -2467,12 +2467,12 @@ mod tests {
             "EventWrite",
         ] {
             assert!(
-                crate::dxvk_support_api::resolve_advapi32_symbol(SymbolLookup::Name(name)).is_some(),
+                crate::win32::advapi32::dxvk_base::resolve_advapi32_symbol(SymbolLookup::Name(name)).is_some(),
                 "missing advapi32.dll!{name}"
             );
         }
         let Some(ev_reg_va) =
-            crate::dxvk_support_api::resolve_advapi32_symbol(SymbolLookup::Name("EventRegister"))
+            crate::win32::advapi32::dxvk_base::resolve_advapi32_symbol(SymbolLookup::Name("EventRegister"))
         else {
             panic!("missing EventRegister");
         };
@@ -2519,7 +2519,7 @@ mod tests {
         );
         let _guard = crate::win64_api::ActiveRuntimeGuard::install(&lock);
 
-        let Some(sid_va) = crate::dxvk_support_api::resolve_advapi32_symbol(SymbolLookup::Name(
+        let Some(sid_va) = crate::win32::advapi32::dxvk_base::resolve_advapi32_symbol(SymbolLookup::Name(
             "ConvertSidToStringSidW",
         )) else {
             panic!("missing ConvertSidToStringSidW");

@@ -1,10 +1,10 @@
 // Copyright (c) budicuy by dolphin developer 2026
-//! Enumerasi perangkat HID via `setupapi.dll` dengan fallback bersih ke `linux_host::dxvk_support_api`.
+//! Enumerasi perangkat HID via `setupapi.dll` dengan fallback bersih ke `linux_host::win32::advapi32::dxvk_base`.
 
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
-use linux_host::dxvk_support_api;
+use linux_host::win32::advapi32::dxvk_base;
 use linux_host::set_last_error_code;
 use portable_executable::{SymbolLookup, VirtualAddress};
 use windows_runtime::input::hid_gamepad::{
@@ -16,7 +16,7 @@ use windows_runtime::utf8_to_utf16le;
 use crate::evdev_hub::global_evdev_hub;
 
 /// Handle modul builtin `setupapi.dll` (berbagi slot dengan stub DXVK `linux-host`).
-pub const BUILTIN_SETUPAPI_HANDLE: ModuleHandle = dxvk_support_api::BUILTIN_SETUPAPI_HANDLE;
+pub const BUILTIN_SETUPAPI_HANDLE: ModuleHandle = dxvk_base::BUILTIN_SETUPAPI_HANDLE;
 
 const INVALID_HANDLE_VALUE: u64 = u64::MAX;
 const DEVINFO_HANDLE_BASE: u64 = 0x5345_0000_0000_0001;
@@ -715,7 +715,7 @@ extern "win64" fn setup_di_destroy_device_info_list(device_info_set: u64) -> u32
 /// resolve_setupapi_symbol - Resolver modul builtin `setupapi.dll` untuk enumerasi HID (+ fallback DXVK).
 pub fn resolve_setupapi_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> {
     let SymbolLookup::Name(name) = lookup else {
-        return dxvk_support_api::resolve_setupapi_symbol(lookup);
+        return dxvk_base::resolve_setupapi_symbol(lookup);
     };
     let addr = match name {
         "SetupDiGetClassDevsW" => (setup_di_get_class_devs_w as *const ()).addr(),
@@ -738,7 +738,7 @@ pub fn resolve_setupapi_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddres
         "SetupDiOpenDeviceInterfaceW" => (setup_di_open_device_interface_w as *const ()).addr(),
         "SetupDiGetDevicePropertyW" => (setup_di_get_device_property_w as *const ()).addr(),
         "SetupDiDestroyDeviceInfoList" => (setup_di_destroy_device_info_list as *const ()).addr(),
-        _ => return dxvk_support_api::resolve_setupapi_symbol(lookup),
+        _ => return dxvk_base::resolve_setupapi_symbol(lookup),
     };
     Some(VirtualAddress::new(u64::try_from(addr).ok()?))
 }
