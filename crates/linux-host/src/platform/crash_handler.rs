@@ -410,7 +410,7 @@ extern "C" fn crash_signal_handler(sig: i32, siginfo: *const u8, ucontext: *cons
         dump_host_map_for_rip(rip, si_addr);
     }
     // SAFETY: `current_thread_context` dan `dump_call_ring_to_stderr` 100% async-signal-safe (tanpa lock/heap).
-    if let Some(ctx_ptr) = unsafe { crate::thread_context::ThreadContext::current_thread_context() }
+    if let Some(ctx_ptr) = unsafe { crate::runtime::thread::ThreadContext::current_thread_context() }
     {
         // SAFETY: `ctx_ptr` menunjuk `ThreadContext` milik thread yang sedang mengalami crash.
         let (stack_limit, stack_base) = unsafe { (*ctx_ptr).stack_bounds() };
@@ -504,7 +504,7 @@ pub fn install_crash_handlers() -> Result<(), HostError> {
         unsafe { sys_rt_sigaction(sig, &action, core::ptr::null_mut()) }
             .map_err(HostError::SyscallFailed)?;
     }
-    crate::thread_suspend::install_suspend_signal_handler()?;
+    crate::runtime::thread::suspend::install_suspend_signal_handler()?;
     Ok(())
 }
 

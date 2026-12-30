@@ -23,7 +23,7 @@ use crate::msvcrt_api::resolve_msvcrt_symbol;
 use crate::platform::ntsync_device::LinuxNtSyncDevice;
 use crate::runtime::sync_primitives::FutexLock;
 use crate::platform::syscall::{FileDescriptor, sys_write};
-use crate::thread_context::ThreadContext;
+use crate::runtime::thread::ThreadContext;
 use crate::platform::trap_thunk::TrapTable;
 use crate::win64_api::{
     ActiveRuntimeGuard, BUILTIN_KERNEL32_HANDLE, BUILTIN_MSVCRT_HANDLE, RuntimeState,
@@ -76,7 +76,7 @@ pub struct RunnerOptions<'a> {
     /// Kebijakan pencatatan kegagalan `LoadLibrary*`/`GetProcAddress`.
     pub loader_trace: windows_runtime::core::trace_filter::LoaderTraceMode,
     /// Spawner thread OS kustom (`None` memakai raw `clone()` default).
-    pub thread_spawner: Option<&'static dyn crate::thread_manager::ThreadSpawner>,
+    pub thread_spawner: Option<&'static dyn crate::runtime::thread::ThreadSpawner>,
     /// Spawner proses anak kustom untuk `CreateProcessW` (`None` bila belum diaktifkan).
     pub process_spawner: Option<&'static dyn crate::runtime::process_manager::ProcessSpawner>,
     /// Hook resolusi DNS host untuk `ws2_32!getaddrinfo` (`None` = hanya IPv4/IPv6 literal).
@@ -653,7 +653,7 @@ pub fn load_and_run_executable_with_options(
     ) {
         let main_id = state.thread_manager.allocate_id();
         let main_tid = windows_runtime::core::nt_types::ThreadId(crate::platform::syscall::sys_gettid());
-        if let Ok(main_cb) = crate::thread_manager::ThreadControlBlock::new_for_main_thread(
+        if let Ok(main_cb) = crate::runtime::thread::ThreadControlBlock::new_for_main_thread(
             main_id,
             main_done_ev,
             main_tid,

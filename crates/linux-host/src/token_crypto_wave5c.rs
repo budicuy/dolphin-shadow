@@ -729,7 +729,7 @@ mod tests {
     use crate::crypto_provider::{
         CRYPTO_PROVIDER_TEST_LOCK, CryptoProvider, CryptoProviderError, set_crypto_provider,
     };
-    use crate::thread_context::ThreadContext;
+    use crate::runtime::thread::ThreadContext;
     use crate::win64_api::win64_get_last_error;
     use windows_runtime::net_crypto::crypto_types::{CipherChainingMode, CryptoAlgorithm};
 

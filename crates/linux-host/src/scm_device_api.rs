@@ -591,7 +591,7 @@ mod tests {
 
     #[test]
     fn scm_device_api_full_lifecycle_registers_virtual_device_and_handles_devio() {
-        let mut thread_ctx = match crate::thread_context::ThreadContext::allocate(
+        let mut thread_ctx = match crate::runtime::thread::ThreadContext::allocate(
             0x1_4000_0000,
             0x7FFF_1000,
             0x7FFF_0000,

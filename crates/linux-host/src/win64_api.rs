@@ -45,8 +45,8 @@ use crate::platform::syscall::{
     sys_nanosleep, sys_read, sys_sched_yield, sys_unlinkat, sys_write,
 };
 use crate::runtime::module_loader::{DllCallReason, PendingModuleCallback};
-use crate::thread_context::{FlsCallbackFn, ThreadContext};
-use crate::thread_manager::{GuestThreadStart, ThreadControlBlock};
+use crate::runtime::thread::{FlsCallbackFn, ThreadContext};
+use crate::runtime::thread::{GuestThreadStart, ThreadControlBlock};
 
 const FILE_TYPE_UNKNOWN: u32 = 0x0000;
 const FILE_TYPE_DISK: u32 = 0x0001;
@@ -2678,7 +2678,7 @@ pub fn handler_address(id: SymbolId) -> VirtualAddress {
         SymbolId::IsDBCSLeadByteEx => (win64_is_dbcs_lead_byte_ex as *const ()).addr(),
         SymbolId::LocalFree => (win64_local_free as *const ()).addr(),
         SymbolId::ProcessIdToSessionId => (win64_process_id_to_session_id as *const ()).addr(),
-        SymbolId::ResumeThread => (crate::thread_suspend::k32_resume_thread as *const ()).addr(),
+        SymbolId::ResumeThread => (crate::runtime::thread::suspend::k32_resume_thread as *const ()).addr(),
         SymbolId::RtlUnwindEx => (win64_rtl_unwind_ex as *const ()).addr(),
         SymbolId::SetThreadPriority => (win64_set_thread_priority as *const ()).addr(),
         SymbolId::SleepConditionVariableCS => {
@@ -2764,7 +2764,7 @@ pub fn finalize_thread_exit_without_os_exit(exit_code: u32) -> bool {
 extern "C" fn guest_thread_exit_hook(exit_code: u32) -> ! {
     let spawner = with_runtime(|state| state.thread_spawner)
         .flatten()
-        .unwrap_or(&crate::thread_manager::RAW_CLONE_SPAWNER);
+        .unwrap_or(&crate::runtime::thread::RAW_CLONE_SPAWNER);
     if finalize_thread_exit_without_os_exit(exit_code) {
         spawner.exit_current_thread(exit_code);
     }
@@ -2798,7 +2798,7 @@ pub(crate) extern "win64" fn win64_create_thread(
             .ok()?;
         let spawner = state
             .thread_spawner
-            .unwrap_or(&crate::thread_manager::RAW_CLONE_SPAWNER);
+            .unwrap_or(&crate::runtime::thread::RAW_CLONE_SPAWNER);
         Some((peb_base, tls_templates, obj_id, done_event, spawner))
     })
     .flatten();
@@ -2809,7 +2809,7 @@ pub(crate) extern "win64" fn win64_create_thread(
     };
 
     let req_stack = usize::try_from(stack_size).unwrap_or(0);
-    let spawned = spawner.spawn(crate::thread_manager::ThreadLaunchRequest {
+    let spawned = spawner.spawn(crate::runtime::thread::ThreadLaunchRequest {
         id: obj_id,
         done_event,
         peb_image_base: peb_base,
@@ -2946,7 +2946,7 @@ fn duplicate_handle_inner(state: &mut RuntimeState, source: Handle) -> Option<Ha
             return match state.handles.insert(HandleEntry::Thread(obj_id)) {
                 Some(h) => {
                     let effective_tid = if tid != 0 { tid } else { sys_gettid() };
-                    crate::thread_suspend::cache_handle_tid(h.0, effective_tid);
+                    crate::runtime::thread::suspend::cache_handle_tid(h.0, effective_tid);
                     Some(h)
                 }
                 None => {
@@ -3022,7 +3022,7 @@ fn duplicate_handle_inner(state: &mut RuntimeState, source: Handle) -> Option<Ha
         return None;
     };
     if let Some(tid) = duplicated_thread_tid {
-        crate::thread_suspend::cache_handle_tid(inserted.0, tid);
+        crate::runtime::thread::suspend::cache_handle_tid(inserted.0, tid);
     }
     Some(inserted)
 }
@@ -3051,7 +3051,7 @@ pub(crate) extern "win64" fn win64_open_thread(
         };
         match state.handles.insert(HandleEntry::Thread(obj_id)) {
             Some(h) => {
-                crate::thread_suspend::cache_handle_tid(h.0, thread_id);
+                crate::runtime::thread::suspend::cache_handle_tid(h.0, thread_id);
                 Some(h.0)
             }
             None => {
@@ -5903,7 +5903,7 @@ pub(crate) mod tests {
         assert_eq!(open_thread(0x001F_FFFF, 0, 0x7FFF_FFFE), 0);
 
         let mut ctx = X64Context::default();
-        assert_eq!(crate::thread_suspend::k32_get_thread_context(h_opened, &mut ctx), 1);
+        assert_eq!(crate::runtime::thread::suspend::k32_get_thread_context(h_opened, &mut ctx), 1);
 
         let mut h_dup = 0u64;
         assert_eq!(
@@ -5920,7 +5920,7 @@ pub(crate) mod tests {
         );
         assert_ne!(h_dup, 0);
         assert_ne!(h_dup, CURRENT_THREAD_PSEUDO_HANDLE);
-        assert_eq!(crate::thread_suspend::k32_get_thread_context(h_dup, &mut ctx), 1);
+        assert_eq!(crate::runtime::thread::suspend::k32_get_thread_context(h_dup, &mut ctx), 1);
 
         assert_eq!(win64_close_handle(h_opened), 1);
         assert_eq!(win64_close_handle(h_dup), 1);

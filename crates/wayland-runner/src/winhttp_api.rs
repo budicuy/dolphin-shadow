@@ -11,7 +11,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
 use linux_host::set_last_error_code;
-use linux_host::thread_context::ThreadContext;
+use linux_host::runtime::thread::ThreadContext;
 use portable_executable::{SymbolLookup, VirtualAddress};
 use windows_runtime::core::nt_types::ModuleHandle;
 

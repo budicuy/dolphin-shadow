@@ -31,7 +31,7 @@ use crate::platform::syscall::{
     sys_clock_gettime_monotonic_ns, sys_close, sys_openat, sys_read, sys_renameat, sys_symlinkat,
     sys_unlinkat, sys_write,
 };
-use crate::thread_manager::GuestThreadStart;
+use crate::runtime::thread::GuestThreadStart;
 use crate::win64_api::{
     read_wide_c_str, resolve_waitable_ntsync, set_current_last_error, trace_named_call,
     win64_close_handle, win64_create_thread, win64_delete_file_w, win64_free_library,
@@ -3146,7 +3146,7 @@ mod tests {
     #[test]
     fn iocp_move_file_w_ex_replace_and_copy_file_w_work_on_real_files() {
         use crate::platform::syscall::{O_CLOEXEC, O_CREAT, O_RDONLY, O_RDWR, O_TRUNC, sys_mkdirat, sys_openat, sys_read, sys_write};
-        use crate::thread_context::ThreadContext;
+        use crate::runtime::thread::ThreadContext;
         use crate::win64_api::win64_get_last_error;
 
         struct MoveTestGsGuard(ThreadContext);

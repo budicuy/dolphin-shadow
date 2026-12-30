@@ -9,7 +9,7 @@ use std::os::unix::process::CommandExt;
 use std::sync::Arc;
 
 use linux_host::HostError;
-use linux_host::thread_manager::{
+use linux_host::runtime::thread::{
     BootstrapExit, ThreadControlBlock, ThreadLaunchRequest, ThreadSpawner,
     destroy_unused_child_bootstrap, prepare_child_bootstrap, run_child_bootstrap_and_return,
 };
@@ -417,8 +417,8 @@ mod tests {
     use super::*;
     use core::arch::asm;
     use linux_host::platform::ntsync_device::LinuxNtSyncDevice;
-    use linux_host::thread_context::ThreadContext;
-    use linux_host::thread_manager::ThreadManager;
+    use linux_host::runtime::thread::ThreadContext;
+    use linux_host::runtime::thread::ThreadManager;
     use linux_host::{DllCallReason, runtime::module_loader::PendingModuleCallback};
     use smallvec::SmallVec;
     use windows_runtime::core::nt_types::WaitMode;

@@ -2565,7 +2565,7 @@ mod tests {
             assert_eq!(convert_sid(core::ptr::null(), &mut out_wstr), 0);
 
             // SID dengan SubAuthorityCount > 15 wajib ditolak dengan ERROR_INVALID_SID (1337).
-            let mut thread_ctx = match crate::thread_context::ThreadContext::allocate(
+            let mut thread_ctx = match crate::runtime::thread::ThreadContext::allocate(
                 0x1_4000_0000,
                 0x7FFF_1000,
                 0x7FFF_0000,

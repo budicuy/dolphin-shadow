@@ -7,7 +7,7 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use windows_runtime::INFINITE;
 
 use crate::platform::syscall::{Errno, sys_clock_gettime_monotonic_ns, sys_futex_wait, sys_futex_wake};
-use crate::thread_context::ThreadContext;
+use crate::runtime::thread::ThreadContext;
 
 const CS_UNLOCKED: u32 = u32::MAX;
 const CS_LOCKED_UNCONTENDED: u32 = 0;

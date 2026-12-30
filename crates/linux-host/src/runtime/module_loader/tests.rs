@@ -5,7 +5,7 @@ use alloc::vec::Vec;
 use windows_runtime::core::module_table::{ModuleEntry, ModuleInitState, ModuleOrigin};
 
 use crate::platform::syscall::{MAP_ANONYMOUS, MAP_PRIVATE, sys_mmap};
-use crate::thread_context::ThreadContext;
+use crate::runtime::thread::ThreadContext;
 use super::*;
 
 fn probe_resolver(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> {

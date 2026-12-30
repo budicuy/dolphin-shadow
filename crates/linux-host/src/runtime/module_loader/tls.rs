@@ -13,7 +13,7 @@ use windows_runtime::core::module_table::ModuleInitState;
 use windows_runtime::core::nt_types::ModuleHandle;
 
 use crate::HostError;
-use crate::thread_context::ThreadContext;
+use crate::runtime::thread::ThreadContext;
 use super::{DllCallReason, ModuleLoader, StaticTlsTemplate, signed_delta};
 
 pub(super) struct StaticTlsSetup {

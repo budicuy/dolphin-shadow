@@ -22,9 +22,6 @@ pub mod msvcrt_api;
 pub mod os_builtins_wave3a;
 pub mod os_wave5a;
 pub mod scm_device_api;
-pub mod thread_context;
-pub mod thread_manager;
-pub mod thread_suspend;
 pub mod thin_modules_wave4c;
 pub mod token_crypto_wave5c;
 pub mod truetype;
@@ -59,7 +56,7 @@ pub use runtime::sync_primitives::{
     SrwLockLayout,
 };
 pub use platform::syscall::{Errno, FileDescriptor};
-pub use thread_manager::{
+pub use runtime::thread::{
     BootstrapExit, GuestThreadStart, RAW_CLONE_SPAWNER, RawCloneSpawner, STILL_ACTIVE,
     SpawnedThreadHandle, ThreadControlBlock, ThreadJoinFn, ThreadLaunchRequest, ThreadManager,
     ThreadSpawner, destroy_unused_child_bootstrap, prepare_child_bootstrap,

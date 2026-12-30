@@ -4605,7 +4605,7 @@ mod tests {
                 offset_high: 0,
                 h_event: 0,
             };
-            let mut thread_ctx = match crate::thread_context::ThreadContext::allocate(
+            let mut thread_ctx = match crate::runtime::thread::ThreadContext::allocate(
                 0x1_4000_0000,
                 0x7FFF_1000,
                 0x7FFF_0000,
@@ -4651,7 +4651,7 @@ mod tests {
     #[test]
     fn kernel32_named_and_anonymous_file_mapping_share_memory_across_handles() {
         let _serial = crate::win64_api::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
-        let mut thread_ctx = match crate::thread_context::ThreadContext::allocate(
+        let mut thread_ctx = match crate::runtime::thread::ThreadContext::allocate(
             0x1_4000_0000,
             0x7FFF_1000,
             0x7FFF_0000,
@@ -4851,7 +4851,7 @@ mod tests {
     #[test]
     fn k32_terminate_process_rejects_invalid_handle_instead_of_killing_self() {
         let _serial = crate::win64_api::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
-        let mut thread_ctx = match crate::thread_context::ThreadContext::allocate(
+        let mut thread_ctx = match crate::runtime::thread::ThreadContext::allocate(
             0x1_4000_0000,
             0x7FFF_1000,
             0x7FFF_0000,
@@ -4886,7 +4886,7 @@ mod tests {
     #[test]
     fn k32_get_process_id_and_open_process_return_real_handles_and_target_pids() {
         let _serial = crate::win64_api::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
-        let mut thread_ctx = match crate::thread_context::ThreadContext::allocate(
+        let mut thread_ctx = match crate::runtime::thread::ThreadContext::allocate(
             0x1_4000_0000,
             0x7FFF_1000,
             0x7FFF_0000,
@@ -4931,7 +4931,7 @@ mod tests {
     #[test]
     fn k32_get_exit_code_process_reports_still_active_for_synthetic_parent_and_live_remote_pid() {
         let _serial = crate::win64_api::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
-        let mut thread_ctx = match crate::thread_context::ThreadContext::allocate(
+        let mut thread_ctx = match crate::runtime::thread::ThreadContext::allocate(
             0x1_4000_0000,
             0x7FFF_1000,
             0x7FFF_0000,

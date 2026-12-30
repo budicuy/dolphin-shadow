@@ -27,8 +27,8 @@ use crate::platform::trap_thunk::TrapTable;
 use crate::runtime::image_loader::SymbolTraceMode;
 use crate::runtime::process_heap::ProcessHeapPool;
 use crate::runtime::sync_primitives::FutexLock;
-use crate::thread_context::{FlsCallbackFn, ThreadContext};
-use crate::thread_manager::{ThreadControlBlock, ThreadManager};
+use crate::runtime::thread::{FlsCallbackFn, ThreadContext};
+use crate::runtime::thread::{ThreadControlBlock, ThreadManager};
 
 /// Serializes unit tests that install global `ACTIVE_RUNTIME` or assert closed FD numbers.
 #[cfg(test)]
@@ -128,7 +128,7 @@ pub struct RuntimeState {
     pub(crate) main_thread_tls_array_ptr: u64,
     pub(crate) propagated_tls_blocks: SmallVec<[(NonNull<u8>, usize); 32]>,
     pub(crate) trace_mode: SymbolTraceMode,
-    pub(crate) thread_spawner: Option<&'static dyn crate::thread_manager::ThreadSpawner>,
+    pub(crate) thread_spawner: Option<&'static dyn crate::runtime::thread::ThreadSpawner>,
     pub(crate) service_table: windows_runtime::sync::service_table::ServiceTable,
     pub(crate) device_namespace: windows_runtime::sync::device_namespace::DeviceNamespace,
     pub(crate) iocp_table: crate::iocp_threadpool_api::IocpTable,
@@ -300,7 +300,7 @@ impl RuntimeState {
     /// Jika `None`, `CreateThread` memakai `RAW_CLONE_SPAWNER`.
     pub fn set_thread_spawner(
         &mut self,
-        spawner: Option<&'static dyn crate::thread_manager::ThreadSpawner>,
+        spawner: Option<&'static dyn crate::runtime::thread::ThreadSpawner>,
     ) {
         self.thread_spawner = spawner;
     }
@@ -357,7 +357,7 @@ impl RuntimeState {
                 }
             }
             HandleEntry::Thread(thread_obj_id) => {
-                crate::thread_suspend::clear_cached_handle(handle.0);
+                crate::runtime::thread::suspend::clear_cached_handle(handle.0);
                 CloseOutcome {
                     ok: 1,
                     thread_ref: self.thread_manager.get(thread_obj_id),

@@ -777,7 +777,7 @@ pub(crate) extern "win64" fn msvcrt_abort() -> ! {
         );
         let _ = crate::platform::syscall::sys_write(crate::platform::syscall::FileDescriptor::STANDARD_ERROR, &msg);
         // SAFETY: Membaca `ThreadContext` thread aktif hanya untuk dump diagnostik sebelum `exit_group`.
-        if let Some(ctx) = unsafe { crate::thread_context::ThreadContext::current_thread_context() }
+        if let Some(ctx) = unsafe { crate::runtime::thread::ThreadContext::current_thread_context() }
         {
             // SAFETY: Eksklusif pada thread yang sedang abort.
             unsafe { (*ctx).dump_call_ring_to_stderr() };
@@ -876,7 +876,7 @@ extern "win64" fn msvcrt_amsg_exit(code: i32) -> ! {
         );
         let _ = crate::platform::syscall::sys_write(crate::platform::syscall::FileDescriptor::STANDARD_ERROR, &msg);
         // SAFETY: Membaca `ThreadContext` thread aktif hanya untuk dump diagnostik sebelum `exit_group`.
-        if let Some(ctx) = unsafe { crate::thread_context::ThreadContext::current_thread_context() }
+        if let Some(ctx) = unsafe { crate::runtime::thread::ThreadContext::current_thread_context() }
         {
             // SAFETY: Eksklusif pada thread yang sedang abort.
             unsafe { (*ctx).dump_call_ring_to_stderr() };
@@ -2021,7 +2021,7 @@ mod tests {
             Ok(dev) => dev,
             Err(err) => panic!("expected /dev/ntsync: {err:?}"),
         };
-        let ctx = match crate::thread_context::ThreadContext::allocate(
+        let ctx = match crate::runtime::thread::ThreadContext::allocate(
             0x1_4000_0000,
             0x7FFF_1000,
             0x7FFF_0000,

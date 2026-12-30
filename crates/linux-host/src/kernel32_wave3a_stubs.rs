@@ -755,7 +755,7 @@ pub fn resolve_kernel32_wave3a_stub(name: &str) -> Option<VirtualAddress> {
         "GetSystemTimePreciseAsFileTime" => (crate::win64_api::win64_get_system_time_as_file_time as *const ()).addr(),
         "GetSystemTimes" => (stub_get_system_times as *const ()).addr(),
         "GetTempPath2W" => (crate::win64_api::win64_get_temp_path_w as *const ()).addr(),
-        "GetThreadContext" => (crate::thread_suspend::k32_get_thread_context as *const ()).addr(),
+        "GetThreadContext" => (crate::runtime::thread::suspend::k32_get_thread_context as *const ()).addr(),
         "GetThreadDescription" => (k32_get_thread_description as *const ()).addr(),
         "GetThreadInformation" => (k32_get_thread_information as *const ()).addr(),
         "GetTimeFormatW" => (stub_get_time_format_w as *const ()).addr(),
@@ -804,7 +804,7 @@ pub fn resolve_kernel32_wave3a_stub(name: &str) -> Option<VirtualAddress> {
         "SizeofResource" => (stub_sizeof_resource as *const ()).addr(),
         "StartThreadpoolIo" => (stub_start_threadpool_io as *const ()).addr(),
         "SubmitThreadpoolWork" => (crate::iocp_threadpool_api::k32_submit_threadpool_work as *const ()).addr(),
-        "SuspendThread" => (crate::thread_suspend::k32_suspend_thread as *const ()).addr(),
+        "SuspendThread" => (crate::runtime::thread::suspend::k32_suspend_thread as *const ()).addr(),
         "SwitchToFiber" => (stub_switch_to_fiber as *const ()).addr(),
         "SystemTimeToFileTime" => (k32_system_time_to_file_time as *const ()).addr(),
         "SystemTimeToTzSpecificLocalTime" => {

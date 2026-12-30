@@ -19,7 +19,7 @@ use windows_runtime::symbols::SymbolRegistry;
 use crate::HostError;
 use crate::platform::syscall::{MAP_ANONYMOUS, MAP_PRIVATE, PROT_READ, PROT_WRITE, sys_mmap, sys_munmap};
 use crate::platform::trap_thunk::{MissingSymbolDescriptor, TrapTable};
-use crate::thread_context::ThreadContext;
+use crate::runtime::thread::ThreadContext;
 use super::tls::{PendingModuleCallback, setup_static_tls};
 use super::{
     LoadedImageData, MAX_FORWARD_DEPTH, ModuleLoader, StaticTlsTemplate, align_up_page,

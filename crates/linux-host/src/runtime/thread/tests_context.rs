@@ -1,0 +1,342 @@
+// Copyright (c) budicuy by dolphin developer 2026
+//! Unit test `ThreadContext`, offset ABI TEB/PEB, TLS/FLS, dan `RDGSBASE`.
+
+use core::alloc::{GlobalAlloc, Layout};
+use windows_runtime::MAX_STATIC_TLS_SLOTS;
+
+use super::*;
+use crate::platform::allocator::MmapAllocator;
+
+#[test]
+fn teb_field_offsets_match_windows_x64_abi() {
+    let ctx = match ThreadContext::allocate(0x1_4000_0000, 0x7FFF_1000, 0x7FFF_0000) {
+        Ok(context) => context,
+        Err(err) => panic!("expected TEB/PEB allocation: {err:?}"),
+    };
+    let teb = ctx.teb();
+    let expected_self = u64::try_from(core::ptr::from_ref(teb).addr()).unwrap_or(0);
+    assert_eq!(teb.self_pointer, expected_self);
+    assert_eq!(teb.stack_base, 0x7FFF_1000);
+    assert_eq!(teb.stack_limit, 0x7FFF_0000);
+    assert_ne!(teb.process_environment_block, 0);
+    assert!(teb.process_id > 0);
+    assert!(teb.thread_id > 0);
+}
+
+#[test]
+fn thread_context_tls_alloc_set_get_free_and_exhaustion() {
+    let mut ctx = match ThreadContext::allocate(0x1_4000_0000, 0x7FFF_1000, 0x7FFF_0000) {
+        Ok(context) => context,
+        Err(err) => panic!("expected TEB/PEB allocation: {err:?}"),
+    };
+    for expected in 0u32..64 {
+        assert_eq!(ctx.tls_alloc(), Some(expected));
+    }
+    assert_eq!(ctx.tls_alloc(), None);
+
+    assert!(ctx.tls_set_value(5, 0xCAFE_BABE));
+    assert_eq!(ctx.tls_get_value(5), Some(0xCAFE_BABE));
+    assert!(ctx.tls_free(5));
+    assert_eq!(ctx.tls_get_value(5), None);
+    assert!(!ctx.tls_free(5));
+    assert_eq!(ctx.tls_alloc(), Some(5));
+    assert_eq!(ctx.tls_get_value(5), Some(0));
+}
+
+#[test]
+fn thread_context_tls_preserves_pointer_provenance() {
+    let mut ctx = match ThreadContext::allocate(0x1_4000_0000, 0x7FFF_1000, 0x7FFF_0000) {
+        Ok(context) => context,
+        Err(err) => panic!("expected TEB/PEB allocation: {err:?}"),
+    };
+    let mut value: u64 = 0x1122_3344_5566_7788;
+    let ptr = core::ptr::from_mut(&mut value).cast::<u8>();
+    let index = match ctx.tls_alloc() {
+        Some(idx) => idx,
+        None => panic!("expected TLS slot"),
+    };
+    assert!(ctx.tls_set_ptr(index, ptr));
+    let restored = ctx.tls_get_ptr(index);
+    assert_eq!(restored, Some(ptr));
+    if let Some(p) = restored {
+        // SAFETY: `p` mempertahankan provenance asli dari `value` yang masih hidup di stack.
+        let read_back = unsafe { p.cast::<u64>().read() };
+        assert_eq!(read_back, 0x1122_3344_5566_7788);
+    }
+}
+
+#[test]
+fn thread_context_install_and_reset_gs_updates_flag() {
+    let mut ctx = match ThreadContext::allocate(0x1_4000_0000, 0x7FFF_1000, 0x7FFF_0000) {
+        Ok(context) => context,
+        Err(err) => panic!("expected TEB/PEB allocation: {err:?}"),
+    };
+    assert!(!ctx.is_gs_installed());
+    assert_eq!(ctx.install_gs(), Ok(()));
+    assert!(ctx.is_gs_installed());
+    ctx.reset_gs();
+    assert!(!ctx.is_gs_installed());
+}
+
+#[test]
+fn thread_context_static_tls_materializes_template_and_zero_fill_at_gs_58() {
+    let mut ctx = match ThreadContext::allocate(0x1_4000_0000, 0x7FFF_1000, 0x7FFF_0000) {
+        Ok(context) => context,
+        Err(err) => panic!("expected TEB/PEB allocation: {err:?}"),
+    };
+    let template = [0x11u8, 0x22, 0x33, 0x44];
+    let block = match ctx.allocate_static_tls_block(0, &template, 8) {
+        Ok(ptr) => ptr,
+        Err(err) => panic!("expected static TLS block: {err:?}"),
+    };
+    assert_ne!(ctx.teb().thread_local_storage_pointer, 0);
+    // SAFETY: `block` valid sepanjang `4 + 8 = 12` byte.
+    unsafe {
+        assert_eq!(core::slice::from_raw_parts(block.as_ptr(), 4), &template);
+        assert_eq!(
+            core::slice::from_raw_parts(block.byte_add(4).as_ptr(), 8),
+            &[0u8; 8]
+        );
+    }
+}
+
+#[test]
+fn thread_context_fls_alloc_set_get_and_free_invokes_destructor() {
+    use core::sync::atomic::{AtomicU32, Ordering};
+    static DESTRUCTOR_HIT: AtomicU32 = AtomicU32::new(0);
+    extern "win64" fn on_destroy(ptr: *mut u8) {
+        if !ptr.is_null() {
+            DESTRUCTOR_HIT.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let mut ctx = match ThreadContext::allocate(0x1_4000_0000, 0x7FFF_1000, 0x7FFF_0000) {
+        Ok(context) => context,
+        Err(err) => panic!("expected TEB/PEB allocation: {err:?}"),
+    };
+    let Some(index) = ctx.fls_alloc(Some(on_destroy)) else {
+        panic!("expected FLS slot");
+    };
+    let mut sentinel: u32 = 77;
+    let ptr = core::ptr::from_mut(&mut sentinel).cast::<u8>();
+    assert!(ctx.fls_set_value(index, ptr));
+    assert_eq!(ctx.fls_get_value(index), Some(ptr));
+    assert!(ctx.fls_free(index));
+    assert_eq!(DESTRUCTOR_HIT.load(Ordering::SeqCst), 1);
+    assert_eq!(ctx.fls_get_value(index), None);
+}
+
+#[test]
+fn thread_context_exposes_self_via_gs_0x30_and_asserts_tls_0x58_offset() {
+    let mut ctx = match ThreadContext::allocate(0x1_4000_0000, 0x7FFF_1000, 0x7FFF_0000) {
+        Ok(context) => context,
+        Err(err) => panic!("expected TEB/PEB allocation: {err:?}"),
+    };
+    let self_ptr = core::ptr::from_mut(&mut ctx);
+    ctx.set_host_context_ptr(self_ptr);
+    assert_eq!(ctx.install_gs(), Ok(()));
+    // SAFETY: `install_gs()` baru berhasil dan `ctx` masih hidup di stack.
+    let found = unsafe { ThreadContext::current_thread_context() };
+    assert_eq!(found, Some(self_ptr));
+    ctx.clear_host_context_ptr();
+    ctx.reset_gs();
+    assert_eq!(ctx.peb_image_base(), 0x1_4000_0000);
+    assert_ne!(ctx.static_tls_array_ptr(), 0);
+}
+
+#[test]
+fn peb_exposes_non_null_process_parameters_at_offset_0x20() {
+    let ctx = match ThreadContext::allocate(0x1_4000_0000, 0x7FFF_1000, 0x7FFF_0000) {
+        Ok(context) => context,
+        Err(err) => panic!("expected TEB/PEB allocation: {err:?}"),
+    };
+    // SAFETY: `peb_mapping` berukuran 4096 byte dan valid selama `ctx` hidup.
+    unsafe {
+        let peb_ptr = ctx.peb_mapping.as_ptr();
+        let params_addr = peb_ptr.add(0x20).cast::<u64>().read_unaligned();
+        assert_ne!(params_addr, 0, "PEB->ProcessParameters (+0x20) must be non-null");
+        let params_ptr =
+            core::ptr::with_exposed_provenance::<u8>(usize::try_from(params_addr).unwrap_or(0));
+        let flags = params_ptr.add(0x08).cast::<u32>().read_unaligned();
+        assert_eq!(flags, 0);
+    }
+}
+
+#[test]
+fn thread_context_try_populate_static_tls_slot_populates_empty_and_preserves_existing() {
+    let mut ctx = match ThreadContext::allocate(0x1_4000_0000, 0x7FFF_1000, 0x7FFF_0000) {
+        Ok(context) => context,
+        Err(err) => panic!("expected TEB/PEB allocation: {err:?}"),
+    };
+    let existing_tpl = [0x11u8, 0x22, 0x33, 0x44];
+    let existing_block = match ctx.allocate_static_tls_block(0, &existing_tpl, 4) {
+        Ok(p) => p,
+        Err(err) => panic!("slot 0 alloc failed: {err:?}"),
+    };
+    let arr_ptr = ctx.static_tls_array_ptr();
+
+    // SAFETY: `ctx` masih hidup di stack selama test berlangsung.
+    unsafe {
+        assert!(
+            ThreadContext::try_populate_static_tls_slot(arr_ptr, 0, &[0x99; 4], 0)
+                .ok()
+                .flatten()
+                .is_none(),
+            "already-populated slot 0 must not be overwritten"
+        );
+        assert_eq!(*existing_block.as_ptr(), 0x11);
+
+        let new_tpl = [0xAAu8, 0xBB, 0xCC, 0xDD];
+        let created = match ThreadContext::try_populate_static_tls_slot(arr_ptr, 7, &new_tpl, 0x100) {
+            Ok(Some(pair)) => pair,
+            other => panic!("expected slot 7 population, got {other:?}"),
+        };
+        let slot7_addr = ctx
+            .static_tls_array_mapping
+            .cast::<u64>()
+            .as_ptr()
+            .add(7)
+            .read_volatile();
+        assert_eq!(slot7_addr, u64::try_from(created.0.as_ptr().addr()).unwrap_or(0));
+        assert_eq!(core::slice::from_raw_parts(created.0.as_ptr(), 4), &new_tpl);
+        assert_eq!(*created.0.as_ptr().add(0xD0), 0);
+
+        // Cleanup propagated test block
+        if let Ok(layout) = Layout::from_size_align(created.1, 16) {
+            MmapAllocator::new().dealloc(created.0.as_ptr(), layout);
+        }
+
+        // Boundary: slot out of range must return Err
+        assert!(
+            ThreadContext::try_populate_static_tls_slot(
+                arr_ptr,
+                u32::try_from(MAX_STATIC_TLS_SLOTS).unwrap_or(64),
+                &[],
+                0
+            )
+            .is_err()
+        );
+    }
+}
+
+#[test]
+fn peb_exposes_valid_ldr_data_os_version_and_updates_image_base() {
+    let mut ctx = match ThreadContext::allocate(0, 0x7FFF_1000, 0x7FFF_0000) {
+        Ok(context) => context,
+        Err(err) => panic!("expected TEB/PEB allocation: {err:?}"),
+    };
+    ctx.set_peb_image_base(0x1_8000_0000);
+    assert_eq!(ctx.peb_image_base(), 0x1_8000_0000);
+    // SAFETY: `peb_mapping` berukuran 4096 byte dan valid selama `ctx` hidup.
+    unsafe {
+        let peb_ptr = ctx.peb_mapping.as_ptr();
+        let ldr_addr = peb_ptr.add(0x18).cast::<u64>().read_unaligned();
+        assert_ne!(ldr_addr, 0, "PEB->Ldr (+0x18) must be non-null");
+        let ldr_ptr =
+            core::ptr::with_exposed_provenance::<u8>(usize::try_from(ldr_addr).unwrap_or(0));
+        assert_eq!(ldr_ptr.cast::<u32>().read_unaligned(), 0x58);
+        assert_eq!(ldr_ptr.add(0x04).read(), 1);
+        // Ketiga list head harus menunjuk diri sendiri (kosong & valid) dan EntryInProgress == 0.
+        for list_off in [0x10usize, 0x20, 0x30] {
+            let expected = ldr_addr + u64::try_from(list_off).unwrap_or(0);
+            assert_eq!(ldr_ptr.add(list_off).cast::<u64>().read_unaligned(), expected);
+            assert_eq!(ldr_ptr.add(list_off + 8).cast::<u64>().read_unaligned(), expected);
+        }
+        assert_eq!(ldr_ptr.add(0x40).cast::<u64>().read_unaligned(), 0);
+        // Field OS Windows 10 x64 dan jumlah prosesor pada PEB.
+        assert_eq!(peb_ptr.add(0xB8).cast::<u32>().read_unaligned(), 8);
+        assert_eq!(peb_ptr.add(0x118).cast::<u32>().read_unaligned(), 10);
+        assert_eq!(peb_ptr.add(0x11C).cast::<u32>().read_unaligned(), 0);
+        assert_eq!(peb_ptr.add(0x120).cast::<u16>().read_unaligned(), 19045);
+        assert_eq!(peb_ptr.add(0x124).cast::<u32>().read_unaligned(), 2);
+    }
+}
+
+#[test]
+fn thread_context_call_ring_records_wraps_and_formats_safely() {
+    let mut ctx = match ThreadContext::allocate(0x1_4000_0000, 0x7FFF_1000, 0x7FFF_0000) {
+        Ok(context) => context,
+        Err(err) => panic!("expected TEB/PEB allocation: {err:?}"),
+    };
+    let mut buf = [0u8; 2048];
+    // Ring kosong tidak menulis entri apa pun.
+    assert_eq!(ctx.format_call_ring_into(&mut buf), 0);
+
+    // Rekam 35 panggilan (melebihi kapasitas 32) untuk menguji wrap-around.
+    for i in 0u64..35 {
+        if i == 0 {
+            ctx.record_api_call("kernel32.dll", "FirstEvictedCall", 0xAA);
+        } else if i == 34 {
+            ctx.record_api_call("ntdll.dll", "LastRecordedCall", 0xBEEF);
+        } else {
+            ctx.record_api_call("kernel32.dll", "MidCall", i);
+        }
+    }
+    let written = ctx.format_call_ring_into(&mut buf);
+    let text = core::str::from_utf8(&buf[..written]).unwrap_or("");
+    assert!(text.contains("ntdll.dll!LastRecordedCall -> 0xbeef"), "got: {text}");
+    assert!(!text.contains("FirstEvictedCall"), "oldest entry must be evicted: {text}");
+
+    // Boundary: buffer kecil tidak boleh panic.
+    let mut tiny = [0u8; 16];
+    let tiny_n = ctx.format_call_ring_into(&mut tiny);
+    assert!(tiny_n <= 16);
+}
+
+#[test]
+fn thread_context_exception_dispatch_stack_pushes_bridges_above_and_prunes() {
+    let mut ctx = match ThreadContext::allocate(0x1_4000_0000, 0x7FFF_1000, 0x7FFF_0000) {
+        Ok(context) => context,
+        Err(err) => panic!("expected TEB/PEB allocation: {err:?}"),
+    };
+    let outer = windows_runtime::core::unwind::X64Context {
+        rsp: 0x7000_4000,
+        rip: 0x1_4000_1111,
+        ..windows_runtime::core::unwind::X64Context::default()
+    };
+    let inner = windows_runtime::core::unwind::X64Context {
+        rsp: 0x7000_2000,
+        rip: 0x1_4000_2222,
+        ..windows_runtime::core::unwind::X64Context::default()
+    };
+    assert!(ctx.push_exception_dispatch_context(outer));
+    assert!(ctx.push_exception_dispatch_context(inner));
+    // Menjembatani di atas RSP=0x7000_3000 harus melewati `inner` (0x2000) dan menemukan `outer` (0x4000).
+    let bridged = ctx.pop_exception_dispatch_context_above(0x7000_3000);
+    assert_eq!(bridged.map(|c| c.rip), Some(0x1_4000_1111));
+    assert!(ctx.pop_exception_dispatch_context_above(0x7000_1000).is_none());
+
+    // Uji kapasitas maksimum 8 slot dan pruning konteks basi.
+    for idx in 0u64..8 {
+        let item = windows_runtime::core::unwind::X64Context {
+            rsp: 0x7000_1000 + (8 - idx) * 0x100,
+            rip: 0x1_4000_0000 + idx,
+            ..windows_runtime::core::unwind::X64Context::default()
+        };
+        assert!(ctx.push_exception_dispatch_context(item));
+    }
+    assert!(!ctx.push_exception_dispatch_context(outer));
+    ctx.prune_exception_dispatch_contexts_below(0x7000_1600);
+    let remaining = ctx.pop_exception_dispatch_context();
+    assert_eq!(remaining.map(|c| c.rsp), Some(0x7000_1700));
+}
+
+#[test]
+fn thread_context_fast_current_tid_and_rdgsbase_match_os_tid() {
+    let os_tid = crate::platform::syscall::sys_gettid();
+    // Tanpa GS terpasang, fallback `fast_current_tid` tetap mengembalikan TID OS yang benar.
+    assert_eq!(ThreadContext::fast_current_tid(), os_tid);
+
+    let Ok(mut ctx) = ThreadContext::allocate(0x1_4000_0000, 0x7FFF_1000, 0x7FFF_0000) else {
+        panic!("expected TEB/PEB allocation");
+    };
+    let self_ptr = core::ptr::from_mut(&mut ctx);
+    ctx.set_host_context_ptr(self_ptr);
+    assert_eq!(ctx.install_gs(), Ok(()));
+    assert_eq!(ctx.teb().thread_id, u64::from(os_tid));
+    assert_eq!(ThreadContext::fast_current_tid(), os_tid);
+    // SAFETY: `GS` baru dipasang pada thread tes ini.
+    assert_eq!(unsafe { ThreadContext::current_thread_context() }, Some(self_ptr));
+    ctx.clear_host_context_ptr();
+    ctx.reset_gs();
+}

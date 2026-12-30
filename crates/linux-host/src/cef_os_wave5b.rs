@@ -3103,7 +3103,7 @@ mod tests {
     #[test]
     fn cef_os_wave5b_named_pipe_real_unix_socket_io_peek_wait_and_cancel() {
         let _serial = crate::win64_api::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
-        let mut thread_ctx = match crate::thread_context::ThreadContext::allocate(
+        let mut thread_ctx = match crate::runtime::thread::ThreadContext::allocate(
             0x1_4000_0000,
             0x7FFF_1000,
             0x7FFF_0000,
@@ -3481,7 +3481,7 @@ mod tests {
     #[test]
     fn cef_os_wave5b_named_pipe_review_fixes_disconnect_reuse_prequeued_peek_and_write_eof() {
         let _serial = crate::win64_api::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
-        let mut thread_ctx = match crate::thread_context::ThreadContext::allocate(
+        let mut thread_ctx = match crate::runtime::thread::ThreadContext::allocate(
             0x1_4000_0000,
             0x7FFF_1000,
             0x7FFF_0000,
@@ -3920,7 +3920,7 @@ mod tests {
     #[test]
     fn overlapped_named_pipe_read_returns_io_pending_and_notifies_iocp() {
         let _serial = crate::win64_api::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
-        let mut thread_ctx = match crate::thread_context::ThreadContext::allocate(
+        let mut thread_ctx = match crate::runtime::thread::ThreadContext::allocate(
             0x1_4000_0000,
             0x7FFF_1000,
             0x7FFF_0000,

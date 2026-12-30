@@ -20,7 +20,7 @@ use windows_runtime::symbols::SymbolRegistry;
 
 use crate::HostError;
 use crate::platform::filesystem::HostFilesystem;
-use crate::thread_context::ThreadContext;
+use crate::runtime::thread::ThreadContext;
 use super::tls::{PendingModuleCallback, execute_pending_callbacks};
 #[cfg(test)]
 use super::LoadedImageData;
