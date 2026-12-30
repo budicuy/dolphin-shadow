@@ -10,7 +10,7 @@ use smallvec::SmallVec;
 use windows_runtime::core::nt_types::ModuleHandle;
 use windows_runtime::symbols::{SymbolId, SymbolRegistry};
 
-use crate::sync_primitives::FutexLock;
+use crate::runtime::sync_primitives::FutexLock;
 use crate::win64_api::trace_named_call;
 
 /// Handle sintetis modul builtin `advapi32.dll`.
@@ -78,7 +78,7 @@ extern "win64" fn ntdll_rtl_dll_shutdown_in_progress() -> u8 {
 }
 
 extern "win64" fn ntdll_rtl_init_unicode_string(
-    dest: *mut crate::process_manager::UnicodeStringLayout,
+    dest: *mut crate::runtime::process_manager::UnicodeStringLayout,
     src: *const u16,
 ) {
     if dest.is_null() {
@@ -103,7 +103,7 @@ extern "win64" fn ntdll_rtl_init_unicode_string(
     };
     // SAFETY: `dest` non-null dan writable 16 byte.
     unsafe {
-        dest.write(crate::process_manager::UnicodeStringLayout {
+        dest.write(crate::runtime::process_manager::UnicodeStringLayout {
             length: byte_len,
             maximum_length: max_len,
             padding0: 0,
@@ -1739,7 +1739,7 @@ mod tests {
     #[test]
     fn chromium_wave_c_ntdll_query_section_reports_real_mapping_size() {
         let _serial = crate::win64_api::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
-        let lock = crate::sync_primitives::FutexLock::new(
+        let lock = crate::runtime::sync_primitives::FutexLock::new(
             crate::win64_api::tests::make_test_state_for_sibling(),
         );
         let _guard = crate::win64_api::ActiveRuntimeGuard::install(&lock);
@@ -1849,7 +1849,7 @@ mod tests {
     #[test]
     fn ntdll_query_object_reports_readonly_vs_readwrite_file_access() {
         let _serial = crate::win64_api::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
-        let lock = crate::sync_primitives::FutexLock::new(
+        let lock = crate::runtime::sync_primitives::FutexLock::new(
             crate::win64_api::tests::make_test_state_for_sibling(),
         );
         let _guard = crate::win64_api::ActiveRuntimeGuard::install(&lock);

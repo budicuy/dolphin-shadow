@@ -582,7 +582,7 @@ mod tests {
     use windows_runtime::sync::service_table::{SERVICE_CONTROL_STOP, SERVICE_RUNNING_VALUE};
 
     use super::*;
-    use crate::sync_primitives::FutexLock;
+    use crate::runtime::sync_primitives::FutexLock;
     use crate::win64_api::tests::make_test_state_for_sibling;
     use crate::win64_api::{
         ActiveRuntimeGuard, win64_close_handle, win64_create_file_w, win64_device_io_control,

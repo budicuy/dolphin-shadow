@@ -586,7 +586,7 @@ mod tests {
     fn k32_resume_thread_accepts_child_process_thread_handle() {
         let _serial = crate::win64_api::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
         let state = crate::win64_api::tests::make_test_state_for_sibling();
-        let lock = crate::sync_primitives::FutexLock::new(state);
+        let lock = crate::runtime::sync_primitives::FutexLock::new(state);
         let _guard = crate::win64_api::ActiveRuntimeGuard::install(&lock);
 
         let h_child = crate::win64_api::with_runtime(|s| {

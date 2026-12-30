@@ -5,7 +5,7 @@ use portable_executable::{SymbolLookup, VirtualAddress};
 use windows_runtime::core::nt_types::ModuleHandle;
 
 use crate::define_traced_stub;
-use crate::traced_stub::StubReturnKind;
+use crate::runtime::traced_stub::StubReturnKind;
 
 const S_OK: u32 = 0;
 const E_INVALIDARG: u32 = 0x8007_0057;

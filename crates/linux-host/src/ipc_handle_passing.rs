@@ -786,7 +786,7 @@ mod tests {
     fn ipc_peer_dup_pushes_pulls_closes_source_and_rejects_bad_uid_or_payload() {
         let _serial = crate::win64_api::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
         let state = crate::win64_api::tests::make_test_state_for_sibling();
-        let lock = crate::sync_primitives::FutexLock::new(state);
+        let lock = crate::runtime::sync_primitives::FutexLock::new(state);
         let _guard = crate::win64_api::ActiveRuntimeGuard::install(&lock);
 
         let pid = crate::platform::syscall::sys_getpid();
@@ -1128,7 +1128,7 @@ mod tests {
 
         let _serial = crate::win64_api::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
         let state = crate::win64_api::tests::make_test_state_for_sibling();
-        let lock = crate::sync_primitives::FutexLock::new(state);
+        let lock = crate::runtime::sync_primitives::FutexLock::new(state);
         let _guard = crate::win64_api::ActiveRuntimeGuard::install(&lock);
 
         let pid = sys_getpid();

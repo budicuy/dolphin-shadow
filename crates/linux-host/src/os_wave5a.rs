@@ -6,9 +6,9 @@ use portable_executable::{SymbolLookup, VirtualAddress};
 use windows_runtime::core::nt_types::ModuleHandle;
 
 use crate::define_traced_stub;
-use crate::sync_primitives::SrwLockLayout;
+use crate::runtime::sync_primitives::SrwLockLayout;
 use crate::thin_modules_wave4c::ProcessMemoryCountersLayout;
-use crate::traced_stub::StubReturnKind;
+use crate::runtime::traced_stub::StubReturnKind;
 
 /// Handle sintetis modul builtin `dinput8.dll`.
 pub const BUILTIN_DINPUT8_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0023);

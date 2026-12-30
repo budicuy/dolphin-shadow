@@ -2044,11 +2044,11 @@ mod tests {
             ntsync,
             trap,
             loader,
-            crate::image_loader::SymbolTraceMode::Disabled,
+            crate::runtime::image_loader::SymbolTraceMode::Disabled,
             0x1_4000_0000,
         );
         let _ = ctx;
-        let lock = crate::sync_primitives::FutexLock::new(state);
+        let lock = crate::runtime::sync_primitives::FutexLock::new(state);
         let _serial = crate::win64_api::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
         let _guard = crate::win64_api::ActiveRuntimeGuard::install(&lock);
 
@@ -2123,7 +2123,7 @@ mod tests {
 
     #[test]
     fn msvcrt_api_malloc_realloc_aligned_64_roundtrip_on_slab_heap() {
-        use crate::sync_primitives::FutexLock;
+        use crate::runtime::sync_primitives::FutexLock;
         use crate::win64_api::ActiveRuntimeGuard;
         use crate::win64_api::tests::{ACTIVE_RUNTIME_TEST_LOCK, make_test_state_for_sibling};
 

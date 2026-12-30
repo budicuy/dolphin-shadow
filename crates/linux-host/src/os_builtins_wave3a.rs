@@ -13,12 +13,12 @@ use windows_runtime::core::nt_types::ModuleHandle;
 use windows_runtime::core::unicode::{utf8_to_utf16le, utf16le_to_utf8};
 
 use crate::define_traced_stub;
-use crate::sync_primitives::FutexLock;
+use crate::runtime::sync_primitives::FutexLock;
 use crate::platform::syscall::{
     FileDescriptor, O_CLOEXEC, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY, sys_close, sys_getrandom,
     sys_openat, sys_read, sys_renameat, sys_write,
 };
-use crate::traced_stub::StubReturnKind;
+use crate::runtime::traced_stub::StubReturnKind;
 use crate::win64_api::win64_heap_alloc;
 
 /// Handle sintetis modul builtin `shell32.dll`.
@@ -1750,7 +1750,7 @@ extern "win64" fn setup_stub_class_a(
     _flags: u32,
 ) -> u64 {
     static SEEN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-    let _ = crate::traced_stub::log_traced_stub_once(
+    let _ = crate::runtime::traced_stub::log_traced_stub_once(
         "setupapi.dll",
         "SetupDiGetClassDevsA",
         u64::MAX,
@@ -2515,7 +2515,7 @@ mod tests {
     #[test]
     fn os_builtins_wave3a_convert_sid_to_string_and_get_adapters_addresses_succeed() {
         let _serial = crate::win64_api::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
-        let lock = crate::sync_primitives::FutexLock::new(
+        let lock = crate::runtime::sync_primitives::FutexLock::new(
             crate::win64_api::tests::make_test_state_for_sibling(),
         );
         let _guard = crate::win64_api::ActiveRuntimeGuard::install(&lock);

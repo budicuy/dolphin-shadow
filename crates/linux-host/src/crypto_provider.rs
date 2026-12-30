@@ -15,7 +15,7 @@ use windows_runtime::net_crypto::crypto_types::{
 };
 use windows_runtime::core::unicode::utf16le_to_utf8;
 
-use crate::sync_primitives::FutexLock;
+use crate::runtime::sync_primitives::FutexLock;
 use crate::win64_api::trace_named_call;
 
 const STATUS_SUCCESS: u32 = 0x0000_0000;

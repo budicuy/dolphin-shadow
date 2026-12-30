@@ -12,9 +12,9 @@ use windows_runtime::core::nt_types::ModuleHandle;
 use windows_runtime::core::unicode::utf8_to_utf16le;
 
 use crate::define_traced_stub;
-use crate::sync_primitives::FutexLock;
+use crate::runtime::sync_primitives::FutexLock;
 use crate::platform::syscall::{FileDescriptor, O_CLOEXEC, O_RDONLY, sys_close, sys_fstat_size, sys_openat, sys_read};
-use crate::traced_stub::StubReturnKind;
+use crate::runtime::traced_stub::StubReturnKind;
 
 /// Handle sintetis modul builtin `crypt32.dll`.
 pub const BUILTIN_CRYPT32_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_000B);

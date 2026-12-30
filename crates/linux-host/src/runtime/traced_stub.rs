@@ -108,8 +108,8 @@ macro_rules! define_traced_stub {
         extern "win64" fn $fn_name() -> u64 {
             static SEEN: core::sync::atomic::AtomicBool =
                 core::sync::atomic::AtomicBool::new(false);
-            let value = $crate::traced_stub::StubReturnKind::apply_and_value($kind);
-            let _ = $crate::traced_stub::log_traced_stub_once($dll, $sym, value, &SEEN);
+            let value = $crate::runtime::traced_stub::StubReturnKind::apply_and_value($kind);
+            let _ = $crate::runtime::traced_stub::log_traced_stub_once($dll, $sym, value, &SEEN);
             value
         }
     };

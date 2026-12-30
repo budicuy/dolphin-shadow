@@ -10,7 +10,7 @@ use std::os::unix::io::{AsRawFd, FromRawFd};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
-use linux_host::hid_hook::{HID_HANDLE_BASE, HID_HANDLE_END, HidDeviceHook, HidReadOutcome};
+use linux_host::runtime::hid_hook::{HID_HANDLE_BASE, HID_HANDLE_END, HidDeviceHook, HidReadOutcome};
 use linux_host::platform::syscall::{PollFdLayout, sys_poll};
 use windows_runtime::input::hid_gamepad::{
     CanonicalGamepadState, HID_INPUT_REPORT_LEN, MAX_GAMEPAD_SLOTS, POV_CENTERED,
@@ -902,7 +902,7 @@ pub fn global_evdev_hub() -> &'static Mutex<EvdevHub> {
     GLOBAL_EVDEV_HUB.get_or_init(|| Mutex::new(EvdevHub::new_default()))
 }
 
-/// EvdevHidHook - Implementasi `linux_host::hid_hook::HidDeviceHook` di atas `global_evdev_hub()`.
+/// EvdevHidHook - Implementasi `linux_host::runtime::hid_hook::HidDeviceHook` di atas `global_evdev_hub()`.
 pub struct EvdevHidHook;
 
 /// EVDEV_HID_HOOK - Instance statis `HidDeviceHook` yang dipasang pada `RunnerOptions`.
@@ -1173,10 +1173,10 @@ mod tests {
         let mut buf = [0u8; 16];
         assert!(EVDEV_HID_HOOK.open_device(br"C:\not_hid.txt", false).is_none());
         assert!(matches!(
-            EVDEV_HID_HOOK.read_report(linux_host::hid_hook::HID_HANDLE_BASE + 55, &mut buf, true),
+            EVDEV_HID_HOOK.read_report(linux_host::runtime::hid_hook::HID_HANDLE_BASE + 55, &mut buf, true),
             HidReadOutcome::Disconnected
         ));
-        assert!(!EVDEV_HID_HOOK.close_device(linux_host::hid_hook::HID_HANDLE_BASE + 55));
-        assert!(!EVDEV_HID_HOOK.cancel_io(linux_host::hid_hook::HID_HANDLE_BASE + 55));
+        assert!(!EVDEV_HID_HOOK.close_device(linux_host::runtime::hid_hook::HID_HANDLE_BASE + 55));
+        assert!(!EVDEV_HID_HOOK.cancel_io(linux_host::runtime::hid_hook::HID_HANDLE_BASE + 55));
     }
 }

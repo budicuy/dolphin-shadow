@@ -18,14 +18,14 @@ use windows_runtime::sync::ntsync::{EventResetMode, InitialEventState, NtSyncBac
 
 use crate::define_traced_stub;
 use crate::platform::ntsync_device::LinuxNtSyncDevice;
-use crate::sync_primitives::FutexLock;
+use crate::runtime::sync_primitives::FutexLock;
 use crate::platform::syscall::{
     EFD_CLOEXEC, EFD_NONBLOCK, Errno, FileDescriptor, PollFdLayout, sys_accept4, sys_bind,
     sys_close, sys_connect, sys_eventfd2, sys_getpeername, sys_getsockname, sys_getsockopt,
     sys_ioctl, sys_listen, sys_poll, sys_read, sys_recvfrom, sys_sendto, sys_setsockopt,
     sys_shutdown, sys_socket, sys_write,
 };
-use crate::traced_stub::StubReturnKind;
+use crate::runtime::traced_stub::StubReturnKind;
 use crate::win64_api::{win64_close_handle, win64_create_thread, with_active_runtime};
 
 /// Handle sintetis modul builtin `ws2_32.dll`.
@@ -3287,7 +3287,7 @@ mod tests {
         {
             let _serial = crate::win64_api::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
             let state = crate::win64_api::tests::make_test_state_for_sibling();
-            let lock = crate::sync_primitives::FutexLock::new(state);
+            let lock = crate::runtime::sync_primitives::FutexLock::new(state);
             let _guard = crate::win64_api::ActiveRuntimeGuard::install(&lock);
             let th = crate::win64_api::win64_create_thread(
                 core::ptr::null_mut(),
@@ -3317,7 +3317,7 @@ mod tests {
     fn ws2_getaddrinfo_resolves_empty_and_linuxhost_to_loopback() {
         let _serial = crate::win64_api::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
         let state = crate::win64_api::tests::make_test_state_for_sibling();
-        let lock = crate::sync_primitives::FutexLock::new(state);
+        let lock = crate::runtime::sync_primitives::FutexLock::new(state);
         let _guard = crate::win64_api::ActiveRuntimeGuard::install(&lock);
 
         for node in [
@@ -3361,7 +3361,7 @@ mod tests {
         let _serial = crate::win64_api::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
         let _guard_ws = WS2_TEST_LOCK.lock();
         let state = crate::win64_api::tests::make_test_state_for_sibling();
-        let lock = crate::sync_primitives::FutexLock::new(state);
+        let lock = crate::runtime::sync_primitives::FutexLock::new(state);
         let _guard = crate::win64_api::ActiveRuntimeGuard::install(&lock);
 
         let listener = ws2_socket(2, 1, 6);
@@ -3428,7 +3428,7 @@ mod tests {
         let _serial = crate::win64_api::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
         let _guard_ws = WS2_TEST_LOCK.lock();
         let state = crate::win64_api::tests::make_test_state_for_sibling();
-        let lock = crate::sync_primitives::FutexLock::new(state);
+        let lock = crate::runtime::sync_primitives::FutexLock::new(state);
         let _guard = crate::win64_api::ActiveRuntimeGuard::install(&lock);
 
         let Some(get_ov_va) = resolve_ws2_32_symbol(SymbolLookup::Name("WSAGetOverlappedResult"))

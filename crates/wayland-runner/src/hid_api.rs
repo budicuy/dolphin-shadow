@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::{Mutex, OnceLock};
 
-use linux_host::hid_hook::active_hid_hook;
+use linux_host::runtime::hid_hook::active_hid_hook;
 use linux_host::media_stubs_wave3b;
 use linux_host::set_last_error_code;
 use portable_executable::{SymbolLookup, VirtualAddress};
@@ -678,7 +678,7 @@ pub fn resolve_hid_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> {
 mod tests {
     use super::*;
     use core::sync::atomic::{AtomicU16, Ordering};
-    use linux_host::hid_hook::{HidDeviceHook, HidReadOutcome, set_active_hid_hook};
+    use linux_host::runtime::hid_hook::{HidDeviceHook, HidReadOutcome, set_active_hid_hook};
     use std::sync::Mutex;
     use windows_runtime::input::hid_gamepad::{
         CanonicalGamepadState, UNIVERSAL_XINPUT_PID, UNIVERSAL_XINPUT_VID, encode_hid_input_report,

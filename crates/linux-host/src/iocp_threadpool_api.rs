@@ -25,7 +25,7 @@ use crate::kernel32_wave3a::{
     k32_init_once_begin_initialize, k32_init_once_complete, k32_map_view_of_file,
 };
 use crate::platform::ntsync_device::LinuxNtSyncDevice;
-use crate::sync_primitives::FutexLock;
+use crate::runtime::sync_primitives::FutexLock;
 use crate::platform::syscall::{
     Errno, FileDescriptor, O_CLOEXEC, O_CREAT, O_PATH, O_RDONLY, O_TRUNC, O_WRONLY,
     sys_clock_gettime_monotonic_ns, sys_close, sys_openat, sys_read, sys_renameat, sys_symlinkat,
@@ -2573,7 +2573,7 @@ pub fn resolve_kernel32_wave4c_symbol(name: &str) -> Option<VirtualAddress> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sync_primitives::FutexLock;
+    use crate::runtime::sync_primitives::FutexLock;
     use crate::win64_api::ActiveRuntimeGuard;
     use crate::win64_api::tests::{ACTIVE_RUNTIME_TEST_LOCK, make_test_state_for_sibling};
 

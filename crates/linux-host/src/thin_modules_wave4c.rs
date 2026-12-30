@@ -8,7 +8,7 @@ use crate::define_traced_stub;
 use crate::platform::syscall::{
     FileDescriptor, O_CLOEXEC, O_RDONLY, sys_close, sys_getrandom, sys_openat, sys_read,
 };
-use crate::traced_stub::StubReturnKind;
+use crate::runtime::traced_stub::StubReturnKind;
 use crate::win64_api::trace_named_call;
 
 /// Handle sintetis modul builtin `avrt.dll`.

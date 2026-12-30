@@ -11,11 +11,9 @@ pub mod crypto_provider;
 pub mod crypto_wintrust_api;
 pub mod dwrite_com;
 pub mod dxvk_support_api;
-pub mod hid_hook;
-pub mod image_loader;
+pub mod runtime;
 pub mod ipc_handle_passing;
 pub mod ipc_namespace;
-pub(crate) mod job_object;
 pub mod iocp_threadpool_api;
 pub mod kernel32_wave3a;
 mod kernel32_wave3a_stubs;
@@ -24,16 +22,12 @@ pub mod module_loader;
 pub mod msvcrt_api;
 pub mod os_builtins_wave3a;
 pub mod os_wave5a;
-pub mod process_heap;
-pub mod process_manager;
 pub mod scm_device_api;
-pub mod sync_primitives;
 pub mod thread_context;
 pub mod thread_manager;
 pub mod thread_suspend;
 pub mod thin_modules_wave4c;
 pub mod token_crypto_wave5c;
-pub mod traced_stub;
 pub mod truetype;
 pub mod win64_api;
 pub mod ws2_32_api;
@@ -43,14 +37,14 @@ use portable_executable::PortableExecutableError;
 pub use platform::allocator::MmapAllocator;
 pub use platform::crash_handler::{CrashAltStackGuard, install_current_thread_sigaltstack};
 pub use platform::filesystem::{DirectoryEntryInfo, DirectoryEntryKind, HostFilesystem};
-pub use image_loader::{
+pub use runtime::image_loader::{
     BuiltinRegistration, RunnerOptions, SymbolTraceMode, inspect_executable,
     inspect_executable_with_registry, load_and_run_executable, load_and_run_executable_filtered,
     load_and_run_executable_with_options,
 };
 pub use module_loader::{DllCallReason, ModuleLoader};
 pub use platform::ntsync_device::LinuxNtSyncDevice;
-pub use process_manager::{
+pub use runtime::process_manager::{
     ChildExitShared, ModuleEntry32WLayout, ProcessEntry32WLayout, ProcessInformationLayout,
     ProcessManager, ProcessSnapshotItem, ProcessSpawnRequest, ProcessSpawner,
     STILL_ACTIVE_EXIT_CODE, SYNTHETIC_PARENT_PID, SpawnedProcessInfo, StartupInfoWLayout,
@@ -61,7 +55,7 @@ pub use platform::seh_host::{
     ExceptionPointers, ExceptionRecord, VectoredExceptionHandlerFn, VectoredHandlerOrder,
     VectoredHandlerTable, dispatch_vectored_handlers,
 };
-pub use sync_primitives::{
+pub use runtime::sync_primitives::{
     ConditionVariableLayout, CriticalSectionLayout, FutexLock, FutexLockGuard, LockMode,
     SrwLockLayout,
 };

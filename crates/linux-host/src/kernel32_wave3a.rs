@@ -11,7 +11,7 @@ use windows_runtime::sync::ntsync::{EventResetMode, InitialEventState, NtSyncBac
 use windows_runtime::core::unicode::{utf8_to_utf16le, utf16le_to_utf8};
 
 use crate::platform::filesystem::DirectoryEntryKind;
-use crate::process_manager::{
+use crate::runtime::process_manager::{
     ModuleEntry32WLayout, ProcessEntry32WLayout, ProcessInformationLayout, ProcessSpawnRequest,
     StartupInfoWLayout, ThreadEntry32Layout,
 };
@@ -23,7 +23,7 @@ use crate::platform::syscall::{
     sys_getpid, sys_lseek, sys_lstat, sys_memfd_create, sys_mmap, sys_munmap, sys_openat,
     sys_pipe2, sys_unlinkat,
 };
-use crate::sync_primitives::{CriticalSectionLayout, SrwLockLayout};
+use crate::runtime::sync_primitives::{CriticalSectionLayout, SrwLockLayout};
 use crate::win64_api::{
     set_current_last_error, trace_named_call, win64_get_module_file_name_a,
     win64_get_module_file_name_w, win64_heap_alloc, win64_heap_free,
@@ -61,7 +61,7 @@ struct FindSession {
 
 struct ProcessSnapSession {
     id: u32,
-    items: SmallVec<[crate::process_manager::ProcessSnapshotItem; 4]>,
+    items: SmallVec<[crate::runtime::process_manager::ProcessSnapshotItem; 4]>,
     cursor: usize,
 }
 
@@ -77,16 +77,16 @@ struct MappedViewRecord {
     len: usize,
 }
 
-static FIND_SESSIONS: crate::sync_primitives::FutexLock<alloc::vec::Vec<FindSession>> =
-    crate::sync_primitives::FutexLock::new(alloc::vec::Vec::new());
-static SNAP_SESSIONS: crate::sync_primitives::FutexLock<alloc::vec::Vec<ProcessSnapSession>> =
-    crate::sync_primitives::FutexLock::new(alloc::vec::Vec::new());
-static FILE_MAPPINGS: crate::sync_primitives::FutexLock<alloc::vec::Vec<FileMappingRecord>> =
-    crate::sync_primitives::FutexLock::new(alloc::vec::Vec::new());
-static MAPPED_VIEWS: crate::sync_primitives::FutexLock<alloc::vec::Vec<MappedViewRecord>> =
-    crate::sync_primitives::FutexLock::new(alloc::vec::Vec::new());
-static SLIST_LOCK: crate::sync_primitives::FutexLock<()> =
-    crate::sync_primitives::FutexLock::new(());
+static FIND_SESSIONS: crate::runtime::sync_primitives::FutexLock<alloc::vec::Vec<FindSession>> =
+    crate::runtime::sync_primitives::FutexLock::new(alloc::vec::Vec::new());
+static SNAP_SESSIONS: crate::runtime::sync_primitives::FutexLock<alloc::vec::Vec<ProcessSnapSession>> =
+    crate::runtime::sync_primitives::FutexLock::new(alloc::vec::Vec::new());
+static FILE_MAPPINGS: crate::runtime::sync_primitives::FutexLock<alloc::vec::Vec<FileMappingRecord>> =
+    crate::runtime::sync_primitives::FutexLock::new(alloc::vec::Vec::new());
+static MAPPED_VIEWS: crate::runtime::sync_primitives::FutexLock<alloc::vec::Vec<MappedViewRecord>> =
+    crate::runtime::sync_primitives::FutexLock::new(alloc::vec::Vec::new());
+static SLIST_LOCK: crate::runtime::sync_primitives::FutexLock<()> =
+    crate::runtime::sync_primitives::FutexLock::new(());
 
 /// release_find_or_snap_session - Membersihkan sesi `FindFirstFile*` atau `Toolhelp32` saat `CloseHandle`.
 pub(crate) fn release_find_or_snap_session(id: u32) {
@@ -159,11 +159,11 @@ pub(crate) fn release_file_mapping(id: u32) {
         let _ = sys_close(fd);
     }
 }
-static ENV_STORE: crate::sync_primitives::FutexLock<
+static ENV_STORE: crate::runtime::sync_primitives::FutexLock<
     alloc::vec::Vec<(alloc::vec::Vec<u8>, alloc::vec::Vec<u8>)>,
-> = crate::sync_primitives::FutexLock::new(alloc::vec::Vec::new());
-static CURRENT_DIR: crate::sync_primitives::FutexLock<alloc::vec::Vec<u8>> =
-    crate::sync_primitives::FutexLock::new(alloc::vec::Vec::new());
+> = crate::runtime::sync_primitives::FutexLock::new(alloc::vec::Vec::new());
+static CURRENT_DIR: crate::runtime::sync_primitives::FutexLock<alloc::vec::Vec<u8>> =
+    crate::runtime::sync_primitives::FutexLock::new(alloc::vec::Vec::new());
 static CMD_LINE_UTF8_PTR: core::sync::atomic::AtomicPtr<u8> =
     core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
 static CMD_LINE_WIDE_PTR: core::sync::atomic::AtomicPtr<u16> =
@@ -698,7 +698,7 @@ extern "win64" fn k32_terminate_process(process: u64, exit_code: u32) -> i32 {
                 &msg,
             );
         }
-        crate::job_object::terminate_kill_on_close_jobs_on_exit();
+        crate::runtime::job_object::terminate_kill_on_close_jobs_on_exit();
         crate::ipc_namespace::run_exit_cleanup_hook();
         sys_exit_group(i32::from_ne_bytes(exit_code.to_ne_bytes()));
     }
@@ -872,8 +872,8 @@ extern "win64" fn k32_set_env_w(name: *const u16, value: *const u16) -> i32 {
 
 /// lookup_env_value - Membaca variabel lingkungan dari `ENV_STORE` lalu `/proc/self/environ`.
 ///
-static PROC_ENVIRON_CACHE: crate::sync_primitives::FutexLock<Option<alloc::vec::Vec<u8>>> =
-    crate::sync_primitives::FutexLock::new(None);
+static PROC_ENVIRON_CACHE: crate::runtime::sync_primitives::FutexLock<Option<alloc::vec::Vec<u8>>> =
+    crate::runtime::sync_primitives::FutexLock::new(None);
 
 /// set_env_value - Menetapkan/menimpa variabel lingkungan guest di `ENV_STORE` agar terbaca `GetEnvironmentVariable*`.
 ///
@@ -2401,7 +2401,7 @@ extern "win64" fn k32_get_exit_code_process(handle: u64, code_out: *mut u32) -> 
     }
     if handle == u64::MAX {
         // SAFETY: writable 4 byte.
-        unsafe { code_out.write(crate::process_manager::STILL_ACTIVE_EXIT_CODE) };
+        unsafe { code_out.write(crate::runtime::process_manager::STILL_ACTIVE_EXIT_CODE) };
         return 1;
     }
     let code = with_active_runtime(|state| match state.handles.get(Handle(handle)) {
@@ -2411,20 +2411,20 @@ extern "win64" fn k32_get_exit_code_process(handle: u64, code_out: *mut u32) -> 
         Some(windows_runtime::core::handle_table::HandleEntry::RemoteProcess(pid)) => {
             let self_pid = crate::platform::syscall::sys_getpid();
             if pid.0 == self_pid
-                || (pid.0 == crate::process_manager::SYNTHETIC_PARENT_PID
+                || (pid.0 == crate::runtime::process_manager::SYNTHETIC_PARENT_PID
                     && state
                         .process_manager
                         .compat_options()
                         .parent_process_str()
                         .is_some())
             {
-                Some(crate::process_manager::STILL_ACTIVE_EXIT_CODE)
+                Some(crate::runtime::process_manager::STILL_ACTIVE_EXIT_CODE)
             } else if let Ok(raw_pid) = i32::try_from(pid.0)
                 && raw_pid > 0
             {
                 match crate::platform::syscall::sys_kill(raw_pid, 0) {
                     Ok(()) | Err(crate::platform::syscall::Errno::EPERM) => {
-                        Some(crate::process_manager::STILL_ACTIVE_EXIT_CODE)
+                        Some(crate::runtime::process_manager::STILL_ACTIVE_EXIT_CODE)
                     }
                     Err(crate::platform::syscall::Errno::ESRCH) => Some(0),
                     Err(_) => None,
@@ -4354,7 +4354,7 @@ mod tests {
             smallvec::SmallVec::new(),
         );
 
-        let lock = crate::sync_primitives::FutexLock::new(state);
+        let lock = crate::runtime::sync_primitives::FutexLock::new(state);
         let _guard = crate::win64_api::ActiveRuntimeGuard::install(&lock);
         let to_ptr = |va: VirtualAddress| {
             core::ptr::with_exposed_provenance::<()>(usize::try_from(va.as_u64()).unwrap_or(0))
@@ -4468,7 +4468,7 @@ mod tests {
             0,
         );
         let _serial = crate::win64_api::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
-        let lock = crate::sync_primitives::FutexLock::new(state);
+        let lock = crate::runtime::sync_primitives::FutexLock::new(state);
         let _guard = crate::win64_api::ActiveRuntimeGuard::install(&lock);
         let to_ptr = |va: VirtualAddress| {
             core::ptr::with_exposed_provenance::<()>(usize::try_from(va.as_u64()).unwrap_or(0))
@@ -4493,7 +4493,7 @@ mod tests {
     fn kernel32_cpu_topology_file_info_time_map_view_and_modern_apis_succeed() {
         let _serial = crate::win64_api::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
         let state = crate::win64_api::tests::make_test_state_for_sibling();
-        let lock = crate::sync_primitives::FutexLock::new(state);
+        let lock = crate::runtime::sync_primitives::FutexLock::new(state);
         let _guard = crate::win64_api::ActiveRuntimeGuard::install(&lock);
 
         let resolve_k32 = |name: &str| {
@@ -4663,7 +4663,7 @@ mod tests {
         thread_ctx.set_host_context_ptr(self_ptr);
         assert_eq!(thread_ctx.install_gs(), Ok(()));
         let state = crate::win64_api::tests::make_test_state_for_sibling();
-        let lock = crate::sync_primitives::FutexLock::new(state);
+        let lock = crate::runtime::sync_primitives::FutexLock::new(state);
         let _guard = crate::win64_api::ActiveRuntimeGuard::install(&lock);
 
         let pid = crate::platform::syscall::sys_getpid();
@@ -4799,7 +4799,7 @@ mod tests {
     fn kernel32_set_handle_information_and_create_process_handle_list_collects_exact_specs() {
         let _serial = crate::win64_api::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
         let state = crate::win64_api::tests::make_test_state_for_sibling();
-        let lock = crate::sync_primitives::FutexLock::new(state);
+        let lock = crate::runtime::sync_primitives::FutexLock::new(state);
         let _guard = crate::win64_api::ActiveRuntimeGuard::install(&lock);
 
         #[repr(C)]
@@ -4916,7 +4916,7 @@ mod tests {
         assert_eq!(k32_get_process_id(h_self), cur_pid);
         let mut exit_code = 0u32;
         assert_eq!(k32_get_exit_code_process(h_self, &mut exit_code), 1);
-        assert_eq!(exit_code, crate::process_manager::STILL_ACTIVE_EXIT_CODE);
+        assert_eq!(exit_code, crate::runtime::process_manager::STILL_ACTIVE_EXIT_CODE);
         assert_eq!(crate::win64_api::win64_close_handle(h_self), 1);
 
         // GetProcessId pada RemoteProcess handle wajib mengembalikan PID target, bukan PID sendiri.
@@ -4946,7 +4946,7 @@ mod tests {
         let mut state = crate::win64_api::tests::make_test_state_for_sibling();
         let mut parent_name = smallvec::SmallVec::<[u8; 64]>::new();
         parent_name.extend_from_slice(b"steam.exe");
-        state.process_manager = crate::process_manager::ProcessManager::new(
+        state.process_manager = crate::runtime::process_manager::ProcessManager::new(
             windows_runtime::CompatOptions {
                 parent_process_name: Some(parent_name),
                 ..windows_runtime::CompatOptions::default()
@@ -4956,7 +4956,7 @@ mod tests {
         let _guard = crate::win64_api::ActiveRuntimeGuard::install(&lock);
 
         // Happy path 1: synthetic parent PID wajib melaporkan STILL_ACTIVE (259) agar watchdog anak tidak langsung keluar.
-        let h_parent = k32_open_process(0x1000, 0, crate::process_manager::SYNTHETIC_PARENT_PID);
+        let h_parent = k32_open_process(0x1000, 0, crate::runtime::process_manager::SYNTHETIC_PARENT_PID);
         assert_ne!(h_parent, 0);
         let mut code = 0u32;
         assert_eq!(
@@ -4964,7 +4964,7 @@ mod tests {
             1,
             "GetExitCodeProcess on synthetic parent must succeed"
         );
-        assert_eq!(code, crate::process_manager::STILL_ACTIVE_EXIT_CODE);
+        assert_eq!(code, crate::runtime::process_manager::STILL_ACTIVE_EXIT_CODE);
         assert_eq!(crate::win64_api::win64_close_handle(h_parent), 1);
 
         // Happy path 2: PID sistem hidup (PID 1 / init) -> sys_kill(1, 0) Ok/EPERM -> STILL_ACTIVE.
@@ -4972,13 +4972,13 @@ mod tests {
         assert_ne!(h_init, 0);
         code = 0;
         assert_eq!(k32_get_exit_code_process(h_init, &mut code), 1);
-        assert_eq!(code, crate::process_manager::STILL_ACTIVE_EXIT_CODE);
+        assert_eq!(code, crate::runtime::process_manager::STILL_ACTIVE_EXIT_CODE);
         assert_eq!(crate::win64_api::win64_close_handle(h_init), 1);
 
         // Boundary path: PID yang sudah tidak ada (ESRCH) -> berhasil dengan exit code 0 (bukan STILL_ACTIVE).
         let h_dead = k32_open_process(0x1000, 0, u32::try_from(i32::MAX).unwrap_or(0x7FFF_FFFF));
         assert_ne!(h_dead, 0);
-        code = crate::process_manager::STILL_ACTIVE_EXIT_CODE;
+        code = crate::runtime::process_manager::STILL_ACTIVE_EXIT_CODE;
         assert_eq!(k32_get_exit_code_process(h_dead, &mut code), 1);
         assert_eq!(code, 0);
         assert_eq!(crate::win64_api::win64_close_handle(h_dead), 1);

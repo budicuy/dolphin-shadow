@@ -21,7 +21,7 @@ use crate::platform::filesystem::HostFilesystem;
 use crate::module_loader::ModuleLoader;
 use crate::msvcrt_api::resolve_msvcrt_symbol;
 use crate::platform::ntsync_device::LinuxNtSyncDevice;
-use crate::sync_primitives::FutexLock;
+use crate::runtime::sync_primitives::FutexLock;
 use crate::platform::syscall::{FileDescriptor, sys_write};
 use crate::thread_context::ThreadContext;
 use crate::platform::trap_thunk::TrapTable;
@@ -78,7 +78,7 @@ pub struct RunnerOptions<'a> {
     /// Spawner thread OS kustom (`None` memakai raw `clone()` default).
     pub thread_spawner: Option<&'static dyn crate::thread_manager::ThreadSpawner>,
     /// Spawner proses anak kustom untuk `CreateProcessW` (`None` bila belum diaktifkan).
-    pub process_spawner: Option<&'static dyn crate::process_manager::ProcessSpawner>,
+    pub process_spawner: Option<&'static dyn crate::runtime::process_manager::ProcessSpawner>,
     /// Hook resolusi DNS host untuk `ws2_32!getaddrinfo` (`None` = hanya IPv4/IPv6 literal).
     pub dns_resolver: Option<&'static dyn crate::ws2_32_api::DnsResolver>,
     /// Hook verifikasi rantai sertifikat TLS untuk `crypt32.dll`.
@@ -86,7 +86,7 @@ pub struct RunnerOptions<'a> {
     /// Hook penyedia kriptografi hash/HMAC/AES untuk `bcrypt.dll` (`None` tanpa backend host).
     pub crypto_provider: Option<&'static dyn crate::crypto_provider::CryptoProvider>,
     /// Hook perangkat HID (`CreateFile`/`ReadFile`/`WriteFile`/`OVERLAPPED` pada path `\\?\hid#...`).
-    pub hid_device_hook: Option<&'static dyn crate::hid_hook::HidDeviceHook>,
+    pub hid_device_hook: Option<&'static dyn crate::runtime::hid_hook::HidDeviceHook>,
     /// Daftar modul builtin tambahan di luar builtin inti host.
     pub extra_builtins: &'a [BuiltinRegistration],
     /// Opsi kompatibilitas generik (mode prefix, parent opt-in, dll.).
@@ -603,7 +603,7 @@ pub fn load_and_run_executable_with_options(
     crate::ws2_32_api::set_block_first_req_enabled(options.compat_options.block_first_net_req);
     crate::crypto_wintrust_api::set_crypto_verifier(options.crypto_verifier);
     crate::crypto_provider::set_crypto_provider(options.crypto_provider);
-    crate::hid_hook::set_active_hid_hook(options.hid_device_hook);
+    crate::runtime::hid_hook::set_active_hid_hook(options.hid_device_hook);
     crate::crypto_wintrust_api::set_stub_wintrust_enabled(options.compat_options.stub_wintrust);
     set_process_shutdown_in_progress(false);
     for extra in options.extra_builtins {
@@ -672,7 +672,7 @@ pub fn load_and_run_executable_with_options(
     state.set_main_thread_tls_array_ptr(main_thread_context.static_tls_array_ptr());
     state.set_thread_spawner(options.thread_spawner);
     state.driver_mode = options.compat_options.driver_mode;
-    state.process_manager = crate::process_manager::ProcessManager::new(options.compat_options);
+    state.process_manager = crate::runtime::process_manager::ProcessManager::new(options.compat_options);
     state.process_manager.set_spawner(options.process_spawner);
     let runtime_lock = FutexLock::new(state);
     let _runtime_guard = ActiveRuntimeGuard::install(&runtime_lock);

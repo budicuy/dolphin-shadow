@@ -6,7 +6,7 @@ use windows_runtime::core::nt_types::ModuleHandle;
 
 use crate::define_traced_stub;
 use crate::platform::syscall::sys_clock_gettime_monotonic_ns;
-use crate::traced_stub::StubReturnKind;
+use crate::runtime::traced_stub::StubReturnKind;
 
 /// Handle sintetis modul builtin `winmm.dll`.
 pub const BUILTIN_WINMM_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0010);

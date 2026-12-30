@@ -13,9 +13,9 @@ use crate::msvcrt_api::{
     msvcrt_abort, msvcrt_getc, msvcrt_iob_func, msvcrt_memchr, msvcrt_memcmp, msvcrt_memcpy,
     msvcrt_memmove, msvcrt_memset, msvcrt_vfprintf, set_crt_errno,
 };
-use crate::sync_primitives::FutexLock;
+use crate::runtime::sync_primitives::FutexLock;
 use crate::platform::syscall::{FileDescriptor, SEEK_CUR, SEEK_END, SEEK_SET, sys_close, sys_lseek};
-use crate::traced_stub::{StubReturnKind, log_traced_stub_once};
+use crate::runtime::traced_stub::{StubReturnKind, log_traced_stub_once};
 use crate::win64_api::{trace_named_call, with_active_runtime};
 
 /// Handle sintetis modul builtin `vcruntime140.dll` (`FallbackAfterDisk`).
@@ -1193,7 +1193,7 @@ mod tests {
             ntsync,
             trap,
             loader,
-            crate::image_loader::SymbolTraceMode::Disabled,
+            crate::runtime::image_loader::SymbolTraceMode::Disabled,
             0x1_4000_0000,
         );
         let lock = FutexLock::new(state);

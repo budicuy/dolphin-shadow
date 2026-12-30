@@ -7,7 +7,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use smallvec::SmallVec;
 
-use crate::sync_primitives::FutexLock;
+use crate::runtime::sync_primitives::FutexLock;
 use crate::platform::syscall::{
     AF_UNIX, Errno, FileDescriptor, O_CLOEXEC, O_DIRECTORY, O_PATH, sys_bind, sys_close,
     sys_connect, sys_fstat_info, sys_mkdirat, sys_openat, sys_unlinkat,

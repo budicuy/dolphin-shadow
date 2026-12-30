@@ -9,7 +9,7 @@ use smallvec::SmallVec;
 use windows_runtime::core::handle_table::HandleEntry;
 use windows_runtime::core::nt_types::{Handle, JobObjectId, Win32Error};
 
-use crate::sync_primitives::FutexLock;
+use crate::runtime::sync_primitives::FutexLock;
 use crate::platform::syscall::{SIGKILL, SIGTERM, sys_kill, sys_poll};
 use crate::win64_api::{security_attributes_inheritable, set_last_error_code, with_runtime};
 
@@ -479,7 +479,7 @@ mod tests {
     fn job_object_kill_on_close_terminates_assigned_child_and_preserves_without_flag() {
         let _serial = crate::win64_api::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
         let state = crate::win64_api::tests::make_test_state_for_sibling();
-        let lock = crate::sync_primitives::FutexLock::new(state);
+        let lock = crate::runtime::sync_primitives::FutexLock::new(state);
         let _guard = crate::win64_api::ActiveRuntimeGuard::install(&lock);
 
         let h_job = k32_create_job_object_w(core::ptr::null(), core::ptr::null());
@@ -531,7 +531,7 @@ mod tests {
     fn job_object_supports_basic_ui_restrictions_and_completion_port() {
         let _serial = crate::win64_api::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
         let state = crate::win64_api::tests::make_test_state_for_sibling();
-        let lock = crate::sync_primitives::FutexLock::new(state);
+        let lock = crate::runtime::sync_primitives::FutexLock::new(state);
         let _guard = crate::win64_api::ActiveRuntimeGuard::install(&lock);
         let h_job = k32_create_job_object_w(core::ptr::null(), core::ptr::null());
         assert_ne!(h_job, 0);

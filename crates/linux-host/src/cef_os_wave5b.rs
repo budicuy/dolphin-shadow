@@ -17,7 +17,7 @@ use windows_runtime::sync::ntsync::{EventResetMode, InitialEventState, NtSyncBac
 use crate::define_traced_stub;
 use crate::msvcrt_api::msvcrt_abort;
 use crate::platform::ntsync_device::LinuxNtSyncDevice;
-use crate::sync_primitives::FutexLock;
+use crate::runtime::sync_primitives::FutexLock;
 use crate::platform::syscall::{
     AF_UNIX, EFD_CLOEXEC, EFD_NONBLOCK, Errno, FileDescriptor, MSG_DONTWAIT, MSG_NOSIGNAL,
     MSG_PEEK, MSG_TRUNC, O_CLOEXEC, O_DIRECTORY, O_PATH, POLLERR, POLLHUP, POLLIN, PollFdLayout,
@@ -26,7 +26,7 @@ use crate::platform::syscall::{
     sys_listen, sys_openat, sys_poll, sys_read, sys_recvfrom, sys_sendto, sys_shutdown, sys_socket,
     sys_write,
 };
-use crate::traced_stub::{StubReturnKind, log_traced_stub_once};
+use crate::runtime::traced_stub::{StubReturnKind, log_traced_stub_once};
 use crate::win64_api::{
     OverlappedLayout, complete_overlapped_io, complete_overlapped_io_error, set_last_error_code,
     trace_named_call, win64_create_thread, win64_reset_event, win64_set_event, win64_virtual_alloc,
@@ -742,7 +742,7 @@ pub(crate) fn cancel_named_pipe_io(
 extern "win64" fn k32_cancel_io_ex(h_file: u64, lp_overlapped: *const OverlappedLayout) -> i32 {
     if let Some(cancelled) =
         // SAFETY: `lp_overlapped` hanya digunakan sebagai kunci alamat di dalam `cancel_hid_overlapped`.
-        unsafe { crate::hid_hook::cancel_hid_overlapped(h_file, lp_overlapped) }
+        unsafe { crate::runtime::hid_hook::cancel_hid_overlapped(h_file, lp_overlapped) }
     {
         if cancelled > 0 {
             set_last_error_code(Win32Error::ERROR_SUCCESS.0);
@@ -2285,13 +2285,13 @@ pub fn resolve_kernel32_wave5b_symbol(name: &str) -> Option<VirtualAddress> {
         "AppPolicyGetThreadInitializationType" => {
             (k32_app_policy_get_thread_initialization_type as *const ()).addr()
         }
-        "AssignProcessToJobObject" => (crate::job_object::k32_assign_process_to_job_object as *const ()).addr(),
+        "AssignProcessToJobObject" => (crate::runtime::job_object::k32_assign_process_to_job_object as *const ()).addr(),
         "CancelIoEx" => (k32_cancel_io_ex as *const ()).addr(),
         "CheckRemoteDebuggerPresent" => (k32_check_remote_debugger_present as *const ()).addr(),
         "ClearCommError" => (os5b_kernel32_002 as *const ()).addr(),
         "ConnectNamedPipe" => (k32_connect_named_pipe as *const ()).addr(),
         "CreateHardLinkW" => (os5b_kernel32_004 as *const ()).addr(),
-        "CreateJobObjectW" => (crate::job_object::k32_create_job_object_w as *const ()).addr(),
+        "CreateJobObjectW" => (crate::runtime::job_object::k32_create_job_object_w as *const ()).addr(),
         "CreateMemoryResourceNotification" => (os5b_kernel32_006 as *const ()).addr(),
         "CreateNamedPipeA" => (k32_create_named_pipe_a as *const ()).addr(),
         "CreateNamedPipeW" => (k32_create_named_pipe_w as *const ()).addr(),
@@ -2334,7 +2334,7 @@ pub fn resolve_kernel32_wave5b_symbol(name: &str) -> Option<VirtualAddress> {
         "HeapLock" => (k32_heap_lock as *const ()).addr(),
         "HeapUnlock" => (k32_heap_unlock as *const ()).addr(),
         "HeapWalk" => (os5b_kernel32_032 as *const ()).addr(),
-        "IsProcessInJob" => (crate::job_object::k32_is_process_in_job as *const ()).addr(),
+        "IsProcessInJob" => (crate::runtime::job_object::k32_is_process_in_job as *const ()).addr(),
         "IsValidLocaleName" => (k32_is_valid_locale_name as *const ()).addr(),
         "IsWow64Process2" => (k32_is_wow64_process2 as *const ()).addr(),
         "K32EmptyWorkingSet" => (os5b_kernel32_033 as *const ()).addr(),
@@ -2348,7 +2348,7 @@ pub fn resolve_kernel32_wave5b_symbol(name: &str) -> Option<VirtualAddress> {
         "PowerCreateRequest" => (os5b_kernel32_038 as *const ()).addr(),
         "PowerSetRequest" => (os5b_kernel32_039 as *const ()).addr(),
         "PurgeComm" => (os5b_kernel32_040 as *const ()).addr(),
-        "QueryInformationJobObject" => (crate::job_object::k32_query_information_job_object as *const ()).addr(),
+        "QueryInformationJobObject" => (crate::runtime::job_object::k32_query_information_job_object as *const ()).addr(),
         "QueryUnbiasedInterruptTime" => (k32_query_unbiased_interrupt_time as *const ()).addr(),
         "RaiseFailFastException" => (k32_raise_fail_fast_exception as *const ()).addr(),
         "RemoveDirectoryA" => (k32_remove_directory_a as *const ()).addr(),
@@ -2356,12 +2356,12 @@ pub fn resolve_kernel32_wave5b_symbol(name: &str) -> Option<VirtualAddress> {
         "RtlCaptureStackBackTrace" => (k32_rtl_capture_stack_back_trace as *const ()).addr(),
         "SetCommState" => (os5b_kernel32_042 as *const ()).addr(),
         "SetCommTimeouts" => (os5b_kernel32_043 as *const ()).addr(),
-        "SetInformationJobObject" => (crate::job_object::k32_set_information_job_object as *const ()).addr(),
+        "SetInformationJobObject" => (crate::runtime::job_object::k32_set_information_job_object as *const ()).addr(),
         "SetNamedPipeHandleState" => (k32_set_named_pipe_handle_state as *const ()).addr(),
         "SetPriorityClass" => (k32_set_priority_class as *const ()).addr(),
         "SetProcessShutdownParameters" => (os5b_kernel32_046 as *const ()).addr(),
         "SetThreadPriorityBoost" => (k32_set_thread_priority_boost as *const ()).addr(),
-        "TerminateJobObject" => (crate::job_object::k32_terminate_job_object as *const ()).addr(),
+        "TerminateJobObject" => (crate::runtime::job_object::k32_terminate_job_object as *const ()).addr(),
         "TransactNamedPipe" => (os5b_kernel32_048 as *const ()).addr(),
         "VirtualAllocEx" => (k32_virtual_alloc_ex as *const ()).addr(),
         "VirtualFreeEx" => (k32_virtual_free_ex as *const ()).addr(),
@@ -2828,7 +2828,7 @@ mod tests {
         assert_eq!(dbg, 0);
 
         let mut in_job = 1i32;
-        assert_eq!(crate::job_object::k32_is_process_in_job(u64::MAX, 0, &mut in_job), 1);
+        assert_eq!(crate::runtime::job_object::k32_is_process_in_job(u64::MAX, 0, &mut in_job), 1);
         assert_eq!(in_job, 0);
 
         let mut loc_buf = [0u16; 16];
@@ -2943,10 +2943,10 @@ mod tests {
             ntsync,
             trap,
             loader,
-            crate::image_loader::SymbolTraceMode::Disabled,
+            crate::runtime::image_loader::SymbolTraceMode::Disabled,
             0x1_4000_0000,
         );
-        let lock = crate::sync_primitives::FutexLock::new(state);
+        let lock = crate::runtime::sync_primitives::FutexLock::new(state);
         let _serial = crate::win64_api::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
         let _guard = crate::win64_api::ActiveRuntimeGuard::install(&lock);
 
@@ -3004,7 +3004,7 @@ mod tests {
     fn cef_os_wave5b_named_pipe_blocks_on_ntsync_and_wakes_on_close() {
         let _serial = crate::win64_api::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
         let state = crate::win64_api::tests::make_test_state_for_sibling();
-        let lock = crate::sync_primitives::FutexLock::new(state);
+        let lock = crate::runtime::sync_primitives::FutexLock::new(state);
         let _guard = crate::win64_api::ActiveRuntimeGuard::install(&lock);
 
         let Some(create_va) = resolve_kernel32_wave5b_symbol("CreateNamedPipeA") else {
@@ -3116,7 +3116,7 @@ mod tests {
         assert_eq!(thread_ctx.install_gs(), Ok(()));
 
         let state = crate::win64_api::tests::make_test_state_for_sibling();
-        let lock = crate::sync_primitives::FutexLock::new(state);
+        let lock = crate::runtime::sync_primitives::FutexLock::new(state);
         let _guard = crate::win64_api::ActiveRuntimeGuard::install(&lock);
 
         let pid = crate::platform::syscall::sys_getpid();
@@ -3494,7 +3494,7 @@ mod tests {
         assert_eq!(thread_ctx.install_gs(), Ok(()));
 
         let state = crate::win64_api::tests::make_test_state_for_sibling();
-        let lock = crate::sync_primitives::FutexLock::new(state);
+        let lock = crate::runtime::sync_primitives::FutexLock::new(state);
         let _guard = crate::win64_api::ActiveRuntimeGuard::install(&lock);
 
         let pid = crate::platform::syscall::sys_getpid();
@@ -3844,7 +3844,7 @@ mod tests {
         let _serial = crate::win64_api::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
         let state = crate::win64_api::tests::make_test_state_for_sibling();
         let dev_fd = state.ntsync.device_fd().as_raw();
-        let lock = crate::sync_primitives::FutexLock::new(state);
+        let lock = crate::runtime::sync_primitives::FutexLock::new(state);
         let _guard = crate::win64_api::ActiveRuntimeGuard::install(&lock);
 
         let pipe_name = r"\\.\pipe\test_dup_close_preserves_peer";
@@ -3933,7 +3933,7 @@ mod tests {
         assert_eq!(thread_ctx.install_gs(), Ok(()));
 
         let state = crate::win64_api::tests::make_test_state_for_sibling();
-        let lock = crate::sync_primitives::FutexLock::new(state);
+        let lock = crate::runtime::sync_primitives::FutexLock::new(state);
         let _guard = crate::win64_api::ActiveRuntimeGuard::install(&lock);
 
         let pipe_name = r"\\.\pipe\test_overlapped_iocp_read";

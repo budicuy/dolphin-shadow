@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
 use linux_host::define_traced_stub;
-use linux_host::traced_stub::StubReturnKind;
+use linux_host::runtime::traced_stub::StubReturnKind;
 
 const LOGFONTW_SIZE: usize = 92;
 const TEXTMETRICW_SIZE: usize = 60;
