@@ -9,7 +9,6 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 use portable_executable::{SymbolLookup, VirtualAddress};
 use smallvec::SmallVec;
-use windows_runtime::core::nt_types::ModuleHandle;
 use windows_runtime::core::unicode::{utf8_to_utf16le, utf16le_to_utf8};
 
 use crate::define_traced_stub;
@@ -22,23 +21,23 @@ use crate::runtime::traced_stub::StubReturnKind;
 use crate::win64_api::win64_heap_alloc;
 
 /// Handle sintetis modul builtin `shell32.dll`.
-pub const BUILTIN_SHELL32_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_000D);
+pub use crate::win32::handles::BUILTIN_SHELL32_HANDLE;
 /// Handle sintetis modul builtin `shlwapi.dll`.
-pub const BUILTIN_SHLWAPI_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_000E);
+pub use crate::win32::handles::BUILTIN_SHLWAPI_HANDLE;
 /// Handle sintetis modul builtin `bcrypt.dll`.
-pub const BUILTIN_BCRYPT_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_000F);
+pub use crate::win32::handles::BUILTIN_BCRYPT_HANDLE;
 /// Handle sintetis modul builtin `iphlpapi.dll`.
-pub const BUILTIN_IPHLPAPI_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0011);
+pub use crate::win32::handles::BUILTIN_IPHLPAPI_HANDLE;
 /// Handle sintetis modul builtin `wldap32.dll`.
-pub const BUILTIN_WLDAP32_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0012);
+pub use crate::win32::handles::BUILTIN_WLDAP32_HANDLE;
 /// Handle sintetis modul builtin `dbghelp.dll`.
-pub const BUILTIN_DBGHELP_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0013);
+pub use crate::win32::handles::BUILTIN_DBGHELP_HANDLE;
 /// Handle sintetis modul builtin `powrprof.dll`.
-pub const BUILTIN_POWRPROF_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0014);
+pub use crate::win32::handles::BUILTIN_POWRPROF_HANDLE;
 /// Handle sintetis modul builtin `normaliz.dll`.
-pub const BUILTIN_NORMALIZ_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0015);
+pub use crate::win32::handles::BUILTIN_NORMALIZ_HANDLE;
 /// Handle sintetis modul builtin `wlanapi.dll`.
-pub const BUILTIN_WLANAPI_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0016);
+pub use crate::win32::handles::BUILTIN_WLANAPI_HANDLE;
 
 const ERROR_SUCCESS: u32 = 0;
 const ERROR_FILE_NOT_FOUND: u32 = 2;

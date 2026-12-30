@@ -17,21 +17,21 @@ const ERROR_CANCELLED: u64 = 1223;
 const JET_ERR_FEATURE_NOT_AVAILABLE: u64 = u32::from_ne_bytes((-1003i32).to_ne_bytes()) as u64;
 
 /// Handle sintetis modul builtin `comctl32.dll`.
-pub const BUILTIN_COMCTL32_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_002B);
+pub use crate::win32::handles::BUILTIN_COMCTL32_HANDLE;
 /// Handle sintetis modul builtin `comdlg32.dll`.
-pub const BUILTIN_COMDLG32_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_002C);
+pub use crate::win32::handles::BUILTIN_COMDLG32_HANDLE;
 /// Handle sintetis modul builtin `credui.dll`.
-pub const BUILTIN_CREDUI_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_002D);
+pub use crate::win32::handles::BUILTIN_CREDUI_HANDLE;
 /// Handle sintetis modul builtin `cryptui.dll`.
-pub const BUILTIN_CRYPTUI_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_002E);
+pub use crate::win32::handles::BUILTIN_CRYPTUI_HANDLE;
 /// Handle sintetis modul builtin `d3d9.dll`.
-pub const BUILTIN_D3D9_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_002F);
+pub use crate::win32::handles::BUILTIN_D3D9_HANDLE;
 /// Handle sintetis modul builtin `dhcpcsvc.dll`.
-pub const BUILTIN_DHCPCSVC_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0030);
+pub use crate::win32::handles::BUILTIN_DHCPCSVC_HANDLE;
 /// Handle sintetis modul builtin `dwmapi.dll`.
-pub const BUILTIN_DWMAPI_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0031);
+pub use crate::win32::handles::BUILTIN_DWMAPI_HANDLE;
 /// Handle sintetis modul builtin `dwrite.dll`.
-pub const BUILTIN_DWRITE_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0032);
+pub use crate::win32::handles::BUILTIN_DWRITE_HANDLE;
 
 #[repr(C, align(4096))]
 struct AlignedPeStub([u8; 4096]);
@@ -72,29 +72,29 @@ pub fn dwrite_module_handle() -> ModuleHandle {
     ModuleHandle(u64::try_from(addr).unwrap_or(BUILTIN_DWRITE_HANDLE.0))
 }
 /// Handle sintetis modul builtin `dxva2.dll`.
-pub const BUILTIN_DXVA2_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0033);
+pub use crate::win32::handles::BUILTIN_DXVA2_HANDLE;
 /// Handle sintetis modul builtin `esent.dll`.
-pub const BUILTIN_ESENT_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0034);
+pub use crate::win32::handles::BUILTIN_ESENT_HANDLE;
 /// Handle sintetis modul builtin `ncrypt.dll`.
-pub const BUILTIN_NCRYPT_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0035);
+pub use crate::win32::handles::BUILTIN_NCRYPT_HANDLE;
 /// Handle sintetis modul builtin `netapi32.dll`.
-pub const BUILTIN_NETAPI32_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0036);
+pub use crate::win32::handles::BUILTIN_NETAPI32_HANDLE;
 /// Handle sintetis modul builtin `oleacc.dll`.
-pub const BUILTIN_OLEACC_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0037);
+pub use crate::win32::handles::BUILTIN_OLEACC_HANDLE;
 /// Handle sintetis modul builtin `uiautomationcore.dll`.
-pub const BUILTIN_UIAUTOMATIONCORE_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0038);
+pub use crate::win32::handles::BUILTIN_UIAUTOMATIONCORE_HANDLE;
 /// Handle sintetis modul builtin `urlmon.dll`.
-pub const BUILTIN_URLMON_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0039);
+pub use crate::win32::handles::BUILTIN_URLMON_HANDLE;
 /// Handle sintetis modul builtin `usp10.dll`.
-pub const BUILTIN_USP10_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_003A);
+pub use crate::win32::handles::BUILTIN_USP10_HANDLE;
 /// Handle sintetis modul builtin `uxtheme.dll`.
-pub const BUILTIN_UXTHEME_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_003B);
+pub use crate::win32::handles::BUILTIN_UXTHEME_HANDLE;
 /// Handle sintetis modul builtin `wevtapi.dll`.
-pub const BUILTIN_WEVTAPI_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_003C);
+pub use crate::win32::handles::BUILTIN_WEVTAPI_HANDLE;
 /// Handle sintetis modul builtin `winspool.drv`.
-pub const BUILTIN_WINSPOOL_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_003D);
+pub use crate::win32::handles::BUILTIN_WINSPOOL_HANDLE;
 /// Handle sintetis modul builtin `wtsapi32.dll`.
-pub const BUILTIN_WTSAPI32_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_003E);
+pub use crate::win32::handles::BUILTIN_WTSAPI32_HANDLE;
 
 extern "win64" fn comctl32_init_common_controls_ex(_icce: *const u8) -> i32 {
     1

@@ -7,11 +7,10 @@ use std::sync::{Mutex, OnceLock};
 use linux_host::define_traced_stub;
 use linux_host::runtime::traced_stub::StubReturnKind;
 use portable_executable::{SymbolLookup, VirtualAddress};
-use windows_runtime::core::nt_types::ModuleHandle;
 use windows_runtime::symbols::{SymbolId, SymbolRegistry};
 
 /// Handle sintetis modul builtin `gdi32.dll`.
-pub const BUILTIN_GDI32_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0007);
+pub use linux_host::win32::handles::BUILTIN_GDI32_HANDLE;
 
 /// `STATUS_SUCCESS` (`NTSTATUS`).
 pub const STATUS_SUCCESS: i32 = 0;

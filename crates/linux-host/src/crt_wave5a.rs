@@ -5,7 +5,6 @@ use core::arch::asm;
 use core::sync::atomic::{AtomicI32, Ordering};
 use portable_executable::{SymbolLookup, VirtualAddress};
 use smallvec::SmallVec;
-use windows_runtime::core::nt_types::ModuleHandle;
 
 use crate::define_traced_stub;
 use crate::msvcrt_api::{
@@ -19,11 +18,11 @@ use crate::runtime::traced_stub::{StubReturnKind, log_traced_stub_once};
 use crate::win64_api::{trace_named_call, with_active_runtime};
 
 /// Handle sintetis modul builtin `vcruntime140.dll` (`FallbackAfterDisk`).
-pub const BUILTIN_VCRUNTIME140_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0027);
+pub use crate::win32::handles::BUILTIN_VCRUNTIME140_HANDLE;
 /// Handle sintetis modul builtin `msvcp140.dll` (`FallbackAfterDisk`).
-pub const BUILTIN_MSVCP140_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0028);
+pub use crate::win32::handles::BUILTIN_MSVCP140_HANDLE;
 /// Handle sintetis modul builtin `concrt140.dll` (`FallbackAfterDisk`).
-pub const BUILTIN_CONCRT140_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0029);
+pub use crate::win32::handles::BUILTIN_CONCRT140_HANDLE;
 
 const CRT_EBADF: i32 = 9;
 const CRT_EINVAL: i32 = 22;

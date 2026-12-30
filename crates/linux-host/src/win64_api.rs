@@ -85,9 +85,9 @@ const ERROR_ALREADY_EXISTS: u32 = 183;
 const GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS: u32 = 0x0000_0004;
 
 /// Handle sintetis modul builtin `kernel32.dll`.
-pub const BUILTIN_KERNEL32_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0001);
+pub use crate::win32::handles::BUILTIN_KERNEL32_HANDLE;
 /// Handle sintetis modul builtin `msvcrt.dll`.
-pub const BUILTIN_MSVCRT_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0002);
+pub use crate::win32::handles::BUILTIN_MSVCRT_HANDLE;
 
 pub use crate::runtime::state::{
     ActiveRuntimeGuard, RuntimeState, set_last_error_code, trace_matches_module,

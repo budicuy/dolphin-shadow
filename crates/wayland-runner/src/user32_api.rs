@@ -10,7 +10,6 @@ use linux_host::runtime::traced_stub::StubReturnKind;
 use portable_executable::{SymbolLookup, VirtualAddress};
 use smallvec::SmallVec;
 use windows_runtime::input::input_fabric::PointerConstraintMode;
-use windows_runtime::core::nt_types::ModuleHandle;
 use windows_runtime::symbols::{SymbolId, SymbolRegistry};
 use windows_runtime::core::unicode::utf16le_to_utf8;
 use windows_runtime::input::window_types::{
@@ -34,7 +33,7 @@ use crate::wayland_client::{
 use crate::xkb_keymap::{ModifierFlags, XkbKeyText};
 
 /// Handle sintetis modul builtin `user32.dll`.
-pub const BUILTIN_USER32_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0006);
+pub use linux_host::win32::handles::BUILTIN_USER32_HANDLE;
 
 const DM_BITSPERPEL: u32 = 0x0004_0000;
 const DM_PELSWIDTH: u32 = 0x0008_0000;

@@ -5,7 +5,6 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use portable_executable::{SymbolLookup, VirtualAddress};
 use windows_runtime::input::hid_gamepad::project_xinput_state;
-use windows_runtime::core::nt_types::ModuleHandle;
 use windows_runtime::input::xinput_types::{
     BATTERY_LEVEL_FULL, BATTERY_TYPE_WIRED, ERROR_DEVICE_NOT_CONNECTED, ERROR_EMPTY, ERROR_SUCCESS,
     GuideButtonMask, XINPUT_DEVSUBTYPE_GAMEPAD, XINPUT_DEVTYPE_GAMEPAD, XINPUT_MAX_USERS,
@@ -16,7 +15,7 @@ use windows_runtime::input::xinput_types::{
 use crate::evdev_hub::global_evdev_hub;
 
 /// Handle sintetis modul builtin `xinput1_4.dll` (dibagikan oleh alias `1_3` & `9_1_0`).
-pub const BUILTIN_XINPUT_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_001D);
+pub use linux_host::win32::handles::BUILTIN_XINPUT_HANDLE;
 
 const ERROR_BAD_ARGUMENTS: u32 = 160;
 static XINPUT_ENABLED: AtomicBool = AtomicBool::new(true);

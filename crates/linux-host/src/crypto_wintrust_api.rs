@@ -8,7 +8,6 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use portable_executable::{SymbolLookup, VirtualAddress};
 use windows_runtime::net_crypto::cert_pem::parse_pem_certificates;
-use windows_runtime::core::nt_types::ModuleHandle;
 use windows_runtime::core::unicode::utf8_to_utf16le;
 
 use crate::define_traced_stub;
@@ -17,9 +16,9 @@ use crate::platform::syscall::{FileDescriptor, O_CLOEXEC, O_RDONLY, sys_close, s
 use crate::runtime::traced_stub::StubReturnKind;
 
 /// Handle sintetis modul builtin `crypt32.dll`.
-pub const BUILTIN_CRYPT32_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_000B);
+pub use crate::win32::handles::BUILTIN_CRYPT32_HANDLE;
 /// Handle sintetis modul builtin `wintrust.dll`.
-pub const BUILTIN_WINTRUST_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_000C);
+pub use crate::win32::handles::BUILTIN_WINTRUST_HANDLE;
 
 /// CryptoVerifier - Hook verifikasi rantai X.509 opsional (diinjeksi `wayland-runner` via `libcrypto`).
 pub trait CryptoVerifier: Send + Sync {

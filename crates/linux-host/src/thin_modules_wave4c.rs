@@ -2,7 +2,6 @@
 //! 5 modul builtin tipis Wave 4C (`avrt`, `psapi`, `rpcrt4`, `propsys`, `mfplat`).
 
 use portable_executable::{SymbolLookup, VirtualAddress};
-use windows_runtime::core::nt_types::ModuleHandle;
 
 use crate::define_traced_stub;
 use crate::platform::syscall::{
@@ -12,15 +11,15 @@ use crate::runtime::traced_stub::StubReturnKind;
 use crate::win64_api::trace_named_call;
 
 /// Handle sintetis modul builtin `avrt.dll`.
-pub const BUILTIN_AVRT_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_001E);
+pub use crate::win32::handles::BUILTIN_AVRT_HANDLE;
 /// Handle sintetis modul builtin `psapi.dll`.
-pub const BUILTIN_PSAPI_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_001F);
+pub use crate::win32::handles::BUILTIN_PSAPI_HANDLE;
 /// Handle sintetis modul builtin `rpcrt4.dll`.
-pub const BUILTIN_RPCRT4_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0020);
+pub use crate::win32::handles::BUILTIN_RPCRT4_HANDLE;
 /// Handle sintetis modul builtin `propsys.dll`.
-pub const BUILTIN_PROPSYS_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0021);
+pub use crate::win32::handles::BUILTIN_PROPSYS_HANDLE;
 /// Handle sintetis modul builtin `mfplat.dll`.
-pub const BUILTIN_MFPLAT_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0022);
+pub use crate::win32::handles::BUILTIN_MFPLAT_HANDLE;
 
 /// ProcessMemoryCountersLayout - Layout ABI Win64 untuk `PROCESS_MEMORY_COUNTERS` (72 byte).
 #[repr(C)]

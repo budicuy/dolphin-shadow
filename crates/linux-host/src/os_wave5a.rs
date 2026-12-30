@@ -3,7 +3,6 @@
 
 use core::sync::atomic::{AtomicU32, Ordering};
 use portable_executable::{SymbolLookup, VirtualAddress};
-use windows_runtime::core::nt_types::ModuleHandle;
 
 use crate::define_traced_stub;
 use crate::runtime::sync_primitives::SrwLockLayout;
@@ -11,17 +10,17 @@ use crate::thin_modules_wave4c::ProcessMemoryCountersLayout;
 use crate::runtime::traced_stub::StubReturnKind;
 
 /// Handle sintetis modul builtin `dinput8.dll`.
-pub const BUILTIN_DINPUT8_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0023);
+pub use crate::win32::handles::BUILTIN_DINPUT8_HANDLE;
 /// Handle sintetis modul builtin `secur32.dll`.
-pub const BUILTIN_SECUR32_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0024);
+pub use crate::win32::handles::BUILTIN_SECUR32_HANDLE;
 /// Handle sintetis modul builtin `security.dll` (alias forwarder Win32 ke `secur32.dll`).
-pub const BUILTIN_SECURITY_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_003F);
+pub use crate::win32::handles::BUILTIN_SECURITY_HANDLE;
 /// Handle sintetis modul builtin `userenv.dll`.
-pub const BUILTIN_USERENV_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0025);
+pub use crate::win32::handles::BUILTIN_USERENV_HANDLE;
 /// Handle sintetis modul builtin `wininet.dll`.
-pub const BUILTIN_WININET_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0026);
+pub use crate::win32::handles::BUILTIN_WININET_HANDLE;
 /// Handle sintetis modul builtin `cfgmgr32.dll`.
-pub const BUILTIN_CFGMGR32_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_002A);
+pub use crate::win32::handles::BUILTIN_CFGMGR32_HANDLE;
 
 const E_NOINTERFACE: u32 = 0x8000_4002;
 const ES_CONTINUOUS: u32 = 0x8000_0000;

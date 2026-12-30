@@ -1,0 +1,223 @@
+// Copyright (c) budicuy by dolphin developer 2026
+//! Peta tunggal seluruh slot `BUILTIN_*_HANDLE` (`0x01..=0x3F`) lintas `linux-host` dan `wayland-runner`.
+
+use windows_runtime::core::nt_types::ModuleHandle;
+
+/// Slot `0x01`: `kernel32.dll`.
+pub const BUILTIN_KERNEL32_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0001);
+/// Slot `0x02`: `msvcrt.dll`.
+pub const BUILTIN_MSVCRT_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0002);
+/// Slot `0x03`: `advapi32.dll`.
+pub const BUILTIN_ADVAPI32_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0003);
+/// Slot `0x04`: `setupapi.dll`.
+pub const BUILTIN_SETUPAPI_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0004);
+/// Slot `0x05`: `version.dll`.
+pub const BUILTIN_VERSION_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0005);
+/// Slot `0x06`: `user32.dll` (didaftarkan di `wayland-runner`).
+pub const BUILTIN_USER32_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0006);
+/// Slot `0x07`: `gdi32.dll` (didaftarkan di `wayland-runner`).
+pub const BUILTIN_GDI32_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0007);
+/// Slot `0x08`: `vulkan-1.dll` (didaftarkan di `wayland-runner`).
+pub const BUILTIN_VULKAN1_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0008);
+/// Slot `0x09`: `ntdll.dll`.
+pub const BUILTIN_NTDLL_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0009);
+/// Slot `0x0A`: `ws2_32.dll`.
+pub const BUILTIN_WS2_32_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_000A);
+/// Slot `0x0B`: `crypt32.dll`.
+pub const BUILTIN_CRYPT32_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_000B);
+/// Slot `0x0C`: `wintrust.dll`.
+pub const BUILTIN_WINTRUST_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_000C);
+/// Slot `0x0D`: `shell32.dll`.
+pub const BUILTIN_SHELL32_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_000D);
+/// Slot `0x0E`: `shlwapi.dll`.
+pub const BUILTIN_SHLWAPI_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_000E);
+/// Slot `0x0F`: `bcrypt.dll`.
+pub const BUILTIN_BCRYPT_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_000F);
+/// Slot `0x10`: `winmm.dll`.
+pub const BUILTIN_WINMM_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0010);
+/// Slot `0x11`: `iphlpapi.dll`.
+pub const BUILTIN_IPHLPAPI_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0011);
+/// Slot `0x12`: `wldap32.dll`.
+pub const BUILTIN_WLDAP32_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0012);
+/// Slot `0x13`: `dbghelp.dll`.
+pub const BUILTIN_DBGHELP_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0013);
+/// Slot `0x14`: `powrprof.dll`.
+pub const BUILTIN_POWRPROF_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0014);
+/// Slot `0x15`: `normaliz.dll`.
+pub const BUILTIN_NORMALIZ_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0015);
+/// Slot `0x16`: `wlanapi.dll`.
+pub const BUILTIN_WLANAPI_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0016);
+/// Slot `0x17`: `hid.dll`.
+pub const BUILTIN_HID_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0017);
+/// Slot `0x18`: `imm32.dll`.
+pub const BUILTIN_IMM32_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0018);
+/// Slot `0x19`: `opengl32.dll`.
+pub const BUILTIN_OPENGL32_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0019);
+/// Slot `0x1A`: `ole32.dll` (didaftarkan di `wayland-runner`).
+pub const BUILTIN_OLE32_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_001A);
+/// Slot `0x1B`: `oleaut32.dll` (didaftarkan di `wayland-runner`).
+pub const BUILTIN_OLEAUT32_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_001B);
+/// Slot `0x1C`: `winhttp.dll` (didaftarkan di `wayland-runner`).
+pub const BUILTIN_WINHTTP_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_001C);
+/// Slot `0x1D`: `xinput*.dll` (didaftarkan di `wayland-runner`).
+pub const BUILTIN_XINPUT_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_001D);
+/// Slot `0x1E`: `avrt.dll`.
+pub const BUILTIN_AVRT_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_001E);
+/// Slot `0x1F`: `psapi.dll`.
+pub const BUILTIN_PSAPI_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_001F);
+/// Slot `0x20`: `rpcrt4.dll`.
+pub const BUILTIN_RPCRT4_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0020);
+/// Slot `0x21`: `propsys.dll`.
+pub const BUILTIN_PROPSYS_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0021);
+/// Slot `0x22`: `mfplat.dll`.
+pub const BUILTIN_MFPLAT_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0022);
+/// Slot `0x23`: `dinput8.dll`.
+pub const BUILTIN_DINPUT8_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0023);
+/// Slot `0x24`: `secur32.dll`.
+pub const BUILTIN_SECUR32_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0024);
+/// Slot `0x25`: `userenv.dll`.
+pub const BUILTIN_USERENV_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0025);
+/// Slot `0x26`: `wininet.dll`.
+pub const BUILTIN_WININET_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0026);
+/// Slot `0x27`: `vcruntime140.dll`.
+pub const BUILTIN_VCRUNTIME140_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0027);
+/// Slot `0x28`: `msvcp140.dll`.
+pub const BUILTIN_MSVCP140_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0028);
+/// Slot `0x29`: `concrt140.dll`.
+pub const BUILTIN_CONCRT140_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0029);
+/// Slot `0x2A`: `cfgmgr32.dll`.
+pub const BUILTIN_CFGMGR32_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_002A);
+/// Slot `0x2B`: `comctl32.dll`.
+pub const BUILTIN_COMCTL32_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_002B);
+/// Slot `0x2C`: `comdlg32.dll`.
+pub const BUILTIN_COMDLG32_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_002C);
+/// Slot `0x2D`: `credui.dll`.
+pub const BUILTIN_CREDUI_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_002D);
+/// Slot `0x2E`: `cryptui.dll`.
+pub const BUILTIN_CRYPTUI_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_002E);
+/// Slot `0x2F`: `d3d9.dll`.
+pub const BUILTIN_D3D9_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_002F);
+/// Slot `0x30`: `dhcpcsvc.dll`.
+pub const BUILTIN_DHCPCSVC_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0030);
+/// Slot `0x31`: `dwmapi.dll`.
+pub const BUILTIN_DWMAPI_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0031);
+/// Slot `0x32`: **Dicadangkan untuk `dwrite.dll`** (saat registrasi runtime memakai
+/// `win32::dwrite::dwrite_module_handle()` berbasis PE64 stub 4 KiB valid untuk pemeriksaan
+/// header oleh Chromium; jangan timpa slot ini untuk DLL lain).
+pub const BUILTIN_DWRITE_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0032);
+/// Slot `0x33`: `dxva2.dll`.
+pub const BUILTIN_DXVA2_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0033);
+/// Slot `0x34`: `esent.dll`.
+pub const BUILTIN_ESENT_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0034);
+/// Slot `0x35`: `ncrypt.dll`.
+pub const BUILTIN_NCRYPT_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0035);
+/// Slot `0x36`: `netapi32.dll`.
+pub const BUILTIN_NETAPI32_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0036);
+/// Slot `0x37`: `oleacc.dll`.
+pub const BUILTIN_OLEACC_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0037);
+/// Slot `0x38`: `uiautomationcore.dll`.
+pub const BUILTIN_UIAUTOMATIONCORE_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0038);
+/// Slot `0x39`: `urlmon.dll`.
+pub const BUILTIN_URLMON_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0039);
+/// Slot `0x3A`: `usp10.dll`.
+pub const BUILTIN_USP10_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_003A);
+/// Slot `0x3B`: `uxtheme.dll`.
+pub const BUILTIN_UXTHEME_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_003B);
+/// Slot `0x3C`: `wevtapi.dll`.
+pub const BUILTIN_WEVTAPI_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_003C);
+/// Slot `0x3D`: `winspool.drv`.
+pub const BUILTIN_WINSPOOL_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_003D);
+/// Slot `0x3E`: `wtsapi32.dll`.
+pub const BUILTIN_WTSAPI32_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_003E);
+/// Slot `0x3F`: `security.dll`.
+pub const BUILTIN_SECURITY_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_003F);
+
+/// Seluruh 63 slot `BUILTIN_*_HANDLE` sintetis (`0x01..=0x3F`) untuk verifikasi keunikan.
+pub const ALL_BUILTIN_HANDLES: [(&str, ModuleHandle); 63] = [
+    ("kernel32.dll", BUILTIN_KERNEL32_HANDLE),
+    ("msvcrt.dll", BUILTIN_MSVCRT_HANDLE),
+    ("advapi32.dll", BUILTIN_ADVAPI32_HANDLE),
+    ("setupapi.dll", BUILTIN_SETUPAPI_HANDLE),
+    ("version.dll", BUILTIN_VERSION_HANDLE),
+    ("user32.dll", BUILTIN_USER32_HANDLE),
+    ("gdi32.dll", BUILTIN_GDI32_HANDLE),
+    ("vulkan-1.dll", BUILTIN_VULKAN1_HANDLE),
+    ("ntdll.dll", BUILTIN_NTDLL_HANDLE),
+    ("ws2_32.dll", BUILTIN_WS2_32_HANDLE),
+    ("crypt32.dll", BUILTIN_CRYPT32_HANDLE),
+    ("wintrust.dll", BUILTIN_WINTRUST_HANDLE),
+    ("shell32.dll", BUILTIN_SHELL32_HANDLE),
+    ("shlwapi.dll", BUILTIN_SHLWAPI_HANDLE),
+    ("bcrypt.dll", BUILTIN_BCRYPT_HANDLE),
+    ("winmm.dll", BUILTIN_WINMM_HANDLE),
+    ("iphlpapi.dll", BUILTIN_IPHLPAPI_HANDLE),
+    ("wldap32.dll", BUILTIN_WLDAP32_HANDLE),
+    ("dbghelp.dll", BUILTIN_DBGHELP_HANDLE),
+    ("powrprof.dll", BUILTIN_POWRPROF_HANDLE),
+    ("normaliz.dll", BUILTIN_NORMALIZ_HANDLE),
+    ("wlanapi.dll", BUILTIN_WLANAPI_HANDLE),
+    ("hid.dll", BUILTIN_HID_HANDLE),
+    ("imm32.dll", BUILTIN_IMM32_HANDLE),
+    ("opengl32.dll", BUILTIN_OPENGL32_HANDLE),
+    ("ole32.dll", BUILTIN_OLE32_HANDLE),
+    ("oleaut32.dll", BUILTIN_OLEAUT32_HANDLE),
+    ("winhttp.dll", BUILTIN_WINHTTP_HANDLE),
+    ("xinput*.dll", BUILTIN_XINPUT_HANDLE),
+    ("avrt.dll", BUILTIN_AVRT_HANDLE),
+    ("psapi.dll", BUILTIN_PSAPI_HANDLE),
+    ("rpcrt4.dll", BUILTIN_RPCRT4_HANDLE),
+    ("propsys.dll", BUILTIN_PROPSYS_HANDLE),
+    ("mfplat.dll", BUILTIN_MFPLAT_HANDLE),
+    ("dinput8.dll", BUILTIN_DINPUT8_HANDLE),
+    ("secur32.dll", BUILTIN_SECUR32_HANDLE),
+    ("userenv.dll", BUILTIN_USERENV_HANDLE),
+    ("wininet.dll", BUILTIN_WININET_HANDLE),
+    ("vcruntime140.dll", BUILTIN_VCRUNTIME140_HANDLE),
+    ("msvcp140.dll", BUILTIN_MSVCP140_HANDLE),
+    ("concrt140.dll", BUILTIN_CONCRT140_HANDLE),
+    ("cfgmgr32.dll", BUILTIN_CFGMGR32_HANDLE),
+    ("comctl32.dll", BUILTIN_COMCTL32_HANDLE),
+    ("comdlg32.dll", BUILTIN_COMDLG32_HANDLE),
+    ("credui.dll", BUILTIN_CREDUI_HANDLE),
+    ("cryptui.dll", BUILTIN_CRYPTUI_HANDLE),
+    ("d3d9.dll", BUILTIN_D3D9_HANDLE),
+    ("dhcpcsvc.dll", BUILTIN_DHCPCSVC_HANDLE),
+    ("dwmapi.dll", BUILTIN_DWMAPI_HANDLE),
+    ("dwrite.dll", BUILTIN_DWRITE_HANDLE),
+    ("dxva2.dll", BUILTIN_DXVA2_HANDLE),
+    ("esent.dll", BUILTIN_ESENT_HANDLE),
+    ("ncrypt.dll", BUILTIN_NCRYPT_HANDLE),
+    ("netapi32.dll", BUILTIN_NETAPI32_HANDLE),
+    ("oleacc.dll", BUILTIN_OLEACC_HANDLE),
+    ("uiautomationcore.dll", BUILTIN_UIAUTOMATIONCORE_HANDLE),
+    ("urlmon.dll", BUILTIN_URLMON_HANDLE),
+    ("usp10.dll", BUILTIN_USP10_HANDLE),
+    ("uxtheme.dll", BUILTIN_UXTHEME_HANDLE),
+    ("wevtapi.dll", BUILTIN_WEVTAPI_HANDLE),
+    ("winspool.drv", BUILTIN_WINSPOOL_HANDLE),
+    ("wtsapi32.dll", BUILTIN_WTSAPI32_HANDLE),
+    ("security.dll", BUILTIN_SECURITY_HANDLE),
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builtin_handles_are_unique_contiguous_and_nonzero() {
+        assert_eq!(ALL_BUILTIN_HANDLES.len(), 63);
+        let mut seen = [0u64; 63];
+        for (idx, &(name, handle)) in ALL_BUILTIN_HANDLES.iter().enumerate() {
+            let raw = handle.0;
+            assert!(
+                (0xFFFF_0000_0000_0001..=0xFFFF_0000_0000_003F).contains(&raw),
+                "out of range handle for {name}: {raw:#x}"
+            );
+            for prev in &seen[..idx] {
+                assert_ne!(*prev, raw, "duplicate handle for {name}: {raw:#x}");
+            }
+            seen[idx] = raw;
+        }
+        assert_eq!(BUILTIN_DWRITE_HANDLE.0, 0xFFFF_0000_0000_0032);
+    }
+}

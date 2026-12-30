@@ -13,12 +13,11 @@ use std::time::Duration;
 use linux_host::set_last_error_code;
 use linux_host::runtime::thread::ThreadContext;
 use portable_executable::{SymbolLookup, VirtualAddress};
-use windows_runtime::core::nt_types::ModuleHandle;
 
 use crate::ffi::{DynamicLibrary, pthread_current_stack_bounds};
 
 /// Handle sintetis modul builtin `winhttp.dll`.
-pub const BUILTIN_WINHTTP_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_001C);
+pub use linux_host::win32::handles::BUILTIN_WINHTTP_HANDLE;
 
 const WINHTTP_FLAG_ASYNC: u32 = 0x1000_0000;
 const WINHTTP_FLAG_SECURE: u32 = 0x0080_0000;

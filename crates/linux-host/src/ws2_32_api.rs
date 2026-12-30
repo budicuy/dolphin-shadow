@@ -13,7 +13,7 @@ use windows_runtime::net_crypto::net_types::{
     FirstRequestGate, IpKind, SOCKET_ERROR, SocketProtocol, WSAECONNREFUSED, WSAEINVAL,
     WSAENOTSOCK, WSAEWOULDBLOCK, classify_sockaddr_ipv4, classify_sockaddr_ipv6,
 };
-use windows_runtime::core::nt_types::{ModuleHandle, ThreadId};
+use windows_runtime::core::nt_types::ThreadId;
 use windows_runtime::sync::ntsync::{EventResetMode, InitialEventState, NtSyncBackend, NtSyncObjectId};
 
 use crate::define_traced_stub;
@@ -29,7 +29,7 @@ use crate::runtime::traced_stub::StubReturnKind;
 use crate::win64_api::{win64_close_handle, win64_create_thread, with_active_runtime};
 
 /// Handle sintetis modul builtin `ws2_32.dll`.
-pub const BUILTIN_WS2_32_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_000A);
+pub use crate::win32::handles::BUILTIN_WS2_32_HANDLE;
 
 const AF_INET: u16 = 2;
 const AF_INET6: u16 = 10;

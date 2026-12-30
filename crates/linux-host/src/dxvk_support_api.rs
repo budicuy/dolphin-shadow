@@ -7,20 +7,19 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 use portable_executable::{SymbolLookup, VirtualAddress};
 use smallvec::SmallVec;
-use windows_runtime::core::nt_types::ModuleHandle;
 use windows_runtime::symbols::{SymbolId, SymbolRegistry};
 
 use crate::runtime::sync_primitives::FutexLock;
 use crate::win64_api::trace_named_call;
 
 /// Handle sintetis modul builtin `advapi32.dll`.
-pub const BUILTIN_ADVAPI32_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0003);
+pub use crate::win32::handles::BUILTIN_ADVAPI32_HANDLE;
 /// Handle sintetis modul builtin `setupapi.dll`.
-pub const BUILTIN_SETUPAPI_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0004);
+pub use crate::win32::handles::BUILTIN_SETUPAPI_HANDLE;
 /// Handle sintetis modul builtin `version.dll`.
-pub const BUILTIN_VERSION_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0005);
+pub use crate::win32::handles::BUILTIN_VERSION_HANDLE;
 /// Handle sintetis modul builtin `ntdll.dll` (lookup dinamis DXVK).
-pub const BUILTIN_NTDLL_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0009);
+pub use crate::win32::handles::BUILTIN_NTDLL_HANDLE;
 
 static PROCESS_SHUTDOWN_IN_PROGRESS: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);

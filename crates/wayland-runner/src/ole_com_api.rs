@@ -12,14 +12,14 @@ use linux_host::{
     win64_heap_free,
 };
 use portable_executable::{SymbolLookup, VirtualAddress};
-use windows_runtime::core::nt_types::{Handle, ModuleHandle};
+use windows_runtime::core::nt_types::Handle;
 
 use crate::pipewire_audio::PipeWireSink;
 
 /// Handle sintetis modul builtin `ole32.dll`.
-pub const BUILTIN_OLE32_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_001A);
+pub use linux_host::win32::handles::BUILTIN_OLE32_HANDLE;
 /// Handle sintetis modul builtin `oleaut32.dll`.
-pub const BUILTIN_OLEAUT32_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_001B);
+pub use linux_host::win32::handles::BUILTIN_OLEAUT32_HANDLE;
 
 const S_OK: u32 = 0;
 const E_NOTIMPL: u32 = 0x8000_4001;

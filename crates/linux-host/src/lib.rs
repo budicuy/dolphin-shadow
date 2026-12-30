@@ -12,6 +12,7 @@ pub mod crypto_wintrust_api;
 pub mod dwrite_com;
 pub mod dxvk_support_api;
 pub mod runtime;
+pub mod win32;
 pub mod ipc;
 pub mod iocp_threadpool_api;
 pub mod kernel32_wave3a;

@@ -7,7 +7,6 @@ use std::ffi::CString;
 use std::sync::{Mutex, OnceLock};
 
 use portable_executable::{SymbolLookup, VirtualAddress};
-use windows_runtime::core::nt_types::ModuleHandle;
 
 use crate::ffi::DynamicLibrary;
 use crate::user32_api::{
@@ -16,7 +15,7 @@ use crate::user32_api::{
 use crate::vulkan_thunks;
 
 /// Handle sintetis modul builtin `vulkan-1.dll`.
-pub const BUILTIN_VULKAN1_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0008);
+pub use linux_host::win32::handles::BUILTIN_VULKAN1_HANDLE;
 
 /// `VK_SUCCESS`.
 pub const VK_SUCCESS: i32 = 0;

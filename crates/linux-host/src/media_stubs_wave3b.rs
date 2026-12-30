@@ -2,20 +2,19 @@
 //! Builtin `winmm.dll` (23), `hid.dll` (14), `imm32.dll` (8), dan `opengl32.dll` (6).
 
 use portable_executable::{SymbolLookup, VirtualAddress};
-use windows_runtime::core::nt_types::ModuleHandle;
 
 use crate::define_traced_stub;
 use crate::platform::syscall::sys_clock_gettime_monotonic_ns;
 use crate::runtime::traced_stub::StubReturnKind;
 
 /// Handle sintetis modul builtin `winmm.dll`.
-pub const BUILTIN_WINMM_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0010);
+pub use crate::win32::handles::BUILTIN_WINMM_HANDLE;
 /// Handle sintetis modul builtin `hid.dll`.
-pub const BUILTIN_HID_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0017);
+pub use crate::win32::handles::BUILTIN_HID_HANDLE;
 /// Handle sintetis modul builtin `imm32.dll`.
-pub const BUILTIN_IMM32_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0018);
+pub use crate::win32::handles::BUILTIN_IMM32_HANDLE;
 /// Handle sintetis modul builtin `opengl32.dll`.
-pub const BUILTIN_OPENGL32_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0019);
+pub use crate::win32::handles::BUILTIN_OPENGL32_HANDLE;
 
 extern "win64" fn winmm_time_get_time() -> u32 {
     let ns = sys_clock_gettime_monotonic_ns().unwrap_or(0);
