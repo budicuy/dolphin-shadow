@@ -1,4 +1,5 @@
 // Copyright (c) budicuy by dolphin developer 2026
 //! Proyeksi ABI Win32 non-grafis dan peta tunggal slot `BUILTIN_*_HANDLE`.
 
+pub mod dwrite;
 pub mod handles;

@@ -9,7 +9,6 @@ pub mod cef_thin_modules_wave5b;
 pub mod crt_wave5a;
 pub mod crypto_provider;
 pub mod crypto_wintrust_api;
-pub mod dwrite_com;
 pub mod dxvk_support_api;
 pub mod runtime;
 pub mod win32;
@@ -24,7 +23,6 @@ pub mod os_wave5a;
 pub mod scm_device_api;
 pub mod thin_modules_wave4c;
 pub mod token_crypto_wave5c;
-pub mod truetype;
 pub mod win64_api;
 pub mod ws2_32_api;
 
