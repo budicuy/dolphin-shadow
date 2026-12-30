@@ -198,6 +198,9 @@ impl ThreadContext {
             (*peb_ptr).image_base_address = image_base_address;
             (*peb_ptr).loader_data = ldr_addr;
             (*peb_ptr).process_parameters = params_addr;
+            (*peb_ptr).subsystem_data = 0;
+            (*peb_ptr).process_heap =
+                windows_runtime::core::nt_types::Handle::PROCESS_HEAP_HANDLE.0;
         }
 
         // SAFETY: `teb_mapping` berukuran 8192 byte dan unik, cukup untuk `ThreadEnvironmentBlock` (0x1680 byte).

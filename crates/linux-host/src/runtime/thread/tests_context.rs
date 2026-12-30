@@ -155,6 +155,12 @@ fn peb_exposes_non_null_process_parameters_at_offset_0x20() {
         let peb_ptr = ctx.peb_mapping.as_ptr();
         let params_addr = peb_ptr.add(0x20).cast::<u64>().read_unaligned();
         assert_ne!(params_addr, 0, "PEB->ProcessParameters (+0x20) must be non-null");
+        let process_heap = peb_ptr.add(0x30).cast::<u64>().read_unaligned();
+        assert_eq!(
+            process_heap,
+            windows_runtime::core::nt_types::Handle::PROCESS_HEAP_HANDLE.0,
+            "PEB->ProcessHeap (+0x30) must match PROCESS_HEAP_HANDLE"
+        );
         let params_ptr =
             core::ptr::with_exposed_provenance::<u8>(usize::try_from(params_addr).unwrap_or(0));
         let flags = params_ptr.add(0x08).cast::<u32>().read_unaligned();

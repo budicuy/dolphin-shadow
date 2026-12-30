@@ -268,11 +268,17 @@ pub struct ProcessEnvironmentBlock {
     pub loader_data: u64,
     /// Pointer ke `RTL_USER_PROCESS_PARAMETERS` (`+0x20`).
     pub process_parameters: u64,
+    /// Data subsistem opsional (`+0x28`).
+    pub subsystem_data: u64,
+    /// Handle heap proses default (`+0x30`, sama dengan `GetProcessHeap()`).
+    pub process_heap: u64,
 }
 
-const _: () = assert!(core::mem::size_of::<ProcessEnvironmentBlock>() == 40);
+const _: () = assert!(core::mem::size_of::<ProcessEnvironmentBlock>() == 56);
 const _: () = assert!(core::mem::offset_of!(ProcessEnvironmentBlock, image_base_address) == 0x10);
 const _: () = assert!(core::mem::offset_of!(ProcessEnvironmentBlock, process_parameters) == 0x20);
+const _: () = assert!(core::mem::offset_of!(ProcessEnvironmentBlock, subsystem_data) == 0x28);
+const _: () = assert!(core::mem::offset_of!(ProcessEnvironmentBlock, process_heap) == 0x30);
 const _: () = assert!(
     PEB_PROCESS_PARAMETERS_OFFSET + (PEB_PROCESS_PARAMETERS_BLOCK_SIZE as usize) <= PEB_PAGE_SIZE
 );
