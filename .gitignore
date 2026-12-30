@@ -1,6 +1,7 @@
 /target
 /fixtures/windows-hello/build/
 /fixtures/windows-m1/build/
+/fixtures/dx12-smoke/build/
 /tools/steam-shim/build/
 *.exe
 *.pdb
