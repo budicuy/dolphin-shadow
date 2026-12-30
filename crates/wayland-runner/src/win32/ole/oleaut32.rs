@@ -228,14 +228,228 @@ pub(super) extern "win64" fn oa_variant_change_type(
     }
     E_NOTIMPL
 }
-pub(super) extern "win64" fn oa_safearray_access_data(_psa: *mut u8, out: *mut *mut u8) -> u32 {
-    if !out.is_null() {
-        // SAFETY: `out` writable 8 byte.
-        unsafe { out.write(core::ptr::null_mut()) };
-    }
-    E_INVALIDARG
+/// SafeArrayBoundLayout - Representasi ABI `SAFEARRAYBOUND` Windows x64 (8 byte fixed-width).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SafeArrayBoundLayout {
+    /// Jumlah elemen pada dimensi ini.
+    pub c_elements: u32,
+    /// Indeks batas bawah (boleh negatif).
+    pub l_lbound: i32,
 }
-pub(super) extern "win64" fn oa_safearray_unaccess_data(_psa: *mut u8) -> u32 {
+
+const _: () = assert!(core::mem::size_of::<SafeArrayBoundLayout>() == 8);
+const _: () = assert!(core::mem::offset_of!(SafeArrayBoundLayout, l_lbound) == 4);
+
+/// SafeArrayLayout - Representasi ABI `SAFEARRAY` Windows x64 (32 byte dengan 1 `rgsabound`).
+#[repr(C)]
+pub struct SafeArrayLayout {
+    /// Jumlah dimensi (`1..=64`).
+    pub c_dims: u16,
+    /// Flag fitur `FADF_*`.
+    pub f_features: u16,
+    /// Ukuran satu elemen dalam byte.
+    pub cb_elements: u32,
+    /// Jumlah lock aktif.
+    pub c_locks: u32,
+    /// Padding penyelarasan 8-byte sebelum `pv_data`.
+    pub _pad: u32,
+    /// Pointer ke buffer data elemen.
+    pub pv_data: *mut u8,
+    /// Array dimensi Win32 (right-to-left: dimensi 1 berada di indeks `c_dims - 1`).
+    pub rgsabound: [SafeArrayBoundLayout; 1],
+}
+
+const _: () = assert!(core::mem::size_of::<SafeArrayLayout>() == 32);
+const _: () = assert!(core::mem::offset_of!(SafeArrayLayout, f_features) == 2);
+const _: () = assert!(core::mem::offset_of!(SafeArrayLayout, cb_elements) == 4);
+const _: () = assert!(core::mem::offset_of!(SafeArrayLayout, c_locks) == 8);
+const _: () = assert!(core::mem::offset_of!(SafeArrayLayout, pv_data) == 16);
+const _: () = assert!(core::mem::offset_of!(SafeArrayLayout, rgsabound) == 24);
+
+const DISP_E_BADINDEX: u32 = 0x8002_000B;
+
+fn safearray_element_size(vt: u16) -> Option<u32> {
+    if (vt & 0xF000) != 0 {
+        // Tolak VT_VECTOR (0x1000), VT_ARRAY (0x2000), VT_BYREF (0x4000), VT_RESERVED (0x8000).
+        return None;
+    }
+    match vt {
+        16 | 17 => Some(1),                 // VT_I1, VT_UI1
+        2 | 11 | 18 => Some(2),             // VT_I2, VT_BOOL, VT_UI2
+        3 | 4 | 10 | 19 | 22 | 23 => Some(4), // VT_I4, VT_R4, VT_ERROR, VT_UI4, VT_INT, VT_UINT
+        5 | 6 | 7 | 8 | 9 | 13 | 20 | 21 => Some(8), // VT_R8, VT_CY, VT_DATE, VT_BSTR, VT_DISPATCH, VT_UNKNOWN, VT_I8, VT_UI8
+        14 => Some(16),                     // VT_DECIMAL
+        12 => Some(24),                     // VT_VARIANT
+        _ => None,                          // Tolak VT_EMPTY (0), VT_NULL (1), atau tipe tak dikenal.
+    }
+}
+
+/// oa_safearray_create - Implementasi ordinal `#15` (`SafeArrayCreate`).
+pub(super) extern "win64" fn oa_safearray_create(
+    vt: u16,
+    c_dims: u32,
+    rgsabound: *const SafeArrayBoundLayout,
+) -> *mut SafeArrayLayout {
+    if c_dims == 0 || c_dims > 64 || rgsabound.is_null() {
+        return core::ptr::null_mut();
+    }
+    let Some(elem_size) = safearray_element_size(vt) else {
+        return core::ptr::null_mut();
+    };
+    let dims_usize = usize::try_from(c_dims).unwrap_or(0);
+    let mut total_elems = 1usize;
+    for idx in 0..dims_usize {
+        // SAFETY: Pemanggil menyediakan `c_dims` entri `SafeArrayBoundLayout` di `rgsabound`.
+        let bound = unsafe { rgsabound.add(idx).read_unaligned() };
+        let count = usize::try_from(bound.c_elements).unwrap_or(0);
+        let Some(next) = total_elems.checked_mul(count) else {
+            return core::ptr::null_mut();
+        };
+        total_elems = next;
+    }
+    let elem_usize = usize::try_from(elem_size).unwrap_or(0);
+    let Some(total_bytes) = total_elems.checked_mul(elem_usize) else {
+        return core::ptr::null_mut();
+    };
+    let Some(desc_bytes) = 24usize.checked_add(dims_usize.saturating_mul(8)) else {
+        return core::ptr::null_mut();
+    };
+    let raw_desc = co_alloc(desc_bytes);
+    if raw_desc.is_null() {
+        return core::ptr::null_mut();
+    }
+    let data_ptr = if total_bytes == 0 {
+        core::ptr::null_mut()
+    } else {
+        let p = co_alloc(total_bytes);
+        if p.is_null() {
+            co_free(raw_desc);
+            return core::ptr::null_mut();
+        }
+        // SAFETY: `p` baru dialokasikan sepanjang `total_bytes`.
+        unsafe { core::ptr::write_bytes(p, 0, total_bytes) };
+        p
+    };
+    // SAFETY: `raw_desc` baru dialokasikan sepanjang `desc_bytes` dan dapat menampung header + `c_dims` bound.
+    unsafe {
+        core::ptr::write_bytes(raw_desc, 0, desc_bytes);
+        let sa = raw_desc.cast::<SafeArrayLayout>();
+        (*sa).c_dims = u16::try_from(c_dims).unwrap_or(0);
+        (*sa).f_features = 0;
+        (*sa).cb_elements = elem_size;
+        (*sa).c_locks = 0;
+        (*sa)._pad = 0;
+        (*sa).pv_data = data_ptr;
+        let dst_bounds = raw_desc.add(24).cast::<SafeArrayBoundLayout>();
+        core::ptr::copy_nonoverlapping(rgsabound, dst_bounds, dims_usize);
+        sa
+    }
+}
+
+/// oa_safearray_destroy - Implementasi ordinal `#16` (`SafeArrayDestroy`).
+pub(super) extern "win64" fn oa_safearray_destroy(psa: *mut SafeArrayLayout) -> u32 {
+    if psa.is_null() {
+        return S_OK;
+    }
+    // SAFETY: `psa` dialokasikan oleh `oa_safearray_create` via `co_alloc`.
+    let pv_data = unsafe { (*psa).pv_data };
+    if !pv_data.is_null() {
+        co_free(pv_data);
+    }
+    co_free(psa.cast::<u8>());
+    S_OK
+}
+
+/// oa_safearray_get_dim - Implementasi ordinal `#17` (`SafeArrayGetDim`).
+pub(super) extern "win64" fn oa_safearray_get_dim(psa: *const SafeArrayLayout) -> u32 {
+    if psa.is_null() {
+        return 0;
+    }
+    // SAFETY: `psa` sudah diverifikasi non-null dan menunjuk `SafeArrayLayout`.
+    u32::from(unsafe { (*psa).c_dims })
+}
+
+fn safearray_bound_for_dim(psa: *const SafeArrayLayout, dim: u32) -> Option<SafeArrayBoundLayout> {
+    // SAFETY: Pemanggil sudah memverifikasi `psa` non-null.
+    let c_dims = u32::from(unsafe { (*psa).c_dims });
+    if dim == 0 || dim > c_dims {
+        return None;
+    }
+    // Urutan Win32 right-to-left: dimensi 1 berada di indeks `c_dims - 1`.
+    let idx = usize::try_from(c_dims.checked_sub(dim)?).ok()?;
+    // SAFETY: Indeks `idx < c_dims` berada dalam alokasi `rgsabound` di offset 24.
+    Some(unsafe {
+        psa.cast::<u8>()
+            .add(24)
+            .cast::<SafeArrayBoundLayout>()
+            .add(idx)
+            .read_unaligned()
+    })
+}
+
+/// oa_safearray_get_ubound - Implementasi ordinal `#19` (`SafeArrayGetUBound`).
+pub(super) extern "win64" fn oa_safearray_get_ubound(
+    psa: *const SafeArrayLayout,
+    dim: u32,
+    ubound_out: *mut i32,
+) -> u32 {
+    if psa.is_null() || ubound_out.is_null() {
+        return E_INVALIDARG;
+    }
+    let Some(bound) = safearray_bound_for_dim(psa, dim) else {
+        return DISP_E_BADINDEX;
+    };
+    let upper = i64::from(bound.l_lbound) + i64::from(bound.c_elements) - 1;
+    let Ok(upper_i32) = i32::try_from(upper) else {
+        return DISP_E_BADINDEX;
+    };
+    // SAFETY: `ubound_out` sudah diverifikasi non-null dan writable 4 byte.
+    unsafe { ubound_out.write_unaligned(upper_i32) };
+    S_OK
+}
+
+/// oa_safearray_get_lbound - Implementasi ordinal `#20` (`SafeArrayGetLBound`).
+pub(super) extern "win64" fn oa_safearray_get_lbound(
+    psa: *const SafeArrayLayout,
+    dim: u32,
+    lbound_out: *mut i32,
+) -> u32 {
+    if psa.is_null() || lbound_out.is_null() {
+        return E_INVALIDARG;
+    }
+    let Some(bound) = safearray_bound_for_dim(psa, dim) else {
+        return DISP_E_BADINDEX;
+    };
+    // SAFETY: `lbound_out` sudah diverifikasi non-null dan writable 4 byte.
+    unsafe { lbound_out.write_unaligned(bound.l_lbound) };
+    S_OK
+}
+
+pub(super) extern "win64" fn oa_safearray_access_data(
+    psa: *mut SafeArrayLayout,
+    out: *mut *mut u8,
+) -> u32 {
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
+    if psa.is_null() {
+        // SAFETY: `out` sudah diverifikasi non-null dan writable 8 byte.
+        unsafe { out.write(core::ptr::null_mut()) };
+        return E_INVALIDARG;
+    }
+    // SAFETY: `psa` non-null dan `out` writable 8 byte.
+    unsafe {
+        (*psa).c_locks = (*psa).c_locks.saturating_add(1);
+        out.write((*psa).pv_data);
+    }
+    S_OK
+}
+pub(super) extern "win64" fn oa_safearray_unaccess_data(psa: *mut SafeArrayLayout) -> u32 {
+    if !psa.is_null() {
+        // SAFETY: `psa` non-null.
+        unsafe { (*psa).c_locks = (*psa).c_locks.saturating_sub(1) };
+    }
     S_OK
 }
 
@@ -293,10 +507,6 @@ pub fn resolve_ole32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> 
 }
 
 linux_host::define_traced_stub!(oa_stub_10, "oleaut32.dll", "#10", linux_host::runtime::traced_stub::StubReturnKind::Hresult(E_NOTIMPL));
-linux_host::define_traced_stub!(oa_stub_16, "oleaut32.dll", "#16", linux_host::runtime::traced_stub::StubReturnKind::Hresult(E_NOTIMPL));
-linux_host::define_traced_stub!(oa_stub_17, "oleaut32.dll", "#17", linux_host::runtime::traced_stub::StubReturnKind::Zero);
-linux_host::define_traced_stub!(oa_stub_19, "oleaut32.dll", "#19", linux_host::runtime::traced_stub::StubReturnKind::Hresult(E_NOTIMPL));
-linux_host::define_traced_stub!(oa_stub_20, "oleaut32.dll", "#20", linux_host::runtime::traced_stub::StubReturnKind::Hresult(E_NOTIMPL));
 linux_host::define_traced_stub!(oa_stub_26, "oleaut32.dll", "#26", linux_host::runtime::traced_stub::StubReturnKind::Hresult(E_NOTIMPL));
 linux_host::define_traced_stub!(oa_stub_77, "oleaut32.dll", "#77", linux_host::runtime::traced_stub::StubReturnKind::Hresult(E_NOTIMPL));
 linux_host::define_traced_stub!(oa_stub_161, "oleaut32.dll", "#161", linux_host::runtime::traced_stub::StubReturnKind::Hresult(E_NOTIMPL));
@@ -306,7 +516,7 @@ linux_host::define_traced_stub!(oa_stub_277, "oleaut32.dll", "#277", linux_host:
 linux_host::define_traced_stub!(oa_stub_314, "oleaut32.dll", "#314", linux_host::runtime::traced_stub::StubReturnKind::Hresult(E_NOTIMPL));
 linux_host::define_traced_stub!(oa_stub_411, "oleaut32.dll", "#411", linux_host::runtime::traced_stub::StubReturnKind::Zero);
 
-/// resolve_oleaut32_symbol - Resolver builtin `oleaut32.dll` (22 ordinal standar Win64).
+/// resolve_oleaut32_symbol - Resolver builtin `oleaut32.dll` (23 ordinal standar Win64).
 pub fn resolve_oleaut32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> {
     let SymbolLookup::Ordinal(ord) = lookup else {
         return None;
@@ -320,10 +530,11 @@ pub fn resolve_oleaut32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddres
         9 => (oa_variant_clear as *const ()).addr(),
         10 => (oa_stub_10 as *const ()).addr(),
         12 => (oa_variant_change_type as *const ()).addr(),
-        16 => (oa_stub_16 as *const ()).addr(),
-        17 => (oa_stub_17 as *const ()).addr(),
-        19 => (oa_stub_19 as *const ()).addr(),
-        20 => (oa_stub_20 as *const ()).addr(),
+        15 => (oa_safearray_create as *const ()).addr(),
+        16 => (oa_safearray_destroy as *const ()).addr(),
+        17 => (oa_safearray_get_dim as *const ()).addr(),
+        19 => (oa_safearray_get_ubound as *const ()).addr(),
+        20 => (oa_safearray_get_lbound as *const ()).addr(),
         23 => (oa_safearray_access_data as *const ()).addr(),
         24 => (oa_safearray_unaccess_data as *const ()).addr(),
         26 => (oa_stub_26 as *const ()).addr(),

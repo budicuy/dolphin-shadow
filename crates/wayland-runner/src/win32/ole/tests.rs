@@ -197,8 +197,8 @@ use portable_executable::SymbolLookup;
                 count += 1;
             }
         }
-        assert_eq!(count, 22);
-        // Critical #3: SafeArrayGetDim (#17), VariantTimeToSystemTime (#185), SafeArrayCreateVector (#411) return 0/NULL; VarUI4FromStr (#277) returns E_NOTIMPL.
+        assert_eq!(count, 23);
+        // VariantTimeToSystemTime (#185), SafeArrayCreateVector (#411) return 0/NULL; VarUI4FromStr (#277) returns E_NOTIMPL.
         let call_ord = |ord: u16| -> u64 {
             let va = resolve_oleaut32_symbol(SymbolLookup::Ordinal(ord))
                 .unwrap_or(portable_executable::VirtualAddress::new(0));
@@ -211,10 +211,139 @@ use portable_executable::SymbolLookup;
             };
             f()
         };
-        assert_eq!(call_ord(17), 0);
         assert_eq!(call_ord(185), 0);
         assert_eq!(call_ord(277), u64::from(E_NOTIMPL));
         assert_eq!(call_ord(411), 0);
+    }
+
+    #[test]
+    fn oleaut32_safearray_lifecycle_1d_2d_negative_lbound_and_errors() {
+        const DISP_E_BADINDEX: u32 = 0x8002_000B;
+        assert_eq!(core::mem::size_of::<SafeArrayBoundLayout>(), 8);
+        assert_eq!(core::mem::size_of::<SafeArrayLayout>(), 32);
+
+        let resolve_ord = |ord: u16| {
+            let Some(va) = resolve_oleaut32_symbol(SymbolLookup::Ordinal(ord)) else {
+                panic!("missing oleaut32.dll!#{ord}");
+            };
+            core::ptr::with_exposed_provenance::<()>(usize::try_from(va.as_u64()).unwrap_or(0))
+        };
+        // SAFETY: Seluruh ordinal berasal dari `resolve_oleaut32_symbol` ber-ABI `extern "win64"`.
+        unsafe {
+            let sa_create: extern "win64" fn(
+                u16,
+                u32,
+                *const SafeArrayBoundLayout,
+            ) -> *mut SafeArrayLayout = core::mem::transmute(resolve_ord(15));
+            let sa_destroy: extern "win64" fn(*mut SafeArrayLayout) -> u32 =
+                core::mem::transmute(resolve_ord(16));
+            let sa_get_dim: extern "win64" fn(*const SafeArrayLayout) -> u32 =
+                core::mem::transmute(resolve_ord(17));
+            let sa_get_ubound: extern "win64" fn(*const SafeArrayLayout, u32, *mut i32) -> u32 =
+                core::mem::transmute(resolve_ord(19));
+            let sa_get_lbound: extern "win64" fn(*const SafeArrayLayout, u32, *mut i32) -> u32 =
+                core::mem::transmute(resolve_ord(20));
+            let sa_access: extern "win64" fn(*mut SafeArrayLayout, *mut *mut u8) -> u32 =
+                core::mem::transmute(resolve_ord(23));
+            let sa_unaccess: extern "win64" fn(*mut SafeArrayLayout) -> u32 =
+                core::mem::transmute(resolve_ord(24));
+
+            // 1D VT_I4 (3), 5 elemen mulai indeks 0
+            let b1 = [SafeArrayBoundLayout {
+                c_elements: 5,
+                l_lbound: 0,
+            }];
+            let psa1 = sa_create(3, 1, b1.as_ptr());
+            assert!(!psa1.is_null());
+            assert_eq!(sa_get_dim(psa1), 1);
+            let mut lb = -99i32;
+            let mut ub = -99i32;
+            assert_eq!(sa_get_lbound(psa1, 1, &mut lb), S_OK);
+            assert_eq!(sa_get_ubound(psa1, 1, &mut ub), S_OK);
+            assert_eq!((lb, ub), (0, 4));
+            assert_eq!(sa_get_lbound(psa1, 0, &mut lb), DISP_E_BADINDEX);
+            assert_eq!(sa_get_ubound(psa1, 2, &mut ub), DISP_E_BADINDEX);
+
+            let mut data: *mut u8 = core::ptr::null_mut();
+            assert_eq!(sa_access(psa1, &mut data), S_OK);
+            assert!(!data.is_null());
+            let ints = core::slice::from_raw_parts_mut(data.cast::<i32>(), 5);
+            assert_eq!(ints, &[0, 0, 0, 0, 0]);
+            ints[2] = 42;
+            assert_eq!(ints[2], 42);
+            assert_eq!(sa_unaccess(psa1), S_OK);
+            assert_eq!(sa_destroy(psa1), S_OK);
+
+            // 2D VT_UI1 (17), Win32 right-to-left: dim 1 = rgsabound[1], dim 2 = rgsabound[0]
+            let b2 = [
+                SafeArrayBoundLayout {
+                    c_elements: 3,
+                    l_lbound: -2,
+                },
+                SafeArrayBoundLayout {
+                    c_elements: 4,
+                    l_lbound: 1,
+                },
+            ];
+            let psa2 = sa_create(17, 2, b2.as_ptr());
+            assert!(!psa2.is_null());
+            assert_eq!(sa_get_dim(psa2), 2);
+            assert_eq!(sa_get_lbound(psa2, 1, &mut lb), S_OK);
+            assert_eq!(sa_get_ubound(psa2, 1, &mut ub), S_OK);
+            assert_eq!((lb, ub), (1, 4));
+            assert_eq!(sa_get_lbound(psa2, 2, &mut lb), S_OK);
+            assert_eq!(sa_get_ubound(psa2, 2, &mut ub), S_OK);
+            assert_eq!((lb, ub), (-2, 0));
+            assert_eq!(sa_destroy(psa2), S_OK);
+
+            // Error paths
+            assert!(sa_create(3, 0, b1.as_ptr()).is_null());
+            assert!(sa_create(3, 65, b1.as_ptr()).is_null());
+            assert!(sa_create(3, 1, core::ptr::null()).is_null());
+            assert!(sa_create(0, 1, b1.as_ptr()).is_null()); // VT_EMPTY
+            assert!(sa_create(1, 1, b1.as_ptr()).is_null()); // VT_NULL
+            assert!(sa_create(0x2003, 1, b1.as_ptr()).is_null()); // VT_ARRAY | VT_I4
+            assert!(sa_create(0x4003, 1, b1.as_ptr()).is_null()); // VT_BYREF | VT_I4
+            let b_overflow = [
+                SafeArrayBoundLayout {
+                    c_elements: u32::MAX,
+                    l_lbound: 0,
+                },
+                SafeArrayBoundLayout {
+                    c_elements: 2,
+                    l_lbound: 0,
+                },
+            ];
+            assert!(sa_create(3, 2, b_overflow.as_ptr()).is_null());
+
+            // Null safety
+            assert_eq!(sa_destroy(core::ptr::null_mut()), S_OK);
+            assert_eq!(sa_get_dim(core::ptr::null()), 0);
+            assert_eq!(sa_get_lbound(core::ptr::null(), 1, &mut lb), E_INVALIDARG);
+            assert_eq!(sa_get_ubound(core::ptr::null(), 1, &mut ub), E_INVALIDARG);
+            assert_eq!(sa_access(core::ptr::null_mut(), &mut data), E_INVALIDARG);
+
+            // cElements == 0 -> lLbound - 1
+            let b_empty = [SafeArrayBoundLayout {
+                c_elements: 0,
+                l_lbound: 5,
+            }];
+            let psa_empty = sa_create(3, 1, b_empty.as_ptr());
+            assert!(!psa_empty.is_null());
+            assert_eq!(sa_get_ubound(psa_empty, 1, &mut ub), S_OK);
+            assert_eq!(ub, 4);
+            assert_eq!(sa_destroy(psa_empty), S_OK);
+
+            // Underflow lLbound == i32::MIN, cElements == 0
+            let b_under = [SafeArrayBoundLayout {
+                c_elements: 0,
+                l_lbound: i32::MIN,
+            }];
+            let psa_under = sa_create(3, 1, b_under.as_ptr());
+            assert!(!psa_under.is_null());
+            assert_eq!(sa_get_ubound(psa_under, 1, &mut ub), DISP_E_BADINDEX);
+            assert_eq!(sa_destroy(psa_under), S_OK);
+        }
     }
 
     #[test]
