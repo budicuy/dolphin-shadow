@@ -207,7 +207,7 @@ mod tests {
             assert_eq!(
                 advapi32_lookup_privilege_value_a(
                     core::ptr::null(),
-                    b"SeDebugPrivilege\0".as_ptr(),
+                    c"SeDebugPrivilege".as_ptr().cast::<u8>(),
                     core::ptr::null_mut(),
                 ),
                 0
@@ -218,7 +218,7 @@ mod tests {
             assert_eq!(
                 advapi32_lookup_privilege_value_a(
                     core::ptr::null(),
-                    b"SeDebugPrivilege\0".as_ptr(),
+                    c"SeDebugPrivilege".as_ptr().cast::<u8>(),
                     luid.as_mut_ptr(),
                 ),
                 1

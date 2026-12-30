@@ -234,18 +234,31 @@ use crate::win32::user32::stubs::*;
                 core::mem::transmute(fn_ptr);
 
             let mut out = [0xAAu8; 1024];
-            assert_eq!(f0(core::ptr::null_mut(), b"hello\0".as_ptr()), 0);
-            assert_eq!(f0(out.as_mut_ptr(), b"hello\0".as_ptr()), 5);
+            assert_eq!(f0(core::ptr::null_mut(), c"hello".as_ptr().cast::<u8>()), 0);
+            assert_eq!(f0(out.as_mut_ptr(), c"hello".as_ptr().cast::<u8>()), 5);
             assert_eq!(&out[..6], b"hello\0");
 
             assert_eq!(
-                f2(out.as_mut_ptr(), b"%s=%d\0".as_ptr(), b"fps\0".as_ptr(), 60),
+                f2(
+                    out.as_mut_ptr(),
+                    c"%s=%d".as_ptr().cast::<u8>(),
+                    c"fps".as_ptr().cast::<u8>(),
+                    60,
+                ),
                 6
             );
             assert_eq!(&out[..7], b"fps=60\0");
 
             assert_eq!(
-                f5(out.as_mut_ptr(), b"%d-%d-%d-%d-%d\0".as_ptr(), 1, 2, 3, 4, 5),
+                f5(
+                    out.as_mut_ptr(),
+                    c"%d-%d-%d-%d-%d".as_ptr().cast::<u8>(),
+                    1,
+                    2,
+                    3,
+                    4,
+                    5,
+                ),
                 9
             );
             assert_eq!(&out[..10], b"1-2-3-4-5\0");

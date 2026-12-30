@@ -462,25 +462,25 @@ unsafe impl Sync for StaticAliasList {}
 
 static EMPTY_ALIASES: StaticAliasList = StaticAliasList([core::ptr::null()]);
 static PROTO_IP: StaticProtoEnt = StaticProtoEnt(ProtoEntLayout {
-    p_name: b"ip\0".as_ptr(),
+    p_name: c"ip".as_ptr().cast::<u8>(),
     p_aliases: EMPTY_ALIASES.0.as_ptr(),
     p_proto: 0,
     _pad: [0; 3],
 });
 static PROTO_ICMP: StaticProtoEnt = StaticProtoEnt(ProtoEntLayout {
-    p_name: b"icmp\0".as_ptr(),
+    p_name: c"icmp".as_ptr().cast::<u8>(),
     p_aliases: EMPTY_ALIASES.0.as_ptr(),
     p_proto: 1,
     _pad: [0; 3],
 });
 static PROTO_TCP: StaticProtoEnt = StaticProtoEnt(ProtoEntLayout {
-    p_name: b"tcp\0".as_ptr(),
+    p_name: c"tcp".as_ptr().cast::<u8>(),
     p_aliases: EMPTY_ALIASES.0.as_ptr(),
     p_proto: 6,
     _pad: [0; 3],
 });
 static PROTO_UDP: StaticProtoEnt = StaticProtoEnt(ProtoEntLayout {
-    p_name: b"udp\0".as_ptr(),
+    p_name: c"udp".as_ptr().cast::<u8>(),
     p_aliases: EMPTY_ALIASES.0.as_ptr(),
     p_proto: 17,
     _pad: [0; 3],

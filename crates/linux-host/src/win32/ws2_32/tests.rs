@@ -743,7 +743,7 @@ fn ws2_32_getprotobyname_ordinal_53_resolves_known_protocols_and_rejects_unknown
         let proto = unsafe { (*ptr).p_proto };
         assert_eq!(proto, expected_proto);
     }
-    assert!(getprotobyname(b"unknown\0".as_ptr()).is_null());
+    assert!(getprotobyname(c"unknown".as_ptr().cast::<u8>()).is_null());
     assert!(getprotobyname(core::ptr::null()).is_null());
 }
 
