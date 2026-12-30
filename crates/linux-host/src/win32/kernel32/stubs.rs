@@ -135,6 +135,16 @@ pub(super) extern "win64" fn k32_create_threadpool_cleanup_group() -> u64 {
     h
 }
 
+pub(super) extern "win64" fn k32_set_process_affinity_mask(_process: u64, mask: u64) -> i32 {
+    if mask == 0 {
+        super::set_current_last_error(ERROR_INVALID_PARAMETER);
+        super::trace_named_call("kernel32.dll", "SetProcessAffinityMask", 0);
+        return 0;
+    }
+    super::trace_named_call("kernel32.dll", "SetProcessAffinityMask", 1);
+    1
+}
+
 pub(super) extern "win64" fn k32_set_threadpool_thread_minimum(_ptpp: u64, _cthrd_mic: u32) -> i32 {
     super::trace_named_call("kernel32.dll", "SetThreadpoolThreadMinimum", 1);
     1
@@ -792,6 +802,7 @@ pub fn resolve_kernel32_stub(name: &str) -> Option<VirtualAddress> {
         "RtlUnwind" => (stub_rtl_unwind as *const ()).addr(),
         "SetConsoleTextAttribute" => (stub_set_console_text_attribute as *const ()).addr(),
         "SetFileInformationByHandle" => (stub_set_file_information_by_handle as *const ()).addr(),
+        "SetProcessAffinityMask" => (k32_set_process_affinity_mask as *const ()).addr(),
         "SetProcessInformation" => (k32_set_process_information as *const ()).addr(),
         "SetThreadContext" => (stub_set_thread_context as *const ()).addr(),
         "SetThreadDescription" => (k32_set_thread_description as *const ()).addr(),

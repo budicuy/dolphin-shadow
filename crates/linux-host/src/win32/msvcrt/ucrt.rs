@@ -19,8 +19,8 @@ type CrtOwnedFdList = SmallVec<[(i32, FileDescriptor); 16]>;
 
 static MAX_STDIO_LIMIT: AtomicI32 = AtomicI32::new(512);
 static ONEXIT_ENTRIES: FutexLock<Option<OnexitList>> = FutexLock::new(None);
-static NEXT_CRT_FD: AtomicI32 = AtomicI32::new(3);
-static CRT_OWNED_FDS: FutexLock<Option<CrtOwnedFdList>> = FutexLock::new(None);
+pub(super) static NEXT_CRT_FD: AtomicI32 = AtomicI32::new(3);
+pub(super) static CRT_OWNED_FDS: FutexLock<Option<CrtOwnedFdList>> = FutexLock::new(None);
 
 /// OnexitTableLayout - Layout ABI `_onexit_table_t` Windows x64 (`24` byte).
 #[repr(C)]
@@ -636,7 +636,18 @@ pub(super) fn resolve_ucrt_symbol(name: &str) -> Option<VirtualAddress> {
         "sqrt" => (ucrt_sqrt as *const ()).addr(),
         "sqrtf" => (ucrt_sqrtf as *const ()).addr(),
         "terminate" => (ucrt_terminate as *const ()).addr(),
-        _ => return None,
+        _ => {
+            if let Some(va) = super::convert_locale::resolve_convert_locale_symbol(name) {
+                return Some(va);
+            }
+            if let Some(va) = super::ctype_mb::resolve_ctype_mb_symbol(name) {
+                return Some(va);
+            }
+            if let Some(va) = super::setjmp_math_ext::resolve_setjmp_math_ext_symbol(name) {
+                return Some(va);
+            }
+            return super::stdio_str_ext::resolve_stdio_str_ext_symbol(name);
+        }
     };
     Some(VirtualAddress::new(u64::try_from(addr).ok()?))
 }

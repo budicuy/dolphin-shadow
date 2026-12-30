@@ -537,7 +537,7 @@ fn symbol_registry_crt_plugins_forwards_ucrt_and_resolves_all_1249_named_without
 fn symbol_registry_full_resolves_all_1730_named_and_112_ordinals_without_duplicates() {
     extern crate alloc;
     let registry = SymbolRegistry::full();
-    assert_eq!(registry.entries().len(), 1735);
+    assert_eq!(registry.entries().len(), 1819);
     assert_eq!(registry.ordinal_entries().len(), 112);
 
     for (dll, name) in [
@@ -655,7 +655,7 @@ fn symbol_registry_canonicalizes_appmodel_and_downlevel_shell32() {
 #[test]
 fn symbol_registry_system_compat_resolves_all_19_entries_and_fixes_oleaut_labels() {
     let registry = SymbolRegistry::full();
-    assert_eq!(registry.entries().len(), 1735);
+    assert_eq!(registry.entries().len(), 1819);
     assert_eq!(registry.ordinal_entries().len(), 112);
     for (dll, name) in [
         ("kernel32.dll", "QueryFullProcessImageNameA"),

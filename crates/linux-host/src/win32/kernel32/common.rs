@@ -512,7 +512,7 @@ pub(super) fn exit_stack_slot_in_bounds(addr: u64, stack_limit: u64, stack_base:
         && addr.checked_add(8).is_some_and(|end| end <= stack_base)
 }
 
-pub(super) extern "win64" fn win64_exit_process(exit_code: u32) -> ! {
+pub(crate) extern "win64" fn win64_exit_process(exit_code: u32) -> ! {
     if is_loader_trace_enabled() {
         let mut msg = SmallVec::<[u8; 96]>::new();
         let pid = crate::platform::syscall::sys_getpid();

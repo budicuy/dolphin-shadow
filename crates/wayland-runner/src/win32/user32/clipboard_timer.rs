@@ -21,6 +21,14 @@ use windows_runtime::input::window_types::{
 
 
 
+pub(super) extern "win64" fn user32_get_dc_ex(hwnd: u64, _hrgn_clip: u64, _flags: u32) -> u64 {
+    user32_get_dc(hwnd)
+}
+
+pub(super) extern "win64" fn user32_is_window_unicode(hwnd: u64) -> i32 {
+    user32_is_window(hwnd)
+}
+
 pub(super) extern "win64" fn user32_open_clipboard(_hwnd: u64) -> i32 {
     let mut cache = CLIPBOARD_STATE.lock().unwrap_or_else(|e| e.into_inner());
     refresh_clipboard_from_ipc(&mut cache);
@@ -562,7 +570,10 @@ pub(super) fn resolve_user32_ext_base(name: &str) -> Option<usize> {
         "SwapMouseButton" => (user32_swap_mouse_button as *const ()).addr(),
         "RegisterRawInputDevices" => (user32_register_raw_input_devices as *const ()).addr(),
         "CallNextHookEx" => (u32_stub_call_next_hook as *const ()).addr(),
-        "CallWindowProcW" => (user32_call_window_proc_w as *const ()).addr(),
+        "CallWindowProcA" | "CallWindowProcW" => (user32_call_window_proc_w as *const ()).addr(),
+        "DefWindowProcA" => (user32_def_window_proc_w as *const ()).addr(),
+        "GetDCEx" => (user32_get_dc_ex as *const ()).addr(),
+        "IsWindowUnicode" => (user32_is_window_unicode as *const ()).addr(),
         "ClientToScreen" => (user32_client_to_screen as *const ()).addr(),
         "CloseClipboard" => (user32_close_clipboard as *const ()).addr(),
         "CopyRect" => (user32_copy_rect as *const ()).addr(),

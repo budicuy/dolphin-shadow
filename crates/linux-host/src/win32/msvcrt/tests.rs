@@ -441,5 +441,203 @@ mod crt_plugins_tests {
             0,
         );
     }
+
+    #[test]
+    fn msvcrt_resolves_and_executes_all_68_ucrt_dx12_symbols() {
+        let syms = [
+            "mbrtowc", "mbsrtowcs", "_strtod_l", "strtol", "strtoll", "strtoull",
+            "wcrtomb", "wcrtomb_s", "wcstod", "wcstof", "wcstol", "wcstoll",
+            "wcstoul", "wcstoull",
+            "_configthreadlocale", "_create_locale", "_free_locale", "__pctype_func", "_strftime_l",
+            "lroundf", "qsort", "_mbtowc_l",
+            "strrchr", "strstr", "wcsrchr", "wcsstr",
+            "isalnum", "isalpha", "isdigit", "isprint", "isspace", "isxdigit",
+            "_iswalpha_l", "_iswcntrl_l", "_iswdigit_l", "_iswlower_l", "_iswprint_l",
+            "_iswpunct_l", "_iswspace_l", "_iswupper_l", "_iswxdigit_l",
+            "mbrlen", "_strcoll_l", "strcpy", "_strdup", "strncat", "strnlen", "_strxfrm_l",
+            "tolower", "_tolower_l", "toupper", "_toupper_l", "_towlower_l", "_towupper_l",
+            "_wcscoll_l", "wcsnlen", "_wcsxfrm_l",
+            "fgets", "fgetwc", "_ftelli64", "_open", "rewind", "setbuf",
+            "__stdio_common_vfwprintf", "_assert", "_beginthreadex", "strerror_s", "__sys_nerr",
+        ];
+        assert_eq!(syms.len(), 68);
+        let reg = SymbolRegistry::full();
+        for name in syms {
+            assert!(
+                reg.resolve("api-ms-win-crt-runtime-l1-1-0.dll", name).is_some(),
+                "missing catalog entry for {name}"
+            );
+            assert!(
+                resolve_msvcrt_symbol(SymbolLookup::Name(name)).is_some(),
+                "missing msvcrt resolver for {name}"
+            );
+        }
+
+        let fn_addr = |name: &str| -> *const () {
+            let Some(va) = resolve_msvcrt_symbol(SymbolLookup::Name(name)) else {
+                panic!("missing {name}");
+            };
+            core::ptr::with_exposed_provenance::<()>(usize::try_from(va.as_u64()).unwrap_or(0))
+        };
+
+        // SAFETY: Seluruh alamat berasal dari resolver fungsi `extern "win64"`.
+        unsafe {
+            let strrchr_fn: extern "win64" fn(*const u8, i32) -> *const u8 =
+                core::mem::transmute(fn_addr("strrchr"));
+            let hay = b"a/b/c\0";
+            assert_eq!(strrchr_fn(hay.as_ptr(), i32::from(b'/')), hay.as_ptr().add(3));
+
+            let strstr_fn: extern "win64" fn(*const u8, *const u8) -> *const u8 =
+                core::mem::transmute(fn_addr("strstr"));
+            assert_eq!(strstr_fn(hay.as_ptr(), c"b/c".as_ptr().cast()), hay.as_ptr().add(2));
+
+            let strtol_fn: extern "win64" fn(*const u8, *mut *const u8, i32) -> i32 =
+                core::mem::transmute(fn_addr("strtol"));
+            let mut endp = core::ptr::null();
+            assert_eq!(strtol_fn(c" -123z".as_ptr().cast(), &mut endp, 10), -123);
+            assert_eq!(*endp, b'z');
+
+            let lroundf_fn: extern "win64" fn(f32) -> i32 =
+                core::mem::transmute(fn_addr("lroundf"));
+            assert_eq!(lroundf_fn(2.5), 3);
+            assert_eq!(lroundf_fn(-2.5), -3);
+
+            extern "win64" fn cmp_i32(a: *const u8, b: *const u8) -> i32 {
+                // SAFETY: `qsort` hanya mengirim pointer valid ke elemen `i32` pada array `vals`.
+                let (va, vb) = unsafe {
+                    (
+                        a.cast::<i32>().read_unaligned(),
+                        b.cast::<i32>().read_unaligned(),
+                    )
+                };
+                va.cmp(&vb) as i32
+            }
+            let qsort_fn: extern "win64" fn(
+                *mut u8,
+                u64,
+                u64,
+                extern "win64" fn(*const u8, *const u8) -> i32,
+            ) = core::mem::transmute(fn_addr("qsort"));
+            let mut vals = [9i32, 2, 7, 1, 5];
+            qsort_fn(vals.as_mut_ptr().cast(), 5, 4, cmp_i32);
+            assert_eq!(vals, [1, 2, 5, 7, 9]);
+
+            let pctype_fn: extern "win64" fn() -> *const u16 =
+                core::mem::transmute(fn_addr("__pctype_func"));
+            let tbl = pctype_fn();
+            assert!(!tbl.is_null());
+            assert_ne!(*tbl.add(usize::from(b'A')) & 0x0001, 0);
+            assert_ne!(*tbl.add(usize::from(b'0')) & 0x0004, 0);
+
+            let strerror_s_fn: extern "win64" fn(*mut u8, u64, i32) -> i32 =
+                core::mem::transmute(fn_addr("strerror_s"));
+            let mut ebuf = [0u8; 32];
+            assert_eq!(strerror_s_fn(ebuf.as_mut_ptr(), 32, 2), 0);
+            assert_ne!(ebuf[0], 0);
+
+            let sys_nerr_fn: extern "win64" fn() -> *const i32 =
+                core::mem::transmute(fn_addr("__sys_nerr"));
+            assert!(*sys_nerr_fn() > 10);
+
+            let _serial = crate::win32::kernel32::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
+            let lock = crate::runtime::sync_primitives::FutexLock::new(
+                crate::win32::kernel32::tests::make_test_state_for_sibling(),
+            );
+            let _guard = crate::win32::kernel32::ActiveRuntimeGuard::install(&lock);
+            let strdup_fn: extern "win64" fn(*const u8) -> *mut u8 =
+                core::mem::transmute(fn_addr("_strdup"));
+            let dup = strdup_fn(c"hello".as_ptr().cast());
+            assert!(!dup.is_null());
+            assert_eq!(core::slice::from_raw_parts(dup, 6), b"hello\0");
+            msvcrt_free(dup);
+
+            let strnlen_fn: extern "win64" fn(*const u8, u64) -> u64 =
+                core::mem::transmute(fn_addr("strnlen"));
+            assert_eq!(strnlen_fn(c"hello".as_ptr().cast(), 3), 3);
+            assert_eq!(strnlen_fn(c"hello".as_ptr().cast(), 10), 5);
+
+            let wcsnlen_fn: extern "win64" fn(*const u16, u64) -> u64 =
+                core::mem::transmute(fn_addr("wcsnlen"));
+            let ws = [b'h' as u16, b'i' as u16, 0];
+            assert_eq!(wcsnlen_fn(ws.as_ptr(), 1), 1);
+            assert_eq!(wcsnlen_fn(ws.as_ptr(), 10), 2);
+        }
+    }
+
+    #[test]
+    fn msvcrt_and_kernel32_resolve_extra_upstream_dxvk_vkd3d_symbols() {
+        let crt_extra = [
+            "_exit", "_setmode", "_endthreadex", "longjmp", "__intrinsic_setjmp",
+            "wctype", "rand_s", "fmaxf", "fminf", "powf", "roundf",
+        ];
+        let reg = SymbolRegistry::full();
+        for name in crt_extra {
+            assert!(
+                reg.resolve("api-ms-win-crt-runtime-l1-1-0.dll", name).is_some(),
+                "missing catalog for {name}"
+            );
+            assert!(
+                resolve_msvcrt_symbol(SymbolLookup::Name(name)).is_some(),
+                "missing resolver for {name}"
+            );
+        }
+        assert!(reg.resolve("kernel32.dll", "SetProcessAffinityMask").is_some());
+        assert!(
+            crate::win32::kernel32::resolve_kernel32_symbol(SymbolLookup::Name(
+                "SetProcessAffinityMask"
+            ))
+            .is_some()
+        );
+        for name in ["CallWindowProcA", "DefWindowProcA", "GetDCEx", "IsWindowUnicode"] {
+            assert!(reg.resolve("user32.dll", name).is_some(), "missing catalog user32!{name}");
+        }
+
+        let fn_addr = |name: &str| -> *const () {
+            let Some(va) = resolve_msvcrt_symbol(SymbolLookup::Name(name)) else {
+                panic!("missing {name}");
+            };
+            core::ptr::with_exposed_provenance::<()>(usize::try_from(va.as_u64()).unwrap_or(0))
+        };
+        // SAFETY: Alamat berasal dari resolver fungsi `extern "win64"`.
+        unsafe {
+            let fmaxf_fn: extern "win64" fn(f32, f32) -> f32 =
+                core::mem::transmute(fn_addr("fmaxf"));
+            let fminf_fn: extern "win64" fn(f32, f32) -> f32 =
+                core::mem::transmute(fn_addr("fminf"));
+            let roundf_fn: extern "win64" fn(f32) -> f32 =
+                core::mem::transmute(fn_addr("roundf"));
+            let powf_fn: extern "win64" fn(f32, f32) -> f32 =
+                core::mem::transmute(fn_addr("powf"));
+            assert_eq!(fmaxf_fn(1.5, 2.5), 2.5);
+            assert_eq!(fminf_fn(1.5, 2.5), 1.5);
+            assert_eq!(roundf_fn(2.6), 3.0);
+            assert!((powf_fn(2.0, 3.0) - 8.0).abs() < 1e-4);
+            assert!((powf_fn(9.0, 0.5) - 3.0).abs() < 1e-4);
+
+            let wctype_fn: extern "win64" fn(*const u8) -> u16 =
+                core::mem::transmute(fn_addr("wctype"));
+            assert_eq!(wctype_fn(c"digit".as_ptr().cast()), 0x0004);
+            assert_eq!(wctype_fn(c"unknown".as_ptr().cast()), 0);
+
+            let rand_s_fn: extern "win64" fn(*mut u32) -> i32 =
+                core::mem::transmute(fn_addr("rand_s"));
+            let mut r1 = 0u32;
+            let mut r2 = 0u32;
+            assert_eq!(rand_s_fn(&mut r1), 0);
+            assert_eq!(rand_s_fn(&mut r2), 0);
+            assert_ne!((r1, r2), (0, 0));
+
+            let setjmp_fn: extern "win64" fn(*mut [u64; 32], u64) -> i32 =
+                core::mem::transmute(fn_addr("__intrinsic_setjmp"));
+            let longjmp_fn: extern "win64" fn(*const [u64; 32], i32) -> ! =
+                core::mem::transmute(fn_addr("longjmp"));
+            let mut jmp_buf = [0u64; 32];
+            let rc = setjmp_fn(&mut jmp_buf, 0);
+            if rc == 0 {
+                longjmp_fn(&jmp_buf, 42);
+            }
+            assert_eq!(rc, 42);
+        }
+    }
     
 }

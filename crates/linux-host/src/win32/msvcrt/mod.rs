@@ -1,7 +1,11 @@
 // Copyright (c) budicuy by dolphin developer 2026
 //! Keluarga CRT Microsoft: `msvcrt.dll` (termasuk UCRT), `vcruntime140.dll`, `msvcp140.dll`, dan `concrt140.dll`.
 
+mod convert_locale;
+mod ctype_mb;
 mod memory_io;
+mod setjmp_math_ext;
+mod stdio_str_ext;
 mod stl_stubs;
 mod string_math;
 #[cfg(test)]
