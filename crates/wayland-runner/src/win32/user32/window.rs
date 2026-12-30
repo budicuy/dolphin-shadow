@@ -393,6 +393,40 @@ pub(crate) extern "win64" fn user32_enum_display_settings_w(
     1
 }
 
+/// user32_enum_display_settings_a - Mengisi `DEVMODEA` (156 byte) dengan dimensi layar Wayland saat ini.
+pub(crate) extern "win64" fn user32_enum_display_settings_a(
+    _device_name: *const u8,
+    mode_num: u32,
+    dev_mode_out: *mut DevModeALayout,
+) -> i32 {
+    if mode_num != 0 && mode_num != u32::MAX && mode_num != u32::MAX - 1 {
+        return 0;
+    }
+    if dev_mode_out.is_null() {
+        linux_host::trace_named_call("user32.dll", "EnumDisplaySettingsA", 0);
+        return 0;
+    }
+    let (w, h) = {
+        let guard = state_lock().lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .wayland
+            .as_ref()
+            .map_or((1920, 1080), WaylandConnection::output_dimensions)
+    };
+    // SAFETY: Pemanggil Win64 menjamin `dev_mode_out` writable sepanjang `sizeof(DEVMODEA)` (156 byte).
+    unsafe {
+        let dm = &mut *dev_mode_out;
+        dm.dm_size = u16::try_from(core::mem::size_of::<DevModeALayout>()).unwrap_or(156);
+        dm.dm_fields = DM_BITSPERPEL | DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
+        dm.dm_bits_per_pel = 32;
+        dm.dm_pels_width = u32::try_from(w.max(1)).unwrap_or(1920);
+        dm.dm_pels_height = u32::try_from(h.max(1)).unwrap_or(1080);
+        dm.dm_display_frequency = 60;
+    }
+    linux_host::trace_named_call("user32.dll", "EnumDisplaySettingsA", 1);
+    1
+}
+
 pub(super) extern "win64" fn user32_get_client_rect(hwnd: u64, rect_out: *mut RectLayout) -> i32 {
     if rect_out.is_null() {
         linux_host::trace_named_call("user32.dll", "GetClientRect", 0);

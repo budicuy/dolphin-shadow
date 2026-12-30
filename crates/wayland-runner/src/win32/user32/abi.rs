@@ -404,3 +404,79 @@ pub(super) const RI_KEY_E0: u16 = 0x0002;
 /// Bitmap 256 virtual-key global bebas-lock untuk hot-path `GetAsyncKeyState`/`GetKeyState`.
 pub(super) static GLOBAL_KEY_BITMAP: AtomicKeyBitmap = AtomicKeyBitmap::new();
 
+/// DevModeALayout - Representasi ABI `DEVMODEA` Windows x64 (156 byte fixed-width).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(super) struct DevModeALayout {
+    pub(super) dm_device_name: [u8; 32],
+    pub(super) dm_spec_version: u16,
+    pub(super) dm_driver_version: u16,
+    pub(super) dm_size: u16,
+    pub(super) dm_driver_extra: u16,
+    pub(super) dm_fields: u32,
+    pub(super) dm_union_display: [u8; 16],
+    pub(super) dm_color: i16,
+    pub(super) dm_duplex: i16,
+    pub(super) dm_y_resolution: i16,
+    pub(super) dm_tt_option: i16,
+    pub(super) dm_collate: i16,
+    pub(super) dm_form_name: [u8; 32],
+    pub(super) dm_log_pixels: u16,
+    pub(super) dm_bits_per_pel: u32,
+    pub(super) dm_pels_width: u32,
+    pub(super) dm_pels_height: u32,
+    pub(super) dm_display_flags: u32,
+    pub(super) dm_display_frequency: u32,
+    pub(super) dm_icm_method: u32,
+    pub(super) dm_icm_intent: u32,
+    pub(super) dm_media_type: u32,
+    pub(super) dm_dither_type: u32,
+    pub(super) dm_reserved1: u32,
+    pub(super) dm_reserved2: u32,
+    pub(super) dm_panning_width: u32,
+    pub(super) dm_panning_height: u32,
+}
+
+impl DevModeALayout {
+    #[cfg(test)]
+    pub(super) const fn zeroed() -> Self {
+        Self {
+            dm_device_name: [0; 32],
+            dm_spec_version: 0,
+            dm_driver_version: 0,
+            dm_size: 0,
+            dm_driver_extra: 0,
+            dm_fields: 0,
+            dm_union_display: [0; 16],
+            dm_color: 0,
+            dm_duplex: 0,
+            dm_y_resolution: 0,
+            dm_tt_option: 0,
+            dm_collate: 0,
+            dm_form_name: [0; 32],
+            dm_log_pixels: 0,
+            dm_bits_per_pel: 0,
+            dm_pels_width: 0,
+            dm_pels_height: 0,
+            dm_display_frequency: 0,
+            dm_display_flags: 0,
+            dm_icm_method: 0,
+            dm_icm_intent: 0,
+            dm_media_type: 0,
+            dm_dither_type: 0,
+            dm_reserved1: 0,
+            dm_reserved2: 0,
+            dm_panning_width: 0,
+            dm_panning_height: 0,
+        }
+    }
+}
+
+const _: () = assert!(core::mem::size_of::<DevModeALayout>() == 156);
+const _: () = assert!(core::mem::offset_of!(DevModeALayout, dm_size) == 36);
+const _: () = assert!(core::mem::offset_of!(DevModeALayout, dm_fields) == 40);
+const _: () = assert!(core::mem::offset_of!(DevModeALayout, dm_bits_per_pel) == 104);
+const _: () = assert!(core::mem::offset_of!(DevModeALayout, dm_pels_width) == 108);
+const _: () = assert!(core::mem::offset_of!(DevModeALayout, dm_pels_height) == 112);
+const _: () = assert!(core::mem::offset_of!(DevModeALayout, dm_display_frequency) == 120);
+

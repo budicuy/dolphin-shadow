@@ -255,10 +255,34 @@ pub(super) extern "win64" fn user32_wvsprintf_a(
     i32::try_from(write_len).unwrap_or(0)
 }
 
+core::arch::global_asm!(
+    ".globl user32_wsprintf_a_entry",
+    "user32_wsprintf_a_entry:",
+    "mov [rsp + 0x18], r8",
+    "mov [rsp + 0x20], r9",
+    "lea r8, [rsp + 0x18]",
+    "jmp {target}",
+    target = sym user32_wvsprintf_a,
+);
+
+unsafe extern "win64" {
+    /// Trampoline ABI Win64 `wsprintfA` yang merakit `va_list` di shadow space pemanggil.
+    pub(super) fn user32_wsprintf_a_entry();
+}
+
 pub fn resolve_user32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> {
     let SymbolLookup::Name(name) = lookup else {
         return None;
     };
+    let direct = match name {
+        "EnumDisplaySettingsA" => Some((user32_enum_display_settings_a as *const ()).addr()),
+        "MapVirtualKeyExA" => Some((stubs::u32_map_virtual_key_ex_w as *const ()).addr()),
+        "wsprintfA" => Some((user32_wsprintf_a_entry as *const ()).addr()),
+        _ => None,
+    };
+    if let Some(raw) = direct {
+        return Some(VirtualAddress::new(u64::try_from(raw).ok()?));
+    }
     if let Some(raw) = resolve_user32_ext_base(name) {
         return Some(VirtualAddress::new(u64::try_from(raw).ok()?));
     }
