@@ -566,15 +566,18 @@ fn review_fix_active_peb_image_path_returns_owned_copy_not_aliasing_params_arena
     let Some(active_snap) = active_peb_image_path_utf16() else {
         panic!("expected active_peb_image_path_utf16");
     };
+    let expected: smallvec::SmallVec<[u16; 256]> = arena_slice.iter().copied().collect();
     assert_eq!(active_snap.as_ref(), arena_slice);
     assert_ne!(
         active_snap.as_ptr().addr(),
         arena_slice.as_ptr().addr(),
         "active_peb_image_path_utf16 must not return a pointer aliasing ProcessPeb params_arena"
     );
+    peb.unregister_if_active();
+    assert!(active_peb_image_path_utf16().is_none());
     drop(guard);
     drop(peb);
-    assert!(active_peb_image_path_utf16().is_none());
+    assert_eq!(active_snap.as_slice(), expected.as_slice());
 }
 
 #[test]

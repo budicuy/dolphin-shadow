@@ -40,6 +40,8 @@ static ACTIVE_PEB_ADDR: AtomicU64 = AtomicU64::new(0);
 static ACTIVE_IMAGE_PATH: FutexLock<Option<smallvec::SmallVec<[u16; 256]>>> =
     FutexLock::new(None);
 static ACTIVE_PEB_PTR: AtomicPtr<ProcessPeb> = AtomicPtr::new(core::ptr::null_mut());
+#[cfg(test)]
+static ACTIVE_PEB_TEST_LOCK: FutexLock<()> = FutexLock::new(());
 
 /// ProcessPeb - Kepemilikan tunggal `PEB`, `PEB_LDR_DATA`, `RTL_USER_PROCESS_PARAMETERS`, dan arena string proses.
 pub struct ProcessPeb {
@@ -578,6 +580,8 @@ pub fn active_peb_unlink_ldr_module(base: u64) {
 /// ActiveProcessPebGuard - Guard RAII yang menjaga `ACTIVE_PEB_*` terpasang selama proses berjalan.
 pub struct ActiveProcessPebGuard<'a> {
     peb: &'a ProcessPeb,
+    #[cfg(test)]
+    _test_lock: crate::runtime::sync_primitives::FutexLockGuard<'static, ()>,
 }
 
 impl<'a> ActiveProcessPebGuard<'a> {
@@ -586,9 +590,15 @@ impl<'a> ActiveProcessPebGuard<'a> {
     /// # Parameters
     /// - `peb`: Referensi `ProcessPeb` yang hidup melampaui seluruh thread worker.
     pub fn install(peb: &'a ProcessPeb) -> Self {
+        #[cfg(test)]
+        let _test_lock = ACTIVE_PEB_TEST_LOCK.lock();
         // SAFETY: `Drop` memanggil `unregister_if_active()` sebelum borrow `'a` berakhir.
         unsafe { peb.register_as_active() };
-        Self { peb }
+        Self {
+            peb,
+            #[cfg(test)]
+            _test_lock,
+        }
     }
 }
 
