@@ -754,7 +754,7 @@ impl InputHub {
                             .write_unaligned(desc);
                         size.write(needed);
                     }
-                    crate::hid_api::register_external_preparsed(data.addr() as u64, slot);
+                    crate::win32::input_api::hid::register_external_preparsed(data.addr() as u64, slot);
                     return needed;
                 }
                 // SAFETY: `size` non-null dan writable 4 byte.

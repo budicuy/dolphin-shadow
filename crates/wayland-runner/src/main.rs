@@ -2,17 +2,14 @@
 //! Binary grafis Wayland-only `win64-wayland-runner` (`USER32.dll`, `GDI32.dll`, `PosixThreadSpawner`).
 
 mod backend;
-mod dinput8_api;
+mod win32;
 mod gdi32_api;
 mod gdi32_wave5b;
 mod gdi_bitmap;
-mod hid_api;
 mod ole_com_api;
-mod setupapi_hid_api;
 mod user32_api;
 mod user32_wave5b;
 mod winhttp_api;
-mod xinput_api;
 
 use std::path::Path;
 use std::process::ExitCode;
@@ -519,33 +516,33 @@ fn run_cli() -> Result<i32, String> {
                 },
                 BuiltinRegistration {
                     name: "xinput1_4.dll",
-                    handle: xinput_api::BUILTIN_XINPUT_HANDLE,
-                    resolver: xinput_api::resolve_xinput_symbol,
+                    handle: win32::input_api::xinput::BUILTIN_XINPUT_HANDLE,
+                    resolver: win32::input_api::xinput::resolve_xinput_symbol,
                 },
                 BuiltinRegistration {
                     name: "xinput1_3.dll",
-                    handle: xinput_api::BUILTIN_XINPUT_HANDLE,
-                    resolver: xinput_api::resolve_xinput_symbol,
+                    handle: win32::input_api::xinput::BUILTIN_XINPUT_HANDLE,
+                    resolver: win32::input_api::xinput::resolve_xinput_symbol,
                 },
                 BuiltinRegistration {
                     name: "xinput9_1_0.dll",
-                    handle: xinput_api::BUILTIN_XINPUT_HANDLE,
-                    resolver: xinput_api::resolve_xinput_symbol,
+                    handle: win32::input_api::xinput::BUILTIN_XINPUT_HANDLE,
+                    resolver: win32::input_api::xinput::resolve_xinput_symbol,
                 },
                 BuiltinRegistration {
                     name: "dinput8.dll",
-                    handle: dinput8_api::BUILTIN_DINPUT8_HANDLE,
-                    resolver: dinput8_api::resolve_dinput8_symbol,
+                    handle: win32::input_api::dinput8::BUILTIN_DINPUT8_HANDLE,
+                    resolver: win32::input_api::dinput8::resolve_dinput8_symbol,
                 },
                 BuiltinRegistration {
                     name: "hid.dll",
-                    handle: hid_api::BUILTIN_HID_HANDLE,
-                    resolver: hid_api::resolve_hid_symbol,
+                    handle: win32::input_api::hid::BUILTIN_HID_HANDLE,
+                    resolver: win32::input_api::hid::resolve_hid_symbol,
                 },
                 BuiltinRegistration {
                     name: "setupapi.dll",
-                    handle: setupapi_hid_api::BUILTIN_SETUPAPI_HANDLE,
-                    resolver: setupapi_hid_api::resolve_setupapi_symbol,
+                    handle: win32::input_api::setupapi_hid::BUILTIN_SETUPAPI_HANDLE,
+                    resolver: win32::input_api::setupapi_hid::resolve_setupapi_symbol,
                 },
             ];
             let inherited_ntsync_fd = std::env::var("WIN64_NTSYNC_DEVICE_FD")
