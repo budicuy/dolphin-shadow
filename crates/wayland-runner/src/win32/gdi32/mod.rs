@@ -1,6 +1,12 @@
 // Copyright (c) budicuy by dolphin developer 2026
 //! Modul builtin host `GDI32.dll` (21 simbol DXVK termasuk 19 `D3DKMT*`).
 
+pub mod bitmap_dib;
+mod stubs;
+#[cfg(test)]
+mod tests;
+
+
 use core::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
@@ -163,7 +169,7 @@ extern "win64" fn gdi32_swap_buffers(_hdc: u64) -> i32 {
     1
 }
 extern "win64" fn gdi32_delete_object(obj: u64) -> i32 {
-    crate::gdi_bitmap::delete_object(obj).unwrap_or(1)
+    bitmap_dib::delete_object(obj).unwrap_or(1)
 }
 extern "win64" fn gdi32_create_bitmap(
     width: i32,
@@ -172,7 +178,7 @@ extern "win64" fn gdi32_create_bitmap(
     bpp: u32,
     bits: *const u8,
 ) -> u64 {
-    crate::gdi_bitmap::create_bitmap(width, height, planes, bpp, bits)
+    bitmap_dib::create_bitmap(width, height, planes, bpp, bits)
 }
 pub(crate) extern "win64" fn gdi32_create_dib_section(
     hdc: u64,
@@ -182,7 +188,7 @@ pub(crate) extern "win64" fn gdi32_create_dib_section(
     hsection: u64,
     offset: u32,
 ) -> u64 {
-    crate::gdi_bitmap::create_dib_section(hdc, pbmi, usage, ppv_bits, hsection, offset)
+    bitmap_dib::create_dib_section(hdc, pbmi, usage, ppv_bits, hsection, offset)
 }
 extern "win64" fn gdi32_select_object(_hdc: u64, obj: u64) -> u64 {
     obj
@@ -248,7 +254,7 @@ pub fn resolve_gdi32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> 
         "StretchDIBits" => Some((gdi_stub_stretch_dibits as *const ()).addr()),
         "SwapBuffers" => Some((gdi32_swap_buffers as *const ()).addr()),
         "TextOutA" => Some((gdi_stub_text_out_a as *const ()).addr()),
-        _ => crate::gdi32_wave5b::resolve_gdi32_wave5b_symbol(name),
+        _ => stubs::resolve_gdi32_ext_symbol(name),
     };
     if let Some(raw) = wave3b {
         return Some(VirtualAddress::new(u64::try_from(raw).ok()?));
@@ -305,47 +311,3 @@ pub fn resolve_gdi32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> 
     Some(VirtualAddress::new(u64::try_from(raw).ok()?))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use windows_runtime::symbols::GRAPHICS_BASE_SYMBOLS;
-
-    #[test]
-    fn gdi32_resolves_all_twenty_one_wave_two_b_symbols() {
-        let mut count = 0usize;
-        for entry in &GRAPHICS_BASE_SYMBOLS {
-            if entry.library == "gdi32.dll" {
-                let resolved = resolve_gdi32_symbol(SymbolLookup::Name(entry.name));
-                assert!(resolved.is_some(), "missing gdi32 symbol: {}", entry.name);
-                count += 1;
-            }
-        }
-        assert_eq!(count, 21);
-    }
-
-    #[test]
-    fn gdi32_dc_lifecycle_and_d3dkmt_return_safe_status() {
-        let dc = gdi32_create_compatible_dc(0);
-        assert_ne!(dc, 0);
-        assert_eq!(gdi32_delete_dc(dc), 1);
-        assert_eq!(gdi32_delete_dc(dc), 0);
-        assert_eq!(
-            gdi32_d3dkmt_open_adapter_from_luid(core::ptr::null_mut()),
-            STATUS_NOT_SUPPORTED
-        );
-        assert_eq!(gdi32_d3dkmt_close_adapter(core::ptr::null()), STATUS_SUCCESS);
-    }
-
-    #[test]
-    fn gdi32_wave5a_pixel_format_and_stretch_dibits_resolve() {
-        for sym in ["DescribePixelFormat", "GetPixelFormat", "StretchDIBits"] {
-            assert!(
-                resolve_gdi32_symbol(SymbolLookup::Name(sym)).is_some(),
-                "missing gdi32 wave5a symbol: {sym}"
-            );
-        }
-        assert_eq!(gdi32_get_pixel_format(0), 1);
-        assert_eq!(gdi32_describe_pixel_format(0, 1, 0, core::ptr::null_mut()), 0);
-        assert_eq!(gdi_stub_stretch_dibits(), 0);
-    }
-}

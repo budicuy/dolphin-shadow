@@ -4068,12 +4068,12 @@ extern "win64" fn user32_create_icon_indirect(icon_info: *const u8) -> u64 {
     }
     // Snapshot bitmap di luar `USER32_STATE` lock (mematuhi urutan lock §5.1).
     let color_snap = if info.hbm_color != 0 {
-        crate::gdi_bitmap::snapshot_bitmap(info.hbm_color)
+        crate::win32::gdi32::bitmap_dib::snapshot_bitmap(info.hbm_color)
     } else {
         None
     };
     let mask_snap = if info.hbm_mask != 0 {
-        crate::gdi_bitmap::snapshot_bitmap(info.hbm_mask)
+        crate::win32::gdi32::bitmap_dib::snapshot_bitmap(info.hbm_mask)
     } else {
         None
     };
@@ -5235,7 +5235,7 @@ mod tests {
                 u32_count += 1;
             } else if entry.library == "gdi32.dll" {
                 assert!(
-                    crate::gdi32_api::resolve_gdi32_symbol(SymbolLookup::Name(entry.name))
+                    crate::win32::gdi32::resolve_gdi32_symbol(SymbolLookup::Name(entry.name))
                         .is_some(),
                     "missing gdi32 symbol: {}",
                     entry.name
@@ -7136,7 +7136,7 @@ mod tests {
 
         // CreateIconIndirect dengan ICONINFO valid mengembalikan handle non-nol dan tetap valid setelah DeleteObject.
         let px_2x2 = [255u8; 2 * 2 * 4];
-        let hbm = crate::gdi_bitmap::create_bitmap(2, -2, 1, 32, px_2x2.as_ptr());
+        let hbm = crate::win32::gdi32::bitmap_dib::create_bitmap(2, -2, 1, 32, px_2x2.as_ptr());
         let icon_info = windows_runtime::input::cursor_bitmap::IconInfoLayout {
             f_icon: 0,
             x_hotspot: 0,
@@ -7147,7 +7147,7 @@ mod tests {
         };
         let icon = user32_create_icon_indirect(core::ptr::from_ref(&icon_info).cast::<u8>());
         assert_ne!(icon, 0);
-        let _ = crate::gdi_bitmap::delete_object(hbm);
+        let _ = crate::win32::gdi32::bitmap_dib::delete_object(hbm);
         assert_eq!(user32_destroy_icon(icon), 1);
 
         // Akumulasi fraksi RelativeMotion meneruskan gerak halus tanpa dibulatkan habis ke 0.
@@ -7707,7 +7707,7 @@ mod tests {
             ..BitmapInfoHeaderLayout::default()
         };
         let mut bits: *mut u8 = core::ptr::null_mut();
-        let hbm_color = crate::gdi_bitmap::create_dib_section(
+        let hbm_color = crate::win32::gdi32::bitmap_dib::create_dib_section(
             0,
             core::ptr::from_ref(&bmi).cast::<u8>(),
             0,
@@ -7736,7 +7736,7 @@ mod tests {
         assert_ne!(hcur, 0);
 
         // Hapus hbmColor segera setelah CreateIconIndirect: snapshot di CursorStore wajib tetap hidup.
-        assert_eq!(crate::gdi_bitmap::delete_object(hbm_color), Some(1));
+        assert_eq!(crate::win32::gdi32::bitmap_dib::delete_object(hbm_color), Some(1));
 
         let mut out_info = IconInfoLayout::default();
         assert_eq!(

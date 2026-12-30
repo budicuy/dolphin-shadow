@@ -3,13 +3,8 @@
 
 mod backend;
 mod win32;
-mod gdi32_api;
-mod gdi32_wave5b;
-mod gdi_bitmap;
-mod ole_com_api;
 mod user32_api;
 mod user32_wave5b;
-mod winhttp_api;
 
 use std::path::Path;
 use std::process::ExitCode;
@@ -491,8 +486,8 @@ fn run_cli() -> Result<i32, String> {
                 },
                 BuiltinRegistration {
                     name: "gdi32.dll",
-                    handle: gdi32_api::BUILTIN_GDI32_HANDLE,
-                    resolver: gdi32_api::resolve_gdi32_symbol,
+                    handle: win32::gdi32::BUILTIN_GDI32_HANDLE,
+                    resolver: win32::gdi32::resolve_gdi32_symbol,
                 },
                 BuiltinRegistration {
                     name: "vulkan-1.dll",
@@ -501,18 +496,18 @@ fn run_cli() -> Result<i32, String> {
                 },
                 BuiltinRegistration {
                     name: "winhttp.dll",
-                    handle: winhttp_api::BUILTIN_WINHTTP_HANDLE,
-                    resolver: winhttp_api::resolve_winhttp_symbol,
+                    handle: win32::winhttp::BUILTIN_WINHTTP_HANDLE,
+                    resolver: win32::winhttp::resolve_winhttp_symbol,
                 },
                 BuiltinRegistration {
                     name: "ole32.dll",
-                    handle: ole_com_api::BUILTIN_OLE32_HANDLE,
-                    resolver: ole_com_api::resolve_ole32_symbol,
+                    handle: win32::ole::BUILTIN_OLE32_HANDLE,
+                    resolver: win32::ole::resolve_ole32_symbol,
                 },
                 BuiltinRegistration {
                     name: "oleaut32.dll",
-                    handle: ole_com_api::BUILTIN_OLEAUT32_HANDLE,
-                    resolver: ole_com_api::resolve_oleaut32_symbol,
+                    handle: win32::ole::BUILTIN_OLEAUT32_HANDLE,
+                    resolver: win32::ole::resolve_oleaut32_symbol,
                 },
                 BuiltinRegistration {
                     name: "xinput1_4.dll",

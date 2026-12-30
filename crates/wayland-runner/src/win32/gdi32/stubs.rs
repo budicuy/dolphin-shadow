@@ -1,5 +1,5 @@
 // Copyright (c) budicuy by dolphin developer 2026
-//! 94 simbol tambahan `gdi32.dll` Wave 5B kelompok Chromium/CEF.
+//! 94 simbol tambahan `gdi32.dll` tambahan kelompok Chromium/CEF.
 
 use core::sync::atomic::{AtomicU64, Ordering};
 use std::collections::HashMap;
@@ -80,15 +80,15 @@ fn alloc_gdi_handle() -> u64 {
     NEXT_GDI_OBJ.fetch_add(1, Ordering::Relaxed)
 }
 
-extern "win64" fn gdi_create_solid_brush(_color: u32) -> u64 {
+pub(super) extern "win64" fn gdi_create_solid_brush(_color: u32) -> u64 {
     alloc_gdi_handle()
 }
 
-extern "win64" fn gdi_create_pen(_style: i32, _width: i32, _color: u32) -> u64 {
+pub(super) extern "win64" fn gdi_create_pen(_style: i32, _width: i32, _color: u32) -> u64 {
     alloc_gdi_handle()
 }
 
-extern "win64" fn gdi_create_rect_rgn(_l: i32, _t: i32, _r: i32, _b: i32) -> u64 {
+pub(super) extern "win64" fn gdi_create_rect_rgn(_l: i32, _t: i32, _r: i32, _b: i32) -> u64 {
     alloc_gdi_handle()
 }
 
@@ -96,7 +96,7 @@ extern "win64" fn gdi_create_rect_rgn_indirect(_rect: *const u8) -> u64 {
     alloc_gdi_handle()
 }
 
-extern "win64" fn gdi_create_font_indirect_w(lf: *const u8) -> u64 {
+pub(super) extern "win64" fn gdi_create_font_indirect_w(lf: *const u8) -> u64 {
     let handle = alloc_gdi_handle();
     let mut raw = default_logfont_w_bytes();
     if !lf.is_null() {
@@ -134,7 +134,7 @@ extern "win64" fn gdi_get_object_w(hgdiobj: u64, cb_buffer: i32, lpv_object: *mu
     if hgdiobj == 0 {
         return 0;
     }
-    if let Some(written) = crate::gdi_bitmap::get_object_w(hgdiobj, cb_buffer, lpv_object) {
+    if let Some(written) = super::bitmap_dib::get_object_w(hgdiobj, cb_buffer, lpv_object) {
         return written;
     }
     let size = i32::try_from(LOGFONTW_SIZE).unwrap_or(92);
@@ -187,7 +187,7 @@ extern "win64" fn gdi_get_text_metrics_w(hdc: u64, lptm: *mut u8) -> i32 {
 }
 
 extern "win64" fn gdi_create_compatible_bitmap(hdc: u64, cx: i32, cy: i32) -> u64 {
-    crate::gdi_bitmap::create_compatible_bitmap(hdc, cx, cy)
+    super::bitmap_dib::create_compatible_bitmap(hdc, cx, cy)
 }
 
 extern "win64" fn gdi_get_dibits(
@@ -199,7 +199,7 @@ extern "win64" fn gdi_get_dibits(
     lpbmi: *mut u8,
     usage: u32,
 ) -> i32 {
-    crate::gdi_bitmap::get_dibits(hdc, hbm, start, lines, lpv_bits, lpbmi, usage)
+    super::bitmap_dib::get_dibits(hdc, hbm, start, lines, lpv_bits, lpbmi, usage)
 }
 
 extern "win64" fn gdi_set_dibits(
@@ -211,7 +211,7 @@ extern "win64" fn gdi_set_dibits(
     lpbmi: *const u8,
     usage: u32,
 ) -> i32 {
-    crate::gdi_bitmap::set_dibits(hdc, hbm, start, lines, lpv_bits, lpbmi, usage)
+    super::bitmap_dib::set_dibits(hdc, hbm, start, lines, lpv_bits, lpbmi, usage)
 }
 
 extern "win64" fn gdi_create_dc_w(_driver: *const u16, _dev: *const u16, _port: *const u16, _dm: *const u8) -> u64 {
@@ -304,17 +304,17 @@ define_traced_stub!(gdi_5b_stub_091, "gdi32.dll", "StrokeAndFillPath", StubRetur
 define_traced_stub!(gdi_5b_stub_092, "gdi32.dll", "StrokePath", StubReturnKind::Zero);
 define_traced_stub!(gdi_5b_stub_093, "gdi32.dll", "WidenPath", StubReturnKind::Zero);
 
-/// resolve_gdi32_wave5b_symbol - Resolver 94 simbol tambahan `gdi32.dll` Wave 5B.
+/// resolve_gdi32_ext_symbol - Resolver 94 simbol tambahan `gdi32.dll` tambahan.
 ///
 /// # Parameters
 /// - `name`: Nama ekspor `gdi32.dll`.
 ///
 /// # Returns
-/// `Some(usize)` alamat handler bila simbol termasuk Wave 5B.
+/// `Some(usize)` alamat handler bila simbol termasuk tambahan.
 ///
 /// # Context
 /// Dipanggil sebagai fallback dari `gdi32_api::resolve_gdi32_symbol`.
-pub fn resolve_gdi32_wave5b_symbol(name: &str) -> Option<usize> {
+pub fn resolve_gdi32_ext_symbol(name: &str) -> Option<usize> {
     let raw = match name {
         "AddFontMemResourceEx" => (gdi_5b_stub_000 as *const ()).addr(),
         "BeginPath" => (gdi_5b_stub_001 as *const ()).addr(),
@@ -415,74 +415,3 @@ pub fn resolve_gdi32_wave5b_symbol(name: &str) -> Option<usize> {
     Some(raw)
 }
 
-#[cfg(test)]
-mod tests {
-    use portable_executable::SymbolLookup;
-    use windows_runtime::symbols::SymbolRegistry;
-
-    use super::*;
-
-    #[test]
-    fn gdi32_wave5b_resolves_all_94_symbols_and_allocates_safe_object_handles() {
-        assert_ne!(gdi_create_solid_brush(0x00FF_0000), 0);
-        assert_ne!(gdi_create_pen(0, 1, 0), 0);
-        assert_ne!(gdi_create_rect_rgn(0, 0, 10, 10), 0);
-        assert_ne!(gdi_create_font_indirect_w(core::ptr::null()), 0);
-
-        let reg = SymbolRegistry::full();
-        let mut resolved = 0usize;
-        for entry in reg.entries() {
-            if entry.library == "gdi32.dll" {
-                let va = crate::gdi32_api::resolve_gdi32_symbol(SymbolLookup::Name(entry.name));
-                assert!(va.is_some(), "missing gdi32.dll!{}", entry.name);
-                if resolve_gdi32_wave5b_symbol(entry.name).is_some() {
-                    resolved += 1;
-                }
-            }
-        }
-        assert_eq!(resolved, 94);
-    }
-
-    #[test]
-    fn gdi32_get_object_w_and_get_text_metrics_w_populate_valid_win64_structs() {
-        let Some(get_obj_raw) = resolve_gdi32_wave5b_symbol("GetObjectW") else {
-            panic!("missing gdi32.dll!GetObjectW");
-        };
-        let Some(get_tm_raw) = resolve_gdi32_wave5b_symbol("GetTextMetricsW") else {
-            panic!("missing gdi32.dll!GetTextMetricsW");
-        };
-        // SAFETY: Alamat berasal dari `resolve_gdi32_wave5b_symbol`.
-        let get_obj: extern "win64" fn(u64, i32, *mut u8) -> i32 = unsafe {
-            core::mem::transmute(core::ptr::with_exposed_provenance::<()>(get_obj_raw))
-        };
-        // SAFETY: Alamat berasal dari `resolve_gdi32_wave5b_symbol`.
-        let get_tm: extern "win64" fn(u64, *mut u8) -> i32 = unsafe {
-            core::mem::transmute(core::ptr::with_exposed_provenance::<()>(get_tm_raw))
-        };
-
-        let mut lf_in = [0u8; 92];
-        lf_in[0..4].copy_from_slice(&(-16i32).to_le_bytes());
-        lf_in[16..20].copy_from_slice(&400i32.to_le_bytes());
-        for (i, ch) in "Arial\0".encode_utf16().enumerate() {
-            let off = 28 + i * 2;
-            lf_in[off..off + 2].copy_from_slice(&ch.to_le_bytes());
-        }
-        let hfont = gdi_create_font_indirect_w(lf_in.as_ptr());
-        assert_ne!(hfont, 0);
-        assert_eq!(get_obj(hfont, 92, core::ptr::null_mut()), 92);
-
-        let mut lf_out = [0xFFu8; 92];
-        assert_eq!(get_obj(hfont, 92, lf_out.as_mut_ptr()), 92);
-        assert_eq!(lf_out, lf_in);
-
-        let mut tm = [0xFFu8; 60];
-        assert_eq!(get_tm(0, tm.as_mut_ptr()), 0);
-        assert_eq!(get_tm(1, core::ptr::null_mut()), 0);
-        assert_eq!(get_tm(1, tm.as_mut_ptr()), 1);
-        let height = i32::from_le_bytes([tm[0], tm[1], tm[2], tm[3]]);
-        let ascent = i32::from_le_bytes([tm[4], tm[5], tm[6], tm[7]]);
-        let descent = i32::from_le_bytes([tm[8], tm[9], tm[10], tm[11]]);
-        assert!(height > 0 && ascent > 0 && descent > 0);
-        assert_eq!(height, ascent + descent);
-    }
-}
