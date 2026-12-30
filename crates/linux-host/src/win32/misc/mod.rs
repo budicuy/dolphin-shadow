@@ -4,6 +4,7 @@
 pub mod cfgmgr32;
 pub mod desktop_stubs;
 pub mod os_support;
+pub mod pdh;
 pub mod secur32;
 pub mod system_stubs;
 #[cfg(test)]
@@ -13,6 +14,7 @@ pub mod winmm;
 pub use cfgmgr32::{BUILTIN_CFGMGR32_HANDLE, resolve_cfgmgr32_symbol};
 pub use desktop_stubs::*;
 pub use os_support::*;
+pub use pdh::{BUILTIN_PDH_HANDLE, resolve_pdh_symbol};
 pub use secur32::{
     BUILTIN_SECUR32_HANDLE, BUILTIN_SECURITY_HANDLE, resolve_secur32_symbol,
 };

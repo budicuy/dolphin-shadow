@@ -131,9 +131,11 @@ pub const BUILTIN_WINSPOOL_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_
 pub const BUILTIN_WTSAPI32_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_003E);
 /// Slot `0x3F`: `security.dll`.
 pub const BUILTIN_SECURITY_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_003F);
+/// Slot `0x40`: `pdh.dll`.
+pub const BUILTIN_PDH_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0040);
 
-/// Seluruh 63 slot `BUILTIN_*_HANDLE` sintetis (`0x01..=0x3F`) untuk verifikasi keunikan.
-pub const ALL_BUILTIN_HANDLES: [(&str, ModuleHandle); 63] = [
+/// Seluruh 64 slot `BUILTIN_*_HANDLE` sintetis (`0x01..=0x40`) untuk verifikasi keunikan.
+pub const ALL_BUILTIN_HANDLES: [(&str, ModuleHandle); 64] = [
     ("kernel32.dll", BUILTIN_KERNEL32_HANDLE),
     ("msvcrt.dll", BUILTIN_MSVCRT_HANDLE),
     ("advapi32.dll", BUILTIN_ADVAPI32_HANDLE),
@@ -197,6 +199,7 @@ pub const ALL_BUILTIN_HANDLES: [(&str, ModuleHandle); 63] = [
     ("winspool.drv", BUILTIN_WINSPOOL_HANDLE),
     ("wtsapi32.dll", BUILTIN_WTSAPI32_HANDLE),
     ("security.dll", BUILTIN_SECURITY_HANDLE),
+    ("pdh.dll", BUILTIN_PDH_HANDLE),
 ];
 
 #[cfg(test)]
@@ -205,12 +208,12 @@ mod tests {
 
     #[test]
     fn builtin_handles_are_unique_contiguous_and_nonzero() {
-        assert_eq!(ALL_BUILTIN_HANDLES.len(), 63);
-        let mut seen = [0u64; 63];
+        assert_eq!(ALL_BUILTIN_HANDLES.len(), 64);
+        let mut seen = [0u64; 64];
         for (idx, &(name, handle)) in ALL_BUILTIN_HANDLES.iter().enumerate() {
             let raw = handle.0;
             assert!(
-                (0xFFFF_0000_0000_0001..=0xFFFF_0000_0000_003F).contains(&raw),
+                (0xFFFF_0000_0000_0001..=0xFFFF_0000_0000_0040).contains(&raw),
                 "out of range handle for {name}: {raw:#x}"
             );
             for prev in &seen[..idx] {
@@ -219,5 +222,6 @@ mod tests {
             seen[idx] = raw;
         }
         assert_eq!(BUILTIN_DWRITE_HANDLE.0, 0xFFFF_0000_0000_0032);
+        assert_eq!(BUILTIN_PDH_HANDLE.0, 0xFFFF_0000_0000_0040);
     }
 }

@@ -299,4 +299,9 @@ pub fn register_core_builtins(builtins: &mut BuiltinModuleRegistry) {
         handles::BUILTIN_WTSAPI32_HANDLE,
         misc::resolve_wtsapi32_symbol,
     );
+    builtins.register(
+        "pdh.dll",
+        handles::BUILTIN_PDH_HANDLE,
+        misc::resolve_pdh_symbol,
+    );
 }
