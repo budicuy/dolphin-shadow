@@ -12,7 +12,7 @@ use windows_runtime::input::hid_gamepad::{
 use windows_runtime::core::nt_types::ModuleHandle;
 
 use crate::backend::input::evdev::global_evdev_hub;
-use crate::user32_api::set_directinput_mouse_exclusive;
+use crate::win32::user32::set_directinput_mouse_exclusive;
 
 mod device;
 pub use device::resolve_dinput8_symbol;

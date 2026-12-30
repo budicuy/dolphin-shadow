@@ -659,7 +659,7 @@ impl WaylandConnection {
         let _ = unsafe { close(read_fd) };
         if !collected.is_empty() {
             let text = String::from_utf8_lossy(&collected);
-            crate::user32_api::store_shared_clipboard_utf8(&text);
+            crate::win32::user32::store_shared_clipboard_utf8(&text);
         }
     }
 

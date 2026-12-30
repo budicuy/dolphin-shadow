@@ -1,0 +1,43 @@
+// Copyright (c) budicuy by dolphin developer 2026
+//! Subsistem `user32.dll`: jendela, pesan, input, kursor, clipboard, display, dan sinkronisasi Wayland.
+
+mod abi;
+mod clipboard_timer;
+mod cursor_sync;
+mod dispatch;
+mod input_cursor;
+mod keyboard;
+mod message_pump;
+mod state;
+mod stubs;
+mod wayland_pump;
+mod window;
+#[cfg(test)]
+mod tests;
+
+use abi::*;
+use clipboard_timer::*;
+use cursor_sync::*;
+pub use dispatch::resolve_user32_symbol;
+use dispatch::*;
+use input_cursor::*;
+use keyboard::*;
+use message_pump::*;
+pub use state::pump_wayland_events;
+use state::*;
+use wayland_pump::*;
+use window::*;
+pub use linux_host::win32::handles::BUILTIN_USER32_HANDLE;
+pub(crate) use abi::{
+    RawInputDeviceLayout, RawInputHeaderLayout, RawInputMouseLayout, RawMouseLayout,
+};
+#[cfg(test)]
+pub(crate) use clipboard_timer::create_and_destroy_test_window;
+pub(crate) use cursor_sync::primary_output_dimensions;
+pub(crate) use input_cursor::{
+    set_directinput_mouse_exclusive, snapshot_dinput_mouse_keyboard, store_shared_clipboard_utf8,
+};
+pub(crate) use keyboard::{
+    apply_keyboard_state, copy_keyboard_state, map_virtual_key, translate_vk_to_unicode,
+};
+pub(crate) use state::{active_wayland_display_ptr, lookup_wayland_window_ptrs};

@@ -9,7 +9,7 @@ use std::sync::{Mutex, OnceLock};
 use portable_executable::{SymbolLookup, VirtualAddress};
 
 use crate::backend::process::ffi::DynamicLibrary;
-use crate::user32_api::{
+use crate::win32::user32::{
     active_wayland_display_ptr, lookup_wayland_window_ptrs, pump_wayland_events,
 };
 use crate::backend::vulkan::thunks as vulkan_thunks;
@@ -824,7 +824,7 @@ mod tests {
         assert_eq!(rc, VK_SUCCESS, "vkCreateInstance failed: {rc}");
         assert_ne!(instance, 0);
 
-        crate::user32_api::create_and_destroy_test_window(|hwnd| {
+        crate::win32::user32::create_and_destroy_test_window(|hwnd| {
             let surf_info = VkWin32SurfaceCreateInfoKhr {
                 s_type: VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR,
                 p_next: core::ptr::null(),

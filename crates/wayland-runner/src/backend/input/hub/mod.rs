@@ -11,7 +11,7 @@ use windows_runtime::input::window_types::{
     MOUSE_MOVE_RELATIVE, RIM_TYPEHID, RIM_TYPEKEYBOARD, RIM_TYPEMOUSE,
 };
 
-use crate::user32_api::{
+use crate::win32::user32::{
     RawInputDeviceLayout, RawInputHeaderLayout, RawInputMouseLayout, RawMouseLayout,
 };
 

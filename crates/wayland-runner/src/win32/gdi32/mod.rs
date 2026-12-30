@@ -194,7 +194,7 @@ extern "win64" fn gdi32_select_object(_hdc: u64, obj: u64) -> u64 {
     obj
 }
 extern "win64" fn gdi32_get_device_caps(_hdc: u64, index: i32) -> i32 {
-    let (w, h) = crate::user32_api::primary_output_dimensions();
+    let (w, h) = crate::win32::user32::primary_output_dimensions();
     match index {
         8 | 118 => w,  // HORZRES / DESKTOPHORZRES
         10 | 117 => h, // VERTRES / DESKTOPVERTRES
@@ -238,7 +238,7 @@ pub fn resolve_gdi32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> 
     let SymbolLookup::Name(name) = lookup else {
         return None;
     };
-    let wave3b = match name {
+    let ext = match name {
         "ChoosePixelFormat" => Some((gdi32_choose_pixel_format as *const ()).addr()),
         "CreateBitmap" => Some((gdi32_create_bitmap as *const ()).addr()),
         "CreateDIBSection" => Some((gdi32_create_dib_section as *const ()).addr()),
@@ -256,7 +256,7 @@ pub fn resolve_gdi32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> 
         "TextOutA" => Some((gdi_stub_text_out_a as *const ()).addr()),
         _ => stubs::resolve_gdi32_ext_symbol(name),
     };
-    if let Some(raw) = wave3b {
+    if let Some(raw) = ext {
         return Some(VirtualAddress::new(u64::try_from(raw).ok()?));
     }
     let id = SymbolRegistry::graphics_base().resolve("gdi32.dll", name)?;

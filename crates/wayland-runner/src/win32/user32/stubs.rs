@@ -1,5 +1,5 @@
 // Copyright (c) budicuy by dolphin developer 2026
-//! 118 simbol tambahan `user32.dll` Wave 5B kelompok Chromium/CEF.
+//! 118 simbol tambahan `user32.dll` tambahan kelompok Chromium/CEF.
 
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
@@ -8,7 +8,7 @@ use linux_host::define_traced_stub;
 use linux_host::runtime::traced_stub::StubReturnKind;
 use windows_runtime::input::window_types::RectLayout;
 
-use crate::user32_api::{
+use crate::win32::user32::{
     DevModeWLayout, user32_enum_display_devices_w, user32_enum_display_settings_w,
     user32_post_thread_message_w,
 };
@@ -65,7 +65,7 @@ fn read_wide_vec(ptr: *const u16) -> Option<Vec<u16>> {
     Some(out)
 }
 
-extern "win64" fn u32_equal_rect(lhs: *const RectLayout, rhs: *const RectLayout) -> i32 {
+pub(super) extern "win64" fn u32_equal_rect(lhs: *const RectLayout, rhs: *const RectLayout) -> i32 {
     if lhs.is_null() || rhs.is_null() {
         return 0;
     }
@@ -74,7 +74,7 @@ extern "win64" fn u32_equal_rect(lhs: *const RectLayout, rhs: *const RectLayout)
     i32::from(a == b)
 }
 
-extern "win64" fn u32_inflate_rect(rect: *mut RectLayout, dx: i32, dy: i32) -> i32 {
+pub(super) extern "win64" fn u32_inflate_rect(rect: *mut RectLayout, dx: i32, dy: i32) -> i32 {
     if rect.is_null() {
         return 0;
     }
@@ -90,7 +90,7 @@ extern "win64" fn u32_inflate_rect(rect: *mut RectLayout, dx: i32, dy: i32) -> i
     1
 }
 
-extern "win64" fn u32_intersect_rect(
+pub(super) extern "win64" fn u32_intersect_rect(
     dst: *mut RectLayout,
     src1: *const RectLayout,
     src2: *const RectLayout,
@@ -115,7 +115,7 @@ extern "win64" fn u32_intersect_rect(
     i32::from(non_empty)
 }
 
-extern "win64" fn u32_is_rect_empty(rect: *const RectLayout) -> i32 {
+pub(super) extern "win64" fn u32_is_rect_empty(rect: *const RectLayout) -> i32 {
     if rect.is_null() {
         return 1;
     }
@@ -124,7 +124,7 @@ extern "win64" fn u32_is_rect_empty(rect: *const RectLayout) -> i32 {
     i32::from(r.left >= r.right || r.top >= r.bottom)
 }
 
-extern "win64" fn u32_set_rect_empty(rect: *mut RectLayout) -> i32 {
+pub(super) extern "win64" fn u32_set_rect_empty(rect: *mut RectLayout) -> i32 {
     if rect.is_null() {
         return 0;
     }
@@ -133,7 +133,7 @@ extern "win64" fn u32_set_rect_empty(rect: *mut RectLayout) -> i32 {
     1
 }
 
-extern "win64" fn u32_set_prop_w(hwnd: u64, key: *const u16, data: u64) -> i32 {
+pub(super) extern "win64" fn u32_set_prop_w(hwnd: u64, key: *const u16, data: u64) -> i32 {
     let Some(prop_key) = read_prop_key(key) else {
         return 0;
     };
@@ -142,7 +142,7 @@ extern "win64" fn u32_set_prop_w(hwnd: u64, key: *const u16, data: u64) -> i32 {
     1
 }
 
-extern "win64" fn u32_get_prop_w(hwnd: u64, key: *const u16) -> u64 {
+pub(super) extern "win64" fn u32_get_prop_w(hwnd: u64, key: *const u16) -> u64 {
     let Some(prop_key) = read_prop_key(key) else {
         return 0;
     };
@@ -154,7 +154,7 @@ extern "win64" fn u32_get_prop_w(hwnd: u64, key: *const u16) -> u64 {
         .unwrap_or(0)
 }
 
-extern "win64" fn u32_remove_prop_w(hwnd: u64, key: *const u16) -> u64 {
+pub(super) extern "win64" fn u32_remove_prop_w(hwnd: u64, key: *const u16) -> u64 {
     let Some(prop_key) = read_prop_key(key) else {
         return 0;
     };
@@ -181,15 +181,15 @@ fn register_message_id(name_ptr: *const u16) -> u32 {
     next
 }
 
-extern "win64" fn u32_register_window_message_w(name: *const u16) -> u32 {
+pub(super) extern "win64" fn u32_register_window_message_w(name: *const u16) -> u32 {
     register_message_id(name)
 }
 
-extern "win64" fn u32_register_clipboard_format_w(name: *const u16) -> u32 {
+pub(super) extern "win64" fn u32_register_clipboard_format_w(name: *const u16) -> u32 {
     register_message_id(name)
 }
 
-extern "win64" fn u32_enum_display_settings_ex_w(
+pub(super) extern "win64" fn u32_enum_display_settings_ex_w(
     device_name: *const u16,
     mode_num: u32,
     dev_mode_out: *mut DevModeWLayout,
@@ -201,7 +201,7 @@ extern "win64" fn u32_enum_display_settings_ex_w(
     user32_enum_display_settings_w(device_name, mode_num, dev_mode_out)
 }
 
-extern "win64" fn u32_char_lower_w(ch: *mut u16) -> *mut u16 {
+pub(super) extern "win64" fn u32_char_lower_w(ch: *mut u16) -> *mut u16 {
     if ch.is_null() {
         return core::ptr::null_mut();
     }
@@ -225,7 +225,7 @@ extern "win64" fn u32_char_lower_w(ch: *mut u16) -> *mut u16 {
     ch
 }
 
-extern "win64" fn u32_char_upper_w(ch: *mut u16) -> *mut u16 {
+pub(super) extern "win64" fn u32_char_upper_w(ch: *mut u16) -> *mut u16 {
     if ch.is_null() {
         return core::ptr::null_mut();
     }
@@ -249,7 +249,7 @@ extern "win64" fn u32_char_upper_w(ch: *mut u16) -> *mut u16 {
     ch
 }
 
-extern "win64" fn u32_char_next_w(ptr: *const u16) -> *const u16 {
+pub(super) extern "win64" fn u32_char_next_w(ptr: *const u16) -> *const u16 {
     if ptr.is_null() {
         return core::ptr::null();
     }
@@ -263,7 +263,7 @@ extern "win64" fn u32_char_next_w(ptr: *const u16) -> *const u16 {
     }
 }
 
-extern "win64" fn u32_post_thread_message_w(
+pub(super) extern "win64" fn u32_post_thread_message_w(
     thread_id: u32,
     msg: u32,
     w_param: u64,
@@ -272,27 +272,27 @@ extern "win64" fn u32_post_thread_message_w(
     user32_post_thread_message_w(thread_id, msg, w_param, l_param)
 }
 
-extern "win64" fn u32_get_sys_color(_index: i32) -> u32 {
+pub(super) extern "win64" fn u32_get_sys_color(_index: i32) -> u32 {
     0
 }
 
-extern "win64" fn u32_get_window_dc(hwnd: u64) -> u64 {
-    crate::user32_api::user32_get_dc(hwnd)
+pub(super) extern "win64" fn u32_get_window_dc(hwnd: u64) -> u64 {
+    crate::win32::user32::user32_get_dc(hwnd)
 }
 
-extern "win64" fn u32_is_window_enabled(_hwnd: u64) -> i32 {
+pub(super) extern "win64" fn u32_is_window_enabled(_hwnd: u64) -> i32 {
     1
 }
 
-extern "win64" fn u32_enable_window(_hwnd: u64, _enable: i32) -> i32 {
+pub(super) extern "win64" fn u32_enable_window(_hwnd: u64, _enable: i32) -> i32 {
     0
 }
 
-extern "win64" fn u32_get_window_text_length_w(_hwnd: u64) -> i32 {
+pub(super) extern "win64" fn u32_get_window_text_length_w(_hwnd: u64) -> i32 {
     0
 }
 
-extern "win64" fn u32_get_window_text_w(_hwnd: u64, buf: *mut u16, max_count: i32) -> i32 {
+pub(super) extern "win64" fn u32_get_window_text_w(_hwnd: u64, buf: *mut u16, max_count: i32) -> i32 {
     if !buf.is_null() && max_count > 0 {
         // SAFETY: `buf` non-null dan writable minimal 1 unit UTF-16LE.
         unsafe { buf.write(0) };
@@ -300,50 +300,50 @@ extern "win64" fn u32_get_window_text_w(_hwnd: u64, buf: *mut u16, max_count: i3
     0
 }
 
-extern "win64" fn u32_is_zoomed(_hwnd: u64) -> i32 {
+pub(super) extern "win64" fn u32_is_zoomed(_hwnd: u64) -> i32 {
     0
 }
 
-extern "win64" fn u32_is_child(_parent: u64, _hwnd: u64) -> i32 {
+pub(super) extern "win64" fn u32_is_child(_parent: u64, _hwnd: u64) -> i32 {
     0
 }
 
-extern "win64" fn u32_get_keyboard_layout(_thread_id: u32) -> u64 {
-    // US English (0x0409) HKL standar Windows / Wine.
+pub(super) extern "win64" fn u32_get_keyboard_layout(_thread_id: u32) -> u64 {
+    // US English (0x0409) HKL standar Windows.
     0x0409_0409
 }
 
-extern "win64" fn u32_get_keyboard_state(out_buf: *mut u8) -> i32 {
+pub(super) extern "win64" fn u32_get_keyboard_state(out_buf: *mut u8) -> i32 {
     if out_buf.is_null() {
         return 0;
     }
     let mut state = [0u8; 256];
-    crate::user32_api::copy_keyboard_state(&mut state);
+    crate::win32::user32::copy_keyboard_state(&mut state);
     // SAFETY: Kontrak `GetKeyboardState` menjamin `out_buf` writable 256 byte.
     unsafe { core::ptr::copy_nonoverlapping(state.as_ptr(), out_buf, 256) };
     1
 }
 
-extern "win64" fn u32_set_keyboard_state(in_buf: *const u8) -> i32 {
+pub(super) extern "win64" fn u32_set_keyboard_state(in_buf: *const u8) -> i32 {
     if in_buf.is_null() {
         return 0;
     }
     let mut state = [0u8; 256];
     // SAFETY: Kontrak `SetKeyboardState` menjamin `in_buf` readable 256 byte.
     unsafe { core::ptr::copy_nonoverlapping(in_buf, state.as_mut_ptr(), 256) };
-    crate::user32_api::apply_keyboard_state(&state);
+    crate::win32::user32::apply_keyboard_state(&state);
     1
 }
 
-extern "win64" fn u32_map_virtual_key_w(code: u32, map_type: u32) -> u32 {
-    crate::user32_api::map_virtual_key(code, map_type)
+pub(super) extern "win64" fn u32_map_virtual_key_w(code: u32, map_type: u32) -> u32 {
+    crate::win32::user32::map_virtual_key(code, map_type)
 }
 
-extern "win64" fn u32_map_virtual_key_ex_w(code: u32, map_type: u32, _hkl: u64) -> u32 {
-    crate::user32_api::map_virtual_key(code, map_type)
+pub(super) extern "win64" fn u32_map_virtual_key_ex_w(code: u32, map_type: u32, _hkl: u64) -> u32 {
+    crate::win32::user32::map_virtual_key(code, map_type)
 }
 
-extern "win64" fn u32_to_unicode_ex(
+pub(super) extern "win64" fn u32_to_unicode_ex(
     vk: u32,
     _scan_code: u32,
     key_state: *const u8,
@@ -352,10 +352,10 @@ extern "win64" fn u32_to_unicode_ex(
     _flags: u32,
     _hkl: u64,
 ) -> i32 {
-    crate::user32_api::translate_vk_to_unicode(vk, key_state, out_buf, out_cap)
+    crate::win32::user32::translate_vk_to_unicode(vk, key_state, out_buf, out_cap)
 }
 
-extern "win64" fn u32_get_ancestor(hwnd: u64, _flags: u32) -> u64 {
+pub(super) extern "win64" fn u32_get_ancestor(hwnd: u64, _flags: u32) -> u64 {
     hwnd
 }
 
@@ -443,26 +443,26 @@ define_traced_stub!(u32_5b_stub_115, "user32.dll", "UnregisterHotKey", StubRetur
 define_traced_stub!(u32_5b_stub_116, "user32.dll", "UpdateLayeredWindow", StubReturnKind::Zero);
 define_traced_stub!(u32_5b_stub_117, "user32.dll", "WindowFromPoint", StubReturnKind::Zero);
 
-/// resolve_user32_wave5b_symbol - Resolver 118 simbol tambahan `user32.dll` Wave 5B.
+/// resolve_user32_ext_symbol - Resolver 118 simbol tambahan `user32.dll` tambahan.
 ///
 /// # Parameters
 /// - `name`: Nama ekspor `user32.dll`.
 ///
 /// # Returns
-/// `Some(usize)` alamat handler bila simbol termasuk Wave 5B.
+/// `Some(usize)` alamat handler bila simbol termasuk tambahan.
 ///
 /// # Context
 /// Dipanggil sebagai fallback dari `user32_api::resolve_user32_symbol`.
-extern "win64" fn u32_set_process_dpi_awareness_context(value: isize) -> i32 {
+pub(super) extern "win64" fn u32_set_process_dpi_awareness_context(value: isize) -> i32 {
     if (-5..=-1).contains(&value) { 1 } else { 0 }
 }
 
-extern "win64" fn u32_set_process_dpi_awareness_internal(value: u32) -> i32 {
+pub(super) extern "win64" fn u32_set_process_dpi_awareness_internal(value: u32) -> i32 {
     const E_INVALIDARG: i32 = i32::from_ne_bytes(0x8007_0057u32.to_ne_bytes());
     if value <= 2 { 0 } else { E_INVALIDARG }
 }
 
-pub fn resolve_user32_wave5b_symbol(name: &str) -> Option<usize> {
+pub fn resolve_user32_ext_symbol(name: &str) -> Option<usize> {
     let raw = match name {
         "BeginPaint" => (u32_5b_stub_000 as *const ()).addr(),
         "BringWindowToTop" => (u32_5b_stub_001 as *const ()).addr(),
@@ -510,17 +510,17 @@ pub fn resolve_user32_wave5b_symbol(name: &str) -> Option<usize> {
         "FlashWindowEx" => (u32_5b_stub_041 as *const ()).addr(),
         "FrameRect" => (u32_5b_stub_042 as *const ()).addr(),
         "GetAncestor" => (u32_get_ancestor as *const ()).addr(),
-        "GetCapture" => (crate::user32_api::user32_get_capture as *const ()).addr(),
-        "GetClassInfoExW" => (crate::user32_api::user32_get_class_info_ex_w as *const ()).addr(),
+        "GetCapture" => (crate::win32::user32::user32_get_capture as *const ()).addr(),
+        "GetClassInfoExW" => (crate::win32::user32::user32_get_class_info_ex_w as *const ()).addr(),
         "GetClassLongPtrW" => (u32_5b_stub_046 as *const ()).addr(),
         "GetClipboardSequenceNumber" => {
-            (crate::user32_api::user32_get_clipboard_sequence_number as *const ()).addr()
+            (crate::win32::user32::user32_get_clipboard_sequence_number as *const ()).addr()
         }
         "GetCursorInfo" => (u32_5b_stub_048 as *const ()).addr(),
         "GetDlgItem" => (u32_5b_stub_049 as *const ()).addr(),
         "GetDlgItemTextW" => (u32_5b_stub_050 as *const ()).addr(),
         "GetGuiResources" => (u32_5b_stub_051 as *const ()).addr(),
-        "GetIconInfo" => (crate::user32_api::user32_get_icon_info as *const ()).addr(),
+        "GetIconInfo" => (crate::win32::user32::user32_get_icon_info as *const ()).addr(),
         "GetKeyboardLayout" => (u32_get_keyboard_layout as *const ()).addr(),
         "GetKeyboardLayoutList" => (u32_5b_stub_054 as *const ()).addr(),
         "GetKeyboardState" => (u32_get_keyboard_state as *const ()).addr(),
@@ -591,172 +591,3 @@ pub fn resolve_user32_wave5b_symbol(name: &str) -> Option<usize> {
     Some(raw)
 }
 
-#[cfg(test)]
-mod tests {
-    use portable_executable::SymbolLookup;
-    use windows_runtime::symbols::SymbolRegistry;
-    use windows_runtime::input::window_types::RectLayout;
-
-    use super::*;
-
-    #[test]
-    fn user32_wave5b_resolves_all_118_symbols_and_handles_rects_props_messages_and_display_ex() {
-        let mut r1 = RectLayout { left: 0, top: 0, right: 100, bottom: 50 };
-        let r2 = RectLayout { left: 50, top: 25, right: 150, bottom: 75 };
-        assert_eq!(u32_equal_rect(&r1, &r1), 1);
-        assert_eq!(u32_equal_rect(&r1, &r2), 0);
-        assert_eq!(u32_equal_rect(core::ptr::null(), &r1), 0);
-
-        let mut inter = RectLayout::default();
-        assert_eq!(u32_intersect_rect(&mut inter, &r1, &r2), 1);
-        assert_eq!(inter, RectLayout { left: 50, top: 25, right: 100, bottom: 50 });
-
-        let disjoint = RectLayout { left: 200, top: 200, right: 250, bottom: 250 };
-        assert_eq!(u32_intersect_rect(&mut inter, &r1, &disjoint), 0);
-        assert_eq!(u32_is_rect_empty(&inter), 1);
-
-        assert_eq!(u32_inflate_rect(&mut r1, 10, 5), 1);
-        assert_eq!(r1, RectLayout { left: -10, top: -5, right: 110, bottom: 55 });
-        assert_eq!(u32_set_rect_empty(&mut r1), 1);
-        assert_eq!(u32_is_rect_empty(&r1), 1);
-
-        let key: [u16; 5] = [b'T'.into(), b'e'.into(), b's'.into(), b't'.into(), 0];
-        assert_eq!(u32_set_prop_w(0x555, key.as_ptr(), 0xCAFE), 1);
-        assert_eq!(u32_get_prop_w(0x555, key.as_ptr()), 0xCAFE);
-        assert_eq!(u32_remove_prop_w(0x555, key.as_ptr()), 0xCAFE);
-        assert_eq!(u32_get_prop_w(0x555, key.as_ptr()), 0);
-
-        let atom_ptr = core::ptr::with_exposed_provenance::<u16>(0x1234);
-        assert_eq!(u32_set_prop_w(0x555, atom_ptr, 0xBEEF), 1);
-        assert_eq!(u32_get_prop_w(0x555, atom_ptr), 0xBEEF);
-        assert_eq!(u32_remove_prop_w(0x555, atom_ptr), 0xBEEF);
-
-        let m1 = u32_register_window_message_w(key.as_ptr());
-        let m2 = u32_register_window_message_w(key.as_ptr());
-        assert_eq!(m1, m2);
-        assert!((0xC000..=0xFFFF).contains(&m1));
-
-        // SAFETY: Zeroed `DevModeWLayout` valid untuk uji `EnumDisplaySettingsExW`.
-        let mut dm: DevModeWLayout = unsafe { core::mem::zeroed() };
-        assert_eq!(u32_enum_display_settings_ex_w(core::ptr::null(), 0, &mut dm, 0), 1);
-        assert_eq!(u32_enum_display_settings_ex_w(core::ptr::null(), u32::MAX, &mut dm, 0), 1);
-        assert_eq!(u32_enum_display_settings_ex_w(core::ptr::null(), 1, &mut dm, 0), 0);
-
-        let reg = SymbolRegistry::full();
-        let mut resolved = 0usize;
-        for entry in reg.entries() {
-            if entry.library == "user32.dll" {
-                let va = crate::user32_api::resolve_user32_symbol(SymbolLookup::Name(entry.name));
-                assert!(va.is_some(), "missing user32.dll!{}", entry.name);
-                if resolve_user32_wave5b_symbol(entry.name).is_some() {
-                    resolved += 1;
-                }
-            }
-        }
-        assert_eq!(resolved, 118);
-
-        // Important #5: GetKeyboardState/SetKeyboardState & MapVirtualKeyW/ExW real backing.
-        let mut ks = [0u8; 256];
-        ks[0x41] = 0x80;
-        assert_eq!(u32_set_keyboard_state(ks.as_ptr()), 1);
-        let mut out_ks = [0u8; 256];
-        assert_eq!(u32_get_keyboard_state(out_ks.as_mut_ptr()), 1);
-        assert_eq!(out_ks[0x41], 0x80);
-        assert_eq!(u32_map_virtual_key_w(0x41, 2), u32::from(b'A'));
-        assert_eq!(u32_map_virtual_key_ex_w(0x41, 2, 0), u32::from(b'A'));
-    }
-
-    #[test]
-    fn user32_wave_c_dpi_awareness_contracts() {
-        let resolve = |name: &str| {
-            let Some(va) = crate::user32_api::resolve_user32_symbol(SymbolLookup::Name(name)) else {
-                panic!("missing user32.dll!{name}");
-            };
-            core::ptr::with_exposed_provenance::<()>(usize::try_from(va.as_u64()).unwrap_or(0))
-        };
-        // SAFETY: Alamat berasal dari `resolve_user32_symbol` ber-ABI `extern "win64"`.
-        unsafe {
-            let set_ctx: extern "win64" fn(isize) -> i32 =
-                core::mem::transmute(resolve("SetProcessDpiAwarenessContext"));
-            assert_eq!(set_ctx(-4), 1);
-            assert_eq!(set_ctx(-1), 1);
-            assert_eq!(set_ctx(-5), 1);
-            assert_eq!(set_ctx(0), 0);
-            assert_eq!(set_ctx(-6), 0);
-
-            let set_internal: extern "win64" fn(u32) -> i32 =
-                core::mem::transmute(resolve("SetProcessDpiAwarenessInternal"));
-            assert_eq!(set_internal(0), 0);
-            assert_eq!(set_internal(2), 0);
-            assert_eq!(
-                set_internal(3),
-                i32::from_ne_bytes(0x8007_0057u32.to_ne_bytes())
-            );
-        }
-    }
-
-    #[test]
-    fn user32_wave_c_get_class_info_ex_w_returns_registered_class_by_atom_and_name() {
-        let reg_va = crate::user32_api::resolve_user32_symbol(SymbolLookup::Name("RegisterClassExW"))
-            .unwrap_or_else(|| panic!("missing RegisterClassExW"));
-        let get_va = crate::user32_api::resolve_user32_symbol(SymbolLookup::Name("GetClassInfoExW"))
-            .unwrap_or_else(|| panic!("missing GetClassInfoExW"));
-        let name: Vec<u16> = "WaveCClass\0".encode_utf16().collect();
-        let wc = crate::user32_api::WndClassExWLayout {
-            cb_size: 80,
-            style: 0x0003,
-            wnd_proc: 0x1_8427_6CE0,
-            cls_extra: 4,
-            wnd_extra: 8,
-            instance: 0x1_4000_0000,
-            icon: 0,
-            cursor: 0,
-            background: 0,
-            menu_name: core::ptr::null(),
-            class_name: name.as_ptr(),
-            icon_sm: 0,
-        };
-        // SAFETY: Alamat berasal dari `resolve_user32_symbol` ber-ABI `extern "win64"`.
-        unsafe {
-            let reg_fn: extern "win64" fn(*const crate::user32_api::WndClassExWLayout) -> u16 =
-                core::mem::transmute(core::ptr::with_exposed_provenance::<()>(
-                    usize::try_from(reg_va.as_u64()).unwrap_or(0),
-                ));
-            let get_fn: extern "win64" fn(
-                u64,
-                *const u16,
-                *mut crate::user32_api::WndClassExWLayout,
-            ) -> i32 = core::mem::transmute(core::ptr::with_exposed_provenance::<()>(
-                usize::try_from(get_va.as_u64()).unwrap_or(0),
-            ));
-            let atom = reg_fn(&wc);
-            assert_ne!(atom, 0);
-
-            // Lookup by atom.
-            let mut out = crate::user32_api::WndClassExWLayout {
-                cb_size: 80,
-                ..core::mem::zeroed()
-            };
-            let atom_ptr = core::ptr::with_exposed_provenance::<u16>(usize::from(atom));
-            assert_eq!(get_fn(0x1_4000_0000, atom_ptr, &mut out), 1);
-            assert_eq!(out.wnd_proc, 0x1_8427_6CE0);
-            assert_eq!(out.style, 0x0003);
-            assert_eq!(out.cls_extra, 4);
-            assert_eq!(out.wnd_extra, 8);
-            assert_eq!(out.instance, 0x1_4000_0000);
-
-            // Lookup by name (case-insensitive).
-            let name_ci: Vec<u16> = "wavecclass\0".encode_utf16().collect();
-            let mut out2 = crate::user32_api::WndClassExWLayout {
-                cb_size: 80,
-                ..core::mem::zeroed()
-            };
-            assert_eq!(get_fn(0x1_4000_0000, name_ci.as_ptr(), &mut out2), 1);
-            assert_eq!(out2.wnd_proc, 0x1_8427_6CE0);
-
-            // Lookup missing class returns 0.
-            let missing: Vec<u16> = "NoSuchWaveCClass\0".encode_utf16().collect();
-            assert_eq!(get_fn(0x1_4000_0000, missing.as_ptr(), &mut out2), 0);
-        }
-    }
-}

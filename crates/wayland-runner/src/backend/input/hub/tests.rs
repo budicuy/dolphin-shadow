@@ -2,7 +2,7 @@
 //! Unit test `InputHub`, `AtomicKeyBitmap`, dan antrian Raw Input.
 
 use super::*;
-    use crate::user32_api::{RawInputDeviceLayout, RawInputHeaderLayout, RawInputMouseLayout};
+    use crate::win32::user32::{RawInputDeviceLayout, RawInputHeaderLayout, RawInputMouseLayout};
     use windows_runtime::input::window_types::{MOUSE_MOVE_RELATIVE, RIM_TYPEKEYBOARD, RIM_TYPEMOUSE};
 
     #[test]

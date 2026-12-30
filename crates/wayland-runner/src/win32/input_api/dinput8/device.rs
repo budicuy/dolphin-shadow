@@ -13,7 +13,7 @@ use windows_runtime::input::hid_gamepad::{
 };
 
 use crate::backend::input::evdev::global_evdev_hub;
-use crate::user32_api::snapshot_dinput_mouse_keyboard;
+use crate::win32::user32::snapshot_dinput_mouse_keyboard;
 
 pub(super) extern "win64" fn dev_query_interface(
     this: *mut DirectInputDevice8Obj,
