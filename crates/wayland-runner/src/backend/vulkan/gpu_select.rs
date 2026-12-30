@@ -12,8 +12,8 @@ use super::bridge::{
     VK_ERROR_INITIALIZATION_FAILED, VK_INCOMPLETE, VK_SUCCESS, VulkanLibrary, lock_loader,
 };
 
-/// VkPhysicalDevicePropertiesHeader - Layout ABI `VkPhysicalDeviceProperties` Vulkan 1.x (824 byte).
-#[repr(C)]
+/// VkPhysicalDevicePropertiesHeader - Layout ABI `VkPhysicalDeviceProperties` Vulkan 1.x (824 byte, align 8).
+#[repr(C, align(8))]
 #[derive(Clone, Copy)]
 pub struct VkPhysicalDevicePropertiesHeader {
     /// Versi Vulkan API perangkat.
@@ -33,6 +33,7 @@ pub struct VkPhysicalDevicePropertiesHeader {
 }
 
 const _: () = assert!(core::mem::size_of::<VkPhysicalDevicePropertiesHeader>() == 824);
+const _: () = assert!(core::mem::align_of::<VkPhysicalDevicePropertiesHeader>() == 8);
 const _: () = assert!(core::mem::offset_of!(VkPhysicalDevicePropertiesHeader, vendor_id) == 8);
 const _: () = assert!(core::mem::offset_of!(VkPhysicalDevicePropertiesHeader, device_type) == 16);
 const _: () = assert!(core::mem::offset_of!(VkPhysicalDevicePropertiesHeader, device_name) == 20);
@@ -385,5 +386,13 @@ mod tests {
                 assert!(!err.is_empty() && err != "unimplemented");
             }
         }
+    }
+
+    #[test]
+    fn review_fix_vk_physical_device_props_is_8_byte_aligned() {
+        assert_eq!(
+            core::mem::align_of::<super::VkPhysicalDevicePropertiesHeader>(),
+            8
+        );
     }
 }

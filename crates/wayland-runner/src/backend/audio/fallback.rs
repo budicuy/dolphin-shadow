@@ -17,7 +17,9 @@ const PA_SAMPLE_FLOAT32LE: c_int = 5;
 const SND_PCM_STREAM_PLAYBACK: c_int = 0;
 const SND_PCM_FORMAT_FLOAT_LE: c_int = 14;
 const SND_PCM_ACCESS_RW_INTERLEAVED: c_int = 3;
+const ALSA_EAGAIN: isize = -11;
 const ALSA_EPIPE: isize = -32;
+const ALSA_ESTRPIPE: isize = -86;
 
 /// PaSampleSpec - Layout ABI `pa_sample_spec` PulseAudio (12 byte fixed-width).
 #[repr(C)]
@@ -53,6 +55,7 @@ type FnSndPcmSetParams =
     unsafe extern "C" fn(*mut c_void, c_int, c_int, c_uint, c_uint, c_int, c_uint) -> c_int;
 type FnSndPcmWritei = unsafe extern "C" fn(*mut c_void, *const c_void, usize) -> isize;
 type FnSndPcmPrepare = unsafe extern "C" fn(*mut c_void) -> c_int;
+type FnSndPcmResume = unsafe extern "C" fn(*mut c_void) -> c_int;
 type FnSndPcmClose = unsafe extern "C" fn(*mut c_void) -> c_int;
 
 /// FallbackAudioLive - Handle thread worker aktif untuk PulseAudio Simple atau ALSA PCM.
@@ -149,7 +152,7 @@ pub fn try_open_pulse(
                     thread::sleep(Duration::from_millis(10));
                     continue;
                 }
-                let popped = ring.pop(&mut buf);
+                let popped = ring.pop_aligned(&mut buf, ch_usize);
                 if popped == 0 {
                     thread::sleep(Duration::from_millis(10));
                     continue;
@@ -229,6 +232,11 @@ pub fn try_open_alsa(
             ),
         )
     };
+    // SAFETY: `snd_pcm_resume` bersifat opsional; signature cocok dengan ABI `libasound.so.2`.
+    let pcm_resume: Option<FnSndPcmResume> = lib
+        .symbol("snd_pcm_resume")
+        .ok()
+        .map(|sym| unsafe { core::mem::transmute::<*mut c_void, FnSndPcmResume>(sym.as_ptr()) });
 
     let mut pcm: *mut c_void = core::ptr::null_mut();
     // SAFETY: `"default"` static null-terminated dan `pcm` writable pada stack.
@@ -282,18 +290,28 @@ pub fn try_open_alsa(
                     thread::sleep(Duration::from_millis(10));
                     continue;
                 }
-                let popped = ring.pop(&mut buf);
+                let popped = ring.pop_aligned(&mut buf, ch_usize);
                 let frames = popped / ch_usize;
                 if frames == 0 {
                     thread::sleep(Duration::from_millis(10));
                     continue;
                 }
-                // SAFETY: `raw.0` dimiliki eksklusif thread ini; `buf` memuat `frames * ch_usize` sampel `f32`.
-                let written = unsafe { pcm_writei(raw.0, buf.as_ptr().cast::<c_void>(), frames) };
-                if written == ALSA_EPIPE {
+                if !write_alsa_frames_with(
+                    &stop_worker,
+                    &buf,
+                    ch_usize,
+                    frames,
+                    // SAFETY: `raw.0` dimiliki eksklusif thread ini; pointer `buf` valid `rem * ch_usize` sampel.
+                    |ptr, rem| unsafe { pcm_writei(raw.0, ptr, rem) },
                     // SAFETY: Pulihkan underrun buffer ALSA.
-                    let _ = unsafe { pcm_prepare(raw.0) };
-                } else if written < 0 {
+                    || unsafe { pcm_prepare(raw.0) },
+                    || match pcm_resume {
+                        // SAFETY: `raw.0` valid dan dimiliki eksklusif worker thread ini.
+                        Some(resume) => unsafe { resume(raw.0) },
+                        None => -1,
+                    },
+                    || thread::sleep(Duration::from_millis(2)),
+                ) {
                     break;
                 }
             }
@@ -318,10 +336,57 @@ pub fn try_open_alsa(
     })
 }
 
+/// write_alsa_frames_with - Menulis seluruh frame ALSA menangani short write, `-EAGAIN`, `-EPIPE`, dan `-ESTRPIPE`.
+fn write_alsa_frames_with<W, P, R, S>(
+    stop: &AtomicBool,
+    buf: &[f32],
+    ch: usize,
+    frames: usize,
+    mut write_fn: W,
+    mut prepare_fn: P,
+    mut resume_fn: R,
+    mut sleep_fn: S,
+) -> bool
+where
+    W: FnMut(*const c_void, usize) -> isize,
+    P: FnMut() -> c_int,
+    R: FnMut() -> c_int,
+    S: FnMut(),
+{
+    let mut offset_frames = 0usize;
+    while offset_frames < frames && !stop.load(Ordering::Acquire) {
+        let remaining = frames - offset_frames;
+        let sample_off = offset_frames.saturating_mul(ch);
+        let Some(slice) = buf.get(sample_off..) else {
+            return false;
+        };
+        let written = write_fn(slice.as_ptr().cast::<c_void>(), remaining);
+        if written > 0 {
+            let adv = usize::try_from(written).unwrap_or(remaining).min(remaining);
+            offset_frames = offset_frames.saturating_add(adv);
+        } else if written == 0 || written == ALSA_EAGAIN {
+            sleep_fn();
+        } else if written == ALSA_EPIPE {
+            if prepare_fn() < 0 {
+                return false;
+            }
+        } else if written == ALSA_ESTRPIPE {
+            if resume_fn() < 0 && prepare_fn() < 0 {
+                return false;
+            }
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicBool;
     use std::time::Instant;
 
+    use super::{ALSA_EPIPE, write_alsa_frames_with};
     use crate::backend::audio::pipewire::{
         AudioBackendMode, AudioBackendPreference, PipeWireSink,
     };
@@ -390,5 +455,73 @@ mod tests {
                 "fallback {pref:?} took too long to open/drop"
             );
         }
+    }
+
+    #[test]
+    fn review_fix_alsa_write_loop_retries_partial_eagain_epipe_and_estrpipe() {
+        let stop = AtomicBool::new(false);
+        let buf = [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
+        let mut step = 0usize;
+        let mut prepares = 0usize;
+        let mut resumes = 0usize;
+        let mut sleeps = 0usize;
+
+        let ok = write_alsa_frames_with(
+            &stop,
+            &buf,
+            2,
+            4,
+            |ptr, remaining| {
+                step += 1;
+                match step {
+                    1 => {
+                        assert_eq!(remaining, 4);
+                        2 // short write: 2 of 4 frames written
+                    }
+                    2 => {
+                        assert_eq!(remaining, 2);
+                        // SAFETY: `ptr` berasal dari `buf` di offset 2 frame (4 sampel).
+                        let first = unsafe { ptr.cast::<f32>().read() };
+                        assert_eq!(first, 5.0);
+                        -11 // -EAGAIN
+                    }
+                    3 => ALSA_EPIPE, // -32
+                    4 => -86,        // -ESTRPIPE
+                    5 => {
+                        assert_eq!(remaining, 2);
+                        2
+                    }
+                    _ => -19, // -ENODEV
+                }
+            },
+            || {
+                prepares += 1;
+                0
+            },
+            || {
+                resumes += 1;
+                -11 // resume returns error -> fallback to prepare
+            },
+            || {
+                sleeps += 1;
+            },
+        );
+        assert!(ok);
+        assert_eq!(step, 5);
+        assert_eq!(resumes, 1);
+        assert_eq!(prepares, 2);
+        assert_eq!(sleeps, 1);
+
+        let fatal = write_alsa_frames_with(
+            &stop,
+            &buf,
+            2,
+            4,
+            |_, _| -19,
+            || 0,
+            || 0,
+            || {},
+        );
+        assert!(!fatal);
     }
 }

@@ -335,6 +335,18 @@ impl SpscAudioRing {
         count
     }
 
+    /// pop_aligned - Membaca sampel dalam kelipatan tepat `channels` agar batas frame tidak pernah terpotong.
+    pub fn pop_aligned(&self, out: &mut [f32], channels: usize) -> usize {
+        let ch = channels.max(1);
+        let avail = self.available();
+        let max_samples = out.len().min(avail);
+        let aligned = max_samples - (max_samples % ch);
+        if aligned == 0 {
+            return 0;
+        }
+        self.pop(&mut out[..aligned])
+    }
+
     /// pop - Membaca sampel ke `out` dan mengisi sisa ruang dengan nol jika ring kosong.
     pub fn pop(&self, out: &mut [f32]) -> usize {
         let cap_u64 = u64::try_from(self.capacity).unwrap_or(2);
@@ -493,10 +505,12 @@ impl PipeWireSink {
     ) -> Self {
         let rate = sample_rate.max(8_000);
         let ch = channels.clamp(1, 8);
-        let ring_cap = usize::try_from(rate / 2)
+        let ch_usize = usize::try_from(ch).unwrap_or(2).max(1);
+        let frames_cap = usize::try_from(rate / 2)
             .unwrap_or(24_000)
-            .saturating_mul(usize::try_from(ch).unwrap_or(2))
-            .max(8192);
+            .max(8192usize.div_ceil(ch_usize));
+        // Tambah 1 slot sentinel agar kapasitas usable (`ring_cap - 1`) selalu kelipatan tepat `ch`.
+        let ring_cap = frames_cap.saturating_mul(ch_usize).saturating_add(1);
         let ring = Arc::new(SpscAudioRing::new(ring_cap));
         let running = Arc::new(AtomicBool::new(false));
 
@@ -706,7 +720,8 @@ impl PipeWireSink {
     pub fn write_frames(&self, frames_interleaved: &[f32]) -> usize {
         self.drain_silent_if_needed();
         let ch = usize::try_from(self.channels).unwrap_or(2).max(1);
-        let written_samples = self.ring.push(frames_interleaved);
+        let aligned_len = frames_interleaved.len() - (frames_interleaved.len() % ch);
+        let written_samples = self.ring.push(&frames_interleaved[..aligned_len]);
         written_samples / ch
     }
 
@@ -777,5 +792,23 @@ mod tests {
         assert_eq!(sink.write_frames(&samples), 2048);
         let _pad = sink.padding_frames();
         sink.stop();
+    }
+
+    #[test]
+    fn review_fix_audio_ring_preserves_frame_alignment_when_full() {
+        let ch = 2usize;
+        let sink = PipeWireSink::open_with_preference(48_000, 2, AudioBackendPreference::Silent);
+        // Kapasitas usable (`ring.capacity - 1`) wajib kelipatan tepat jumlah channel.
+        assert_eq!((sink.ring.capacity - 1) % ch, 0);
+
+        let frames_cap = usize::try_from(sink.buffer_capacity_frames()).unwrap_or(0);
+        let oversize = vec![0.25f32; (frames_cap + 16) * ch];
+        let written_frames = sink.write_frames(&oversize);
+        assert_eq!(written_frames, frames_cap);
+
+        let mut out = vec![0.0f32; (frames_cap + 16) * ch];
+        let popped = sink.ring.pop(&mut out);
+        assert_eq!(popped % ch, 0);
+        assert_eq!(popped, frames_cap * ch);
     }
 }
