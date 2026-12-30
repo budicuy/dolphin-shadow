@@ -633,7 +633,7 @@ pub fn resolve_kernel32_wave5a_symbol(name: &str) -> Option<VirtualAddress> {
         }
         "UpdateProcThreadAttribute" => (k32_update_proc_thread_attribute as *const ()).addr(),
         "WaitForThreadpoolWorkCallbacks" => (k32_wait_for_threadpool_work_callbacks as *const ()).addr(),
-        "WaitNamedPipeW" => (crate::cef_os_wave5b::k32_wait_named_pipe_w as *const ()).addr(),
+        "WaitNamedPipeW" => (crate::ipc::named_pipe::k32_wait_named_pipe_w as *const ()).addr(),
         "lstrlenA" => (k32_lstrlen_a as *const ()).addr(),
         _ => return None,
     };

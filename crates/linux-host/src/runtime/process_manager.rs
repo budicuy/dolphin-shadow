@@ -297,7 +297,7 @@ pub struct ProcessSpawnRequest<'a> {
     /// File descriptor `/dev/ntsync` induk untuk diwariskan ke seluruh pohon proses.
     pub ntsync_device_fd: Option<FileDescriptor>,
     /// Daftar handle eksplisit untuk diwariskan pada nomor `HANDLE` Win64 yang sama.
-    pub inherited_handles: &'a [crate::ipc_handle_passing::InheritedHandleSpec],
+    pub inherited_handles: &'a [crate::ipc::handle_passing::InheritedHandleSpec],
 }
 
 /// SpawnedProcessInfo - Informasi hasil peluncuran proses anak OS.

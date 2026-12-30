@@ -102,7 +102,7 @@ pub struct RunnerOptions<'a> {
     /// File descriptor `/dev/ntsync` yang diwariskan dari proses induk (`WIN64_NTSYNC_DEVICE_FD`).
     pub inherited_ntsync_fd: Option<FileDescriptor>,
     /// Daftar handle yang diwariskan lintas `exec` (`WIN64_INHERITED_HANDLES`).
-    pub inherited_handles: &'a [crate::ipc_handle_passing::InheritedHandleSpec],
+    pub inherited_handles: &'a [crate::ipc::handle_passing::InheritedHandleSpec],
 }
 
 impl Default for RunnerOptions<'_> {
@@ -314,8 +314,8 @@ pub fn load_and_run_executable_with_options(
         crate::kernel32_wave3a::set_initial_current_dir(cwd_trimmed);
     }
     if let Some(ipc_root) = options.ipc_root_dir {
-        crate::ipc_namespace::set_active_ipc_root(ipc_root);
-        let _ = crate::ipc_namespace::ensure_ipc_subdirs(ipc_root);
+        crate::ipc::namespace::set_active_ipc_root(ipc_root);
+        let _ = crate::ipc::namespace::ensure_ipc_subdirs(ipc_root);
     }
     if let Some(raw_cmdline) = options.guest_command_line {
         crate::kernel32_wave3a::set_initial_command_line_raw(raw_cmdline);
@@ -678,7 +678,7 @@ pub fn load_and_run_executable_with_options(
     let _runtime_guard = ActiveRuntimeGuard::install(&runtime_lock);
 
     for spec in options.inherited_handles {
-        use crate::ipc_handle_passing::InheritedHandleKind;
+        use crate::ipc::handle_passing::InheritedHandleKind;
         use windows_runtime::core::handle_table::HandleEntry;
         use windows_runtime::core::nt_types::{FileDescriptorRaw, FileMappingId, Handle};
         use windows_runtime::sync::ntsync::NtSyncObjectId;
@@ -687,7 +687,7 @@ pub fn load_and_run_executable_with_options(
                 Some(HandleEntry::File(FileDescriptorRaw(spec.fd.as_raw())))
             }
             InheritedHandleKind::FileMapping => {
-                let flag = crate::ipc_handle_passing::SHM_READONLY_META_FLAG;
+                let flag = crate::ipc::handle_passing::SHM_READONLY_META_FLAG;
                 let writable = (spec.meta & flag) == 0;
                 let sz = usize::try_from(spec.meta & !flag).unwrap_or(0);
                 let mid = crate::kernel32_wave3a::register_inherited_file_mapping(
@@ -697,7 +697,7 @@ pub fn load_and_run_executable_with_options(
             }
             InheritedHandleKind::NamedPipe => {
                 let dev_fd = runtime_lock.lock().ntsync.device_fd().as_raw();
-                crate::cef_os_wave5b::register_inherited_named_pipe(
+                crate::ipc::named_pipe::register_inherited_named_pipe(
                     spec.fd,
                     spec.meta != 0,
                     dev_fd,
@@ -725,7 +725,7 @@ pub fn load_and_run_executable_with_options(
                         crate::kernel32_wave3a::release_file_mapping(mid.0);
                     }
                     HandleEntry::NamedPipe(pid) => {
-                        crate::cef_os_wave5b::release_named_pipe(pid);
+                        crate::ipc::named_pipe::release_named_pipe(pid);
                     }
                     _ => {
                         let _ = crate::platform::syscall::sys_close(spec.fd);

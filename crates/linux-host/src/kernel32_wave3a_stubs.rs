@@ -585,7 +585,7 @@ extern "win64" fn k32_cancel_io(h_file: u64) -> i32 {
         crate::win64_api::trace_named_call("kernel32.dll", "CancelIo", 1);
         return 1;
     }
-    if crate::cef_os_wave5b::cancel_named_pipe_io(h_file, core::ptr::null()).is_some() {
+    if crate::ipc::named_pipe::cancel_named_pipe_io(h_file, core::ptr::null()).is_some() {
         crate::win64_api::set_current_last_error(0);
         crate::win64_api::trace_named_call("kernel32.dll", "CancelIo", 1);
         return 1;
@@ -776,7 +776,7 @@ pub fn resolve_kernel32_wave3a_stub(name: &str) -> Option<VirtualAddress> {
         "OpenFileById" => (stub_open_file_by_id as *const ()).addr(),
         "OpenFileMappingW" => (crate::kernel32_wave3a::k32_open_file_mapping_w as *const ()).addr(),
         "OpenThread" => (crate::win64_api::win64_open_thread as *const ()).addr(),
-        "PeekNamedPipe" => (crate::cef_os_wave5b::k32_peek_named_pipe as *const ()).addr(),
+        "PeekNamedPipe" => (crate::ipc::named_pipe::k32_peek_named_pipe as *const ()).addr(),
         "QueryDosDeviceW" => (stub_query_dos_device_w as *const ()).addr(),
         "QueueUserAPC" => (stub_queue_user_a_p_c as *const ()).addr(),
         "ReadConsoleA" => (stub_read_console_a as *const ()).addr(),

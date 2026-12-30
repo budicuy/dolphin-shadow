@@ -6,12 +6,12 @@ use std::os::unix::process::CommandExt;
 use std::process::Command;
 
 use linux_host::FileDescriptor;
-use linux_host::ipc_handle_passing::{
+use linux_host::ipc::handle_passing::{
     InheritedHandleKind, InheritedHandleSpec, IpcDupOpcode, IpcDupRequest, IpcDupResponse,
     format_proc_socket_filename, parse_inherited_handles, plan_pre_exec_fd_remap,
     serialize_inherited_handles,
 };
-use linux_host::ipc_namespace::{
+use linux_host::ipc::namespace::{
     bind_unix_socket_in_dir, connect_unix_socket_in_dir, ensure_ipc_subdirs, format_pipe_filename,
     format_shm_filename, set_active_ipc_root,
 };

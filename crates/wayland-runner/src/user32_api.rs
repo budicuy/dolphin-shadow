@@ -4332,7 +4332,7 @@ impl SharedClipboardCache {
 static CLIPBOARD_STATE: Mutex<SharedClipboardCache> = Mutex::new(SharedClipboardCache::new());
 
 fn clipboard_file_path() -> Option<std::path::PathBuf> {
-    let root = linux_host::ipc_namespace::active_ipc_root();
+    let root = linux_host::ipc::namespace::active_ipc_root();
     if root.is_empty() {
         return None;
     }
@@ -7046,8 +7046,8 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&tmp_ipc);
         assert!(std::fs::create_dir_all(&tmp_ipc).is_ok());
-        let prev_ipc = linux_host::ipc_namespace::active_ipc_root();
-        linux_host::ipc_namespace::set_active_ipc_root(tmp_ipc.to_string_lossy().as_bytes());
+        let prev_ipc = linux_host::ipc::namespace::active_ipc_root();
+        linux_host::ipc::namespace::set_active_ipc_root(tmp_ipc.to_string_lossy().as_bytes());
 
         assert_eq!(open_cb(0), 1, "OpenClipboard must succeed");
         assert_eq!(empty_cb(), 1);
@@ -7093,7 +7093,7 @@ mod tests {
         assert_eq!(close_cb(), 1);
         assert_eq!(is_avail(13), 0);
 
-        linux_host::ipc_namespace::set_active_ipc_root(&prev_ipc);
+        linux_host::ipc::namespace::set_active_ipc_root(&prev_ipc);
         let _ = std::fs::remove_dir_all(&tmp_ipc);
     }
 

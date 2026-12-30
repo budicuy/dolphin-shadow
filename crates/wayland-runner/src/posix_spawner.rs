@@ -132,7 +132,7 @@ impl Drop for DupFdGuard {
 
 struct PreparedInheritedFds {
     ntsync_fd: i32,
-    remapped: smallvec::SmallVec<[linux_host::ipc_handle_passing::InheritedHandleSpec; 16]>,
+    remapped: smallvec::SmallVec<[linux_host::ipc::handle_passing::InheritedHandleSpec; 16]>,
     parent_dups: Vec<linux_host::FileDescriptor>,
 }
 
@@ -153,10 +153,10 @@ struct PreparedInheritedFds {
 /// seluruh fd sementara yang terlanjur dibuat otomatis ditutup lewat `DupFdGuard`.
 fn prepare_inherited_fd_dups(
     ntsync_fd: linux_host::FileDescriptor,
-    specs: &[linux_host::ipc_handle_passing::InheritedHandleSpec],
+    specs: &[linux_host::ipc::handle_passing::InheritedHandleSpec],
 ) -> Result<PreparedInheritedFds, HostError> {
     use linux_host::FileDescriptor;
-    use linux_host::ipc_handle_passing::InheritedHandleSpec;
+    use linux_host::ipc::handle_passing::InheritedHandleSpec;
     use linux_host::platform::syscall::{F_DUPFD_CLOEXEC, sys_fcntl};
 
     let mut dup_guard = DupFdGuard(Vec::with_capacity(specs.len() + 1));
@@ -222,7 +222,7 @@ impl ProcessSpawner for PosixProcessSpawner {
                 if !remapped.is_empty() {
                     cmd.env(
                         "WIN64_INHERITED_HANDLES",
-                        linux_host::ipc_handle_passing::serialize_inherited_handles(&remapped),
+                        linux_host::ipc::handle_passing::serialize_inherited_handles(&remapped),
                     );
                 }
                 let mut clear_cloexec_fds: Vec<i32> = Vec::with_capacity(remapped.len() + 1);
@@ -688,7 +688,7 @@ mod tests {
     #[test]
     fn posix_process_spawner_prepares_non_colliding_dup_fds() {
         use linux_host::FileDescriptor;
-        use linux_host::ipc_handle_passing::{InheritedHandleKind, InheritedHandleSpec};
+        use linux_host::ipc::handle_passing::{InheritedHandleKind, InheritedHandleSpec};
         use linux_host::platform::syscall::{
             EFD_CLOEXEC, EFD_NONBLOCK, F_GETFD, FD_CLOEXEC, sys_eventfd2, sys_fcntl,
         };

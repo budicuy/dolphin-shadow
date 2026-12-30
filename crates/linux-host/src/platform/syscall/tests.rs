@@ -142,10 +142,10 @@ fn syscall_fcntl_sendmsg_recvmsg_scm_rights_and_peercred_round_trip() {
     let Ok(cli_fd) = sys_socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0) else {
         panic!("client socket failed");
     };
-    let _ = crate::ipc_namespace::unlink_in_dir(&dir_nul, sock_file);
-    assert_eq!(crate::ipc_namespace::bind_unix_socket_in_dir(&dir_nul, sock_file, srv_fd), Ok(()));
+    let _ = crate::ipc::namespace::unlink_in_dir(&dir_nul, sock_file);
+    assert_eq!(crate::ipc::namespace::bind_unix_socket_in_dir(&dir_nul, sock_file, srv_fd), Ok(()));
     assert_eq!(sys_listen(srv_fd, 2), Ok(()));
-    assert_eq!(crate::ipc_namespace::connect_unix_socket_in_dir(&dir_nul, sock_file, cli_fd), Ok(()));
+    assert_eq!(crate::ipc::namespace::connect_unix_socket_in_dir(&dir_nul, sock_file, cli_fd), Ok(()));
     // SAFETY: Argumen null valid untuk `accept4`.
     let Ok(acc_fd) = (unsafe {
         sys_accept4(srv_fd, core::ptr::null_mut(), core::ptr::null_mut(), SOCK_CLOEXEC)
@@ -243,6 +243,6 @@ fn syscall_fcntl_sendmsg_recvmsg_scm_rights_and_peercred_round_trip() {
     let _ = sys_close(acc_fd);
     let _ = sys_close(cli_fd);
     let _ = sys_close(srv_fd);
-    let _ = crate::ipc_namespace::unlink_in_dir(&dir_nul, sock_file);
+    let _ = crate::ipc::namespace::unlink_in_dir(&dir_nul, sock_file);
     let _ = sys_unlinkat(FileDescriptor::AT_FDCWD, &dir_nul, AT_REMOVEDIR);
 }

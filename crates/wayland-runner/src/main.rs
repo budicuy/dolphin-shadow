@@ -467,11 +467,11 @@ fn run_cli() -> Result<i32, String> {
             {
                 *guard = Some(ipc_root.clone());
             }
-            linux_host::ipc_namespace::set_exit_cleanup_hook(cleanup_ipc_temp_dir_on_exit);
+            linux_host::ipc::namespace::set_exit_cleanup_hook(cleanup_ipc_temp_dir_on_exit);
             let _ipc_cleanup_guard = IpcTempDirGuard {
                 path: should_cleanup_ipc.then(|| ipc_root.clone()),
             };
-            let _ = linux_host::ipc_namespace::ensure_ipc_subdirs(ipc_root.as_bytes());
+            let _ = linux_host::ipc::namespace::ensure_ipc_subdirs(ipc_root.as_bytes());
             let _peer_server_guard =
                 match ipc_peer_server::PeerServerGuard::start(&ipc_root, std::process::id()) {
                     Ok(g) => Some(g),
@@ -567,7 +567,7 @@ fn run_cli() -> Result<i32, String> {
                 .map(FileDescriptor::from_raw);
             let inherited_handles = std::env::var("WIN64_INHERITED_HANDLES")
                 .ok()
-                .map(|s| linux_host::ipc_handle_passing::parse_inherited_handles(&s))
+                .map(|s| linux_host::ipc::handle_passing::parse_inherited_handles(&s))
                 .unwrap_or_default();
             let options = RunnerOptions {
                 trace_filter,

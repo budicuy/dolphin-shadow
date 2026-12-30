@@ -394,7 +394,7 @@ extern "win64" fn win64_write_file(
         } else {
             bytes_written
         };
-        let ok = crate::cef_os_wave5b::write_named_pipe(
+        let ok = crate::ipc::named_pipe::write_named_pipe(
             id,
             buffer,
             bytes_to_write,
@@ -593,7 +593,7 @@ extern "win64" fn win64_exit_process(exit_code: u32) -> ! {
     }
     let _ = with_current_thread(run_current_thread_fls_destructors);
     crate::runtime::job_object::terminate_kill_on_close_jobs_on_exit();
-    crate::ipc_namespace::run_exit_cleanup_hook();
+    crate::ipc::namespace::run_exit_cleanup_hook();
     sys_exit_group(i32::from_ne_bytes(exit_code.to_ne_bytes()));
 }
 
@@ -1382,7 +1382,7 @@ pub(crate) fn resolve_waitable_ntsync(state: &RuntimeState, handle: Handle) -> O
         }
         HandleEntry::ChildProcess(proc_id) => state.process_manager.ntsync_event_for(proc_id),
         HandleEntry::NamedPipe(pipe_id) => {
-            crate::cef_os_wave5b::waitable_event_for_named_pipe(pipe_id)
+            crate::ipc::named_pipe::waitable_event_for_named_pipe(pipe_id)
         }
         HandleEntry::ConsoleStream(_)
         | HandleEntry::File(_)
@@ -1556,7 +1556,7 @@ pub(crate) extern "win64" fn win64_close_handle(handle: u64) -> i32 {
     }
     if let Some(pipe_id) = close_out.pipe_ref {
         // Lepas pipe & tunggu worker `async_accept_worker` di luar `FutexLock` runtime agar bebas deadlock.
-        crate::cef_os_wave5b::release_named_pipe(pipe_id);
+        crate::ipc::named_pipe::release_named_pipe(pipe_id);
     }
     if let Some(cb) = close_out.thread_ref {
         // Lepas referensi handle di luar `FutexLock` agar tidak deadlock bila ini referensi terakhir.
@@ -2187,7 +2187,7 @@ fn create_file_common(
         return hid_handle;
     }
     let inheritable = security_attributes_inheritable(security_attrs.cast_const());
-    if let Some(pipe_handle) = crate::cef_os_wave5b::open_named_pipe_client_with_inherit(
+    if let Some(pipe_handle) = crate::ipc::named_pipe::open_named_pipe_client_with_inherit(
         path,
         (flags & FILE_FLAG_OVERLAPPED) != 0,
         inheritable,
@@ -2346,7 +2346,7 @@ extern "win64" fn win64_read_file(
         } else {
             bytes_read
         };
-        let ok = crate::cef_os_wave5b::read_named_pipe(
+        let ok = crate::ipc::named_pipe::read_named_pipe(
             handle,
             id,
             buffer,
@@ -3167,9 +3167,9 @@ extern "win64" fn win64_duplicate_handle(
             })
             .flatten();
             if let Some(pipe_id) = is_pipe {
-                crate::cef_os_wave5b::named_pipe_export_info(pipe_id).and_then(|(dup_fd, is_msg)| {
-                    let h = crate::ipc_handle_passing::import_handle_fd(
-                        crate::ipc_handle_passing::InheritedHandleKind::NamedPipe,
+                crate::ipc::named_pipe::named_pipe_export_info(pipe_id).and_then(|(dup_fd, is_msg)| {
+                    let h = crate::ipc::handle_passing::import_handle_fd(
+                        crate::ipc::handle_passing::InheritedHandleKind::NamedPipe,
                         dup_fd,
                         u64::from(is_msg),
                         inheritable,
@@ -3206,7 +3206,7 @@ extern "win64" fn win64_duplicate_handle(
                         crate::runtime::job_object::release_job_object(job_id);
                     }
                     if let Some(pipe_id) = close_out.pipe_ref {
-                        crate::cef_os_wave5b::release_named_pipe(pipe_id);
+                        crate::ipc::named_pipe::release_named_pipe(pipe_id);
                     }
                     if let Some(cb) = close_out.thread_ref {
                         // SAFETY: Lepas referensi `DUPLICATE_CLOSE_SOURCE` di luar `FutexLock`.
@@ -3217,17 +3217,17 @@ extern "win64" fn win64_duplicate_handle(
             }
         }
         (None, Some(dst_pid)) => {
-            let exported = crate::ipc_handle_passing::export_handle_fd(source_handle);
+            let exported = crate::ipc::handle_passing::export_handle_fd(source_handle);
             exported.and_then(|(kind, dup_fd, mut meta)| {
-                if kind == crate::ipc_handle_passing::InheritedHandleKind::FileMapping
+                if kind == crate::ipc::handle_passing::InheritedHandleKind::FileMapping
                     && let Some(writable) = local_fm_writable
                 {
-                    meta &= !crate::ipc_handle_passing::SHM_READONLY_META_FLAG;
+                    meta &= !crate::ipc::handle_passing::SHM_READONLY_META_FLAG;
                     if !writable {
-                        meta |= crate::ipc_handle_passing::SHM_READONLY_META_FLAG;
+                        meta |= crate::ipc::handle_passing::SHM_READONLY_META_FLAG;
                     }
                 }
-                let res = match crate::ipc_handle_passing::push_handle_to_remote(
+                let res = match crate::ipc::handle_passing::push_handle_to_remote(
                     dst_pid,
                     kind,
                     dup_fd,
@@ -3251,13 +3251,13 @@ extern "win64" fn win64_duplicate_handle(
             })
         }
         (Some(src_pid), None) => {
-            match crate::ipc_handle_passing::pull_handle_from_remote(
+            match crate::ipc::handle_passing::pull_handle_from_remote(
                 src_pid,
                 source_handle,
                 close_source,
             ) {
                 Ok((kind, fd, meta)) => {
-                    crate::ipc_handle_passing::import_handle_fd(kind, fd, meta, inheritable)
+                    crate::ipc::handle_passing::import_handle_fd(kind, fd, meta, inheritable)
                 }
                 Err(err) => {
                     if is_peer_gone(err) {
@@ -3269,13 +3269,13 @@ extern "win64" fn win64_duplicate_handle(
             }
         }
         (Some(src_pid), Some(dst_pid)) => {
-            match crate::ipc_handle_passing::pull_handle_from_remote(
+            match crate::ipc::handle_passing::pull_handle_from_remote(
                 src_pid,
                 source_handle,
                 close_source,
             ) {
                 Ok((kind, fd, meta)) => {
-                    let res = match crate::ipc_handle_passing::push_handle_to_remote(
+                    let res = match crate::ipc::handle_passing::push_handle_to_remote(
                         dst_pid,
                         kind,
                         fd,
@@ -4433,7 +4433,7 @@ extern "win64" fn raise_exception_impl(
         unsafe { (*ctx_ptr).dump_call_ring_to_stderr() };
     }
     crate::runtime::job_object::terminate_kill_on_close_jobs_on_exit();
-    crate::ipc_namespace::run_exit_cleanup_hook();
+    crate::ipc::namespace::run_exit_cleanup_hook();
     sys_exit_group(1);
 }
 
@@ -6401,10 +6401,10 @@ pub(crate) mod tests {
         );
 
         // Export/import round-trip preserves readonly flag.
-        let Some((kind, dup_fd, meta)) = crate::ipc_handle_passing::export_handle_fd(h_ro) else {
+        let Some((kind, dup_fd, meta)) = crate::ipc::handle_passing::export_handle_fd(h_ro) else {
             panic!("export_handle_fd failed for RO FileMapping");
         };
-        let Some(h_imp) = crate::ipc_handle_passing::import_handle_fd(kind, dup_fd, meta, false)
+        let Some(h_imp) = crate::ipc::handle_passing::import_handle_fd(kind, dup_fd, meta, false)
         else {
             panic!("import_handle_fd failed for RO FileMapping");
         };

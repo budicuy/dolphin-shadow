@@ -699,7 +699,7 @@ extern "win64" fn k32_terminate_process(process: u64, exit_code: u32) -> i32 {
             );
         }
         crate::runtime::job_object::terminate_kill_on_close_jobs_on_exit();
-        crate::ipc_namespace::run_exit_cleanup_hook();
+        crate::ipc::namespace::run_exit_cleanup_hook();
         sys_exit_group(i32::from_ne_bytes(exit_code.to_ne_bytes()));
     }
     if crate::win64_api::is_loader_trace_enabled() {
@@ -1633,7 +1633,7 @@ extern "win64" fn k32_create_directory_a(path: *const u8, _sec: u64) -> i32 {
 const ERROR_ALREADY_EXISTS: u32 = 183;
 
 fn resolve_shm_dir_nul() -> SmallVec<[u8; 256]> {
-    let mut root = crate::ipc_namespace::active_ipc_root();
+    let mut root = crate::ipc::namespace::active_ipc_root();
     if root.is_empty() {
         root.extend_from_slice(b"/tmp/win64-ipc-");
         let mut digits = [0u8; 12];
@@ -1655,7 +1655,7 @@ fn resolve_shm_dir_nul() -> SmallVec<[u8; 256]> {
             root.push(digits[pos]);
         }
     }
-    let _ = crate::ipc_namespace::ensure_ipc_subdirs(&root);
+    let _ = crate::ipc::namespace::ensure_ipc_subdirs(&root);
     root.extend_from_slice(b"/shm\0");
     root
 }
@@ -1696,7 +1696,7 @@ fn create_file_mapping_inner(
                     set_current_last_error(ERROR_FILE_NOT_FOUND);
                     return 0;
                 };
-                let shm_file = crate::ipc_namespace::format_shm_filename(name);
+                let shm_file = crate::ipc::namespace::format_shm_filename(name);
                 let open_res = sys_openat(
                     dir_fd,
                     &shm_file,
@@ -1900,7 +1900,7 @@ fn open_file_mapping_inner(desired_access: u32, name_utf8: Option<&str>, inherit
         set_current_last_error(ERROR_FILE_NOT_FOUND);
         return 0;
     };
-    let shm_file = crate::ipc_namespace::format_shm_filename(name);
+    let shm_file = crate::ipc::namespace::format_shm_filename(name);
     let needs_write =
         (desired_access & (FILE_MAP_COPY | FILE_MAP_WRITE)) != 0 || desired_access == FILE_MAP_ALL_ACCESS;
     let open_flags = if needs_write {
@@ -2139,8 +2139,8 @@ extern "win64" fn k32_create_pipe(
 fn export_entry_as_inherited_spec(
     win32_handle: u64,
     entry: windows_runtime::core::handle_table::HandleEntry,
-) -> Option<crate::ipc_handle_passing::InheritedHandleSpec> {
-    use crate::ipc_handle_passing::{InheritedHandleKind, InheritedHandleSpec};
+) -> Option<crate::ipc::handle_passing::InheritedHandleSpec> {
+    use crate::ipc::handle_passing::{InheritedHandleKind, InheritedHandleSpec};
     use windows_runtime::core::handle_table::HandleEntry;
     match entry {
         HandleEntry::File(raw_fd) => Some(InheritedHandleSpec {
@@ -2150,7 +2150,7 @@ fn export_entry_as_inherited_spec(
             meta: 0,
         }),
         HandleEntry::NamedPipe(pipe_id) => {
-            let (fd, is_msg) = crate::cef_os_wave5b::named_pipe_export_info(pipe_id)?;
+            let (fd, is_msg) = crate::ipc::named_pipe::named_pipe_export_info(pipe_id)?;
             Some(InheritedHandleSpec {
                 win32_handle,
                 kind: InheritedHandleKind::NamedPipe,
@@ -2161,9 +2161,9 @@ fn export_entry_as_inherited_spec(
         HandleEntry::FileMapping(mid) => {
             let (fd, size, writable) = file_mapping_export_info(mid.0)?;
             let mut meta = u64::try_from(size).unwrap_or(0)
-                & !crate::ipc_handle_passing::SHM_READONLY_META_FLAG;
+                & !crate::ipc::handle_passing::SHM_READONLY_META_FLAG;
             if !writable {
-                meta |= crate::ipc_handle_passing::SHM_READONLY_META_FLAG;
+                meta |= crate::ipc::handle_passing::SHM_READONLY_META_FLAG;
             }
             Some(InheritedHandleSpec {
                 win32_handle,
@@ -2197,7 +2197,7 @@ fn export_entry_as_inherited_spec(
 /// collect_inheritable_specs - Mengumpulkan `InheritedHandleSpec` untuk `CreateProcessW`.
 pub(crate) fn collect_inheritable_specs(
     handle_list_filter: Option<&[u64]>,
-) -> SmallVec<[crate::ipc_handle_passing::InheritedHandleSpec; 16]> {
+) -> SmallVec<[crate::ipc::handle_passing::InheritedHandleSpec; 16]> {
     let mut raw_entries = SmallVec::<[(Handle, windows_runtime::core::handle_table::HandleEntry); 32]>::new();
     with_active_runtime(|state| {
         if let Some(filter) = handle_list_filter {
@@ -2220,8 +2220,8 @@ pub(crate) fn collect_inheritable_specs(
     specs
 }
 
-fn release_exported_dup_fds(specs: &[crate::ipc_handle_passing::InheritedHandleSpec]) {
-    use crate::ipc_handle_passing::InheritedHandleKind;
+fn release_exported_dup_fds(specs: &[crate::ipc::handle_passing::InheritedHandleSpec]) {
+    use crate::ipc::handle_passing::InheritedHandleKind;
     for spec in specs {
         if matches!(
             spec.kind,
@@ -4687,16 +4687,16 @@ mod tests {
             pos -= 1;
             root.push(digits[pos]);
         }
-        let prev_root = crate::ipc_namespace::active_ipc_root();
-        crate::ipc_namespace::set_active_ipc_root(&root);
-        if let Err(err) = crate::ipc_namespace::ensure_ipc_subdirs(&root) {
+        let prev_root = crate::ipc::namespace::active_ipc_root();
+        crate::ipc::namespace::set_active_ipc_root(&root);
+        if let Err(err) = crate::ipc::namespace::ensure_ipc_subdirs(&root) {
             panic!("ensure_ipc_subdirs failed: {err:?}");
         }
 
-        let shm_file = crate::ipc_namespace::format_shm_filename(r"Local\ZfbTex_Test");
+        let shm_file = crate::ipc::namespace::format_shm_filename(r"Local\ZfbTex_Test");
         let mut shm_dir = root.clone();
         shm_dir.extend_from_slice(b"/shm\0");
-        let _ = crate::ipc_namespace::unlink_in_dir(&shm_dir, &shm_file);
+        let _ = crate::ipc::namespace::unlink_in_dir(&shm_dir, &shm_file);
 
         let h1 = k32_create_file_mapping_a(
             INVALID_HANDLE_VALUE,
@@ -4781,7 +4781,7 @@ mod tests {
         let _ = crate::win64_api::win64_close_handle(h3);
         let _ = crate::win64_api::win64_close_handle(h2);
         let _ = crate::win64_api::win64_close_handle(h1);
-        let _ = crate::ipc_namespace::unlink_in_dir(&shm_dir, &shm_file);
+        let _ = crate::ipc::namespace::unlink_in_dir(&shm_dir, &shm_file);
         let mut pipes_dir = root.clone();
         pipes_dir.extend_from_slice(b"/pipes\0");
         let mut proc_dir = root.clone();
@@ -4792,7 +4792,7 @@ mod tests {
         let _ = sys_unlinkat(FileDescriptor::AT_FDCWD, &shm_dir, AT_REMOVEDIR);
         let _ = sys_unlinkat(FileDescriptor::AT_FDCWD, &proc_dir, AT_REMOVEDIR);
         let _ = sys_unlinkat(FileDescriptor::AT_FDCWD, &root_nul, AT_REMOVEDIR);
-        crate::ipc_namespace::set_active_ipc_root(&prev_root);
+        crate::ipc::namespace::set_active_ipc_root(&prev_root);
     }
 
     #[test]

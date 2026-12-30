@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 
 use linux_host::FileDescriptor;
-use linux_host::ipc_handle_passing::{format_proc_socket_filename, handle_peer_dup_connection};
-use linux_host::ipc_namespace::{
+use linux_host::ipc::handle_passing::{format_proc_socket_filename, handle_peer_dup_connection};
+use linux_host::ipc::namespace::{
     bind_unix_socket_in_dir, ensure_ipc_subdirs, stat_inode_in_dir, unlink_if_inode_matches,
     unlink_in_dir,
 };
