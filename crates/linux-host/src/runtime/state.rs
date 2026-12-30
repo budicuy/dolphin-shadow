@@ -17,7 +17,7 @@ use windows_runtime::core::trace_filter::{LoaderTraceMode, TraceFilter};
 use windows_runtime::core::virtual_memory::VirtualMemoryTracker;
 use windows_runtime::sync::ntsync::NtSyncBackend;
 
-use crate::module_loader::ModuleLoader;
+use crate::runtime::module_loader::ModuleLoader;
 use crate::msvcrt_api::CrtFile;
 use crate::platform::allocator::MmapAllocator;
 use crate::platform::ntsync_device::LinuxNtSyncDevice;

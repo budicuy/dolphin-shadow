@@ -14,7 +14,7 @@ use windows_runtime::sync::ntsync::NtSyncObjectId;
 
 use crate::HostError;
 use crate::platform::allocator::MmapAllocator;
-use crate::module_loader::{
+use crate::runtime::module_loader::{
     DllCallReason, PendingModuleCallback, StaticTlsTemplate, execute_pending_callbacks,
 };
 use crate::platform::syscall::{

@@ -4454,7 +4454,7 @@ mod tests {
             panic!("trap table failed");
         };
         let fs = crate::platform::filesystem::HostFilesystem::new(b"/tmp");
-        let mut loader = crate::module_loader::ModuleLoader::new(fs, common_trap);
+        let mut loader = crate::runtime::module_loader::ModuleLoader::new(fs, common_trap);
         loader.builtins_mut().register(
             "kernel32.dll",
             crate::win64_api::BUILTIN_KERNEL32_HANDLE,

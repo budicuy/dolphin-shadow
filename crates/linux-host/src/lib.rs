@@ -18,7 +18,6 @@ pub mod iocp_threadpool_api;
 pub mod kernel32_wave3a;
 mod kernel32_wave3a_stubs;
 pub mod media_stubs_wave3b;
-pub mod module_loader;
 pub mod msvcrt_api;
 pub mod os_builtins_wave3a;
 pub mod os_wave5a;
@@ -42,7 +41,7 @@ pub use runtime::image_loader::{
     inspect_executable_with_registry, load_and_run_executable, load_and_run_executable_filtered,
     load_and_run_executable_with_options,
 };
-pub use module_loader::{DllCallReason, ModuleLoader};
+pub use runtime::module_loader::{DllCallReason, ModuleLoader};
 pub use platform::ntsync_device::LinuxNtSyncDevice;
 pub use runtime::process_manager::{
     ChildExitShared, ModuleEntry32WLayout, ProcessEntry32WLayout, ProcessInformationLayout,

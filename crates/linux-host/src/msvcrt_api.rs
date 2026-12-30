@@ -2036,7 +2036,7 @@ mod tests {
             Ok(t) => t,
             Err(err) => panic!("expected TrapTable: {err:?}"),
         };
-        let loader = crate::module_loader::ModuleLoader::new(
+        let loader = crate::runtime::module_loader::ModuleLoader::new(
             crate::platform::filesystem::HostFilesystem::new(b"/tmp"),
             crate::win64_api::common_trap_stub_address(),
         );

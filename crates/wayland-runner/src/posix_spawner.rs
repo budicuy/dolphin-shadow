@@ -419,7 +419,7 @@ mod tests {
     use linux_host::platform::ntsync_device::LinuxNtSyncDevice;
     use linux_host::thread_context::ThreadContext;
     use linux_host::thread_manager::ThreadManager;
-    use linux_host::{DllCallReason, module_loader::PendingModuleCallback};
+    use linux_host::{DllCallReason, runtime::module_loader::PendingModuleCallback};
     use smallvec::SmallVec;
     use windows_runtime::core::nt_types::WaitMode;
     use windows_runtime::sync::ntsync::{

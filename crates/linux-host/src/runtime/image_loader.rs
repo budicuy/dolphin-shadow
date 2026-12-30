@@ -18,7 +18,7 @@ use crate::dxvk_support_api::{
     set_process_shutdown_in_progress,
 };
 use crate::platform::filesystem::HostFilesystem;
-use crate::module_loader::ModuleLoader;
+use crate::runtime::module_loader::ModuleLoader;
 use crate::msvcrt_api::resolve_msvcrt_symbol;
 use crate::platform::ntsync_device::LinuxNtSyncDevice;
 use crate::runtime::sync_primitives::FutexLock;
@@ -750,7 +750,7 @@ pub fn load_and_run_executable_with_options(
         loaded
     };
     let _ = main_handle;
-    crate::module_loader::execute_pending_callbacks(&pending_callbacks);
+    crate::runtime::module_loader::execute_pending_callbacks(&pending_callbacks);
 
     let entry_addr = usize::try_from(entry_va.as_u64())
         .map_err(|_| HostError::IoError("entry point exceeds address space"))?;
@@ -762,7 +762,7 @@ pub fn load_and_run_executable_with_options(
 
     set_process_shutdown_in_progress(true);
     let detach_callbacks = runtime_lock.lock().module_loader.take_detach_callbacks();
-    crate::module_loader::execute_pending_callbacks(&detach_callbacks);
+    crate::runtime::module_loader::execute_pending_callbacks(&detach_callbacks);
     crate::win64_api::run_current_thread_fls_destructors(&mut main_thread_context);
     main_thread_context.clear_host_context_ptr();
     main_thread_context.reset_gs();

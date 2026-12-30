@@ -44,7 +44,7 @@ use crate::platform::syscall::{
     sys_getpid, sys_gettid, sys_lseek, sys_madvise, sys_mmap, sys_mprotect, sys_munmap,
     sys_nanosleep, sys_read, sys_sched_yield, sys_unlinkat, sys_write,
 };
-use crate::module_loader::{DllCallReason, PendingModuleCallback};
+use crate::runtime::module_loader::{DllCallReason, PendingModuleCallback};
 use crate::thread_context::{FlsCallbackFn, ThreadContext};
 use crate::thread_manager::{GuestThreadStart, ThreadControlBlock};
 
@@ -589,7 +589,7 @@ extern "win64" fn win64_exit_process(exit_code: u32) -> ! {
     let detach_callbacks = with_runtime(|state| state.module_loader.take_detach_callbacks());
     trace_named_call("kernel32.dll", "ExitProcess", u64::from(exit_code));
     if let Some(cbs) = detach_callbacks {
-        crate::module_loader::execute_pending_callbacks(&cbs);
+        crate::runtime::module_loader::execute_pending_callbacks(&cbs);
     }
     let _ = with_current_thread(run_current_thread_fls_destructors);
     crate::runtime::job_object::terminate_kill_on_close_jobs_on_exit();
@@ -1581,7 +1581,7 @@ fn load_library_by_str(name: &str, api_name: &str) -> u64 {
     match outcome {
         Some(Ok((handle, pending))) => {
             trace_named_call("kernel32.dll", api_name, handle.0);
-            crate::module_loader::execute_pending_callbacks(&pending);
+            crate::runtime::module_loader::execute_pending_callbacks(&pending);
             handle.0
         }
         _ => {
@@ -2720,7 +2720,7 @@ fn snapshot_thread_callbacks(reason: DllCallReason) -> SmallVec<[PendingModuleCa
 /// `false` jika dipanggil dari main thread (yang tidak memiliki `ThreadControlBlock`).
 pub fn finalize_thread_exit_without_os_exit(exit_code: u32) -> bool {
     let detach_cbs = snapshot_thread_callbacks(DllCallReason::ThreadDetach);
-    crate::module_loader::execute_pending_callbacks(&detach_cbs);
+    crate::runtime::module_loader::execute_pending_callbacks(&detach_cbs);
     let _ = with_current_thread(run_current_thread_fls_destructors);
     // SAFETY: `GS` menunjuk `HostTebPage` milik thread aktif bila ada.
     let ctx_ptr_opt = unsafe { ThreadContext::current_thread_context() };
@@ -4962,7 +4962,7 @@ pub(crate) mod tests {
     /// Serializes unit tests that install global `ACTIVE_RUNTIME` or assert closed FD numbers.
     pub(crate) use crate::runtime::state::ACTIVE_RUNTIME_TEST_LOCK;
     use core::sync::atomic::AtomicU32;
-    use crate::module_loader::ModuleLoader;
+    use crate::runtime::module_loader::ModuleLoader;
     use crate::platform::trap_thunk::TrapTable;
     use crate::runtime::image_loader::SymbolTraceMode;
     use crate::runtime::state::{ProcessFlsTable, format_load_miss, format_proc_miss, loader_trace_enabled};

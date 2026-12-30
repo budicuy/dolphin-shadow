@@ -3,6 +3,7 @@
 
 pub mod hid_hook;
 pub mod image_loader;
+pub mod module_loader;
 pub(crate) mod job_object;
 pub mod process_heap;
 pub mod process_manager;
