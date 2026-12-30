@@ -5,7 +5,7 @@ use core::ffi::{c_char, c_int, c_void};
 use std::ffi::CString;
 use std::sync::OnceLock;
 
-use crate::ffi::DynamicLibrary;
+use crate::backend::process::ffi::DynamicLibrary;
 
 unsafe extern "C" {
     fn close(fd: c_int) -> c_int;

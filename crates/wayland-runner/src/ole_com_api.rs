@@ -14,7 +14,7 @@ use linux_host::{
 use portable_executable::{SymbolLookup, VirtualAddress};
 use windows_runtime::core::nt_types::Handle;
 
-use crate::pipewire_audio::PipeWireSink;
+use crate::backend::audio::pipewire::PipeWireSink;
 
 /// Handle sintetis modul builtin `ole32.dll`.
 pub use linux_host::win32::handles::BUILTIN_OLE32_HANDLE;

@@ -20,7 +20,7 @@ use linux_host::{
 use std::sync::Mutex;
 use windows_runtime::core::nt_types::ThreadId;
 
-use crate::ffi::{
+use crate::backend::process::ffi::{
     PthreadT, SigJmpBuf, pthread_current_stack_bounds, pthread_join_raw, pthread_spawn_with_stack,
     run_with_exit_jmp, siglongjmp_now,
 };
@@ -442,7 +442,7 @@ mod tests {
     extern "win64" fn posix_worker(param: *mut u8) -> u32 {
         let marker = u32::try_from(param.addr()).unwrap_or(0);
         // SAFETY: Memanggil `pthread_self()` untuk memastikan `FS`/TCB glibc aktif di thread ini.
-        let tid = unsafe { crate::ffi::pthread_self_raw() };
+        let tid = unsafe { crate::backend::process::ffi::pthread_self_raw() };
         if tid != 0 {
             GLIBC_OK_COUNT.fetch_add(1, Ordering::AcqRel);
         }

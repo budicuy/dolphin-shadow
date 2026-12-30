@@ -7,7 +7,7 @@ use std::ffi::CString;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
-use crate::ffi::DynamicLibrary;
+use crate::backend::process::ffi::DynamicLibrary;
 
 const PW_VERSION_STREAM_EVENTS: u32 = 2;
 const PW_DIRECTION_OUTPUT: c_int = 1;

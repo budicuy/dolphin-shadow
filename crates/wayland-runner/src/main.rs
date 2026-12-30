@@ -1,25 +1,18 @@
 // Copyright (c) budicuy by dolphin developer 2026
 //! Binary grafis Wayland-only `win64-wayland-runner` (`USER32.dll`, `GDI32.dll`, `PosixThreadSpawner`).
 
+mod backend;
 mod dinput8_api;
 mod evdev_hub;
-mod exe_icon;
-mod ffi;
 mod gdi32_api;
 mod gdi32_wave5b;
 mod gdi_bitmap;
 mod hid_api;
 mod input_hub;
-mod ipc_peer_server;
-mod net_crypto_hooks;
 mod ole_com_api;
-mod pipewire_audio;
-mod posix_spawner;
 mod setupapi_hid_api;
 mod user32_api;
 mod user32_wave5b;
-mod vulkan_bridge;
-mod vulkan_thunks;
 mod wayland_client;
 mod wayland_protocol;
 mod winhttp_api;
@@ -214,7 +207,7 @@ struct IpcTempDirGuard {
 static EXIT_IPC_TEMP_DIR: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
 fn cleanup_ipc_temp_dir_on_exit() {
-    ipc_peer_server::cleanup_peer_socket_on_exit();
+    backend::process::ipc_peer_server::cleanup_peer_socket_on_exit();
     if let Ok(mut guard) = EXIT_IPC_TEMP_DIR.lock()
         && let Some(dir) = guard.take()
     {
@@ -473,14 +466,14 @@ fn run_cli() -> Result<i32, String> {
             };
             let _ = linux_host::ipc::namespace::ensure_ipc_subdirs(ipc_root.as_bytes());
             let _peer_server_guard =
-                match ipc_peer_server::PeerServerGuard::start(&ipc_root, std::process::id()) {
+                match backend::process::ipc_peer_server::PeerServerGuard::start(&ipc_root, std::process::id()) {
                     Ok(g) => Some(g),
                     Err(err) => {
                         eprintln!("[IPC] warning: peer DuplicateHandle server failed: {err}");
                         None
                     }
                 };
-            posix_spawner::set_ipc_root(ipc_root.clone());
+            backend::process::spawner::set_ipc_root(ipc_root.clone());
 
             let env_guest_cmdline = std::env::var("WIN64_GUEST_CMDLINE_UTF8")
                 .ok()
@@ -493,11 +486,11 @@ fn run_cli() -> Result<i32, String> {
                 }
             });
 
-            posix_spawner::set_forwarded_runner_args(forwarded_flags);
+            backend::process::spawner::set_forwarded_runner_args(forwarded_flags);
 
             let bytes =
                 std::fs::read(&path).map_err(|err| format!("failed to read {path}: {err}"))?;
-            exe_icon::init_from_main_exe(&path, &bytes);
+            backend::process::exe_icon::init_from_main_exe(&path, &bytes);
             let extras = [
                 BuiltinRegistration {
                     name: "user32.dll",
@@ -511,8 +504,8 @@ fn run_cli() -> Result<i32, String> {
                 },
                 BuiltinRegistration {
                     name: "vulkan-1.dll",
-                    handle: vulkan_bridge::BUILTIN_VULKAN1_HANDLE,
-                    resolver: vulkan_bridge::resolve_vulkan1_symbol,
+                    handle: backend::vulkan::bridge::BUILTIN_VULKAN1_HANDLE,
+                    resolver: backend::vulkan::bridge::resolve_vulkan1_symbol,
                 },
                 BuiltinRegistration {
                     name: "winhttp.dll",
@@ -572,11 +565,11 @@ fn run_cli() -> Result<i32, String> {
             let options = RunnerOptions {
                 trace_filter,
                 loader_trace,
-                thread_spawner: Some(&posix_spawner::POSIX_THREAD_SPAWNER),
-                process_spawner: Some(&posix_spawner::POSIX_PROCESS_SPAWNER),
-                dns_resolver: Some(&net_crypto_hooks::GLIBC_DNS_RESOLVER),
-                crypto_verifier: Some(&net_crypto_hooks::OPENSSL_CRYPTO_VERIFIER),
-                crypto_provider: Some(&net_crypto_hooks::OPENSSL_CRYPTO_PROVIDER),
+                thread_spawner: Some(&backend::process::spawner::POSIX_THREAD_SPAWNER),
+                process_spawner: Some(&backend::process::spawner::POSIX_PROCESS_SPAWNER),
+                dns_resolver: Some(&backend::net_crypto::hooks::GLIBC_DNS_RESOLVER),
+                crypto_verifier: Some(&backend::net_crypto::hooks::OPENSSL_CRYPTO_VERIFIER),
+                crypto_provider: Some(&backend::net_crypto::hooks::OPENSSL_CRYPTO_PROVIDER),
                 hid_device_hook: Some(&evdev_hub::EVDEV_HID_HOOK),
                 extra_builtins: &extras,
                 compat_options,

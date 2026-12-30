@@ -11,7 +11,7 @@ use linux_host::{
 use smallvec::SmallVec;
 use windows_runtime::net_crypto::crypto_types::{CipherChainingMode, CryptoAlgorithm};
 
-use crate::ffi::DynamicLibrary;
+use crate::backend::process::ffi::DynamicLibrary;
 
 const AF_INET: c_int = 2;
 const AF_INET6: c_int = 10;

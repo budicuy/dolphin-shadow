@@ -8,7 +8,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use std::ffi::CString;
 use std::sync::OnceLock;
 
-use crate::ffi::DynamicLibrary;
+use crate::backend::process::ffi::DynamicLibrary;
 use crate::xkb_keymap::{ModifierFlags, XkbKeyText, XkbKeymapState};
 use crate::wayland_protocol::{
     CursorShapeInterfaces, ScalingInterfaces, ToplevelIconInterfaces, UnstablePointerInterfaces,
@@ -2672,7 +2672,7 @@ impl WaylandConnection {
                 title_args.as_mut_ptr(),
             )
         };
-        let app_id = crate::exe_icon::process_app_id();
+        let app_id = crate::backend::process::exe_icon::process_app_id();
         let mut app_id_args = [WlArgument {
             s: app_id.as_ptr(),
         }];
@@ -2829,7 +2829,7 @@ impl WaylandConnection {
         if self.globals.toplevel_icon_manager.is_null() || self.globals.shm.is_null() {
             return (core::ptr::null_mut(), None);
         }
-        let Some(icon_data) = crate::exe_icon::process_icon() else {
+        let Some(icon_data) = crate::backend::process::exe_icon::process_icon() else {
             return (core::ptr::null_mut(), None);
         };
         let Some(backing) = CursorShmBacking::create(&icon_data.argb8888) else {

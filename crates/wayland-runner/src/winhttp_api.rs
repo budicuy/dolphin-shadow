@@ -14,7 +14,7 @@ use linux_host::set_last_error_code;
 use linux_host::runtime::thread::ThreadContext;
 use portable_executable::{SymbolLookup, VirtualAddress};
 
-use crate::ffi::{DynamicLibrary, pthread_current_stack_bounds};
+use crate::backend::process::ffi::{DynamicLibrary, pthread_current_stack_bounds};
 
 /// Handle sintetis modul builtin `winhttp.dll`.
 pub use linux_host::win32::handles::BUILTIN_WINHTTP_HANDLE;

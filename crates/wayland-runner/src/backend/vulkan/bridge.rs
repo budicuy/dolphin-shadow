@@ -8,11 +8,11 @@ use std::sync::{Mutex, OnceLock};
 
 use portable_executable::{SymbolLookup, VirtualAddress};
 
-use crate::ffi::DynamicLibrary;
+use crate::backend::process::ffi::DynamicLibrary;
 use crate::user32_api::{
     active_wayland_display_ptr, lookup_wayland_window_ptrs, pump_wayland_events,
 };
-use crate::vulkan_thunks;
+use crate::backend::vulkan::thunks as vulkan_thunks;
 
 /// Handle sintetis modul builtin `vulkan-1.dll`.
 pub use linux_host::win32::handles::BUILTIN_VULKAN1_HANDLE;
