@@ -317,6 +317,9 @@ pub fn load_and_run_executable_with_options(
     } else {
         crate::win32::kernel32::set_initial_command_line(main_display_str);
     }
+    crate::win32::pe_export_image::set_compat_builtin_dos_stub(
+        options.compat_options.compat_builtin_dos_stub,
+    );
     crate::win32::register_core_builtins(loader.builtins_mut());
     for (core_name, core_resolver) in [
         (
@@ -326,6 +329,12 @@ pub fn load_and_run_executable_with_options(
         ),
         ("kernel32.dll", crate::win32::kernel32::resolve_kernel32_symbol),
         ("kernelbase.dll", crate::win32::kernel32::resolve_kernel32_symbol),
+        ("advapi32.dll", crate::win32::advapi32::resolve_advapi32_symbol),
+        ("ws2_32.dll", crate::win32::ws2_32::resolve_ws2_32_symbol),
+        ("wintrust.dll", crate::win32::crypt32::resolve_wintrust_symbol),
+        ("crypt32.dll", crate::win32::crypt32::resolve_crypt32_symbol),
+        ("msvcrt.dll", crate::win32::msvcrt::resolve_msvcrt_symbol),
+        ("ucrtbase.dll", crate::win32::msvcrt::resolve_msvcrt_symbol),
     ] {
         if let Some((export_h, export_sz, _)) =
             crate::win32::pe_export_image::cached_mapped_builtin_for(core_name, core_resolver)
@@ -352,12 +361,27 @@ pub fn load_and_run_executable_with_options(
     crate::win32::crypt32::set_stub_wintrust_enabled(options.compat_options.stub_wintrust);
     set_process_shutdown_in_progress(false);
     for extra in options.extra_builtins {
-        let handle =
-            crate::win32::pe_export_image::cached_export_handle_for(extra.name, extra.resolver)
-                .unwrap_or_else(|| crate::win32::handles::pe64_module_handle_for(extra.handle));
-        loader
-            .builtins_mut()
-            .register(extra.name, handle, extra.resolver);
+        if let Some((export_h, export_sz, _)) =
+            crate::win32::pe_export_image::cached_mapped_builtin_for(extra.name, extra.resolver)
+        {
+            let mut win_path = SmallVec::<[u8; 128]>::new();
+            win_path.extend_from_slice(br"C:\windows\system32\");
+            win_path.extend_from_slice(extra.name.as_bytes());
+            loader.builtins_mut().register_with_metadata(
+                extra.name,
+                export_h,
+                extra.resolver,
+                windows_runtime::core::module_table::BuiltinPriority::OverrideDisk,
+                export_sz,
+                0,
+                &win_path,
+            );
+        } else {
+            let handle = crate::win32::handles::pe64_module_handle_for(extra.handle);
+            loader
+                .builtins_mut()
+                .register(extra.name, handle, extra.resolver);
+        }
     }
 
     let trace_mode = if matches!(options.trace_filter, TraceFilter::Disabled) {
@@ -421,6 +445,11 @@ pub fn load_and_run_executable_with_options(
     let main_ctx_ptr = core::ptr::from_mut(&mut main_thread_context);
     main_thread_context.set_host_context_ptr(main_ctx_ptr);
     main_thread_context.install_gs()?;
+    let main_selector = main_thread_context.syscall_dispatch_selector_ptr();
+    // SAFETY: `main_selector` hidup di `HostTebPage` milik main thread sampai keluar.
+    let _ = unsafe {
+        crate::platform::nt_syscall_trap::install_nt_syscall_trap_for_current_thread(main_selector)
+    };
 
     let mut state = RuntimeState::new(ntsync, trap_table, loader, trace_mode, 0);
     if let Ok(main_done_ev) = windows_runtime::sync::ntsync::NtSyncBackend::create_event(

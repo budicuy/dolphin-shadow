@@ -382,3 +382,65 @@ pub fn sys_kill(pid: i32, sig: i32) -> Result<(), Errno> {
     decode_result(ret).map(|_| ())
 }
 
+/// Konstanta `prctl(PR_SET_SYSCALL_USER_DISPATCH)` Linux x86-64.
+pub const PR_SET_SYSCALL_USER_DISPATCH: u64 = 59;
+/// Nonaktifkan filter Syscall User Dispatch.
+pub const PR_SYS_DISPATCH_OFF: u64 = 0;
+/// Aktifkan filter Syscall User Dispatch.
+pub const PR_SYS_DISPATCH_ON: u64 = 1;
+/// Selector mengizinkan syscall langsung dari kode guest sementara waktu.
+pub const SYSCALL_DISPATCH_FILTER_ALLOW: u8 = 0;
+/// Selector mencegat syscall di luar rentang pengecualian ke `SIGSYS`.
+pub const SYSCALL_DISPATCH_FILTER_BLOCK: u8 = 1;
+
+/// sys_prctl_syscall_user_dispatch - Memasang filter `PR_SET_SYSCALL_USER_DISPATCH` pada thread aktif.
+///
+/// # Parameters
+/// - `mode`: `PR_SYS_DISPATCH_ON` atau `PR_SYS_DISPATCH_OFF`.
+/// - `off`: Awal rentang alamat virtual yang dikecualikan (kode host).
+/// - `len`: Panjang rentang pengecualian dalam byte.
+/// - `selector`: Pointer byte selector per-thread (`0 = ALLOW`, `1 = BLOCK`).
+///
+/// # Errors
+/// Mengembalikan `Errno` jika kernel tidak mendukung SUD (`EINVAL`/`ENOSYS`).
+///
+/// # Safety
+/// Jika `mode == PR_SYS_DISPATCH_ON`, `selector` wajib valid selama filter aktif.
+pub unsafe fn sys_prctl_syscall_user_dispatch(
+    mode: u64,
+    off: u64,
+    len: u64,
+    selector: *mut u8,
+) -> Result<(), Errno> {
+    let prctl_arg = usize::try_from(PR_SET_SYSCALL_USER_DISPATCH).unwrap_or(59);
+    let mode_arg = usize::try_from(mode).unwrap_or(0);
+    let off_arg = usize::try_from(off).unwrap_or(0);
+    let len_arg = usize::try_from(len).unwrap_or(0);
+    // SAFETY: ABI `prctl(PR_SET_SYSCALL_USER_DISPATCH, mode, off, len, selector)`.
+    let ret = unsafe {
+        syscall5(
+            SYS_PRCTL,
+            prctl_arg,
+            mode_arg,
+            off_arg,
+            len_arg,
+            selector.addr(),
+        )
+    };
+    decode_result(ret).map(|_| ())
+}
+
+/// sys_seccomp_set_filter - Memasang filter BPF `SECCOMP_SET_MODE_FILTER` sebagai fallback kernel lama.
+///
+/// # Safety
+/// `prog_ptr` wajib menunjuk `sock_fprog` valid dengan `filter` sepanjang `len`.
+pub unsafe fn sys_seccomp_set_filter(prog_ptr: *const u8) -> Result<(), Errno> {
+    const SECCOMP_SET_MODE_FILTER: usize = 1;
+    const PR_SET_NO_NEW_PRIVS: usize = 38;
+    // SAFETY: `PR_SET_NO_NEW_PRIVS` wajib diaktifkan sebelum `seccomp` tanpa CAP_SYS_ADMIN.
+    let _ = unsafe { syscall5(SYS_PRCTL, PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
+    // SAFETY: Pemanggil menjamin `prog_ptr` menunjuk `sock_fprog` valid.
+    let ret = unsafe { syscall3(SYS_SECCOMP, SECCOMP_SET_MODE_FILTER, 0, prog_ptr.addr()) };
+    decode_result(ret).map(|_| ())
+}
+

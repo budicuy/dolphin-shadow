@@ -72,7 +72,7 @@ pub(super) extern "win64" fn ntdll_zw_query_virtual_memory(
     status
 }
 
-pub(super) extern "win64" fn ntdll_zw_protect_virtual_memory(
+pub(crate) extern "win64" fn ntdll_zw_protect_virtual_memory(
     _process_handle: u64,
     base_address_io: *mut u64,
     region_size_io: *mut u64,
@@ -234,7 +234,7 @@ pub(super) extern "win64" fn ntdll_zw_query_information_process(
     }
 }
 
-pub(super) extern "win64" fn ntdll_zw_set_information_process(
+pub(crate) extern "win64" fn ntdll_zw_set_information_process(
     _process_handle: u64,
     _info_class: u32,
     _info_buf: *const u8,

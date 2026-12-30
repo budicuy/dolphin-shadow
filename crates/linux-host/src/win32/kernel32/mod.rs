@@ -18,6 +18,7 @@ mod memory;
 mod module_fls;
 mod process_thread;
 mod seh;
+mod seh_hw;
 pub mod stubs;
 mod sync;
 mod sys_misc;
@@ -54,6 +55,7 @@ pub(crate) use module_fls::*;
 pub(crate) use process_thread::*;
 pub use process_thread::finalize_thread_exit_without_os_exit;
 pub(crate) use seh::*;
+pub(crate) use seh_hw::*;
 pub(crate) use sync::*;
 pub use sync::{
     close_win32_event_handle, dup_win32_event_handle, signal_win32_event,

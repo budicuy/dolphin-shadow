@@ -357,6 +357,25 @@ impl ThreadContext {
         unsafe {
             let page = self.teb_mapping.cast::<HostTebPage>().as_ptr();
             (*page).host_context_ptr = ctx_ptr;
+            (*page).syscall_dispatch = crate::platform::syscall::SYSCALL_DISPATCH_FILTER_ALLOW;
+        }
+    }
+
+    /// syscall_dispatch_selector_ptr - Mengembalikan pointer byte selector SUD pada `HostTebPage`.
+    pub fn syscall_dispatch_selector_ptr(&mut self) -> *mut u8 {
+        // SAFETY: `teb_mapping` berukuran `TEB_PAGE_SIZE >= size_of::<HostTebPage>()`.
+        unsafe {
+            let page = self.teb_mapping.cast::<HostTebPage>().as_ptr();
+            core::ptr::addr_of_mut!((*page).syscall_dispatch)
+        }
+    }
+
+    /// set_syscall_dispatch_selector - Menyetel byte selector SUD (`0 = ALLOW`, `1 = BLOCK`).
+    pub fn set_syscall_dispatch_selector(&mut self, mode: u8) {
+        // SAFETY: `teb_mapping` berukuran `TEB_PAGE_SIZE >= size_of::<HostTebPage>()`.
+        unsafe {
+            let page = self.teb_mapping.cast::<HostTebPage>().as_ptr();
+            (*page).syscall_dispatch = mode;
         }
     }
 
@@ -504,6 +523,15 @@ impl ThreadContext {
         self.exception_dispatch_stack[self.exception_dispatch_depth].take()
     }
 
+    /// alt_stack_bounds - Mengembalikan rentang `(lo, hi)` `sigaltstack` aktif thread ini.
+    pub fn alt_stack_bounds(&self) -> Option<(u64, u64)> {
+        if let Some(ref guard) = self.alt_stack {
+            Some(guard.bounds())
+        } else {
+            crate::platform::crash_handler::main_alt_stack_bounds()
+        }
+    }
+
     /// pop_exception_dispatch_context_above - Mencari dan mengeluarkan konteks guest dengan `rsp >= min_rsp`.
     ///
     /// # Parameters
@@ -512,10 +540,13 @@ impl ThreadContext {
     /// # Returns
     /// `Some(X64Context)` dari konteks exception guest di atas `min_rsp`, atau `None`.
     pub fn pop_exception_dispatch_context_above(&mut self, min_rsp: u64) -> Option<X64Context> {
+        let on_alt_stack = self
+            .alt_stack_bounds()
+            .is_some_and(|(lo, hi)| min_rsp >= lo && min_rsp < hi);
         while self.exception_dispatch_depth > 0 {
             self.exception_dispatch_depth -= 1;
             if let Some(ctx) = self.exception_dispatch_stack[self.exception_dispatch_depth].take()
-                && ctx.rsp >= min_rsp
+                && (on_alt_stack || ctx.rsp >= min_rsp)
             {
                 return Some(ctx);
             }

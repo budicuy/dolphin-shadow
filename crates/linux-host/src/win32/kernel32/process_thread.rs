@@ -341,6 +341,7 @@ pub(super) fn duplicate_handle_inner(state: &mut RuntimeState, source: Handle) -
         | HandleEntry::IoCompletionPort(_)
         | HandleEntry::NamedPipe(_)
         | HandleEntry::JobObject(_) => return None,
+        HandleEntry::RegistryKey(id) => HandleEntry::RegistryKey(id),
     };
     let Some(inserted) = state.handles.insert(duplicated) else {
         if let HandleEntry::ChildProcess(proc_id) = duplicated {

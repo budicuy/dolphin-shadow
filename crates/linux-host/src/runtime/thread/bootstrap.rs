@@ -67,6 +67,12 @@ pub fn prepare_child_bootstrap(
         control_block
             .as_ref()
             .set_tls_array_ptr(thread_context.static_tls_array_ptr());
+        control_block
+            .as_ref()
+            .set_win32_start_address(u64::try_from((request.start_routine as *const ()).addr()).unwrap_or(0));
+        control_block
+            .as_ref()
+            .set_teb_base(thread_context.teb().self_pointer);
     }
 
     let allocator = MmapAllocator::new();
@@ -213,6 +219,9 @@ pub unsafe fn run_child_bootstrap_and_return(
             return BootstrapExit::InitFailed;
         }
         ctx.refresh_thread_id();
+        let selector = ctx.syscall_dispatch_selector_ptr();
+        // SAFETY: `selector` milik `HostTebPage` thread child ini.
+        let _ = crate::platform::nt_syscall_trap::install_nt_syscall_trap_for_current_thread(selector);
         bootstrap.control_block.as_ref().set_thread_id(ThreadId(tid));
         bootstrap
             .control_block
@@ -268,8 +277,12 @@ extern "C" fn child_thread_trampoline(arg: *mut u8) -> ! {
             crate::platform::syscall::sys_exit_thread(1);
         }
         ctx.refresh_thread_id();
+        let selector = ctx.syscall_dispatch_selector_ptr();
+        // SAFETY: `selector` milik `HostTebPage` thread child ini.
+        let _ = crate::platform::nt_syscall_trap::install_nt_syscall_trap_for_current_thread(selector);
         let tid = sys_gettid();
         bootstrap.control_block.as_ref().set_thread_id(ThreadId(tid));
+        bootstrap.control_block.as_ref().set_teb_base(ctx.teb().self_pointer);
     }
 
     let attach_callbacks = (bootstrap.callbacks_provider)(DllCallReason::ThreadAttach);
@@ -409,6 +422,8 @@ pub fn spawn_guest_thread(
             join_handle: AtomicPtr::new(core::ptr::null_mut()),
             join_fn_addr: AtomicUsize::new(0),
             tls_array_ptr: AtomicU64::new(tls_array_ptr),
+            dbg_hidden: AtomicBool::new(false),
+            win32_start_address: AtomicU64::new(u64::try_from((start_routine as *const ()).addr()).unwrap_or(0)),
             teb_base: AtomicU64::new(0),
             // 1 untuk registri `ThreadManager` + 1 untuk thread child itu sendiri.
             ref_count: AtomicU32::new(2),

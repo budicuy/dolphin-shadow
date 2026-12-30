@@ -278,10 +278,7 @@ pub(super) fn apply_section_protections(
             .and_then(NonZeroUsize::new)
             .ok_or(HostError::IoError("empty section page span"))?;
 
-        let mut prot = section_characteristics_to_prot(section.characteristics);
-        if (prot & PROT_EXEC) != 0 && (prot & PROT_WRITE) != 0 {
-            prot &= !PROT_WRITE;
-        }
+        let prot = section_characteristics_to_prot(section.characteristics);
 
         // SAFETY: Rentang halaman berada di dalam `mapped_len`.
         let section_ptr = unsafe { base.byte_add(page_start) };

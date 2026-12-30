@@ -137,6 +137,81 @@ pub fn sys_getrandom(buf: &mut [u8], flags: u32) -> Result<usize, Errno> {
     decode_result(ret)
 }
 
+#[repr(C)]
+struct IoVec {
+    iov_base: usize,
+    iov_len: usize,
+}
+
+const SYS_PROCESS_VM_READV: usize = 310;
+const SYS_PROCESS_VM_WRITEV: usize = 311;
+
+/// sys_process_vm_readv_self - Membaca rentang memori proses sendiri secara aman (mengembalikan `EFAULT` bila tak terpetakan).
+pub fn sys_process_vm_readv_self(src_addr: usize, dst: &mut [u8]) -> Result<usize, Errno> {
+    let pid = usize::try_from(super::sys_getpid()).unwrap_or(0);
+    let local = IoVec {
+        iov_base: dst.as_mut_ptr().addr(),
+        iov_len: dst.len(),
+    };
+    let remote = IoVec {
+        iov_base: src_addr,
+        iov_len: dst.len(),
+    };
+    // SAFETY: `local` dan `remote` valid di stack; kernel memvalidasi `src_addr` tanpa `SIGSEGV`.
+    let raw = unsafe {
+        let ret: isize;
+        core::arch::asm!(
+            "syscall",
+            in("rax") SYS_PROCESS_VM_READV,
+            in("rdi") pid,
+            in("rsi") core::ptr::from_ref(&local),
+            in("rdx") 1usize,
+            in("r10") core::ptr::from_ref(&remote),
+            in("r8") 1usize,
+            in("r9") 0usize,
+            lateout("rax") ret,
+            out("rcx") _,
+            out("r11") _,
+            options(nostack),
+        );
+        ret
+    };
+    decode_result(raw)
+}
+
+/// sys_process_vm_writev_self - Menulis rentang memori proses sendiri secara aman (mengembalikan `EFAULT` bila read-only/tak terpetakan).
+pub fn sys_process_vm_writev_self(dst_addr: usize, src: &[u8]) -> Result<usize, Errno> {
+    let pid = usize::try_from(super::sys_getpid()).unwrap_or(0);
+    let local = IoVec {
+        iov_base: src.as_ptr().addr(),
+        iov_len: src.len(),
+    };
+    let remote = IoVec {
+        iov_base: dst_addr,
+        iov_len: src.len(),
+    };
+    // SAFETY: `local` dan `remote` valid di stack; kernel memvalidasi `dst_addr` tanpa `SIGSEGV`.
+    let raw = unsafe {
+        let ret: isize;
+        core::arch::asm!(
+            "syscall",
+            in("rax") SYS_PROCESS_VM_WRITEV,
+            in("rdi") pid,
+            in("rsi") core::ptr::from_ref(&local),
+            in("rdx") 1usize,
+            in("r10") core::ptr::from_ref(&remote),
+            in("r8") 1usize,
+            in("r9") 0usize,
+            lateout("rax") ret,
+            out("rcx") _,
+            out("r11") _,
+            options(nostack),
+        );
+        ret
+    };
+    decode_result(raw)
+}
+
 /// sys_memfd_create - Membuat berkas memori anonim Linux (`memfd_create`).
 ///
 /// # Parameters

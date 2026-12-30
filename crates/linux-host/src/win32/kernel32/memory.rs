@@ -14,7 +14,7 @@ use windows_runtime::core::virtual_memory::{MemoryBasicInformation, WIN64_MAX_US
 use super::*;
 use crate::runtime::process_heap::ProcessHeapPool;
 use crate::platform::syscall::{
-    FileDescriptor, MADV_DONTNEED, MAP_ANONYMOUS, MAP_PRIVATE, PROT_NONE, sys_madvise, sys_mmap, sys_mprotect, sys_munmap,
+    FileDescriptor, MADV_DONTNEED, PROT_NONE, sys_madvise, sys_mprotect, sys_munmap,
 };
 
 pub extern "win64" fn win64_heap_alloc(heap: u64, flags: u32, bytes: u64) -> *mut u8 {
@@ -189,14 +189,19 @@ pub(super) fn virtual_alloc_inner(
     let hint = if address.is_null() {
         None
     } else {
-        u64::try_from(address.addr()).ok().map(VirtualAddress::new)
+        u64::try_from(address.addr()).ok()
     };
     let linux_prot = if wants_commit {
         win32_protect_to_linux(protect)
     } else {
         PROT_NONE
     };
-    let Ok(base) = sys_mmap(hint, len, linux_prot, MAP_PRIVATE | MAP_ANONYMOUS, None, 0) else {
+    let mapped_res = if hint.is_none() || hint.is_some_and(|h| !crate::runtime::guest_va::is_in_guest_arena(h, len.get())) {
+        crate::runtime::guest_va::mmap_in_guest_arena(None, len, linux_prot, true)
+    } else {
+        crate::runtime::guest_va::mmap_in_guest_arena(hint, len, linux_prot, false)
+    };
+    let Ok(base) = mapped_res else {
         set_current_last_error(Win32Error::ERROR_NOT_ENOUGH_MEMORY.0);
         return core::ptr::null_mut();
     };

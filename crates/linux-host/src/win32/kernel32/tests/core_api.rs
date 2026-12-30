@@ -752,3 +752,43 @@ use super::*;
         assert!(!exit_stack_slot_in_bounds(u64::MAX - 2, 0x1000, u64::MAX));
     }
 
+    #[test]
+    fn virtual_alloc_null_returns_64k_aligned_below_guest_va_limit() {
+        let _serial = super::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
+        let state = super::tests::make_test_state_for_sibling();
+        let lock = crate::runtime::sync_primitives::FutexLock::new(state);
+        let _guard = super::ActiveRuntimeGuard::install(&lock);
+
+        const MEM_COMMIT_RESERVE: u32 = 0x3000;
+        const MEM_RELEASE: u32 = 0x8000;
+        const PAGE_READWRITE: u32 = 0x04;
+        const GUEST_VA_LIMIT: u64 = 0x5000_0000_0000;
+
+        let sizes = [0x1000u64, 0x3000, 0x1_2000, 0x1000, 0x5000];
+        let mut addrs = [0u64; 5];
+        for (idx, &sz) in sizes.iter().enumerate() {
+            let ptr = super::memory::win64_virtual_alloc(
+                core::ptr::null_mut(),
+                sz,
+                MEM_COMMIT_RESERVE,
+                PAGE_READWRITE,
+            );
+            assert!(!ptr.is_null(), "VirtualAlloc({sz:#x}) returned NULL");
+            let addr = u64::try_from(ptr.addr()).unwrap_or(u64::MAX);
+            assert_eq!(
+                addr % 0x1_0000,
+                0,
+                "VirtualAlloc(NULL, {sz:#x}) returned non-64KiB-aligned address {addr:#x}"
+            );
+            assert!(
+                addr < GUEST_VA_LIMIT,
+                "VirtualAlloc(NULL, {sz:#x}) returned address {addr:#x} >= 0x5000_0000_0000"
+            );
+            addrs[idx] = addr;
+        }
+        for addr in addrs {
+            let ptr = core::ptr::with_exposed_provenance_mut::<u8>(usize::try_from(addr).unwrap_or(0));
+            assert_eq!(super::memory::win64_virtual_free(ptr, 0, MEM_RELEASE), 1);
+        }
+    }
+

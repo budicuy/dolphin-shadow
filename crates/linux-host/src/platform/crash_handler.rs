@@ -62,6 +62,17 @@ impl CrashModuleSlot {
 static CRASH_MODULES: [CrashModuleSlot; MAX_CRASH_MODULES] =
     [const { CrashModuleSlot::empty() }; MAX_CRASH_MODULES];
 static CRASH_STACK_INSTALLED: AtomicBool = AtomicBool::new(false);
+static MAIN_CRASH_STACK_BASE: AtomicU64 = AtomicU64::new(0);
+
+/// main_alt_stack_bounds - Mengembalikan `(lo, hi)` `sigaltstack` thread utama bila sudah terpasang.
+pub(crate) fn main_alt_stack_bounds() -> Option<(u64, u64)> {
+    let base = MAIN_CRASH_STACK_BASE.load(Ordering::Acquire);
+    if base == 0 {
+        None
+    } else {
+        Some((base, base.saturating_add(u64::try_from(CRASH_STACK_SIZE).unwrap_or(0))))
+    }
+}
 
 /// publish_module_snapshot - Menyimpan rentang memori & nama modul ke tabel statis lock-free.
 ///
@@ -354,7 +365,171 @@ fn read_si_addr(siginfo: *const u8) -> u64 {
     unsafe { core::ptr::read_unaligned(siginfo.add(16).cast::<u64>()) }
 }
 
-extern "C" fn crash_signal_handler(sig: i32, siginfo: *const u8, ucontext: *const u8) {
+const TRAP_TRACE: i32 = 2;
+const REG_EFL: usize = 17;
+const REG_ERR: usize = 19;
+const UCONTEXT_FPREGS_OFFSET: usize = 224;
+const FPSTATE_MXCSR_OFFSET: usize = 24;
+const FPSTATE_XMM_OFFSET: usize = 160;
+const SA_NODEFER: u64 = 0x4000_0000;
+const RFLAGS_TF_BIT: u64 = 1 << 8;
+
+fn write_greg(ucontext: *mut u8, index: usize, value: u64) {
+    if ucontext.is_null() {
+        return;
+    }
+    let offset = UCONTEXT_GREGS_OFFSET.saturating_add(index.saturating_mul(8));
+    // SAFETY: Kernel Linux x86-64 menjamin `ucontext_t.uc_mcontext.gregs` writable di offset 40.
+    unsafe { core::ptr::write_unaligned(ucontext.add(offset).cast::<u64>(), value) };
+}
+
+fn build_x64_context_from_ucontext(ucontext: *const u8) -> windows_runtime::core::unwind::X64Context {
+    let mut ctx = windows_runtime::core::unwind::X64Context::default();
+    ctx.context_flags = windows_runtime::core::unwind::CONTEXT_FULL;
+    ctx.rax = read_greg(ucontext, REG_RAX);
+    ctx.rcx = read_greg(ucontext, REG_RCX);
+    ctx.rdx = read_greg(ucontext, REG_RDX);
+    ctx.rbx = read_greg(ucontext, REG_RBX);
+    ctx.rsp = read_greg(ucontext, REG_RSP);
+    ctx.rbp = read_greg(ucontext, REG_RBP);
+    ctx.rsi = read_greg(ucontext, REG_RSI);
+    ctx.rdi = read_greg(ucontext, REG_RDI);
+    ctx.r8 = read_greg(ucontext, REG_R8);
+    ctx.r9 = read_greg(ucontext, REG_R9);
+    ctx.r10 = read_greg(ucontext, REG_R10);
+    ctx.r11 = read_greg(ucontext, REG_R11);
+    ctx.r12 = read_greg(ucontext, REG_R12);
+    ctx.r13 = read_greg(ucontext, REG_R13);
+    ctx.r14 = read_greg(ucontext, REG_R14);
+    ctx.r15 = read_greg(ucontext, REG_R15);
+    ctx.rip = read_greg(ucontext, REG_RIP);
+    ctx.eflags = u32::try_from(read_greg(ucontext, REG_EFL) & 0xFFFF_FFFF).unwrap_or(0);
+    if !ucontext.is_null() {
+        // SAFETY: `uc_mcontext.fpregs` berada di offset 224 pada Linux x86-64.
+        let fp_ptr = unsafe {
+            core::ptr::read_unaligned(ucontext.add(UCONTEXT_FPREGS_OFFSET).cast::<*const u8>())
+        };
+        if !fp_ptr.is_null() {
+            // SAFETY: `_libc_fpstate` valid dari kernel Linux x86-64.
+            unsafe {
+                ctx.mx_csr = core::ptr::read_unaligned(fp_ptr.add(FPSTATE_MXCSR_OFFSET).cast::<u32>());
+                let xmm_src = fp_ptr.add(FPSTATE_XMM_OFFSET);
+                let dst_base = core::ptr::from_mut(&mut ctx.xmm0).cast::<u8>();
+                core::ptr::copy_nonoverlapping(xmm_src, dst_base, 16 * 16);
+            }
+        }
+    }
+    ctx
+}
+
+fn write_x64_context_to_ucontext(
+    ucontext: *mut u8,
+    ctx: &windows_runtime::core::unwind::X64Context,
+) {
+    write_greg(ucontext, REG_RAX, ctx.rax);
+    write_greg(ucontext, REG_RCX, ctx.rcx);
+    write_greg(ucontext, REG_RDX, ctx.rdx);
+    write_greg(ucontext, REG_RBX, ctx.rbx);
+    write_greg(ucontext, REG_RSP, ctx.rsp);
+    write_greg(ucontext, REG_RBP, ctx.rbp);
+    write_greg(ucontext, REG_RSI, ctx.rsi);
+    write_greg(ucontext, REG_RDI, ctx.rdi);
+    write_greg(ucontext, REG_R8, ctx.r8);
+    write_greg(ucontext, REG_R9, ctx.r9);
+    write_greg(ucontext, REG_R10, ctx.r10);
+    write_greg(ucontext, REG_R11, ctx.r11);
+    write_greg(ucontext, REG_R12, ctx.r12);
+    write_greg(ucontext, REG_R13, ctx.r13);
+    write_greg(ucontext, REG_R14, ctx.r14);
+    write_greg(ucontext, REG_R15, ctx.r15);
+    write_greg(ucontext, REG_RIP, ctx.rip);
+    write_greg(ucontext, REG_EFL, u64::from(ctx.eflags));
+    if !ucontext.is_null() {
+        // SAFETY: `uc_mcontext.fpregs` berada di offset 224 pada Linux x86-64.
+        let fp_ptr = unsafe {
+            core::ptr::read_unaligned(ucontext.add(UCONTEXT_FPREGS_OFFSET).cast::<*mut u8>())
+        };
+        if !fp_ptr.is_null() {
+            // SAFETY: `_libc_fpstate` writable dari kernel Linux x86-64.
+            unsafe {
+                core::ptr::write_unaligned(fp_ptr.add(FPSTATE_MXCSR_OFFSET).cast::<u32>(), ctx.mx_csr);
+                let xmm_dst = fp_ptr.add(FPSTATE_XMM_OFFSET);
+                let src_base = core::ptr::from_ref(&ctx.xmm0).cast::<u8>();
+                core::ptr::copy_nonoverlapping(src_base, xmm_dst, 16 * 16);
+            }
+        }
+    }
+}
+
+fn is_guest_rip_fastfail_int29(rip: u64) -> bool {
+    let Ok(addr) = usize::try_from(rip) else {
+        return false;
+    };
+    let ptr = core::ptr::with_exposed_provenance::<u8>(addr);
+    // SAFETY: `rip` adalah alamat instruksi guest yang baru saja mengeksekusi `#GP`.
+    unsafe { ptr.read_unaligned() == 0xCD && ptr.add(1).read_unaligned() == 0x29 }
+}
+
+/// handle_trap_trace_if_applicable - Membersihkan bit `RFLAGS.TF` saat `SIGTRAP`/`TRAP_TRACE` terjadi.
+///
+/// # Returns
+/// `true` bila sinyal ditangani sebagai `TRAP_TRACE` dan eksekusi dapat dilanjutkan.
+pub(crate) fn handle_trap_trace_if_applicable(
+    sig: i32,
+    si_code: i32,
+    ucontext: *mut u8,
+) -> bool {
+    if sig != SIGTRAP || si_code != TRAP_TRACE || ucontext.is_null() {
+        return false;
+    }
+    let efl_offset = UCONTEXT_GREGS_OFFSET + REG_EFL * 8;
+    // SAFETY: `ucontext` non-null dan memuat `uc_mcontext.gregs[REG_EFL]` di offset 40 + 17*8.
+    unsafe {
+        let efl_ptr = ucontext.add(efl_offset).cast::<u64>();
+        let old = efl_ptr.read_unaligned();
+        efl_ptr.write_unaligned(old & !RFLAGS_TF_BIT);
+    }
+    true
+}
+
+extern "C" fn crash_signal_handler(sig: i32, siginfo: *const u8, ucontext: *mut u8) {
+    let si_code = read_si_code(siginfo);
+    if handle_trap_trace_if_applicable(sig, si_code, ucontext) {
+        return;
+    }
+    let rip = read_greg(ucontext, REG_RIP);
+    let si_addr = read_si_addr(siginfo);
+    if !ucontext.is_null()
+        && rip > 0x10000
+        && rip < crate::runtime::guest_va::GUEST_VA_MAX
+        && !(sig == SIGSEGV && si_code == 128 && is_guest_rip_fastfail_int29(rip))
+    {
+        let (exc_code, num_params, info0, info1) = match sig {
+            SIGSEGV | SIGBUS => {
+                let err = read_greg(ucontext, REG_ERR);
+                let write_flag = if (err & 2) != 0 { 1u64 } else { 0u64 };
+                let fault_addr = if si_code == 128 { u64::MAX } else { si_addr };
+                (0xC000_0005u32, 2u32, write_flag, fault_addr)
+            }
+            SIGILL => (0xC000_001Du32, 0u32, 0u64, 0u64),
+            SIGFPE => (0xC000_0094u32, 0u32, 0u64, 0u64),
+            _ => (0u32, 0u32, 0u64, 0u64),
+        };
+        if exc_code != 0 {
+            let mut x64_ctx = build_x64_context_from_ucontext(ucontext);
+            if crate::win32::kernel32::try_dispatch_hardware_exception(
+                exc_code,
+                rip,
+                num_params,
+                info0,
+                info1,
+                core::ptr::from_mut(&mut x64_ctx),
+            ) {
+                write_x64_context_to_ucontext(ucontext, &x64_ctx);
+                return;
+            }
+        }
+    }
     let mut buf = [0u8; 512];
     let sig_name: &[u8] = match sig {
         SIGILL => b"SIGILL",
@@ -365,9 +540,6 @@ extern "C" fn crash_signal_handler(sig: i32, siginfo: *const u8, ucontext: *cons
         _ => b"SIGNAL",
     };
     let pid = crate::platform::syscall::sys_getpid();
-    let rip = read_greg(ucontext, REG_RIP);
-    let si_addr = read_si_addr(siginfo);
-    let si_code = read_si_code(siginfo);
     let mut pos = format_crash_header(pid, sig_name, rip, si_addr, &mut buf);
     if si_code != 0 {
         push_bytes(&mut buf, &mut pos, b"  si_code=");
@@ -404,11 +576,7 @@ extern "C" fn crash_signal_handler(sig: i32, siginfo: *const u8, ucontext: *cons
     }
 
     let _ = sys_write(FileDescriptor::STANDARD_ERROR, &buf[..pos]);
-    let mut loc_check = [0u8; 32];
-    let loc_len = format_fault_location(rip, &mut loc_check);
-    if loc_len == 0 || loc_check[..loc_len].starts_with(b"unknown+") {
-        dump_host_map_for_rip(rip, si_addr);
-    }
+    dump_host_map_for_rip(rip, si_addr);
     // SAFETY: `current_thread_context` dan `dump_call_ring_to_stderr` 100% async-signal-safe (tanpa lock/heap).
     if let Some(ctx_ptr) = unsafe { crate::runtime::thread::ThreadContext::current_thread_context() }
     {
@@ -491,11 +659,12 @@ pub fn install_crash_handlers() -> Result<(), HostError> {
         };
         // SAFETY: `stack_ptr` baru dipetakan sepanjang `CRASH_STACK_SIZE` dan tidak pernah di-unmap.
         unsafe { sys_sigaltstack(&alt, core::ptr::null_mut()) }.map_err(HostError::SyscallFailed)?;
+        MAIN_CRASH_STACK_BASE.store(alt.ss_sp, Ordering::Release);
     }
 
     let action = SigAction {
         sa_handler: u64::try_from((crash_signal_handler as *const ()).addr()).unwrap_or(0),
-        sa_flags: SA_SIGINFO | SA_ONSTACK | SA_RESTORER,
+        sa_flags: SA_SIGINFO | SA_ONSTACK | SA_RESTORER | SA_NODEFER,
         sa_restorer: u64::try_from((signal_restorer as *const ()).addr()).unwrap_or(0),
         sa_mask: 0,
     };
@@ -513,6 +682,15 @@ pub struct CrashAltStackGuard {
     stack_ptr: core::ptr::NonNull<u8>,
     stack_len: NonZeroUsize,
     previous_stack: SigAltStack,
+}
+
+impl CrashAltStackGuard {
+    /// bounds - Mengembalikan rentang `(lo, hi)` stack alternatif thread ini.
+    pub fn bounds(&self) -> (u64, u64) {
+        let base = u64::try_from(self.stack_ptr.as_ptr().addr()).unwrap_or(0);
+        let len = u64::try_from(self.stack_len.get()).unwrap_or(0);
+        (base, base.saturating_add(len))
+    }
 }
 
 impl Drop for CrashAltStackGuard {
@@ -618,5 +796,27 @@ mod tests {
         assert_eq!(parse_maps_line_file_offset(line, 0x55a0_16ed_0000), None);
         let anon = b"7fff1000-7fff2000 rw-p 00000000 00:00 0";
         assert_eq!(parse_maps_line_file_offset(anon, 0x7fff_1010), Some(0x10));
+    }
+
+    #[test]
+    fn crash_handler_clears_rflags_tf_on_trap_trace() {
+        let mut fake_uc = [0u8; 256];
+        let efl_off = UCONTEXT_GREGS_OFFSET + 17 * 8;
+        let orig_efl: u64 = 0x0000_0246 | (1 << 8);
+        fake_uc[efl_off..efl_off + 8].copy_from_slice(&orig_efl.to_le_bytes());
+        assert!(handle_trap_trace_if_applicable(SIGTRAP, 2, fake_uc.as_mut_ptr()));
+        let cleared = u64::from_le_bytes([
+            fake_uc[efl_off],
+            fake_uc[efl_off + 1],
+            fake_uc[efl_off + 2],
+            fake_uc[efl_off + 3],
+            fake_uc[efl_off + 4],
+            fake_uc[efl_off + 5],
+            fake_uc[efl_off + 6],
+            fake_uc[efl_off + 7],
+        ]);
+        assert_eq!(cleared & (1 << 8), 0);
+        assert_eq!(cleared, 0x0000_0246);
+        assert!(!handle_trap_trace_if_applicable(SIGTRAP, 1, fake_uc.as_mut_ptr()));
     }
 }

@@ -571,3 +571,115 @@ pub(crate) extern "win64" fn advapi32_reg_get_value_w(
     ERROR_SUCCESS
 }
 
+/// nt_reg_open_or_create - Membuka atau membuat key pada `REG_STORE` berdasarkan path lowercase (`hklm\...`).
+pub(crate) fn nt_reg_open_or_create(path_lower: &[u8], create: bool) -> Option<(u64, bool)> {
+    let mut store = REG_STORE.lock();
+    if let Some(existing) = store.iter().find(|n| n.path_lower == path_lower) {
+        return Some((existing.handle, false));
+    }
+    if !create {
+        return None;
+    }
+    let handle = NEXT_HKEY.fetch_add(1, Ordering::Relaxed);
+    store.push(RegKeyNode {
+        handle,
+        path_lower: path_lower.to_vec(),
+        values: Vec::new(),
+    });
+    persist_reg_store_snapshot(&store);
+    Some((handle, true))
+}
+
+/// nt_reg_path_for_id - Mengembalikan salinan path lowercase untuk key ID `advapi32::registry_store`.
+pub(crate) fn nt_reg_path_for_id(key_id: u64) -> Option<Vec<u8>> {
+    REG_STORE
+        .lock()
+        .iter()
+        .find(|n| n.handle == key_id)
+        .map(|n| n.path_lower.clone())
+}
+
+/// nt_reg_delete_key - Menghapus key dari `REG_STORE` berdasarkan key ID.
+pub(crate) fn nt_reg_delete_key(key_id: u64) {
+    let mut store = REG_STORE.lock();
+    let before = store.len();
+    store.retain(|n| n.handle != key_id);
+    if store.len() != before {
+        persist_reg_store_snapshot(&store);
+    }
+}
+
+/// nt_reg_query_key_counts - Mengembalikan `(subkey_count, value_count)` untuk key ID.
+pub(crate) fn nt_reg_query_key_counts(key_id: u64) -> Option<(u32, u32)> {
+    let store = REG_STORE.lock();
+    let node = store.iter().find(|n| n.handle == key_id)?;
+    let mut prefix = node.path_lower.clone();
+    prefix.push(b'\\');
+    let mut subkeys = 0u32;
+    for other in store.iter() {
+        if let Some(rest) = other.path_lower.strip_prefix(prefix.as_slice())
+            && !rest.is_empty()
+            && !rest.contains(&b'\\')
+        {
+            subkeys = subkeys.saturating_add(1);
+        }
+    }
+    Some((subkeys, u32::try_from(node.values.len()).unwrap_or(0)))
+}
+
+/// nt_reg_enumerate_subkey - Mengembalikan nama subkey langsung ke-`index`.
+pub(crate) fn nt_reg_enumerate_subkey(key_id: u64, index: u32) -> Option<Vec<u8>> {
+    let store = REG_STORE.lock();
+    let node = store.iter().find(|n| n.handle == key_id)?;
+    let mut prefix = node.path_lower.clone();
+    prefix.push(b'\\');
+    let mut cur = 0u32;
+    for other in store.iter() {
+        if let Some(rest) = other.path_lower.strip_prefix(prefix.as_slice())
+            && !rest.is_empty()
+            && !rest.contains(&b'\\')
+        {
+            if cur == index {
+                return Some(rest.to_vec());
+            }
+            cur = cur.saturating_add(1);
+        }
+    }
+    None
+}
+
+/// nt_reg_query_value - Membaca `(type, data)` sebuah value registry secara case-insensitive.
+pub(crate) fn nt_reg_query_value(key_id: u64, value_name: &[u8]) -> Option<(u32, Vec<u8>)> {
+    let store = REG_STORE.lock();
+    let node = store.iter().find(|n| n.handle == key_id)?;
+    let val = node
+        .values
+        .iter()
+        .find(|v| v.name.eq_ignore_ascii_case(value_name))?;
+    Some((val.value_type, val.data.clone()))
+}
+
+/// nt_reg_set_value - Menyimpan atau memperbarui value registry pada key ID.
+pub(crate) fn nt_reg_set_value(key_id: u64, value_name: &[u8], val_type: u32, data: &[u8]) {
+    let mut store = REG_STORE.lock();
+    let Some(node) = store.iter_mut().find(|n| n.handle == key_id) else {
+        return;
+    };
+    if let Some(val) = node
+        .values
+        .iter_mut()
+        .find(|v| v.name.eq_ignore_ascii_case(value_name))
+    {
+        val.value_type = val_type;
+        val.data.clear();
+        val.data.extend_from_slice(data);
+    } else {
+        node.values.push(RegValue {
+            name: value_name.to_vec(),
+            value_type: val_type,
+            data: data.to_vec(),
+        });
+    }
+    persist_reg_store_snapshot(&store);
+}
+

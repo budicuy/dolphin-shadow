@@ -14,6 +14,14 @@ pub(super) const AT_HWCAP2: u64 = 26;
 pub(super) const HWCAP2_FSGSBASE: u64 = 1 << 1;
 pub(super) static FSGSBASE_STATE: AtomicU8 = AtomicU8::new(0);
 
+/// ensure_fsgsbase_initialized - Menginisialisasi cache dukungan `FSGSBASE` di luar handler `SIGSYS`.
+pub(crate) fn ensure_fsgsbase_initialized() {
+    if FSGSBASE_STATE.load(Ordering::Acquire) == 0 {
+        let state = detect_fsgsbase_support();
+        FSGSBASE_STATE.store(state, Ordering::Release);
+    }
+}
+
 pub(super) fn detect_fsgsbase_support() -> u8 {
     let Ok(fd) = sys_openat(
         FileDescriptor::AT_FDCWD,
@@ -415,6 +423,7 @@ const _: () = assert!(core::mem::size_of::<ThreadEnvironmentBlock>() == 0x1680);
 pub(super) struct HostTebPage {
     pub(super) teb: ThreadEnvironmentBlock,
     pub(super) host_context_ptr: *mut ThreadContext,
+    pub(super) syscall_dispatch: u8,
 }
 
 const _: () = assert!(core::mem::size_of::<HostTebPage>() <= TEB_PAGE_SIZE);

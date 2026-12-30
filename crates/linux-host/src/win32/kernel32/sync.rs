@@ -77,7 +77,8 @@ pub(crate) fn resolve_waitable_ntsync(state: &RuntimeState, handle: Handle) -> O
         | HandleEntry::VirtualDevice(_)
         | HandleEntry::IoCompletionPort(_)
         | HandleEntry::JobObject(_)
-        | HandleEntry::RemoteProcess(_) => None,
+        | HandleEntry::RemoteProcess(_)
+        | HandleEntry::RegistryKey(_) => None,
     }
 }
 

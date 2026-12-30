@@ -80,6 +80,25 @@ fn dxvk_support_api_ntdll_rtl_dll_shutdown_in_progress_reflects_flag() {
 
 #[test]
 fn dxvk_support_api_nt_query_information_thread_handles_common_classes() {
+    let mut tctx = match crate::runtime::thread::ThreadContext::allocate(0x1_4000_0000, 0x7FFF_1000, 0x7FFF_0000) {
+        Ok(c) => c,
+        Err(err) => panic!("ThreadContext alloc failed: {err:?}"),
+    };
+    let tctx_ptr = core::ptr::from_mut(&mut tctx);
+    tctx.set_host_context_ptr(tctx_ptr);
+    assert_eq!(tctx.install_gs(), Ok(()));
+    let mut tcb = match crate::runtime::thread::ThreadControlBlock::new_for_main_thread(
+        windows_runtime::core::nt_types::ThreadObjectId(1),
+        windows_runtime::sync::ntsync::NtSyncObjectId(1),
+        windows_runtime::core::nt_types::ThreadId(crate::platform::syscall::sys_gettid()),
+        0x7FFF_0000,
+        0x7FFF_1000,
+    ) {
+        Ok(cb) => cb,
+        Err(err) => panic!("TCB alloc failed: {err:?}"),
+    };
+    tctx.set_control_block_ptr(tcb.cast::<u8>().as_ptr());
+
     let mut buf = [0xAAu8; 64];
     let mut ret_len = 0u32;
     assert_eq!(
@@ -107,6 +126,9 @@ fn dxvk_support_api_nt_query_information_thread_handles_common_classes() {
         ntdll_nt_query_information_thread(u64::MAX - 1, 999, buf.as_mut_ptr(), 8, &mut ret_len),
         0xC000_0003
     );
+    let _ = &mut tcb;
+    tctx.clear_host_context_ptr();
+    tctx.reset_gs();
 }
 
 #[test]
@@ -121,16 +143,56 @@ fn dxvk_support_api_ntdll_anti_emulation_version_delay_and_no_rtl_decode_pointer
         core::ptr::with_exposed_provenance::<()>(usize::try_from(va.as_u64()).unwrap_or(0))
     };
 
+    // Pasang ThreadContext + ThreadControlBlock nyata agar class 0/9/17 memakai TCB.
+    let mut tctx = match crate::runtime::thread::ThreadContext::allocate(0x1_4000_0000, 0x7FFF_1000, 0x7FFF_0000) {
+        Ok(c) => c,
+        Err(err) => panic!("ThreadContext alloc failed: {err:?}"),
+    };
+    let tctx_ptr = core::ptr::from_mut(&mut tctx);
+    tctx.set_host_context_ptr(tctx_ptr);
+    assert_eq!(tctx.install_gs(), Ok(()));
+    let mut tcb = match crate::runtime::thread::ThreadControlBlock::new_for_main_thread(
+        windows_runtime::core::nt_types::ThreadObjectId(1),
+        windows_runtime::sync::ntsync::NtSyncObjectId(1),
+        windows_runtime::core::nt_types::ThreadId(crate::platform::syscall::sys_gettid()),
+        0x7FFF_0000,
+        0x7FFF_1000,
+    ) {
+        Ok(cb) => cb,
+        Err(err) => panic!("TCB alloc failed: {err:?}"),
+    };
+    // SAFETY: `tcb` hidup selama fungsi test ini.
+    unsafe {
+        tcb.as_ref().set_win32_start_address(0x1_4000_1234);
+        tcb.as_ref().set_teb_base(tctx.teb().self_pointer);
+        tctx.set_control_block_ptr(tcb.cast::<u8>().as_ptr());
+    }
+
     // SAFETY: Memanggil fungsi `extern "win64"` dari `resolve_ntdll_symbol`.
     unsafe {
         let set_qit: extern "win64" fn(u64, u32, *const u8, u32) -> u32 =
             core::mem::transmute(resolve_nt("NtSetInformationThread"));
-        // Class 17 menolak panjang non-nol (`STATUS_INFO_LENGTH_MISMATCH`) dan menerima (null, 0).
+        // Class 17 menolak panjang non-nol (`STATUS_INFO_LENGTH_MISMATCH`), handle invalid, dan menerima (null, 0).
         assert_eq!(set_qit(u64::MAX - 1, 17, core::ptr::null(), 4), 0xC000_0004);
+        assert_eq!(set_qit(0xDEAD_BEEF, 17, core::ptr::null(), 0), 0xC000_0008);
         assert_eq!(set_qit(u64::MAX - 1, 17, core::ptr::null(), 0), 0);
 
-        let mut buf = [0u8; 8];
+        let mut buf = [0u8; 48];
         let mut ret_len = 0u32;
+        // Class 0 (ThreadBasicInformation) -> TebBaseAddress non-zero.
+        assert_eq!(
+            ntdll_nt_query_information_thread(u64::MAX - 1, 0, buf.as_mut_ptr(), 48, &mut ret_len),
+            0
+        );
+        let teb_out = u64::from_le_bytes([buf[8], buf[9], buf[10], buf[11], buf[12], buf[13], buf[14], buf[15]]);
+        assert_eq!(teb_out, tctx.teb().self_pointer);
+        // Class 9 (Win32StartAddress).
+        assert_eq!(
+            ntdll_nt_query_information_thread(u64::MAX - 1, 9, buf.as_mut_ptr(), 8, &mut ret_len),
+            0
+        );
+        let start_out = u64::from_le_bytes([buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7]]);
+        assert_eq!(start_out, 0x1_4000_1234);
         // Class 17 pada NtQueryInformationThread wajib menolak len != 1 (bukan hanya len < 1).
         assert_eq!(
             ntdll_nt_query_information_thread(u64::MAX - 1, 17, buf.as_mut_ptr(), 4, &mut ret_len),
@@ -146,6 +208,9 @@ fn dxvk_support_api_ntdll_anti_emulation_version_delay_and_no_rtl_decode_pointer
             0
         );
 
+        let _ = &mut tcb;
+        tctx.clear_host_context_ptr();
+        tctx.reset_gs();
         let rtl_get_ver: extern "win64" fn(*mut u8) -> u32 =
             core::mem::transmute(resolve_nt("RtlGetVersion"));
         let mut ver_buf = [0u8; 284];
@@ -243,7 +308,7 @@ fn compat_ntdll_key_and_stack_apis_return_safe_status() {
 
         let nt_del_key: extern "win64" fn(u64) -> u32 =
             core::mem::transmute(resolve_nt("NtDeleteKey"));
-        assert_eq!(nt_del_key(0), 0xC000_0034);
+        assert_eq!(nt_del_key(0), 0xC000_0008);
 
         let nt_close: extern "win64" fn(u64) -> u32 =
             core::mem::transmute(resolve_nt("NtClose"));

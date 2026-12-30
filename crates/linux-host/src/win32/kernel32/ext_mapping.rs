@@ -450,7 +450,7 @@ pub(crate) extern "win64" fn k32_map_view_of_file(
     ptr.as_ptr()
 }
 
-pub(super) extern "win64" fn k32_unmap_view_of_file(addr: *const u8) -> i32 {
+pub(crate) extern "win64" fn k32_unmap_view_of_file(addr: *const u8) -> i32 {
     if addr.is_null() {
         return 0;
     }

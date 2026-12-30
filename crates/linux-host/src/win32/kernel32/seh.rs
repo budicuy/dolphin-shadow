@@ -6,14 +6,14 @@ use windows_runtime::core::nt_types::{
     ModuleHandle,
     Win32Error,
 };
-use windows_runtime::core::unwind::{
+pub(super) use windows_runtime::core::unwind::{
     CONTEXT_FULL, DispatcherContext, MAX_UNWIND_CHAIN_DEPTH, UNW_FLAG_EHANDLER, UNW_FLAG_UHANDLER,
     UnwindHandlerKind, X64Context, parse_unwind_handler, parse_unwind_header,
     unwind_frame_at_offset,
 };
 
 use super::*;
-use crate::platform::seh_host::{
+pub(super) use crate::platform::seh_host::{
     EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_MAXIMUM_PARAMETERS, ExceptionPointers, ExceptionRecord,
     VectoredExceptionHandlerFn, VectoredHandlerOrder, dispatch_vectored_handlers,
 };
@@ -76,7 +76,11 @@ pub(super) fn read_guest_stack_u64_in_bounds(address: u64, stack_limit: u64, sta
 
 pub(super) fn read_guest_stack_u64(address: u64) -> Option<u64> {
     let (stack_limit, stack_base) = with_current_thread(|ctx| ctx.stack_bounds())?;
-    read_guest_stack_u64_in_bounds(address, stack_limit, stack_base)
+    if let Some(v) = read_guest_stack_u64_in_bounds(address, stack_limit, stack_base) {
+        return Some(v);
+    }
+    let (alt_limit, alt_base) = with_current_thread(|ctx| ctx.alt_stack_bounds()).flatten()?;
+    read_guest_stack_u64_in_bounds(address, alt_limit, alt_base)
 }
 
 pub(super) const EXCEPTION_UNWINDING: u32 = 0x0000_0002;
@@ -404,27 +408,40 @@ pub(super) extern "win64" fn rtl_unwind_ex_impl(
     };
 
     if !direct_context_jump {
+        let mut is_ret_addr = true;
         for _frame_idx in 0..MAX_SEH_WALK_FRAMES {
             let mut image_base = 0u64;
             let control_pc = ctx.rip;
             let fn_entry = lookup_function_entry_for_pc(
                 control_pc,
-                true,
+                is_ret_addr,
                 core::ptr::from_mut(&mut image_base),
                 history_table,
             );
             if fn_entry.is_null() {
-                // Jika walk menabrak frame Rust host (`raise_exception_impl`), jembatani kembali
-                // ke `X64Context` guest yang disimpan sebelum dispatch language handler.
+                // Jika baru saja menjembatani ke frame leaf guest (tanpa `.pdata`), unwind leaf `[rsp]`.
+                if !is_ret_addr {
+                    if let Some(ret_ip) = read_guest_stack_u64(ctx.rsp) {
+                        ctx.rip = ret_ip;
+                        ctx.rsp = ctx.rsp.saturating_add(8);
+                        is_ret_addr = true;
+                        continue;
+                    }
+                    break;
+                }
+                // Jika walk menabrak frame Rust host (`raise_exception_impl` / `crash_signal_handler`),
+                // jembatani kembali ke `X64Context` guest yang disimpan sebelum dispatch language handler.
                 let bridged =
                     with_current_thread(|tc| tc.pop_exception_dispatch_context_above(ctx.rsp))
                         .flatten();
                 if let Some(guest_ctx) = bridged {
                     *ctx = guest_ctx;
+                    is_ret_addr = false;
                     continue;
                 }
                 break;
             }
+            is_ret_addr = true;
             let prev_ctx = *ctx;
             let mut handler_data = 0u64;
             let mut establisher = 0u64;
@@ -438,7 +455,18 @@ pub(super) extern "win64" fn rtl_unwind_ex_impl(
                 core::ptr::from_mut(&mut establisher),
                 core::ptr::null_mut(),
             );
-            let at_target = target_frame != 0 && establisher >= target_frame;
+            let (guest_limit, guest_base) =
+                with_current_thread(|tc| tc.stack_bounds()).unwrap_or((0, 0));
+            let target_on_guest_stack =
+                guest_base > guest_limit && target_frame >= guest_limit && target_frame <= guest_base;
+            let est_on_guest_stack =
+                guest_base > guest_limit && establisher >= guest_limit && establisher <= guest_base;
+            let at_target = target_frame != 0
+                && if target_on_guest_stack {
+                    est_on_guest_stack && establisher >= target_frame
+                } else {
+                    establisher >= target_frame
+                };
             if handler_addr != 0 {
                 if at_target {
                     unwind_record.exception_flags |= EXCEPTION_TARGET_UNWIND;

@@ -7,7 +7,7 @@ mod ldr_list;
 mod manager;
 mod process_peb;
 pub mod suspend;
-mod teb_peb;
+pub(crate) mod teb_peb;
 #[cfg(test)]
 mod tests_context;
 #[cfg(test)]

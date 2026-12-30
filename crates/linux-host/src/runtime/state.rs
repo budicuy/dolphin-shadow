@@ -337,7 +337,9 @@ impl RuntimeState {
             return CloseOutcome::simple(0);
         };
         match entry {
-            HandleEntry::ConsoleStream(_) | HandleEntry::RemoteProcess(_) => CloseOutcome::simple(1),
+            HandleEntry::ConsoleStream(_)
+            | HandleEntry::RemoteProcess(_)
+            | HandleEntry::RegistryKey(_) => CloseOutcome::simple(1),
             HandleEntry::NtSyncEvent(id) => {
                 let timer_stop =
                     crate::win32::kernel32::evict_waitable_timer_for_handle(handle.0, id);
@@ -447,7 +449,8 @@ impl Drop for RuntimeState {
                 }
                 HandleEntry::NamedPipe(_)
                 | HandleEntry::JobObject(_)
-                | HandleEntry::RemoteProcess(_) => {}
+                | HandleEntry::RemoteProcess(_)
+                | HandleEntry::RegistryKey(_) => {}
             }
         }
         // Batalkan timer, named pipe, & socket reactor milik runtime ini lalu tunggu seluruh worker keluar.

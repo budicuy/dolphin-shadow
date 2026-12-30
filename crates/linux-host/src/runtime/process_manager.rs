@@ -365,6 +365,7 @@ struct ChildProcessRecord {
 /// ProcessManager - Pengelola handle proses anak, spawner pluggable, dan emulasi parent opt-in.
 pub struct ProcessManager {
     compat: CompatOptions,
+    real_parent_pid: Option<u32>,
     spawner: Option<&'static dyn ProcessSpawner>,
     next_id: u32,
     children: SmallVec<[ChildProcessRecord; 8]>,
@@ -375,6 +376,7 @@ impl ProcessManager {
     pub fn new(compat: CompatOptions) -> Self {
         Self {
             compat,
+            real_parent_pid: None,
             spawner: None,
             next_id: 1,
             children: SmallVec::new(),
@@ -384,6 +386,25 @@ impl ProcessManager {
     /// compat_options - Mengembalikan referensi ke `CompatOptions` aktif.
     pub fn compat_options(&self) -> &CompatOptions {
         &self.compat
+    }
+
+    /// set_real_parent_pid - Mencatat PID induk OS nyata (mis. dari `WIN64_PARENT_PID`).
+    pub fn set_real_parent_pid(&mut self, ppid: Option<u32>) {
+        self.real_parent_pid = ppid;
+    }
+
+    /// effective_parent_pid - Mengembalikan PID proses induk aktif (nyata, sintetis opt-in, atau `0`).
+    pub fn effective_parent_pid(&self) -> u32 {
+        if let Some(ppid) = self.real_parent_pid
+            && ppid != 0
+        {
+            return ppid;
+        }
+        if self.compat.parent_process_str().is_some() {
+            SYNTHETIC_PARENT_PID
+        } else {
+            0
+        }
     }
 
     /// set_spawner - Memasang implementasi `ProcessSpawner` kustom (mis. `PosixProcessSpawner`).
@@ -539,25 +560,32 @@ impl ProcessManager {
         current_exe_name: &str,
     ) -> SmallVec<[ProcessSnapshotItem; 4]> {
         let mut items = SmallVec::new();
-        let parent_pid = if let Some(parent_name) = self.compat.parent_process_str() {
-            let mut name_buf = SmallVec::<[u8; 64]>::new();
-            name_buf.extend_from_slice(parent_name.as_bytes());
+        let saw_self = false;
+        if !saw_self {
+            let parent_pid = if let Some(ppid) = self.real_parent_pid
+                && ppid != 0
+            {
+                ppid
+            } else if let Some(parent_name) = self.compat.parent_process_str() {
+                let mut name_buf = SmallVec::<[u8; 64]>::new();
+                name_buf.extend_from_slice(parent_name.as_bytes());
+                items.push(ProcessSnapshotItem {
+                    pid: SYNTHETIC_PARENT_PID,
+                    parent_pid: 0,
+                    exe_name: name_buf,
+                });
+                SYNTHETIC_PARENT_PID
+            } else {
+                0
+            };
+            let mut self_name = SmallVec::<[u8; 64]>::new();
+            self_name.extend_from_slice(current_exe_name.as_bytes());
             items.push(ProcessSnapshotItem {
-                pid: SYNTHETIC_PARENT_PID,
-                parent_pid: 0,
-                exe_name: name_buf,
+                pid: current_pid,
+                parent_pid,
+                exe_name: self_name,
             });
-            SYNTHETIC_PARENT_PID
-        } else {
-            0
-        };
-        let mut self_name = SmallVec::<[u8; 64]>::new();
-        self_name.extend_from_slice(current_exe_name.as_bytes());
-        items.push(ProcessSnapshotItem {
-            pid: current_pid,
-            parent_pid,
-            exe_name: self_name,
-        });
+        }
         items
     }
 
@@ -570,12 +598,14 @@ impl ProcessManager {
     ) -> Result<usize, usize> {
         let snap = self.build_process_snapshot(current_pid, current_exe_name);
         let header_size = core::mem::size_of::<SystemProcessInformationLayout>();
+        const THREAD_INFO_SIZE: usize = 80; // sizeof(SYSTEM_THREAD_INFORMATION) pada x64
+        let body_size = header_size.saturating_add(THREAD_INFO_SIZE);
         let mut total_needed = 0usize;
         let mut utf16_names: SmallVec<[SmallVec<[u16; 64]>; 4]> = SmallVec::new();
         for item in &snap {
             let wide = utf8_to_utf16le(item.exe_name_str());
             let name_bytes = (wide.len().saturating_add(1)).saturating_mul(2);
-            let stride = (header_size.saturating_add(name_bytes) + 7) & !7;
+            let stride = (body_size.saturating_add(name_bytes) + 7) & !7;
             total_needed = total_needed.saturating_add(stride);
             let mut copy = SmallVec::<[u16; 64]>::new();
             copy.extend_from_slice(&wide);
@@ -590,13 +620,13 @@ impl ProcessManager {
         for (idx, item) in snap.iter().enumerate() {
             let wide = &utf16_names[idx];
             let name_bytes = (wide.len().saturating_add(1)).saturating_mul(2);
-            let stride = (header_size.saturating_add(name_bytes) + 7) & !7;
+            let stride = (body_size.saturating_add(name_bytes) + 7) & !7;
             let next_offset = if idx + 1 == snap.len() {
                 0u32
             } else {
                 u32::try_from(stride).unwrap_or(0)
             };
-            let str_addr = u64::try_from(base_addr.saturating_add(cursor).saturating_add(header_size))
+            let str_addr = u64::try_from(base_addr.saturating_add(cursor).saturating_add(body_size))
                 .unwrap_or(0);
             let byte_len = u16::try_from(wide.len().saturating_mul(2)).unwrap_or(0);
             let max_len = byte_len.saturating_add(2);
@@ -618,15 +648,21 @@ impl ProcessManager {
                 session_id: 1,
                 reserved_tail: [0u64; 19],
             };
-            // SAFETY: `cursor + header_size <= total_needed <= out_buf.len()`.
+            // SAFETY: `cursor + body_size <= total_needed <= out_buf.len()`.
             unsafe {
                 core::ptr::copy_nonoverlapping(
                     core::ptr::from_ref(&entry).cast::<u8>(),
                     out_buf.as_mut_ptr().add(cursor),
                     header_size,
                 );
+                let ti_ptr = out_buf.as_mut_ptr().add(cursor + header_size);
+                core::ptr::write_bytes(ti_ptr, 0, THREAD_INFO_SIZE);
+                ti_ptr.add(0x28).cast::<u64>().write_unaligned(u64::from(item.pid));
+                ti_ptr.add(0x30).cast::<u64>().write_unaligned(u64::from(item.pid));
+                ti_ptr.add(0x38).cast::<u32>().write_unaligned(8);
+                ti_ptr.add(0x3C).cast::<u32>().write_unaligned(8);
             }
-            let str_off = cursor.saturating_add(header_size);
+            let str_off = cursor.saturating_add(body_size);
             for (ch_idx, unit) in wide.iter().enumerate() {
                 let b = unit.to_le_bytes();
                 let pos = str_off + ch_idx * 2;

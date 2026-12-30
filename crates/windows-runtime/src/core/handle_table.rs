@@ -53,6 +53,8 @@ pub enum HandleEntry {
     JobObject(JobObjectId),
     /// Referensi proses peer lintas-PID (`OpenProcess` + `DuplicateHandle` via `SCM_RIGHTS`).
     RemoteProcess(ProcessId),
+    /// Key registry Win32/NT yang tersimpan di `advapi32::registry_store` (terpadu dengan `NtClose`).
+    RegistryKey(u64),
 }
 
 #[derive(Clone, Copy, Debug)]
