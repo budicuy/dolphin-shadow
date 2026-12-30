@@ -108,6 +108,17 @@ fn run_executable(args: &[String]) -> Result<i32, String> {
             .and_then(|p| p.compat_builtin_dos_stub),
     );
     let mut forwarded_flags = parsed.forwarded_flags;
+    let env_gpu = std::env::var("GPU").ok().filter(|s| !s.trim().is_empty());
+    let gpu_raw = parsed.gpu_spec.as_deref().or(env_gpu.as_deref());
+    let gpu_selector = if let Some(spec) = gpu_raw {
+        let sel = windows_runtime::core::gpu_select::parse_gpu_selector(spec)
+            .map_err(|_| format!("invalid GPU={spec}\n{USAGE}"))?;
+        push_flag_once(&mut forwarded_flags, &format!("--gpu={}", spec.trim()));
+        sel
+    } else {
+        windows_runtime::core::gpu_select::GpuSelector::Auto
+    };
+    backend::vulkan::gpu_select::set_active_gpu_selector(gpu_selector);
     if stub_wintrust {
         push_flag_once(&mut forwarded_flags, "--stub-wintrust");
     }

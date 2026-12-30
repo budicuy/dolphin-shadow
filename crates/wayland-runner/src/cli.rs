@@ -16,6 +16,7 @@ pub(crate) struct ParsedRunArgs {
     pub(crate) profile_spec: Option<String>,
     pub(crate) no_profile: bool,
     pub(crate) prefix_override: Option<String>,
+    pub(crate) gpu_spec: Option<String>,
     pub(crate) drive_specs: Vec<(DriveLetter, String)>,
     pub(crate) use_steam_shim: bool,
     pub(crate) steam_shim_path: Option<String>,
@@ -36,6 +37,7 @@ pub(crate) fn parse_run_args(args: &[String]) -> Result<ParsedRunArgs, String> {
     let mut profile_spec: Option<String> = None;
     let mut no_profile = false;
     let mut prefix_override: Option<String> = None;
+    let mut gpu_spec: Option<String> = None;
     let mut drive_specs: Vec<(DriveLetter, String)> = Vec::new();
     let mut use_steam_shim = false;
     let mut steam_shim_path: Option<String> = None;
@@ -104,6 +106,15 @@ pub(crate) fn parse_run_args(args: &[String]) -> Result<ParsedRunArgs, String> {
                 .map_err(|_| "invalid UTF-8 in --drive path".to_string())?;
             drive_specs.push((letter, host_s.to_string()));
             forwarded_flags.push(arg.clone());
+        } else if let Some(gpu) = arg
+            .strip_prefix("GPU=")
+            .or_else(|| arg.strip_prefix("--gpu="))
+        {
+            if gpu.trim().is_empty() || gpu_spec.is_some() {
+                return Err(USAGE.to_string());
+            }
+            gpu_spec = Some(gpu.trim().to_string());
+            forwarded_flags.push(format!("--gpu={}", gpu.trim()));
         } else if arg == "--use-steam-shim" {
             use_steam_shim = true;
         } else if let Some(shim_p) = arg.strip_prefix("--steam-shim-path=") {
@@ -158,6 +169,7 @@ pub(crate) fn parse_run_args(args: &[String]) -> Result<ParsedRunArgs, String> {
         profile_spec,
         no_profile,
         prefix_override,
+        gpu_spec,
         drive_specs,
         use_steam_shim,
         steam_shim_path,

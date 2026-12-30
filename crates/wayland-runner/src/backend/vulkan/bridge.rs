@@ -154,14 +154,18 @@ type SysVkCreateWaylandSurface =
 type SysVkWaylandPresentationSupport = unsafe extern "C" fn(u64, u32, *mut u8) -> u32;
 type SysVkQueuePresent = unsafe extern "C" fn(u64, *const u8) -> i32;
 
-struct VulkanLibrary {
+pub(super) struct VulkanLibrary {
     _lib: DynamicLibrary,
-    get_instance_proc_addr: SysVkGetInstanceProcAddr,
+    pub(super) get_instance_proc_addr: SysVkGetInstanceProcAddr,
     get_device_proc_addr: SysVkGetDeviceProcAddr,
     enum_instance_exts: SysVkEnumInstanceExts,
     enum_instance_layers: SysVkEnumInstanceLayers,
-    enum_instance_version: Option<SysVkEnumInstanceVersion>,
-    create_instance: SysVkCreateInstance,
+    pub(super) enum_instance_version: Option<SysVkEnumInstanceVersion>,
+    pub(super) create_instance: SysVkCreateInstance,
+}
+
+pub(super) fn lock_loader() -> std::sync::MutexGuard<'static, ()> {
+    VULKAN_LOADER_LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 // SAFETY: Handle `dlopen` `libvulkan.so.1` dan pointer fungsinya `'static` serta thread-safe.
@@ -177,7 +181,7 @@ static RAW_INST_QUEUE_PRESENT: AtomicUsize = AtomicUsize::new(0);
 static RAW_DEV_QUEUE_PRESENT: AtomicUsize = AtomicUsize::new(0);
 
 impl VulkanLibrary {
-    fn get() -> Result<&'static Self, String> {
+    pub(super) fn get() -> Result<&'static Self, String> {
         match VULKAN_LIB.get_or_init(|| Self::load().map(|lib| -> &'static Self { Box::leak(Box::new(lib)) })) {
             Ok(lib) => Ok(*lib),
             Err(err) => Err(err.clone()),
@@ -226,7 +230,7 @@ extern "win64" fn vk_enumerate_instance_extension_properties(
     let Ok(vk) = VulkanLibrary::get() else {
         return VK_ERROR_INITIALIZATION_FAILED;
     };
-    let _loader_guard = VULKAN_LOADER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _loader_guard = lock_loader();
     let mut host_count: u32 = 0;
     // SAFETY: Pemanggil menyediakan pointer `layer_name` valid atau null.
     let rc0 = unsafe {
@@ -313,7 +317,7 @@ extern "win64" fn vk_enumerate_instance_layer_properties(
     let Ok(vk) = VulkanLibrary::get() else {
         return VK_ERROR_INITIALIZATION_FAILED;
     };
-    let _loader_guard = VULKAN_LOADER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _loader_guard = lock_loader();
     // SAFETY: Meneruskan pointer valid dari caller Win64 ke SysV `libvulkan.so.1`.
     let rc = unsafe { (vk.enum_instance_layers)(count_out, props_out) };
     linux_host::trace_named_call(
@@ -359,7 +363,7 @@ extern "win64" fn vk_create_instance(
     let Ok(vk) = VulkanLibrary::get() else {
         return VK_ERROR_INITIALIZATION_FAILED;
     };
-    let _loader_guard = VULKAN_LOADER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _loader_guard = lock_loader();
     // SAFETY: Pemanggil menyediakan `VkInstanceCreateInfo` valid.
     let src = unsafe { &*create_info_ptr };
     let ext_count = usize::try_from(src.enabled_extension_count).unwrap_or(0);
@@ -570,6 +574,100 @@ extern "win64" fn vk_win32_ext_not_present() -> i32 {
     VK_ERROR_EXTENSION_NOT_PRESENT
 }
 
+type SysVkEnumPhysicalDevices = unsafe extern "C" fn(u64, *mut u32, *mut u64) -> i32;
+type SysVkGetPhysicalDeviceProps =
+    unsafe extern "C" fn(u64, *mut super::gpu_select::VkPhysicalDevicePropertiesHeader);
+
+type RawPhysicalDeviceList = (
+    Vec<u64>,
+    Vec<super::gpu_select::VkPhysicalDevicePropertiesHeader>,
+);
+
+pub(super) fn enumerate_raw_physical_devices_with_props(
+    vk: &VulkanLibrary,
+    instance: u64,
+) -> Result<Option<RawPhysicalDeviceList>, String> {
+    // SAFETY: Query pointer `vkEnumeratePhysicalDevices` & `vkGetPhysicalDeviceProperties` dari `libvulkan.so.1`.
+    let (enum_fn, props_fn) = unsafe {
+        let ep = (vk.get_instance_proc_addr)(instance, c"vkEnumeratePhysicalDevices".as_ptr());
+        let pp = (vk.get_instance_proc_addr)(instance, c"vkGetPhysicalDeviceProperties".as_ptr());
+        if ep.is_null() || pp.is_null() {
+            return Err("missing vkEnumeratePhysicalDevices or vkGetPhysicalDeviceProperties".to_string());
+        }
+        let enum_fn: SysVkEnumPhysicalDevices = core::mem::transmute(ep);
+        let props_fn: SysVkGetPhysicalDeviceProps = core::mem::transmute(pp);
+        (enum_fn, props_fn)
+    };
+
+    let mut count: u32 = 0;
+    // SAFETY: Query jumlah physical devices; output null diizinkan oleh spesifikasi Vulkan.
+    let rc0 = unsafe { enum_fn(instance, &mut count, core::ptr::null_mut()) };
+    if rc0 != VK_SUCCESS {
+        return Err(format!("vkEnumeratePhysicalDevices count failed (rc={rc0})"));
+    }
+    let len = usize::try_from(count).unwrap_or(0);
+    if len == 0 {
+        return Ok(None);
+    }
+    let mut handles = vec![0u64; len];
+    let mut actual_count = count;
+    // SAFETY: `handles` berukuran tepat `count` elemen.
+    let rc1 = unsafe { enum_fn(instance, &mut actual_count, handles.as_mut_ptr()) };
+    if rc1 != VK_SUCCESS && rc1 != VK_INCOMPLETE {
+        return Err(format!("vkEnumeratePhysicalDevices failed (rc={rc1})"));
+    }
+    handles.truncate(usize::try_from(actual_count).unwrap_or(len));
+    let mut props_list = Vec::with_capacity(handles.len());
+    for &dev in &handles {
+        let mut props = super::gpu_select::VkPhysicalDevicePropertiesHeader::zeroed();
+        // SAFETY: `dev` valid berasal dari `enum_fn`, `props` writable 824 byte.
+        unsafe { props_fn(dev, &mut props) };
+        props_list.push(props);
+    }
+    Ok(Some((handles, props_list)))
+}
+
+extern "win64" fn vk_enumerate_physical_devices(
+    instance: u64,
+    count_out: *mut u32,
+    devices_out: *mut u64,
+) -> i32 {
+    if count_out.is_null() {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    let Ok(vk) = VulkanLibrary::get() else {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    };
+    let _loader_guard = lock_loader();
+    let Ok(enumerated) = enumerate_raw_physical_devices_with_props(vk, instance) else {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    };
+    let Some((raw_handles, props_list)) = enumerated else {
+        // SAFETY: `count_out` telah diverifikasi non-null.
+        unsafe { count_out.write(0) };
+        return VK_SUCCESS;
+    };
+    let descriptors: Vec<_> = props_list
+        .iter()
+        .map(super::gpu_select::descriptor_from_props)
+        .collect();
+    let selector = super::gpu_select::active_gpu_selector();
+    let (ordered, fell_back) =
+        super::gpu_select::resolve_ordered_gpu_indices(&descriptors, &selector);
+    if fell_back {
+        eprintln!("[GPU] warning: configured GPU selector matched 0 device(s); falling back to auto order");
+    }
+    // SAFETY: Pemanggil Win64 menjamin validitas `count_out` dan kapasitas `devices_out`.
+    unsafe {
+        super::gpu_select::write_selected_physical_devices(
+            &raw_handles,
+            &ordered,
+            count_out,
+            devices_out,
+        )
+    }
+}
+
 fn override_proc_addr(name: &str) -> Option<usize> {
     let addr = match name {
         "vkGetInstanceProcAddr" => (vk_get_instance_proc_addr as *const ()).addr(),
@@ -581,6 +679,7 @@ fn override_proc_addr(name: &str) -> Option<usize> {
             (vk_enumerate_instance_layer_properties as *const ()).addr()
         }
         "vkEnumerateInstanceVersion" => (vk_enumerate_instance_version as *const ()).addr(),
+        "vkEnumeratePhysicalDevices" => (vk_enumerate_physical_devices as *const ()).addr(),
         "vkCreateInstance" => (vk_create_instance as *const ()).addr(),
         "vkCreateWin32SurfaceKHR" => (vk_create_win32_surface_khr as *const ()).addr(),
         "vkGetPhysicalDeviceWin32PresentationSupportKHR" => {
