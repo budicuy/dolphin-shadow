@@ -18,7 +18,7 @@ use windows_runtime::core::module_table::{BuiltinModuleRegistry, BuiltinPriority
 pub fn register_core_builtins(builtins: &mut BuiltinModuleRegistry) {
     builtins.register(
         "kernel32.dll",
-        handles::BUILTIN_KERNEL32_HANDLE,
+        handles::kernel32_module_handle(),
         kernel32::resolve_kernel32_symbol,
     );
     builtins.register(
@@ -43,7 +43,7 @@ pub fn register_core_builtins(builtins: &mut BuiltinModuleRegistry) {
     );
     builtins.register(
         "ntdll.dll",
-        handles::BUILTIN_NTDLL_HANDLE,
+        handles::ntdll_module_handle(),
         ntdll::resolve_ntdll_symbol,
     );
     builtins.register(

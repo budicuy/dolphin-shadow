@@ -202,6 +202,48 @@ pub const ALL_BUILTIN_HANDLES: [(&str, ModuleHandle); 64] = [
     ("pdh.dll", BUILTIN_PDH_HANDLE),
 ];
 
+#[repr(C, align(4096))]
+struct AlignedPeStub([u8; 4096]);
+
+const fn build_minimal_pe64_stub() -> AlignedPeStub {
+    let mut b = [0u8; 4096];
+    // DOS header: "MZ" + e_lfanew = 0x40.
+    b[0] = b'M';
+    b[1] = b'Z';
+    b[0x3C] = 0x40;
+    // PE signature: "PE\0\0".
+    b[0x40] = b'P';
+    b[0x41] = b'E';
+    // IMAGE_FILE_HEADER: AMD64, SizeOfOptionalHeader=0xF0, DLL.
+    b[0x44] = 0x64;
+    b[0x45] = 0x86;
+    b[0x54] = 0xF0;
+    b[0x56] = 0x22;
+    b[0x57] = 0x20;
+    // IMAGE_OPTIONAL_HEADER64: Magic=0x020B, SizeOfImage=0x1000, SizeOfHeaders=0x200, 16 dirs.
+    b[0x58] = 0x0B;
+    b[0x59] = 0x02;
+    b[0x91] = 0x10;
+    b[0x95] = 0x02;
+    b[0xC4] = 16;
+    AlignedPeStub(b)
+}
+
+static KERNEL32_PE_STUB: AlignedPeStub = build_minimal_pe64_stub();
+static NTDLL_PE_STUB: AlignedPeStub = build_minimal_pe64_stub();
+
+/// kernel32_module_handle - Mengembalikan `HMODULE` `kernel32.dll` ber-header PE64 minimal valid.
+pub fn kernel32_module_handle() -> ModuleHandle {
+    let addr = core::ptr::addr_of!(KERNEL32_PE_STUB.0).addr();
+    ModuleHandle(u64::try_from(addr).unwrap_or(BUILTIN_KERNEL32_HANDLE.0))
+}
+
+/// ntdll_module_handle - Mengembalikan `HMODULE` `ntdll.dll` ber-header PE64 minimal valid.
+pub fn ntdll_module_handle() -> ModuleHandle {
+    let addr = core::ptr::addr_of!(NTDLL_PE_STUB.0).addr();
+    ModuleHandle(u64::try_from(addr).unwrap_or(BUILTIN_NTDLL_HANDLE.0))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -223,5 +265,34 @@ mod tests {
         }
         assert_eq!(BUILTIN_DWRITE_HANDLE.0, 0xFFFF_0000_0000_0032);
         assert_eq!(BUILTIN_PDH_HANDLE.0, 0xFFFF_0000_0000_0040);
+    }
+
+    #[test]
+    fn core_module_handles_point_to_distinct_minimal_pe64_headers() {
+        let k32 = kernel32_module_handle();
+        let ntdll = ntdll_module_handle();
+        assert_ne!(k32, ntdll);
+        assert_ne!(k32.0, 0);
+        assert_ne!(ntdll.0, 0);
+        for handle in [k32, ntdll] {
+            let ptr = core::ptr::with_exposed_provenance::<u8>(
+                usize::try_from(handle.0).unwrap_or(0),
+            );
+            // SAFETY: `kernel32_module_handle()` / `ntdll_module_handle()` mengarah ke stub PE64 4 KiB statis.
+            unsafe {
+                assert_eq!(ptr.cast::<u16>().read_unaligned(), 0x5A4D);
+                let e_lfanew = usize::try_from(ptr.add(0x3C).cast::<u32>().read_unaligned())
+                    .unwrap_or(0);
+                assert_eq!(ptr.add(e_lfanew).cast::<u32>().read_unaligned(), 0x0000_4550);
+                assert_eq!(
+                    ptr.add(e_lfanew + 0x18).cast::<u16>().read_unaligned(),
+                    0x020B
+                );
+                assert_eq!(
+                    ptr.add(e_lfanew + 0x88).cast::<u32>().read_unaligned(),
+                    0
+                );
+            }
+        }
     }
 }
