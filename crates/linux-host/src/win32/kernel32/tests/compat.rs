@@ -17,6 +17,7 @@ use crate::win32::shell::{
     shlwapi::{resolve_shlwapi_ext_symbol, shlwapi_path_find_extension_w, shlwapi_path_remove_extension_w},
 };
 use crate::win32::kernel32::compat::*;
+use crate::win32::kernel32::stubs::GroupAffinityLayout;
 use crate::win32::ws2_32::resolve_ws2_32_ext_symbol;
     use portable_executable::SymbolLookup;
     use windows_runtime::symbols::SymbolRegistry;
@@ -292,5 +293,150 @@ use crate::win32::ws2_32::resolve_ws2_32_ext_symbol;
             assert_eq!(find_change(core::ptr::null(), 0, 0), INVALID_HANDLE_VALUE);
         }
     }
+
+    fn with_test_thread_context<F: FnOnce()>(f: F) {
+        let _serial = super::ACTIVE_RUNTIME_TEST_LOCK.lock();
+        let mut thread_ctx = match crate::runtime::thread::ThreadContext::allocate(
+            0x1_4000_0000,
+            0x7FFF_1000,
+            0x7FFF_0000,
+        ) {
+            Ok(c) => c,
+            Err(err) => panic!("ThreadContext allocate failed: {err:?}"),
+        };
+        let self_ptr = core::ptr::from_mut(&mut thread_ctx);
+        thread_ctx.set_host_context_ptr(self_ptr);
+        assert_eq!(thread_ctx.install_gs(), Ok(()));
+        f();
+    }
+
+    #[test]
+    fn kernel32_query_full_process_image_name_a_happy_truncates_and_rejects_null() {
+        with_test_thread_context(|| {
+            let mut buf = [0xAAu8; 512];
+            let mut size = 512u32;
+            set_current_last_error(0);
+            assert_eq!(
+                k32_query_full_process_image_name_a(
+                    u64::MAX,
+                    0,
+                    core::ptr::null_mut(),
+                    core::ptr::null_mut(),
+                ),
+                0
+            );
+            assert_eq!(get_current_last_error(), ERROR_INVALID_PARAMETER);
+
+            set_current_last_error(0);
+            assert_eq!(
+                k32_query_full_process_image_name_a(
+                    u64::MAX,
+                    0,
+                    core::ptr::null_mut(),
+                    &mut size,
+                ),
+                0
+            );
+            assert_eq!(get_current_last_error(), ERROR_INVALID_PARAMETER);
+
+            let mut wide = [0u16; 512];
+            let mut wide_len = 512u32;
+            let has_image = k32_query_full_process_image_name_w(
+                u64::MAX,
+                0,
+                wide.as_mut_ptr(),
+                &mut wide_len,
+            ) != 0
+                && wide_len > 0;
+            let ret =
+                k32_query_full_process_image_name_a(u64::MAX, 0, buf.as_mut_ptr(), &mut size);
+            if has_image {
+                assert_eq!(ret, 1);
+                assert!(size > 0 && usize::try_from(size).unwrap_or(512) < buf.len());
+                assert_eq!(buf[usize::try_from(size).unwrap_or(0)], 0);
+                let mut small = [0u8; 4];
+                let mut small_len = 4u32;
+                set_current_last_error(0);
+                assert_eq!(
+                    k32_query_full_process_image_name_a(
+                        u64::MAX,
+                        0,
+                        small.as_mut_ptr(),
+                        &mut small_len,
+                    ),
+                    0
+                );
+                assert_eq!(get_current_last_error(), ERROR_INSUFFICIENT_BUFFER);
+            } else {
+                assert_eq!(ret, 0);
+                assert_eq!(size, 0);
+            }
+            assert!(
+                resolve_kernel32_symbol(SymbolLookup::Name("QueryFullProcessImageNameA")).is_some()
+            );
+        });
+    }
+
+    #[test]
+    fn kernel32_numa_and_group_count_return_single_node_mask_0xff() {
+        with_test_thread_context(|| {
+            assert_eq!(k32_get_active_processor_group_count(), 1);
+            let mut mask = 0u64;
+            assert_eq!(k32_get_numa_node_processor_mask(0, &mut mask), 1);
+            assert_eq!(mask, 0x00FF);
+            set_current_last_error(0);
+            assert_eq!(k32_get_numa_node_processor_mask(1, &mut mask), 0);
+            assert_eq!(get_current_last_error(), ERROR_INVALID_PARAMETER);
+            set_current_last_error(0);
+            assert_eq!(k32_get_numa_node_processor_mask(0, core::ptr::null_mut()), 0);
+            assert_eq!(get_current_last_error(), ERROR_INVALID_PARAMETER);
+            assert!(
+                resolve_kernel32_symbol(SymbolLookup::Name("GetActiveProcessorGroupCount"))
+                    .is_some()
+            );
+            assert!(
+                resolve_kernel32_symbol(SymbolLookup::Name("GetNumaNodeProcessorMask")).is_some()
+            );
+        });
+    }
+
+    #[test]
+    fn kernel32_set_thread_group_affinity_validates_group_zero_and_writes_previous() {
+        with_test_thread_context(|| {
+            let ga_ok = GroupAffinityLayout {
+                mask: 0x000F,
+                group: 0,
+                reserved: [0; 3],
+            };
+            let mut prev = GroupAffinityLayout {
+                mask: 0,
+                group: 9,
+                reserved: [1; 3],
+            };
+            assert_eq!(k32_set_thread_group_affinity(0, &ga_ok, &mut prev), 1);
+            assert_eq!(prev.mask, 0x00FF);
+            assert_eq!(prev.group, 0);
+            assert_eq!(prev.reserved, [0; 3]);
+
+            let ga_bad = GroupAffinityLayout {
+                mask: 0x000F,
+                group: 1,
+                reserved: [0; 3],
+            };
+            set_current_last_error(0);
+            assert_eq!(k32_set_thread_group_affinity(0, &ga_bad, &mut prev), 0);
+            assert_eq!(get_current_last_error(), ERROR_INVALID_PARAMETER);
+            set_current_last_error(0);
+            assert_eq!(
+                k32_set_thread_group_affinity(0, core::ptr::null(), &mut prev),
+                0
+            );
+            assert_eq!(get_current_last_error(), ERROR_INVALID_PARAMETER);
+            assert!(
+                resolve_kernel32_symbol(SymbolLookup::Name("SetThreadGroupAffinity")).is_some()
+            );
+        });
+    }
+
 
 

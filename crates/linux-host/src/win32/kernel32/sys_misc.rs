@@ -5,6 +5,7 @@ use core::sync::atomic::{Ordering, fence};
 use portable_executable::VirtualAddress;
 
 use super::*;
+use super::stubs::GroupAffinityLayout;
 use crate::platform::syscall::sys_clock_gettime_monotonic_ns;
 
 // --- System, Heap, Process, String, Unwind, Misc (17 simbol) ---
@@ -230,6 +231,105 @@ pub(super) extern "win64" fn k32_lstrcmpi_a(lhs: *const u8, rhs: *const u8) -> i
     0
 }
 
+/// k32_query_full_process_image_name_a - Mengembalikan path citra proses dalam ANSI null-terminated.
+pub(super) extern "win64" fn k32_query_full_process_image_name_a(
+    process: u64,
+    flags: u32,
+    exe_name: *mut u8,
+    size_in_out: *mut u32,
+) -> i32 {
+    if exe_name.is_null() || size_in_out.is_null() {
+        set_current_last_error(ERROR_INVALID_PARAMETER);
+        trace_named_call("kernel32.dll", "QueryFullProcessImageNameA", 0);
+        return 0;
+    }
+    // SAFETY: `size_in_out` sudah diverifikasi non-null dan writable 4 byte.
+    let cap = unsafe { size_in_out.read_unaligned() };
+    let mut wide = [0u16; 1024];
+    let mut wide_len = u32::try_from(wide.len()).unwrap_or(1024);
+    let ok = k32_query_full_process_image_name_w(process, flags, wide.as_mut_ptr(), &mut wide_len);
+    if ok == 0 || wide_len == 0 {
+        // SAFETY: `size_in_out` sudah diverifikasi non-null.
+        unsafe { size_in_out.write_unaligned(0) };
+        trace_named_call("kernel32.dll", "QueryFullProcessImageNameA", 0);
+        return 0;
+    }
+    let src_len = usize::try_from(wide_len).unwrap_or(0).min(wide.len());
+    let needed_with_nul = src_len.saturating_add(1);
+    let cap_usize = usize::try_from(cap).unwrap_or(0);
+    if cap_usize < needed_with_nul {
+        set_current_last_error(ERROR_INSUFFICIENT_BUFFER);
+        trace_named_call("kernel32.dll", "QueryFullProcessImageNameA", 0);
+        return 0;
+    }
+    for (idx, &ch) in wide[..src_len].iter().enumerate() {
+        let byte = u8::try_from(ch).unwrap_or(b'?');
+        // SAFETY: `exe_name` memiliki kapasitas >= `src_len + 1` byte.
+        unsafe { exe_name.add(idx).write_unaligned(byte) };
+    }
+    // SAFETY: Slot null terminator berada di `src_len < cap_usize`.
+    unsafe {
+        exe_name.add(src_len).write_unaligned(0);
+        size_in_out.write_unaligned(u32::try_from(src_len).unwrap_or(0));
+    }
+    trace_named_call("kernel32.dll", "QueryFullProcessImageNameA", 1);
+    1
+}
+
+/// k32_get_numa_node_processor_mask - Mengembalikan mask 8 CPU logis (`0x00FF`) untuk node 0.
+pub(super) extern "win64" fn k32_get_numa_node_processor_mask(
+    node: u8,
+    processor_mask: *mut u64,
+) -> i32 {
+    if processor_mask.is_null() || node != 0 {
+        set_current_last_error(ERROR_INVALID_PARAMETER);
+        trace_named_call("kernel32.dll", "GetNumaNodeProcessorMask", 0);
+        return 0;
+    }
+    // SAFETY: `processor_mask` sudah diverifikasi non-null dan writable 8 byte.
+    unsafe { processor_mask.write_unaligned(0x00FF) };
+    trace_named_call("kernel32.dll", "GetNumaNodeProcessorMask", 1);
+    1
+}
+
+/// k32_get_active_processor_group_count - Mengembalikan jumlah grup prosesor aktif (`1`).
+pub(super) extern "win64" fn k32_get_active_processor_group_count() -> u16 {
+    trace_named_call("kernel32.dll", "GetActiveProcessorGroupCount", 1);
+    1
+}
+
+/// k32_set_thread_group_affinity - Memvalidasi grup `0` dan mengisi `previous` dengan mask aktif `0x00FF`.
+pub(super) extern "win64" fn k32_set_thread_group_affinity(
+    _thread: u64,
+    group_affinity: *const GroupAffinityLayout,
+    previous: *mut GroupAffinityLayout,
+) -> i32 {
+    if group_affinity.is_null() {
+        set_current_last_error(ERROR_INVALID_PARAMETER);
+        trace_named_call("kernel32.dll", "SetThreadGroupAffinity", 0);
+        return 0;
+    }
+    // SAFETY: `group_affinity` sudah diverifikasi non-null dan berukuran 16 byte.
+    let req = unsafe { group_affinity.read_unaligned() };
+    if req.group != 0 {
+        set_current_last_error(ERROR_INVALID_PARAMETER);
+        trace_named_call("kernel32.dll", "SetThreadGroupAffinity", 0);
+        return 0;
+    }
+    if !previous.is_null() {
+        // SAFETY: `previous` sudah diverifikasi non-null dan writable 16 byte.
+        unsafe {
+            previous.write_unaligned(GroupAffinityLayout {
+                mask: 0x00FF,
+                group: 0,
+                reserved: [0; 3],
+            });
+        }
+    }
+    trace_named_call("kernel32.dll", "SetThreadGroupAffinity", 1);
+    1
+}
+
 pub(super) extern "win64" fn k32_lstrcpy_a(dst: *mut u8, src: *const u8) -> *mut u8 {
     if dst.is_null() || src.is_null() {
         return core::ptr::null_mut();
@@ -279,6 +379,12 @@ pub fn resolve_kernel32_iocp_symbol(name: &str) -> Option<VirtualAddress> {
         "GetDiskFreeSpaceW" => (k32_get_disk_free_space_w as *const ()).addr(),
         "GetFullPathNameA" => (k32_get_full_path_name_a as *const ()).addr(),
         "GetNumaHighestNodeNumber" => (k32_get_numa_highest_node_number as *const ()).addr(),
+        "GetNumaNodeProcessorMask" => (k32_get_numa_node_processor_mask as *const ()).addr(),
+        "GetActiveProcessorGroupCount" => {
+            (k32_get_active_processor_group_count as *const ()).addr()
+        }
+        "SetThreadGroupAffinity" => (k32_set_thread_group_affinity as *const ()).addr(),
+        "QueryFullProcessImageNameA" => (k32_query_full_process_image_name_a as *const ()).addr(),
         "GetPrivateProfileStringW" => (k32_get_private_profile_string_w as *const ()).addr(),
         "GetQueuedCompletionStatus" => (k32_get_queued_completion_status as *const ()).addr(),
         "GetTempPathA" => (k32_get_temp_path_a as *const ()).addr(),
