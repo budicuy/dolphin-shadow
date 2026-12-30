@@ -443,7 +443,7 @@ pub(super) extern "win64" fn advapi32_convert_sid_to_string_sid_w(
     string_sid_out: *mut *mut u16,
 ) -> i32 {
     if sid.is_null() || string_sid_out.is_null() {
-        crate::win64_api::set_current_last_error(87); // ERROR_INVALID_PARAMETER
+        crate::win32::kernel32::set_current_last_error(87); // ERROR_INVALID_PARAMETER
         return 0;
     }
     // SAFETY: Struktur `SID` biner minimal 8 byte (revision, sub_auth_count, 6-byte BE authority).
@@ -457,20 +457,20 @@ pub(super) extern "win64" fn advapi32_convert_sid_to_string_sid_w(
         (rev, cnt, auth_val)
     };
     if raw_sub_count > 15 {
-        crate::win64_api::set_current_last_error(1337); // ERROR_INVALID_SID
+        crate::win32::kernel32::set_current_last_error(1337); // ERROR_INVALID_SID
         return 0;
     }
     let sub_count = raw_sub_count;
     let mut text = SmallVec::<[u8; 96]>::new();
     let _ = core::fmt::Write::write_fmt(
-        &mut crate::win64_api::StackFmtBuf(&mut text),
+        &mut crate::win32::kernel32::StackFmtBuf(&mut text),
         format_args!("S-{revision}-{auth}"),
     );
     for idx in 0..sub_count {
         // SAFETY: Pemanggil menjamin `sid` memuat `sub_count` sub-authority `u32` mulai offset 8.
         let sub = unsafe { sid.add(8 + idx * 4).cast::<u32>().read_unaligned() };
         let _ = core::fmt::Write::write_fmt(
-            &mut crate::win64_api::StackFmtBuf(&mut text),
+            &mut crate::win32::kernel32::StackFmtBuf(&mut text),
             format_args!("-{sub}"),
         );
     }
@@ -478,7 +478,7 @@ pub(super) extern "win64" fn advapi32_convert_sid_to_string_sid_w(
     let mut wide = windows_runtime::core::unicode::utf8_to_utf16le(text_str);
     wide.push(0);
     let bytes_needed = u64::try_from(wide.len().saturating_mul(2)).unwrap_or(2);
-    let alloc_ptr = crate::win64_api::win64_heap_alloc(
+    let alloc_ptr = crate::win32::kernel32::win64_heap_alloc(
         windows_runtime::core::nt_types::Handle::PROCESS_HEAP_HANDLE.0,
         0x0000_0008,
         bytes_needed,
@@ -637,7 +637,7 @@ pub fn resolve_advapi32_ext_symbol(name: &str) -> Option<VirtualAddress> {
             if let Some(va) = crate::win32::advapi32::resolve_token_crypto_symbol(name) {
                 return Some(va);
             }
-            return crate::win32::kernel32::ext_a::resolve_advapi32_wave5a_symbol(name);
+            return crate::win32::kernel32::ext_a::resolve_advapi32_compat_symbol(name);
         }
     };
     Some(VirtualAddress::new(u64::try_from(addr).ok()?))

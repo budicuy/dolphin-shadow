@@ -9,7 +9,7 @@ use portable_executable::{SymbolLookup, VirtualAddress};
 use smallvec::SmallVec;
 
 use crate::runtime::sync_primitives::FutexLock;
-pub(crate) use crate::win64_api::trace_named_call;
+pub(crate) use crate::win32::kernel32::trace_named_call;
 
 /// Handle sintetis modul builtin `advapi32.dll`.
 pub use crate::win32::handles::BUILTIN_ADVAPI32_HANDLE;
@@ -112,7 +112,7 @@ pub(crate) extern "win64" fn ntdll_rtl_init_unicode_string(
 }
 
 pub(crate) extern "win64" fn ntdll_rtl_pc_to_file_header(pc: u64, base_out: *mut u64) -> u64 {
-    let base = crate::win64_api::with_active_runtime(|state| {
+    let base = crate::win32::kernel32::with_active_runtime(|state| {
         state
             .module_loader
             .get_module_handle_by_address(VirtualAddress::new(pc))
@@ -183,10 +183,10 @@ pub(crate) extern "win64" fn ntdll_nt_query_information_thread(
         unsafe { ret_len.write_unaligned(0) };
     }
     let status = 0xC000_0003u32; // STATUS_INVALID_INFO_CLASS
-    if crate::win64_api::is_loader_trace_enabled() {
+    if crate::win32::kernel32::is_loader_trace_enabled() {
         let mut line = SmallVec::<[u8; 96]>::new();
         let _ = core::fmt::Write::write_fmt(
-            &mut crate::win64_api::StackFmtBuf(&mut line),
+            &mut crate::win32::kernel32::StackFmtBuf(&mut line),
             format_args!("[NTQIT] unsupported class={info_class} len={info_len}\n"),
         );
         let _ = crate::platform::syscall::sys_write(crate::platform::syscall::FileDescriptor::from_raw(2), &line);
@@ -256,7 +256,7 @@ pub(crate) extern "win64" fn ntdll_rtl_verify_version_info(
     type_mask: u32,
     condition_mask: u64,
 ) -> u32 {
-    let status = if crate::kernel32_wave3a::verify_windows_version_info(
+    let status = if crate::win32::kernel32::verify_windows_version_info(
         ver_info,
         type_mask,
         condition_mask,
@@ -319,7 +319,7 @@ pub(crate) extern "win64" fn ntdll_nt_query_system_information(
     if info_class == 5 {
         let len_usize = usize::try_from(info_len).unwrap_or(0);
         let pid = crate::platform::syscall::sys_getpid();
-        let res = crate::win64_api::with_active_runtime(|state| {
+        let res = crate::win32::kernel32::with_active_runtime(|state| {
             let mut slice_buf: &mut [u8] = if info_buf.is_null() || len_usize == 0 {
                 &mut []
             } else {
@@ -517,14 +517,14 @@ pub(crate) extern "win64" fn ntdll_nt_query_section(
         trace_named_call("ntdll.dll", "NtQuerySection", u64::from(STATUS_INFO_LENGTH_MISMATCH));
         return STATUS_INFO_LENGTH_MISMATCH;
     }
-    let mid_opt = crate::win64_api::with_active_runtime(|state| {
+    let mid_opt = crate::win32::kernel32::with_active_runtime(|state| {
         match state.handles.get(windows_runtime::core::nt_types::Handle(section_handle)) {
             Some(windows_runtime::core::handle_table::HandleEntry::FileMapping(mid)) => Some(mid.0),
             _ => None,
         }
     })
     .flatten();
-    let Some(size) = mid_opt.and_then(crate::kernel32_wave3a::file_mapping_size_for_id) else {
+    let Some(size) = mid_opt.and_then(crate::win32::kernel32::file_mapping_size_for_id) else {
         trace_named_call("ntdll.dll", "NtQuerySection", u64::from(STATUS_INVALID_HANDLE));
         return STATUS_INVALID_HANDLE;
     };
@@ -595,7 +595,7 @@ pub(crate) extern "win64" fn ntdll_nt_query_object(
         trace_named_call("ntdll.dll", "NtQueryObject", u64::from(STATUS_INVALID_HANDLE));
         return STATUS_INVALID_HANDLE;
     }
-    let granted_opt = crate::win64_api::with_runtime(|state| {
+    let granted_opt = crate::win32::kernel32::with_runtime(|state| {
         let entry = state.handles.get(windows_runtime::Handle(handle))?;
         let access = match entry {
             windows_runtime::core::handle_table::HandleEntry::File(raw_fd) => {
@@ -635,7 +635,7 @@ pub(crate) extern "win64" fn ntdll_nt_query_object(
 }
 
 pub(crate) extern "win64" fn ntdll_nt_close(handle: u64) -> u32 {
-    let status = if crate::win64_api::win64_close_handle(handle) == 1 {
+    let status = if crate::win32::kernel32::win64_close_handle(handle) == 1 {
         STATUS_SUCCESS
     } else {
         STATUS_INVALID_HANDLE
@@ -726,7 +726,7 @@ pub(crate) extern "win64" fn ntdll_rtl_delete_growable_function_table(dynamic_ta
 }
 
 pub(crate) extern "win64" fn ntdll_rtl_get_last_nt_status() -> u32 {
-    let status = crate::win64_api::get_current_last_nt_status();
+    let status = crate::win32::kernel32::get_current_last_nt_status();
     trace_named_call("ntdll.dll", "RtlGetLastNtStatus", u64::from(status));
     status
 }
@@ -762,7 +762,7 @@ pub fn resolve_ntdll_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> 
             (ntdll_rtl_add_growable_function_table as *const ()).addr()
         }
         "RtlAddVectoredExceptionHandler" => {
-            (crate::win64_api::win64_add_vectored_exception_handler as *const ()).addr()
+            (crate::win32::kernel32::win64_add_vectored_exception_handler as *const ()).addr()
         }
         "RtlCaptureStackBackTrace" => (ntdll_rtl_capture_stack_back_trace as *const ()).addr(),
         "RtlDeleteGrowableFunctionTable" => {
@@ -780,7 +780,7 @@ pub fn resolve_ntdll_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> 
         "RtlInitUnicodeString" => (ntdll_rtl_init_unicode_string as *const ()).addr(),
         "RtlPcToFileHeader" => (ntdll_rtl_pc_to_file_header as *const ()).addr(),
         "RtlRemoveVectoredExceptionHandler" => {
-            (crate::win64_api::win64_remove_vectored_exception_handler as *const ()).addr()
+            (crate::win32::kernel32::win64_remove_vectored_exception_handler as *const ()).addr()
         }
         "RtlVerifyVersionInfo" => (ntdll_rtl_verify_version_info as *const ()).addr(),
         "__C_specific_handler" => (crate::win32::msvcrt::vcr_c_specific_handler as *const ()).addr(),

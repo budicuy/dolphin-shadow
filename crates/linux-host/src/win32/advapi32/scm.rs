@@ -13,7 +13,7 @@ use windows_runtime::sync::service_table::{
 use windows_runtime::core::unicode::utf8_to_utf16le;
 
 use crate::platform::syscall::{FileDescriptor, sys_getpid, sys_write};
-use crate::win64_api::{
+use crate::win32::kernel32::{
     StackWriter, read_wide_c_str, set_last_error_code_inner, trace_named_call, with_runtime,
 };
 

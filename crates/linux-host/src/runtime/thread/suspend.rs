@@ -12,7 +12,7 @@ use crate::platform::syscall::{
     SA_ONSTACK, SA_RESTART, SA_RESTORER, SA_SIGINFO, SigAction, sys_futex_wait, sys_futex_wake,
     sys_getpid, sys_gettid, sys_rt_sigaction, sys_tgkill,
 };
-use crate::win64_api::{
+use crate::win32::kernel32::{
     set_current_last_error, trace_named_call, win64_rtl_capture_context, with_runtime,
 };
 

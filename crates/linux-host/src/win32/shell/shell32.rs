@@ -218,7 +218,7 @@ define_traced_stub!(sh32_stub_exec, "shell32.dll", "ShellExecuteW", StubReturnKi
 pub fn resolve_shell32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> {
     let name = match lookup {
         SymbolLookup::Name(n) => n,
-        SymbolLookup::Ordinal(_) => return crate::cef_os_wave5b::resolve_shell32_wave5b_symbol(lookup),
+        SymbolLookup::Ordinal(_) => return resolve_shell32_ext_symbol(lookup),
     };
     let addr = match name {
         "SHGetKnownFolderPath" => (shell32_sh_get_known_folder_path as *const ()).addr(),
@@ -227,7 +227,92 @@ pub fn resolve_shell32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress
         "CommandLineToArgvW" => (shell32_command_line_to_argv_w as *const ()).addr(),
         "SHFileOperationW" => (sh32_stub_file_op as *const ()).addr(),
         "ShellExecuteW" => (sh32_stub_exec as *const ()).addr(),
-        _ => return crate::cef_os_wave5b::resolve_shell32_wave5b_symbol(lookup),
+        _ => return resolve_shell32_ext_symbol(lookup),
+    };
+    Some(VirtualAddress::new(u64::try_from(addr).ok()?))
+}
+
+
+
+extern "win64" fn shell32_sh_get_special_folder_path_w(
+    _hwnd: u64,
+    out_buf: *mut u16,
+    _csidl: i32,
+    _create: i32,
+) -> i32 {
+    if out_buf.is_null() {
+        return 0;
+    }
+    let fallback = windows_runtime::core::unicode::utf8_to_utf16le(r"C:\users\player\AppData\Local");
+    // SAFETY: Kontrak `SHGetSpecialFolderPathW` menjamin buffer `MAX_PATH` (260 unit UTF-16).
+    unsafe {
+        core::ptr::copy_nonoverlapping(fallback.as_ptr(), out_buf, fallback.len());
+        out_buf.add(fallback.len()).write(0);
+    }
+    1
+}
+
+pub(crate) extern "win64" fn sh32_ord_680() -> i32 {
+    0 // IsUserAnAdmin -> FALSE
+}
+
+// --- `shell32.dll` (+19 bernama, +3 ordinal) ---
+define_traced_stub!(shell32_ext_070, "shell32.dll", "DragQueryFileW", StubReturnKind::Zero);
+define_traced_stub!(shell32_ext_071, "shell32.dll", "SHAppBarMessage", StubReturnKind::Zero);
+define_traced_stub!(shell32_ext_072, "shell32.dll", "SHBrowseForFolderW", StubReturnKind::Zero);
+define_traced_stub!(shell32_ext_073, "shell32.dll", "SHChangeNotify", StubReturnKind::Zero);
+define_traced_stub!(shell32_ext_074, "shell32.dll", "SHCreateItemFromParsingName", StubReturnKind::Hresult(0x8000_4001u32));
+define_traced_stub!(shell32_ext_075, "shell32.dll", "SHGetDesktopFolder", StubReturnKind::Hresult(0x8000_4001u32));
+define_traced_stub!(shell32_ext_076, "shell32.dll", "SHGetFileInfoW", StubReturnKind::Zero);
+define_traced_stub!(shell32_ext_077, "shell32.dll", "SHGetMalloc", StubReturnKind::Hresult(0x8000_4001u32));
+define_traced_stub!(shell32_ext_078, "shell32.dll", "SHGetPathFromIDListW", StubReturnKind::Zero);
+define_traced_stub!(shell32_ext_079, "shell32.dll", "SHGetPropertyStoreForWindow", StubReturnKind::Hresult(0x8000_4001u32));
+define_traced_stub!(shell32_ext_080, "shell32.dll", "SHGetSpecialFolderLocation", StubReturnKind::Hresult(0x8000_4001u32));
+define_traced_stub!(shell32_ext_081, "shell32.dll", "SHGetStockIconInfo", StubReturnKind::Hresult(0x8000_4001u32));
+define_traced_stub!(shell32_ext_082, "shell32.dll", "SHOpenFolderAndSelectItems", StubReturnKind::Hresult(0x8000_4001u32));
+define_traced_stub!(shell32_ext_083, "shell32.dll", "SHOpenWithDialog", StubReturnKind::Hresult(0x8000_4001u32));
+define_traced_stub!(shell32_ext_084, "shell32.dll", "SHQueryUserNotificationState", StubReturnKind::Hresult(0x8000_4001u32));
+define_traced_stub!(shell32_ext_085, "shell32.dll", "ShellExecuteA", StubReturnKind::Zero);
+define_traced_stub!(shell32_ext_086, "shell32.dll", "ShellExecuteExW", StubReturnKind::Zero);
+define_traced_stub!(shell32_ext_087, "shell32.dll", "Shell_NotifyIconW", StubReturnKind::Zero);
+define_traced_stub!(shell32_ext_ord_2, "shell32.dll", "#2", StubReturnKind::Zero);
+define_traced_stub!(shell32_ext_ord_4, "shell32.dll", "#4", StubReturnKind::Zero);
+
+/// resolve_shell32_ext_symbol - Resolver perluasan `shell32.dll` tambahan (nama & ordinal).
+///
+/// # Parameters
+/// - `lookup`: Nama atau ordinal simbol yang diminta.
+///
+/// # Returns
+/// `Some(VirtualAddress)` jika cocok dengan perluasan tambahan.
+///
+/// # Context
+/// Dipanggil dari fallback resolver `shell32.dll`.
+pub fn resolve_shell32_ext_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> {
+    let addr = match lookup {
+        SymbolLookup::Name("DragQueryFileW") => (shell32_ext_070 as *const ()).addr(),
+        SymbolLookup::Name("SHAppBarMessage") => (shell32_ext_071 as *const ()).addr(),
+        SymbolLookup::Name("SHBrowseForFolderW") => (shell32_ext_072 as *const ()).addr(),
+        SymbolLookup::Name("SHChangeNotify") => (shell32_ext_073 as *const ()).addr(),
+        SymbolLookup::Name("SHCreateItemFromParsingName") => (shell32_ext_074 as *const ()).addr(),
+        SymbolLookup::Name("SHGetDesktopFolder") => (shell32_ext_075 as *const ()).addr(),
+        SymbolLookup::Name("SHGetFileInfoW") => (shell32_ext_076 as *const ()).addr(),
+        SymbolLookup::Name("SHGetMalloc") => (shell32_ext_077 as *const ()).addr(),
+        SymbolLookup::Name("SHGetPathFromIDListW") => (shell32_ext_078 as *const ()).addr(),
+        SymbolLookup::Name("SHGetPropertyStoreForWindow") => (shell32_ext_079 as *const ()).addr(),
+        SymbolLookup::Name("SHGetSpecialFolderLocation") => (shell32_ext_080 as *const ()).addr(),
+        SymbolLookup::Name("SHGetSpecialFolderPathW") => (shell32_sh_get_special_folder_path_w as *const ()).addr(),
+        SymbolLookup::Name("SHGetStockIconInfo") => (shell32_ext_081 as *const ()).addr(),
+        SymbolLookup::Name("SHOpenFolderAndSelectItems") => (shell32_ext_082 as *const ()).addr(),
+        SymbolLookup::Name("SHOpenWithDialog") => (shell32_ext_083 as *const ()).addr(),
+        SymbolLookup::Name("SHQueryUserNotificationState") => (shell32_ext_084 as *const ()).addr(),
+        SymbolLookup::Name("ShellExecuteA") => (shell32_ext_085 as *const ()).addr(),
+        SymbolLookup::Name("ShellExecuteExW") => (shell32_ext_086 as *const ()).addr(),
+        SymbolLookup::Name("Shell_NotifyIconW") => (shell32_ext_087 as *const ()).addr(),
+        SymbolLookup::Ordinal(2) => (shell32_ext_ord_2 as *const ()).addr(),
+        SymbolLookup::Ordinal(4) => (shell32_ext_ord_4 as *const ()).addr(),
+        SymbolLookup::Ordinal(680) => (sh32_ord_680 as *const ()).addr(),
+        _ => return None,
     };
     Some(VirtualAddress::new(u64::try_from(addr).ok()?))
 }

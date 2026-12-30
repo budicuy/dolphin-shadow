@@ -9,7 +9,7 @@ use crate::win32::crypt32::{
     CRYPTO_PROVIDER_TEST_LOCK, CryptoProvider, CryptoProviderError, set_crypto_provider,
 };
 use crate::runtime::thread::ThreadContext;
-use crate::win64_api::win64_get_last_error;
+use crate::win32::kernel32::win64_get_last_error;
 use windows_runtime::net_crypto::crypto_types::{CipherChainingMode, CryptoAlgorithm};
 
 struct TestGsGuard(ThreadContext);
@@ -35,9 +35,9 @@ impl Drop for TestGsGuard {
     }
 }
 
-struct MockWave5cCrypto;
+struct MockLegacyCrypto;
 
-impl CryptoProvider for MockWave5cCrypto {
+impl CryptoProvider for MockLegacyCrypto {
     fn hash_oneshot(
         &self,
         alg: CryptoAlgorithm,
@@ -83,10 +83,10 @@ impl CryptoProvider for MockWave5cCrypto {
     }
 }
 
-static MOCK_WAVE5C: MockWave5cCrypto = MockWave5cCrypto;
+static MOCK_LEGACY_CRYPTO: MockLegacyCrypto = MockLegacyCrypto;
 
 #[test]
-fn token_wave5c_open_get_elevation_user_sid_and_double_close_lifecycle() {
+fn token_lifecycle_open_get_elevation_user_sid_and_double_close_lifecycle() {
     let _gs = TestGsGuard::install();
     let mut tok = 0u64;
     assert_eq!(advapi32_open_process_token(u64::MAX, 0x0008, &mut tok), 1);
@@ -145,10 +145,10 @@ fn token_wave5c_open_get_elevation_user_sid_and_double_close_lifecycle() {
 }
 
 #[test]
-fn legacy_crypto_wave5c_sha256_hash_round_trip_more_data_and_destroy_safety() {
+fn legacy_crypto_sha256_hash_round_trip_more_data_and_destroy_safety() {
     let _gs = TestGsGuard::install();
     let _crypto_guard = CRYPTO_PROVIDER_TEST_LOCK.lock();
-    set_crypto_provider(Some(&MOCK_WAVE5C));
+    set_crypto_provider(Some(&MOCK_LEGACY_CRYPTO));
 
     let mut prov = 0u64;
     assert_eq!(
@@ -218,7 +218,7 @@ fn legacy_crypto_wave5c_sha256_hash_round_trip_more_data_and_destroy_safety() {
 }
 
 #[test]
-fn token_wave5c_impersonation_apis_resolve_and_validate_handles() {
+fn token_lifecycle_impersonation_apis_resolve_and_validate_handles() {
     let _gs = TestGsGuard::install();
     use portable_executable::SymbolLookup;
 

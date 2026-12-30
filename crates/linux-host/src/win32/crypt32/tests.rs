@@ -100,7 +100,7 @@ mod provider_tests {
     static MOCK_PROVIDER: MockCryptoProvider = MockCryptoProvider;
     
     fn resolve_fn(name: &str) -> *const () {
-        let Some(va) = resolve_bcrypt_wave4c_symbol(name) else {
+        let Some(va) = resolve_bcrypt_ext_symbol(name) else {
             panic!("missing bcrypt wave4c symbol: {name}");
         };
         core::ptr::with_exposed_provenance::<()>(usize::try_from(va.as_u64()).unwrap_or(0))

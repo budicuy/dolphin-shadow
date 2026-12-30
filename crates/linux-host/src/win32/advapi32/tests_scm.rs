@@ -10,8 +10,8 @@ use windows_runtime::core::nt_types::Handle;
 use windows_runtime::sync::service_table::{SERVICE_CONTROL_STOP, SERVICE_RUNNING_VALUE};
 
 use crate::runtime::sync_primitives::FutexLock;
-use crate::win64_api::tests::make_test_state_for_sibling;
-use crate::win64_api::{
+use crate::win32::kernel32::tests::make_test_state_for_sibling;
+use crate::win32::kernel32::{
     ActiveRuntimeGuard, win64_close_handle, win64_create_file_w, win64_device_io_control,
     win64_get_last_error,
 };
@@ -30,7 +30,7 @@ fn scm_device_api_full_lifecycle_registers_virtual_device_and_handles_devio() {
     thread_ctx.set_host_context_ptr(self_ptr);
     assert_eq!(thread_ctx.install_gs(), Ok(()));
 
-    let _serial = crate::win64_api::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
+    let _serial = crate::win32::kernel32::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
     let state = make_test_state_for_sibling();
     let lock = FutexLock::new(state);
     let _guard = ActiveRuntimeGuard::install(&lock);

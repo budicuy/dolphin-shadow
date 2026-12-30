@@ -121,12 +121,12 @@ fn thread_suspend_captures_worker_context_and_resumes_cleanly() {
 
 #[test]
 fn k32_resume_thread_accepts_child_process_thread_handle() {
-    let _serial = crate::win64_api::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
-    let state = crate::win64_api::tests::make_test_state_for_sibling();
+    let _serial = crate::win32::kernel32::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
+    let state = crate::win32::kernel32::tests::make_test_state_for_sibling();
     let lock = crate::runtime::sync_primitives::FutexLock::new(state);
-    let _guard = crate::win64_api::ActiveRuntimeGuard::install(&lock);
+    let _guard = crate::win32::kernel32::ActiveRuntimeGuard::install(&lock);
 
-    let h_child = crate::win64_api::with_runtime(|s| {
+    let h_child = crate::win32::kernel32::with_runtime(|s| {
         s.handles
             .insert(HandleEntry::ChildProcess(
                 windows_runtime::core::nt_types::ProcessObjectId(42),
@@ -137,5 +137,5 @@ fn k32_resume_thread_accepts_child_process_thread_handle() {
     .unwrap_or(0);
     assert_ne!(h_child, 0);
     assert_eq!(k32_resume_thread(h_child), 1);
-    let _ = crate::win64_api::win64_close_handle(h_child);
+    let _ = crate::win32::kernel32::win64_close_handle(h_child);
 }

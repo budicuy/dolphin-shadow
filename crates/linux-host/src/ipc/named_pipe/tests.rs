@@ -8,10 +8,10 @@ use super::*;
 
 #[test]
 fn named_pipe_blocks_on_ntsync_and_wakes_on_close() {
-    let _serial = crate::win64_api::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
-    let state = crate::win64_api::tests::make_test_state_for_sibling();
+    let _serial = crate::win32::kernel32::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
+    let state = crate::win32::kernel32::tests::make_test_state_for_sibling();
     let lock = crate::runtime::sync_primitives::FutexLock::new(state);
-    let _guard = crate::win64_api::ActiveRuntimeGuard::install(&lock);
+    let _guard = crate::win32::kernel32::ActiveRuntimeGuard::install(&lock);
 
     let create_va =
         portable_executable::VirtualAddress::new(u64::try_from((k32_create_named_pipe_a as *const ()).addr()).unwrap_or(0));
@@ -34,7 +34,7 @@ fn named_pipe_blocks_on_ntsync_and_wakes_on_close() {
         ));
         let connect_pipe: extern "win64" fn(
             u64,
-            *mut crate::win64_api::OverlappedLayout,
+            *mut crate::win32::kernel32::OverlappedLayout,
         ) -> i32 = core::mem::transmute(core::ptr::with_exposed_provenance::<()>(
             usize::try_from(connect_va.as_u64()).unwrap_or(0),
         ));
@@ -59,7 +59,7 @@ fn named_pipe_blocks_on_ntsync_and_wakes_on_close() {
         assert_ne!(h, u64::MAX);
 
         // ConnectNamedPipe overlapped menandai STATUS_PENDING (0x103) dan mengembalikan 0.
-        let mut ov = crate::win64_api::OverlappedLayout::default();
+        let mut ov = crate::win32::kernel32::OverlappedLayout::default();
         assert_eq!(connect_pipe(h, &mut ov), 0);
         assert_eq!(ov.internal, 0x0000_0103);
 
@@ -71,7 +71,7 @@ fn named_pipe_blocks_on_ntsync_and_wakes_on_close() {
         PIPE_ARG.store(h, core::sync::atomic::Ordering::Release);
         extern "win64" fn pipe_waiter(fn_raw: *mut u8) -> u32 {
             // SAFETY: `fn_raw` adalah alamat fungsi `ConnectNamedPipe`.
-            let f: extern "win64" fn(u64, *mut crate::win64_api::OverlappedLayout) -> i32 =
+            let f: extern "win64" fn(u64, *mut crate::win32::kernel32::OverlappedLayout) -> i32 =
                 unsafe { core::mem::transmute(fn_raw) };
             let _ = f(
                 PIPE_ARG.load(core::sync::atomic::Ordering::Acquire),
@@ -80,7 +80,7 @@ fn named_pipe_blocks_on_ntsync_and_wakes_on_close() {
             WAITER_DONE.store(1, core::sync::atomic::Ordering::Release);
             0
         }
-        let th = crate::win64_api::win64_create_thread(
+        let th = crate::win32::kernel32::win64_create_thread(
             core::ptr::null_mut(),
             0,
             Some(pipe_waiter),
@@ -97,16 +97,16 @@ fn named_pipe_blocks_on_ntsync_and_wakes_on_close() {
             0,
             "synchronous ConnectNamedPipe must block instead of failing immediately"
         );
-        assert_eq!(crate::win64_api::win64_close_handle(h), 1);
-        assert_eq!(crate::win64_api::win64_wait_for_single_object(th, 5000), 0);
+        assert_eq!(crate::win32::kernel32::win64_close_handle(h), 1);
+        assert_eq!(crate::win32::kernel32::win64_wait_for_single_object(th, 5000), 0);
         assert_eq!(WAITER_DONE.load(core::sync::atomic::Ordering::Acquire), 1);
-        let _ = crate::win64_api::win64_close_handle(th);
+        let _ = crate::win32::kernel32::win64_close_handle(th);
     }
 }
 
 #[test]
 fn named_pipe_real_unix_socket_io_peek_wait_and_cancel() {
-    let _serial = crate::win64_api::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
+    let _serial = crate::win32::kernel32::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
     let mut thread_ctx = match crate::runtime::thread::ThreadContext::allocate(
         0x1_4000_0000,
         0x7FFF_1000,
@@ -119,9 +119,9 @@ fn named_pipe_real_unix_socket_io_peek_wait_and_cancel() {
     thread_ctx.set_host_context_ptr(self_ptr);
     assert_eq!(thread_ctx.install_gs(), Ok(()));
 
-    let state = crate::win64_api::tests::make_test_state_for_sibling();
+    let state = crate::win32::kernel32::tests::make_test_state_for_sibling();
     let lock = crate::runtime::sync_primitives::FutexLock::new(state);
-    let _guard = crate::win64_api::ActiveRuntimeGuard::install(&lock);
+    let _guard = crate::win32::kernel32::ActiveRuntimeGuard::install(&lock);
 
     let pid = crate::platform::syscall::sys_getpid();
     let mut root = smallvec::SmallVec::<[u8; 128]>::new();
@@ -150,19 +150,19 @@ fn named_pipe_real_unix_socket_io_peek_wait_and_cancel() {
         panic!("ensure_ipc_subdirs failed: {err:?}");
     }
 
-    let Some(create_a_va) = crate::win64_api::resolve_kernel32_symbol(SymbolLookup::Name("CreateFileA")) else {
+    let Some(create_a_va) = crate::win32::kernel32::resolve_kernel32_symbol(SymbolLookup::Name("CreateFileA")) else {
         panic!("missing CreateFileA");
     };
-    let Some(read_va) = crate::win64_api::resolve_kernel32_symbol(SymbolLookup::Name("ReadFile")) else {
+    let Some(read_va) = crate::win32::kernel32::resolve_kernel32_symbol(SymbolLookup::Name("ReadFile")) else {
         panic!("missing ReadFile");
     };
-    let Some(write_va) = crate::win64_api::resolve_kernel32_symbol(SymbolLookup::Name("WriteFile")) else {
+    let Some(write_va) = crate::win32::kernel32::resolve_kernel32_symbol(SymbolLookup::Name("WriteFile")) else {
         panic!("missing WriteFile");
     };
-    let Some(ftype_va) = crate::win64_api::resolve_kernel32_symbol(SymbolLookup::Name("GetFileType")) else {
+    let Some(ftype_va) = crate::win32::kernel32::resolve_kernel32_symbol(SymbolLookup::Name("GetFileType")) else {
         panic!("missing GetFileType");
     };
-    let Some(ev_va) = crate::win64_api::resolve_kernel32_symbol(SymbolLookup::Name("CreateEventA")) else {
+    let Some(ev_va) = crate::win32::kernel32::resolve_kernel32_symbol(SymbolLookup::Name("CreateEventA")) else {
         panic!("missing CreateEventA");
     };
 
@@ -217,11 +217,11 @@ fn named_pipe_real_unix_socket_io_peek_wait_and_cancel() {
             let p = CANCEL_PIPE.load(Ordering::Acquire);
             let rc = k32_connect_named_pipe(p, core::ptr::null_mut());
             CANCEL_RC.store(rc, Ordering::Release);
-            CANCEL_ERR.store(crate::win64_api::win64_get_last_error(), Ordering::Release);
+            CANCEL_ERR.store(crate::win32::kernel32::win64_get_last_error(), Ordering::Release);
             0
         }
 
-        let th_cancel = crate::win64_api::win64_create_thread(
+        let th_cancel = crate::win32::kernel32::win64_create_thread(
             core::ptr::null_mut(),
             0,
             Some(cancel_worker),
@@ -231,12 +231,12 @@ fn named_pipe_real_unix_socket_io_peek_wait_and_cancel() {
         );
         assert_ne!(th_cancel, 0);
         // Wajib tetap memblokir >80 ms (tidak boleh timeout palsu).
-        assert_eq!(crate::win64_api::win64_wait_for_single_object(th_cancel, 120), 0x102);
-        assert_eq!(crate::win64_api::win64_close_handle(h_cancel), 1);
-        assert_eq!(crate::win64_api::win64_wait_for_single_object(th_cancel, 2000), 0);
+        assert_eq!(crate::win32::kernel32::win64_wait_for_single_object(th_cancel, 120), 0x102);
+        assert_eq!(crate::win32::kernel32::win64_close_handle(h_cancel), 1);
+        assert_eq!(crate::win32::kernel32::win64_wait_for_single_object(th_cancel, 2000), 0);
         assert_eq!(CANCEL_RC.load(Ordering::Acquire), 0);
         assert_eq!(CANCEL_ERR.load(Ordering::Acquire), ERROR_OPERATION_ABORTED);
-        let _ = crate::win64_api::win64_close_handle(th_cancel);
+        let _ = crate::win32::kernel32::win64_close_handle(th_cancel);
 
         // 2. Client <-> Server nyata + WaitNamedPipeW + PeekNamedPipe + ERROR_BROKEN_PIPE.
         let h_srv = k32_create_named_pipe_a(
@@ -265,13 +265,13 @@ fn named_pipe_real_unix_socket_io_peek_wait_and_cancel() {
         extern "win64" fn accept_worker(_arg: *mut u8) -> u32 {
             let p = SRV_PIPE.load(Ordering::Acquire);
             let rc = k32_connect_named_pipe(p, core::ptr::null_mut());
-            let err = crate::win64_api::win64_get_last_error();
+            let err = crate::win32::kernel32::win64_get_last_error();
             if rc == 1 || err == 535 {
                 SRV_CONNECT_OK.store(1, Ordering::Release);
             }
             0
         }
-        let th_acc = crate::win64_api::win64_create_thread(
+        let th_acc = crate::win32::kernel32::win64_create_thread(
             core::ptr::null_mut(),
             0,
             Some(accept_worker),
@@ -293,8 +293,8 @@ fn named_pipe_real_unix_socket_io_peek_wait_and_cancel() {
         assert_ne!(h_cli, 0);
         assert_ne!(h_cli, INVALID_HANDLE_VALUE);
         assert_eq!(get_file_type(h_cli), 3);
-        assert_eq!(crate::win64_api::win64_wait_for_single_object(th_acc, 2000), 0);
-        let _ = crate::win64_api::win64_close_handle(th_acc);
+        assert_eq!(crate::win32::kernel32::win64_wait_for_single_object(th_acc, 2000), 0);
+        let _ = crate::win32::kernel32::win64_close_handle(th_acc);
         assert_eq!(SRV_CONNECT_OK.load(Ordering::Acquire), 1);
 
         let mode = 0u32;
@@ -346,13 +346,13 @@ fn named_pipe_real_unix_socket_io_peek_wait_and_cancel() {
         );
         assert_eq!(&rbuf[..usize::try_from(nread).unwrap_or(0)], b"pong");
 
-        assert_eq!(crate::win64_api::win64_close_handle(h_cli), 1);
+        assert_eq!(crate::win32::kernel32::win64_close_handle(h_cli), 1);
         assert_eq!(
             read_file(h_srv, rbuf.as_mut_ptr(), 32, &mut nread, core::ptr::null_mut()),
             0
         );
-        assert_eq!(crate::win64_api::win64_get_last_error(), 109);
-        assert_eq!(crate::win64_api::win64_close_handle(h_srv), 1);
+        assert_eq!(crate::win32::kernel32::win64_get_last_error(), 109);
+        assert_eq!(crate::win32::kernel32::win64_close_handle(h_srv), 1);
 
         // 3. Message mode (PIPE_TYPE_MESSAGE = 4, SOCK_SEQPACKET).
         let h_msrv = k32_create_named_pipe_a(
@@ -368,7 +368,7 @@ fn named_pipe_real_unix_socket_io_peek_wait_and_cancel() {
         assert_ne!(h_msrv, INVALID_HANDLE_VALUE);
         SRV_PIPE.store(h_msrv, Ordering::Release);
         SRV_CONNECT_OK.store(0, Ordering::Release);
-        let th_macc = crate::win64_api::win64_create_thread(
+        let th_macc = crate::win32::kernel32::win64_create_thread(
             core::ptr::null_mut(),
             0,
             Some(accept_worker),
@@ -386,8 +386,8 @@ fn named_pipe_real_unix_socket_io_peek_wait_and_cancel() {
             0,
         );
         assert_ne!(h_mcli, INVALID_HANDLE_VALUE);
-        assert_eq!(crate::win64_api::win64_wait_for_single_object(th_macc, 2000), 0);
-        let _ = crate::win64_api::win64_close_handle(th_macc);
+        assert_eq!(crate::win32::kernel32::win64_wait_for_single_object(th_macc, 2000), 0);
+        let _ = crate::win32::kernel32::win64_close_handle(th_macc);
         assert_eq!(SRV_CONNECT_OK.load(Ordering::Acquire), 1);
         assert_eq!(
             write_file(h_mcli, b"m1".as_ptr(), 2, &mut written, core::ptr::null_mut()),
@@ -407,8 +407,8 @@ fn named_pipe_real_unix_socket_io_peek_wait_and_cancel() {
             1
         );
         assert_eq!(&rbuf[..usize::try_from(nread).unwrap_or(0)], b"m2");
-        let _ = crate::win64_api::win64_close_handle(h_mcli);
-        let _ = crate::win64_api::win64_close_handle(h_msrv);
+        let _ = crate::win32::kernel32::win64_close_handle(h_mcli);
+        let _ = crate::win32::kernel32::win64_close_handle(h_msrv);
 
         // 4. OVERLAPPED async ConnectNamedPipe.
         let h_ov = k32_create_named_pipe_a(
@@ -432,8 +432,8 @@ fn named_pipe_real_unix_socket_io_peek_wait_and_cancel() {
             h_event: ev_ov,
         };
         assert_eq!(k32_connect_named_pipe(h_ov, &mut ov), 0);
-        assert_eq!(crate::win64_api::win64_get_last_error(), ERROR_IO_PENDING);
-        assert_eq!(crate::win64_api::win64_wait_for_single_object(ev_ov, 30), 0x102);
+        assert_eq!(crate::win32::kernel32::win64_get_last_error(), ERROR_IO_PENDING);
+        assert_eq!(crate::win32::kernel32::win64_wait_for_single_object(ev_ov, 30), 0x102);
         let h_ov_cli = create_file_a(
             c"\\\\.\\pipe\\ov-test".as_ptr().cast(),
             0xC000_0000,
@@ -444,11 +444,11 @@ fn named_pipe_real_unix_socket_io_peek_wait_and_cancel() {
             0,
         );
         assert_ne!(h_ov_cli, INVALID_HANDLE_VALUE);
-        assert_eq!(crate::win64_api::win64_wait_for_single_object(ev_ov, 500), 0);
-        assert_eq!(crate::win64_api::win64_wait_for_single_object(h_ov, 500), 0);
-        let _ = crate::win64_api::win64_close_handle(h_ov_cli);
-        let _ = crate::win64_api::win64_close_handle(ev_ov);
-        let _ = crate::win64_api::win64_close_handle(h_ov);
+        assert_eq!(crate::win32::kernel32::win64_wait_for_single_object(ev_ov, 500), 0);
+        assert_eq!(crate::win32::kernel32::win64_wait_for_single_object(h_ov, 500), 0);
+        let _ = crate::win32::kernel32::win64_close_handle(h_ov_cli);
+        let _ = crate::win32::kernel32::win64_close_handle(ev_ov);
+        let _ = crate::win32::kernel32::win64_close_handle(h_ov);
     }
 
     let mut pipes_dir = root.clone();
@@ -484,7 +484,7 @@ fn named_pipe_real_unix_socket_io_peek_wait_and_cancel() {
 
 #[test]
 fn named_pipe_review_fixes_disconnect_reuse_prequeued_peek_and_write_eof() {
-    let _serial = crate::win64_api::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
+    let _serial = crate::win32::kernel32::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
     let mut thread_ctx = match crate::runtime::thread::ThreadContext::allocate(
         0x1_4000_0000,
         0x7FFF_1000,
@@ -497,9 +497,9 @@ fn named_pipe_review_fixes_disconnect_reuse_prequeued_peek_and_write_eof() {
     thread_ctx.set_host_context_ptr(self_ptr);
     assert_eq!(thread_ctx.install_gs(), Ok(()));
 
-    let state = crate::win64_api::tests::make_test_state_for_sibling();
+    let state = crate::win32::kernel32::tests::make_test_state_for_sibling();
     let lock = crate::runtime::sync_primitives::FutexLock::new(state);
-    let _guard = crate::win64_api::ActiveRuntimeGuard::install(&lock);
+    let _guard = crate::win32::kernel32::ActiveRuntimeGuard::install(&lock);
 
     let pid = crate::platform::syscall::sys_getpid();
     let mut root = smallvec::SmallVec::<[u8; 128]>::new();
@@ -529,22 +529,22 @@ fn named_pipe_review_fixes_disconnect_reuse_prequeued_peek_and_write_eof() {
     }
 
     let Some(create_a_va) =
-        crate::win64_api::resolve_kernel32_symbol(SymbolLookup::Name("CreateFileA"))
+        crate::win32::kernel32::resolve_kernel32_symbol(SymbolLookup::Name("CreateFileA"))
     else {
         panic!("missing CreateFileA");
     };
     let Some(write_va) =
-        crate::win64_api::resolve_kernel32_symbol(SymbolLookup::Name("WriteFile"))
+        crate::win32::kernel32::resolve_kernel32_symbol(SymbolLookup::Name("WriteFile"))
     else {
         panic!("missing WriteFile");
     };
     let Some(read_va) =
-        crate::win64_api::resolve_kernel32_symbol(SymbolLookup::Name("ReadFile"))
+        crate::win32::kernel32::resolve_kernel32_symbol(SymbolLookup::Name("ReadFile"))
     else {
         panic!("missing ReadFile");
     };
     let Some(ev_va) =
-        crate::win64_api::resolve_kernel32_symbol(SymbolLookup::Name("CreateEventA"))
+        crate::win32::kernel32::resolve_kernel32_symbol(SymbolLookup::Name("CreateEventA"))
     else {
         panic!("missing CreateEventA");
     };
@@ -601,7 +601,7 @@ fn named_pipe_review_fixes_disconnect_reuse_prequeued_peek_and_write_eof() {
         );
         assert_ne!(h_cli, INVALID_HANDLE_VALUE);
         assert_eq!(k32_connect_named_pipe(h_srv, core::ptr::null_mut()), 0);
-        assert_eq!(crate::win64_api::win64_get_last_error(), ERROR_PIPE_CONNECTED);
+        assert_eq!(crate::win32::kernel32::win64_get_last_error(), ERROR_PIPE_CONNECTED);
 
         // 2. PeekNamedPipe dengan payload > 4096 byte dan buffer null tidak boleh terpotong di 4096.
         let big = alloc::vec![0x5Au8; 5000];
@@ -633,12 +633,12 @@ fn named_pipe_review_fixes_disconnect_reuse_prequeued_peek_and_write_eof() {
         assert_eq!(nread, 5000);
 
         // 3. WriteFile setelah peer tutup wajib mengembalikan 0 + ERROR_BROKEN_PIPE (tanpa SIGPIPE).
-        assert_eq!(crate::win64_api::win64_close_handle(h_cli), 1);
+        assert_eq!(crate::win32::kernel32::win64_close_handle(h_cli), 1);
         assert_eq!(
             write_file(h_srv, b"after-eof".as_ptr(), 9, &mut written, core::ptr::null_mut()),
             0
         );
-        assert_eq!(crate::win64_api::win64_get_last_error(), ERROR_BROKEN_PIPE);
+        assert_eq!(crate::win32::kernel32::win64_get_last_error(), ERROR_BROKEN_PIPE);
 
         // 4. OVERLAPPED ConnectNamedPipe + CloseHandle harus selesai bersih (worker selesai
         //    menulis STATUS_CANCELLED sebelum CloseHandle kembali) dan recreate nama sama berhasil.
@@ -652,11 +652,11 @@ fn named_pipe_review_fixes_disconnect_reuse_prequeued_peek_and_write_eof() {
             h_event: ev_ov,
         };
         assert_eq!(k32_connect_named_pipe(h_srv, &mut ov), 0);
-        assert_eq!(crate::win64_api::win64_get_last_error(), ERROR_IO_PENDING);
-        assert_eq!(crate::win64_api::win64_close_handle(h_srv), 1);
+        assert_eq!(crate::win32::kernel32::win64_get_last_error(), ERROR_IO_PENDING);
+        assert_eq!(crate::win32::kernel32::win64_close_handle(h_srv), 1);
         assert_eq!(ov.internal, 0xC000_0120);
-        assert_eq!(crate::win64_api::win64_wait_for_single_object(ev_ov, 100), 0);
-        let _ = crate::win64_api::win64_close_handle(ev_ov);
+        assert_eq!(crate::win32::kernel32::win64_wait_for_single_object(ev_ov, 100), 0);
+        let _ = crate::win32::kernel32::win64_close_handle(ev_ov);
 
         let h_srv2 = k32_create_named_pipe_a(
             c"\\\\.\\pipe\\rev-reuse".as_ptr().cast(),
@@ -679,8 +679,8 @@ fn named_pipe_review_fixes_disconnect_reuse_prequeued_peek_and_write_eof() {
             0,
         );
         assert_ne!(h_cli2, INVALID_HANDLE_VALUE);
-        let _ = crate::win64_api::win64_close_handle(h_cli2);
-        let _ = crate::win64_api::win64_close_handle(h_srv2);
+        let _ = crate::win32::kernel32::win64_close_handle(h_cli2);
+        let _ = crate::win32::kernel32::win64_close_handle(h_srv2);
 
         // 5. CreateFile ke pipe yang tidak ada wajib mengembalikan ERROR_FILE_NOT_FOUND (2).
         assert_eq!(
@@ -695,7 +695,7 @@ fn named_pipe_review_fixes_disconnect_reuse_prequeued_peek_and_write_eof() {
             ),
             INVALID_HANDLE_VALUE
         );
-        assert_eq!(crate::win64_api::win64_get_last_error(), ERROR_FILE_NOT_FOUND);
+        assert_eq!(crate::win32::kernel32::win64_get_last_error(), ERROR_FILE_NOT_FOUND);
 
         // 6. CreateNamedPipe kedua pada nama live tidak boleh menghancurkan listener pertama.
         let h_live1 = k32_create_named_pipe_a(
@@ -720,7 +720,7 @@ fn named_pipe_review_fixes_disconnect_reuse_prequeued_peek_and_write_eof() {
             core::ptr::null(),
         );
         assert_eq!(h_live2, INVALID_HANDLE_VALUE);
-        assert_eq!(crate::win64_api::win64_get_last_error(), ERROR_PIPE_BUSY);
+        assert_eq!(crate::win32::kernel32::win64_get_last_error(), ERROR_PIPE_BUSY);
         let h_lcli = create_file_a(
             c"\\\\.\\pipe\\rev-live".as_ptr().cast(),
             0xC000_0000,
@@ -731,8 +731,8 @@ fn named_pipe_review_fixes_disconnect_reuse_prequeued_peek_and_write_eof() {
             0,
         );
         assert_ne!(h_lcli, INVALID_HANDLE_VALUE);
-        let _ = crate::win64_api::win64_close_handle(h_lcli);
-        let _ = crate::win64_api::win64_close_handle(h_live1);
+        let _ = crate::win32::kernel32::win64_close_handle(h_lcli);
+        let _ = crate::win32::kernel32::win64_close_handle(h_live1);
     }
 
     let mut pipes_dir = root.clone();
@@ -769,11 +769,11 @@ fn named_pipe_review_fixes_disconnect_reuse_prequeued_peek_and_write_eof() {
 
 #[test]
 fn named_pipe_close_after_dup_preserves_peer_io() {
-    let _serial = crate::win64_api::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
-    let state = crate::win64_api::tests::make_test_state_for_sibling();
+    let _serial = crate::win32::kernel32::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
+    let state = crate::win32::kernel32::tests::make_test_state_for_sibling();
     let dev_fd = state.ntsync.device_fd().as_raw();
     let lock = crate::runtime::sync_primitives::FutexLock::new(state);
-    let _guard = crate::win64_api::ActiveRuntimeGuard::install(&lock);
+    let _guard = crate::win32::kernel32::ActiveRuntimeGuard::install(&lock);
 
     let pipe_name = r"\\.\pipe\test_dup_close_preserves_peer";
     let h_srv = create_named_pipe_inner(Some(pipe_name), 3, 0, true, "CreateNamedPipeA");
@@ -841,13 +841,13 @@ fn named_pipe_close_after_dup_preserves_peer_io() {
 
     release_named_pipe(dup_cli_id);
     release_named_pipe(srv_id);
-    let _ = crate::win64_api::win64_close_handle(h_srv);
-    let _ = crate::win64_api::win64_close_handle(h_cli);
+    let _ = crate::win32::kernel32::win64_close_handle(h_srv);
+    let _ = crate::win32::kernel32::win64_close_handle(h_cli);
 }
 
 #[test]
 fn overlapped_named_pipe_read_returns_io_pending_and_notifies_iocp() {
-    let _serial = crate::win64_api::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
+    let _serial = crate::win32::kernel32::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
     let mut thread_ctx = match crate::runtime::thread::ThreadContext::allocate(
         0x1_4000_0000,
         0x7FFF_1000,
@@ -860,9 +860,9 @@ fn overlapped_named_pipe_read_returns_io_pending_and_notifies_iocp() {
     thread_ctx.set_host_context_ptr(self_ptr);
     assert_eq!(thread_ctx.install_gs(), Ok(()));
 
-    let state = crate::win64_api::tests::make_test_state_for_sibling();
+    let state = crate::win32::kernel32::tests::make_test_state_for_sibling();
     let lock = crate::runtime::sync_primitives::FutexLock::new(state);
-    let _guard = crate::win64_api::ActiveRuntimeGuard::install(&lock);
+    let _guard = crate::win32::kernel32::ActiveRuntimeGuard::install(&lock);
 
     let pipe_name = r"\\.\pipe\test_overlapped_iocp_read";
     let h_srv = create_named_pipe_inner(
@@ -880,17 +880,17 @@ fn overlapped_named_pipe_read_returns_io_pending_and_notifies_iocp() {
     let _ = k32_connect_named_pipe(h_srv, core::ptr::null_mut());
 
     // Resolve IOCP & ReadFile via real symbol tables.
-    let iocp_create_addr = crate::iocp_threadpool_api::resolve_kernel32_wave4c_symbol(
+    let iocp_create_addr = crate::win32::kernel32::resolve_kernel32_iocp_symbol(
         "CreateIoCompletionPort",
     )
     .unwrap_or_else(|| panic!("missing CreateIoCompletionPort"))
     .as_u64();
-    let iocp_get_addr = crate::iocp_threadpool_api::resolve_kernel32_wave4c_symbol(
+    let iocp_get_addr = crate::win32::kernel32::resolve_kernel32_iocp_symbol(
         "GetQueuedCompletionStatus",
     )
     .unwrap_or_else(|| panic!("missing GetQueuedCompletionStatus"))
     .as_u64();
-    let read_file_addr = crate::win64_api::resolve_kernel32_symbol(
+    let read_file_addr = crate::win32::kernel32::resolve_kernel32_symbol(
         portable_executable::SymbolLookup::Name("ReadFile"),
     )
     .unwrap_or_else(|| panic!("missing ReadFile"))
@@ -973,7 +973,7 @@ fn overlapped_named_pipe_read_returns_io_pending_and_notifies_iocp() {
         .unwrap_or(t0)
         .saturating_sub(t0)
         / 1_000_000;
-    let err = crate::win64_api::win64_get_last_error();
+    let err = crate::win32::kernel32::win64_get_last_error();
 
     assert_eq!(rc, 0, "OVERLAPPED ReadFile on empty pipe must return 0 (pending), not block");
     assert_eq!(err, ERROR_IO_PENDING, "expected ERROR_IO_PENDING (997)");
@@ -1013,13 +1013,13 @@ fn overlapped_named_pipe_read_returns_io_pending_and_notifies_iocp() {
         ),
         0
     );
-    assert_eq!(crate::win64_api::win64_get_last_error(), ERROR_IO_PENDING);
+    assert_eq!(crate::win32::kernel32::win64_get_last_error(), ERROR_IO_PENDING);
     assert_eq!(k32_cancel_io_ex(h_srv, &ov2), 1);
     assert_eq!(ov2.internal, STATUS_CANCELLED);
 
-    let _ = crate::win64_api::win64_wait_for_single_object(writer_th, 2000);
-    let _ = crate::win64_api::win64_close_handle(writer_th);
-    let _ = crate::win64_api::win64_close_handle(h_iocp);
-    let _ = crate::win64_api::win64_close_handle(h_cli);
-    let _ = crate::win64_api::win64_close_handle(h_srv);
+    let _ = crate::win32::kernel32::win64_wait_for_single_object(writer_th, 2000);
+    let _ = crate::win32::kernel32::win64_close_handle(writer_th);
+    let _ = crate::win32::kernel32::win64_close_handle(h_iocp);
+    let _ = crate::win32::kernel32::win64_close_handle(h_cli);
+    let _ = crate::win32::kernel32::win64_close_handle(h_srv);
 }

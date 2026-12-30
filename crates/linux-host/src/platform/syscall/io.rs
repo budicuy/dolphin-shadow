@@ -445,7 +445,7 @@ pub fn sys_dup(fd: FileDescriptor) -> Result<FileDescriptor, Errno> {
 /// Mengembalikan `Errno` bila berkas tidak ditemukan atau izin ditolak.
 ///
 /// # Context
-/// Dipakai oleh `DeleteFileW` di `win64_api.rs`.
+/// Dipakai oleh `DeleteFileW` di `win32/kernel32/`.
 pub fn sys_unlinkat(dir_fd: FileDescriptor, path_nul: &[u8], flags: i32) -> Result<(), Errno> {
     if !path_nul.ends_with(&[0]) {
         return Err(Errno::EINVAL);

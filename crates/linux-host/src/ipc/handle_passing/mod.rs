@@ -427,11 +427,11 @@ pub(crate) fn import_handle_fd(
         InheritedHandleKind::FileMapping => {
             let writable = (meta & SHM_READONLY_META_FLAG) == 0;
             let sz = usize::try_from(meta & !SHM_READONLY_META_FLAG).unwrap_or(0);
-            let mid = crate::kernel32_wave3a::register_inherited_file_mapping(fd, sz, writable);
+            let mid = crate::win32::kernel32::register_inherited_file_mapping(fd, sz, writable);
             HandleEntry::FileMapping(FileMappingId(mid))
         }
         InheritedHandleKind::NamedPipe => {
-            let dev_fd = crate::win64_api::with_runtime(|s| s.ntsync.device_fd().as_raw())?;
+            let dev_fd = crate::win32::kernel32::with_runtime(|s| s.ntsync.device_fd().as_raw())?;
             let pid = crate::ipc::named_pipe::register_inherited_named_pipe(fd, meta != 0, dev_fd)?;
             HandleEntry::NamedPipe(pid)
         }
@@ -445,13 +445,13 @@ pub(crate) fn import_handle_fd(
             HandleEntry::NtSyncSemaphore(NtSyncObjectId(u32::try_from(fd.as_raw()).ok()?))
         }
     };
-    let inserted = crate::win64_api::with_runtime(|s| s.handles.insert_with_inherit(entry, inheritable))
+    let inserted = crate::win32::kernel32::with_runtime(|s| s.handles.insert_with_inherit(entry, inheritable))
         .flatten();
     match inserted {
         Some(h) => Some(h.0),
         None => {
             match entry {
-                HandleEntry::FileMapping(mid) => crate::kernel32_wave3a::release_file_mapping(mid.0),
+                HandleEntry::FileMapping(mid) => crate::win32::kernel32::release_file_mapping(mid.0),
                 HandleEntry::NamedPipe(pid) => crate::ipc::named_pipe::release_named_pipe(pid),
                 _ => {
                     let _ = sys_close(fd);
@@ -466,14 +466,14 @@ pub(crate) fn import_handle_fd(
 pub(crate) fn export_handle_fd(handle: u64) -> Option<(InheritedHandleKind, FileDescriptor, u64)> {
     use windows_runtime::core::handle_table::HandleEntry;
     use windows_runtime::core::nt_types::Handle;
-    let entry = crate::win64_api::with_runtime(|s| s.handles.get(Handle(handle))).flatten()?;
+    let entry = crate::win32::kernel32::with_runtime(|s| s.handles.get(Handle(handle))).flatten()?;
     match entry {
         HandleEntry::File(raw_fd) => {
             let dup = crate::platform::syscall::sys_dup(FileDescriptor::from_raw(raw_fd.0)).ok()?;
             Some((InheritedHandleKind::File, dup, 0))
         }
         HandleEntry::FileMapping(mid) => {
-            let (dup, sz, writable) = crate::kernel32_wave3a::file_mapping_export_info(mid.0)?;
+            let (dup, sz, writable) = crate::win32::kernel32::file_mapping_export_info(mid.0)?;
             let mut meta = u64::try_from(sz).unwrap_or(0) & !SHM_READONLY_META_FLAG;
             if !writable {
                 meta |= SHM_READONLY_META_FLAG;
@@ -647,11 +647,11 @@ pub fn handle_peer_dup_connection(conn_fd: FileDescriptor, expected_uid: u32) {
         let inheritable = (req.flags & DUP_FLAG_INHERITABLE) != 0;
         // Tunggu singkat bila proses anak baru saja `bind(<pid>.sock)` sebelum `init_runtime` selesai.
         let mut waited_ms = 0u64;
-        while crate::win64_api::with_runtime(|_| ()).is_none() && waited_ms < PEER_CONNECT_MAX_WAIT_MS {
+        while crate::win32::kernel32::with_runtime(|_| ()).is_none() && waited_ms < PEER_CONNECT_MAX_WAIT_MS {
             let _ = sys_nanosleep(1_000_000);
             waited_ms = waited_ms.saturating_add(1);
         }
-        if crate::win64_api::with_runtime(|_| ()).is_none() {
+        if crate::win32::kernel32::with_runtime(|_| ()).is_none() {
             let _ = sys_close(fd);
             send_dup_response(
                 conn_fd,
@@ -697,7 +697,7 @@ pub fn handle_peer_dup_connection(conn_fd: FileDescriptor, expected_uid: u32) {
             return;
         };
         if (req.flags & DUP_FLAG_CLOSE_SOURCE) != 0 {
-            let _ = crate::win64_api::win64_close_handle(req.win32_handle);
+            let _ = crate::win32::kernel32::win64_close_handle(req.win32_handle);
         }
         send_dup_response(
             conn_fd,

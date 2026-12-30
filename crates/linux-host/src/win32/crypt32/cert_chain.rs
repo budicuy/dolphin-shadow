@@ -231,13 +231,13 @@ pub(super) extern "win64" fn crypt32_query_object(
     }
     let raw_bytes: Vec<u8> = match obj_type {
         CERT_QUERY_OBJECT_FILE => {
-            let Some(path_utf8) = crate::win64_api::read_wide_c_str(obj_ptr.cast::<u16>()) else {
+            let Some(path_utf8) = crate::win32::kernel32::read_wide_c_str(obj_ptr.cast::<u16>()) else {
                 return 0;
             };
             let Ok(path_str) = core::str::from_utf8(&path_utf8) else {
                 return 0;
             };
-            let host_path = crate::win64_api::with_active_runtime(|state| {
+            let host_path = crate::win32::kernel32::with_active_runtime(|state| {
                 state
                     .module_loader
                     .filesystem()
@@ -359,7 +359,7 @@ pub(super) extern "win64" fn crypt32_msg_get_param(
                 return 1;
             }
             if provided < needed {
-                crate::win64_api::set_current_last_error(ERROR_MORE_DATA);
+                crate::win32::kernel32::set_current_last_error(ERROR_MORE_DATA);
                 return 0;
             }
             let val = if param_type == CMSG_SIGNER_COUNT_PARAM {
@@ -386,7 +386,7 @@ pub(super) extern "win64" fn crypt32_msg_get_param(
                 return 1;
             }
             if provided < needed {
-                crate::win64_api::set_current_last_error(ERROR_MORE_DATA);
+                crate::win32::kernel32::set_current_last_error(ERROR_MORE_DATA);
                 return 0;
             }
             // SAFETY: `provided >= total` menjamin `data_out` writable sepanjang `total` byte.
@@ -623,12 +623,45 @@ pub fn resolve_crypt32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress
         "CryptQueryObject" => (crypt32_query_object as *const ()).addr(),
         "CryptUnprotectMemory" => (c32_stub_unprot as *const ()).addr(),
         _ => {
-            return crate::win32::kernel32::ext_a::resolve_crypt32_wave5a_symbol(name)
-                .or_else(|| crate::cef_os_wave5b::resolve_crypt32_wave5b_symbol(name));
+            return crate::win32::kernel32::ext_a::resolve_crypt32_compat_symbol(name)
+                .or_else(|| resolve_crypt32_ext_symbol(name));
         }
     };
     Some(VirtualAddress::new(u64::try_from(addr).ok()?))
 }
 
 // --- `wintrust.dll` (9 simbol + opt-in `STUB_WINTRUST=1`) ---
+
+
+
+// --- `crypt32.dll` (+6 bernama, +0 ordinal) ---
+define_traced_stub!(crypt32_ext_104, "crypt32.dll", "CertAddCertificateContextToStore", StubReturnKind::Zero);
+define_traced_stub!(crypt32_ext_105, "crypt32.dll", "CertFindChainInStore", StubReturnKind::Zero);
+define_traced_stub!(crypt32_ext_106, "crypt32.dll", "CertVerifyTimeValidity", StubReturnKind::Zero);
+define_traced_stub!(crypt32_ext_107, "crypt32.dll", "CryptAcquireCertificatePrivateKey", StubReturnKind::Zero);
+define_traced_stub!(crypt32_ext_108, "crypt32.dll", "CryptProtectData", StubReturnKind::Zero);
+define_traced_stub!(crypt32_ext_109, "crypt32.dll", "CryptUnprotectData", StubReturnKind::Zero);
+
+/// resolve_crypt32_ext_symbol - Resolver perluasan `crypt32.dll` tambahan.
+///
+/// # Parameters
+/// - `name`: Nama ekspor simbol.
+///
+/// # Returns
+/// `Some(VirtualAddress)` jika cocok dengan perluasan tambahan.
+///
+/// # Context
+/// Dipanggil dari fallback resolver `crypt32.dll`.
+pub fn resolve_crypt32_ext_symbol(name: &str) -> Option<VirtualAddress> {
+    let addr = match name {
+        "CertAddCertificateContextToStore" => (crypt32_ext_104 as *const ()).addr(),
+        "CertFindChainInStore" => (crypt32_ext_105 as *const ()).addr(),
+        "CertVerifyTimeValidity" => (crypt32_ext_106 as *const ()).addr(),
+        "CryptAcquireCertificatePrivateKey" => (crypt32_ext_107 as *const ()).addr(),
+        "CryptProtectData" => (crypt32_ext_108 as *const ()).addr(),
+        "CryptUnprotectData" => (crypt32_ext_109 as *const ()).addr(),
+        _ => return None,
+    };
+    Some(VirtualAddress::new(u64::try_from(addr).ok()?))
+}
 

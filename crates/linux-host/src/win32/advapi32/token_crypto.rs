@@ -11,7 +11,7 @@ use windows_runtime::net_crypto::crypto_types::CryptoAlgorithm;
 
 use crate::win32::crypt32::compute_hash_oneshot;
 use crate::runtime::sync_primitives::FutexLock;
-use crate::win64_api::{set_last_error_code, trace_named_call};
+use crate::win32::kernel32::{set_last_error_code, trace_named_call};
 
 const TOKEN_HANDLE_TAG: u64 = 0x544F_0000_0000_0000;
 const CRYPTO_PROV_HANDLE_TAG: u64 = 0x4350_0000_0000_0000;

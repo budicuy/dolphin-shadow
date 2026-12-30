@@ -4,14 +4,9 @@
 #![no_std]
 
 pub mod platform;
-pub mod cef_os_wave5b;
 pub mod runtime;
 pub mod win32;
 pub mod ipc;
-pub mod iocp_threadpool_api;
-pub mod kernel32_wave3a;
-mod kernel32_wave3a_stubs;
-pub mod win64_api;
 
 use portable_executable::PortableExecutableError;
 
@@ -47,7 +42,7 @@ pub use runtime::thread::{
     ThreadSpawner, destroy_unused_child_bootstrap, prepare_child_bootstrap,
     run_child_bootstrap_and_return,
 };
-pub use win64_api::{
+pub use win32::kernel32::{
     close_win32_event_handle, dup_win32_event_handle, finalize_thread_exit_without_os_exit,
     set_last_error_code, signal_win32_event, trace_named_call, win64_heap_alloc, win64_heap_free,
 };

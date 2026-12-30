@@ -21,14 +21,14 @@ pub(super) extern "win64" fn ws2_cleanup() -> i32 {
 }
 
 pub(super) extern "win64" fn ws2_get_last_error() -> i32 {
-    if let Some(teb_err) = crate::win64_api::try_get_current_last_error() {
+    if let Some(teb_err) = crate::win32::kernel32::try_get_current_last_error() {
         return i32::from_ne_bytes(teb_err.to_ne_bytes());
     }
     LAST_WSA_ERROR.load(Ordering::Acquire)
 }
 
 pub(super) extern "win64" fn ws2_set_last_error(code: i32) {
-    crate::win64_api::set_current_last_error(u32::from_ne_bytes(code.to_ne_bytes()));
+    crate::win32::kernel32::set_current_last_error(u32::from_ne_bytes(code.to_ne_bytes()));
     LAST_WSA_ERROR.store(code, Ordering::Release);
 }
 
@@ -66,7 +66,7 @@ pub(super) extern "win64" fn ws2_closesocket(sock: u64) -> i32 {
     let cancelled = drain_pending_socket_io_for_fd(fd_i32);
     SOCKET_TABLE.lock().retain(|m| m.fd != fd_i32);
     EVENT_SELECT_TABLE.lock().retain(|b| b.fd != fd_i32);
-    crate::iocp_threadpool_api::clear_iocp_assoc(sock);
+    crate::win32::kernel32::clear_iocp_assoc(sock);
     let close_res = sys_close(FileDescriptor::from_raw(fd_i32));
     drop(_io_guard);
     for item in &cancelled {

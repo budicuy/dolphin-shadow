@@ -13,8 +13,8 @@ define_traced_stub!(ver_stub_size_w, "version.dll", "GetFileVersionInfoSizeW", S
 define_traced_stub!(ver_stub_info_w, "version.dll", "GetFileVersionInfoW", StubReturnKind::Zero);
 define_traced_stub!(ver_stub_query_w, "version.dll", "VerQueryValueW", StubReturnKind::Zero);
 
-/// resolve_version_wave3a_symbol - Resolver tambahan `version.dll` Wave 3A.
-pub fn resolve_version_wave3a_symbol(name: &str) -> Option<VirtualAddress> {
+/// resolve_version_ext_symbol - Resolver tambahan `version.dll` Wave 3A.
+pub fn resolve_version_ext_symbol(name: &str) -> Option<VirtualAddress> {
     let addr = match name {
         "GetFileVersionInfoSizeW" => (ver_stub_size_w as *const ()).addr(),
         "GetFileVersionInfoW" => (ver_stub_info_w as *const ()).addr(),
@@ -49,8 +49,8 @@ define_traced_stub!(setup_stub_inst_id_w, "setupapi.dll", "SetupDiGetDeviceInsta
 define_traced_stub!(setup_stub_prop_a, "setupapi.dll", "SetupDiGetDeviceRegistryPropertyA", StubReturnKind::Win32Error(13));
 define_traced_stub!(setup_stub_prop_w, "setupapi.dll", "SetupDiGetDeviceRegistryPropertyW", StubReturnKind::Win32Error(13));
 
-/// resolve_setupapi_wave3a_symbol - Resolver tambahan `setupapi.dll` Wave 3A.
-pub fn resolve_setupapi_wave3a_symbol(name: &str) -> Option<VirtualAddress> {
+/// resolve_setupapi_ext_symbol - Resolver tambahan `setupapi.dll` Wave 3A.
+pub fn resolve_setupapi_ext_symbol(name: &str) -> Option<VirtualAddress> {
     let addr = match name {
         "SetupDiDestroyDeviceInfoList" => (setupapi_destroy_list as *const ()).addr(),
         "SetupDiEnumDeviceInfo" => (setup_stub_enum_info as *const ()).addr(),
@@ -121,8 +121,8 @@ pub fn resolve_dbghelp_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress
     if name == "MiniDumpWriteDump" {
         return Some(VirtualAddress::new(u64::try_from((dbg_stub_minidump as *const ()).addr()).ok()?));
     }
-    crate::win32::kernel32::ext_a::resolve_dbghelp_wave5a_symbol(name)
-        .or_else(|| crate::cef_os_wave5b::resolve_dbghelp_wave5b_symbol(name))
+    crate::win32::kernel32::ext_a::resolve_dbghelp_compat_symbol(name)
+        .or_else(|| resolve_dbghelp_ext_symbol(name))
 }
 
 define_traced_stub!(pwr_stub_call, "powrprof.dll", "CallNtPowerInformation", StubReturnKind::NtStatus(0xC000_0002));
@@ -418,7 +418,7 @@ pub fn resolve_iphlpapi_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddres
         "IcmpCreateFile" => (iphlp_stub_icmp_create as *const ()).addr(),
         "IcmpSendEcho" => (iphlp_stub_icmp_send as *const ()).addr(),
         "SendARP" => (iphlp_stub_send_arp as *const ()).addr(),
-        _ => return crate::cef_os_wave5b::resolve_iphlpapi_wave5b_symbol(name),
+        _ => return resolve_iphlpapi_ext_symbol(name),
     };
     Some(VirtualAddress::new(u64::try_from(addr).ok()?))
 }
@@ -486,6 +486,65 @@ pub fn resolve_wldap32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress
         216 => (ldap_ord_216 as *const ()).addr(),
         217 => (ldap_ord_217 as *const ()).addr(),
         301 => (ldap_ord_301 as *const ()).addr(),
+        _ => return None,
+    };
+    Some(VirtualAddress::new(u64::try_from(addr).ok()?))
+}
+
+
+
+// --- `iphlpapi.dll` (+6 bernama, +0 ordinal) ---
+define_traced_stub!(iphlpapi_ext_110, "iphlpapi.dll", "CancelIPChangeNotify", StubReturnKind::Hresult(120u32));
+define_traced_stub!(iphlpapi_ext_111, "iphlpapi.dll", "FreeMibTable", StubReturnKind::Hresult(120u32));
+define_traced_stub!(iphlpapi_ext_112, "iphlpapi.dll", "GetIfTable2", StubReturnKind::Hresult(120u32));
+define_traced_stub!(iphlpapi_ext_113, "iphlpapi.dll", "IpReleaseAddress", StubReturnKind::Hresult(120u32));
+define_traced_stub!(iphlpapi_ext_114, "iphlpapi.dll", "IpRenewAddress", StubReturnKind::Hresult(120u32));
+define_traced_stub!(iphlpapi_ext_115, "iphlpapi.dll", "NotifyAddrChange", StubReturnKind::Hresult(120u32));
+
+/// resolve_iphlpapi_ext_symbol - Resolver perluasan `iphlpapi.dll` tambahan.
+///
+/// # Parameters
+/// - `name`: Nama ekspor simbol.
+///
+/// # Returns
+/// `Some(VirtualAddress)` jika cocok dengan perluasan tambahan.
+///
+/// # Context
+/// Dipanggil dari fallback resolver `iphlpapi.dll`.
+pub fn resolve_iphlpapi_ext_symbol(name: &str) -> Option<VirtualAddress> {
+    let addr = match name {
+        "CancelIPChangeNotify" => (iphlpapi_ext_110 as *const ()).addr(),
+        "FreeMibTable" => (iphlpapi_ext_111 as *const ()).addr(),
+        "GetIfTable2" => (iphlpapi_ext_112 as *const ()).addr(),
+        "IpReleaseAddress" => (iphlpapi_ext_113 as *const ()).addr(),
+        "IpRenewAddress" => (iphlpapi_ext_114 as *const ()).addr(),
+        "NotifyAddrChange" => (iphlpapi_ext_115 as *const ()).addr(),
+        _ => return None,
+    };
+    Some(VirtualAddress::new(u64::try_from(addr).ok()?))
+}
+
+
+// --- `dbghelp.dll` (+3 bernama, +0 ordinal) ---
+define_traced_stub!(dbghelp_ext_130, "dbghelp.dll", "StackWalk64", StubReturnKind::Zero);
+define_traced_stub!(dbghelp_ext_131, "dbghelp.dll", "SymFunctionTableAccess64", StubReturnKind::Zero);
+define_traced_stub!(dbghelp_ext_132, "dbghelp.dll", "SymGetModuleBase64", StubReturnKind::Zero);
+
+/// resolve_dbghelp_ext_symbol - Resolver perluasan `dbghelp.dll` tambahan.
+///
+/// # Parameters
+/// - `name`: Nama ekspor simbol.
+///
+/// # Returns
+/// `Some(VirtualAddress)` jika cocok dengan perluasan tambahan.
+///
+/// # Context
+/// Dipanggil dari fallback resolver `dbghelp.dll`.
+pub fn resolve_dbghelp_ext_symbol(name: &str) -> Option<VirtualAddress> {
+    let addr = match name {
+        "StackWalk64" => (dbghelp_ext_130 as *const ()).addr(),
+        "SymFunctionTableAccess64" => (dbghelp_ext_131 as *const ()).addr(),
+        "SymGetModuleBase64" => (dbghelp_ext_132 as *const ()).addr(),
         _ => return None,
     };
     Some(VirtualAddress::new(u64::try_from(addr).ok()?))

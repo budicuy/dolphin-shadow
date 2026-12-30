@@ -8,7 +8,7 @@ use smallvec::SmallVec;
 
 use crate::platform::syscall::{FileDescriptor, SEEK_CUR, SEEK_END, SEEK_SET, sys_close, sys_lseek};
 use crate::runtime::sync_primitives::FutexLock;
-use crate::win64_api::{trace_named_call, with_active_runtime};
+use crate::win32::kernel32::{trace_named_call, with_active_runtime};
 use super::*;
 
 const CRT_EINVAL: i32 = 22;

@@ -4412,7 +4412,7 @@ fn free_cached_heap_ptr(slot: &mut usize) {
         let ptr = core::ptr::with_exposed_provenance_mut::<u8>(addr);
         // SAFETY: `ptr` berasal dari `win64_heap_alloc(PROCESS_HEAP_HANDLE, ...)` milik cache clipboard ini.
         let _ = unsafe {
-            linux_host::win64_api::win64_heap_free(
+            linux_host::win32::kernel32::win64_heap_free(
                 windows_runtime::Handle::PROCESS_HEAP_HANDLE.0,
                 0,
                 ptr,
@@ -4471,7 +4471,7 @@ extern "win64" fn user32_get_clipboard_data(format: u32) -> u64 {
         wide.push(0);
         let byte_len = wide.len().saturating_mul(2);
         free_cached_heap_ptr(&mut cache.unicode_heap_ptr);
-        let ptr = linux_host::win64_api::win64_heap_alloc(
+        let ptr = linux_host::win32::kernel32::win64_heap_alloc(
             windows_runtime::Handle::PROCESS_HEAP_HANDLE.0,
             8,
             u64::try_from(byte_len).unwrap_or(2),
@@ -4491,7 +4491,7 @@ extern "win64" fn user32_get_clipboard_data(format: u32) -> u64 {
         ansi.push(0);
         let byte_len = ansi.len();
         free_cached_heap_ptr(&mut cache.ansi_heap_ptr);
-        let ptr = linux_host::win64_api::win64_heap_alloc(
+        let ptr = linux_host::win32::kernel32::win64_heap_alloc(
             windows_runtime::Handle::PROCESS_HEAP_HANDLE.0,
             8,
             u64::try_from(byte_len).unwrap_or(1),
@@ -4791,7 +4791,7 @@ fn poll_wait_handles_nonblocking(count: u32, handles: *const u64) -> Option<u32>
     for idx in 0..n {
         // SAFETY: Pemanggil Win32 menjamin `handles` readable minimal `count` entri `u64`.
         let h = unsafe { handles.add(idx).read() };
-        if linux_host::win64_api::win64_wait_for_single_object(h, 0) == 0 {
+        if linux_host::win32::kernel32::win64_wait_for_single_object(h, 0) == 0 {
             return u32::try_from(idx).ok();
         }
     }

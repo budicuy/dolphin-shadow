@@ -18,7 +18,7 @@ pub(crate) use crate::platform::syscall::{
     sys_openat, sys_read, sys_renameat, sys_write,
 };
 pub(crate) use crate::runtime::traced_stub::StubReturnKind;
-pub(crate) use crate::win64_api::win64_heap_alloc;
+pub(crate) use crate::win32::kernel32::win64_heap_alloc;
 
 /// Handle sintetis modul builtin `shell32.dll`.
 pub use crate::win32::handles::BUILTIN_SHELL32_HANDLE;

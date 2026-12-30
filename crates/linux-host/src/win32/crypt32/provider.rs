@@ -16,7 +16,7 @@ use windows_runtime::net_crypto::crypto_types::{
 use windows_runtime::core::unicode::utf16le_to_utf8;
 
 use crate::runtime::sync_primitives::FutexLock;
-use crate::win64_api::trace_named_call;
+use crate::win32::kernel32::trace_named_call;
 
 const STATUS_SUCCESS: u32 = 0x0000_0000;
 const STATUS_INVALID_HANDLE: u32 = 0xC000_0008;
@@ -599,7 +599,7 @@ extern "win64" fn bcrypt_destroy_key(h_key: u64) -> u32 {
     STATUS_SUCCESS
 }
 
-/// resolve_bcrypt_wave4c_symbol - Meresolusi 11 simbol tambahan `bcrypt.dll` Wave 4C.
+/// resolve_bcrypt_ext_symbol - Meresolusi 11 simbol tambahan `bcrypt.dll` Wave 4C.
 ///
 /// # Parameters
 /// - `name`: Nama simbol ekspor `bcrypt.dll`.
@@ -609,7 +609,7 @@ extern "win64" fn bcrypt_destroy_key(h_key: u64) -> u32 {
 ///
 /// # Context
 /// Dipanggil dari `os_builtins_wave3a::resolve_bcrypt_symbol`.
-pub fn resolve_bcrypt_wave4c_symbol(name: &str) -> Option<VirtualAddress> {
+pub fn resolve_bcrypt_ext_symbol(name: &str) -> Option<VirtualAddress> {
     let addr = match name {
         "BCryptOpenAlgorithmProvider" => (bcrypt_open_algorithm_provider as *const ()).addr(),
         "BCryptCloseAlgorithmProvider" => (bcrypt_close_algorithm_provider as *const ()).addr(),

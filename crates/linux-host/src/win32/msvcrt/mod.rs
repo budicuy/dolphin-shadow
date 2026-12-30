@@ -36,7 +36,7 @@ use crate::platform::syscall::{
     FileDescriptor, SEEK_CUR, SEEK_END, SEEK_SET, sys_close, sys_fstat_size, sys_fsync, sys_lseek,
     sys_read, sys_write,
 };
-use crate::win64_api::{trace_named_call, with_active_runtime};
+use crate::win32::kernel32::{trace_named_call, with_active_runtime};
 
 pub(super) const CRT_ENOENT: i32 = 2;
 pub(super) const CRT_EBADF: i32 = 9;
@@ -287,7 +287,7 @@ pub(super) fn alloc_crt_bytes(size: usize, align: usize, zeroed: bool) -> *mut u
     }
     let actual_size = size.max(1);
     if align <= 16 {
-        let ptr = crate::win64_api::active_heap_alloc(actual_size, zeroed);
+        let ptr = crate::win32::kernel32::active_heap_alloc(actual_size, zeroed);
         if ptr.is_null() {
             set_crt_errno(CRT_ENOMEM);
         }
@@ -300,7 +300,7 @@ pub(super) fn alloc_crt_bytes(size: usize, align: usize, zeroed: bool) -> *mut u
         set_crt_errno(CRT_ENOMEM);
         return core::ptr::null_mut();
     };
-    let base = crate::win64_api::active_heap_alloc(total, zeroed);
+    let base = crate::win32::kernel32::active_heap_alloc(total, zeroed);
     if base.is_null() {
         set_crt_errno(CRT_ENOMEM);
         return core::ptr::null_mut();
@@ -312,7 +312,7 @@ pub(super) fn alloc_crt_bytes(size: usize, align: usize, zeroed: bool) -> *mut u
         .map(|v| v & !(align - 1))
     else {
         // SAFETY: `base` baru dialokasikan dari `active_heap_alloc`.
-        let _ = unsafe { crate::win64_api::active_heap_free(base) };
+        let _ = unsafe { crate::win32::kernel32::active_heap_free(base) };
         set_crt_errno(CRT_ENOMEM);
         return core::ptr::null_mut();
     };
@@ -342,12 +342,12 @@ pub(super) fn free_crt_bytes(mem: *mut u8) {
             let orig_addr = usize::try_from(hdr.add(1).read()).unwrap_or(0);
             hdr.write(0);
             let orig_ptr = core::ptr::with_exposed_provenance_mut::<u8>(orig_addr);
-            let _ = crate::win64_api::active_heap_free(orig_ptr);
+            let _ = crate::win32::kernel32::active_heap_free(orig_ptr);
         }
         return;
     }
     // SAFETY: `mem` dialokasikan langsung melalui `active_heap_alloc` (`align <= 16`).
-    let _ = unsafe { crate::win64_api::active_heap_free(mem) };
+    let _ = unsafe { crate::win32::kernel32::active_heap_free(mem) };
 }
 
 pub(super) fn open_crt_stream(path: &str, mode: &str) -> *mut CrtFile {

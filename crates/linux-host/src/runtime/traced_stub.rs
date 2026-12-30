@@ -39,14 +39,14 @@ impl StubReturnKind {
             Self::Zero => 0,
             Self::One => 1,
             Self::Win32Error(code) => {
-                crate::win64_api::set_last_error_code(code);
+                crate::win32::kernel32::set_last_error_code(code);
                 0
             }
             Self::Hresult(hr) => u64::from(hr),
             Self::NtStatus(status) => u64::from(status),
             Self::Raw(val) => val,
             Self::SocketError(code) => {
-                crate::win64_api::set_last_error_code(code);
+                crate::win32::kernel32::set_last_error_code(code);
                 u64::from(u32::MAX)
             }
         }
@@ -87,7 +87,7 @@ impl core::fmt::Write for StubLineBuf {
 /// Bebas lock; menghindari spam log pada loop 60 FPS saat stub dingin tersentuh berulang.
 pub fn log_traced_stub_once(dll: &str, symbol: &str, return_value: u64, seen: &AtomicBool) -> bool {
     let was_seen = seen.swap(true, Ordering::AcqRel);
-    let trace_matches = crate::win64_api::trace_matches_module(dll);
+    let trace_matches = crate::win32::kernel32::trace_matches_module(dll);
     if was_seen && !trace_matches {
         return false;
     }

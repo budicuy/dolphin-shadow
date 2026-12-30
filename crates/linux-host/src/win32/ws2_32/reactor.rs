@@ -52,7 +52,7 @@ pub(super) fn complete_socket_overlapped_ok(
             let _ = LinuxNtSyncDevice::set_event_raw(obj);
         }
         if (h_ev & 1) == 0 {
-            crate::iocp_threadpool_api::notify_iocp_for_overlapped_io(
+            crate::win32::kernel32::notify_iocp_for_overlapped_io(
                 sock,
                 bytes,
                 u64::try_from(ov_addr).unwrap_or(0),
@@ -79,7 +79,7 @@ pub(super) fn complete_socket_overlapped_error(
             let _ = LinuxNtSyncDevice::set_event_raw(obj);
         }
         if (h_ev & 1) == 0 {
-            crate::iocp_threadpool_api::notify_iocp_for_overlapped_io(
+            crate::win32::kernel32::notify_iocp_for_overlapped_io(
                 sock,
                 0,
                 u64::try_from(ov_addr).unwrap_or(0),
@@ -826,7 +826,7 @@ pub(crate) extern "win64" fn ws2_get_overlapped_result(
         }
         let ev = state.h_event & !1u64;
         if ev != 0 {
-            let _ = crate::win64_api::win64_wait_for_single_object(ev, 5000);
+            let _ = crate::win32::kernel32::win64_wait_for_single_object(ev, 5000);
         }
         // SAFETY: Baca ulang setelah menunggu event `OVERLAPPED`.
         state = unsafe { core::ptr::read_unaligned(ov_ptr) };

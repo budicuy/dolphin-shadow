@@ -232,7 +232,7 @@ pub(super) fn ensure_pipe_reactor_started(owner_device_fd: i32) -> Option<FileDe
         let _ = sys_close(wake_fd);
         return None;
     }
-    let _ = crate::win64_api::win64_close_handle(th);
+    let _ = crate::win32::kernel32::win64_close_handle(th);
     Some(wake_fd)
 }
 

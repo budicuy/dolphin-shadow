@@ -138,7 +138,7 @@ pub(super) extern "win64" fn setupapi_enum_device_interfaces(
     _member_index: u32,
     _device_interface_data: *mut u8,
 ) -> i32 {
-    crate::win64_api::set_current_last_error(ERROR_NO_MORE_ITEMS);
+    crate::win32::kernel32::set_current_last_error(ERROR_NO_MORE_ITEMS);
     trace_named_call("setupapi.dll", "SetupDiEnumDeviceInterfaces", 0);
     0
 }
@@ -151,7 +151,7 @@ pub(super) extern "win64" fn setupapi_get_device_interface_detail_w(
     _required_size: *mut u32,
     _dev_info_data: *mut u8,
 ) -> i32 {
-    crate::win64_api::set_current_last_error(ERROR_INVALID_PARAMETER);
+    crate::win32::kernel32::set_current_last_error(ERROR_INVALID_PARAMETER);
     trace_named_call("setupapi.dll", "SetupDiGetDeviceInterfaceDetailW", 0);
     0
 }
@@ -164,7 +164,7 @@ pub(super) extern "win64" fn setupapi_open_dev_reg_key(
     _key_type: u32,
     _sam_desired: u32,
 ) -> u64 {
-    crate::win64_api::set_current_last_error(ERROR_FILE_NOT_FOUND);
+    crate::win32::kernel32::set_current_last_error(ERROR_FILE_NOT_FOUND);
     trace_named_call("setupapi.dll", "SetupDiOpenDevRegKey", INVALID_HANDLE_VALUE);
     INVALID_HANDLE_VALUE
 }
@@ -406,7 +406,7 @@ pub(super) extern "win64" fn advapi32_get_kernel_object_security(
         unsafe { len_needed.write(SD_SIZE) };
     }
     if sd_out.is_null() || sd_len < SD_SIZE {
-        crate::win64_api::set_last_error_code(122); // ERROR_INSUFFICIENT_BUFFER
+        crate::win32::kernel32::set_last_error_code(122); // ERROR_INSUFFICIENT_BUFFER
         trace_named_call("advapi32.dll", "GetKernelObjectSecurity", 0);
         return 0;
     }
@@ -559,7 +559,7 @@ pub fn resolve_setupapi_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddres
     if let Some(id) = SymbolRegistry::dxvk_prep().resolve("setupapi.dll", name) {
         return handler_address(id);
     }
-    crate::win32::misc::os_support::resolve_setupapi_wave3a_symbol(name)
+    crate::win32::misc::os_support::resolve_setupapi_ext_symbol(name)
 }
 
 /// resolve_version_symbol - Callback `BuiltinModuleRegistry` untuk `version.dll`.
@@ -579,6 +579,6 @@ pub fn resolve_version_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress
     if let Some(id) = SymbolRegistry::dxvk_prep().resolve("version.dll", name) {
         return handler_address(id);
     }
-    crate::win32::misc::os_support::resolve_version_wave3a_symbol(name)
+    crate::win32::misc::os_support::resolve_version_ext_symbol(name)
 }
 

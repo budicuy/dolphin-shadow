@@ -150,7 +150,7 @@ pub(super) extern "win64" fn ws2_getaddrinfo(
         *first
     };
     // Alokasikan satu struct `ADDRINFOA` (48 byte) + `sockaddr_in`/`sockaddr_in6` (maks 28 byte).
-    let block = crate::win64_api::win64_heap_alloc(
+    let block = crate::win32::kernel32::win64_heap_alloc(
         windows_runtime::core::nt_types::Handle::PROCESS_HEAP_HANDLE.0,
         8,
         80,
@@ -204,7 +204,7 @@ pub(super) extern "win64" fn ws2_freeaddrinfo(ai: *mut u8) {
     if !ai.is_null() {
         // SAFETY: `ai` berasal dari `getaddrinfo` (`win64_heap_alloc`).
         let _ = unsafe {
-            crate::win64_api::win64_heap_free(
+            crate::win32::kernel32::win64_heap_free(
                 windows_runtime::core::nt_types::Handle::PROCESS_HEAP_HANDLE.0,
                 0,
                 ai,

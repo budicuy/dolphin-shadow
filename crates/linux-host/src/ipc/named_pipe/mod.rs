@@ -34,7 +34,7 @@ use crate::platform::syscall::{
     sys_write,
 };
 use crate::runtime::sync_primitives::FutexLock;
-use crate::win64_api::{
+use crate::win32::kernel32::{
     OverlappedLayout, complete_overlapped_io, complete_overlapped_io_error, set_last_error_code,
     trace_named_call, win64_create_thread, win64_reset_event, win64_set_event, with_runtime,
 };
@@ -349,7 +349,7 @@ pub(super) extern "win64" fn async_accept_worker(raw: *mut u8) -> u32 {
                 }
                 if (h_event & 1u64) == 0 {
                     let ov_addr = u64::try_from(ov_ptr.addr()).unwrap_or(0);
-                    crate::iocp_threadpool_api::notify_iocp_for_overlapped_io(
+                    crate::win32::kernel32::notify_iocp_for_overlapped_io(
                         pending.h_pipe,
                         0,
                         ov_addr,
@@ -363,7 +363,7 @@ pub(super) extern "win64" fn async_accept_worker(raw: *mut u8) -> u32 {
 }
 
 pub(super) fn log_pipe_event(action: &str, name: &str, is_message_mode: bool, result: &str) {
-    if !crate::win64_api::is_loader_trace_enabled() {
+    if !crate::win32::kernel32::is_loader_trace_enabled() {
         return;
     }
     let pid = crate::platform::syscall::sys_getpid();
@@ -515,7 +515,7 @@ pub(crate) extern "win64" fn k32_create_named_pipe_a(
     let name_str = name_bytes
         .as_deref()
         .and_then(|b| core::str::from_utf8(b).ok());
-    let inheritable = crate::win64_api::security_attributes_inheritable(sec_attr);
+    let inheritable = crate::win32::kernel32::security_attributes_inheritable(sec_attr);
     create_named_pipe_inner(name_str, open_mode, pipe_mode, inheritable, "CreateNamedPipeA")
 }
 
@@ -533,7 +533,7 @@ pub(crate) extern "win64" fn k32_create_named_pipe_w(
     let name_str = name_bytes
         .as_deref()
         .and_then(|b| core::str::from_utf8(b).ok());
-    let inheritable = crate::win64_api::security_attributes_inheritable(sec_attr);
+    let inheritable = crate::win32::kernel32::security_attributes_inheritable(sec_attr);
     create_named_pipe_inner(name_str, open_mode, pipe_mode, inheritable, "CreateNamedPipeW")
 }
 

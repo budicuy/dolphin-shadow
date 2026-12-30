@@ -12,24 +12,17 @@ use windows_runtime::core::trace_filter::TraceFilter;
 
 use crate::HostError;
 use crate::platform::crash_handler::install_crash_handlers;
-use crate::win32::advapi32::dxvk_base::{
-    BUILTIN_ADVAPI32_HANDLE, BUILTIN_SETUPAPI_HANDLE, BUILTIN_VERSION_HANDLE,
-    resolve_advapi32_symbol, resolve_setupapi_symbol, resolve_version_symbol,
-};
-use crate::win32::ntdll::{
-    BUILTIN_NTDLL_HANDLE, resolve_ntdll_symbol, set_process_shutdown_in_progress,
-};
+use crate::win32::ntdll::set_process_shutdown_in_progress;
 use crate::platform::filesystem::HostFilesystem;
 use crate::runtime::module_loader::ModuleLoader;
-use crate::win32::msvcrt::resolve_msvcrt_symbol;
 use crate::platform::ntsync_device::LinuxNtSyncDevice;
 use crate::runtime::sync_primitives::FutexLock;
 use crate::platform::syscall::{FileDescriptor, sys_write};
 use crate::runtime::thread::ThreadContext;
 use crate::platform::trap_thunk::TrapTable;
-use crate::win64_api::{
-    ActiveRuntimeGuard, BUILTIN_KERNEL32_HANDLE, BUILTIN_MSVCRT_HANDLE, RuntimeState,
-    common_trap_stub_address, resolve_kernel32_symbol,
+use crate::win32::kernel32::{
+    ActiveRuntimeGuard, RuntimeState,
+    common_trap_stub_address,
 };
 
 /// SymbolTraceMode - Pilihan pelacakan panggilan API Win64 (menggantikan parameter `bool`).
@@ -313,294 +306,18 @@ pub fn load_and_run_executable_with_options(
         } else {
             dir
         };
-        crate::kernel32_wave3a::set_initial_current_dir(cwd_trimmed);
+        crate::win32::kernel32::set_initial_current_dir(cwd_trimmed);
     }
     if let Some(ipc_root) = options.ipc_root_dir {
         crate::ipc::namespace::set_active_ipc_root(ipc_root);
         let _ = crate::ipc::namespace::ensure_ipc_subdirs(ipc_root);
     }
     if let Some(raw_cmdline) = options.guest_command_line {
-        crate::kernel32_wave3a::set_initial_command_line_raw(raw_cmdline);
+        crate::win32::kernel32::set_initial_command_line_raw(raw_cmdline);
     } else {
-        crate::kernel32_wave3a::set_initial_command_line(main_display_str);
+        crate::win32::kernel32::set_initial_command_line(main_display_str);
     }
-    loader
-        .builtins_mut()
-        .register("kernel32.dll", BUILTIN_KERNEL32_HANDLE, resolve_kernel32_symbol);
-    loader
-        .builtins_mut()
-        .register("msvcrt.dll", BUILTIN_MSVCRT_HANDLE, resolve_msvcrt_symbol);
-    loader.builtins_mut().register(
-        "advapi32.dll",
-        BUILTIN_ADVAPI32_HANDLE,
-        resolve_advapi32_symbol,
-    );
-    loader.builtins_mut().register(
-        "setupapi.dll",
-        BUILTIN_SETUPAPI_HANDLE,
-        resolve_setupapi_symbol,
-    );
-    loader.builtins_mut().register(
-        "version.dll",
-        BUILTIN_VERSION_HANDLE,
-        resolve_version_symbol,
-    );
-    loader
-        .builtins_mut()
-        .register("ntdll.dll", BUILTIN_NTDLL_HANDLE, resolve_ntdll_symbol);
-    loader.builtins_mut().register(
-        "shell32.dll",
-        crate::win32::shell::BUILTIN_SHELL32_HANDLE,
-        crate::win32::shell::resolve_shell32_symbol,
-    );
-    loader.builtins_mut().register(
-        "shlwapi.dll",
-        crate::win32::shell::BUILTIN_SHLWAPI_HANDLE,
-        crate::win32::shell::resolve_shlwapi_symbol,
-    );
-    loader.builtins_mut().register(
-        "bcrypt.dll",
-        crate::win32::crypt32::BUILTIN_BCRYPT_HANDLE,
-        crate::win32::crypt32::resolve_bcrypt_symbol,
-    );
-    loader.builtins_mut().register(
-        "normaliz.dll",
-        crate::win32::misc::os_support::BUILTIN_NORMALIZ_HANDLE,
-        crate::win32::misc::os_support::resolve_normaliz_symbol,
-    );
-    loader.builtins_mut().register(
-        "wldap32.dll",
-        crate::win32::misc::os_support::BUILTIN_WLDAP32_HANDLE,
-        crate::win32::misc::os_support::resolve_wldap32_symbol,
-    );
-    loader.builtins_mut().register(
-        "dbghelp.dll",
-        crate::win32::misc::os_support::BUILTIN_DBGHELP_HANDLE,
-        crate::win32::misc::os_support::resolve_dbghelp_symbol,
-    );
-    loader.builtins_mut().register(
-        "powrprof.dll",
-        crate::win32::misc::os_support::BUILTIN_POWRPROF_HANDLE,
-        crate::win32::misc::os_support::resolve_powrprof_symbol,
-    );
-    loader.builtins_mut().register(
-        "wlanapi.dll",
-        crate::win32::misc::os_support::BUILTIN_WLANAPI_HANDLE,
-        crate::win32::misc::os_support::resolve_wlanapi_symbol,
-    );
-    loader.builtins_mut().register(
-        "iphlpapi.dll",
-        crate::win32::misc::os_support::BUILTIN_IPHLPAPI_HANDLE,
-        crate::win32::misc::os_support::resolve_iphlpapi_symbol,
-    );
-    loader.builtins_mut().register(
-        "ws2_32.dll",
-        crate::win32::ws2_32::BUILTIN_WS2_32_HANDLE,
-        crate::win32::ws2_32::resolve_ws2_32_symbol,
-    );
-    loader.builtins_mut().register(
-        "crypt32.dll",
-        crate::win32::crypt32::BUILTIN_CRYPT32_HANDLE,
-        crate::win32::crypt32::resolve_crypt32_symbol,
-    );
-    loader.builtins_mut().register(
-        "wintrust.dll",
-        crate::win32::crypt32::BUILTIN_WINTRUST_HANDLE,
-        crate::win32::crypt32::resolve_wintrust_symbol,
-    );
-    loader.builtins_mut().register(
-        "winmm.dll",
-        crate::win32::misc::BUILTIN_WINMM_HANDLE,
-        crate::win32::misc::resolve_winmm_symbol,
-    );
-    loader.builtins_mut().register(
-        "hid.dll",
-        crate::win32::misc::BUILTIN_HID_HANDLE,
-        crate::win32::misc::resolve_hid_symbol,
-    );
-    loader.builtins_mut().register(
-        "imm32.dll",
-        crate::win32::misc::BUILTIN_IMM32_HANDLE,
-        crate::win32::misc::resolve_imm32_symbol,
-    );
-    loader.builtins_mut().register(
-        "opengl32.dll",
-        crate::win32::misc::BUILTIN_OPENGL32_HANDLE,
-        crate::win32::misc::resolve_opengl32_symbol,
-    );
-    loader.builtins_mut().register(
-        "avrt.dll",
-        crate::win32::misc::BUILTIN_AVRT_HANDLE,
-        crate::win32::misc::resolve_avrt_symbol,
-    );
-    loader.builtins_mut().register(
-        "psapi.dll",
-        crate::win32::misc::BUILTIN_PSAPI_HANDLE,
-        crate::win32::misc::resolve_psapi_symbol,
-    );
-    loader.builtins_mut().register(
-        "rpcrt4.dll",
-        crate::win32::misc::BUILTIN_RPCRT4_HANDLE,
-        crate::win32::misc::resolve_rpcrt4_symbol,
-    );
-    loader.builtins_mut().register(
-        "propsys.dll",
-        crate::win32::misc::BUILTIN_PROPSYS_HANDLE,
-        crate::win32::misc::resolve_propsys_symbol,
-    );
-    loader.builtins_mut().register(
-        "mfplat.dll",
-        crate::win32::misc::BUILTIN_MFPLAT_HANDLE,
-        crate::win32::misc::resolve_mfplat_symbol,
-    );
-    loader.builtins_mut().register_with_priority(
-        "vcruntime140.dll",
-        crate::win32::msvcrt::BUILTIN_VCRUNTIME140_HANDLE,
-        crate::win32::msvcrt::resolve_vcruntime140_symbol,
-        windows_runtime::core::module_table::BuiltinPriority::FallbackAfterDisk,
-    );
-    loader.builtins_mut().register_with_priority(
-        "msvcp140.dll",
-        crate::win32::msvcrt::BUILTIN_MSVCP140_HANDLE,
-        crate::win32::msvcrt::resolve_msvcp140_symbol,
-        windows_runtime::core::module_table::BuiltinPriority::FallbackAfterDisk,
-    );
-    loader.builtins_mut().register_with_priority(
-        "concrt140.dll",
-        crate::win32::msvcrt::BUILTIN_CONCRT140_HANDLE,
-        crate::win32::msvcrt::resolve_concrt140_symbol,
-        windows_runtime::core::module_table::BuiltinPriority::FallbackAfterDisk,
-    );
-    loader.builtins_mut().register(
-        "dinput8.dll",
-        crate::win32::misc::BUILTIN_DINPUT8_HANDLE,
-        crate::win32::misc::resolve_dinput8_symbol,
-    );
-    loader.builtins_mut().register(
-        "secur32.dll",
-        crate::win32::misc::BUILTIN_SECUR32_HANDLE,
-        crate::win32::misc::resolve_secur32_symbol,
-    );
-    loader.builtins_mut().register(
-        "security.dll",
-        crate::win32::misc::BUILTIN_SECURITY_HANDLE,
-        crate::win32::misc::resolve_secur32_symbol,
-    );
-    loader.builtins_mut().register(
-        "userenv.dll",
-        crate::win32::misc::BUILTIN_USERENV_HANDLE,
-        crate::win32::misc::resolve_userenv_symbol,
-    );
-    loader.builtins_mut().register(
-        "wininet.dll",
-        crate::win32::misc::BUILTIN_WININET_HANDLE,
-        crate::win32::misc::resolve_wininet_symbol,
-    );
-    loader.builtins_mut().register(
-        "cfgmgr32.dll",
-        crate::win32::misc::BUILTIN_CFGMGR32_HANDLE,
-        crate::win32::misc::resolve_cfgmgr32_symbol,
-    );
-    loader.builtins_mut().register(
-        "comctl32.dll",
-        crate::win32::misc::BUILTIN_COMCTL32_HANDLE,
-        crate::win32::misc::resolve_comctl32_symbol,
-    );
-    loader.builtins_mut().register(
-        "comdlg32.dll",
-        crate::win32::misc::BUILTIN_COMDLG32_HANDLE,
-        crate::win32::misc::resolve_comdlg32_symbol,
-    );
-    loader.builtins_mut().register(
-        "credui.dll",
-        crate::win32::misc::BUILTIN_CREDUI_HANDLE,
-        crate::win32::misc::resolve_credui_symbol,
-    );
-    loader.builtins_mut().register(
-        "cryptui.dll",
-        crate::win32::misc::BUILTIN_CRYPTUI_HANDLE,
-        crate::win32::misc::resolve_cryptui_symbol,
-    );
-    loader.builtins_mut().register(
-        "d3d9.dll",
-        crate::win32::misc::BUILTIN_D3D9_HANDLE,
-        crate::win32::misc::resolve_d3d9_symbol,
-    );
-    loader.builtins_mut().register(
-        "dhcpcsvc.dll",
-        crate::win32::misc::BUILTIN_DHCPCSVC_HANDLE,
-        crate::win32::misc::resolve_dhcpcsvc_symbol,
-    );
-    loader.builtins_mut().register(
-        "dwmapi.dll",
-        crate::win32::misc::BUILTIN_DWMAPI_HANDLE,
-        crate::win32::misc::resolve_dwmapi_symbol,
-    );
-    loader.builtins_mut().register(
-        "dwrite.dll",
-        crate::win32::dwrite::dwrite_module_handle(),
-        crate::win32::dwrite::resolve_dwrite_symbol,
-    );
-    loader.builtins_mut().register(
-        "dxva2.dll",
-        crate::win32::misc::BUILTIN_DXVA2_HANDLE,
-        crate::win32::misc::resolve_dxva2_symbol,
-    );
-    loader.builtins_mut().register(
-        "esent.dll",
-        crate::win32::misc::BUILTIN_ESENT_HANDLE,
-        crate::win32::misc::resolve_esent_symbol,
-    );
-    loader.builtins_mut().register(
-        "ncrypt.dll",
-        crate::win32::misc::BUILTIN_NCRYPT_HANDLE,
-        crate::win32::misc::resolve_ncrypt_symbol,
-    );
-    loader.builtins_mut().register(
-        "netapi32.dll",
-        crate::win32::misc::BUILTIN_NETAPI32_HANDLE,
-        crate::win32::misc::resolve_netapi32_symbol,
-    );
-    loader.builtins_mut().register(
-        "oleacc.dll",
-        crate::win32::misc::BUILTIN_OLEACC_HANDLE,
-        crate::win32::misc::resolve_oleacc_symbol,
-    );
-    loader.builtins_mut().register(
-        "uiautomationcore.dll",
-        crate::win32::misc::BUILTIN_UIAUTOMATIONCORE_HANDLE,
-        crate::win32::misc::resolve_uiautomationcore_symbol,
-    );
-    loader.builtins_mut().register(
-        "urlmon.dll",
-        crate::win32::misc::BUILTIN_URLMON_HANDLE,
-        crate::win32::misc::resolve_urlmon_symbol,
-    );
-    loader.builtins_mut().register(
-        "usp10.dll",
-        crate::win32::misc::BUILTIN_USP10_HANDLE,
-        crate::win32::misc::resolve_usp10_symbol,
-    );
-    loader.builtins_mut().register(
-        "uxtheme.dll",
-        crate::win32::misc::BUILTIN_UXTHEME_HANDLE,
-        crate::win32::misc::resolve_uxtheme_symbol,
-    );
-    loader.builtins_mut().register(
-        "wevtapi.dll",
-        crate::win32::misc::BUILTIN_WEVTAPI_HANDLE,
-        crate::win32::misc::resolve_wevtapi_symbol,
-    );
-    loader.builtins_mut().register(
-        "winspool.drv",
-        crate::win32::misc::BUILTIN_WINSPOOL_HANDLE,
-        crate::win32::misc::resolve_winspool_symbol,
-    );
-    loader.builtins_mut().register(
-        "wtsapi32.dll",
-        crate::win32::misc::BUILTIN_WTSAPI32_HANDLE,
-        crate::win32::misc::resolve_wtsapi32_symbol,
-    );
+    crate::win32::register_core_builtins(loader.builtins_mut());
     crate::win32::ws2_32::set_dns_resolver(options.dns_resolver);
     crate::win32::ws2_32::set_block_first_req_enabled(options.compat_options.block_first_net_req);
     crate::win32::crypt32::set_crypto_verifier(options.crypto_verifier);
@@ -619,8 +336,8 @@ pub fn load_and_run_executable_with_options(
     } else {
         SymbolTraceMode::Enabled
     };
-    crate::win64_api::install_trace_filter(&options.trace_filter);
-    crate::win64_api::install_loader_trace_mode(options.loader_trace);
+    crate::win32::kernel32::install_trace_filter(&options.trace_filter);
+    crate::win32::kernel32::install_loader_trace_mode(options.loader_trace);
 
     let _ = map_kuser_shared_data();
     let current_rsp: u64;
@@ -630,7 +347,7 @@ pub fn load_and_run_executable_with_options(
     }
     let page_aligned_rsp = current_rsp & !0xFFF;
     let (stack_limit, stack_base) =
-        if let Some(mbi) = crate::win64_api::query_proc_self_maps_region(page_aligned_rsp) {
+        if let Some(mbi) = crate::win32::kernel32::query_proc_self_maps_region(page_aligned_rsp) {
             let vma_top = mbi.base_address.saturating_add(mbi.region_size);
             let low = mbi
                 .allocation_base
@@ -692,7 +409,7 @@ pub fn load_and_run_executable_with_options(
                 let flag = crate::ipc::handle_passing::SHM_READONLY_META_FLAG;
                 let writable = (spec.meta & flag) == 0;
                 let sz = usize::try_from(spec.meta & !flag).unwrap_or(0);
-                let mid = crate::kernel32_wave3a::register_inherited_file_mapping(
+                let mid = crate::win32::kernel32::register_inherited_file_mapping(
                     spec.fd, sz, writable,
                 );
                 Some(HandleEntry::FileMapping(FileMappingId(mid)))
@@ -724,7 +441,7 @@ pub fn load_and_run_executable_with_options(
             if !inserted {
                 match ent {
                     HandleEntry::FileMapping(mid) => {
-                        crate::kernel32_wave3a::release_file_mapping(mid.0);
+                        crate::win32::kernel32::release_file_mapping(mid.0);
                     }
                     HandleEntry::NamedPipe(pid) => {
                         crate::ipc::named_pipe::release_named_pipe(pid);
@@ -765,7 +482,7 @@ pub fn load_and_run_executable_with_options(
     set_process_shutdown_in_progress(true);
     let detach_callbacks = runtime_lock.lock().module_loader.take_detach_callbacks();
     crate::runtime::module_loader::execute_pending_callbacks(&detach_callbacks);
-    crate::win64_api::run_current_thread_fls_destructors(&mut main_thread_context);
+    crate::win32::kernel32::run_current_thread_fls_destructors(&mut main_thread_context);
     main_thread_context.clear_host_context_ptr();
     main_thread_context.reset_gs();
     Ok(i32::from_ne_bytes(exit_code.to_ne_bytes()))
@@ -824,7 +541,7 @@ pub fn map_kuser_shared_data() -> Result<(), HostError> {
             base.add(0x3C0).cast::<u32>().write_unaligned(8); // ActiveProcessorCount
         }
     }
-    crate::win64_api::mark_kuser_shared_data_mapped();
-    crate::win64_api::refresh_kuser_shared_data();
+    crate::win32::kernel32::mark_kuser_shared_data_mapped();
+    crate::win32::kernel32::refresh_kuser_shared_data();
     Ok(())
 }

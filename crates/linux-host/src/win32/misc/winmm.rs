@@ -67,7 +67,67 @@ pub fn resolve_winmm_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> 
         "waveOutReset" => (mm_out_reset as *const ()).addr(),
         "waveOutUnprepareHeader" => (mm_out_unprep as *const ()).addr(),
         "waveOutWrite" => (mm_out_write as *const ()).addr(),
-        _ => return crate::cef_os_wave5b::resolve_winmm_wave5b_symbol(name),
+        _ => return resolve_winmm_ext_symbol(name),
     };
     Some(VirtualAddress::new(u64::try_from(addr).ok()?))
 }
+
+// --- `winmm.dll` (+20 bernama, +0 ordinal) ---
+define_traced_stub!(winmm_ext_050, "winmm.dll", "midiInAddBuffer", StubReturnKind::Raw(8u64));
+define_traced_stub!(winmm_ext_051, "winmm.dll", "midiInClose", StubReturnKind::Raw(8u64));
+define_traced_stub!(winmm_ext_052, "winmm.dll", "midiInGetDevCapsW", StubReturnKind::Raw(8u64));
+define_traced_stub!(winmm_ext_053, "winmm.dll", "midiInGetNumDevs", StubReturnKind::Zero);
+define_traced_stub!(winmm_ext_054, "winmm.dll", "midiInOpen", StubReturnKind::Raw(8u64));
+define_traced_stub!(winmm_ext_055, "winmm.dll", "midiInPrepareHeader", StubReturnKind::Raw(8u64));
+define_traced_stub!(winmm_ext_056, "winmm.dll", "midiInReset", StubReturnKind::Raw(8u64));
+define_traced_stub!(winmm_ext_057, "winmm.dll", "midiInStart", StubReturnKind::Raw(8u64));
+define_traced_stub!(winmm_ext_058, "winmm.dll", "midiInUnprepareHeader", StubReturnKind::Raw(8u64));
+define_traced_stub!(winmm_ext_059, "winmm.dll", "midiOutClose", StubReturnKind::Raw(8u64));
+define_traced_stub!(winmm_ext_060, "winmm.dll", "midiOutGetDevCapsW", StubReturnKind::Raw(8u64));
+define_traced_stub!(winmm_ext_061, "winmm.dll", "midiOutGetNumDevs", StubReturnKind::Zero);
+define_traced_stub!(winmm_ext_062, "winmm.dll", "midiOutLongMsg", StubReturnKind::Raw(8u64));
+define_traced_stub!(winmm_ext_063, "winmm.dll", "midiOutOpen", StubReturnKind::Raw(8u64));
+define_traced_stub!(winmm_ext_064, "winmm.dll", "midiOutPrepareHeader", StubReturnKind::Raw(8u64));
+define_traced_stub!(winmm_ext_065, "winmm.dll", "midiOutReset", StubReturnKind::Raw(8u64));
+define_traced_stub!(winmm_ext_066, "winmm.dll", "midiOutShortMsg", StubReturnKind::Raw(8u64));
+define_traced_stub!(winmm_ext_067, "winmm.dll", "midiOutUnprepareHeader", StubReturnKind::Raw(8u64));
+define_traced_stub!(winmm_ext_068, "winmm.dll", "waveOutPause", StubReturnKind::Raw(8u64));
+define_traced_stub!(winmm_ext_069, "winmm.dll", "waveOutRestart", StubReturnKind::Raw(8u64));
+
+/// resolve_winmm_ext_symbol - Resolver perluasan `winmm.dll` tambahan.
+///
+/// # Parameters
+/// - `name`: Nama ekspor simbol.
+///
+/// # Returns
+/// `Some(VirtualAddress)` jika cocok dengan perluasan tambahan.
+///
+/// # Context
+/// Dipanggil dari fallback resolver `winmm.dll`.
+pub fn resolve_winmm_ext_symbol(name: &str) -> Option<VirtualAddress> {
+    let addr = match name {
+        "midiInAddBuffer" => (winmm_ext_050 as *const ()).addr(),
+        "midiInClose" => (winmm_ext_051 as *const ()).addr(),
+        "midiInGetDevCapsW" => (winmm_ext_052 as *const ()).addr(),
+        "midiInGetNumDevs" => (winmm_ext_053 as *const ()).addr(),
+        "midiInOpen" => (winmm_ext_054 as *const ()).addr(),
+        "midiInPrepareHeader" => (winmm_ext_055 as *const ()).addr(),
+        "midiInReset" => (winmm_ext_056 as *const ()).addr(),
+        "midiInStart" => (winmm_ext_057 as *const ()).addr(),
+        "midiInUnprepareHeader" => (winmm_ext_058 as *const ()).addr(),
+        "midiOutClose" => (winmm_ext_059 as *const ()).addr(),
+        "midiOutGetDevCapsW" => (winmm_ext_060 as *const ()).addr(),
+        "midiOutGetNumDevs" => (winmm_ext_061 as *const ()).addr(),
+        "midiOutLongMsg" => (winmm_ext_062 as *const ()).addr(),
+        "midiOutOpen" => (winmm_ext_063 as *const ()).addr(),
+        "midiOutPrepareHeader" => (winmm_ext_064 as *const ()).addr(),
+        "midiOutReset" => (winmm_ext_065 as *const ()).addr(),
+        "midiOutShortMsg" => (winmm_ext_066 as *const ()).addr(),
+        "midiOutUnprepareHeader" => (winmm_ext_067 as *const ()).addr(),
+        "waveOutPause" => (winmm_ext_068 as *const ()).addr(),
+        "waveOutRestart" => (winmm_ext_069 as *const ()).addr(),
+        _ => return None,
+    };
+    Some(VirtualAddress::new(u64::try_from(addr).ok()?))
+}
+

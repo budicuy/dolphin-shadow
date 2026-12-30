@@ -219,7 +219,7 @@ define_traced_stub!(shlw_stub_rstriw, "shlwapi.dll", "StrRStrIW", StubReturnKind
 pub fn resolve_shlwapi_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> {
     let name = match lookup {
         SymbolLookup::Name(n) => n,
-        SymbolLookup::Ordinal(_) => return crate::cef_os_wave5b::resolve_shlwapi_wave5b_symbol(lookup),
+        SymbolLookup::Ordinal(_) => return resolve_shlwapi_ext_symbol(lookup),
     };
     let addr = match name {
         "PathFindFileNameW" => (shlwapi_path_find_file_name_w as *const ()).addr(),
@@ -241,9 +241,78 @@ pub fn resolve_shlwapi_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress
         "SHGetValueW" => (shlw_stub_get_val as *const ()).addr(),
         "StrRStrIW" => (shlw_stub_rstriw as *const ()).addr(),
         _ => {
-            return crate::win32::kernel32::ext_a::resolve_shlwapi_wave5a_symbol(name)
-                .or_else(|| crate::cef_os_wave5b::resolve_shlwapi_wave5b_symbol(lookup));
+            return crate::win32::kernel32::ext_a::resolve_shlwapi_compat_symbol(name)
+                .or_else(|| resolve_shlwapi_ext_symbol(lookup));
         }
+    };
+    Some(VirtualAddress::new(u64::try_from(addr).ok()?))
+}
+
+
+
+// --- Implementasi hot-path `shlwapi.dll`, `shell32.dll`, `ws2_32.dll` ---
+
+pub(crate) extern "win64" fn shlwapi_path_find_extension_w(path: *const u16) -> *const u16 {
+    if path.is_null() {
+        return core::ptr::null();
+    }
+    let mut last_dot: Option<usize> = None;
+    let mut end = 4096usize;
+    for i in 0..4096usize {
+        // SAFETY: String UTF-16LE dijamin berakhir `0u16`.
+        let ch = unsafe { path.add(i).read_unaligned() };
+        if ch == 0 {
+            end = i;
+            break;
+        }
+        if ch == u16::from(b'.') {
+            last_dot = Some(i);
+        } else if ch == u16::from(b'\\') || ch == u16::from(b'/') || ch == u16::from(b':') {
+            last_dot = None;
+        }
+    }
+    let off = last_dot.unwrap_or(end);
+    // SAFETY: `off <= end` berada di dalam batas pencarian `path`.
+    unsafe { path.add(off) }
+}
+
+pub(crate) extern "win64" fn shlwapi_path_remove_extension_w(path: *mut u16) {
+    if path.is_null() {
+        return;
+    }
+    let ext = shlwapi_path_find_extension_w(path);
+    if !ext.is_null() {
+        let off = ext.addr().saturating_sub(path.addr()) / 2;
+        if off < 4096 {
+            // SAFETY: `off` menunjuk titik ekstensi di dalam `path` yang writable.
+            unsafe { path.add(off).write_unaligned(0) };
+        }
+    }
+}
+
+// --- `shlwapi.dll` (+3 bernama, +2 ordinal) ---
+define_traced_stub!(shlwapi_ext_136, "shlwapi.dll", "AssocQueryStringW", StubReturnKind::Hresult(0x8000_4001u32));
+define_traced_stub!(shlwapi_ext_ord_12, "shlwapi.dll", "#12", StubReturnKind::Zero);
+define_traced_stub!(shlwapi_ext_ord_437, "shlwapi.dll", "#437", StubReturnKind::Zero);
+
+/// resolve_shlwapi_ext_symbol - Resolver perluasan `shlwapi.dll` tambahan (nama & ordinal).
+///
+/// # Parameters
+/// - `lookup`: Nama atau ordinal simbol yang diminta.
+///
+/// # Returns
+/// `Some(VirtualAddress)` jika cocok dengan perluasan tambahan.
+///
+/// # Context
+/// Dipanggil dari fallback resolver `shlwapi.dll`.
+pub fn resolve_shlwapi_ext_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> {
+    let addr = match lookup {
+        SymbolLookup::Name("AssocQueryStringW") => (shlwapi_ext_136 as *const ()).addr(),
+        SymbolLookup::Name("PathFindExtensionW") => (shlwapi_path_find_extension_w as *const ()).addr(),
+        SymbolLookup::Name("PathRemoveExtensionW") => (shlwapi_path_remove_extension_w as *const ()).addr(),
+        SymbolLookup::Ordinal(12) => (shlwapi_ext_ord_12 as *const ()).addr(),
+        SymbolLookup::Ordinal(437) => (shlwapi_ext_ord_437 as *const ()).addr(),
+        _ => return None,
     };
     Some(VirtualAddress::new(u64::try_from(addr).ok()?))
 }

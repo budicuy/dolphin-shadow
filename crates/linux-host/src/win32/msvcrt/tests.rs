@@ -39,16 +39,16 @@ mod msvcrt_tests {
         };
         let trap = match crate::platform::trap_thunk::TrapTable::build(
             SmallVec::new(),
-            crate::win64_api::common_trap_stub_address(),
+            crate::win32::kernel32::common_trap_stub_address(),
         ) {
             Ok(t) => t,
             Err(err) => panic!("expected TrapTable: {err:?}"),
         };
         let loader = crate::runtime::module_loader::ModuleLoader::new(
             crate::platform::filesystem::HostFilesystem::new(b"/tmp"),
-            crate::win64_api::common_trap_stub_address(),
+            crate::win32::kernel32::common_trap_stub_address(),
         );
-        let state = crate::win64_api::RuntimeState::new(
+        let state = crate::win32::kernel32::RuntimeState::new(
             ntsync,
             trap,
             loader,
@@ -57,8 +57,8 @@ mod msvcrt_tests {
         );
         let _ = ctx;
         let lock = crate::runtime::sync_primitives::FutexLock::new(state);
-        let _serial = crate::win64_api::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
-        let _guard = crate::win64_api::ActiveRuntimeGuard::install(&lock);
+        let _serial = crate::win32::kernel32::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
+        let _guard = crate::win32::kernel32::ActiveRuntimeGuard::install(&lock);
     
         let ptr = msvcrt_aligned_malloc(128, 64);
         assert!(!ptr.is_null());
@@ -132,8 +132,8 @@ mod msvcrt_tests {
     #[test]
     fn msvcrt_api_malloc_realloc_aligned_64_roundtrip_on_slab_heap() {
         use crate::runtime::sync_primitives::FutexLock;
-        use crate::win64_api::ActiveRuntimeGuard;
-        use crate::win64_api::tests::{ACTIVE_RUNTIME_TEST_LOCK, make_test_state_for_sibling};
+        use crate::win32::kernel32::ActiveRuntimeGuard;
+        use crate::win32::kernel32::tests::{ACTIVE_RUNTIME_TEST_LOCK, make_test_state_for_sibling};
     
         let _serial = ACTIVE_RUNTIME_TEST_LOCK.lock();
         let state = FutexLock::new(make_test_state_for_sibling());
@@ -198,7 +198,7 @@ mod crt_plugins_tests {
     }
     
     #[test]
-    fn crt_wave5a_resolves_all_ucrt_vcruntime_msvcp_concrt_and_executes_math_onexit() {
+    fn crt_ext_resolves_all_ucrt_vcruntime_msvcp_concrt_and_executes_math_onexit() {
         let reg = SymbolRegistry::crt_plugins();
         let mut ucrt_count = 0usize;
         let mut vcr_count = 0usize;
@@ -290,7 +290,7 @@ mod crt_plugins_tests {
     }
     
     #[test]
-    fn crt_wave5a_review_fixes_fd_isolation_vsprintf_bound_type_info_and_fseek_pushback() {
+    fn crt_ext_review_fixes_fd_isolation_vsprintf_bound_type_info_and_fseek_pushback() {
         // Finding #1: `_close(4)` tidak boleh menutup FD host arbitrer; `_open_osfhandle` hanya menerima HandleEntry::File valid.
         let (read_fd, write_fd) = match crate::platform::syscall::sys_pipe2(crate::platform::syscall::O_CLOEXEC) {
             Ok(fds) => fds,
@@ -313,16 +313,16 @@ mod crt_plugins_tests {
         };
         let trap = match crate::platform::trap_thunk::TrapTable::build(
             SmallVec::new(),
-            crate::win64_api::common_trap_stub_address(),
+            crate::win32::kernel32::common_trap_stub_address(),
         ) {
             Ok(t) => t,
             Err(err) => panic!("expected TrapTable: {err:?}"),
         };
         let loader = crate::runtime::module_loader::ModuleLoader::new(
             crate::platform::filesystem::HostFilesystem::new(b"/tmp"),
-            crate::win64_api::common_trap_stub_address(),
+            crate::win32::kernel32::common_trap_stub_address(),
         );
-        let state = crate::win64_api::RuntimeState::new(
+        let state = crate::win32::kernel32::RuntimeState::new(
             ntsync,
             trap,
             loader,
@@ -330,8 +330,8 @@ mod crt_plugins_tests {
             0x1_4000_0000,
         );
         let lock = FutexLock::new(state);
-        let _serial = crate::win64_api::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
-        let _guard = crate::win64_api::ActiveRuntimeGuard::install(&lock);
+        let _serial = crate::win32::kernel32::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
+        let _guard = crate::win32::kernel32::ActiveRuntimeGuard::install(&lock);
     
         let (p_read, p_write) = match crate::platform::syscall::sys_pipe2(crate::platform::syscall::O_CLOEXEC) {
             Ok(fds) => fds,

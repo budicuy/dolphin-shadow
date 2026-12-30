@@ -55,7 +55,7 @@ pub(crate) extern "win64" fn msvcrt_realloc(mem: *mut u8, size: u64) -> *mut u8 
         return core::ptr::null_mut();
     }
     // SAFETY: `mem` non-null dan berasal dari `malloc`/`calloc`/`realloc` (`active_heap_alloc`).
-    let ptr = unsafe { crate::win64_api::active_heap_realloc(mem, new_size, false) };
+    let ptr = unsafe { crate::win32::kernel32::active_heap_realloc(mem, new_size, false) };
     if ptr.is_null() {
         set_crt_errno(CRT_ENOMEM);
     }
@@ -382,11 +382,11 @@ pub(crate) extern "win64" fn msvcrt_wcsicmp(left: *const u16, right: *const u16)
 
 pub(crate) extern "win64" fn msvcrt_abort() -> ! {
     trace_named_call("msvcrt.dll", "abort", 134);
-    if crate::win64_api::is_loader_trace_enabled() {
+    if crate::win32::kernel32::is_loader_trace_enabled() {
         let pid = crate::platform::syscall::sys_getpid();
         let mut msg = SmallVec::<[u8; 96]>::new();
         let _ = core::fmt::Write::write_fmt(
-            &mut crate::win64_api::StackFmtBuf(&mut msg),
+            &mut crate::win32::kernel32::StackFmtBuf(&mut msg),
             format_args!("[ABORT pid={pid}] msvcrt!abort() (134)\n"),
         );
         let _ = crate::platform::syscall::sys_write(crate::platform::syscall::FileDescriptor::STANDARD_ERROR, &msg);
@@ -481,11 +481,11 @@ pub(crate) extern "win64" fn msvcrt_amsg_exit(code: i32) -> ! {
         "_amsg_exit",
         u64::from_ne_bytes(i64::from(code).to_ne_bytes()),
     );
-    if crate::win64_api::is_loader_trace_enabled() {
+    if crate::win32::kernel32::is_loader_trace_enabled() {
         let pid = crate::platform::syscall::sys_getpid();
         let mut msg = SmallVec::<[u8; 96]>::new();
         let _ = core::fmt::Write::write_fmt(
-            &mut crate::win64_api::StackFmtBuf(&mut msg),
+            &mut crate::win32::kernel32::StackFmtBuf(&mut msg),
             format_args!("[ABORT pid={pid}] msvcrt!_amsg_exit({code})\n"),
         );
         let _ = crate::platform::syscall::sys_write(crate::platform::syscall::FileDescriptor::STANDARD_ERROR, &msg);

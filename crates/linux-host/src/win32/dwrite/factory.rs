@@ -107,7 +107,7 @@ pub(super) extern "win64" fn dw_factory_create_font_file_reference(
     }
     let win_path = read_utf16_path(file_path);
     let s = state_ref();
-    let loaded = crate::win64_api::with_resolved_guest_path(&win_path, read_host_file).flatten();
+    let loaded = crate::win32::kernel32::with_resolved_guest_path(&win_path, read_host_file).flatten();
     let font = match loaded {
         Some(bytes) if SfntFont::parse(&bytes).is_some() => {
             Arc::new(FontRecord::new(bytes, &win_path))

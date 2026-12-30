@@ -13,7 +13,7 @@ use super::socket::*;
 static WS2_TEST_LOCK: FutexLock<()> = FutexLock::new(());
 
 #[test]
-fn ws2_32_resolves_all_wave_three_b_names_and_thirty_five_ordinals() {
+fn ws2_32_resolves_all_names_and_thirty_five_ordinals() {
     let registry = SymbolRegistry::net_media();
     let mut named = 0usize;
     for entry in registry.entries() {
@@ -240,10 +240,10 @@ fn ws2_32_rejects_untracked_fd_in_ioctlsocket_event_select_and_enum() {
 
 #[test]
 fn ws2_32_event_select_enum_network_events_and_close_event_lifecycle() {
-    let _serial = crate::win64_api::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
-    let state = crate::win64_api::tests::make_test_state_for_sibling();
+    let _serial = crate::win32::kernel32::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
+    let state = crate::win32::kernel32::tests::make_test_state_for_sibling();
     let lock = FutexLock::new(state);
-    let _guard = crate::win64_api::ActiveRuntimeGuard::install(&lock);
+    let _guard = crate::win32::kernel32::ActiveRuntimeGuard::install(&lock);
 
     let listener = ws2_socket(2, 1, 6);
     let mut bind_addr = SockAddrIn {
@@ -292,10 +292,10 @@ fn ws2_32_event_select_enum_network_events_and_close_event_lifecycle() {
 
 #[test]
 fn ws2_32_wait_for_multiple_events_wakes_on_ntsync_event_and_honors_wait_all() {
-    let _serial = crate::win64_api::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
-    let state = crate::win64_api::tests::make_test_state_for_sibling();
+    let _serial = crate::win32::kernel32::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
+    let state = crate::win32::kernel32::tests::make_test_state_for_sibling();
     let lock = FutexLock::new(state);
-    let _guard = crate::win64_api::ActiveRuntimeGuard::install(&lock);
+    let _guard = crate::win32::kernel32::ActiveRuntimeGuard::install(&lock);
 
     let ev1 = ws2_create_event();
     let ev2 = ws2_create_event();
@@ -459,11 +459,11 @@ fn ws2_32_poll_16byte_layout_sockopt_timeval_errno_and_inet_ntop_getnameinfo_wor
     }
     // Gunakan `ActiveRuntimeGuard` kecil untuk menjalankan satu worker OS via `win64_create_thread`.
     {
-        let _serial = crate::win64_api::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
-        let state = crate::win64_api::tests::make_test_state_for_sibling();
+        let _serial = crate::win32::kernel32::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
+        let state = crate::win32::kernel32::tests::make_test_state_for_sibling();
         let lock = crate::runtime::sync_primitives::FutexLock::new(state);
-        let _guard = crate::win64_api::ActiveRuntimeGuard::install(&lock);
-        let th = crate::win64_api::win64_create_thread(
+        let _guard = crate::win32::kernel32::ActiveRuntimeGuard::install(&lock);
+        let th = crate::win32::kernel32::win64_create_thread(
             core::ptr::null_mut(),
             0,
             Some(hostent_worker),
@@ -472,8 +472,8 @@ fn ws2_32_poll_16byte_layout_sockopt_timeval_errno_and_inet_ntop_getnameinfo_wor
             core::ptr::null_mut(),
         );
         assert_ne!(th, 0);
-        assert_eq!(crate::win64_api::win64_wait_for_single_object(th, 5000), 0);
-        let _ = crate::win64_api::win64_close_handle(th);
+        assert_eq!(crate::win32::kernel32::win64_wait_for_single_object(th, 5000), 0);
+        let _ = crate::win32::kernel32::win64_close_handle(th);
     }
     let other_addr = peer_he_addr.load(core::sync::atomic::Ordering::Acquire);
     assert_ne!(other_addr, 0);
@@ -489,10 +489,10 @@ fn ws2_32_poll_16byte_layout_sockopt_timeval_errno_and_inet_ntop_getnameinfo_wor
 
 #[test]
 fn ws2_getaddrinfo_resolves_empty_and_linuxhost_to_loopback() {
-    let _serial = crate::win64_api::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
-    let state = crate::win64_api::tests::make_test_state_for_sibling();
+    let _serial = crate::win32::kernel32::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
+    let state = crate::win32::kernel32::tests::make_test_state_for_sibling();
     let lock = crate::runtime::sync_primitives::FutexLock::new(state);
-    let _guard = crate::win64_api::ActiveRuntimeGuard::install(&lock);
+    let _guard = crate::win32::kernel32::ActiveRuntimeGuard::install(&lock);
 
     for node in [
         c"".as_ptr().cast::<u8>(),
@@ -532,11 +532,11 @@ struct TestOverlapped {
 
 #[test]
 fn ws2_event_select_reactor_signals_ntsync_event_on_connect_and_read() {
-    let _serial = crate::win64_api::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
+    let _serial = crate::win32::kernel32::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
     let _guard_ws = WS2_TEST_LOCK.lock();
-    let state = crate::win64_api::tests::make_test_state_for_sibling();
+    let state = crate::win32::kernel32::tests::make_test_state_for_sibling();
     let lock = crate::runtime::sync_primitives::FutexLock::new(state);
-    let _guard = crate::win64_api::ActiveRuntimeGuard::install(&lock);
+    let _guard = crate::win32::kernel32::ActiveRuntimeGuard::install(&lock);
 
     let listener = ws2_socket(2, 1, 6);
     assert_ne!(listener, u64::MAX);
@@ -572,7 +572,7 @@ fn ws2_event_select_reactor_signals_ntsync_event_on_connect_and_read() {
     }
     // Reactor must signal the NTSync event directly so RegisterWaitForSingleObject wakes!
     assert_eq!(
-        crate::win64_api::win64_wait_for_single_object(ev, 1500),
+        crate::win32::kernel32::win64_wait_for_single_object(ev, 1500),
         0,
         "WSAEventSelect reactor harus menyinyalkan NTSync event pada FD_CONNECT"
     );
@@ -586,7 +586,7 @@ fn ws2_event_select_reactor_signals_ntsync_event_on_connect_and_read() {
     let msg = b"ping";
     assert_eq!(ws2_send(accepted, msg.as_ptr(), 4, 0), 4);
     assert_eq!(
-        crate::win64_api::win64_wait_for_single_object(ev, 1500),
+        crate::win32::kernel32::win64_wait_for_single_object(ev, 1500),
         0,
         "WSAEventSelect reactor harus menyinyalkan NTSync event pada FD_READ"
     );
@@ -599,11 +599,11 @@ fn ws2_event_select_reactor_signals_ntsync_event_on_connect_and_read() {
 
 #[test]
 fn ws2_overlapped_recv_and_get_overlapped_result_complete_async() {
-    let _serial = crate::win64_api::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
+    let _serial = crate::win32::kernel32::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
     let _guard_ws = WS2_TEST_LOCK.lock();
-    let state = crate::win64_api::tests::make_test_state_for_sibling();
+    let state = crate::win32::kernel32::tests::make_test_state_for_sibling();
     let lock = crate::runtime::sync_primitives::FutexLock::new(state);
-    let _guard = crate::win64_api::ActiveRuntimeGuard::install(&lock);
+    let _guard = crate::win32::kernel32::ActiveRuntimeGuard::install(&lock);
 
     let Some(get_ov_va) = resolve_ws2_32_symbol(SymbolLookup::Name("WSAGetOverlappedResult"))
     else {
@@ -662,7 +662,7 @@ fn ws2_overlapped_recv_and_get_overlapped_result_complete_async() {
     let payload = b"hello-async";
     assert_eq!(ws2_send(accepted, payload.as_ptr(), 11, 0), 11);
     assert_eq!(
-        crate::win64_api::win64_wait_for_single_object(ev, 1500),
+        crate::win32::kernel32::win64_wait_for_single_object(ev, 1500),
         0,
         "OVERLAPPED hEvent harus tersinyal setelah data tiba"
     );

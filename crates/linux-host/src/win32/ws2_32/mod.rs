@@ -40,7 +40,7 @@ pub(super) use crate::platform::syscall::{
     sys_shutdown, sys_socket, sys_write,
 };
 pub(super) use crate::runtime::traced_stub::StubReturnKind;
-pub(super) use crate::win64_api::{win64_close_handle, win64_create_thread, with_active_runtime};
+pub(super) use crate::win32::kernel32::{win64_close_handle, win64_create_thread, with_active_runtime};
 
 /// Handle sintetis modul builtin `ws2_32.dll`.
 pub use crate::win32::handles::BUILTIN_WS2_32_HANDLE;
@@ -378,8 +378,8 @@ pub fn resolve_ws2_32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress>
             "inet_ntop" => (ws2_inet_ntop as *const ()).addr(),
             "inet_pton" => (ws2_inet_pton as *const ()).addr(),
             _ => {
-                return crate::win32::kernel32::ext_a::resolve_ws2_32_wave5a_symbol(name)
-                    .or_else(|| crate::cef_os_wave5b::resolve_ws2_32_wave5b_symbol(name));
+                return crate::win32::kernel32::ext_a::resolve_ws2_32_compat_symbol(name)
+                    .or_else(|| resolve_ws2_32_ext_symbol(name));
             }
         },
         SymbolLookup::Ordinal(ord) => match ord {
@@ -420,6 +420,48 @@ pub fn resolve_ws2_32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress>
             151 => (ws2_fd_isset as *const ()).addr(),
             _ => return None,
         },
+    };
+    Some(VirtualAddress::new(u64::try_from(addr).ok()?))
+}
+
+
+
+extern "win64" fn ws2_wsa_set_event(event: u64) -> i32 {
+    crate::win32::kernel32::win64_set_event(event)
+}
+
+// --- `ws2_32.dll` (+9 bernama, +0 ordinal) ---
+define_traced_stub!(ws2_ext_088, "ws2_32.dll", "WSADuplicateSocketW", StubReturnKind::SocketError(120u32));
+define_traced_stub!(ws2_ext_089, "ws2_32.dll", "WSAEnumNameSpaceProvidersW", StubReturnKind::SocketError(120u32));
+define_traced_stub!(ws2_ext_090, "ws2_32.dll", "WSALookupServiceBeginW", StubReturnKind::SocketError(120u32));
+define_traced_stub!(ws2_ext_091, "ws2_32.dll", "WSALookupServiceEnd", StubReturnKind::SocketError(120u32));
+define_traced_stub!(ws2_ext_092, "ws2_32.dll", "WSALookupServiceNextW", StubReturnKind::SocketError(120u32));
+define_traced_stub!(ws2_ext_093, "ws2_32.dll", "WSASetServiceW", StubReturnKind::SocketError(120u32));
+define_traced_stub!(ws2_ext_094, "ws2_32.dll", "WSCEnumProtocols", StubReturnKind::SocketError(120u32));
+define_traced_stub!(ws2_ext_095, "ws2_32.dll", "WSCGetProviderPath", StubReturnKind::SocketError(120u32));
+
+/// resolve_ws2_32_ext_symbol - Resolver perluasan `ws2_32.dll` tambahan.
+///
+/// # Parameters
+/// - `name`: Nama ekspor simbol.
+///
+/// # Returns
+/// `Some(VirtualAddress)` jika cocok dengan perluasan tambahan.
+///
+/// # Context
+/// Dipanggil dari fallback resolver `ws2_32.dll`.
+pub fn resolve_ws2_32_ext_symbol(name: &str) -> Option<VirtualAddress> {
+    let addr = match name {
+        "WSADuplicateSocketW" => (ws2_ext_088 as *const ()).addr(),
+        "WSAEnumNameSpaceProvidersW" => (ws2_ext_089 as *const ()).addr(),
+        "WSALookupServiceBeginW" => (ws2_ext_090 as *const ()).addr(),
+        "WSALookupServiceEnd" => (ws2_ext_091 as *const ()).addr(),
+        "WSALookupServiceNextW" => (ws2_ext_092 as *const ()).addr(),
+        "WSASetEvent" => (ws2_wsa_set_event as *const ()).addr(),
+        "WSASetServiceW" => (ws2_ext_093 as *const ()).addr(),
+        "WSCEnumProtocols" => (ws2_ext_094 as *const ()).addr(),
+        "WSCGetProviderPath" => (ws2_ext_095 as *const ()).addr(),
+        _ => return None,
     };
     Some(VirtualAddress::new(u64::try_from(addr).ok()?))
 }

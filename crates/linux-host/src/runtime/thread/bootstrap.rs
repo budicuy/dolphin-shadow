@@ -197,7 +197,7 @@ pub unsafe fn run_child_bootstrap_and_return(
             if let Some(slot) = ready_tid {
                 slot.store(tid, Ordering::Release);
             }
-            let _ = crate::win64_api::with_active_runtime(|_| {
+            let _ = crate::win32::kernel32::with_active_runtime(|_| {
                 bootstrap.control_block.as_ref().clear_tls_array_ptr();
             });
             let _ = crate::platform::ntsync_device::LinuxNtSyncDevice::set_event_raw(done_event);
@@ -251,7 +251,7 @@ extern "C" fn child_thread_trampoline(arg: *mut u8) -> ! {
                 bootstrap.control_block.as_ref().mark_exited(1);
                 bootstrap.control_block.as_ref().done_event()
             };
-            let _ = crate::win64_api::with_active_runtime(|_| {
+            let _ = crate::win32::kernel32::with_active_runtime(|_| {
                 bootstrap.control_block.as_ref().clear_tls_array_ptr();
             });
             let _ = crate::platform::ntsync_device::LinuxNtSyncDevice::set_event_raw(done_event);

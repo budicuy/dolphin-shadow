@@ -150,7 +150,7 @@ pub(super) extern "win64" fn winspool_open_printer_w(
         // SAFETY: `printer_out` non-null dan writable 8 byte.
         unsafe { printer_out.write(0) };
     }
-    crate::win64_api::set_last_error_code(ERROR_CALL_NOT_IMPLEMENTED);
+    crate::win32::kernel32::set_last_error_code(ERROR_CALL_NOT_IMPLEMENTED);
     0
 }
 

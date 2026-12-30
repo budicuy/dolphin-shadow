@@ -131,7 +131,7 @@ pub struct RuntimeState {
     pub(crate) thread_spawner: Option<&'static dyn crate::runtime::thread::ThreadSpawner>,
     pub(crate) service_table: windows_runtime::sync::service_table::ServiceTable,
     pub(crate) device_namespace: windows_runtime::sync::device_namespace::DeviceNamespace,
-    pub(crate) iocp_table: crate::iocp_threadpool_api::IocpTable,
+    pub(crate) iocp_table: crate::win32::kernel32::IocpTable,
     pub(crate) driver_mode: windows_runtime::core::compat_config::DriverMode,
     pub(crate) process_manager: crate::runtime::process_manager::ProcessManager,
     pub(crate) virtual_memory: VirtualMemoryTracker,
@@ -147,7 +147,7 @@ pub(crate) struct CloseOutcome {
     pub(crate) thread_ref: Option<NonNull<ThreadControlBlock>>,
     pub(crate) pipe_ref: Option<windows_runtime::core::nt_types::NamedPipeId>,
     pub(crate) job_ref: Option<windows_runtime::core::nt_types::JobObjectId>,
-    pub(crate) timer_stop: Option<crate::iocp_threadpool_api::WaitableTimerStop>,
+    pub(crate) timer_stop: Option<crate::win32::kernel32::WaitableTimerStop>,
 }
 
 impl CloseOutcome {
@@ -197,7 +197,7 @@ impl RuntimeState {
             thread_spawner: None,
             service_table: windows_runtime::sync::service_table::ServiceTable::new(),
             device_namespace: windows_runtime::sync::device_namespace::DeviceNamespace::new(),
-            iocp_table: crate::iocp_threadpool_api::IocpTable::new(),
+            iocp_table: crate::win32::kernel32::IocpTable::new(),
             driver_mode: windows_runtime::core::compat_config::DriverMode::Safe,
             process_manager: crate::runtime::process_manager::ProcessManager::new(
                 windows_runtime::core::compat_config::CompatOptions::default(),
@@ -340,7 +340,7 @@ impl RuntimeState {
             HandleEntry::ConsoleStream(_) | HandleEntry::RemoteProcess(_) => CloseOutcome::simple(1),
             HandleEntry::NtSyncEvent(id) => {
                 let timer_stop =
-                    crate::iocp_threadpool_api::evict_waitable_timer_for_handle(handle.0, id);
+                    crate::win32::kernel32::evict_waitable_timer_for_handle(handle.0, id);
                 let ok = i32::from(self.ntsync.close_object(id).is_ok());
                 CloseOutcome {
                     ok,
@@ -367,7 +367,7 @@ impl RuntimeState {
                 }
             }
             HandleEntry::File(raw_fd) => {
-                crate::iocp_threadpool_api::clear_iocp_assoc(handle.0);
+                crate::win32::kernel32::clear_iocp_assoc(handle.0);
                 match sys_close(FileDescriptor::from_raw(raw_fd.0)) {
                     Ok(()) => CloseOutcome::simple(1),
                     Err(_) => CloseOutcome::simple(0),
@@ -378,11 +378,11 @@ impl RuntimeState {
                 CloseOutcome::simple(1)
             }
             HandleEntry::FindSearch(fid) => {
-                crate::kernel32_wave3a::release_find_or_snap_session(fid.0);
+                crate::win32::kernel32::release_find_or_snap_session(fid.0);
                 CloseOutcome::simple(1)
             }
             HandleEntry::FileMapping(mid) => {
-                crate::kernel32_wave3a::release_file_mapping(mid.0);
+                crate::win32::kernel32::release_file_mapping(mid.0);
                 CloseOutcome::simple(1)
             }
             HandleEntry::VirtualDevice(dev_id) => {
@@ -433,10 +433,10 @@ impl Drop for RuntimeState {
                     self.process_manager.release_handle(proc_id, &mut self.ntsync);
                 }
                 HandleEntry::FindSearch(fid) => {
-                    crate::kernel32_wave3a::release_find_or_snap_session(fid.0);
+                    crate::win32::kernel32::release_find_or_snap_session(fid.0);
                 }
                 HandleEntry::FileMapping(mid) => {
-                    crate::kernel32_wave3a::release_file_mapping(mid.0);
+                    crate::win32::kernel32::release_file_mapping(mid.0);
                 }
                 HandleEntry::ConsoleStream(_) => {}
                 HandleEntry::VirtualDevice(dev_id) => {
@@ -451,7 +451,7 @@ impl Drop for RuntimeState {
             }
         }
         // Batalkan timer, named pipe, & socket reactor milik runtime ini lalu tunggu seluruh worker keluar.
-        crate::iocp_threadpool_api::cancel_all_timers();
+        crate::win32::kernel32::cancel_all_timers();
         crate::ipc::named_pipe::cancel_named_pipes_for_device(self.ntsync.device_fd());
         crate::win32::ws2_32::shutdown_socket_reactors_for_device(self.ntsync.device_fd());
         self.thread_manager.reap_all();

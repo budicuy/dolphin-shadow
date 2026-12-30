@@ -15,7 +15,7 @@ use windows_runtime::symbols::SymbolRegistry;
 
 
 #[test]
-fn os_builtins_wave3a_resolve_all_registered_names_and_wldap32_ordinals() {
+fn os_builtins_resolve_all_registered_names_and_wldap32_ordinals() {
     let registry = SymbolRegistry::os_core();
     let resolve = |lib: &str, name: &str| match lib {
         "advapi32.dll" => {
@@ -73,7 +73,7 @@ fn os_builtins_wave3a_resolve_all_registered_names_and_wldap32_ordinals() {
 }
 
 #[test]
-fn os_builtins_wave3a_registry_bcrypt_shell32_and_shlwapi_behave_correctly() {
+fn os_builtins_registry_bcrypt_shell32_and_shlwapi_behave_correctly() {
     let mut rand_a = [0u8; 32];
     let mut rand_b = [0u8; 32];
     assert_eq!(bcrypt_gen_random(0, rand_a.as_mut_ptr(), 32, 2), 0);
@@ -126,7 +126,7 @@ fn os_builtins_wave3a_registry_bcrypt_shell32_and_shlwapi_behave_correctly() {
 }
 
 #[test]
-fn os_builtins_wave3a_fix_pass_registry_interop_more_data_and_utf16_strstr() {
+fn os_builtins_fix_pass_registry_interop_more_data_and_utf16_strstr() {
     // Critical #5: RegCreateKeyExW/RegSetValueExW must be visible to RegOpenKeyExA/RegQueryValueExW/A.
     let mut hkey = 0u64;
     let mut sub_w = utf8_to_utf16le(r"Software\InteropFix");
@@ -252,7 +252,7 @@ fn fill_random_with_loops_short_reads_retries_eintr_and_rejects_eof_or_error() {
 }
 
 #[test]
-fn os_builtins_wave4c_resolves_etw_registry_crypto_stubs_and_12_wldap32_ordinals() {
+fn os_builtins_etw_resolves_etw_registry_crypto_stubs_and_12_wldap32_ordinals() {
     for name in [
         "CryptEnumProvidersW",
         "CryptExportKey",
@@ -315,12 +315,12 @@ fn os_builtins_wave4c_resolves_etw_registry_crypto_stubs_and_12_wldap32_ordinals
 }
 
 #[test]
-fn os_builtins_wave3a_convert_sid_to_string_and_get_adapters_addresses_succeed() {
-    let _serial = crate::win64_api::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
+fn os_builtins_convert_sid_to_string_and_get_adapters_addresses_succeed() {
+    let _serial = crate::win32::kernel32::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
     let lock = crate::runtime::sync_primitives::FutexLock::new(
-        crate::win64_api::tests::make_test_state_for_sibling(),
+        crate::win32::kernel32::tests::make_test_state_for_sibling(),
     );
-    let _guard = crate::win64_api::ActiveRuntimeGuard::install(&lock);
+    let _guard = crate::win32::kernel32::ActiveRuntimeGuard::install(&lock);
 
     let Some(sid_va) = crate::win32::advapi32::dxvk_base::resolve_advapi32_symbol(SymbolLookup::Name(
         "ConvertSidToStringSidW",
@@ -382,7 +382,7 @@ fn os_builtins_wave3a_convert_sid_to_string_and_get_adapters_addresses_succeed()
         bad_sid[0] = 1;
         bad_sid[1] = 16;
         assert_eq!(convert_sid(bad_sid.as_ptr(), &mut out_wstr), 0);
-        assert_eq!(crate::win64_api::try_get_current_last_error(), Some(1337));
+        assert_eq!(crate::win32::kernel32::try_get_current_last_error(), Some(1337));
 
         // Verifikasi offset ABI `IP_ADAPTER_UNICAST_ADDRESS_LH` Win64 (SOCKET_ADDRESS 16B padded).
         assert_eq!(core::mem::offset_of!(IpAdapterUnicastAddressLayout, prefix_origin), 0x20);

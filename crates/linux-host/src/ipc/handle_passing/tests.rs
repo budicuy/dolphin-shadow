@@ -60,10 +60,10 @@ fn ipc_handle_passing_round_trips_specs_and_avoids_fd_collisions() {
 
 #[test]
 fn ipc_peer_dup_pushes_pulls_closes_source_and_rejects_bad_uid_or_payload() {
-    let _serial = crate::win64_api::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
-    let state = crate::win64_api::tests::make_test_state_for_sibling();
+    let _serial = crate::win32::kernel32::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
+    let state = crate::win32::kernel32::tests::make_test_state_for_sibling();
     let lock = crate::runtime::sync_primitives::FutexLock::new(state);
-    let _guard = crate::win64_api::ActiveRuntimeGuard::install(&lock);
+    let _guard = crate::win32::kernel32::ActiveRuntimeGuard::install(&lock);
 
     let pid = crate::platform::syscall::sys_getpid();
     let mut root = smallvec::SmallVec::<[u8; 128]>::new();
@@ -160,7 +160,7 @@ fn ipc_peer_dup_pushes_pulls_closes_source_and_rejects_bad_uid_or_payload() {
         }
         0
     }
-    let th = crate::win64_api::win64_create_thread(
+    let th = crate::win32::kernel32::win64_create_thread(
         core::ptr::null_mut(),
         0,
         Some(server_worker),
@@ -190,8 +190,8 @@ fn ipc_peer_dup_pushes_pulls_closes_source_and_rejects_bad_uid_or_payload() {
     // Pull kedua pada handle yang sama setelah close_source=true wajib gagal.
     assert!(pull_handle_from_remote(pid, pushed, false).is_err());
 
-    let _ = crate::win64_api::win64_wait_for_single_object(th, 2000);
-    let _ = crate::win64_api::win64_close_handle(th);
+    let _ = crate::win32::kernel32::win64_wait_for_single_object(th, 2000);
+    let _ = crate::win32::kernel32::win64_close_handle(th);
 
     // Uji penolakan UID berbeda tanpa panic/leak.
     if let Ok(bad_cli) = crate::platform::syscall::sys_socket(
@@ -402,10 +402,10 @@ fn connect_peer_proc_socket_waits_for_delayed_listener() {
         0
     }
 
-    let _serial = crate::win64_api::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
-    let state = crate::win64_api::tests::make_test_state_for_sibling();
+    let _serial = crate::win32::kernel32::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
+    let state = crate::win32::kernel32::tests::make_test_state_for_sibling();
     let lock = crate::runtime::sync_primitives::FutexLock::new(state);
-    let _guard = crate::win64_api::ActiveRuntimeGuard::install(&lock);
+    let _guard = crate::win32::kernel32::ActiveRuntimeGuard::install(&lock);
 
     let pid = sys_getpid();
     let mut root_s = alloc::string::String::new();
@@ -421,7 +421,7 @@ fn connect_peer_proc_socket_waits_for_delayed_listener() {
         proc_dir: proc_dir.clone(),
         sock_file: sock_file.clone(),
     }));
-    let th = crate::win64_api::win64_create_thread(
+    let th = crate::win32::kernel32::win64_create_thread(
         core::ptr::null_mut(),
         0,
         Some(delayed_server),
@@ -435,8 +435,8 @@ fn connect_peer_proc_socket_waits_for_delayed_listener() {
     if let Ok(fd) = &res {
         let _ = sys_close(*fd);
     }
-    let _ = crate::win64_api::win64_wait_for_single_object(th, 2000);
-    let _ = crate::win64_api::win64_close_handle(th);
+    let _ = crate::win32::kernel32::win64_wait_for_single_object(th, 2000);
+    let _ = crate::win32::kernel32::win64_close_handle(th);
 
     let _ = crate::ipc::namespace::unlink_in_dir(&proc_dir, &sock_file);
     let mut pipes_dir = root.clone();

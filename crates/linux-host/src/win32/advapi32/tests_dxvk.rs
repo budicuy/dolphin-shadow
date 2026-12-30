@@ -186,7 +186,7 @@ fn dxvk_support_api_ntdll_anti_emulation_version_delay_and_no_rtl_decode_pointer
 }
 
 #[test]
-fn chromium_wave_c_ntdll_key_and_stack_apis_return_safe_status() {
+fn compat_ntdll_key_and_stack_apis_return_safe_status() {
     let resolve_nt = |name: &str| {
         let Some(va) = resolve_ntdll_symbol(SymbolLookup::Name(name)) else {
             panic!("missing ntdll.dll!{name}");
@@ -264,7 +264,7 @@ fn chromium_wave_c_ntdll_key_and_stack_apis_return_safe_status() {
 }
 
 #[test]
-fn chromium_wave_c_advapi32_acl_helpers_obey_win32_layouts() {
+fn compat_advapi32_acl_helpers_obey_win32_layouts() {
     let resolve = |name: &str| {
         let Some(va) = resolve_advapi32_symbol(SymbolLookup::Name(name)) else {
             panic!("missing advapi32.dll!{name}");
@@ -379,12 +379,12 @@ fn chromium_wave_c_advapi32_acl_helpers_obey_win32_layouts() {
 }
 
 #[test]
-fn chromium_wave_c_ntdll_query_section_reports_real_mapping_size() {
-    let _serial = crate::win64_api::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
+fn compat_ntdll_query_section_reports_real_mapping_size() {
+    let _serial = crate::win32::kernel32::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
     let lock = crate::runtime::sync_primitives::FutexLock::new(
-        crate::win64_api::tests::make_test_state_for_sibling(),
+        crate::win32::kernel32::tests::make_test_state_for_sibling(),
     );
-    let _guard = crate::win64_api::ActiveRuntimeGuard::install(&lock);
+    let _guard = crate::win32::kernel32::ActiveRuntimeGuard::install(&lock);
 
     let Some(va) = resolve_ntdll_symbol(SymbolLookup::Name("NtQuerySection")) else {
         panic!("missing ntdll.dll!NtQuerySection");
@@ -395,7 +395,7 @@ fn chromium_wave_c_ntdll_query_section_reports_real_mapping_size() {
             core::mem::transmute(core::ptr::with_exposed_provenance::<()>(
                 usize::try_from(va.as_u64()).unwrap_or(0),
             ));
-        let h_shm = crate::kernel32_wave3a::k32_create_file_mapping_w(
+        let h_shm = crate::win32::kernel32::k32_create_file_mapping_w(
             u64::MAX,
             0,
             0x04,
@@ -431,7 +431,7 @@ fn chromium_wave_c_ntdll_query_section_reports_real_mapping_size() {
             i64::from_le_bytes(buf[16..24].try_into().unwrap_or([0; 8])),
             8192
         );
-        let _ = crate::win64_api::win64_close_handle(h_shm);
+        let _ = crate::win32::kernel32::win64_close_handle(h_shm);
     }
 }
 
@@ -490,11 +490,11 @@ fn ntdll_growable_function_table_lifecycle_succeeds() {
 
 #[test]
 fn ntdll_query_object_reports_readonly_vs_readwrite_file_access() {
-    let _serial = crate::win64_api::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
+    let _serial = crate::win32::kernel32::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
     let lock = crate::runtime::sync_primitives::FutexLock::new(
-        crate::win64_api::tests::make_test_state_for_sibling(),
+        crate::win32::kernel32::tests::make_test_state_for_sibling(),
     );
-    let _guard = crate::win64_api::ActiveRuntimeGuard::install(&lock);
+    let _guard = crate::win32::kernel32::ActiveRuntimeGuard::install(&lock);
 
     let Some(va) = resolve_ntdll_symbol(SymbolLookup::Name("NtQueryObject")) else {
         panic!("missing ntdll.dll!NtQueryObject");
@@ -557,7 +557,7 @@ fn ntdll_query_object_reports_readonly_vs_readwrite_file_access() {
         let granted_rw = u32::from_le_bytes(buf[4..8].try_into().unwrap_or([0; 4]));
         assert_ne!(granted_rw & 0x000D_0116, 0);
 
-        let _ = crate::win64_api::win64_close_handle(h_ro.0);
-        let _ = crate::win64_api::win64_close_handle(h_rw.0);
+        let _ = crate::win32::kernel32::win64_close_handle(h_ro.0);
+        let _ = crate::win32::kernel32::win64_close_handle(h_rw.0);
     }
 }

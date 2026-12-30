@@ -1,6 +1,7 @@
 // Copyright (c) budicuy by dolphin developer 2026
 //! 5 modul builtin baru (`dinput8`, `secur32`, `userenv`, `wininet`, `cfgmgr32`) dan perluasan OS Wave 5A.
 
+use super::*;
 use core::sync::atomic::{AtomicU32, Ordering};
 use portable_executable::VirtualAddress;
 
@@ -17,23 +18,21 @@ pub use crate::win32::misc::{
     resolve_userenv_symbol, resolve_wininet_symbol,
 };
 
-const ES_CONTINUOUS: u32 = 0x8000_0000;
-const PRODUCT_PROFESSIONAL: u32 = 0x0000_0030;
-const ERROR_CALL_NOT_IMPLEMENTED: u32 = 120;
-const ERROR_NO_MORE_ITEMS: u32 = 259;
+pub(super) const ES_CONTINUOUS: u32 = 0x8000_0000;
+pub(super) const PRODUCT_PROFESSIONAL: u32 = 0x0000_0030;
 
-static THREAD_EXECUTION_STATE: AtomicU32 = AtomicU32::new(ES_CONTINUOUS);
+pub(super) static THREAD_EXECUTION_STATE: AtomicU32 = AtomicU32::new(ES_CONTINUOUS);
 
 // --- Perluasan `kernel32.dll` (+21 simbol Wave 5A) ---
 
-extern "win64" fn k32_set_thread_execution_state(es_flags: u32) -> u32 {
+pub(super) extern "win64" fn k32_set_thread_execution_state(es_flags: u32) -> u32 {
     if es_flags == 0 {
         return THREAD_EXECUTION_STATE.load(Ordering::Acquire);
     }
     THREAD_EXECUTION_STATE.swap(es_flags, Ordering::AcqRel)
 }
 
-extern "win64" fn k32_lstrlen_a(text: *const u8) -> i32 {
+pub(super) extern "win64" fn k32_lstrlen_a(text: *const u8) -> i32 {
     if text.is_null() {
         return 0;
     }
@@ -45,7 +44,7 @@ extern "win64" fn k32_lstrlen_a(text: *const u8) -> i32 {
     i32::try_from(len).unwrap_or(i32::MAX)
 }
 
-extern "win64" fn k32_get_product_info(
+pub(super) extern "win64" fn k32_get_product_info(
     _os_major: u32,
     _os_minor: u32,
     _sp_major: u32,
@@ -59,12 +58,12 @@ extern "win64" fn k32_get_product_info(
     1
 }
 
-extern "win64" fn k32_try_acquire_srw_lock_shared(srw: *mut SrwLockLayout) -> u8 {
+pub(super) extern "win64" fn k32_try_acquire_srw_lock_shared(srw: *mut SrwLockLayout) -> u8 {
     // SAFETY: Kontrak Win64 menjamin `srw` null atau menunjuk `SRWLOCK` 8 byte valid.
     u8::from(unsafe { SrwLockLayout::try_acquire_shared(srw) })
 }
 
-extern "win64" fn k32_k32_get_process_memory_info(
+pub(super) extern "win64" fn k32_k32_get_process_memory_info(
     process: u64,
     counters: *mut ProcessMemoryCountersLayout,
     cb: u32,
@@ -72,7 +71,7 @@ extern "win64" fn k32_k32_get_process_memory_info(
     crate::win32::misc::psapi_get_process_memory_info(process, counters, cb)
 }
 
-extern "win64" fn k32_get_process_times(
+pub(super) extern "win64" fn k32_get_process_times(
     _process: u64,
     creation: *mut u64,
     exit: *mut u64,
@@ -88,7 +87,7 @@ extern "win64" fn k32_get_process_times(
     1
 }
 
-extern "win64" fn k32_query_thread_cycle_time(_thread: u64, cycle_time: *mut u64) -> i32 {
+pub(super) extern "win64" fn k32_query_thread_cycle_time(_thread: u64, cycle_time: *mut u64) -> i32 {
     if cycle_time.is_null() {
         return 0;
     }
@@ -97,35 +96,33 @@ extern "win64" fn k32_query_thread_cycle_time(_thread: u64, cycle_time: *mut u64
     1
 }
 
-extern "win64" fn k32_alloc_console() -> i32 {
+pub(super) extern "win64" fn k32_alloc_console() -> i32 {
     1
 }
-extern "win64" fn k32_callback_may_run_long(_instance: u64) -> i32 {
+pub(super) extern "win64" fn k32_callback_may_run_long(_instance: u64) -> i32 {
     0
 }
-extern "win64" fn k32_set_console_title_a(_title: *const u8) -> i32 {
+pub(super) extern "win64" fn k32_set_console_title_a(_title: *const u8) -> i32 {
     1
 }
-extern "win64" fn k32_wait_for_threadpool_work_callbacks(_wk: u64, _cancel: i32) {}
+pub(super) extern "win64" fn k32_wait_for_threadpool_work_callbacks(_wk: u64, _cancel: i32) {}
 /// Nilai konstanta Win32 `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`.
 pub(crate) const PROC_THREAD_ATTRIBUTE_HANDLE_LIST: u64 = 0x0002_0002;
-const PROC_ATTR_MAGIC: u32 = 0x5054_414C;
-const ERROR_INVALID_PARAMETER: u32 = 87;
-const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
-use crate::win64_api::set_last_error_code;
+pub(super) const PROC_ATTR_MAGIC: u32 = 0x5054_414C;
+use crate::win32::kernel32::set_last_error_code;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct ProcThreadAttrListHeader {
-    magic: u32,
-    max_entries: u32,
-    handle_list_ptr: u64,
-    handle_list_bytes: u64,
+pub(super) struct ProcThreadAttrListHeader {
+    pub(super) magic: u32,
+    pub(super) max_entries: u32,
+    pub(super) handle_list_ptr: u64,
+    pub(super) handle_list_bytes: u64,
 }
 
 const _: () = assert!(core::mem::size_of::<ProcThreadAttrListHeader>() == 24);
 
-extern "win64" fn k32_initialize_proc_thread_attribute_list(
+pub(super) extern "win64" fn k32_initialize_proc_thread_attribute_list(
     list: *mut u8,
     attr_count: u32,
     flags: u32,
@@ -155,7 +152,7 @@ extern "win64" fn k32_initialize_proc_thread_attribute_list(
     1
 }
 
-extern "win64" fn k32_update_proc_thread_attribute(
+pub(super) extern "win64" fn k32_update_proc_thread_attribute(
     list: *mut u8,
     flags: u32,
     attribute: u64,
@@ -188,7 +185,7 @@ extern "win64" fn k32_update_proc_thread_attribute(
     1
 }
 
-extern "win64" fn k32_delete_proc_thread_attribute_list(list: u64) {
+pub(super) extern "win64" fn k32_delete_proc_thread_attribute_list(list: u64) {
     if list == 0 {
         return;
     }
@@ -245,7 +242,7 @@ define_traced_stub!(k32_stub_create_fiber_ex, "kernel32.dll", "CreateFiberEx", S
 define_traced_stub!(k32_stub_create_remote_thread_ex, "kernel32.dll", "CreateRemoteThreadEx", StubReturnKind::Win32Error(ERROR_CALL_NOT_IMPLEMENTED));
 define_traced_stub!(k32_stub_get_console_window, "kernel32.dll", "GetConsoleWindow", StubReturnKind::Zero);
 define_traced_stub!(k32_stub_get_temp_file_name_a, "kernel32.dll", "GetTempFileNameA", StubReturnKind::Zero);
-extern "win64" fn k32_tz_specific_local_time_to_system_time(
+pub(super) extern "win64" fn k32_tz_specific_local_time_to_system_time(
     tz_info: *const i32,
     local_time: *const [u16; 8],
     utc_time: *mut [u16; 8],
@@ -255,7 +252,7 @@ extern "win64" fn k32_tz_specific_local_time_to_system_time(
     }
     // SAFETY: `local_time` menunjuk 16 byte `SYSTEMTIME` valid.
     let st = unsafe { local_time.read_unaligned() };
-    let Some(ft_local) = crate::kernel32_wave3a::system_time_fields_to_filetime(st) else {
+    let Some(ft_local) = crate::win32::kernel32::system_time_fields_to_filetime(st) else {
         return 0;
     };
     let bias_mins: i64 = if tz_info.is_null() {
@@ -271,12 +268,12 @@ extern "win64" fn k32_tz_specific_local_time_to_system_time(
         ft_local.saturating_sub(delta_100ns.unsigned_abs())
     };
     // SAFETY: `utc_time` menunjuk 16 byte `SYSTEMTIME` writable.
-    unsafe { utc_time.write_unaligned(crate::kernel32_wave3a::filetime_to_system_time_fields(ft_utc)) };
+    unsafe { utc_time.write_unaligned(crate::win32::kernel32::filetime_to_system_time_fields(ft_utc)) };
     1
 }
 
-/// resolve_kernel32_wave5a_symbol - Resolver 21 simbol tambahan `kernel32.dll` Wave 5A.
-pub fn resolve_kernel32_wave5a_symbol(name: &str) -> Option<VirtualAddress> {
+/// resolve_kernel32_ext_a_symbol - Resolver 21 simbol tambahan `kernel32.dll` Wave 5A.
+pub fn resolve_kernel32_ext_a_symbol(name: &str) -> Option<VirtualAddress> {
     let addr = match name {
         "AllocConsole" => (k32_alloc_console as *const ()).addr(),
         "CallbackMayRunLong" => (k32_callback_may_run_long as *const ()).addr(),
@@ -310,12 +307,12 @@ pub fn resolve_kernel32_wave5a_symbol(name: &str) -> Option<VirtualAddress> {
 
 define_traced_stub!(adv_stub_get_sid_sub_count, "advapi32.dll", "GetSidSubAuthorityCount", StubReturnKind::Zero);
 
-extern "win64" fn adv_reg_enum_value_a() -> u32 {
+pub(super) extern "win64" fn adv_reg_enum_value_a() -> u32 {
     ERROR_NO_MORE_ITEMS
 }
 
-/// resolve_advapi32_wave5a_symbol - Resolver 2 simbol tambahan `advapi32.dll` Wave 5A.
-pub fn resolve_advapi32_wave5a_symbol(name: &str) -> Option<VirtualAddress> {
+/// resolve_advapi32_compat_symbol - Resolver 2 simbol tambahan `advapi32.dll` Wave 5A.
+pub fn resolve_advapi32_compat_symbol(name: &str) -> Option<VirtualAddress> {
     let addr = match name {
         "GetSidSubAuthorityCount" => (adv_stub_get_sid_sub_count as *const ()).addr(),
         "RegEnumValueA" => (adv_reg_enum_value_a as *const ()).addr(),
@@ -328,8 +325,8 @@ define_traced_stub!(bcrypt_stub_decrypt, "bcrypt.dll", "BCryptDecrypt", StubRetu
 define_traced_stub!(bcrypt_stub_export_key, "bcrypt.dll", "BCryptExportKey", StubReturnKind::NtStatus(0xC000_0002));
 define_traced_stub!(bcrypt_stub_import_key, "bcrypt.dll", "BCryptImportKey", StubReturnKind::NtStatus(0xC000_0002));
 
-/// resolve_bcrypt_wave5a_symbol - Resolver 3 simbol tambahan `bcrypt.dll` Wave 5A.
-pub fn resolve_bcrypt_wave5a_symbol(name: &str) -> Option<VirtualAddress> {
+/// resolve_bcrypt_compat_symbol - Resolver 3 simbol tambahan `bcrypt.dll` Wave 5A.
+pub fn resolve_bcrypt_compat_symbol(name: &str) -> Option<VirtualAddress> {
     let addr = match name {
         "BCryptDecrypt" => (bcrypt_stub_decrypt as *const ()).addr(),
         "BCryptExportKey" => (bcrypt_stub_export_key as *const ()).addr(),
@@ -352,8 +349,8 @@ define_traced_stub!(c32_decode_obj_ex, "crypt32.dll", "CryptDecodeObjectEx", Stu
 define_traced_stub!(c32_install_oid, "crypt32.dll", "CryptInstallOIDFunctionAddress", StubReturnKind::Zero);
 define_traced_stub!(c32_verify_sig_ex, "crypt32.dll", "CryptVerifyCertificateSignatureEx", StubReturnKind::Zero);
 
-/// resolve_crypt32_wave5a_symbol - Resolver 13 simbol tambahan `crypt32.dll` Wave 5A.
-pub fn resolve_crypt32_wave5a_symbol(name: &str) -> Option<VirtualAddress> {
+/// resolve_crypt32_compat_symbol - Resolver 13 simbol tambahan `crypt32.dll` Wave 5A.
+pub fn resolve_crypt32_compat_symbol(name: &str) -> Option<VirtualAddress> {
     let addr = match name {
         "CertAddStoreToCollection" => (crate::win32::crypt32::crypt32_add_store_to_collection as *const ()).addr(),
         "CertCompareCertificateName" => (c32_cmp_cert_name as *const ()).addr(),
@@ -381,8 +378,8 @@ define_traced_stub!(dbg_sym_init, "dbghelp.dll", "SymInitialize", StubReturnKind
 define_traced_stub!(dbg_sym_set_opts, "dbghelp.dll", "SymSetOptions", StubReturnKind::Zero);
 define_traced_stub!(dbg_sym_set_path_w, "dbghelp.dll", "SymSetSearchPathW", StubReturnKind::One);
 
-/// resolve_dbghelp_wave5a_symbol - Resolver 7 simbol `Sym*` tambahan `dbghelp.dll` Wave 5A.
-pub fn resolve_dbghelp_wave5a_symbol(name: &str) -> Option<VirtualAddress> {
+/// resolve_dbghelp_compat_symbol - Resolver 7 simbol `Sym*` tambahan `dbghelp.dll` Wave 5A.
+pub fn resolve_dbghelp_compat_symbol(name: &str) -> Option<VirtualAddress> {
     let addr = match name {
         "SymCleanup" => (dbg_sym_cleanup as *const ()).addr(),
         "SymFromAddr" => (dbg_sym_from_addr as *const ()).addr(),
@@ -396,7 +393,7 @@ pub fn resolve_dbghelp_wave5a_symbol(name: &str) -> Option<VirtualAddress> {
     Some(VirtualAddress::new(u64::try_from(addr).ok()?))
 }
 
-fn read_wide_slice(ptr: *const u16) -> &'static [u16] {
+pub(super) fn read_wide_slice(ptr: *const u16) -> &'static [u16] {
     if ptr.is_null() {
         return &[];
     }
@@ -409,7 +406,7 @@ fn read_wide_slice(ptr: *const u16) -> &'static [u16] {
     unsafe { core::slice::from_raw_parts(ptr, len) }
 }
 
-fn wildcard_match_ci_u16(text: &[u16], pattern: &[u16]) -> bool {
+pub(super) fn wildcard_match_ci_u16(text: &[u16], pattern: &[u16]) -> bool {
     let (mut ti, mut pi) = (0usize, 0usize);
     let mut star_pi: Option<usize> = None;
     let mut star_ti = 0usize;
@@ -439,7 +436,7 @@ fn wildcard_match_ci_u16(text: &[u16], pattern: &[u16]) -> bool {
     pi == pattern.len()
 }
 
-extern "win64" fn shlwapi_str_cmp_w(lhs: *const u16, rhs: *const u16) -> i32 {
+pub(super) extern "win64" fn shlwapi_str_cmp_w(lhs: *const u16, rhs: *const u16) -> i32 {
     if lhs.is_null() || rhs.is_null() {
         return 0;
     }
@@ -454,7 +451,7 @@ extern "win64" fn shlwapi_str_cmp_w(lhs: *const u16, rhs: *const u16) -> i32 {
     }
 }
 
-extern "win64" fn shlwapi_path_match_spec_w(file: *const u16, spec: *const u16) -> i32 {
+pub(super) extern "win64" fn shlwapi_path_match_spec_w(file: *const u16, spec: *const u16) -> i32 {
     if file.is_null() || spec.is_null() {
         return 0;
     }
@@ -468,8 +465,8 @@ extern "win64" fn shlwapi_path_match_spec_w(file: *const u16, spec: *const u16) 
     0
 }
 
-/// resolve_shlwapi_wave5a_symbol - Resolver 2 simbol tambahan `shlwapi.dll` Wave 5A.
-pub fn resolve_shlwapi_wave5a_symbol(name: &str) -> Option<VirtualAddress> {
+/// resolve_shlwapi_compat_symbol - Resolver 2 simbol tambahan `shlwapi.dll` Wave 5A.
+pub fn resolve_shlwapi_compat_symbol(name: &str) -> Option<VirtualAddress> {
     let addr = match name {
         "PathMatchSpecW" => (shlwapi_path_match_spec_w as *const ()).addr(),
         "StrCmpW" => (shlwapi_str_cmp_w as *const ()).addr(),
@@ -478,8 +475,8 @@ pub fn resolve_shlwapi_wave5a_symbol(name: &str) -> Option<VirtualAddress> {
     Some(VirtualAddress::new(u64::try_from(addr).ok()?))
 }
 
-/// resolve_ws2_32_wave5a_symbol - Resolver 3 simbol tambahan `ws2_32.dll` Wave 5A.
-pub fn resolve_ws2_32_wave5a_symbol(name: &str) -> Option<VirtualAddress> {
+/// resolve_ws2_32_compat_symbol - Resolver 3 simbol tambahan `ws2_32.dll` Wave 5A.
+pub fn resolve_ws2_32_compat_symbol(name: &str) -> Option<VirtualAddress> {
     let addr = match name {
         "WSAGetOverlappedResult" => (crate::win32::ws2_32::ws2_get_overlapped_result as *const ()).addr(),
         "WSARecvFrom" => (crate::win32::ws2_32::ws2_wsa_recv_from as *const ()).addr(),
@@ -497,7 +494,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn os_wave5a_dinput8_execution_state_strcmp_w_and_all_79_os_symbols_resolve() {
+    fn os_ext_a_dinput8_execution_state_strcmp_w_and_all_79_os_symbols_resolve() {
         let mut out_ptr = 0xDEAD_BEEFu64;
         let di_va = resolve_dinput8_symbol(SymbolLookup::Name("DirectInput8Create"))
             .unwrap_or_else(|| panic!("missing DirectInput8Create"));
@@ -574,13 +571,13 @@ mod tests {
                 "userenv.dll" => resolve_userenv_symbol(SymbolLookup::Name(entry.name)),
                 "wininet.dll" => resolve_wininet_symbol(SymbolLookup::Name(entry.name)),
                 "cfgmgr32.dll" => resolve_cfgmgr32_symbol(SymbolLookup::Name(entry.name)),
-                "kernel32.dll" => resolve_kernel32_wave5a_symbol(entry.name),
-                "advapi32.dll" => resolve_advapi32_wave5a_symbol(entry.name),
-                "bcrypt.dll" => resolve_bcrypt_wave5a_symbol(entry.name),
-                "crypt32.dll" => resolve_crypt32_wave5a_symbol(entry.name),
-                "dbghelp.dll" => resolve_dbghelp_wave5a_symbol(entry.name),
-                "shlwapi.dll" => resolve_shlwapi_wave5a_symbol(entry.name),
-                "ws2_32.dll" => resolve_ws2_32_wave5a_symbol(entry.name),
+                "kernel32.dll" => resolve_kernel32_ext_a_symbol(entry.name),
+                "advapi32.dll" => resolve_advapi32_compat_symbol(entry.name),
+                "bcrypt.dll" => resolve_bcrypt_compat_symbol(entry.name),
+                "crypt32.dll" => resolve_crypt32_compat_symbol(entry.name),
+                "dbghelp.dll" => resolve_dbghelp_compat_symbol(entry.name),
+                "shlwapi.dll" => resolve_shlwapi_compat_symbol(entry.name),
+                "ws2_32.dll" => resolve_ws2_32_compat_symbol(entry.name),
                 _ => continue,
             };
             if let Some(addr) = va {

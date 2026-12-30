@@ -12,8 +12,8 @@ pub(crate) extern "win64" fn k32_connect_named_pipe(h_pipe: u64, lp_overlapped: 
     };
     // Bersihkan handle worker accept sebelumnya bila ada.
     if let Some(prev_th) = pipe.active_accept_thread.lock().take() {
-        let _ = crate::win64_api::win64_wait_for_single_object(prev_th, 1000);
-        let _ = crate::win64_api::win64_close_handle(prev_th);
+        let _ = crate::win32::kernel32::win64_wait_for_single_object(prev_th, 1000);
+        let _ = crate::win32::kernel32::win64_close_handle(prev_th);
     }
     if pipe.connected_fd.lock().is_some() {
         if !lp_overlapped.is_null() {
@@ -459,8 +459,8 @@ pub(crate) fn release_named_pipe(id: NamedPipeId) {
         let _ = pipe.connected_fd.lock().take();
         // Tunggu worker `async_accept_worker` selesai menulis `OVERLAPPED` sebelum `CloseHandle` kembali.
         if let Some(th) = pipe.active_accept_thread.lock().take() {
-            let _ = crate::win64_api::win64_wait_for_single_object(th, 1000);
-            let _ = crate::win64_api::win64_close_handle(th);
+            let _ = crate::win32::kernel32::win64_wait_for_single_object(th, 1000);
+            let _ = crate::win32::kernel32::win64_close_handle(th);
         }
         let _ = LinuxNtSyncDevice::set_event_raw(pipe.io_done_event);
     }
@@ -662,8 +662,8 @@ pub(crate) extern "win64" fn k32_disconnect_named_pipe(h_pipe: u64) -> i32 {
         let _ = sys_shutdown(sock.fd(), SHUT_RDWR);
     }
     if let Some(th) = pipe.active_accept_thread.lock().take() {
-        let _ = crate::win64_api::win64_wait_for_single_object(th, 1000);
-        let _ = crate::win64_api::win64_close_handle(th);
+        let _ = crate::win32::kernel32::win64_wait_for_single_object(th, 1000);
+        let _ = crate::win32::kernel32::win64_close_handle(th);
     }
     let _ = LinuxNtSyncDevice::set_event_raw(pipe.io_done_event);
     1

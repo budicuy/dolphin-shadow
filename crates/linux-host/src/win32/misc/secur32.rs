@@ -194,7 +194,44 @@ pub fn resolve_secur32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress
         "ApplyControlToken" => (sec32_apply_ctrl as *const ()).addr(),
         "EncryptMessage" => (sec32_encrypt_msg as *const ()).addr(),
         "DecryptMessage" => (sec32_decrypt_msg as *const ()).addr(),
-        _ => return crate::cef_os_wave5b::resolve_secur32_wave5b_symbol(name),
+        _ => return resolve_secur32_ext_symbol(name),
+    };
+    Some(VirtualAddress::new(u64::try_from(addr).ok()?))
+}
+
+
+
+// --- `secur32.dll` (+8 bernama, +0 ordinal) ---
+define_traced_stub!(secur32_ext_096, "secur32.dll", "AcquireCredentialsHandleA", StubReturnKind::Hresult(0x8009_0302u32));
+define_traced_stub!(secur32_ext_097, "secur32.dll", "CompleteAuthToken", StubReturnKind::Hresult(0x8009_0302u32));
+define_traced_stub!(secur32_ext_098, "secur32.dll", "GetUserNameExW", StubReturnKind::Win32Error(120u32));
+define_traced_stub!(secur32_ext_099, "secur32.dll", "InitializeSecurityContextA", StubReturnKind::Hresult(0x8009_0302u32));
+define_traced_stub!(secur32_ext_100, "secur32.dll", "LsaConnectUntrusted", StubReturnKind::Hresult(0x8009_0302u32));
+define_traced_stub!(secur32_ext_101, "secur32.dll", "LsaDeregisterLogonProcess", StubReturnKind::Hresult(0x8009_0302u32));
+define_traced_stub!(secur32_ext_102, "secur32.dll", "LsaFreeReturnBuffer", StubReturnKind::Zero);
+define_traced_stub!(secur32_ext_103, "secur32.dll", "LsaLogonUser", StubReturnKind::Hresult(0x8009_0302u32));
+
+/// resolve_secur32_ext_symbol - Resolver perluasan `secur32.dll` tambahan.
+///
+/// # Parameters
+/// - `name`: Nama ekspor simbol.
+///
+/// # Returns
+/// `Some(VirtualAddress)` jika cocok dengan perluasan tambahan.
+///
+/// # Context
+/// Dipanggil dari fallback resolver `secur32.dll`.
+pub fn resolve_secur32_ext_symbol(name: &str) -> Option<VirtualAddress> {
+    let addr = match name {
+        "AcquireCredentialsHandleA" => (secur32_ext_096 as *const ()).addr(),
+        "CompleteAuthToken" => (secur32_ext_097 as *const ()).addr(),
+        "GetUserNameExW" => (secur32_ext_098 as *const ()).addr(),
+        "InitializeSecurityContextA" => (secur32_ext_099 as *const ()).addr(),
+        "LsaConnectUntrusted" => (secur32_ext_100 as *const ()).addr(),
+        "LsaDeregisterLogonProcess" => (secur32_ext_101 as *const ()).addr(),
+        "LsaFreeReturnBuffer" => (secur32_ext_102 as *const ()).addr(),
+        "LsaLogonUser" => (secur32_ext_103 as *const ()).addr(),
+        _ => return None,
     };
     Some(VirtualAddress::new(u64::try_from(addr).ok()?))
 }

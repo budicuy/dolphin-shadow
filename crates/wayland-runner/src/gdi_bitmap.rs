@@ -182,7 +182,7 @@ pub fn create_dib_section(
         Ok(n) if n > 0 => n,
         _ => return 0,
     };
-    let heap_ptr = linux_host::win64_api::win64_heap_alloc(
+    let heap_ptr = linux_host::win32::kernel32::win64_heap_alloc(
         Handle::PROCESS_HEAP_HANDLE.0,
         HEAP_ZERO_MEMORY,
         total_u64,
@@ -217,7 +217,7 @@ pub fn create_dib_section(
         if from_guest_heap {
             // SAFETY: `ptr` dialokasikan langsung oleh `win64_heap_alloc` di atas.
             let _ = unsafe {
-                linux_host::win64_api::win64_heap_free(Handle::PROCESS_HEAP_HANDLE.0, 0, ptr)
+                linux_host::win32::kernel32::win64_heap_free(Handle::PROCESS_HEAP_HANDLE.0, 0, ptr)
             };
         } else {
             // SAFETY: `ptr` berasal dari `Box::into_raw(vec![0u8; total].into_boxed_slice())`.
@@ -573,7 +573,7 @@ pub fn delete_object(hobj: u64) -> Option<i32> {
             // SAFETY: `ptr` dialokasikan `win64_heap_alloc(PROCESS_HEAP_HANDLE, ...)` dan telah dicabut dari tabel.
             unsafe {
                 let _ =
-                    linux_host::win64_api::win64_heap_free(Handle::PROCESS_HEAP_HANDLE.0, 0, ptr);
+                    linux_host::win32::kernel32::win64_heap_free(Handle::PROCESS_HEAP_HANDLE.0, 0, ptr);
             }
         } else {
             // SAFETY: `ptr` berasal dari `Box::into_raw(vec![0u8; len].into_boxed_slice())` dan telah dicabut dari tabel.

@@ -8,7 +8,7 @@ use crate::platform::syscall::{
     FileDescriptor, O_CLOEXEC, O_RDONLY, sys_close, sys_getrandom, sys_openat, sys_read,
 };
 use crate::runtime::traced_stub::StubReturnKind;
-use crate::win64_api::trace_named_call;
+use crate::win32::kernel32::trace_named_call;
 
 pub use crate::win32::handles::{
     BUILTIN_AVRT_HANDLE, BUILTIN_DINPUT8_HANDLE, BUILTIN_HID_HANDLE, BUILTIN_IMM32_HANDLE,
@@ -162,7 +162,7 @@ pub fn resolve_propsys_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress
         let addr = (propsys_propvar_to_str_alloc as *const ()).addr();
         return Some(VirtualAddress::new(u64::try_from(addr).ok()?));
     }
-    crate::cef_os_wave5b::resolve_propsys_wave5b_symbol(name)
+    resolve_propsys_ext_symbol(name)
 }
 
 define_traced_stub!(mf_aligned_buf, "mfplat.dll", "MFCreateAlignedMemoryBuffer", StubReturnKind::Hresult(0x8000_4001));
@@ -225,7 +225,7 @@ pub fn resolve_hid_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> {
         "HidP_MaxDataListLength" => (hid_max_data as *const ()).addr(),
         "HidP_SetUsageValue" => (hid_set_val as *const ()).addr(),
         "HidP_SetUsages" => (hid_set_usg as *const ()).addr(),
-        _ => return crate::cef_os_wave5b::resolve_hid_wave5b_symbol(name),
+        _ => return resolve_hid_ext_symbol(name),
     };
     Some(VirtualAddress::new(u64::try_from(addr).ok()?))
 }
@@ -253,7 +253,7 @@ pub fn resolve_imm32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> 
         "ImmNotifyIME" => (imm_notify as *const ()).addr(),
         "ImmReleaseContext" => (imm_release as *const ()).addr(),
         "ImmSetCompositionStringW" => (imm_set_comp as *const ()).addr(),
-        _ => return crate::cef_os_wave5b::resolve_imm32_wave5b_symbol(name),
+        _ => return resolve_imm32_ext_symbol(name),
     };
     Some(VirtualAddress::new(u64::try_from(addr).ok()?))
 }
@@ -351,7 +351,7 @@ pub fn resolve_userenv_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress
         let addr = (userenv_get_user_profile_directory_w as *const ()).addr();
         return Some(VirtualAddress::new(u64::try_from(addr).ok()?));
     }
-    crate::cef_os_wave5b::resolve_userenv_wave5b_symbol(name)
+    resolve_userenv_ext_symbol(name)
 }
 
 // --- `wininet.dll` (11 traced stubs) ---
@@ -385,7 +385,144 @@ pub fn resolve_wininet_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress
         "InternetReadFile" => (inet_read_file as *const ()).addr(),
         "InternetSetOptionA" => (inet_set_opt as *const ()).addr(),
         "InternetWriteFile" => (inet_write_file as *const ()).addr(),
-        _ => return crate::cef_os_wave5b::resolve_wininet_wave5b_symbol(name),
+        _ => return resolve_wininet_ext_symbol(name),
+    };
+    Some(VirtualAddress::new(u64::try_from(addr).ok()?))
+}
+
+
+
+// --- `userenv.dll` (+6 bernama, +0 ordinal) ---
+define_traced_stub!(userenv_ext_116, "userenv.dll", "CreateEnvironmentBlock", StubReturnKind::Zero);
+define_traced_stub!(userenv_ext_117, "userenv.dll", "DestroyEnvironmentBlock", StubReturnKind::Zero);
+define_traced_stub!(userenv_ext_118, "userenv.dll", "EnterCriticalPolicySection", StubReturnKind::Zero);
+define_traced_stub!(userenv_ext_119, "userenv.dll", "LeaveCriticalPolicySection", StubReturnKind::Zero);
+define_traced_stub!(userenv_ext_120, "userenv.dll", "RegisterGPNotification", StubReturnKind::Zero);
+define_traced_stub!(userenv_ext_121, "userenv.dll", "UnregisterGPNotification", StubReturnKind::Zero);
+
+/// resolve_userenv_ext_symbol - Resolver perluasan `userenv.dll` tambahan.
+///
+/// # Parameters
+/// - `name`: Nama ekspor simbol.
+///
+/// # Returns
+/// `Some(VirtualAddress)` jika cocok dengan perluasan tambahan.
+///
+/// # Context
+/// Dipanggil dari fallback resolver `userenv.dll`.
+pub fn resolve_userenv_ext_symbol(name: &str) -> Option<VirtualAddress> {
+    let addr = match name {
+        "CreateEnvironmentBlock" => (userenv_ext_116 as *const ()).addr(),
+        "DestroyEnvironmentBlock" => (userenv_ext_117 as *const ()).addr(),
+        "EnterCriticalPolicySection" => (userenv_ext_118 as *const ()).addr(),
+        "LeaveCriticalPolicySection" => (userenv_ext_119 as *const ()).addr(),
+        "RegisterGPNotification" => (userenv_ext_120 as *const ()).addr(),
+        "UnregisterGPNotification" => (userenv_ext_121 as *const ()).addr(),
+        _ => return None,
+    };
+    Some(VirtualAddress::new(u64::try_from(addr).ok()?))
+}
+
+
+// --- `imm32.dll` (+4 bernama, +0 ordinal) ---
+define_traced_stub!(imm32_ext_122, "imm32.dll", "ImmGetIMEFileNameW", StubReturnKind::Zero);
+define_traced_stub!(imm32_ext_123, "imm32.dll", "ImmSetCandidateWindow", StubReturnKind::Zero);
+define_traced_stub!(imm32_ext_124, "imm32.dll", "ImmSetCompositionWindow", StubReturnKind::Zero);
+define_traced_stub!(imm32_ext_125, "imm32.dll", "ImmSetOpenStatus", StubReturnKind::Zero);
+
+/// resolve_imm32_ext_symbol - Resolver perluasan `imm32.dll` tambahan.
+///
+/// # Parameters
+/// - `name`: Nama ekspor simbol.
+///
+/// # Returns
+/// `Some(VirtualAddress)` jika cocok dengan perluasan tambahan.
+///
+/// # Context
+/// Dipanggil dari fallback resolver `imm32.dll`.
+pub fn resolve_imm32_ext_symbol(name: &str) -> Option<VirtualAddress> {
+    let addr = match name {
+        "ImmGetIMEFileNameW" => (imm32_ext_122 as *const ()).addr(),
+        "ImmSetCandidateWindow" => (imm32_ext_123 as *const ()).addr(),
+        "ImmSetCompositionWindow" => (imm32_ext_124 as *const ()).addr(),
+        "ImmSetOpenStatus" => (imm32_ext_125 as *const ()).addr(),
+        _ => return None,
+    };
+    Some(VirtualAddress::new(u64::try_from(addr).ok()?))
+}
+
+
+// --- `propsys.dll` (+4 bernama, +0 ordinal) ---
+define_traced_stub!(propsys_ext_126, "propsys.dll", "InitPropVariantFromCLSID", StubReturnKind::Hresult(0x8000_4001u32));
+define_traced_stub!(propsys_ext_127, "propsys.dll", "PSCreateMemoryPropertyStore", StubReturnKind::Hresult(0x8000_4001u32));
+define_traced_stub!(propsys_ext_128, "propsys.dll", "PSGetPropertyKeyFromName", StubReturnKind::Hresult(0x8000_4001u32));
+define_traced_stub!(propsys_ext_129, "propsys.dll", "VariantCompare", StubReturnKind::Hresult(0x8000_4001u32));
+
+/// resolve_propsys_ext_symbol - Resolver perluasan `propsys.dll` tambahan.
+///
+/// # Parameters
+/// - `name`: Nama ekspor simbol.
+///
+/// # Returns
+/// `Some(VirtualAddress)` jika cocok dengan perluasan tambahan.
+///
+/// # Context
+/// Dipanggil dari fallback resolver `propsys.dll`.
+pub fn resolve_propsys_ext_symbol(name: &str) -> Option<VirtualAddress> {
+    let addr = match name {
+        "InitPropVariantFromCLSID" => (propsys_ext_126 as *const ()).addr(),
+        "PSCreateMemoryPropertyStore" => (propsys_ext_127 as *const ()).addr(),
+        "PSGetPropertyKeyFromName" => (propsys_ext_128 as *const ()).addr(),
+        "VariantCompare" => (propsys_ext_129 as *const ()).addr(),
+        _ => return None,
+    };
+    Some(VirtualAddress::new(u64::try_from(addr).ok()?))
+}
+
+
+// --- `hid.dll` (+3 bernama, +0 ordinal) ---
+define_traced_stub!(hid_ext_133, "hid.dll", "HidP_GetScaledUsageValue", StubReturnKind::NtStatus(0xC011_0001u32));
+define_traced_stub!(hid_ext_134, "hid.dll", "HidP_GetUsageValue", StubReturnKind::NtStatus(0xC011_0001u32));
+define_traced_stub!(hid_ext_135, "hid.dll", "HidP_GetUsagesEx", StubReturnKind::NtStatus(0xC011_0001u32));
+
+/// resolve_hid_ext_symbol - Resolver perluasan `hid.dll` tambahan.
+///
+/// # Parameters
+/// - `name`: Nama ekspor simbol.
+///
+/// # Returns
+/// `Some(VirtualAddress)` jika cocok dengan perluasan tambahan.
+///
+/// # Context
+/// Dipanggil dari fallback resolver `hid.dll`.
+pub fn resolve_hid_ext_symbol(name: &str) -> Option<VirtualAddress> {
+    let addr = match name {
+        "HidP_GetScaledUsageValue" => (hid_ext_133 as *const ()).addr(),
+        "HidP_GetUsageValue" => (hid_ext_134 as *const ()).addr(),
+        "HidP_GetUsagesEx" => (hid_ext_135 as *const ()).addr(),
+        _ => return None,
+    };
+    Some(VirtualAddress::new(u64::try_from(addr).ok()?))
+}
+
+
+// --- `wininet.dll` (+1 bernama, +0 ordinal) ---
+define_traced_stub!(wininet_ext_137, "wininet.dll", "GetUrlCacheEntryInfoExW", StubReturnKind::Zero);
+
+/// resolve_wininet_ext_symbol - Resolver perluasan `wininet.dll` tambahan.
+///
+/// # Parameters
+/// - `name`: Nama ekspor simbol.
+///
+/// # Returns
+/// `Some(VirtualAddress)` jika cocok dengan perluasan tambahan.
+///
+/// # Context
+/// Dipanggil dari fallback resolver `wininet.dll`.
+pub fn resolve_wininet_ext_symbol(name: &str) -> Option<VirtualAddress> {
+    let addr = match name {
+        "GetUrlCacheEntryInfoExW" => (wininet_ext_137 as *const ()).addr(),
+        _ => return None,
     };
     Some(VirtualAddress::new(u64::try_from(addr).ok()?))
 }
