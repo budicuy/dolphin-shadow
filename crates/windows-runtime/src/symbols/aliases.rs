@@ -13,8 +13,7 @@
 /// # Context
 /// Fungsi `no_std` murni tanpa alokasi heap.
 pub fn canonicalize_library_name(lowercase_library: &str) -> &str {
-    if lowercase_library == "kernelbase.dll"
-        || lowercase_library.starts_with("api-ms-win-core-")
+    if lowercase_library.starts_with("api-ms-win-core-")
         || lowercase_library.starts_with("api-ms-win-appmodel-runtime-")
         || lowercase_library.starts_with("ext-ms-win-kernel32-package-current-")
     {

@@ -357,7 +357,7 @@ fn symbol_registry_input_xinput_covers_net_media_plus_six_os_and_xinput() {
 fn symbol_registry_loader_ext_forwards_kernelbase_security_ntuser_and_resolves_extras() {
     assert_eq!(
         SymbolRegistry::canonicalize_library_name("kernelbase.dll"),
-        "kernel32.dll"
+        "kernelbase.dll"
     );
     assert_eq!(
         SymbolRegistry::canonicalize_library_name("api-ms-win-core-fibers-l1-1-1.dll"),

@@ -624,7 +624,7 @@ define_traced_stub!(stub_get_system_power_status, "kernel32.dll", "GetSystemPowe
 define_traced_stub!(stub_get_system_times, "kernel32.dll", "GetSystemTimes", StubReturnKind::Win32Error(120));
 define_traced_stub!(stub_get_time_format_w, "kernel32.dll", "GetTimeFormatW", StubReturnKind::Win32Error(120));
 define_traced_stub!(stub_heap_query_information, "kernel32.dll", "HeapQueryInformation", StubReturnKind::Win32Error(120));
-pub(super) extern "win64" fn k32_enum_process_modules(
+pub(crate) extern "win64" fn k32_enum_process_modules(
     _process: u64,
     lph_module: *mut u64,
     cb: u32,
@@ -633,21 +633,18 @@ pub(super) extern "win64" fn k32_enum_process_modules(
     if lpcb_needed.is_null() {
         return 0;
     }
-    let handles = super::with_active_runtime(|state| {
-        let mut out = smallvec::SmallVec::<[u64; 64]>::new();
-        for m in state.module_loader.modules().entries() {
-            if !out.contains(&m.handle.0) {
-                out.push(m.handle.0);
+    let handles = crate::runtime::thread::active_peb_enum_ldr_module_bases().unwrap_or_else(|| {
+        super::with_active_runtime(|state| {
+            let mut out = smallvec::SmallVec::<[u64; 64]>::new();
+            for m in state.module_loader.modules().entries() {
+                if !out.contains(&m.handle.0) {
+                    out.push(m.handle.0);
+                }
             }
-        }
-        for b in state.module_loader.builtins().entries() {
-            if !out.contains(&b.handle.0) {
-                out.push(b.handle.0);
-            }
-        }
-        out
-    })
-    .unwrap_or_default();
+            out
+        })
+        .unwrap_or_default()
+    });
     let total_bytes = u32::try_from(handles.len().saturating_mul(8)).unwrap_or(u32::MAX);
     // SAFETY: `lpcb_needed` diverifikasi non-null dan writable 4 byte.
     unsafe { lpcb_needed.write_unaligned(total_bytes) };
@@ -661,7 +658,7 @@ pub(super) extern "win64" fn k32_enum_process_modules(
     1
 }
 
-pub(super) extern "win64" fn k32_enum_process_modules_ex(
+pub(crate) extern "win64" fn k32_enum_process_modules_ex(
     process: u64,
     lph_module: *mut u64,
     cb: u32,

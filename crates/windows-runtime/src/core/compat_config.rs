@@ -73,6 +73,8 @@ pub struct CompatOptions {
     pub stub_wintrust: bool,
     /// Mode penanganan Virtual SCM / perangkat virtual (`Safe` default).
     pub driver_mode: DriverMode,
+    /// Flag eksperimen opt-in (default `false`): menstempel penanda DOS stub kompatibilitas pada DLL sintetis.
+    pub compat_builtin_dos_stub: bool,
 }
 
 impl CompatOptions {

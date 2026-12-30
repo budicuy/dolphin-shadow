@@ -16,6 +16,7 @@ const STATUS_OBJECT_NAME_NOT_FOUND: u32 = 0xC000_0034;
 const STATUS_NOT_SUPPORTED: u32 = 0xC000_00BB;
 
 /// ZW_EXPORT_NAMES - 15 nama ekspor `Zw*` yang ditambahkan ke tabel ekspor PE64 `ntdll.dll`.
+#[cfg(test)]
 pub const ZW_EXPORT_NAMES: [&str; 15] = [
     "ZwClose",
     "ZwCreateSection",

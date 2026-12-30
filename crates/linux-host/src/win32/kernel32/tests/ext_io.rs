@@ -298,9 +298,20 @@ use super::*;
         let mut loader = crate::runtime::module_loader::ModuleLoader::new(fs, common_trap);
         loader.builtins_mut().register(
             "kernel32.dll",
-            super::BUILTIN_KERNEL32_HANDLE,
+            crate::win32::handles::pe64_module_handle_for(super::BUILTIN_KERNEL32_HANDLE),
             super::resolve_kernel32_symbol,
         );
+        let _serial = super::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
+        let Ok(peb) = crate::runtime::thread::ProcessPeb::allocate(0x1_4000_0000, 4) else {
+            panic!("process peb failed");
+        };
+        let _peb_guard = crate::runtime::thread::ActiveProcessPebGuard::install(&peb);
+        let Ok(mut ctx) = crate::runtime::thread::ThreadContext::allocate(2, 0x7FFF_0000, 0x7FFE_0000) else {
+            panic!("thread ctx failed");
+        };
+        let Ok(promoted_k32) = loader.load_library("kernel32.dll", &mut ctx) else {
+            panic!("promote kernel32 failed");
+        };
         let state = super::RuntimeState::new(
             ntsync,
             trap_table,
@@ -308,7 +319,6 @@ use super::*;
             crate::SymbolTraceMode::Disabled,
             0,
         );
-        let _serial = super::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
         let lock = crate::runtime::sync_primitives::FutexLock::new(state);
         let _guard = super::ActiveRuntimeGuard::install(&lock);
         let to_ptr = |va: VirtualAddress| {
@@ -324,7 +334,8 @@ use super::*;
             let mut out = [0u64; 4];
             assert_eq!(enum_fn(u64::MAX, out.as_mut_ptr(), 32, &mut needed), 1);
             assert!(needed >= 8);
-            assert_eq!(out[0], super::BUILTIN_KERNEL32_HANDLE.0);
+            assert_eq!(out[0], promoted_k32.0);
+            assert!(out[0] < 0x5000_0000_0000);
             assert_eq!(enum_ex_fn(u64::MAX, out.as_mut_ptr(), 32, &mut needed, 3), 1);
             assert_eq!(enum_fn(u64::MAX, out.as_mut_ptr(), 32, core::ptr::null_mut()), 0);
         }

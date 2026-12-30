@@ -4,11 +4,13 @@
 pub mod advapi32;
 pub mod crypt32;
 pub mod dwrite;
+pub mod export_tables;
 pub mod handles;
 pub mod kernel32;
 pub mod misc;
 pub mod msvcrt;
 pub mod ntdll;
+pub mod ntdll_syscalls;
 pub mod pe_export_image;
 pub mod shell;
 pub mod ws2_32;
@@ -43,7 +45,9 @@ fn register_pe64_with_priority(
 /// register_core_builtins - Mendaftarkan seluruh modul DLL Win32 non-grafis bawaan ke tabel loader.
 pub fn register_core_builtins(builtins: &mut BuiltinModuleRegistry) {
     register_pe64(builtins, "kernel32.dll", handles::BUILTIN_KERNEL32_HANDLE, kernel32::resolve_kernel32_symbol);
+    register_pe64(builtins, "kernelbase.dll", handles::BUILTIN_KERNELBASE_HANDLE, kernel32::resolve_kernel32_symbol);
     register_pe64(builtins, "msvcrt.dll", handles::BUILTIN_MSVCRT_HANDLE, msvcrt::resolve_msvcrt_symbol);
+    register_pe64(builtins, "ucrtbase.dll", handles::BUILTIN_UCRTBASE_HANDLE, msvcrt::resolve_msvcrt_symbol);
     register_pe64(builtins, "advapi32.dll", handles::BUILTIN_ADVAPI32_HANDLE, advapi32::resolve_advapi32_symbol);
     register_pe64(builtins, "setupapi.dll", handles::BUILTIN_SETUPAPI_HANDLE, advapi32::resolve_setupapi_symbol);
     register_pe64(builtins, "version.dll", handles::BUILTIN_VERSION_HANDLE, advapi32::resolve_version_symbol);

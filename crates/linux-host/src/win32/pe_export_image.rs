@@ -1,125 +1,88 @@
 // Copyright (c) budicuy by dolphin developer 2026
-//! Pembangun citra PE64 sintetis in-memory dengan `IMAGE_EXPORT_DIRECTORY` terurut dan trampoline x86-64.
+//! Pemetaan citra PE64 sintetis builtin di arena VA guest dengan `.hdisp` dan resolusi VA `.text` in-image.
 
 extern crate alloc;
 
+use alloc::string::String;
 use alloc::vec::Vec;
 use core::num::NonZeroUsize;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use portable_executable::{SymbolLookup, VirtualAddress};
+use windows_runtime::core::module_table::BuiltinSymbolResolver;
 use windows_runtime::core::nt_types::ModuleHandle;
+use windows_runtime::core::pe_synth::{PeExportSpec, PeSynthConfig, synthesize_pe64_export_image};
 use windows_runtime::symbols::SymbolRegistry;
 
-use crate::platform::syscall::{
-    MAP_ANONYMOUS, MAP_PRIVATE, PROT_EXEC, PROT_READ, PROT_WRITE, sys_mmap, sys_mprotect,
-    sys_munmap,
-};
+use crate::platform::syscall::{PROT_EXEC, PROT_READ, PROT_WRITE, sys_mprotect, sys_munmap};
+use crate::runtime::guest_va::mmap_in_guest_arena;
+use crate::runtime::sync_primitives::FutexLock;
+use crate::win32::export_tables::export_specs_for_builtin;
 
-const PAGE_SIZE: usize = 4096;
-const HEADERS_SIZE: usize = 0x400;
-const EXPORT_DIR_RVA: usize = 0x1000;
-const EXPORT_DIR_SIZE: usize = 40;
-const THUNK_SIZE: usize = 12;
+static COMPAT_BUILTIN_DOS_STUB: AtomicBool = AtomicBool::new(false);
 
-fn align_up(value: usize, align: usize) -> Option<usize> {
-    let rem = value % align;
-    if rem == 0 {
-        Some(value)
-    } else {
-        value.checked_add(align - rem)
+/// set_compat_builtin_dos_stub - Mengatur flag eksperimen opt-in DOS stub pada DLL builtin sintetis.
+pub fn set_compat_builtin_dos_stub(enabled: bool) {
+    COMPAT_BUILTIN_DOS_STUB.store(enabled, Ordering::Release);
+}
+
+/// current_pe_synth_config - Mengembalikan `PeSynthConfig` aktif proses.
+pub fn current_pe_synth_config() -> PeSynthConfig {
+    PeSynthConfig {
+        compat_builtin_dos_stub: COMPAT_BUILTIN_DOS_STUB.load(Ordering::Acquire),
     }
 }
 
-fn write_u16(buf: &mut [u8], off: usize, val: u16) {
-    if let Some(dst) = buf.get_mut(off..off + 2) {
-        dst.copy_from_slice(&val.to_le_bytes());
-    }
+#[derive(Clone)]
+struct CachedExportEntry {
+    name: String,
+    ordinal: Option<u16>,
+    thunk_rva: u32,
 }
 
-fn write_u32(buf: &mut [u8], off: usize, val: u32) {
-    if let Some(dst) = buf.get_mut(off..off + 4) {
-        dst.copy_from_slice(&val.to_le_bytes());
-    }
+/// MappedBuiltinPe64 - Metadata citra PE64 sintetis yang sudah dipetakan di arena VA guest.
+#[derive(Clone)]
+pub struct MappedBuiltinPe64 {
+    /// Nama kanonis lowercase DLL (mis. `"ntdll.dll"`).
+    pub dll_name: String,
+    /// Handle modul (basis VA di dalam `[GUEST_VA_MIN, GUEST_VA_MAX)`).
+    pub handle: ModuleHandle,
+    /// Nilai `SizeOfImage` (kelipatan `0x1000`).
+    pub image_size: u32,
+    /// Byte citra bersih untuk ditulis ke disk (`.hdisp` nol, `.text` bit-identik dengan memori).
+    pub disk_bytes: Vec<u8>,
+    /// Nilai flag `compat_builtin_dos_stub` saat citra ini dibangun.
+    pub compat_dos_stub: bool,
+    entries: Vec<CachedExportEntry>,
 }
 
-fn write_u64(buf: &mut [u8], off: usize, val: u64) {
-    if let Some(dst) = buf.get_mut(off..off + 8) {
-        dst.copy_from_slice(&val.to_le_bytes());
-    }
-}
+static MAPPED_CACHE: FutexLock<Vec<MappedBuiltinPe64>> = FutexLock::new(Vec::new());
 
-fn write_section_header(
-    buf: &mut [u8],
-    off: usize,
-    name: &[u8; 8],
-    virtual_size: u32,
-    virtual_address: u32,
-    raw_size: u32,
-    raw_ptr: u32,
-    characteristics: u32,
-) {
-    if let Some(dst) = buf.get_mut(off..off + 8) {
-        dst.copy_from_slice(name);
-    }
-    write_u32(buf, off + 8, virtual_size);
-    write_u32(buf, off + 12, virtual_address);
-    write_u32(buf, off + 16, raw_size);
-    write_u32(buf, off + 20, raw_ptr);
-    write_u32(buf, off + 36, characteristics);
-}
-
-/// build_pe64_export_image - Memetakan citra PE64 RX/RO valid lengkap dengan `IMAGE_EXPORT_DIRECTORY` terurut.
+/// map_synthesized_builtin_image - Membangun dan memetakan citra PE64 sintetis builtin di arena VA guest.
 ///
 /// # Parameters
-/// - `dll_name`: Nama berkas DLL ASCII (mis. `"kernel32.dll"`).
-/// - `exports`: Daftar pasangan `(nama_ekspor, alamat_handler_win64)`.
+/// - `dll_name`: Nama kanonis DLL.
+/// - `resolver`: Resolver simbol host untuk mengisi `.hdisp`.
+/// - `config`: Opsi DOS stub (`PeSynthConfig`).
 ///
 /// # Returns
-/// `Some(ModuleHandle)` menunjuk halaman DOS/PE image hasil `sys_mmap`, atau `None` bila kosong/gagal.
-pub fn build_pe64_export_image(
+/// `Some(MappedBuiltinPe64)` berisi handle guest-VA, ukuran citra, dan `disk_bytes` untuk `ThinPrefix`.
+pub fn map_synthesized_builtin_image(
     dll_name: &str,
-    exports: &[(&str, VirtualAddress)],
-) -> Option<ModuleHandle> {
-    build_pe64_export_image_with_len(dll_name, exports).map(|(handle, _)| handle)
-}
-
-fn build_pe64_export_image_with_len(
-    dll_name: &str,
-    exports: &[(&str, VirtualAddress)],
-) -> Option<(ModuleHandle, NonZeroUsize)> {
-    if exports.is_empty() {
+    resolver: BuiltinSymbolResolver,
+    config: PeSynthConfig,
+) -> Option<MappedBuiltinPe64> {
+    let pairs = export_specs_for_builtin(dll_name, resolver);
+    if pairs.is_empty() {
         return None;
     }
-    let mut sorted: Vec<(&str, VirtualAddress)> = exports.to_vec();
-    sorted.sort_unstable_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
-    sorted.dedup_by(|a, b| a.0 == b.0);
-    let count = sorted.len();
-    let count_u32 = u32::try_from(count).ok()?;
+    let specs: Vec<PeExportSpec<'static>> = pairs.iter().map(|(s, _)| *s).collect();
+    let targets: Vec<VirtualAddress> = pairs.iter().map(|(_, va)| *va).collect();
 
-    let funcs_off = EXPORT_DIR_SIZE;
-    let names_off = funcs_off.checked_add(count.checked_mul(4)?)?;
-    let ords_off = names_off.checked_add(count.checked_mul(4)?)?;
-    let strings_start = ords_off.checked_add(count.checked_mul(2)?)?;
+    let synth = synthesize_pe64_export_image(dll_name, 0x1_8000_0000, &specs, config)?;
+    let image_len = NonZeroUsize::new(usize::try_from(synth.image_size).ok()?)?;
 
-    let mut string_cursor = strings_start;
-    let dll_name_off = string_cursor;
-    string_cursor = string_cursor.checked_add(dll_name.len().checked_add(1)?)?;
-    let mut name_offsets: Vec<usize> = Vec::with_capacity(count);
-    for &(name, _) in &sorted {
-        name_offsets.push(string_cursor);
-        string_cursor = string_cursor.checked_add(name.len().checked_add(1)?)?;
-    }
-
-    let edata_size = string_cursor;
-    let edata_span = align_up(edata_size, PAGE_SIZE)?;
-    let text_rva = EXPORT_DIR_RVA.checked_add(edata_span)?;
-    let text_size = count.checked_mul(THUNK_SIZE)?;
-    let text_span = align_up(text_size, PAGE_SIZE)?;
-    let image_size = text_rva.checked_add(text_span)?;
-    let image_len = NonZeroUsize::new(image_size)?;
-
-    let mapping = sys_mmap(None, image_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, None, 0).ok()?;
+    let mapping = mmap_in_guest_arena(None, image_len, PROT_READ | PROT_WRITE, true).ok()?;
     let base_u64 = match u64::try_from(mapping.as_ptr().addr()) {
         Ok(v) => v,
         Err(_) => {
@@ -127,296 +90,302 @@ fn build_pe64_export_image_with_len(
             return None;
         }
     };
-    // SAFETY: `mapping` baru dialokasikan unik sepanjang `image_size` byte dengan akses `RW`.
-    let img = unsafe { core::slice::from_raw_parts_mut(mapping.as_ptr(), image_size) };
-    img.fill(0);
 
-    // DOS header ("MZ", e_lfanew = 0x40) dan PE signature ("PE\0\0").
-    img[0] = b'M';
-    img[1] = b'Z';
-    write_u32(img, 0x3C, 0x40);
-    write_u32(img, 0x40, 0x0000_4550);
-
-    // IMAGE_FILE_HEADER (AMD64, 2 section, OptionalHeader = 0xF0, DLL).
-    write_u16(img, 0x44, 0x8664);
-    write_u16(img, 0x46, 2);
-    write_u16(img, 0x54, 0x00F0);
-    write_u16(img, 0x56, 0x2022);
-
-    // IMAGE_OPTIONAL_HEADER64 (mulai di `0x58`).
-    write_u16(img, 0x58, 0x020B);
-    write_u32(img, 0x6C, u32::try_from(text_rva).unwrap_or(0)); // BaseOfCode
-    write_u64(img, 0x70, base_u64); // ImageBase
-    write_u32(img, 0x78, u32::try_from(PAGE_SIZE).unwrap_or(0)); // SectionAlignment
-    write_u32(img, 0x7C, u32::try_from(PAGE_SIZE).unwrap_or(0)); // FileAlignment
-    write_u32(img, 0x90, u32::try_from(image_size).unwrap_or(0)); // SizeOfImage
-    write_u32(img, 0x94, u32::try_from(HEADERS_SIZE).unwrap_or(0)); // SizeOfHeaders
-    write_u32(img, 0xC4, 16); // NumberOfRvaAndSizes
-    // DataDirectory[0] (Export Directory) berada di `e_lfanew + 0x88` = `0xC8`.
-    write_u32(img, 0xC8, u32::try_from(EXPORT_DIR_RVA).unwrap_or(0));
-    write_u32(img, 0xCC, u32::try_from(edata_size).unwrap_or(0));
-
-    // Section headers mulai di `0x58 + 0xF0 = 0x148`.
-    write_section_header(
-        img,
-        0x148,
-        b".edata\0\0",
-        u32::try_from(edata_size).ok()?,
-        u32::try_from(EXPORT_DIR_RVA).ok()?,
-        u32::try_from(edata_span).ok()?,
-        u32::try_from(EXPORT_DIR_RVA).ok()?,
-        0x4000_0040, // IMAGE_SCN_CNT_INITIALIZED_DATA | MEM_READ
-    );
-    write_section_header(
-        img,
-        0x148 + 40,
-        b".text\0\0\0",
-        u32::try_from(text_size).ok()?,
-        u32::try_from(text_rva).ok()?,
-        u32::try_from(text_span).ok()?,
-        u32::try_from(text_rva).ok()?,
-        0x6000_0020, // IMAGE_SCN_CNT_CODE | MEM_EXECUTE | MEM_READ
-    );
-
-    // IMAGE_EXPORT_DIRECTORY di `EXPORT_DIR_RVA`.
-    let ed = EXPORT_DIR_RVA;
-    write_u32(img, ed + 12, u32::try_from(EXPORT_DIR_RVA + dll_name_off).ok()?);
-    write_u32(img, ed + 16, 1); // Base ordinal
-    write_u32(img, ed + 20, count_u32);
-    write_u32(img, ed + 24, count_u32);
-    write_u32(img, ed + 28, u32::try_from(EXPORT_DIR_RVA + funcs_off).ok()?);
-    write_u32(img, ed + 32, u32::try_from(EXPORT_DIR_RVA + names_off).ok()?);
-    write_u32(img, ed + 36, u32::try_from(EXPORT_DIR_RVA + ords_off).ok()?);
-
-    if let Some(dst) = img.get_mut(ed + dll_name_off..ed + dll_name_off + dll_name.len()) {
-        dst.copy_from_slice(dll_name.as_bytes());
-    }
-
-    for (idx, &(name, target_va)) in sorted.iter().enumerate() {
-        let thunk_rva = text_rva + idx * THUNK_SIZE;
-        let name_rva = EXPORT_DIR_RVA + name_offsets[idx];
-        write_u32(img, ed + funcs_off + idx * 4, u32::try_from(thunk_rva).ok()?);
-        write_u32(img, ed + names_off + idx * 4, u32::try_from(name_rva).ok()?);
-        write_u16(img, ed + ords_off + idx * 2, u16::try_from(idx).ok()?);
-
-        let str_off = ed + name_offsets[idx];
-        if let Some(dst) = img.get_mut(str_off..str_off + name.len()) {
-            dst.copy_from_slice(name.as_bytes());
-        }
-
-        // Trampoline x86-64: `movabs rax, target; jmp rax` (mempertahankan semua register argumen Win64).
-        let t = thunk_rva;
-        img[t] = 0x48;
-        img[t + 1] = 0xB8;
-        write_u64(img, t + 2, target_va.as_u64());
-        img[t + 10] = 0xFF;
-        img[t + 11] = 0xE0;
-    }
-
-    // W^X: Header + `.edata` menjadi `PROT_READ`, `.text` menjadi `PROT_READ | PROT_EXEC`.
-    let (Some(ro_len), Some(rx_len)) = (NonZeroUsize::new(text_rva), NonZeroUsize::new(text_span))
-    else {
-        let _ = sys_munmap(mapping, image_len);
-        return None;
-    };
-    if sys_mprotect(mapping, ro_len, PROT_READ).is_err() {
-        let _ = sys_munmap(mapping, image_len);
-        return None;
-    }
-    // SAFETY: `mapping.add(text_rva)` berada di batas halaman dan masih di dalam `mapping`.
-    let text_ptr = unsafe { core::ptr::NonNull::new_unchecked(mapping.as_ptr().add(text_rva)) };
-    if sys_mprotect(text_ptr, rx_len, PROT_READ | PROT_EXEC).is_err() {
-        let _ = sys_munmap(mapping, image_len);
-        return None;
-    }
-
-    Some((ModuleHandle(base_u64), image_len))
-}
-
-/// build_builtin_export_handle - Membangun citra PE64 export dari katalog simbol dan resolver host.
-pub fn build_builtin_export_handle(
-    dll_name: &str,
-    registry: &SymbolRegistry,
-    resolver: fn(SymbolLookup<'_>) -> Option<VirtualAddress>,
-) -> Option<ModuleHandle> {
-    build_builtin_export_handle_with_len(dll_name, registry, resolver).map(|(h, _)| h)
-}
-
-fn build_builtin_export_handle_with_len(
-    dll_name: &str,
-    registry: &SymbolRegistry,
-    resolver: fn(SymbolLookup<'_>) -> Option<VirtualAddress>,
-) -> Option<(ModuleHandle, NonZeroUsize)> {
-    let mut exports: Vec<(&str, VirtualAddress)> = Vec::new();
-    for entry in registry.entries() {
-        if entry.library.eq_ignore_ascii_case(dll_name)
-            && let Some(va) = resolver(SymbolLookup::Name(entry.name))
-        {
-            exports.push((entry.name, va));
-        }
-    }
-    if dll_name.eq_ignore_ascii_case("ntdll.dll") {
-        for &zw_name in &crate::win32::ntdll::zw_stubs::ZW_EXPORT_NAMES {
-            if let Some(va) = resolver(SymbolLookup::Name(zw_name)) {
-                exports.push((zw_name, va));
+    // SAFETY: `mapping` berukuran tepat `synth.bytes.len()` dan writable `PROT_READ | PROT_WRITE`.
+    unsafe {
+        core::ptr::copy_nonoverlapping(synth.bytes.as_ptr(), mapping.as_ptr(), synth.bytes.len());
+        // Isi tabel `.hdisp` di memori dengan alamat fungsi Rust host (disk_bytes tetap nol).
+        let hdisp_ptr = mapping
+            .as_ptr()
+            .add(usize::try_from(synth.hdisp_rva).unwrap_or(0))
+            .cast::<u64>();
+        for slot in &synth.entries {
+            if let Some(hidx) = slot.hdisp_index {
+                let target_va = targets[slot.spec_index];
+                hdisp_ptr
+                    .add(usize::try_from(hidx).unwrap_or(0))
+                    .write_unaligned(target_va.as_u64());
             }
         }
     }
-    build_pe64_export_image_with_len(dll_name, &exports)
+
+    // Terapkan W^X: Header + .edata = RO, .text = RX, .hdisp = RO.
+    let ro_head_len = NonZeroUsize::new(usize::try_from(synth.text_rva).ok()?);
+    let rx_text_len = NonZeroUsize::new(usize::try_from(synth.text_span).ok()?);
+    let ro_hdisp_len = NonZeroUsize::new(usize::try_from(synth.hdisp_span).ok()?);
+    if let (Some(head_len), Some(text_len), Some(hdisp_len)) =
+        (ro_head_len, rx_text_len, ro_hdisp_len)
+    {
+        if sys_mprotect(mapping, head_len, PROT_READ).is_err() {
+            let _ = sys_munmap(mapping, image_len);
+            return None;
+        }
+        // SAFETY: `text_rva` selaras halaman di dalam `mapping`.
+        let text_ptr = unsafe {
+            core::ptr::NonNull::new_unchecked(
+                mapping.as_ptr().add(usize::try_from(synth.text_rva).unwrap_or(0)),
+            )
+        };
+        if sys_mprotect(text_ptr, text_len, PROT_READ | PROT_EXEC).is_err() {
+            let _ = sys_munmap(mapping, image_len);
+            return None;
+        }
+        // SAFETY: `hdisp_rva` selaras halaman di dalam `mapping`.
+        let hdisp_ptr = unsafe {
+            core::ptr::NonNull::new_unchecked(
+                mapping.as_ptr().add(usize::try_from(synth.hdisp_rva).unwrap_or(0)),
+            )
+        };
+        if sys_mprotect(hdisp_ptr, hdisp_len, PROT_READ).is_err() {
+            let _ = sys_munmap(mapping, image_len);
+            return None;
+        }
+    }
+
+    let entries: Vec<CachedExportEntry> = synth
+        .entries
+        .iter()
+        .map(|slot| CachedExportEntry {
+            name: String::from(specs[slot.spec_index].name),
+            ordinal: specs[slot.spec_index].ordinal,
+            thunk_rva: slot.thunk_rva,
+        })
+        .collect();
+
+    Some(MappedBuiltinPe64 {
+        dll_name: dll_name.to_ascii_lowercase(),
+        handle: ModuleHandle(base_u64),
+        image_size: synth.image_size,
+        disk_bytes: synth.bytes,
+        compat_dos_stub: config.compat_builtin_dos_stub,
+        entries,
+    })
 }
 
-static CACHED_K32_EXPORT_HANDLE: AtomicU64 = AtomicU64::new(0);
-static CACHED_NTDLL_EXPORT_HANDLE: AtomicU64 = AtomicU64::new(0);
-static CACHED_USER32_EXPORT_HANDLE: AtomicU64 = AtomicU64::new(0);
+/// cached_mapped_builtin_for - Mengembalikan (atau membangun & meng-cache) citra PE64 sintetis di arena guest VA.
+pub fn cached_mapped_builtin_for(
+    dll_name: &str,
+    resolver: BuiltinSymbolResolver,
+) -> Option<(ModuleHandle, u32, Vec<u8>)> {
+    let config = current_pe_synth_config();
+    let lower = dll_name.to_ascii_lowercase();
+    {
+        let guard = MAPPED_CACHE.lock();
+        if let Some(existing) = guard
+            .iter()
+            .find(|item| item.dll_name == lower && item.compat_dos_stub == config.compat_builtin_dos_stub)
+        {
+            return Some((existing.handle, existing.image_size, existing.disk_bytes.clone()));
+        }
+    }
+    let built = map_synthesized_builtin_image(&lower, resolver, config)?;
+    let ret = (built.handle, built.image_size, built.disk_bytes.clone());
+    let mut guard = MAPPED_CACHE.lock();
+    if let Some(existing) = guard
+        .iter()
+        .find(|item| item.dll_name == lower && item.compat_dos_stub == config.compat_builtin_dos_stub)
+    {
+        // Lepas pemetaan duplikat milik thread yang kalah balapan agar tidak bocor.
+        if let Some(base) = core::ptr::NonNull::new(core::ptr::with_exposed_provenance_mut::<u8>(
+            usize::try_from(built.handle.0).unwrap_or(0),
+        )) && let Some(len) = NonZeroUsize::new(usize::try_from(built.image_size).unwrap_or(0))
+        {
+            let _ = sys_munmap(base, len);
+        }
+        return Some((existing.handle, existing.image_size, existing.disk_bytes.clone()));
+    }
+    guard.push(built);
+    Some(ret)
+}
 
-/// cached_export_handle_for - Mengembalikan (atau membangun sekali) citra PE64 ber-export untuk `kernel32`/`ntdll`/`user32`.
+/// cached_export_handle_for - Mengembalikan handle PE64 sintetis di arena guest VA untuk DLL builtin.
 pub(crate) fn cached_export_handle_for(
     dll_name: &str,
-    resolver: fn(SymbolLookup<'_>) -> Option<VirtualAddress>,
+    resolver: BuiltinSymbolResolver,
 ) -> Option<ModuleHandle> {
-    let slot = if dll_name.eq_ignore_ascii_case("kernel32.dll") {
-        &CACHED_K32_EXPORT_HANDLE
-    } else if dll_name.eq_ignore_ascii_case("ntdll.dll") {
-        &CACHED_NTDLL_EXPORT_HANDLE
-    } else if dll_name.eq_ignore_ascii_case("user32.dll") {
-        &CACHED_USER32_EXPORT_HANDLE
-    } else {
+    cached_mapped_builtin_for(dll_name, resolver).map(|(h, _, _)| h)
+}
+
+/// resolve_in_image_export - Me-resolve ekspor `handle` menjadi **VA stub `.text` in-image** (bukan alamat host mentah).
+pub fn resolve_in_image_export(
+    handle: ModuleHandle,
+    lookup: SymbolLookup<'_>,
+) -> Option<VirtualAddress> {
+    let guard = MAPPED_CACHE.lock();
+    let img = guard.iter().find(|item| item.handle == handle)?;
+    let entry = match lookup {
+        SymbolLookup::Name(target) => img.entries.iter().find(|e| e.name == target),
+        SymbolLookup::Ordinal(ord) => img.entries.iter().find(|e| e.ordinal == Some(ord)),
+    }?;
+    Some(VirtualAddress::new(
+        handle.0.saturating_add(u64::from(entry.thunk_rva)),
+    ))
+}
+
+/// is_synthesized_builtin_handle - Mengecek apakah `handle` adalah citra PE64 sintetis yang sudah dipromosikan.
+pub fn is_synthesized_builtin_handle(handle: ModuleHandle) -> bool {
+    MAPPED_CACHE.lock().iter().any(|item| item.handle == handle)
+}
+
+/// build_pe64_export_image - Helper kompatibilitas untuk test yang membangun citra PE64 export dari slice `(nama, VA)`.
+pub fn build_pe64_export_image(
+    dll_name: &str,
+    exports: &[(&str, VirtualAddress)],
+) -> Option<ModuleHandle> {
+    if exports.is_empty() {
         return None;
-    };
-    let existing = slot.load(Ordering::Acquire);
-    if existing != 0 {
-        return Some(ModuleHandle(existing));
     }
-    let (built, built_len) =
-        build_builtin_export_handle_with_len(dll_name, &SymbolRegistry::full(), resolver)?;
-    match slot.compare_exchange(0, built.0, Ordering::AcqRel, Ordering::Acquire) {
-        Ok(_) => Some(built),
-        Err(winner) => {
-            if let Ok(addr) = usize::try_from(built.0)
-                && let Some(ptr) = core::ptr::NonNull::new(
-                    core::ptr::with_exposed_provenance_mut::<u8>(addr),
-                )
-            {
-                let _ = sys_munmap(ptr, built_len);
+    let specs: Vec<PeExportSpec<'_>> = exports
+        .iter()
+        .map(|&(name, _)| PeExportSpec {
+            name,
+            ordinal: None,
+            stub_kind: windows_runtime::core::pe_synth::PeStubKind::IndirectHdisp,
+        })
+        .collect();
+    let synth = synthesize_pe64_export_image(dll_name, 0x1_8000_0000, &specs, PeSynthConfig::default())?;
+    let image_len = NonZeroUsize::new(usize::try_from(synth.image_size).ok()?)?;
+    let mapping = mmap_in_guest_arena(None, image_len, PROT_READ | PROT_WRITE, true).ok()?;
+    let base_u64 = u64::try_from(mapping.as_ptr().addr()).ok()?;
+    // SAFETY: `mapping` baru dialokasikan unik dan writable.
+    unsafe {
+        core::ptr::copy_nonoverlapping(synth.bytes.as_ptr(), mapping.as_ptr(), synth.bytes.len());
+        let hdisp_ptr = mapping
+            .as_ptr()
+            .add(usize::try_from(synth.hdisp_rva).unwrap_or(0))
+            .cast::<u64>();
+        for slot in &synth.entries {
+            if let Some(hidx) = slot.hdisp_index {
+                hdisp_ptr
+                    .add(usize::try_from(hidx).unwrap_or(0))
+                    .write_unaligned(exports[slot.spec_index].1.as_u64());
             }
-            Some(ModuleHandle(winner))
         }
     }
+    if let (Some(head_len), Some(text_len), Some(hdisp_len)) = (
+        NonZeroUsize::new(usize::try_from(synth.text_rva).ok()?),
+        NonZeroUsize::new(usize::try_from(synth.text_span).ok()?),
+        NonZeroUsize::new(usize::try_from(synth.hdisp_span).ok()?),
+    ) {
+        let _ = sys_mprotect(mapping, head_len, PROT_READ);
+        // SAFETY: `text_rva` dan `hdisp_rva` selaras halaman di dalam `mapping`.
+        unsafe {
+            let text_ptr = core::ptr::NonNull::new_unchecked(
+                mapping.as_ptr().add(usize::try_from(synth.text_rva).unwrap_or(0)),
+            );
+            let _ = sys_mprotect(text_ptr, text_len, PROT_READ | PROT_EXEC);
+            let hdisp_ptr = core::ptr::NonNull::new_unchecked(
+                mapping.as_ptr().add(usize::try_from(synth.hdisp_rva).unwrap_or(0)),
+            );
+            let _ = sys_mprotect(hdisp_ptr, hdisp_len, PROT_READ);
+        }
+    }
+    Some(ModuleHandle(base_u64))
+}
+
+/// build_builtin_export_handle - Helper kompatibilitas untuk membangun citra PE64 export dari `SymbolRegistry`.
+pub fn build_builtin_export_handle(
+    dll_name: &str,
+    _registry: &SymbolRegistry,
+    resolver: BuiltinSymbolResolver,
+) -> Option<ModuleHandle> {
+    cached_export_handle_for(dll_name, resolver)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use portable_executable::{SymbolLookup, VirtualAddress};
-    use windows_runtime::symbols::SymbolRegistry;
+    use crate::runtime::guest_va::GUEST_VA_MAX;
+    use portable_executable::PortableExecutable;
 
     extern "win64" fn sample_alpha(x: u64) -> u64 {
         x.wrapping_add(11)
     }
 
-    extern "win64" fn sample_middle(x: u64) -> u64 {
-        x.wrapping_add(22)
-    }
-
-    extern "win64" fn sample_zeta(x: u64) -> u64 {
-        x.wrapping_add(33)
-    }
-
     #[test]
     fn pe_export_image_builds_valid_pe64_with_sorted_exports_and_working_thunks() {
-        let exports: [(&str, VirtualAddress); 3] = [
-            ("Zeta", VirtualAddress::new(u64::try_from((sample_zeta as *const ()).addr()).unwrap_or(0))),
-            ("Alpha", VirtualAddress::new(u64::try_from((sample_alpha as *const ()).addr()).unwrap_or(0))),
-            ("Middle", VirtualAddress::new(u64::try_from((sample_middle as *const ()).addr()).unwrap_or(0))),
-        ];
-        let Some(handle) = build_pe64_export_image("sample.dll", &exports) else {
+        let alpha_va = VirtualAddress::new(u64::try_from((sample_alpha as *const ()).addr()).unwrap_or(0));
+        let Some(handle) = build_pe64_export_image("sample.dll", &[("Zeta", alpha_va), ("Alpha", alpha_va)]) else {
             panic!("expected valid PE64 export image");
         };
+        assert!(handle.0 < GUEST_VA_MAX);
         let base = core::ptr::with_exposed_provenance::<u8>(usize::try_from(handle.0).unwrap_or(0));
-        // SAFETY: `build_pe64_export_image` memetakan citra PE64 RX lengkap selama proses berjalan.
+        // SAFETY: citra baru dipetakan selama proses test hidup.
         unsafe {
             assert_eq!(base.cast::<u16>().read_unaligned(), 0x5A4D);
             let e_lfanew = usize::try_from(base.add(0x3C).cast::<u32>().read_unaligned()).unwrap_or(0);
-            assert_eq!(base.add(e_lfanew).cast::<u32>().read_unaligned(), 0x0000_4550);
-            assert_eq!(base.add(e_lfanew + 0x18).cast::<u16>().read_unaligned(), 0x020B);
-            let exp_rva = usize::try_from(base.add(e_lfanew + 0x88).cast::<u32>().read_unaligned()).unwrap_or(0);
-            let exp_size = usize::try_from(base.add(e_lfanew + 0x8C).cast::<u32>().read_unaligned()).unwrap_or(0);
-            assert!(exp_rva > 0 && exp_size >= 40);
-
-            // Verify PE32+ IMAGE_OPTIONAL_HEADER64 offsets (not shifted +8 bytes).
-            assert_eq!(base.add(0x6C).cast::<u32>().read_unaligned(), 0x2000); // BaseOfCode
-            assert_eq!(base.add(0x70).cast::<u64>().read_unaligned(), handle.0); // ImageBase
-            assert_eq!(base.add(0x78).cast::<u32>().read_unaligned(), 0x1000); // SectionAlignment
-            assert_eq!(base.add(0x7C).cast::<u32>().read_unaligned(), 0x1000); // FileAlignment
-            assert_eq!(base.add(0x80).cast::<u32>().read_unaligned(), 0); // OS version not overwritten
-            let size_of_image = usize::try_from(base.add(0x90).cast::<u32>().read_unaligned()).unwrap_or(0);
-            let full_bytes = core::slice::from_raw_parts(base, size_of_image);
-            assert!(
-                portable_executable::PortableExecutable::parse(full_bytes).is_ok(),
-                "synthetic PE64 export image must pass PortableExecutable::parse"
-            );
-
-            let dir = base.add(exp_rva);
-            let num_funcs = usize::try_from(dir.add(20).cast::<u32>().read_unaligned()).unwrap_or(0);
-            let num_names = usize::try_from(dir.add(24).cast::<u32>().read_unaligned()).unwrap_or(0);
-            assert_eq!(num_funcs, 3);
-            assert_eq!(num_names, 3);
-
-            let addr_funcs = usize::try_from(dir.add(28).cast::<u32>().read_unaligned()).unwrap_or(0);
-            let addr_names = usize::try_from(dir.add(32).cast::<u32>().read_unaligned()).unwrap_or(0);
-            let addr_ords = usize::try_from(dir.add(36).cast::<u32>().read_unaligned()).unwrap_or(0);
-
-            let read_cstr = |rva: usize| -> alloc::string::String {
-                let mut s = alloc::string::String::new();
-                let mut i = 0usize;
-                loop {
-                    let b = base.add(rva + i).read();
-                    if b == 0 {
-                        break;
-                    }
-                    s.push(char::from(b));
-                    i += 1;
-                }
-                s
+            assert_eq!(e_lfanew, 0x78);
+            let size_of_image = usize::try_from(base.add(e_lfanew + 0x50).cast::<u32>().read_unaligned()).unwrap_or(0);
+            let parsed = match PortableExecutable::parse(core::slice::from_raw_parts(base, size_of_image)) {
+                Ok(p) => p,
+                Err(err) => panic!("PE parse failed: {err:?}"),
             };
-            let name_rvas = [
-                usize::try_from(base.add(addr_names).cast::<u32>().read_unaligned()).unwrap_or(0),
-                usize::try_from(base.add(addr_names + 4).cast::<u32>().read_unaligned()).unwrap_or(0),
-                usize::try_from(base.add(addr_names + 8).cast::<u32>().read_unaligned()).unwrap_or(0),
-            ];
-            let names = [
-                read_cstr(name_rvas[0]),
-                read_cstr(name_rvas[1]),
-                read_cstr(name_rvas[2]),
-            ];
-            assert_eq!(names, ["Alpha", "Middle", "Zeta"]);
-
-            // Panggil trampoline Alpha (index 0)
-            let ord0 = usize::from(base.add(addr_ords).cast::<u16>().read_unaligned());
-            let thunk_rva = usize::try_from(base.add(addr_funcs + ord0 * 4).cast::<u32>().read_unaligned()).unwrap_or(0);
-            let thunk_ptr = base.add(thunk_rva);
-            let alpha_fn: extern "win64" fn(u64) -> u64 = core::mem::transmute(thunk_ptr);
-            assert_eq!(alpha_fn(31), 42);
+            let exports = match parsed.parse_exports() {
+                Ok(e) => e,
+                Err(err) => panic!("exports parse failed: {err:?}"),
+            };
+            assert_eq!(exports.symbols.len(), 2);
+            let alpha_sym = match exports.symbols.iter().find(|s| s.name == Some("Alpha")) {
+                Some(s) => s,
+                None => panic!("missing Alpha export"),
+            };
+            let portable_executable::ExportTarget::Rva(rva) = alpha_sym.target else {
+                panic!("expected RVA export");
+            };
+            let thunk_ptr = base.add(usize::try_from(rva.as_u32()).unwrap_or(0));
+            let f: extern "win64" fn(u64) -> u64 = core::mem::transmute(thunk_ptr);
+            assert_eq!(f(31), 42);
         }
     }
 
     #[test]
-    fn pe_export_image_handles_empty_symbol_list_and_skips_missing_resolvers() {
-        assert!(build_pe64_export_image("empty.dll", &[]).is_none());
-        let reg = SymbolRegistry::full();
-        let k32 = build_builtin_export_handle(
-            "kernel32.dll",
-            &reg,
-            crate::win32::kernel32::resolve_kernel32_symbol,
-        );
-        let ntdll = build_builtin_export_handle(
+    fn pe_export_image_get_proc_address_returns_in_image_text_va_matching_export_dir() {
+        let Some((ntdll_h, ntdll_sz, _)) = cached_mapped_builtin_for(
             "ntdll.dll",
-            &reg,
             crate::win32::ntdll::resolve_ntdll_symbol,
-        );
-        assert!(k32.is_some());
-        assert!(ntdll.is_some());
-        assert_ne!(k32, ntdll);
-        let _ = crate::win32::kernel32::resolve_kernel32_symbol(SymbolLookup::Name("GetProcAddress"));
+        ) else {
+            panic!("expected mapped ntdll");
+        };
+        assert!(ntdll_h.0 < GUEST_VA_MAX);
+        let addr = match resolve_in_image_export(
+            ntdll_h,
+            SymbolLookup::Name("NtQuerySystemInformation"),
+        ) {
+            Some(a) => a.as_u64(),
+            None => panic!("expected NtQuerySystemInformation in-image VA"),
+        };
+        assert!(addr >= ntdll_h.0 && addr < ntdll_h.0 + u64::from(ntdll_sz));
+
+        // Verify byte at in-image VA starts with Win10 syscall stub `mov r10, rcx; mov eax, 0x36`.
+        let ptr = core::ptr::with_exposed_provenance::<u8>(usize::try_from(addr).unwrap_or(0));
+        // SAFETY: `addr` berada di `.text` citra `ntdll.dll` yang dipetakan RX.
+        let head = unsafe { core::slice::from_raw_parts(ptr, 8) };
+        assert_eq!(head, &[0x4C, 0x8B, 0xD1, 0xB8, 0x36, 0x00, 0x00, 0x00]);
+
+        // Verify exported RVA in PE header matches `addr - ntdll_h.0`.
+        let base = core::ptr::with_exposed_provenance::<u8>(usize::try_from(ntdll_h.0).unwrap_or(0));
+        // SAFETY: `ntdll_h` menunjuk citra PE64 valid sepanjang `ntdll_sz`.
+        let parsed_rva = unsafe {
+            let parsed = match PortableExecutable::parse(core::slice::from_raw_parts(
+                base,
+                usize::try_from(ntdll_sz).unwrap_or(0),
+            )) {
+                Ok(p) => p,
+                Err(err) => panic!("ntdll parse failed: {err:?}"),
+            };
+            let exports = match parsed.parse_exports() {
+                Ok(e) => e,
+                Err(err) => panic!("ntdll exports parse failed: {err:?}"),
+            };
+            let sym = match exports.symbols.iter().find(|s| s.name == Some("NtQuerySystemInformation")) {
+                Some(s) => s,
+                None => panic!("missing export"),
+            };
+            match sym.target {
+                portable_executable::ExportTarget::Rva(r) => r.as_u32(),
+                _ => panic!("expected RVA"),
+            }
+        };
+        assert_eq!(addr, ntdll_h.0 + u64::from(parsed_rva));
     }
 }

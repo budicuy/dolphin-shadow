@@ -320,18 +320,28 @@ pub fn load_and_run_executable_with_options(
     crate::win32::register_core_builtins(loader.builtins_mut());
     for (core_name, core_resolver) in [
         (
-            "kernel32.dll",
-            crate::win32::kernel32::resolve_kernel32_symbol
+            "ntdll.dll",
+            crate::win32::ntdll::resolve_ntdll_symbol
                 as fn(portable_executable::SymbolLookup<'_>) -> Option<portable_executable::VirtualAddress>,
         ),
-        ("ntdll.dll", crate::win32::ntdll::resolve_ntdll_symbol),
+        ("kernel32.dll", crate::win32::kernel32::resolve_kernel32_symbol),
+        ("kernelbase.dll", crate::win32::kernel32::resolve_kernel32_symbol),
     ] {
-        if let Some(export_h) =
-            crate::win32::pe_export_image::cached_export_handle_for(core_name, core_resolver)
+        if let Some((export_h, export_sz, _)) =
+            crate::win32::pe_export_image::cached_mapped_builtin_for(core_name, core_resolver)
         {
-            loader
-                .builtins_mut()
-                .register(core_name, export_h, core_resolver);
+            let mut win_path = SmallVec::<[u8; 128]>::new();
+            win_path.extend_from_slice(br"C:\windows\system32\");
+            win_path.extend_from_slice(core_name.as_bytes());
+            loader.builtins_mut().register_with_metadata(
+                core_name,
+                export_h,
+                core_resolver,
+                windows_runtime::core::module_table::BuiltinPriority::OverrideDisk,
+                export_sz,
+                0,
+                &win_path,
+            );
         }
     }
     crate::win32::ws2_32::set_dns_resolver(options.dns_resolver);
@@ -514,6 +524,20 @@ pub fn load_and_run_executable_with_options(
         guard.set_main_module(loaded.0);
         guard.set_peb_image_base(loaded.0.0);
         main_thread_context.set_peb_image_base(loaded.0.0);
+        for core_dll in ["ntdll.dll", "kernel32.dll", "kernelbase.dll"] {
+            if let Some(entry) = guard.module_loader.builtins().find(core_dll) {
+                let base_w = windows_runtime::core::unicode::utf8_to_utf16le(core_dll);
+                process_peb.append_ldr_module(
+                    entry.handle.0,
+                    entry.entry_point,
+                    entry.image_size,
+                    &entry.full_path_utf16,
+                    &base_w,
+                    true,
+                    0x0000_4000,
+                );
+            }
+        }
         loaded
     };
     let _ = main_handle;

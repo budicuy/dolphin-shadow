@@ -307,7 +307,11 @@ fn module_loader_forwards_kernelbase_and_api_set_to_canonical_builtins() {
         Ok(c) => c,
         Err(err) => panic!("thread ctx failed: {err:?}"),
     };
-    assert_eq!(loader.load_library("kernelbase.dll", &mut ctx), Ok(k32));
+    let kbase = ModuleHandle(0xFFFF_0000_0000_0041);
+    loader
+        .builtins_mut()
+        .register("kernelbase.dll", kbase, probe_ordinal_builtin_resolver);
+    assert_eq!(loader.load_library("kernelbase.dll", &mut ctx), Ok(kbase));
     assert_eq!(
         loader.load_library("api-ms-win-core-fibers-l1-1-1.dll", &mut ctx),
         Ok(k32)
@@ -320,7 +324,7 @@ fn module_loader_forwards_kernelbase_and_api_set_to_canonical_builtins() {
         loader.load_library("ext-ms-win-ntuser-dialogbox-l1-1-0.dll", &mut ctx),
         Ok(u32_h)
     );
-    assert_eq!(loader.get_module_handle_by_name("kernelbase.dll"), Some(k32));
+    assert_eq!(loader.get_module_handle_by_name("kernelbase.dll"), Some(kbase));
     assert_eq!(
         loader.get_module_handle_by_name("ext-ms-win-ntuser-dialogbox-l1-1-0.dll"),
         Some(u32_h)
@@ -648,4 +652,58 @@ fn module_loader_query_module_region_returns_mem_image_and_section_protect() {
     assert_eq!(text.region_size, 0x1000);
 
     assert!(loader.query_module_region(base_addr + 0x3000).is_none());
+}
+
+#[test]
+fn enum_process_modules_and_get_module_file_name_never_leak_host_sentinels() {
+    let fs = HostFilesystem::new(b"/tmp");
+    let mut loader = ModuleLoader::new(fs, VirtualAddress::new(0x1_4000_0000));
+    let peb = match crate::runtime::thread::ProcessPeb::allocate(0x1_4000_0000, 8) {
+        Ok(p) => p,
+        Err(err) => panic!("expected ProcessPeb: {err:?}"),
+    };
+    let _peb_guard = crate::runtime::thread::ActiveProcessPebGuard::install(&peb);
+
+    // Daftarkan 40+ builtin dengan alamat sentinel host (>= GUEST_VA_MAX, menyerupai 0x55..).
+    for idx in 0u64..42 {
+        let sentinel = ModuleHandle(0x0000_5555_0000_0000 + (idx << 16));
+        let name: &'static str = match idx {
+            0 => "ntdll.dll",
+            1 => "kernel32.dll",
+            2 => "user32.dll",
+            _ => "gdi32.dll",
+        };
+        if idx < 4 {
+            loader.builtins_mut().register(name, sentinel, probe_ordinal_builtin_resolver);
+        }
+    }
+    let sentinel_unloaded = ModuleHandle(0x0000_5555_0002_0000);
+    // Hanya tautkan modul nyata (< 0x5000_0000_0000) ke PEB->Ldr.
+    peb.append_ldr_module(
+        0x1_4000_0000,
+        0x1000,
+        0x20_0000,
+        &windows_runtime::core::unicode::utf8_to_utf16le(r"D:\app.exe"),
+        &windows_runtime::core::unicode::utf8_to_utf16le("app.exe"),
+        false,
+        0x0000_4000,
+    );
+    peb.append_ldr_module(
+        0x2_0000_0000,
+        0,
+        0x4_0000,
+        &windows_runtime::core::unicode::utf8_to_utf16le(r"C:\windows\system32\ntdll.dll"),
+        &windows_runtime::core::unicode::utf8_to_utf16le("ntdll.dll"),
+        true,
+        0x0000_4000,
+    );
+
+    let bases = peb.enum_ldr_module_bases();
+    assert_eq!(bases.as_slice(), &[0x1_4000_0000, 0x2_0000_0000]);
+    for &b in &bases {
+        assert!(b < crate::runtime::guest_va::GUEST_VA_MAX, "leaked host addr: {b:#x}");
+    }
+    // Builtin sentinel host yang belum dipromosikan tidak boleh mengembalikan path maupun info.
+    assert!(loader.get_module_file_name_w(sentinel_unloaded).is_none());
+    assert!(loader.module_info_for_handle(sentinel_unloaded).is_none());
 }

@@ -472,3 +472,48 @@ fn child_thread_bootstrap_populates_stack_range_and_teb_base() {
     }
     let _ = ntsync.close_object(done);
 }
+
+#[test]
+fn ldr_list_unlink_preserves_forward_link_for_lockless_walkers() {
+    use windows_runtime::core::unicode::utf8_to_utf16le;
+    let peb = match ProcessPeb::allocate(0x1_4000_0000, 8) {
+        Ok(p) => p,
+        Err(err) => panic!("expected ProcessPeb: {err:?}"),
+    };
+    peb.append_ldr_module(
+        0x1_4000_0000,
+        0x1000,
+        0x20_0000,
+        &utf8_to_utf16le(r"D:\app.exe"),
+        &utf8_to_utf16le("app.exe"),
+        false,
+        0x0000_4000,
+    );
+    peb.append_ldr_module(
+        0x2_0000_0000,
+        0,
+        0x10_0000,
+        &utf8_to_utf16le(r"C:\windows\system32\ntdll.dll"),
+        &utf8_to_utf16le("ntdll.dll"),
+        true,
+        0x0000_4000,
+    );
+    peb.append_ldr_module(
+        0x2_0010_0000,
+        0,
+        0x10_0000,
+        &utf8_to_utf16le(r"C:\windows\system32\kernel32.dll"),
+        &utf8_to_utf16le("kernel32.dll"),
+        true,
+        0x0000_4000,
+    );
+    assert_eq!(
+        peb.enum_ldr_module_bases().as_slice(),
+        &[0x1_4000_0000, 0x2_0000_0000, 0x2_0010_0000]
+    );
+    assert!(peb.unlink_ldr_module(0x2_0000_0000));
+    assert_eq!(
+        peb.enum_ldr_module_bases().as_slice(),
+        &[0x1_4000_0000, 0x2_0010_0000]
+    );
+}

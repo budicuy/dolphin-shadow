@@ -637,11 +637,82 @@ pub(super) extern "win64" fn k32_rtl_pc_to_file_header(pc: u64, base_out: *mut u
     base
 }
 
-pub(super) extern "win64" fn k32_load_library_ex_a(name: *const u8, _file: u64, _flags: u32) -> u64 {
+const LOAD_LIBRARY_AS_DATAFILE: u32 = 0x0000_0002;
+const LOAD_LIBRARY_AS_IMAGE_RESOURCE: u32 = 0x0000_0020;
+const LOAD_LIBRARY_AS_DATAFILE_EXCLUSIVE: u32 = 0x0000_0040;
+const LOAD_LIBRARY_DATAFILE_MASK: u32 =
+    LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE | LOAD_LIBRARY_AS_DATAFILE_EXCLUSIVE;
+
+fn load_datafile_readonly(name: &str) -> u64 {
+    let resolved = with_active_runtime(|state| {
+        let base = windows_runtime::core::module_table::extract_module_basename(name);
+        state.module_loader.filesystem().resolve_existing_path(name).ok().or_else(|| {
+            let mut sys32 = SmallVec::<[u8; 128]>::new();
+            sys32.extend_from_slice(br"C:\windows\system32\");
+            sys32.extend_from_slice(base.as_bytes());
+            let s = core::str::from_utf8(&sys32).ok()?;
+            state.module_loader.filesystem().resolve_existing_path(s).ok()
+        })
+    })
+    .flatten();
+    let Some(path_nul) = resolved else {
+        set_current_last_error(ERROR_MOD_NOT_FOUND);
+        return 0;
+    };
+    let Ok(fd) = crate::platform::syscall::sys_openat(
+        crate::platform::syscall::FileDescriptor::AT_FDCWD,
+        &path_nul,
+        crate::platform::syscall::O_RDONLY | crate::platform::syscall::O_CLOEXEC,
+        0,
+    ) else {
+        set_current_last_error(ERROR_MOD_NOT_FOUND);
+        return 0;
+    };
+    let size = crate::platform::syscall::sys_fstat_size(fd).unwrap_or(0);
+    let len = usize::try_from(size)
+        .ok()
+        .filter(|&n| n > 0)
+        .and_then(core::num::NonZeroUsize::new);
+    let mapped = len.and_then(|n| {
+        crate::platform::syscall::sys_mmap(
+            None,
+            n,
+            crate::platform::syscall::PROT_READ,
+            crate::platform::syscall::MAP_PRIVATE,
+            Some(fd),
+            0,
+        )
+        .ok()
+    });
+    let _ = crate::platform::syscall::sys_close(fd);
+    let Some(ptr) = mapped else {
+        set_current_last_error(ERROR_MOD_NOT_FOUND);
+        return 0;
+    };
+    // Penanda ABI Windows: handle `LOAD_LIBRARY_AS_DATAFILE` memakai bit 1 (`addr | 2`).
+    u64::try_from(ptr.as_ptr().addr()).unwrap_or(0) | 2
+}
+
+pub(super) extern "win64" fn k32_load_library_ex_a(name: *const u8, _file: u64, flags: u32) -> u64 {
+    if (flags & LOAD_LIBRARY_DATAFILE_MASK) != 0 {
+        let Some(text) = read_ansi_c_str(name) else {
+            return 0;
+        };
+        return load_datafile_readonly(text);
+    }
     win64_load_library_a(name)
 }
 
-pub(super) extern "win64" fn k32_load_library_ex_w(name: *const u16, _file: u64, _flags: u32) -> u64 {
+pub(super) extern "win64" fn k32_load_library_ex_w(name: *const u16, _file: u64, flags: u32) -> u64 {
+    if (flags & LOAD_LIBRARY_DATAFILE_MASK) != 0 {
+        let Some(bytes) = read_wide_c_str(name) else {
+            return 0;
+        };
+        let Ok(text) = core::str::from_utf8(&bytes) else {
+            return 0;
+        };
+        return load_datafile_readonly(text);
+    }
     win64_load_library_w(name)
 }
 

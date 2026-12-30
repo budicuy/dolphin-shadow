@@ -576,15 +576,119 @@ pub(super) extern "win64" fn k32_map_view_of_file_ex(
 }
 
 pub(super) extern "win64" fn k32_search_path_w(
-    _path: *const u16,
-    _file_name: *const u16,
-    _extension: *const u16,
-    _buf_len: u32,
-    _buffer: *mut u16,
-    _file_part: *mut *mut u16,
+    path: *const u16,
+    file_name: *const u16,
+    extension: *const u16,
+    buf_len: u32,
+    buffer: *mut u16,
+    file_part: *mut *mut u16,
 ) -> u32 {
-    set_current_last_error(ERROR_FILE_NOT_FOUND);
-    trace_named_call("kernel32.dll", "SearchPathW", 0);
-    0
+    let Some(name_bytes) = read_wide_string(file_name) else {
+        set_current_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    let Ok(name_raw) = core::str::from_utf8(&name_bytes) else {
+        set_current_last_error(ERROR_FILE_NOT_FOUND);
+        return 0;
+    };
+    let mut target_name = SmallVec::<[u8; 128]>::new();
+    target_name.extend_from_slice(name_raw.as_bytes());
+    if !name_raw.contains('.')
+        && !extension.is_null()
+        && let Some(ext_bytes) = read_wide_string(extension)
+    {
+        target_name.extend_from_slice(&ext_bytes);
+    }
+    let Ok(target_str) = core::str::from_utf8(&target_name) else {
+        set_current_last_error(ERROR_FILE_NOT_FOUND);
+        return 0;
+    };
+
+    let custom_path_opt = if path.is_null() {
+        None
+    } else {
+        read_wide_string(path)
+    };
+    let found_win = with_active_runtime(|state| {
+        let try_dir = |dir: &str| -> Option<SmallVec<[u8; 256]>> {
+            let trimmed = dir.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let mut cand = SmallVec::<[u8; 256]>::new();
+            cand.extend_from_slice(trimmed.as_bytes());
+            if !cand.ends_with(b"\\") && !cand.ends_with(b"/") {
+                cand.push(b'\\');
+            }
+            cand.extend_from_slice(target_str.as_bytes());
+            let cand_s = core::str::from_utf8(&cand).ok()?;
+            let _ = state.module_loader.filesystem().resolve_existing_path(cand_s).ok()?;
+            Some(cand)
+        };
+        if let Some(ref custom_bytes) = custom_path_opt
+            && let Ok(custom_s) = core::str::from_utf8(custom_bytes)
+        {
+            for dir in custom_s.split(';') {
+                if let Some(hit) = try_dir(dir) {
+                    return Some(hit);
+                }
+            }
+            return None;
+        }
+        if let Some(hit) = try_dir(r"C:\windows\system32") {
+            return Some(hit);
+        }
+        if let Some(hit) = try_dir(r"C:\windows") {
+            return Some(hit);
+        }
+        let mut cur_buf = [0u16; 260];
+        let cwd_len = super::ext_env::k32_get_current_dir_w(260, cur_buf.as_mut_ptr());
+        if cwd_len > 0 && usize::try_from(cwd_len).unwrap_or(0) < cur_buf.len() {
+            let mut utf8 = SmallVec::<[u8; 256]>::new();
+            for &w in &cur_buf[..usize::try_from(cwd_len).unwrap_or(0)] {
+                if let Ok(b) = u8::try_from(w) {
+                    utf8.push(b);
+                }
+            }
+            if let Ok(cwd_s) = core::str::from_utf8(&utf8)
+                && let Some(hit) = try_dir(cwd_s)
+            {
+                return Some(hit);
+            }
+        }
+        None
+    })
+    .flatten();
+
+    let Some(win_bytes) = found_win else {
+        set_current_last_error(ERROR_FILE_NOT_FOUND);
+        trace_named_call("kernel32.dll", "SearchPathW", 0);
+        return 0;
+    };
+    let Ok(win_str) = core::str::from_utf8(&win_bytes) else {
+        set_current_last_error(ERROR_FILE_NOT_FOUND);
+        return 0;
+    };
+    let wide = windows_runtime::core::unicode::utf8_to_utf16le(win_str);
+    let required = u32::try_from(wide.len().saturating_add(1)).unwrap_or(u32::MAX);
+    if buffer.is_null() || buf_len < required {
+        trace_named_call("kernel32.dll", "SearchPathW", u64::from(required));
+        return required;
+    }
+    // SAFETY: `buffer` writable minimal `buf_len >= wide.len() + 1` elemen `u16`.
+    unsafe {
+        for (i, &w) in wide.iter().enumerate() {
+            buffer.add(i).write_unaligned(w);
+        }
+        buffer.add(wide.len()).write_unaligned(0);
+        if !file_part.is_null() {
+            let sep_pos = wide.iter().rposition(|&c| c == u16::from(b'\\') || c == u16::from(b'/'));
+            let part_idx = sep_pos.map_or(0, |p| p + 1);
+            file_part.write(buffer.add(part_idx));
+        }
+    }
+    let written = u32::try_from(wide.len()).unwrap_or(0);
+    trace_named_call("kernel32.dll", "SearchPathW", u64::from(written));
+    written
 }
 

@@ -3,6 +3,7 @@
 
 mod bootstrap;
 mod context;
+mod ldr_list;
 mod manager;
 mod process_peb;
 pub mod suspend;
@@ -20,14 +21,16 @@ pub use bootstrap::{
     run_child_bootstrap_and_return, spawn_guest_thread,
 };
 pub use context::ThreadContext;
+pub use ldr_list::{LdrDataTableEntry64, LdrListManager};
 pub use manager::{
     GuestThreadStart, RAW_CLONE_SPAWNER, RawCloneSpawner, STILL_ACTIVE, SpawnedThreadHandle,
     ThreadCallbackProvider, ThreadControlBlock, ThreadExitHook, ThreadJoinFn,
     ThreadLaunchRequest, ThreadManager, ThreadSpawner,
 };
 pub use process_peb::{
-    ActiveProcessPebGuard, ProcessPeb, active_peb_addr, active_peb_image_path_utf16,
-    update_active_current_directory,
+    ActiveProcessPebGuard, ProcessPeb, active_peb_addr, active_peb_append_ldr_module,
+    active_peb_enum_ldr_module_bases, active_peb_image_path_utf16, active_peb_prepend_ldr_module,
+    active_peb_unlink_ldr_module, update_active_current_directory,
 };
 pub use suspend::install_suspend_signal_handler;
 pub use teb_peb::{

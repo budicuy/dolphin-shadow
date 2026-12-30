@@ -193,6 +193,7 @@ fn run_cli() -> Result<i32, String> {
                 block_first_net_req: block_first_net,
                 stub_wintrust,
                 driver_mode,
+                compat_builtin_dos_stub: false,
             };
             let env_ipc = std::env::var("WIN64_IPC_ROOT").ok();
             let env_xdg = std::env::var("XDG_RUNTIME_DIR").ok();

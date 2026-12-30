@@ -7,6 +7,7 @@ pub mod handle_table;
 pub mod module_table;
 pub mod nt_types;
 pub mod path;
+pub mod pe_synth;
 pub mod trace_filter;
 pub mod unicode;
 pub mod unwind;

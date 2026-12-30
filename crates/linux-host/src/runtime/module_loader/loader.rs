@@ -233,7 +233,13 @@ impl ModuleLoader {
     /// # Context
     /// Fungsi `no_std` tanpa alokasi heap.
     pub fn get_module_handle_by_address(&self, address: VirtualAddress) -> Option<ModuleHandle> {
-        self.modules.find_by_address(address).map(|e| e.handle)
+        if let Some(entry) = self.modules.find_by_address(address) {
+            return Some(entry.handle);
+        }
+        self.builtins
+            .find_by_address(address.as_u64())
+            .filter(|b| b.handle.0 < crate::runtime::guest_va::GUEST_VA_MAX)
+            .map(|b| b.handle)
     }
 
     /// add_module_ref - Menambah `ref_count` modul atau menyematkannya permanen (`GET_MODULE_HANDLE_EX_FLAG_PIN`).
@@ -405,8 +411,14 @@ impl ModuleLoader {
     /// # Context
     /// Fungsi `no_std` tanpa alokasi heap.
     pub fn get_module_file_name_w(&self, handle: ModuleHandle) -> Option<&[u16]> {
-        let entry = self.modules.find_by_handle(handle)?;
-        Some(&entry.full_path_utf16)
+        if let Some(entry) = self.modules.find_by_handle(handle) {
+            return Some(&entry.full_path_utf16);
+        }
+        let builtin = self.builtins.find_by_handle(handle)?;
+        if builtin.handle.0 >= crate::runtime::guest_va::GUEST_VA_MAX {
+            return None;
+        }
+        Some(&builtin.full_path_utf16)
     }
 
     /// module_info_for_handle - Mengembalikan `(lpBaseOfDll, SizeOfImage, EntryPoint)` untuk `K32GetModuleInformation`.
@@ -417,11 +429,17 @@ impl ModuleLoader {
     /// # Returns
     /// `Some((base, size_of_image, entry_point))` bila ditemukan, atau `None` jika bukan image PE.
     pub fn module_info_for_handle(&self, handle: ModuleHandle) -> Option<(u64, u32, u64)> {
-        let img = self.images.iter().find(|item| item.handle == handle)?;
-        let base = u64::try_from(img.base.as_ptr().addr()).ok()?;
-        let size = u32::try_from(img.image_size).ok()?;
-        let entry = base.checked_add(u64::from(img.entry_point_rva.as_u32()))?;
-        Some((base, size, entry))
+        if let Some(img) = self.images.iter().find(|item| item.handle == handle) {
+            let base = u64::try_from(img.base.as_ptr().addr()).ok()?;
+            let size = u32::try_from(img.image_size).ok()?;
+            let entry = base.checked_add(u64::from(img.entry_point_rva.as_u32()))?;
+            return Some((base, size, entry));
+        }
+        let builtin = self.builtins.find_by_handle(handle)?;
+        if builtin.handle.0 >= crate::runtime::guest_va::GUEST_VA_MAX {
+            return None;
+        }
+        Some((builtin.handle.0, builtin.image_size.max(0x1000), builtin.entry_point))
     }
 
     #[cfg(test)]
@@ -615,6 +633,71 @@ impl ModuleLoader {
         Err(HostError::SyscallFailed(crate::platform::syscall::Errno::ENOENT))
     }
 
+    /// ensure_builtin_promoted - Mempromosikan builtin non-inti secara malas menjadi citra PE64 guest-VA.
+    pub fn ensure_builtin_promoted(&mut self, canonical_name: &str) -> Option<(ModuleHandle, u32)> {
+        let (old_handle, resolver, priority, existing_size, existing_path) = self
+            .builtins
+            .find(canonical_name)
+            .map(|e| {
+                let mut p = SmallVec::<[u16; 128]>::new();
+                p.extend_from_slice(&e.full_path_utf16);
+                (e.handle, e.resolver, e.priority, e.image_size, p)
+            })?;
+        let is_dwrite_stub = canonical_name.eq_ignore_ascii_case("dwrite.dll")
+            && old_handle == crate::win32::dwrite::dwrite_module_handle();
+        let needs_promote = crate::win32::handles::is_rodata_stub_handle(old_handle) || is_dwrite_stub;
+        if !needs_promote {
+            let base_w = windows_runtime::core::unicode::utf8_to_utf16le(canonical_name);
+            let mut full_w = existing_path;
+            if full_w.is_empty() {
+                let mut win_path = SmallVec::<[u8; 128]>::new();
+                win_path.extend_from_slice(br"C:\windows\system32\");
+                win_path.extend_from_slice(canonical_name.as_bytes());
+                full_w.extend_from_slice(&windows_runtime::core::unicode::utf8_to_utf16le(
+                    core::str::from_utf8(&win_path).unwrap_or(canonical_name),
+                ));
+            }
+            crate::runtime::thread::active_peb_append_ldr_module(
+                old_handle.0,
+                0,
+                existing_size,
+                &full_w,
+                &base_w,
+                true,
+                0x0000_4000,
+            );
+            return Some((old_handle, existing_size));
+        }
+        let (new_handle, image_size, _disk_bytes) =
+            crate::win32::pe_export_image::cached_mapped_builtin_for(canonical_name, resolver)?;
+        let mut win_path = SmallVec::<[u8; 128]>::new();
+        win_path.extend_from_slice(br"C:\windows\system32\");
+        win_path.extend_from_slice(canonical_name.as_bytes());
+        self.builtins.register_with_metadata(
+            canonical_name,
+            new_handle,
+            resolver,
+            priority,
+            image_size,
+            0,
+            &win_path,
+        );
+        let full_w = windows_runtime::core::unicode::utf8_to_utf16le(
+            core::str::from_utf8(&win_path).unwrap_or(canonical_name),
+        );
+        let base_w = windows_runtime::core::unicode::utf8_to_utf16le(canonical_name);
+        crate::runtime::thread::active_peb_append_ldr_module(
+            new_handle.0,
+            0,
+            image_size,
+            &full_w,
+            &base_w,
+            true,
+            0x0000_4000,
+        );
+        Some((new_handle, image_size))
+    }
+
     pub(super) fn load_library_inner(
         &mut self,
         name: &str,
@@ -633,10 +716,18 @@ impl ModuleLoader {
             .find(canonical_name)
             .or_else(|| self.builtins.find(normalized_name))
             .map(|entry| (entry.handle, entry.priority));
-        if let Some((handle, windows_runtime::core::module_table::BuiltinPriority::OverrideDisk)) =
+        if let Some((_handle, windows_runtime::core::module_table::BuiltinPriority::OverrideDisk)) =
             matched_builtin
         {
-            return Ok(handle);
+            if let Some((promoted_h, _)) = self.ensure_builtin_promoted(canonical_name) {
+                return Ok(promoted_h);
+            }
+            if let Some((promoted_h, _)) = self.ensure_builtin_promoted(normalized_name) {
+                return Ok(promoted_h);
+            }
+            if let Some((h, _)) = matched_builtin {
+                return Ok(h);
+            }
         }
         if let Some(existing) = self.modules.find_by_name_mut(canonical_name) {
             existing.ref_count = existing.ref_count.saturating_add(1);
@@ -685,6 +776,7 @@ impl ModuleLoader {
     }
 
     pub(super) fn rollback_failed_module(&mut self, handle: ModuleHandle) {
+        crate::runtime::thread::active_peb_unlink_ldr_module(handle.0);
         crate::platform::crash_handler::remove_module_snapshot(handle.0);
         self.module_section_prots.retain(|(h, _, _, _)| *h != handle);
         self.module_page_prots.retain(|(h, _, _)| *h != handle);
@@ -708,6 +800,9 @@ impl ModuleLoader {
         &mut self,
         handle: ModuleHandle,
     ) -> Option<Option<PendingModuleCallback>> {
+        if (handle.0 & 3) != 0 {
+            return Some(None);
+        }
         if self.builtins.find_by_handle(handle).is_some() {
             return Some(None);
         }
@@ -722,6 +817,7 @@ impl ModuleLoader {
                 entry.ref_count = 0;
                 let was_attached = entry.state == ModuleInitState::Attached;
                 entry.state = ModuleInitState::Detached;
+                crate::runtime::thread::active_peb_unlink_ldr_module(handle.0);
                 was_attached
             }
         };

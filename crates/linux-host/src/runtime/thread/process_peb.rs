@@ -7,6 +7,7 @@ use core::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use windows_runtime::core::nt_types::Handle;
 use windows_runtime::core::unicode::utf8_to_utf16le;
 
+use super::ldr_list::LdrListManager;
 use super::teb_peb::{
     ListEntry64, PEB_FAST_PEB_LOCK_OFFSET, PEB_LDR_DATA_OFFSET, PEB_LOADER_LOCK_OFFSET,
     PEB_NUMBER_OF_PROCESSORS_OFFSET, PEB_OS_BUILD_NUMBER_OFFSET, PEB_OS_MAJOR_VERSION_OFFSET,
@@ -47,6 +48,7 @@ pub struct ProcessPeb {
     image_path_ptr: AtomicPtr<u16>,
     image_path_words: AtomicUsize,
     params_lock: FutexLock<()>,
+    ldr_lock: FutexLock<LdrListManager>,
 }
 
 // SAFETY: `peb_mapping` dan `params_arena` dimiliki `ProcessPeb` sampai di-drop setelah seluruh thread berhenti.
@@ -207,7 +209,60 @@ impl ProcessPeb {
             image_path_ptr: AtomicPtr::new(core::ptr::null_mut()),
             image_path_words: AtomicUsize::new(0),
             params_lock: FutexLock::new(()),
+            ldr_lock: FutexLock::new(LdrListManager::new(ldr_addr)),
         })
+    }
+
+    /// append_ldr_module - Menambahkan entri modul ke ekor `PEB->Ldr` secara thread-safe.
+    pub fn append_ldr_module(
+        &self,
+        base: u64,
+        entry_point: u64,
+        size_of_image: u32,
+        full_path_utf16: &[u16],
+        base_name_utf16: &[u16],
+        include_in_init_order: bool,
+        flags: u32,
+    ) -> Option<u64> {
+        self.ldr_lock.lock().append_module(
+            base,
+            entry_point,
+            size_of_image,
+            full_path_utf16,
+            base_name_utf16,
+            include_in_init_order,
+            flags,
+        )
+    }
+
+    /// prepend_ldr_module - Menyisipkan modul (executable utama) ke kepala `InLoadOrder`/`InMemoryOrder`.
+    pub fn prepend_ldr_module(
+        &self,
+        base: u64,
+        entry_point: u64,
+        size_of_image: u32,
+        full_path_utf16: &[u16],
+        base_name_utf16: &[u16],
+        flags: u32,
+    ) -> Option<u64> {
+        self.ldr_lock.lock().prepend_module(
+            base,
+            entry_point,
+            size_of_image,
+            full_path_utf16,
+            base_name_utf16,
+            flags,
+        )
+    }
+
+    /// enum_ldr_module_bases - Mengembalikan daftar `DllBase` di `PEB->Ldr->InLoadOrderModuleList`.
+    pub fn enum_ldr_module_bases(&self) -> smallvec::SmallVec<[u64; 64]> {
+        self.ldr_lock.lock().collect_in_load_order_bases()
+    }
+
+    /// unlink_ldr_module - Melepas modul dari ketiga list `PEB->Ldr` secara thread-safe.
+    pub fn unlink_ldr_module(&self, base: u64) -> bool {
+        self.ldr_lock.lock().unlink_module(base)
     }
 
     /// peb_addr - Mengembalikan alamat virtual 64-bit halaman `PEB`.
@@ -452,6 +507,79 @@ pub fn active_peb_image_path_utf16() -> Option<&'static [u16]> {
     Some(unsafe { core::slice::from_raw_parts(ptr.cast_const(), words) })
 }
 
+/// active_peb_append_ldr_module - Menambahkan modul ke `PEB->Ldr` aktif jika terpasang.
+pub fn active_peb_append_ldr_module(
+    base: u64,
+    entry_point: u64,
+    size_of_image: u32,
+    full_path_utf16: &[u16],
+    base_name_utf16: &[u16],
+    include_in_init_order: bool,
+    flags: u32,
+) {
+    let ptr = ACTIVE_PEB_PTR.load(Ordering::Acquire);
+    if !ptr.is_null() {
+        // SAFETY: `ACTIVE_PEB_PTR` dijaga `ActiveProcessPebGuard`.
+        unsafe {
+            let _ = (*ptr).append_ldr_module(
+                base,
+                entry_point,
+                size_of_image,
+                full_path_utf16,
+                base_name_utf16,
+                include_in_init_order,
+                flags,
+            );
+        }
+    }
+}
+
+/// active_peb_prepend_ldr_module - Menyisipkan executable utama ke kepala `PEB->Ldr` aktif.
+pub fn active_peb_prepend_ldr_module(
+    base: u64,
+    entry_point: u64,
+    size_of_image: u32,
+    full_path_utf16: &[u16],
+    base_name_utf16: &[u16],
+    flags: u32,
+) {
+    let ptr = ACTIVE_PEB_PTR.load(Ordering::Acquire);
+    if !ptr.is_null() {
+        // SAFETY: `ACTIVE_PEB_PTR` dijaga `ActiveProcessPebGuard`.
+        unsafe {
+            let _ = (*ptr).prepend_ldr_module(
+                base,
+                entry_point,
+                size_of_image,
+                full_path_utf16,
+                base_name_utf16,
+                flags,
+            );
+        }
+    }
+}
+
+/// active_peb_enum_ldr_module_bases - Mengembalikan `DllBase` dari `PEB->Ldr` aktif jika terpasang.
+pub fn active_peb_enum_ldr_module_bases() -> Option<smallvec::SmallVec<[u64; 64]>> {
+    let ptr = ACTIVE_PEB_PTR.load(Ordering::Acquire);
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: `ACTIVE_PEB_PTR` dijaga `ActiveProcessPebGuard`.
+    Some(unsafe { (*ptr).enum_ldr_module_bases() })
+}
+
+/// active_peb_unlink_ldr_module - Melepas modul dari `PEB->Ldr` aktif jika terpasang.
+pub fn active_peb_unlink_ldr_module(base: u64) {
+    let ptr = ACTIVE_PEB_PTR.load(Ordering::Acquire);
+    if !ptr.is_null() {
+        // SAFETY: `ACTIVE_PEB_PTR` dijaga `ActiveProcessPebGuard`.
+        unsafe {
+            let _ = (*ptr).unlink_ldr_module(base);
+        }
+    }
+}
+
 /// ActiveProcessPebGuard - Guard RAII yang menjaga `ACTIVE_PEB_*` terpasang selama proses berjalan.
 pub struct ActiveProcessPebGuard<'a> {
     peb: &'a ProcessPeb,
@@ -518,6 +646,7 @@ unsafe fn append_utf16_into_arena(
     let copy_words = wide.len().min(avail_words.saturating_sub(1));
     // SAFETY: `aligned + (copy_words + 1) * 2 <= limit <= PARAMS_ARENA_SIZE`.
     let dst = unsafe { arena_raw.add(aligned).cast::<u16>() };
+    // SAFETY: `dst` valid writable untuk `copy_words + 1` kata UTF-16LE.
     let ustr = unsafe { write_utf16_into_fixed_slot(dst, copy_words.saturating_add(1), text) };
     *cursor = aligned.saturating_add((copy_words.saturating_add(1)).saturating_mul(2));
     ustr

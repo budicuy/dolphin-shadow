@@ -17,7 +17,7 @@ use windows_runtime::core::unicode::utf8_to_utf16le;
 use windows_runtime::symbols::SymbolRegistry;
 
 use crate::HostError;
-use crate::platform::syscall::{MAP_ANONYMOUS, MAP_PRIVATE, PROT_READ, PROT_WRITE, sys_mmap, sys_munmap};
+use crate::platform::syscall::{PROT_READ, PROT_WRITE, sys_munmap};
 use crate::platform::trap_thunk::{MissingSymbolDescriptor, TrapTable};
 use crate::runtime::thread::ThreadContext;
 use super::tls::{PendingModuleCallback, setup_static_tls};
@@ -151,15 +151,12 @@ impl ModuleLoader {
         let image_size = usize::try_from(executable.size_of_image())
             .map_err(|_| HostError::IoError("image size overflow"))?;
         let mapped_len = align_up_page(image_size).ok_or(HostError::IoError("invalid image size"))?;
-        let base = sys_mmap(
-            Some(executable.image_base()),
+        let base = crate::runtime::guest_va::mmap_in_guest_arena(
+            Some(executable.image_base().as_u64()),
             mapped_len,
             PROT_READ | PROT_WRITE,
-            MAP_PRIVATE | MAP_ANONYMOUS,
-            None,
-            0,
-        )
-        .map_err(HostError::SyscallFailed)?;
+            true,
+        )?;
 
         let actual_base = match copy_and_relocate(&executable, base, mapped_len) {
             Ok(va) => va,
@@ -212,10 +209,35 @@ impl ModuleLoader {
 
         // Daftarkan modul & image ekspor SEBELUM rekursi dependensi agar siklus impor A <-> B
         // tetap dapat meresolusi ekspor A melalui `get_proc_address_inner`.
+        let full_w = utf8_to_utf16le(win_path_str);
+        let base_w = utf8_to_utf16le(canonical_key);
+        let entry_va = actual_base
+            .as_u64()
+            .saturating_add(u64::from(executable.entry_point_rva().as_u32()));
+        if is_dll {
+            crate::runtime::thread::active_peb_append_ldr_module(
+                handle.0,
+                entry_va,
+                executable.size_of_image(),
+                &full_w,
+                &base_w,
+                true,
+                0x0000_4000,
+            );
+        } else {
+            crate::runtime::thread::active_peb_prepend_ldr_module(
+                handle.0,
+                entry_va,
+                executable.size_of_image(),
+                &full_w,
+                &base_w,
+                0x0000_4000,
+            );
+        }
         self.modules.insert(ModuleEntry {
             handle,
             canonical_name: normalize_ascii_lower(canonical_key),
-            full_path_utf16: utf8_to_utf16le(win_path_str),
+            full_path_utf16: full_w,
             image_size: executable.size_of_image(),
             ref_count: 1,
             tls_slot_index,
@@ -254,10 +276,18 @@ impl ModuleLoader {
         let mut resolved_libs = SmallVec::<[Option<ModuleHandle>; 8]>::new();
         for lib in &imports.libraries {
             let canonical_dll = SymbolRegistry::canonicalize_library_name(lib.canonical_str());
-            if let Some(builtin) = self.builtins.find(canonical_dll)
-                && builtin.priority == windows_runtime::core::module_table::BuiltinPriority::OverrideDisk
-            {
-                resolved_libs.push(Some(builtin.handle));
+            let override_handle = self
+                .builtins
+                .find(canonical_dll)
+                .filter(|b| {
+                    b.priority == windows_runtime::core::module_table::BuiltinPriority::OverrideDisk
+                })
+                .map(|b| b.handle);
+            if let Some(orig_h) = override_handle {
+                let h = self
+                    .ensure_builtin_promoted(canonical_dll)
+                    .map_or(orig_h, |(promoted, _)| promoted);
+                resolved_libs.push(Some(h));
             } else if let Ok(dep_handle) =
                 self.load_library_inner(lib.canonical_str(), thread_context, pending)
             {
@@ -400,6 +430,11 @@ impl ModuleLoader {
             return None;
         }
         if self.builtins.find_by_handle(handle).is_some() {
+            if let Some(in_image) =
+                crate::win32::pe_export_image::resolve_in_image_export(handle, lookup)
+            {
+                return Some(in_image);
+            }
             return self.builtins.resolve_symbol(handle, lookup);
         }
         let image = self.images.iter().find(|img| img.handle == handle)?;

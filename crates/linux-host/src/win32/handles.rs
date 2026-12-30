@@ -133,9 +133,13 @@ pub const BUILTIN_WTSAPI32_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_
 pub const BUILTIN_SECURITY_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_003F);
 /// Slot `0x40`: `pdh.dll`.
 pub const BUILTIN_PDH_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0040);
+/// Slot `0x41`: `kernelbase.dll`.
+pub const BUILTIN_KERNELBASE_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0041);
+/// Slot `0x42`: `ucrtbase.dll`.
+pub const BUILTIN_UCRTBASE_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0042);
 
-/// Seluruh 64 slot `BUILTIN_*_HANDLE` sintetis (`0x01..=0x40`) untuk verifikasi keunikan.
-pub const ALL_BUILTIN_HANDLES: [(&str, ModuleHandle); 64] = [
+/// Seluruh 66 slot `BUILTIN_*_HANDLE` sintetis (`0x01..=0x42`) untuk verifikasi keunikan.
+pub const ALL_BUILTIN_HANDLES: [(&str, ModuleHandle); 66] = [
     ("kernel32.dll", BUILTIN_KERNEL32_HANDLE),
     ("msvcrt.dll", BUILTIN_MSVCRT_HANDLE),
     ("advapi32.dll", BUILTIN_ADVAPI32_HANDLE),
@@ -200,6 +204,8 @@ pub const ALL_BUILTIN_HANDLES: [(&str, ModuleHandle); 64] = [
     ("wtsapi32.dll", BUILTIN_WTSAPI32_HANDLE),
     ("security.dll", BUILTIN_SECURITY_HANDLE),
     ("pdh.dll", BUILTIN_PDH_HANDLE),
+    ("kernelbase.dll", BUILTIN_KERNELBASE_HANDLE),
+    ("ucrtbase.dll", BUILTIN_UCRTBASE_HANDLE),
 ];
 
 #[repr(C, align(4096))]
@@ -234,7 +240,7 @@ const fn build_minimal_pe64_stub() -> AlignedPeStub {
 }
 
 const BUILTIN_SLOT_BASE: u64 = 0xFFFF_0000_0000_0001;
-const BUILTIN_SLOT_COUNT: usize = 64;
+const BUILTIN_SLOT_COUNT: usize = 66;
 
 const fn build_all_pe64_stubs() -> [AlignedPeStub; BUILTIN_SLOT_COUNT] {
     [build_minimal_pe64_stub(); BUILTIN_SLOT_COUNT]
@@ -263,6 +269,16 @@ pub fn pe64_module_handle_for(slot: ModuleHandle) -> ModuleHandle {
     ModuleHandle(u64::try_from(addr).unwrap_or(slot.0))
 }
 
+/// is_rodata_stub_handle - Mengecek apakah `handle` menunjuk array statis `.rodata` `BUILTIN_PE_STUBS`.
+pub fn is_rodata_stub_handle(handle: ModuleHandle) -> bool {
+    let start = core::ptr::addr_of!(BUILTIN_PE_STUBS).addr();
+    let end = start.saturating_add(core::mem::size_of_val(&BUILTIN_PE_STUBS));
+    let Ok(addr) = usize::try_from(handle.0) else {
+        return false;
+    };
+    addr >= start && addr < end
+}
+
 /// kernel32_module_handle - Mengembalikan `HMODULE` `kernel32.dll` ber-header PE64 minimal valid.
 pub fn kernel32_module_handle() -> ModuleHandle {
     pe64_module_handle_for(BUILTIN_KERNEL32_HANDLE)
@@ -279,12 +295,12 @@ mod tests {
 
     #[test]
     fn builtin_handles_are_unique_contiguous_and_nonzero() {
-        assert_eq!(ALL_BUILTIN_HANDLES.len(), 64);
-        let mut seen = [0u64; 64];
+        assert_eq!(ALL_BUILTIN_HANDLES.len(), 66);
+        let mut seen = [0u64; 66];
         for (idx, &(name, handle)) in ALL_BUILTIN_HANDLES.iter().enumerate() {
             let raw = handle.0;
             assert!(
-                (0xFFFF_0000_0000_0001..=0xFFFF_0000_0000_0040).contains(&raw),
+                (0xFFFF_0000_0000_0001..=0xFFFF_0000_0000_0042).contains(&raw),
                 "out of range handle for {name}: {raw:#x}"
             );
             for prev in &seen[..idx] {
@@ -294,11 +310,13 @@ mod tests {
         }
         assert_eq!(BUILTIN_DWRITE_HANDLE.0, 0xFFFF_0000_0000_0032);
         assert_eq!(BUILTIN_PDH_HANDLE.0, 0xFFFF_0000_0000_0040);
+        assert_eq!(BUILTIN_KERNELBASE_HANDLE.0, 0xFFFF_0000_0000_0041);
+        assert_eq!(BUILTIN_UCRTBASE_HANDLE.0, 0xFFFF_0000_0000_0042);
     }
 
     #[test]
     fn all_builtin_module_handles_point_to_distinct_minimal_pe64_headers() {
-        let mut seen = [0u64; 64];
+        let mut seen = [0u64; 66];
         for (idx, &(name, slot)) in ALL_BUILTIN_HANDLES.iter().enumerate() {
             let mapped = pe64_module_handle_for(slot);
             assert_ne!(mapped.0, slot.0, "slot {name} must map to PE64 stub");

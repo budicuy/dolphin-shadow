@@ -296,12 +296,29 @@ pub struct BuiltinModuleEntry {
     pub resolver: BuiltinSymbolResolver,
     /// Kebijakan prioritas terhadap DLL di disk.
     pub priority: BuiltinPriority,
+    /// Ukuran citra memori modul builtin dalam byte (`SizeOfImage`).
+    pub image_size: u32,
+    /// Alamat VA entry point modul builtin (`0` bila tidak ada).
+    pub entry_point: u64,
+    /// Path Windows kanonis UTF-16LE (mis. `C:\windows\system32\ntdll.dll`).
+    pub full_path_utf16: SmallVec<[u16; 128]>,
 }
 
 /// BuiltinModuleRegistry - Hook registrasi modul virtual/builtin sebelum pencarian `.dll` di disk.
 #[derive(Clone, Debug, Default)]
 pub struct BuiltinModuleRegistry {
     entries: SmallVec<[BuiltinModuleEntry; 8]>,
+}
+
+fn default_builtin_path_utf16(canonical_name: &[u8]) -> SmallVec<[u16; 128]> {
+    let mut path = SmallVec::<[u16; 128]>::new();
+    for &b in br"C:\windows\system32\" {
+        path.push(u16::from(b));
+    }
+    for &b in canonical_name {
+        path.push(u16::from(b));
+    }
+    path
 }
 
 impl BuiltinModuleRegistry {
@@ -349,6 +366,7 @@ impl BuiltinModuleRegistry {
         priority: BuiltinPriority,
     ) {
         let canonical_name = normalize_ascii_lower(name);
+        let full_path_utf16 = default_builtin_path_utf16(&canonical_name);
         if let Some(existing) = self
             .entries
             .iter_mut()
@@ -357,6 +375,12 @@ impl BuiltinModuleRegistry {
             existing.handle = handle;
             existing.resolver = resolver;
             existing.priority = priority;
+            if existing.image_size == 0 {
+                existing.image_size = 0x1000;
+            }
+            if existing.full_path_utf16.is_empty() {
+                existing.full_path_utf16 = full_path_utf16;
+            }
             return;
         }
         self.entries.push(BuiltinModuleEntry {
@@ -364,7 +388,62 @@ impl BuiltinModuleRegistry {
             handle,
             resolver,
             priority,
+            image_size: 0x1000,
+            entry_point: 0,
+            full_path_utf16,
         });
+    }
+
+    /// register_with_metadata - Mendaftarkan modul builtin beserta ukuran citra, entry point, dan path Windows.
+    pub fn register_with_metadata(
+        &mut self,
+        name: &str,
+        handle: ModuleHandle,
+        resolver: BuiltinSymbolResolver,
+        priority: BuiltinPriority,
+        image_size: u32,
+        entry_point: u64,
+        win_path_ascii: &[u8],
+    ) {
+        let canonical_name = normalize_ascii_lower(name);
+        let mut full_path_utf16 = SmallVec::<[u16; 128]>::new();
+        for &b in win_path_ascii {
+            full_path_utf16.push(u16::from(b));
+        }
+        if full_path_utf16.is_empty() {
+            full_path_utf16 = default_builtin_path_utf16(&canonical_name);
+        }
+        if let Some(existing) = self
+            .entries
+            .iter_mut()
+            .find(|entry| entry.canonical_name.as_slice() == canonical_name.as_slice())
+        {
+            existing.handle = handle;
+            existing.resolver = resolver;
+            existing.priority = priority;
+            existing.image_size = image_size.max(0x1000);
+            existing.entry_point = entry_point;
+            existing.full_path_utf16 = full_path_utf16;
+            return;
+        }
+        self.entries.push(BuiltinModuleEntry {
+            canonical_name,
+            handle,
+            resolver,
+            priority,
+            image_size: image_size.max(0x1000),
+            entry_point,
+            full_path_utf16,
+        });
+    }
+
+    /// find_by_address - Mencari modul builtin yang rentang `[handle, handle + image_size)`-nya mencakup `address`.
+    pub fn find_by_address(&self, address: u64) -> Option<&BuiltinModuleEntry> {
+        self.entries.iter().find(|entry| {
+            let start = entry.handle.0;
+            let size = u64::from(entry.image_size.max(0x1000));
+            start != 0 && address >= start && address < start.saturating_add(size)
+        })
     }
 
     /// entries - Mengembalikan seluruh entri modul builtin terdaftar.

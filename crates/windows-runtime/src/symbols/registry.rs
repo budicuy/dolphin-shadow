@@ -612,7 +612,11 @@ impl SymbolRegistry {
     /// # Context
     /// Fungsi `no_std` murni tanpa alokasi heap.
     pub fn resolve(&self, lowercase_library: &str, symbol_name: &str) -> Option<SymbolId> {
-        let canonical = Self::canonicalize_library_name(lowercase_library);
+        let canonical = match Self::canonicalize_library_name(lowercase_library) {
+            "kernelbase.dll" => "kernel32.dll",
+            "ucrtbase.dll" => "msvcrt.dll",
+            other => other,
+        };
         for entry in self.entries {
             if entry.library == canonical && entry.name == symbol_name {
                 return Some(entry.id);
