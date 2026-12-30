@@ -435,7 +435,8 @@ pub fn load_and_run_executable_with_options(
                 current_rsp.saturating_add(0xFFF) & !0xFFF,
             )
         };
-    let process_peb = crate::runtime::thread::ProcessPeb::allocate(0, 8)?;
+    let cpus = crate::platform::hw_info::logical_cpu_count();
+    let process_peb = crate::runtime::thread::ProcessPeb::allocate(0, cpus)?;
     let _active_peb_guard = crate::runtime::thread::ActiveProcessPebGuard::install(&process_peb);
     let init_cwd = if let Some(pos) = main_display_str.rfind(['\\', '/'])
         && let Some(dir) = main_display_str.get(..=pos)
@@ -688,8 +689,9 @@ pub fn map_kuser_shared_data() -> Result<(), HostError> {
             for feat in [6usize, 10, 12, 13, 14, 23] {
                 base.add(0x274 + feat).write(1);
             }
+            let cpus = crate::platform::hw_info::logical_cpu_count();
             base.add(0x300).cast::<u64>().write_unaligned(1_000_000_000); // QpcFrequency
-            base.add(0x3C0).cast::<u32>().write_unaligned(8); // ActiveProcessorCount
+            base.add(0x3C0).cast::<u32>().write_unaligned(cpus); // ActiveProcessorCount
         }
     }
     crate::win32::kernel32::mark_kuser_shared_data_mapped();

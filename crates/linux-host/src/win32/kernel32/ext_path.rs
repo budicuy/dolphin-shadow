@@ -63,13 +63,14 @@ pub(super) extern "win64" fn k32_output_debug_string_w(msg: *const u16) {
 }
 
 pub(super) extern "win64" fn k32_get_process_affinity_mask(_proc: u64, proc_mask: *mut u64, sys_mask: *mut u64) -> i32 {
+    let mask = crate::platform::hw_info::active_processor_mask();
     if !proc_mask.is_null() {
         // SAFETY: writable 8 byte.
-        unsafe { proc_mask.write(0x00FF) };
+        unsafe { proc_mask.write(mask) };
     }
     if !sys_mask.is_null() {
         // SAFETY: writable 8 byte.
-        unsafe { sys_mask.write(0x00FF) };
+        unsafe { sys_mask.write(mask) };
     }
     1
 }

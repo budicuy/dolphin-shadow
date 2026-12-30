@@ -193,17 +193,20 @@ pub(super) extern "win64" fn k32_global_memory_status_ex(out: *mut MemoryStatusE
     if out.is_null() {
         return 0;
     }
-    let total = 16u64 * 1024 * 1024 * 1024;
-    let avail = 12u64 * 1024 * 1024 * 1024;
+    let mem = crate::platform::hw_info::query_memory_info();
+    let load = windows_runtime::core::hw_topology::compute_memory_load_percent(
+        mem.total_ram_bytes,
+        mem.avail_ram_bytes,
+    );
     // SAFETY: `out` writable 64 byte.
     unsafe {
         out.write(MemoryStatusExLayout {
             dw_length: 64,
-            dw_memory_load: 25,
-            ull_total_phys: total,
-            ull_avail_phys: avail,
-            ull_total_page_file: total * 2,
-            ull_avail_page_file: avail * 2,
+            dw_memory_load: load,
+            ull_total_phys: mem.total_ram_bytes,
+            ull_avail_phys: mem.avail_ram_bytes,
+            ull_total_page_file: mem.total_ram_bytes.saturating_add(mem.total_swap_bytes),
+            ull_avail_page_file: mem.avail_ram_bytes.saturating_add(mem.free_swap_bytes),
             ull_total_virtual: 128u64 * 1024 * 1024 * 1024 * 1024,
             ull_avail_virtual: 120u64 * 1024 * 1024 * 1024 * 1024,
             ull_avail_extended_virtual: 0,

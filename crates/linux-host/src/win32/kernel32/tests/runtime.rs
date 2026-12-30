@@ -6,11 +6,13 @@ use super::*;
     #[test]
 
 
-    fn win64_api_system_info_reports_eight_cores_and_kuser_shared_data_updates() {
+    fn win64_api_system_info_reports_host_cores_and_kuser_shared_data_updates() {
+        let expected_cpus = crate::platform::hw_info::logical_cpu_count();
+        let expected_mask = crate::platform::hw_info::active_processor_mask();
         let mut info = SystemInfoLayout::default();
         win64_get_system_info(core::ptr::from_mut(&mut info));
-        assert_eq!(info.number_of_processors, 8);
-        assert_eq!(info.active_processor_mask, 0xFF);
+        assert_eq!(info.number_of_processors, expected_cpus);
+        assert_eq!(info.active_processor_mask, expected_mask);
 
         // Pemetaan KUSER_SHARED_DATA di 0x7FFE_0000 dan refresh clock live.
         assert!(crate::runtime::image_loader::map_kuser_shared_data().is_ok());
@@ -20,7 +22,10 @@ use super::*;
         unsafe {
             assert_eq!(base.add(0x260).cast::<u32>().read_unaligned(), 19045);
             assert_eq!(base.add(0x26C).cast::<u32>().read_unaligned(), 10);
-            assert_eq!(base.add(0x3C0).cast::<u32>().read_unaligned(), 8);
+            assert_eq!(
+                base.add(0x3C0).cast::<u32>().read_unaligned(),
+                expected_cpus
+            );
             let mult = u128::from(base.add(0x004).cast::<u32>().read_unaligned());
             let tick_quad = u128::from(base.add(0x320).cast::<u64>().read_volatile());
             assert!(tick_quad > 0, "expected live monotonic TickCountQuad > 0");

@@ -360,6 +360,8 @@ use super::*;
         // SAFETY: Memanggil handler `extern "win64"` yang baru diresolusi.
         unsafe {
             // 1. GetLogicalProcessorInformationEx (RelationGroup=4, RelationProcessorCore=0, RelationAll=0xFFFF)
+            let expected_cpus = crate::platform::hw_info::logical_cpu_count();
+            let expected_mask = crate::platform::hw_info::active_processor_mask();
             let get_lpi_ex: extern "win64" fn(u32, *mut u8, *mut u32) -> i32 =
                 core::mem::transmute(resolve_k32("GetLogicalProcessorInformationEx"));
             let mut len = 0u32;
@@ -369,18 +371,21 @@ use super::*;
             assert_eq!(get_lpi_ex(4, grp_buf.as_mut_ptr(), &mut len), 1);
             assert_eq!(u32::from_le_bytes([grp_buf[0], grp_buf[1], grp_buf[2], grp_buf[3]]), 4);
             assert_eq!(u32::from_le_bytes([grp_buf[4], grp_buf[5], grp_buf[6], grp_buf[7]]), 80);
-            assert_eq!(grp_buf[33], 8); // ActiveProcessorCount == 8
-            assert_eq!(u64::from_le_bytes([grp_buf[72], grp_buf[73], grp_buf[74], grp_buf[75], grp_buf[76], grp_buf[77], grp_buf[78], grp_buf[79]]), 0xFF);
+            assert_eq!(grp_buf[33], u8::try_from(expected_cpus).unwrap_or(64));
+            assert_eq!(
+                u64::from_le_bytes([grp_buf[72], grp_buf[73], grp_buf[74], grp_buf[75], grp_buf[76], grp_buf[77], grp_buf[78], grp_buf[79]]),
+                expected_mask
+            );
 
             let mut core_len = 0u32;
             assert_eq!(get_lpi_ex(0, core::ptr::null_mut(), &mut core_len), 0);
-            assert_eq!(core_len, 8 * 48);
-            let mut core_buf = [0u8; 8 * 48];
+            assert_eq!(core_len, expected_cpus * 48);
+            let mut core_buf = [0u8; 64 * 48];
             assert_eq!(get_lpi_ex(0, core_buf.as_mut_ptr(), &mut core_len), 1);
 
             let mut all_len = 0u32;
             assert_eq!(get_lpi_ex(0xFFFF, core::ptr::null_mut(), &mut all_len), 0);
-            assert!(all_len >= 8 * 48 + 48 + 48 + 80);
+            assert!(all_len >= expected_cpus * 48 + 48 + 48 + 80);
 
             // 2. FileTimeToSystemTime + GetSystemTime live UTC + GetDynamicTimeZoneInformation
             let ft_to_st: extern "win64" fn(*const [u32; 2], *mut [u16; 8]) -> i32 =

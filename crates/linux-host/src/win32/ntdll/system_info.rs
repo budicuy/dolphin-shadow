@@ -92,7 +92,7 @@ fn get_or_build_rsmb_table() -> Vec<u8> {
         chassis_vendor: chassis_vendor.as_deref().unwrap_or(defaults.chassis_vendor),
         chassis_serial: defaults.chassis_serial,
         cpu_version: defaults.cpu_version,
-        core_count: defaults.core_count,
+        core_count: u8::try_from(crate::platform::hw_info::logical_cpu_count()).unwrap_or(64),
     };
     let built = build_smbios_rsmb_table(&input);
     let mut guard = CACHED_RSMB_TABLE.lock();
@@ -211,18 +211,22 @@ pub(crate) extern "win64" fn ntdll_nt_query_system_information_impl(
             if info_buf.is_null() || info_len < 64 {
                 STATUS_INFO_LENGTH_MISMATCH
             } else {
+                let cpus = crate::platform::hw_info::logical_cpu_count();
+                let mask = crate::platform::hw_info::active_processor_mask();
+                let mem = crate::platform::hw_info::query_memory_info();
+                let pages = u32::try_from(mem.total_ram_bytes / 4096).unwrap_or(u32::MAX);
                 // SAFETY: `info_buf` writable minimal 64 byte.
                 unsafe {
                     core::ptr::write_bytes(info_buf, 0, 64);
                     info_buf.add(4).cast::<u32>().write_unaligned(4096); // PageSize
-                    info_buf.add(8).cast::<u32>().write_unaligned(4 * 1024 * 1024); // NumberOfPhysicalPages (16 GiB)
+                    info_buf.add(8).cast::<u32>().write_unaligned(pages); // NumberOfPhysicalPages
                     info_buf.add(12).cast::<u32>().write_unaligned(1); // LowestPhysicalPageNumber
-                    info_buf.add(16).cast::<u32>().write_unaligned(4 * 1024 * 1024); // HighestPhysicalPageNumber
+                    info_buf.add(16).cast::<u32>().write_unaligned(pages); // HighestPhysicalPageNumber
                     info_buf.add(20).cast::<u32>().write_unaligned(65536); // AllocationGranularity
                     info_buf.add(24).cast::<u64>().write_unaligned(0x1_0000); // MinimumUserModeAddress
                     info_buf.add(32).cast::<u64>().write_unaligned(0x0000_7FFF_FFFF_0000); // MaximumUserModeAddress
-                    info_buf.add(40).cast::<u64>().write_unaligned(0xFF); // ActiveProcessorsAffinityMask
-                    info_buf.add(48).write(8); // NumberOfProcessors
+                    info_buf.add(40).cast::<u64>().write_unaligned(mask); // ActiveProcessorsAffinityMask
+                    info_buf.add(48).write(u8::try_from(cpus).unwrap_or(64)); // NumberOfProcessors
                 }
                 STATUS_SUCCESS
             }
@@ -234,13 +238,14 @@ pub(crate) extern "win64" fn ntdll_nt_query_system_information_impl(
             if info_buf.is_null() || info_len < 12 {
                 STATUS_INFO_LENGTH_MISMATCH
             } else {
+                let cpus = u16::try_from(crate::platform::hw_info::logical_cpu_count()).unwrap_or(64);
                 // SAFETY: `info_buf` writable minimal 12 byte.
                 unsafe {
                     core::ptr::write_bytes(info_buf, 0, 12);
                     info_buf.cast::<u16>().write_unaligned(9); // PROCESSOR_ARCHITECTURE_AMD64
                     info_buf.add(2).cast::<u16>().write_unaligned(6); // Family
                     info_buf.add(4).cast::<u16>().write_unaligned(0x8E0A); // Revision
-                    info_buf.add(6).cast::<u16>().write_unaligned(8); // MaxProcessors
+                    info_buf.add(6).cast::<u16>().write_unaligned(cpus); // MaxProcessors
                 }
                 STATUS_SUCCESS
             }

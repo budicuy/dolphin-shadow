@@ -138,11 +138,12 @@ impl ThreadContext {
         // berada di dalam rentang `0x000..0xC00 <= PEB_PAGE_SIZE` yang telah dijaga const assert.
         unsafe {
             let peb_raw = peb_mapping.as_ptr();
-            // Field OS versi Windows 10 x64 (10.0.19045, platform VER_PLATFORM_WIN32_NT=2, 8 CPU).
+            let cpus = crate::platform::hw_info::logical_cpu_count();
+            // Field OS versi Windows 10 x64 (10.0.19045, platform VER_PLATFORM_WIN32_NT=2, CPU host nyata).
             peb_raw
                 .add(PEB_NUMBER_OF_PROCESSORS_OFFSET)
                 .cast::<u32>()
-                .write_unaligned(8);
+                .write_unaligned(cpus);
             peb_raw
                 .add(PEB_OS_MAJOR_VERSION_OFFSET)
                 .cast::<u32>()

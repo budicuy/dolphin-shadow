@@ -9,8 +9,6 @@ use portable_executable::VirtualAddress;
 use crate::define_traced_stub;
 use crate::runtime::traced_stub::StubReturnKind;
 
-pub(super) const LOGICAL_CPU_COUNT: usize = 8;
-
 /// GroupAffinityLayout - Layout ABI `GROUP_AFFINITY` Windows x64 (16 byte fixed-width).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -149,10 +147,12 @@ pub(super) extern "win64" fn k32_get_logical_processor_information_ex(
         super::set_current_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
+    let logical_cpus = crate::platform::hw_info::logical_cpu_count();
+    let active_mask = crate::platform::hw_info::active_processor_mask();
     let core_sz = u32::try_from(core::mem::size_of::<ProcessorRelationshipEntry>()).unwrap_or(48);
     let numa_sz = u32::try_from(core::mem::size_of::<NumaNodeRelationshipEntry>()).unwrap_or(48);
     let grp_sz = u32::try_from(core::mem::size_of::<GroupRelationshipEntry>()).unwrap_or(80);
-    let cores_total = core_sz.saturating_mul(u32::try_from(LOGICAL_CPU_COUNT).unwrap_or(8));
+    let cores_total = core_sz.saturating_mul(logical_cpus);
 
     let needed = match relationship {
         0 => cores_total,
@@ -188,7 +188,7 @@ pub(super) extern "win64" fn k32_get_logical_processor_information_ex(
     let include_group = relationship == 4 || relationship == 0xFFFF;
 
     if include_cores {
-        for idx in 0..LOGICAL_CPU_COUNT {
+        for idx in 0..usize::try_from(logical_cpus).unwrap_or(1) {
             let entry = ProcessorRelationshipEntry {
                 relationship: 0,
                 size: core_sz,
@@ -220,7 +220,7 @@ pub(super) extern "win64" fn k32_get_logical_processor_information_ex(
             reserved: [0; 18],
             group_count: 0,
             group_mask: GroupAffinityLayout {
-                mask: 0xFF,
+                mask: active_mask,
                 group: 0,
                 reserved: [0; 3],
             },
@@ -243,7 +243,7 @@ pub(super) extern "win64" fn k32_get_logical_processor_information_ex(
             reserved: [0; 20],
             group_count: 1,
             group_mask: GroupAffinityLayout {
-                mask: 0xFF,
+                mask: active_mask,
                 group: 0,
                 reserved: [0; 3],
             },
@@ -265,10 +265,10 @@ pub(super) extern "win64" fn k32_get_logical_processor_information_ex(
             active_group_count: 1,
             reserved: [0; 20],
             group_info: ProcessorGroupInfoLayout {
-                maximum_processor_count: u8::try_from(LOGICAL_CPU_COUNT).unwrap_or(8),
-                active_processor_count: u8::try_from(LOGICAL_CPU_COUNT).unwrap_or(8),
+                maximum_processor_count: u8::try_from(logical_cpus).unwrap_or(64),
+                active_processor_count: u8::try_from(logical_cpus).unwrap_or(64),
                 reserved: [0; 38],
-                active_processor_mask: 0xFF,
+                active_processor_mask: active_mask,
             },
         };
         // SAFETY: `provided >= needed` menjamin kapasitas cukup untuk `GroupRelationshipEntry`.
@@ -479,18 +479,21 @@ pub(super) extern "win64" fn k32_global_memory_status(lp_buf: *mut MemoryStatusL
     if lp_buf.is_null() {
         return;
     }
-    let total_phys: u64 = 16 * 1024 * 1024 * 1024;
-    let avail_phys: u64 = 8 * 1024 * 1024 * 1024;
+    let mem = crate::platform::hw_info::query_memory_info();
+    let load = windows_runtime::core::hw_topology::compute_memory_load_percent(
+        mem.total_ram_bytes,
+        mem.avail_ram_bytes,
+    );
     let total_virt: u64 = 128 * 1024 * 1024 * 1024;
     // SAFETY: `lp_buf` non-null dan writable 56 byte.
     unsafe {
         lp_buf.write_unaligned(MemoryStatusLayout {
             dw_length: u32::try_from(core::mem::size_of::<MemoryStatusLayout>()).unwrap_or(56),
-            dw_memory_load: 50,
-            dw_total_phys: total_phys,
-            dw_avail_phys: avail_phys,
-            dw_total_page_file: total_phys.saturating_mul(2),
-            dw_avail_page_file: avail_phys.saturating_mul(2),
+            dw_memory_load: load,
+            dw_total_phys: mem.total_ram_bytes,
+            dw_avail_phys: mem.avail_ram_bytes,
+            dw_total_page_file: mem.total_ram_bytes.saturating_add(mem.total_swap_bytes),
+            dw_avail_page_file: mem.avail_ram_bytes.saturating_add(mem.free_swap_bytes),
             dw_total_virtual: total_virt,
             dw_avail_virtual: total_virt / 2,
         });

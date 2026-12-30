@@ -444,3 +444,95 @@ pub unsafe fn sys_seccomp_set_filter(prog_ptr: *const u8) -> Result<(), Errno> {
     decode_result(ret).map(|_| ())
 }
 
+/// SysinfoLayout - Layout ABI `struct sysinfo` Linux x86-64 (112 byte fixed-width).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SysinfoLayout {
+    /// Detik sejak boot sistem.
+    pub uptime: i64,
+    /// Beban rata-rata 1, 5, dan 15 menit.
+    pub loads: [u64; 3],
+    /// Total RAM fisik dalam satuan `mem_unit`.
+    pub totalram: u64,
+    /// RAM bebas (belum termasuk page cache) dalam satuan `mem_unit`.
+    pub freeram: u64,
+    /// RAM berbagi dalam satuan `mem_unit`.
+    pub sharedram: u64,
+    /// RAM buffer dalam satuan `mem_unit`.
+    pub bufferram: u64,
+    /// Total swap dalam satuan `mem_unit`.
+    pub totalswap: u64,
+    /// Swap bebas dalam satuan `mem_unit`.
+    pub freeswap: u64,
+    /// Jumlah proses aktif.
+    pub procs: u16,
+    /// Padding 16-bit.
+    pub pad: u16,
+    /// Padding penyelarasan 64-bit.
+    pub pad2: u32,
+    /// Total high memory.
+    pub totalhigh: u64,
+    /// High memory bebas.
+    pub freehigh: u64,
+    /// Pengali satuan byte untuk seluruh field memori (`>= 1`).
+    pub mem_unit: u32,
+    /// Padding ekor ABI x86-64 Linux.
+    pub pad_tail: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<SysinfoLayout>() == 112);
+const _: () = assert!(core::mem::offset_of!(SysinfoLayout, totalram) == 32);
+const _: () = assert!(core::mem::offset_of!(SysinfoLayout, freeram) == 40);
+const _: () = assert!(core::mem::offset_of!(SysinfoLayout, totalswap) == 64);
+const _: () = assert!(core::mem::offset_of!(SysinfoLayout, freeswap) == 72);
+const _: () = assert!(core::mem::offset_of!(SysinfoLayout, mem_unit) == 104);
+
+/// sys_sysinfo - Membaca statistik memori dan uptime global host via syscall `sysinfo(99)`.
+///
+/// # Returns
+/// `SysinfoLayout` berisi nilai mentah kernel (`mem_unit >= 1`).
+///
+/// # Errors
+/// Mengembalikan `Errno` jika syscall gagal.
+///
+/// # Context
+/// Syscall Linux x86-64 `SYS_SYSINFO` (`99`).
+pub fn sys_sysinfo() -> Result<SysinfoLayout, Errno> {
+    let mut info = SysinfoLayout::default();
+    // SAFETY: `info` dialokasikan di stack dan writable sepanjang 112 byte.
+    let ret = unsafe { syscall1(SYS_SYSINFO, core::ptr::from_mut(&mut info).addr()) };
+    decode_result(ret)?;
+    Ok(info)
+}
+
+/// sys_sched_getaffinity_count - Menghitung jumlah CPU logis yang dapat dijadwalkan untuk proses aktif.
+///
+/// # Returns
+/// Jumlah bit aktif (`count_ones`) dari CPU affinity mask proses saat ini (maks 1.024 bit).
+///
+/// # Errors
+/// Mengembalikan `Errno` jika syscall gagal.
+///
+/// # Context
+/// Syscall Linux x86-64 `SYS_SCHED_GETAFFINITY` (`204`) dengan `pid = 0` (thread/proses aktif).
+pub fn sys_sched_getaffinity_count() -> Result<u32, Errno> {
+    let mut mask = [0u64; 16];
+    let byte_len = core::mem::size_of_val(&mask);
+    // SAFETY: `mask` adalah buffer stack 128 byte yang writable oleh kernel.
+    let ret = unsafe {
+        syscall3(
+            SYS_SCHED_GETAFFINITY,
+            0,
+            byte_len,
+            mask.as_mut_ptr().addr(),
+        )
+    };
+    let written = decode_result(ret)?;
+    let words = (written / 8).min(mask.len());
+    let mut count = 0u32;
+    for word in &mask[..words] {
+        count = count.saturating_add(word.count_ones());
+    }
+    Ok(count)
+}
+

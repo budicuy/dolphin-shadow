@@ -4,6 +4,7 @@
 pub mod allocator;
 pub mod crash_handler;
 pub mod filesystem;
+pub mod hw_info;
 pub mod nt_syscall_trap;
 pub mod ntsync_device;
 pub mod prefix_materializer;

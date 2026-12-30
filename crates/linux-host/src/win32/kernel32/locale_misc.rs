@@ -235,6 +235,8 @@ pub(crate) extern "win64" fn win64_get_system_info(out: *mut SystemInfoLayout) {
     if out.is_null() {
         return;
     }
+    let cpus = crate::platform::hw_info::logical_cpu_count();
+    let mask = crate::platform::hw_info::active_processor_mask();
     // SAFETY: Pemanggil Win64 menjamin `out` valid 48 byte.
     unsafe {
         out.write(SystemInfoLayout {
@@ -243,8 +245,8 @@ pub(crate) extern "win64" fn win64_get_system_info(out: *mut SystemInfoLayout) {
             page_size: 4096,
             minimum_application_address: 0x0001_0000,
             maximum_application_address: 0x0000_7FFF_FFFE_FFFF,
-            active_processor_mask: 0xFF,
-            number_of_processors: 8,
+            active_processor_mask: mask,
+            number_of_processors: cpus,
             processor_type: 8664,
             allocation_granularity: 65536,
             processor_level: 6,
