@@ -203,6 +203,7 @@ pub const ALL_BUILTIN_HANDLES: [(&str, ModuleHandle); 64] = [
 ];
 
 #[repr(C, align(4096))]
+#[derive(Clone, Copy)]
 struct AlignedPeStub([u8; 4096]);
 
 const fn build_minimal_pe64_stub() -> AlignedPeStub {
@@ -229,19 +230,44 @@ const fn build_minimal_pe64_stub() -> AlignedPeStub {
     AlignedPeStub(b)
 }
 
-static KERNEL32_PE_STUB: AlignedPeStub = build_minimal_pe64_stub();
-static NTDLL_PE_STUB: AlignedPeStub = build_minimal_pe64_stub();
+const BUILTIN_SLOT_BASE: u64 = 0xFFFF_0000_0000_0001;
+const BUILTIN_SLOT_COUNT: usize = 64;
+
+const fn build_all_pe64_stubs() -> [AlignedPeStub; BUILTIN_SLOT_COUNT] {
+    [build_minimal_pe64_stub(); BUILTIN_SLOT_COUNT]
+}
+
+static BUILTIN_PE_STUBS: [AlignedPeStub; BUILTIN_SLOT_COUNT] = build_all_pe64_stubs();
+
+/// pe64_module_handle_for - Memetakan slot `BUILTIN_*_HANDLE` (`0x01..=0x40`) ke halaman PE64 minimal valid.
+///
+/// # Parameters
+/// - `slot`: Handle slot sintetis atau alamat handle modul nyata (mis. `dwrite_module_handle()`).
+///
+/// # Returns
+/// Alamat halaman header PE64 4 KiB unik bila `slot` berada di `0x01..=0x40`, selain itu `slot` apa adanya.
+pub fn pe64_module_handle_for(slot: ModuleHandle) -> ModuleHandle {
+    let Some(offset) = slot.0.checked_sub(BUILTIN_SLOT_BASE) else {
+        return slot;
+    };
+    let Ok(idx) = usize::try_from(offset) else {
+        return slot;
+    };
+    if idx >= BUILTIN_SLOT_COUNT {
+        return slot;
+    }
+    let addr = core::ptr::addr_of!(BUILTIN_PE_STUBS[idx].0).addr();
+    ModuleHandle(u64::try_from(addr).unwrap_or(slot.0))
+}
 
 /// kernel32_module_handle - Mengembalikan `HMODULE` `kernel32.dll` ber-header PE64 minimal valid.
 pub fn kernel32_module_handle() -> ModuleHandle {
-    let addr = core::ptr::addr_of!(KERNEL32_PE_STUB.0).addr();
-    ModuleHandle(u64::try_from(addr).unwrap_or(BUILTIN_KERNEL32_HANDLE.0))
+    pe64_module_handle_for(BUILTIN_KERNEL32_HANDLE)
 }
 
 /// ntdll_module_handle - Mengembalikan `HMODULE` `ntdll.dll` ber-header PE64 minimal valid.
 pub fn ntdll_module_handle() -> ModuleHandle {
-    let addr = core::ptr::addr_of!(NTDLL_PE_STUB.0).addr();
-    ModuleHandle(u64::try_from(addr).unwrap_or(BUILTIN_NTDLL_HANDLE.0))
+    pe64_module_handle_for(BUILTIN_NTDLL_HANDLE)
 }
 
 #[cfg(test)]
@@ -268,17 +294,19 @@ mod tests {
     }
 
     #[test]
-    fn core_module_handles_point_to_distinct_minimal_pe64_headers() {
-        let k32 = kernel32_module_handle();
-        let ntdll = ntdll_module_handle();
-        assert_ne!(k32, ntdll);
-        assert_ne!(k32.0, 0);
-        assert_ne!(ntdll.0, 0);
-        for handle in [k32, ntdll] {
+    fn all_builtin_module_handles_point_to_distinct_minimal_pe64_headers() {
+        let mut seen = [0u64; 64];
+        for (idx, &(name, slot)) in ALL_BUILTIN_HANDLES.iter().enumerate() {
+            let mapped = pe64_module_handle_for(slot);
+            assert_ne!(mapped.0, slot.0, "slot {name} must map to PE64 stub");
+            for prev in &seen[..idx] {
+                assert_ne!(*prev, mapped.0, "duplicate PE64 stub for {name}");
+            }
+            seen[idx] = mapped.0;
             let ptr = core::ptr::with_exposed_provenance::<u8>(
-                usize::try_from(handle.0).unwrap_or(0),
+                usize::try_from(mapped.0).unwrap_or(0),
             );
-            // SAFETY: `kernel32_module_handle()` / `ntdll_module_handle()` mengarah ke stub PE64 4 KiB statis.
+            // SAFETY: `pe64_module_handle_for` mengarah ke halaman stub PE64 4 KiB statis.
             unsafe {
                 assert_eq!(ptr.cast::<u16>().read_unaligned(), 0x5A4D);
                 let e_lfanew = usize::try_from(ptr.add(0x3C).cast::<u32>().read_unaligned())
@@ -294,5 +322,8 @@ mod tests {
                 );
             }
         }
+        // Handle di luar rentang slot (mis. `dwrite_module_handle()`) tidak diubah.
+        let custom = ModuleHandle(0x1234_5000);
+        assert_eq!(pe64_module_handle_for(custom), custom);
     }
 }

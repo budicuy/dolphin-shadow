@@ -326,9 +326,11 @@ pub fn load_and_run_executable_with_options(
     crate::win32::crypt32::set_stub_wintrust_enabled(options.compat_options.stub_wintrust);
     set_process_shutdown_in_progress(false);
     for extra in options.extra_builtins {
-        loader
-            .builtins_mut()
-            .register(extra.name, extra.handle, extra.resolver);
+        loader.builtins_mut().register(
+            extra.name,
+            crate::win32::handles::pe64_module_handle_for(extra.handle),
+            extra.resolver,
+        );
     }
 
     let trace_mode = if matches!(options.trace_filter, TraceFilter::Disabled) {
