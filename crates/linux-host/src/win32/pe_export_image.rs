@@ -227,6 +227,13 @@ pub fn build_builtin_export_handle(
             exports.push((entry.name, va));
         }
     }
+    if dll_name.eq_ignore_ascii_case("ntdll.dll") {
+        for &zw_name in &crate::win32::ntdll::zw_stubs::ZW_EXPORT_NAMES {
+            if let Some(va) = resolver(SymbolLookup::Name(zw_name)) {
+                exports.push((zw_name, va));
+            }
+        }
+    }
     build_pe64_export_image(dll_name, &exports)
 }
 

@@ -381,7 +381,7 @@ pub(crate) extern "win64" fn win64_virtual_free(address: *mut u8, size: u64, fre
     ok
 }
 
-pub(super) extern "win64" fn win64_virtual_protect(
+pub(crate) extern "win64" fn win64_virtual_protect(
     address: *mut u8,
     size: u64,
     new_protect: u32,
@@ -554,7 +554,7 @@ pub(crate) fn query_proc_self_maps_region(page_addr: u64) -> Option<MemoryBasicI
     }
 }
 
-pub(super) extern "win64" fn win64_virtual_query(
+pub(crate) extern "win64" fn win64_virtual_query(
     address: *const u8,
     buffer: *mut MemoryBasicInformation,
     length: u64,

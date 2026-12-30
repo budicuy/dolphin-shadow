@@ -3,6 +3,8 @@
 
 extern crate alloc;
 
+pub(crate) mod zw_stubs;
+
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 use portable_executable::{SymbolLookup, VirtualAddress};
@@ -784,7 +786,7 @@ pub fn resolve_ntdll_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> 
         }
         "RtlVerifyVersionInfo" => (ntdll_rtl_verify_version_info as *const ()).addr(),
         "__C_specific_handler" => (crate::win32::msvcrt::vcr_c_specific_handler as *const ()).addr(),
-        _ => return None,
+        _ => return zw_stubs::resolve_zw_symbol(name),
     };
     Some(VirtualAddress::new(u64::try_from(addr).ok()?))
 }
