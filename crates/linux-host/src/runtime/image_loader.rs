@@ -318,6 +318,22 @@ pub fn load_and_run_executable_with_options(
         crate::win32::kernel32::set_initial_command_line(main_display_str);
     }
     crate::win32::register_core_builtins(loader.builtins_mut());
+    for (core_name, core_resolver) in [
+        (
+            "kernel32.dll",
+            crate::win32::kernel32::resolve_kernel32_symbol
+                as fn(portable_executable::SymbolLookup<'_>) -> Option<portable_executable::VirtualAddress>,
+        ),
+        ("ntdll.dll", crate::win32::ntdll::resolve_ntdll_symbol),
+    ] {
+        if let Some(export_h) =
+            crate::win32::pe_export_image::cached_export_handle_for(core_name, core_resolver)
+        {
+            loader
+                .builtins_mut()
+                .register(core_name, export_h, core_resolver);
+        }
+    }
     crate::win32::ws2_32::set_dns_resolver(options.dns_resolver);
     crate::win32::ws2_32::set_block_first_req_enabled(options.compat_options.block_first_net_req);
     crate::win32::crypt32::set_crypto_verifier(options.crypto_verifier);
@@ -326,11 +342,12 @@ pub fn load_and_run_executable_with_options(
     crate::win32::crypt32::set_stub_wintrust_enabled(options.compat_options.stub_wintrust);
     set_process_shutdown_in_progress(false);
     for extra in options.extra_builtins {
-        loader.builtins_mut().register(
-            extra.name,
-            crate::win32::handles::pe64_module_handle_for(extra.handle),
-            extra.resolver,
-        );
+        let handle =
+            crate::win32::pe_export_image::cached_export_handle_for(extra.name, extra.resolver)
+                .unwrap_or_else(|| crate::win32::handles::pe64_module_handle_for(extra.handle));
+        loader
+            .builtins_mut()
+            .register(extra.name, handle, extra.resolver);
     }
 
     let trace_mode = if matches!(options.trace_filter, TraceFilter::Disabled) {

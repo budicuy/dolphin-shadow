@@ -9,6 +9,7 @@ pub mod kernel32;
 pub mod misc;
 pub mod msvcrt;
 pub mod ntdll;
+pub mod pe_export_image;
 pub mod shell;
 pub mod ws2_32;
 
