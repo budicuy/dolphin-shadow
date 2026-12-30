@@ -242,8 +242,55 @@ fn encode_audio_format_pod(rate: u32, channels: u32) -> [u8; 136] {
 pub enum AudioBackendMode {
     /// Terhubung ke daemon PipeWire nyata melalui `libpipewire-0.3.so.0`.
     PipeWire,
+    /// Terhubung ke PulseAudio / `pipewire-pulse` melalui `libpulse-simple.so.0`.
+    PulseAudio,
+    /// Terhubung langsung ke ALSA PCM melalui `libasound.so.2`.
+    Alsa,
     /// Fallback senyap berbasis waktu monotonik (`Instant::now()`).
     SilentTimer,
+}
+
+impl AudioBackendMode {
+    /// label - Mengembalikan nama manusiawi backend audio aktif.
+    #[cfg(test)]
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::PipeWire => "PipeWire",
+            Self::PulseAudio => "PulseAudio",
+            Self::Alsa => "ALSA",
+            Self::SilentTimer => "SilentTimer",
+        }
+    }
+}
+
+/// AudioBackendPreference - Preferensi pemilihan backend dari `WIN64_AUDIO_BACKEND`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AudioBackendPreference {
+    /// Coba `PipeWire -> PulseAudio -> ALSA -> SilentTimer`.
+    Auto,
+    /// Hanya coba PipeWire lalu jatuh ke `SilentTimer`.
+    PipeWire,
+    /// Hanya coba PulseAudio Simple lalu jatuh ke `SilentTimer`.
+    PulseAudio,
+    /// Hanya coba ALSA PCM lalu jatuh ke `SilentTimer`.
+    Alsa,
+    /// Paksa mode senyap (`SilentTimer`).
+    Silent,
+}
+
+impl AudioBackendPreference {
+    /// parse - Mengurai nilai env `WIN64_AUDIO_BACKEND` secara case-insensitive.
+    pub fn parse(raw: Option<&str>) -> Self {
+        match raw.map(str::trim) {
+            Some(s) if s.eq_ignore_ascii_case("pipewire") => Self::PipeWire,
+            Some(s) if s.eq_ignore_ascii_case("pulse") || s.eq_ignore_ascii_case("pulseaudio") => {
+                Self::PulseAudio
+            }
+            Some(s) if s.eq_ignore_ascii_case("alsa") => Self::Alsa,
+            Some(s) if s.eq_ignore_ascii_case("silent") => Self::Silent,
+            _ => Self::Auto,
+        }
+    }
 }
 
 /// SpscAudioRing - Ring buffer stereo `f32` single-producer single-consumer bebas lock.
@@ -415,20 +462,36 @@ impl Drop for PipeWireLive {
     }
 }
 
-/// PipeWireSink - Sink output audio stereo 48 kHz `f32` berbasis PipeWire atau `SilentTimer`.
+enum LiveAudioBackend {
+    PipeWire(PipeWireLive),
+    Fallback { _live: super::fallback::FallbackAudioLive },
+}
+
+/// PipeWireSink - Sink output audio stereo 48 kHz `f32` dengan rantai fallback PipeWire/PulseAudio/ALSA/`SilentTimer`.
 pub struct PipeWireSink {
     mode: AudioBackendMode,
     ring: Arc<SpscAudioRing>,
     sample_rate: u32,
     channels: u32,
     running: Arc<AtomicBool>,
-    live: Option<PipeWireLive>,
+    live: Option<LiveAudioBackend>,
     last_drain: Mutex<Instant>,
 }
 
 impl PipeWireSink {
-    /// open - Membuka stream PipeWire 48 kHz stereo atau fallback `SilentTimer`.
+    /// open - Membuka backend audio sesuai `WIN64_AUDIO_BACKEND` (default `auto`).
     pub fn open(sample_rate: u32, channels: u32) -> Self {
+        let env_val = std::env::var("WIN64_AUDIO_BACKEND").ok();
+        let pref = AudioBackendPreference::parse(env_val.as_deref());
+        Self::open_with_preference(sample_rate, channels, pref)
+    }
+
+    /// open_with_preference - Membuka stream audio mengikuti `AudioBackendPreference`.
+    pub fn open_with_preference(
+        sample_rate: u32,
+        channels: u32,
+        pref: AudioBackendPreference,
+    ) -> Self {
         let rate = sample_rate.max(8_000);
         let ch = channels.clamp(1, 8);
         let ring_cap = usize::try_from(rate / 2)
@@ -437,19 +500,73 @@ impl PipeWireSink {
             .max(8192);
         let ring = Arc::new(SpscAudioRing::new(ring_cap));
         let running = Arc::new(AtomicBool::new(false));
-        let force_silent = std::env::var("WIN64_AUDIO_BACKEND")
-            .map(|v| v.eq_ignore_ascii_case("silent"))
-            .unwrap_or(false);
 
-        let live = if force_silent {
-            None
-        } else {
-            Self::try_open_pipewire(rate, ch, Arc::clone(&ring))
-        };
-        let mode = if live.is_some() {
-            AudioBackendMode::PipeWire
-        } else {
-            AudioBackendMode::SilentTimer
+        let (mode, live) = match pref {
+            AudioBackendPreference::Silent => (AudioBackendMode::SilentTimer, None),
+            AudioBackendPreference::PipeWire => {
+                if let Some(pw) = Self::try_open_pipewire(rate, ch, Arc::clone(&ring)) {
+                    (AudioBackendMode::PipeWire, Some(LiveAudioBackend::PipeWire(pw)))
+                } else {
+                    (AudioBackendMode::SilentTimer, None)
+                }
+            }
+            AudioBackendPreference::PulseAudio => {
+                if let Some(pa) = super::fallback::try_open_pulse(
+                    rate,
+                    ch,
+                    Arc::clone(&ring),
+                    Arc::clone(&running),
+                ) {
+                    (
+                        AudioBackendMode::PulseAudio,
+                        Some(LiveAudioBackend::Fallback { _live: pa }),
+                    )
+                } else {
+                    (AudioBackendMode::SilentTimer, None)
+                }
+            }
+            AudioBackendPreference::Alsa => {
+                if let Some(alsa) = super::fallback::try_open_alsa(
+                    rate,
+                    ch,
+                    Arc::clone(&ring),
+                    Arc::clone(&running),
+                ) {
+                    (
+                        AudioBackendMode::Alsa,
+                        Some(LiveAudioBackend::Fallback { _live: alsa }),
+                    )
+                } else {
+                    (AudioBackendMode::SilentTimer, None)
+                }
+            }
+            AudioBackendPreference::Auto => {
+                if let Some(pw) = Self::try_open_pipewire(rate, ch, Arc::clone(&ring)) {
+                    (AudioBackendMode::PipeWire, Some(LiveAudioBackend::PipeWire(pw)))
+                } else if let Some(pa) = super::fallback::try_open_pulse(
+                    rate,
+                    ch,
+                    Arc::clone(&ring),
+                    Arc::clone(&running),
+                ) {
+                    (
+                        AudioBackendMode::PulseAudio,
+                        Some(LiveAudioBackend::Fallback { _live: pa }),
+                    )
+                } else if let Some(alsa) = super::fallback::try_open_alsa(
+                    rate,
+                    ch,
+                    Arc::clone(&ring),
+                    Arc::clone(&running),
+                ) {
+                    (
+                        AudioBackendMode::Alsa,
+                        Some(LiveAudioBackend::Fallback { _live: alsa }),
+                    )
+                } else {
+                    (AudioBackendMode::SilentTimer, None)
+                }
+            }
         };
         Self {
             mode,
@@ -610,7 +727,7 @@ impl PipeWireSink {
     /// start - Memulai konsumsi audio.
     pub fn start(&self) {
         self.running.store(true, Ordering::Release);
-        if let Some(live) = self.live.as_ref() {
+        if let Some(LiveAudioBackend::PipeWire(live)) = self.live.as_ref() {
             live.ctx.running.store(true, Ordering::Release);
         }
         if let Ok(mut last) = self.last_drain.lock() {
@@ -621,7 +738,7 @@ impl PipeWireSink {
     /// stop - Menghentikan konsumsi audio.
     pub fn stop(&self) {
         self.running.store(false, Ordering::Release);
-        if let Some(live) = self.live.as_ref() {
+        if let Some(LiveAudioBackend::PipeWire(live)) = self.live.as_ref() {
             live.ctx.running.store(false, Ordering::Release);
         }
     }
@@ -651,7 +768,10 @@ mod tests {
         let sink = PipeWireSink::open(48_000, 2);
         assert!(matches!(
             sink.mode(),
-            AudioBackendMode::PipeWire | AudioBackendMode::SilentTimer
+            AudioBackendMode::PipeWire
+                | AudioBackendMode::PulseAudio
+                | AudioBackendMode::Alsa
+                | AudioBackendMode::SilentTimer
         ));
         sink.start();
         let samples = vec![0.1f32; 2048 * 2];
