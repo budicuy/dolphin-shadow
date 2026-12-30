@@ -3,7 +3,10 @@
 
 pub mod compat_config;
 pub mod diagnostics;
+pub mod distro_info;
+pub mod gpu_select;
 pub mod handle_table;
+pub mod hw_topology;
 pub mod module_table;
 pub mod nt_types;
 pub mod path;
