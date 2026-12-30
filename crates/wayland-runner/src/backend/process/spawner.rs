@@ -88,6 +88,7 @@ pub(crate) fn build_pe_child_launch_spec(
         .map_err(|_| HostError::IoError("invalid child executable UTF-8"))?;
     let mut args = Vec::new();
     args.push("run".to_string());
+    args.push("--no-profile".to_string());
     if let Ok(guard) = FORWARDED_CHILD_ARGS.lock() {
         for flag in guard.iter() {
             args.push(flag.clone());
@@ -201,6 +202,7 @@ fn apply_child_pe_env(cmd: &mut std::process::Command, spec: &PeChildLaunchSpec)
     cmd.env("WIN64_GUEST_CMDLINE_UTF8", &spec.guest_cmdline_utf8);
     cmd.env("WIN64_PARENT_PID", std::process::id().to_string());
     cmd.env_remove("BLOCK_FIRST_REQ");
+    cmd.env_remove("PROFILE");
     cmd.env_remove("WIN64_USE_STEAM_SHIM");
     cmd.env_remove("WIN64_PARENT_PROCESS");
     if let Some(ipc_root) = &spec.ipc_root {
@@ -772,5 +774,30 @@ mod tests {
         );
         assert!(removed.iter().any(|k| *k == "BLOCK_FIRST_REQ"));
         assert!(removed.iter().any(|k| *k == "WIN64_USE_STEAM_SHIM"));
+    }
+
+    #[test]
+    fn spawner_child_pe_spec_includes_no_profile_and_strips_profile_env() {
+        let mut cmd = std::process::Command::new("/bin/true");
+        let spec = build_pe_child_launch_spec(b"/tmp/game.exe", "\"C:\\game.exe\"")
+            .unwrap_or_else(|err| panic!("build_pe_child_launch_spec failed: {err:?}"));
+        let sep_pos = match spec.args.iter().position(|a| a == "--") {
+            Some(p) => p,
+            None => panic!("expected -- separator in {:?}", spec.args),
+        };
+        assert!(
+            spec.args[..sep_pos].iter().any(|a| a == "--no-profile"),
+            "child PE spec must pass --no-profile before --, got: {:?}",
+            spec.args
+        );
+        apply_child_pe_env(&mut cmd, &spec);
+        let removed: Vec<&std::ffi::OsStr> = cmd
+            .get_envs()
+            .filter_map(|(k, v)| if v.is_none() { Some(k) } else { None })
+            .collect();
+        assert!(
+            removed.iter().any(|k| *k == "PROFILE"),
+            "child PE command must env_remove PROFILE, got: {removed:?}"
+        );
     }
 }

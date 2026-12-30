@@ -13,6 +13,8 @@ const USAGE: &str = "usage: dolphin-shadow <inspect <file> | [run] [PROFILE=<id|
 
 
 pub(crate) struct ParsedRunArgs {
+    pub(crate) profile_spec: Option<String>,
+    pub(crate) no_profile: bool,
     pub(crate) prefix_override: Option<String>,
     pub(crate) drive_specs: Vec<(DriveLetter, String)>,
     pub(crate) use_steam_shim: bool,
@@ -31,6 +33,8 @@ pub(crate) struct ParsedRunArgs {
 }
 
 pub(crate) fn parse_run_args(args: &[String]) -> Result<ParsedRunArgs, String> {
+    let mut profile_spec: Option<String> = None;
+    let mut no_profile = false;
     let mut prefix_override: Option<String> = None;
     let mut drive_specs: Vec<(DriveLetter, String)> = Vec::new();
     let mut use_steam_shim = false;
@@ -48,7 +52,11 @@ pub(crate) fn parse_run_args(args: &[String]) -> Result<ParsedRunArgs, String> {
     let mut guest_args: Vec<String> = Vec::new();
     let mut after_double_dash = false;
 
-    let mut idx = 1usize;
+    let mut idx = if args.first().map(String::as_str) == Some("run") {
+        1usize
+    } else {
+        0usize
+    };
     while idx < args.len() {
         let arg = &args[idx];
         if exe_path.is_some() {
@@ -63,12 +71,25 @@ pub(crate) fn parse_run_args(args: &[String]) -> Result<ParsedRunArgs, String> {
         }
         if arg == "--" {
             after_double_dash = true;
-        } else if let Some(prefix) = arg.strip_prefix("--prefix=") {
+        } else if let Some(prof) = arg
+            .strip_prefix("PROFILE=")
+            .or_else(|| arg.strip_prefix("--profile="))
+        {
+            if prof.is_empty() || profile_spec.is_some() {
+                return Err(USAGE.to_string());
+            }
+            profile_spec = Some(prof.to_string());
+        } else if arg == "--no-profile" {
+            no_profile = true;
+        } else if let Some(prefix) = arg
+            .strip_prefix("PREFIX=")
+            .or_else(|| arg.strip_prefix("--prefix="))
+        {
             if prefix.is_empty() || prefix_override.is_some() {
                 return Err(USAGE.to_string());
             }
             prefix_override = Some(prefix.to_string());
-            forwarded_flags.push(arg.clone());
+            forwarded_flags.push(format!("--prefix={prefix}"));
         } else if arg == "--prefix" && idx + 1 < args.len() {
             if prefix_override.is_some() {
                 return Err(USAGE.to_string());
@@ -134,6 +155,8 @@ pub(crate) fn parse_run_args(args: &[String]) -> Result<ParsedRunArgs, String> {
         return Err(USAGE.to_string());
     };
     Ok(ParsedRunArgs {
+        profile_spec,
+        no_profile,
         prefix_override,
         drive_specs,
         use_steam_shim,
@@ -327,6 +350,110 @@ pub(crate) fn resolve_auto_drive_d_flag(
         exe_parent_abs.to_string(),
         format!("--drive=D={exe_parent_abs}"),
     ))
+}
+
+/// resolve_prefix_path - Menyelesaikan path prefix dari CLI, env Proton/runner, atau default XDG `ThinPrefix`.
+///
+/// # Parameters
+/// - `cli_prefix`: Nilai `--prefix=` / `PREFIX=`.
+/// - `win64_prefix`: Nilai env `WIN64_PREFIX`.
+/// - `wineprefix`: Nilai env `WINEPREFIX`.
+/// - `steam_compat_data_path`: Nilai env `STEAM_COMPAT_DATA_PATH` (menjadi `<dir>/pfx`).
+/// - `needs_default_thin_prefix`: `true` bila profil atau `steam.exe` shim aktif.
+/// - `profile_id`: ID profil aktif untuk subdirektori default prefix.
+/// - `xdg_data_home`: Nilai env `XDG_DATA_HOME`.
+/// - `home`: Nilai env `HOME` sebagai fallback `${HOME}/.local/share`.
+///
+/// # Returns
+/// `Some(path)` untuk mode `ThinPrefix`, atau `None` untuk mempertahankan `FlatLegacy`.
+pub(crate) fn resolve_prefix_path(
+    cli_prefix: Option<&str>,
+    win64_prefix: Option<&str>,
+    wineprefix: Option<&str>,
+    steam_compat_data_path: Option<&str>,
+    needs_default_thin_prefix: bool,
+    profile_id: Option<&str>,
+    xdg_data_home: Option<&str>,
+    home: Option<&str>,
+) -> Option<String> {
+    if let Some(p) = cli_prefix.filter(|s| !s.is_empty()) {
+        return Some(p.to_string());
+    }
+    if let Some(p) = win64_prefix.filter(|s| !s.is_empty()) {
+        return Some(p.to_string());
+    }
+    if let Some(p) = wineprefix.filter(|s| !s.is_empty()) {
+        return Some(p.to_string());
+    }
+    if let Some(compat) = steam_compat_data_path.filter(|s| !s.is_empty()) {
+        let trimmed = compat.trim_end_matches('/');
+        return Some(format!("{trimmed}/pfx"));
+    }
+    if !needs_default_thin_prefix {
+        return None;
+    }
+    let name = profile_id.filter(|s| !s.is_empty()).unwrap_or("default");
+    if let Some(xdg) = xdg_data_home.filter(|s| !s.is_empty()) {
+        let trimmed = xdg.trim_end_matches('/');
+        return Some(format!("{trimmed}/dolphin-shadow/prefixes/{name}"));
+    }
+    if let Some(h) = home.filter(|s| !s.is_empty()) {
+        let trimmed = h.trim_end_matches('/');
+        return Some(format!(
+            "{trimmed}/.local/share/dolphin-shadow/prefixes/{name}"
+        ));
+    }
+    None
+}
+
+/// merge_default_guest_args - Menggabungkan argumen pengguna dengan `default_args` profil tanpa duplikasi.
+///
+/// # Parameters
+/// - `profile_default_args`: Daftar argumen bawaan dari file profil.
+/// - `user_guest_args`: Argumen guest eksplisit dari command line pengguna.
+///
+/// # Returns
+/// Vec baru berisi seluruh `user_guest_args`, diikuti argumen default yang belum ada (case-insensitive ASCII).
+pub(crate) fn merge_default_guest_args(
+    profile_default_args: &[String],
+    user_guest_args: &[String],
+) -> Vec<String> {
+    let mut out = user_guest_args.to_vec();
+    for def_arg in profile_default_args {
+        if !out.iter().any(|u| u.eq_ignore_ascii_case(def_arg)) {
+            out.push(def_arg.clone());
+        }
+    }
+    out
+}
+
+/// resolve_steam_shim_candidates - Menyusun urutan kandidat path file `steam.exe` shim.
+///
+/// # Parameters
+/// - `explicit_path`: Path dari `--steam-shim-path=` atau `WIN64_STEAM_SHIM_PATH`.
+/// - `runner_exe_dir`: Direktori induk binary runner aktif.
+/// - `prefix_dest`: Lokasi tujuan `<prefix>/drive_c/windows/system32/steam.exe`.
+///
+/// # Returns
+/// Daftar kandidat `PathBuf` berurutan dari prioritas tertinggi hingga fallback CWD.
+pub(crate) fn resolve_steam_shim_candidates(
+    explicit_path: Option<&str>,
+    runner_exe_dir: Option<&std::path::Path>,
+    prefix_dest: &str,
+) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    if let Some(explicit) = explicit_path.filter(|s| !s.is_empty()) {
+        out.push(std::path::PathBuf::from(explicit));
+    }
+    if let Some(exe_dir) = runner_exe_dir {
+        out.push(exe_dir.join("steam.exe"));
+        if let Some(repo_root) = exe_dir.parent().and_then(|p| p.parent()) {
+            out.push(repo_root.join("tools").join("steam-shim").join("build").join("steam.exe"));
+        }
+    }
+    out.push(std::path::PathBuf::from(prefix_dest));
+    out.push(std::path::PathBuf::from("tools/steam-shim/build/steam.exe"));
+    out
 }
 
 
@@ -555,6 +682,195 @@ mod tests {
         assert_eq!(
             super::resolve_auto_drive_d_flag(false, "/tmp/pfx/drive_c", "/tmp/pfx"),
             None
+        );
+    }
+
+    #[test]
+    fn cli_direct_run_parses_profile_prefix_kv_and_preserves_exe_with_equals() {
+        let args = vec![
+            "PROFILE=demo".to_string(),
+            "PREFIX=/tmp/p".to_string(),
+            "Game.exe".to_string(),
+            "-w".to_string(),
+        ];
+        let parsed = match parse_run_args(&args) {
+            Ok(p) => p,
+            Err(err) => panic!("direct-run parse failed: {err}"),
+        };
+        assert_eq!(parsed.profile_spec.as_deref(), Some("demo"));
+        assert_eq!(parsed.prefix_override.as_deref(), Some("/tmp/p"));
+        assert_eq!(parsed.exe_path, "Game.exe");
+        assert_eq!(parsed.guest_args, vec!["-w".to_string()]);
+        assert!(parsed.forwarded_flags.iter().any(|f| f == "--prefix=/tmp/p"));
+        assert!(!parsed.forwarded_flags.iter().any(|f| f.starts_with("PROFILE=")));
+
+        let exe_eq = vec!["/games/Game=1.exe".to_string(), "-a".to_string()];
+        let parsed_eq = match parse_run_args(&exe_eq) {
+            Ok(p) => p,
+            Err(err) => panic!("exe with = parse failed: {err}"),
+        };
+        assert_eq!(parsed_eq.exe_path, "/games/Game=1.exe");
+        assert_eq!(parsed_eq.guest_args, vec!["-a".to_string()]);
+        assert_eq!(parsed_eq.profile_spec, None);
+
+        let after_dd = vec!["--".to_string(), "PROFILE=not_a_flag.exe".to_string()];
+        let parsed_dd = match parse_run_args(&after_dd) {
+            Ok(p) => p,
+            Err(err) => panic!("after -- parse failed: {err}"),
+        };
+        assert_eq!(parsed_dd.exe_path, "PROFILE=not_a_flag.exe");
+        assert_eq!(parsed_dd.profile_spec, None);
+
+        assert!(parse_run_args(&["PROFILE=".to_string()]).is_err());
+        assert!(parse_run_args(&["PREFIX=".to_string()]).is_err());
+
+        let no_prof = vec![
+            "run".to_string(),
+            "--no-profile".to_string(),
+            "--profile=demo".to_string(),
+            "Game.exe".to_string(),
+        ];
+        let parsed_np = match parse_run_args(&no_prof) {
+            Ok(p) => p,
+            Err(err) => panic!("no-profile parse failed: {err}"),
+        };
+        assert!(parsed_np.no_profile);
+        assert_eq!(parsed_np.profile_spec.as_deref(), Some("demo"));
+        assert!(!parsed_np.forwarded_flags.iter().any(|f| f == "--no-profile"));
+        assert!(!parsed_np.forwarded_flags.iter().any(|f| f.starts_with("--profile=")));
+    }
+
+    #[test]
+    fn cli_resolve_prefix_path_supports_proton_envs_default_thin_and_preserves_flat_legacy() {
+        assert_eq!(
+            super::resolve_prefix_path(
+                Some("/cli"),
+                Some("/win64"),
+                Some("/wine"),
+                Some("/compat"),
+                true,
+                Some("demo"),
+                Some("/xdg"),
+                Some("/home/u"),
+            )
+            .as_deref(),
+            Some("/cli")
+        );
+        assert_eq!(
+            super::resolve_prefix_path(
+                None,
+                Some("/win64"),
+                Some("/wine"),
+                Some("/compat"),
+                false,
+                None,
+                None,
+                None,
+            )
+            .as_deref(),
+            Some("/win64")
+        );
+        assert_eq!(
+            super::resolve_prefix_path(
+                None,
+                None,
+                Some("/wine"),
+                Some("/compat"),
+                false,
+                None,
+                None,
+                None,
+            )
+            .as_deref(),
+            Some("/wine")
+        );
+        assert_eq!(
+            super::resolve_prefix_path(
+                None,
+                None,
+                None,
+                Some("/mnt/compat/"),
+                false,
+                None,
+                None,
+                None,
+            )
+            .as_deref(),
+            Some("/mnt/compat/pfx")
+        );
+        assert_eq!(
+            super::resolve_prefix_path(
+                None,
+                None,
+                None,
+                None,
+                true,
+                Some("demo"),
+                Some("/home/u/.local/share"),
+                Some("/home/u"),
+            )
+            .as_deref(),
+            Some("/home/u/.local/share/dolphin-shadow/prefixes/demo")
+        );
+        assert_eq!(
+            super::resolve_prefix_path(
+                None,
+                None,
+                None,
+                None,
+                true,
+                None,
+                None,
+                Some("/home/u"),
+            )
+            .as_deref(),
+            Some("/home/u/.local/share/dolphin-shadow/prefixes/default")
+        );
+        assert_eq!(
+            super::resolve_prefix_path(None, None, None, None, false, None, Some("/xdg"), Some("/home/u")),
+            None
+        );
+    }
+
+    #[test]
+    fn cli_merge_default_guest_args_appends_missing_without_duplicating_user_args() {
+        let defaults = vec!["-force-d3d11".to_string()];
+        let user = vec!["-screen-width".to_string(), "1280".to_string()];
+        assert_eq!(
+            super::merge_default_guest_args(&defaults, &user),
+            vec![
+                "-screen-width".to_string(),
+                "1280".to_string(),
+                "-force-d3d11".to_string(),
+            ]
+        );
+        let user_dup = vec!["-FORCE-D3D11".to_string(), "-popupwindow".to_string()];
+        assert_eq!(
+            super::merge_default_guest_args(&defaults, &user_dup),
+            vec!["-FORCE-D3D11".to_string(), "-popupwindow".to_string()]
+        );
+    }
+
+    #[test]
+    fn cli_steam_shim_candidates_include_runner_dir_and_repo_build_dir() {
+        let cands = super::resolve_steam_shim_candidates(
+            Some("/custom/steam.exe"),
+            Some(std::path::Path::new("/repo/target/release")),
+            "/pfx/drive_c/windows/system32/steam.exe",
+        );
+        assert_eq!(cands[0], std::path::PathBuf::from("/custom/steam.exe"));
+        assert_eq!(cands[1], std::path::PathBuf::from("/repo/target/release/steam.exe"));
+        assert_eq!(
+            cands[2],
+            std::path::PathBuf::from("/repo/tools/steam-shim/build/steam.exe")
+        );
+        assert_eq!(
+            cands[3],
+            std::path::PathBuf::from("/pfx/drive_c/windows/system32/steam.exe")
+        );
+        assert_eq!(
+            cands[4],
+            std::path::PathBuf::from("tools/steam-shim/build/steam.exe")
         );
     }
 }
