@@ -289,7 +289,7 @@ fn cli_rejects_drive_z_and_flat_mode_avoids_drive_c() {
 #[test]
 fn cli_rejects_invalid_driver_mode() {
     let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let wayland_bin = repo_root.join("target/release/win64-wayland-runner");
+    let wayland_bin = repo_root.join("target/release/dolphin-shadow");
     let test_exe = repo_root.join("fixtures/windows-m4/build/wave4b_seh_scm_devio_test.exe");
     if !wayland_bin.is_file() || !test_exe.is_file() {
         return;

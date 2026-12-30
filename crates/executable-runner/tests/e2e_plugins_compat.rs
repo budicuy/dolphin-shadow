@@ -11,7 +11,7 @@ use std::process::Command;
 #[test]
 fn crypto_iocp_timer_winhttp_and_thin_dlls_pass_e2e() {
     let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let wayland_bin = repo_root.join("target/release/win64-wayland-runner");
+    let wayland_bin = repo_root.join("target/release/dolphin-shadow");
     let test_exe = repo_root.join("fixtures/windows-m4/build/wave4c_sdk_gameplay_test.exe");
     if !wayland_bin.is_file() || !test_exe.is_file() {
         return;
@@ -98,7 +98,7 @@ fn dinput8_ucrt_and_fallback_after_disk_pass_e2e() {
     let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("..")
         .join("..");
-    let wayland_bin = repo_root.join("target/release/win64-wayland-runner");
+    let wayland_bin = repo_root.join("target/release/dolphin-shadow");
     let test_exe = repo_root.join("fixtures/windows-m5/build/wave5a_plugins_ucrt_test.exe");
     let probe_dll = repo_root.join("fixtures/windows-m5/build/vcruntime140_override_probe.dll");
     if !wayland_bin.is_file() || !test_exe.is_file() || !probe_dll.is_file() {
@@ -252,7 +252,7 @@ fn cef_modules_and_ordinals_pass_e2e() {
     let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("..")
         .join("..");
-    let wayland_bin = repo_root.join("target/release/win64-wayland-runner");
+    let wayland_bin = repo_root.join("target/release/dolphin-shadow");
     let test_exe = repo_root.join("fixtures/windows-m5/build/wave5b_cef_ordinals_test.exe");
     if !wayland_bin.is_file() || !test_exe.is_file() {
         return;
@@ -354,7 +354,7 @@ fn token_crypto_wvsprintf_and_display_enum_pass_e2e() {
     let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("..")
         .join("..");
-    let wayland_bin = repo_root.join("target/release/win64-wayland-runner");
+    let wayland_bin = repo_root.join("target/release/dolphin-shadow");
     let test_exe =
         repo_root.join("fixtures/windows-m5/build/wave5c_token_crypto_format_test.exe");
     if !wayland_bin.is_file() || !test_exe.is_file() {

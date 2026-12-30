@@ -5,7 +5,7 @@ edition.workspace = true
 publish.workspace = true
 
 [[bin]]
-name = "win64-wayland-runner"
+name = "dolphin-shadow"
 path = "src/main.rs"
 
 [dependencies]

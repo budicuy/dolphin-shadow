@@ -9,7 +9,7 @@ use windows_runtime::core::compat_config::{
 };
 use windows_runtime::core::path::DriveLetter;
 
-const USAGE: &str = "usage: win64-wayland-runner <inspect <file> | run [--prefix=<dir>] [--drive=<L>=<path>] [--use-steam-shim] [--steam-shim-path=<path>] [--emulate-parent-process=<name>] [--block-first-net-req] [--stub-wintrust] [--compat-builtin-dos-stub] [--driver-mode=safe|host] [--trace-loader] [--trace-symbols | --trace-module=<csv>] [--] <exe> [guest-args...] | --wayland-check>\n";
+const USAGE: &str = "usage: dolphin-shadow <inspect <file> | [run] [PROFILE=<id|path>] [PREFIX=<dir>] [--profile=<id|path>] [--no-profile] [--prefix=<dir>] [--drive=<L>=<path>] [--use-steam-shim] [--steam-shim-path=<path>] [--emulate-parent-process=<name>] [--block-first-net-req] [--stub-wintrust] [--compat-builtin-dos-stub] [--driver-mode=safe|host] [--trace-loader] [--trace-symbols | --trace-module=<csv>] [--] <exe> [guest-args...] | --wayland-check>\n";
 
 
 pub(crate) struct ParsedRunArgs {

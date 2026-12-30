@@ -6,7 +6,10 @@ Aturan ini wajib dipatuhi pada setiap perubahan kode, pengujian, dan dokumentasi
 - Seluruh pekerjaan berada di repositori ini. Dilarang memodifikasi repositori saudara (`dolphin-proton`).
 
 ## 2. Penamaan & Header Copyright
-- Dilarang menggunakan kata `dolphin` atau `shadow` (case-insensitive) pada nama crate, modul, tipe, fungsi, variabel, nama binary, `Cargo.toml`, maupun output CLI. Satu-satunya pengecualian adalah nama folder root repositori dan baris header copyright resmi.
+- Dilarang menggunakan kata `dolphin` atau `shadow` (case-insensitive) pada nama crate, modul, tipe, fungsi, maupun variabel internal. Pengecualian resmi hanya:
+  - nama folder root repositori,
+  - baris header copyright resmi, dan
+  - nama binary publik `dolphin-shadow` pada `crates/wayland-runner/Cargo.toml`, teks `USAGE` CLI, path XDG default, serta path lookup binary pada integration/E2E test.
 - Gunakan nama deskriptif lengkap tanpa singkatan kriptik pada nama crate, modul, dan API publik (`ntsync` diizinkan karena merupakan nama resmi driver kernel Linux).
 - Setiap file `.rs` wajib diawali baris pertama persis:
   ```rust

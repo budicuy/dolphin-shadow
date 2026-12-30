@@ -7,7 +7,7 @@ use std::process::Command;
 #[test]
 fn prefix_parent_and_child_process_fixture_passes_e2e() {
     let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let wayland_bin = repo_root.join("target/release/win64-wayland-runner");
+    let wayland_bin = repo_root.join("target/release/dolphin-shadow");
     let test_exe = repo_root.join("fixtures/windows-m3/build/wave3a_prefix_process_test.exe");
     if !wayland_bin.is_file() || !test_exe.is_file() {
         return;
@@ -47,7 +47,7 @@ fn prefix_parent_and_child_process_fixture_passes_e2e() {
 #[test]
 fn net_wintrust_msgloop_and_wasapi_fixture_passes_e2e() {
     let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let wayland_bin = repo_root.join("target/release/win64-wayland-runner");
+    let wayland_bin = repo_root.join("target/release/dolphin-shadow");
     let test_exe = repo_root.join("fixtures/windows-m3/build/wave3b_net_win_audio_test.exe");
     if !wayland_bin.is_file() || !test_exe.is_file() {
         return;
@@ -77,7 +77,7 @@ fn net_wintrust_msgloop_and_wasapi_fixture_passes_e2e() {
 #[test]
 fn wintrust_disabled_rejects_catalog_stub() {
     let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let wayland_bin = repo_root.join("target/release/win64-wayland-runner");
+    let wayland_bin = repo_root.join("target/release/dolphin-shadow");
     let test_exe = repo_root.join("fixtures/windows-m3/build/wave3b_net_win_audio_test.exe");
     if !wayland_bin.is_file() || !test_exe.is_file() {
         return;
@@ -98,7 +98,7 @@ fn wintrust_disabled_rejects_catalog_stub() {
 #[test]
 fn xinput_and_pointer_lock_fixture_passes_e2e() {
     let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let wayland_bin = repo_root.join("target/release/win64-wayland-runner");
+    let wayland_bin = repo_root.join("target/release/dolphin-shadow");
     let test_exe = repo_root.join("fixtures/windows-m3/build/wave3c_xinput_pointer_test.exe");
     if !wayland_bin.is_file() || !test_exe.is_file() {
         return;
@@ -123,7 +123,7 @@ fn xinput_and_pointer_lock_fixture_passes_e2e() {
 #[test]
 fn vulkan_builtin_overrides_local_disk_dll() {
     let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let wayland_bin = repo_root.join("target/release/win64-wayland-runner");
+    let wayland_bin = repo_root.join("target/release/dolphin-shadow");
     let test_exe = repo_root.join("fixtures/windows-m3/build/wave3c_xinput_pointer_test.exe");
     if !wayland_bin.is_file() || !test_exe.is_file() {
         return;
@@ -170,7 +170,7 @@ fn vulkan_builtin_overrides_local_disk_dll() {
 #[test]
 fn loader_forwarding_and_trace_loader_passes_e2e() {
     let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let wayland_bin = repo_root.join("target/release/win64-wayland-runner");
+    let wayland_bin = repo_root.join("target/release/dolphin-shadow");
     let test_exe = repo_root.join("fixtures/windows-m4/build/wave4a_loader_forward_test.exe");
     if !wayland_bin.is_file() || !test_exe.is_file() {
         return;
@@ -228,7 +228,7 @@ fn loader_forwarding_and_trace_loader_passes_e2e() {
 #[test]
 fn seh_scm_and_device_io_passes_e2e() {
     let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let wayland_bin = repo_root.join("target/release/win64-wayland-runner");
+    let wayland_bin = repo_root.join("target/release/dolphin-shadow");
     let test_exe = repo_root.join("fixtures/windows-m4/build/wave4b_seh_scm_devio_test.exe");
     if !wayland_bin.is_file() || !test_exe.is_file() {
         return;
