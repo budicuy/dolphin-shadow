@@ -51,7 +51,7 @@ fn run_executable(args: &[String]) -> Result<i32, String> {
     let active_profile = if parsed.no_profile {
         None
     } else {
-        let env_profile = std::env::var("PROFILE").ok().filter(|s| !s.is_empty());
+        let env_profile = cli::resolve_env_profile_spec(std::env::var("PROFILE"))?;
         let env_xdg_cfg = std::env::var("XDG_CONFIG_HOME").ok();
         let env_home = std::env::var("HOME").ok();
         let cwd = std::env::current_dir().ok();
@@ -152,13 +152,10 @@ fn run_executable(args: &[String]) -> Result<i32, String> {
         env_xdg_data.as_deref(),
         env_home.as_deref(),
     );
-    if let Some(ref pfx) = prefix_override {
-        if parsed.prefix_override.is_none() {
-            let _ = std::fs::create_dir_all(pfx);
-        }
-        if !forwarded_flags.iter().any(|f| f.starts_with("--prefix=")) {
-            forwarded_flags.push(format!("--prefix={pfx}"));
-        }
+    if let Some(ref pfx) = prefix_override
+        && parsed.prefix_override.is_none()
+    {
+        let _ = std::fs::create_dir_all(pfx);
     }
 
     let trace_symbols = parsed.trace_symbols;
@@ -197,6 +194,7 @@ fn run_executable(args: &[String]) -> Result<i32, String> {
         let pfx_abs = std::fs::canonicalize(&pfx)
             .unwrap_or_else(|_| std::path::PathBuf::from(&pfx));
         let pfx_str = pfx_abs.to_string_lossy().to_string();
+        cli::set_canonical_prefix_flag(&mut forwarded_flags, &pfx_str);
         let mut map = DriveMap::thin_prefix(pfx_str.as_bytes());
         let mut has_d = false;
         for (letter, host_p) in &drive_specs {
@@ -390,15 +388,12 @@ fn run_executable(args: &[String]) -> Result<i32, String> {
 
 fn run_cli() -> Result<i32, String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let Some(cmd) = args.first().map(String::as_str) else {
-        return Err(USAGE.to_string());
-    };
-    match cmd {
-        "--help" | "-h" => {
+    match cli::classify_cli_command(&args)? {
+        cli::CliCommand::Help => {
             print!("{USAGE}");
             Ok(0)
         }
-        "--wayland-check" if args.len() == 1 => {
+        cli::CliCommand::WaylandCheck => {
             let mut conn = backend::wayland::WaylandConnection::connect()?;
             let (w, h) = conn.output_dimensions();
             let mut win = conn.create_window("win64-wayland-check", 64, 64)?;
@@ -424,9 +419,9 @@ fn run_cli() -> Result<i32, String> {
             conn.destroy_window(win);
             Ok(0)
         }
-        "inspect" if args.len() == 2 => {
-            let bytes =
-                std::fs::read(&args[1]).map_err(|err| format!("failed to read {}: {err}", args[1]))?;
+        cli::CliCommand::Inspect(file_path) => {
+            let bytes = std::fs::read(&file_path)
+                .map_err(|err| format!("failed to read {file_path}: {err}"))?;
             inspect_executable_with_registry(
                 &bytes,
                 FileDescriptor::STANDARD_OUTPUT,
@@ -435,7 +430,7 @@ fn run_cli() -> Result<i32, String> {
             .map_err(|err| format!("inspect failed: {err:?}"))?;
             Ok(0)
         }
-        _ => run_executable(&args),
+        cli::CliCommand::Run => run_executable(&args),
     }
 }
 

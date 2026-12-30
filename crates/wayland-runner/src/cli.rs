@@ -456,6 +456,101 @@ pub(crate) fn resolve_steam_shim_candidates(
     out
 }
 
+/// CliCommand - Hasil klasifikasi tingkat atas argumen CLI runner.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum CliCommand {
+    /// Menampilkan teks bantuan penggunaan lalu keluar dengan status 0.
+    Help,
+    /// Menjalankan pemeriksaan konektivitas Wayland.
+    WaylandCheck,
+    /// Menginspeksi simbol import executable target.
+    Inspect(String),
+    /// Menjalankan executable target (subcommand `run` maupun direct-run).
+    Run,
+}
+
+/// classify_cli_command - Mengklasifikasikan perintah CLI tanpa membiarkan salah aritas jatuh ke `Run`.
+///
+/// # Parameters
+/// - `args`: Seluruh argumen CLI setelah `argv[0]`.
+///
+/// # Returns
+/// `Ok(CliCommand)` untuk perintah valid.
+///
+/// # Errors
+/// Mengembalikan `USAGE` jika `args` kosong atau jumlah argumen `inspect`/`--help`/`-h`/`--wayland-check` salah.
+pub(crate) fn classify_cli_command(args: &[String]) -> Result<CliCommand, String> {
+    let Some(cmd) = args.first().map(String::as_str) else {
+        return Err(USAGE.to_string());
+    };
+    match cmd {
+        "--help" | "-h" => {
+            if args.len() == 1 {
+                Ok(CliCommand::Help)
+            } else {
+                Err(USAGE.to_string())
+            }
+        }
+        "--wayland-check" => {
+            if args.len() == 1 {
+                Ok(CliCommand::WaylandCheck)
+            } else {
+                Err(USAGE.to_string())
+            }
+        }
+        "inspect" => {
+            if args.len() == 2 {
+                Ok(CliCommand::Inspect(args[1].clone()))
+            } else {
+                Err(USAGE.to_string())
+            }
+        }
+        _ => Ok(CliCommand::Run),
+    }
+}
+
+/// resolve_env_profile_spec - Memvalidasi nilai env `PROFILE` tanpa diam-diam jatuh ke `match_exe`.
+///
+/// # Parameters
+/// - `var`: Hasil `std::env::var("PROFILE")`.
+///
+/// # Returns
+/// `Ok(None)` hanya bila `VarError::NotPresent`; `Ok(Some(val))` bila terisi non-kosong.
+///
+/// # Errors
+/// Mengembalikan pesan error jelas bila `PROFILE` kosong/whitespace atau bukan UTF-8 valid.
+pub(crate) fn resolve_env_profile_spec(
+    var: Result<String, std::env::VarError>,
+) -> Result<Option<String>, String> {
+    match var {
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            Err("PROFILE environment variable must be valid UTF-8".to_string())
+        }
+        Ok(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                Err("PROFILE must not be empty".to_string())
+            } else {
+                Ok(Some(trimmed.to_string()))
+            }
+        }
+    }
+}
+
+/// set_canonical_prefix_flag - Mengganti atau menambahkan `--prefix=<abs>` agar child PE tidak bergantung CWD.
+///
+/// # Parameters
+/// - `forwarded_flags`: Daftar flag yang akan diteruskan ke child PE.
+/// - `canonical_prefix`: Path prefix absolut hasil kanonisasi.
+pub(crate) fn set_canonical_prefix_flag(
+    forwarded_flags: &mut Vec<String>,
+    canonical_prefix: &str,
+) {
+    forwarded_flags.retain(|f| !f.starts_with("--prefix="));
+    forwarded_flags.push(format!("--prefix={canonical_prefix}"));
+}
+
 
 #[cfg(test)]
 mod tests {
@@ -871,6 +966,78 @@ mod tests {
         assert_eq!(
             cands[4],
             std::path::PathBuf::from("tools/steam-shim/build/steam.exe")
+        );
+    }
+
+    #[test]
+    fn cli_dispatch_rejects_bad_arity_for_inspect_help_and_wayland_check() {
+        assert_eq!(
+            super::classify_cli_command(&["-h".to_string()]),
+            Ok(super::CliCommand::Help)
+        );
+        assert_eq!(
+            super::classify_cli_command(&["--wayland-check".to_string()]),
+            Ok(super::CliCommand::WaylandCheck)
+        );
+        assert_eq!(
+            super::classify_cli_command(&["inspect".to_string(), "a.exe".to_string()]),
+            Ok(super::CliCommand::Inspect("a.exe".to_string()))
+        );
+        assert_eq!(
+            super::classify_cli_command(&["PROFILE=demo".to_string(), "Game.exe".to_string()]),
+            Ok(super::CliCommand::Run)
+        );
+        assert!(super::classify_cli_command(&["inspect".to_string()]).is_err());
+        assert!(
+            super::classify_cli_command(&[
+                "inspect".to_string(),
+                "a.exe".to_string(),
+                "b.exe".to_string()
+            ])
+            .is_err()
+        );
+        assert!(super::classify_cli_command(&["-h".to_string(), "extra".to_string()]).is_err());
+        assert!(super::classify_cli_command(&["--help".to_string(), "extra".to_string()]).is_err());
+        assert!(
+            super::classify_cli_command(&["--wayland-check".to_string(), "extra".to_string()])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn cli_resolve_env_profile_spec_rejects_empty_and_non_unicode_instead_of_fallback() {
+        assert_eq!(
+            super::resolve_env_profile_spec(Err(std::env::VarError::NotPresent)),
+            Ok(None)
+        );
+        assert_eq!(
+            super::resolve_env_profile_spec(Ok("demo".to_string())),
+            Ok(Some("demo".to_string()))
+        );
+        assert!(super::resolve_env_profile_spec(Ok(String::new())).is_err());
+        assert!(super::resolve_env_profile_spec(Ok("   ".to_string())).is_err());
+        assert!(
+            super::resolve_env_profile_spec(Err(std::env::VarError::NotUnicode(
+                std::ffi::OsString::from("bad")
+            )))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn cli_set_canonical_prefix_flag_replaces_relative_prefix_for_children() {
+        let mut flags = vec!["--prefix=./rel_pfx".to_string(), "--stub-wintrust".to_string()];
+        super::set_canonical_prefix_flag(&mut flags, "/abs/pfx");
+        assert_eq!(
+            flags,
+            vec!["--stub-wintrust".to_string(), "--prefix=/abs/pfx".to_string()]
+        );
+
+        let mut empty_flags = vec!["--stub-wintrust".to_string()];
+        super::set_canonical_prefix_flag(&mut empty_flags, "/abs/pfx2");
+        assert_eq!(
+            empty_flags,
+            vec!["--stub-wintrust".to_string(), "--prefix=/abs/pfx2".to_string()]
         );
     }
 }
