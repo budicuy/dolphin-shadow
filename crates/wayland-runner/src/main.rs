@@ -3,6 +3,7 @@
 
 mod backend;
 mod cli;
+mod profile;
 mod win32;
 
 use std::path::Path;
