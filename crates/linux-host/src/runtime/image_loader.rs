@@ -19,7 +19,7 @@ use crate::dxvk_support_api::{
 };
 use crate::platform::filesystem::HostFilesystem;
 use crate::runtime::module_loader::ModuleLoader;
-use crate::msvcrt_api::resolve_msvcrt_symbol;
+use crate::win32::msvcrt::resolve_msvcrt_symbol;
 use crate::platform::ntsync_device::LinuxNtSyncDevice;
 use crate::runtime::sync_primitives::FutexLock;
 use crate::platform::syscall::{FileDescriptor, sys_write};
@@ -453,20 +453,20 @@ pub fn load_and_run_executable_with_options(
     );
     loader.builtins_mut().register_with_priority(
         "vcruntime140.dll",
-        crate::crt_wave5a::BUILTIN_VCRUNTIME140_HANDLE,
-        crate::crt_wave5a::resolve_vcruntime140_symbol,
+        crate::win32::msvcrt::BUILTIN_VCRUNTIME140_HANDLE,
+        crate::win32::msvcrt::resolve_vcruntime140_symbol,
         windows_runtime::core::module_table::BuiltinPriority::FallbackAfterDisk,
     );
     loader.builtins_mut().register_with_priority(
         "msvcp140.dll",
-        crate::crt_wave5a::BUILTIN_MSVCP140_HANDLE,
-        crate::crt_wave5a::resolve_msvcp140_symbol,
+        crate::win32::msvcrt::BUILTIN_MSVCP140_HANDLE,
+        crate::win32::msvcrt::resolve_msvcp140_symbol,
         windows_runtime::core::module_table::BuiltinPriority::FallbackAfterDisk,
     );
     loader.builtins_mut().register_with_priority(
         "concrt140.dll",
-        crate::crt_wave5a::BUILTIN_CONCRT140_HANDLE,
-        crate::crt_wave5a::resolve_concrt140_symbol,
+        crate::win32::msvcrt::BUILTIN_CONCRT140_HANDLE,
+        crate::win32::msvcrt::resolve_concrt140_symbol,
         windows_runtime::core::module_table::BuiltinPriority::FallbackAfterDisk,
     );
     loader.builtins_mut().register(

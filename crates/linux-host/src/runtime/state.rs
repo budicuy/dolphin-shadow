@@ -18,7 +18,7 @@ use windows_runtime::core::virtual_memory::VirtualMemoryTracker;
 use windows_runtime::sync::ntsync::NtSyncBackend;
 
 use crate::runtime::module_loader::ModuleLoader;
-use crate::msvcrt_api::CrtFile;
+use crate::win32::msvcrt::CrtFile;
 use crate::platform::allocator::MmapAllocator;
 use crate::platform::ntsync_device::LinuxNtSyncDevice;
 use crate::platform::seh_host::VectoredHandlerTable;

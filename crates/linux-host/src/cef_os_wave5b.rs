@@ -3,7 +3,7 @@
 
 use portable_executable::{SymbolLookup, VirtualAddress};
 use crate::define_traced_stub;
-use crate::msvcrt_api::msvcrt_abort;
+use crate::win32::msvcrt::msvcrt_abort;
 use crate::platform::syscall::sys_clock_gettime_monotonic_ns;
 use crate::runtime::traced_stub::{StubReturnKind, log_traced_stub_once};
 use crate::win64_api::{

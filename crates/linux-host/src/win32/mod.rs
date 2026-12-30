@@ -4,3 +4,4 @@
 pub mod dwrite;
 pub mod handles;
 pub mod misc;
+pub mod msvcrt;

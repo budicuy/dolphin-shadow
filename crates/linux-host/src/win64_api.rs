@@ -2559,7 +2559,7 @@ pub fn resolve_kernel32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddres
 /// # Context
 /// Melayani seluruh simbol `kernel32.dll` dan `msvcrt.dll` yang terdaftar.
 pub fn handler_address(id: SymbolId) -> VirtualAddress {
-    if let Some(addr) = crate::msvcrt_api::handler_address(id) {
+    if let Some(addr) = crate::win32::msvcrt::handler_address(id) {
         return addr;
     }
     if let Some(addr) = crate::dxvk_support_api::handler_address(id) {

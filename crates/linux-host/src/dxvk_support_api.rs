@@ -784,7 +784,7 @@ pub fn resolve_ntdll_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> 
             (crate::win64_api::win64_remove_vectored_exception_handler as *const ()).addr()
         }
         "RtlVerifyVersionInfo" => (ntdll_rtl_verify_version_info as *const ()).addr(),
-        "__C_specific_handler" => (crate::crt_wave5a::vcr_c_specific_handler as *const ()).addr(),
+        "__C_specific_handler" => (crate::win32::msvcrt::vcr_c_specific_handler as *const ()).addr(),
         _ => return None,
     };
     Some(VirtualAddress::new(u64::try_from(addr).ok()?))

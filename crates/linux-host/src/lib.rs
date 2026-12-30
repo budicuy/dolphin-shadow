@@ -5,7 +5,6 @@
 
 pub mod platform;
 pub mod cef_os_wave5b;
-pub mod crt_wave5a;
 pub mod crypto_provider;
 pub mod crypto_wintrust_api;
 pub mod dxvk_support_api;
@@ -15,7 +14,6 @@ pub mod ipc;
 pub mod iocp_threadpool_api;
 pub mod kernel32_wave3a;
 mod kernel32_wave3a_stubs;
-pub mod msvcrt_api;
 pub mod os_builtins_wave3a;
 pub mod os_wave5a;
 pub mod scm_device_api;
