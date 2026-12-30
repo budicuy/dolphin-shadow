@@ -870,4 +870,28 @@ mod tests {
             assert!(!should_log_present_frame(frame, 0), "unexpected log at frame {frame}");
         }
     }
+
+    #[test]
+    fn vulkan_thunks_cover_dx12_vkd3d_core_functions() {
+        for name in [
+            "vkBindBufferMemory2",
+            "vkBindImageMemory2",
+            "vkCmdPushDescriptorSetKHR",
+            "vkCmdDrawMeshTasksEXT",
+            "vkCmdBuildAccelerationStructuresKHR",
+            "vkQueueSubmit2",
+            "vkWaitSemaphores",
+            "vkSignalSemaphore",
+            "vkGetSemaphoreCounterValue",
+        ] {
+            assert!(
+                vulkan_thunks::resolve_device_thunk(name, 0x5555).is_some(),
+                "missing device thunk for vkd3d-proton function: {name}"
+            );
+            assert!(
+                vulkan_thunks::resolve_instance_thunk(name, 0x6666).is_some(),
+                "missing instance thunk for vkd3d-proton function: {name}"
+            );
+        }
+    }
 }
