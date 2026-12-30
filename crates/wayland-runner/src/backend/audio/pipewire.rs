@@ -252,7 +252,6 @@ pub enum AudioBackendMode {
 
 impl AudioBackendMode {
     /// label - Mengembalikan nama manusiawi backend audio aktif.
-    #[cfg(test)]
     pub fn label(&self) -> &'static str {
         match self {
             Self::PipeWire => "PipeWire",

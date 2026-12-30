@@ -5,16 +5,12 @@ use smallvec::SmallVec;
 use std::sync::{Mutex, OnceLock};
 
 use windows_runtime::core::gpu_select::{
-    GpuDescriptor, GpuDeviceType, GpuSelector, select_and_order_gpus,
+    GpuDescriptor, GpuDeviceType, GpuSelector, GpuVendor, select_and_order_gpus,
 };
-#[cfg(test)]
-use windows_runtime::core::gpu_select::GpuVendor;
 
 use super::bridge::{
-    VK_ERROR_INITIALIZATION_FAILED, VK_INCOMPLETE, VK_SUCCESS,
+    VK_ERROR_INITIALIZATION_FAILED, VK_INCOMPLETE, VK_SUCCESS, VulkanLibrary, lock_loader,
 };
-#[cfg(test)]
-use super::bridge::{VulkanLibrary, lock_loader};
 
 /// VkPhysicalDevicePropertiesHeader - Layout ABI `VkPhysicalDeviceProperties` Vulkan 1.x (824 byte).
 #[repr(C)]
@@ -67,7 +63,6 @@ impl VkPhysicalDevicePropertiesHeader {
 }
 
 /// VulkanGpuInfo - Ringkasan satu GPU Vulkan hasil probe.
-#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VulkanGpuInfo {
     /// Indeks asli dari loader Vulkan.
@@ -85,7 +80,6 @@ pub struct VulkanGpuInfo {
 }
 
 /// VulkanProbeReport - Laporan hasil probe Vulkan host.
-#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VulkanProbeReport {
     /// Versi Vulkan instance tertinggi yang didukung loader.
@@ -229,8 +223,7 @@ pub(super) fn descriptor_from_props(props: &VkPhysicalDevicePropertiesHeader) ->
 /// Mengembalikan `Err(String)` bila `libvulkan.so.1` atau `vkCreateInstance` gagal.
 ///
 /// # Context
-/// Dipakai oleh perintah diagnostik `dolphin-shadow doctor` (Task 5).
-#[cfg(test)]
+/// Dipakai oleh perintah diagnostik `dolphin-shadow doctor`.
 pub fn probe_vulkan_gpus(selector: &GpuSelector) -> Result<VulkanProbeReport, String> {
     let vk = VulkanLibrary::get()?;
     let _guard = lock_loader();

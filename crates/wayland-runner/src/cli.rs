@@ -9,7 +9,7 @@ use windows_runtime::core::compat_config::{
 };
 use windows_runtime::core::path::DriveLetter;
 
-const USAGE: &str = "usage: dolphin-shadow <inspect <file> | [run] [PROFILE=<id|path>] [PREFIX=<dir>] [--profile=<id|path>] [--no-profile] [--prefix=<dir>] [--drive=<L>=<path>] [--use-steam-shim] [--steam-shim-path=<path>] [--emulate-parent-process=<name>] [--block-first-net-req] [--stub-wintrust] [--compat-builtin-dos-stub] [--driver-mode=safe|host] [--trace-loader] [--trace-symbols | --trace-module=<csv>] [--] <exe> [guest-args...] | --wayland-check>\n";
+const USAGE: &str = "usage: dolphin-shadow <doctor | inspect <file> | [run] [PROFILE=<id|path>] [PREFIX=<dir>] [GPU=<spec>] [--profile=<id|path>] [--no-profile] [--prefix=<dir>] [--gpu=<spec>] [--drive=<L>=<path>] [--use-steam-shim] [--steam-shim-path=<path>] [--emulate-parent-process=<name>] [--block-first-net-req] [--stub-wintrust] [--compat-builtin-dos-stub] [--driver-mode=safe|host] [--trace-loader] [--trace-symbols | --trace-module=<csv>] [--] <exe> [guest-args...] | --wayland-check>\n";
 
 
 pub(crate) struct ParsedRunArgs {
@@ -473,6 +473,8 @@ pub(crate) fn resolve_steam_shim_candidates(
 pub(crate) enum CliCommand {
     /// Menampilkan teks bantuan penggunaan lalu keluar dengan status 0.
     Help,
+    /// Menjalankan pemeriksaan diagnostik lingkungan Linux modern.
+    Doctor,
     /// Menjalankan pemeriksaan konektivitas Wayland.
     WaylandCheck,
     /// Menginspeksi simbol import executable target.
@@ -499,6 +501,13 @@ pub(crate) fn classify_cli_command(args: &[String]) -> Result<CliCommand, String
         "--help" | "-h" => {
             if args.len() == 1 {
                 Ok(CliCommand::Help)
+            } else {
+                Err(USAGE.to_string())
+            }
+        }
+        "doctor" | "--doctor" => {
+            if args.len() == 1 {
+                Ok(CliCommand::Doctor)
             } else {
                 Err(USAGE.to_string())
             }

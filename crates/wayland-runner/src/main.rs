@@ -3,6 +3,7 @@
 
 mod backend;
 mod cli;
+mod doctor;
 mod graphics_sync;
 mod profile;
 mod win32;
@@ -20,7 +21,7 @@ use windows_runtime::core::compat_config::{
 use windows_runtime::core::path::{DriveLetter, DriveMap};
 use windows_runtime::symbols::SymbolRegistry;
 
-const USAGE: &str = "usage: dolphin-shadow <inspect <file> | [run] [PROFILE=<id|path>] [PREFIX=<dir>] [--profile=<id|path>] [--no-profile] [--prefix=<dir>] [--drive=<L>=<path>] [--use-steam-shim] [--steam-shim-path=<path>] [--emulate-parent-process=<name>] [--block-first-net-req] [--stub-wintrust] [--compat-builtin-dos-stub] [--driver-mode=safe|host] [--trace-loader] [--trace-symbols | --trace-module=<csv>] [--] <exe> [guest-args...] | --wayland-check>\n";
+const USAGE: &str = "usage: dolphin-shadow <doctor | inspect <file> | [run] [PROFILE=<id|path>] [PREFIX=<dir>] [GPU=<spec>] [--profile=<id|path>] [--no-profile] [--prefix=<dir>] [--gpu=<spec>] [--drive=<L>=<path>] [--use-steam-shim] [--steam-shim-path=<path>] [--emulate-parent-process=<name>] [--block-first-net-req] [--stub-wintrust] [--compat-builtin-dos-stub] [--driver-mode=safe|host] [--trace-loader] [--trace-symbols | --trace-module=<csv>] [--] <exe> [guest-args...] | --wayland-check>\n";
 
 
 fn resolve_bool_opt(cli: bool, env_key: &str, profile_val: Option<bool>) -> bool {
@@ -426,6 +427,7 @@ fn run_cli() -> Result<i32, String> {
             print!("{USAGE}");
             Ok(0)
         }
+        cli::CliCommand::Doctor => Ok(doctor::run_doctor()),
         cli::CliCommand::WaylandCheck => {
             let mut conn = backend::wayland::WaylandConnection::connect()?;
             let (w, h) = conn.output_dimensions();
