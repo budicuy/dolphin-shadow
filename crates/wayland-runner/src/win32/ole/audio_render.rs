@@ -219,9 +219,12 @@ pub(super) extern "win64" fn ac_initialize_shared_audio_stream(
     _this: *mut AudioClientObj,
     _flags: u32,
     _period_frames: u32,
-    _fmt: *const u8,
+    fmt: *const u8,
     _session: *const GuidLayout,
 ) -> u32 {
+    if !fmt.is_null() && !is_mix_format_compatible(fmt) {
+        return AUDCLNT_E_UNSUPPORTED_FORMAT;
+    }
     S_OK
 }
 pub(super) extern "win64" fn ac_get_service(this: *mut AudioClientObj, iid: *const GuidLayout, out: *mut *mut u8) -> u32 {

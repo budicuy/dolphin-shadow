@@ -517,6 +517,26 @@ use portable_executable::SymbolLookup;
                 "Initialize with unsupported 16-ch format must return AUDCLNT_E_UNSUPPORTED_FORMAT"
             );
 
+            // IAudioClient3::InitializeSharedAudioStream must also reject unsupported 16-ch format.
+            let mut client3_raw: *mut u8 = core::ptr::null_mut();
+            assert_eq!(
+                ((*(*dev).vtbl).activate)(dev, &IID_IAUDIO_CLIENT3, 1, core::ptr::null(), &mut client3_raw),
+                S_OK
+            );
+            let client3 = client3_raw.cast::<AudioClientObj>();
+            let hr_shared3 = ((*(*client3).vtbl).initialize_shared_audio_stream)(
+                client3,
+                0,
+                480,
+                fmt16.as_ptr(),
+                core::ptr::null(),
+            );
+            assert_eq!(
+                hr_shared3, 0x8889_0008,
+                "IAudioClient3::InitializeSharedAudioStream must reject unsupported 16-ch format"
+            );
+            assert_eq!(((*(*client3).vtbl).release)(client3), 0);
+
             assert_eq!(((*(*client).vtbl).release)(client), 0);
             assert_eq!(((*(*dev).vtbl).release)(dev), 0);
             assert_eq!(((*(*enumerator).vtbl).release)(enumerator), 0);

@@ -683,21 +683,31 @@ pub(crate) extern "win64" fn k32_query_full_process_image_name_w(
     // SAFETY: `size_ptr` readable/writable 4 byte.
     let cap = unsafe { size_ptr.read() };
     let self_pid = crate::platform::syscall::sys_getpid();
-    let remote_pid = if proc_handle == 0 || proc_handle == u64::MAX {
+    let mut is_self_handle = proc_handle == 0 || proc_handle == u64::MAX;
+    let remote_pid = if is_self_handle {
         None
     } else {
-        with_active_runtime(|state| match state.handles.get(Handle(proc_handle)) {
-            Some(windows_runtime::core::handle_table::HandleEntry::RemoteProcess(pid))
-                if pid.0 != self_pid =>
-            {
+        let lookup = with_active_runtime(|state| match state.handles.get(Handle(proc_handle)) {
+            Some(windows_runtime::core::handle_table::HandleEntry::RemoteProcess(pid)) => {
                 Some(pid.0)
             }
             Some(windows_runtime::core::handle_table::HandleEntry::ChildProcess(cid)) => {
-                state.process_manager.pid_for(cid).filter(|&p| p != self_pid)
+                state.process_manager.pid_for(cid)
             }
             _ => None,
         })
-        .flatten()
+        .flatten();
+        match lookup {
+            Some(pid) if pid == self_pid => {
+                is_self_handle = true;
+                None
+            }
+            Some(pid) => Some(pid),
+            None => {
+                set_current_last_error(ERROR_INVALID_HANDLE);
+                return 0;
+            }
+        }
     };
     if let Some(rpid) = remote_pid {
         let ipc_root = crate::ipc::namespace::active_ipc_root();
@@ -731,24 +741,30 @@ pub(crate) extern "win64" fn k32_query_full_process_image_name_w(
                 let s = core::str::from_utf8(&full).ok()?;
                 Some(windows_runtime::core::unicode::utf8_to_utf16le(s))
             });
-        if let Some(wide) = path_opt {
-            let cap_usize = usize::try_from(cap).unwrap_or(0);
-            if buf.is_null() || cap_usize <= wide.len() {
-                set_current_last_error(ERROR_INSUFFICIENT_BUFFER);
-                // SAFETY: `size_ptr` non-null writable.
-                unsafe { size_ptr.write(u32::try_from(wide.len()).unwrap_or(0)) };
-                return 0;
-            }
-            // SAFETY: `buf` writable minimal `wide.len() + 1` words.
-            unsafe {
-                for (i, &w) in wide.iter().enumerate() {
-                    buf.add(i).write_unaligned(w);
-                }
-                buf.add(wide.len()).write_unaligned(0);
-                size_ptr.write(u32::try_from(wide.len()).unwrap_or(0));
-            }
-            return 1;
+        let Some(wide) = path_opt else {
+            set_current_last_error(ERROR_INVALID_HANDLE);
+            return 0;
+        };
+        let cap_usize = usize::try_from(cap).unwrap_or(0);
+        if buf.is_null() || cap_usize <= wide.len() {
+            set_current_last_error(ERROR_INSUFFICIENT_BUFFER);
+            // SAFETY: `size_ptr` non-null writable.
+            unsafe { size_ptr.write(u32::try_from(wide.len()).unwrap_or(0)) };
+            return 0;
         }
+        // SAFETY: `buf` writable minimal `wide.len() + 1` words.
+        unsafe {
+            for (i, &w) in wide.iter().enumerate() {
+                buf.add(i).write_unaligned(w);
+            }
+            buf.add(wide.len()).write_unaligned(0);
+            size_ptr.write(u32::try_from(wide.len()).unwrap_or(0));
+        }
+        return 1;
+    }
+    if !is_self_handle {
+        set_current_last_error(ERROR_INVALID_HANDLE);
+        return 0;
     }
     let written = win64_get_module_file_name_w(0, buf, cap);
     // SAFETY: `size_ptr` telah divalidasi non-null dan writable 4 byte.

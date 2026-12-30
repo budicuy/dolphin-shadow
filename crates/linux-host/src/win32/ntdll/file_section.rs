@@ -434,7 +434,7 @@ pub(crate) extern "win64" fn ntdll_nt_query_virtual_memory_impl(
     info_len: u64,
     return_len: *mut u64,
 ) -> u32 {
-    if info_buf.is_null() {
+    if info_buf.is_null() && !(info_class == 2 && info_len == 0) {
         return STATUS_INVALID_PARAMETER;
     }
     if info_class == 0 {

@@ -656,54 +656,116 @@ fn module_loader_query_module_region_returns_mem_image_and_section_protect() {
 
 #[test]
 fn enum_process_modules_and_get_module_file_name_never_leak_host_sentinels() {
-    let fs = HostFilesystem::new(b"/tmp");
-    let mut loader = ModuleLoader::new(fs, VirtualAddress::new(0x1_4000_0000));
+    let _serial = crate::win32::kernel32::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
     let peb = match crate::runtime::thread::ProcessPeb::allocate(0x1_4000_0000, 8) {
         Ok(p) => p,
         Err(err) => panic!("expected ProcessPeb: {err:?}"),
     };
     let _peb_guard = crate::runtime::thread::ActiveProcessPebGuard::install(&peb);
 
-    // Daftarkan 40+ builtin dengan alamat sentinel host (>= GUEST_VA_MAX, menyerupai 0x55..).
-    for idx in 0u64..42 {
-        let sentinel = ModuleHandle(0x0000_5555_0000_0000 + (idx << 16));
-        let name: &'static str = match idx {
-            0 => "ntdll.dll",
-            1 => "kernel32.dll",
-            2 => "user32.dll",
-            _ => "gdi32.dll",
-        };
-        if idx < 4 {
-            loader.builtins_mut().register(name, sentinel, probe_ordinal_builtin_resolver);
-        }
-    }
-    let sentinel_unloaded = ModuleHandle(0x0000_5555_0002_0000);
-    // Hanya tautkan modul nyata (< 0x5000_0000_0000) ke PEB->Ldr.
-    peb.append_ldr_module(
-        0x1_4000_0000,
-        0x1000,
-        0x20_0000,
-        &windows_runtime::core::unicode::utf8_to_utf16le(r"D:\app.exe"),
-        &windows_runtime::core::unicode::utf8_to_utf16le("app.exe"),
-        false,
-        0x0000_4000,
-    );
-    peb.append_ldr_module(
-        0x2_0000_0000,
+    let mut state = crate::win32::kernel32::tests::make_test_state_for_sibling();
+    // Daftarkan seluruh 66 builtin (40+ .rodata sentinels >= GUEST_VA_MAX) termasuk FallbackAfterDisk.
+    crate::win32::register_core_builtins(state.module_loader.builtins_mut());
+    // Simulasikan 1 extra_builtin yang sudah pre-mapped < GUEST_VA_MAX tetapi BELUM dimuat ke PEB->Ldr.
+    let pre_mapped_unloaded = ModuleHandle(0x2_1234_0000);
+    state.module_loader.builtins_mut().register_with_metadata(
+        "winhttp.dll",
+        pre_mapped_unloaded,
+        probe_ordinal_builtin_resolver,
+        windows_runtime::core::module_table::BuiltinPriority::OverrideDisk,
+        0x4000,
         0,
-        0x4_0000,
-        &windows_runtime::core::unicode::utf8_to_utf16le(r"C:\windows\system32\ntdll.dll"),
-        &windows_runtime::core::unicode::utf8_to_utf16le("ntdll.dll"),
-        true,
-        0x0000_4000,
+        br"C:\windows\system32\winhttp.dll",
     );
 
-    let bases = peb.enum_ldr_module_bases();
-    assert_eq!(bases.as_slice(), &[0x1_4000_0000, 0x2_0000_0000]);
-    for &b in &bases {
-        assert!(b < crate::runtime::guest_va::GUEST_VA_MAX, "leaked host addr: {b:#x}");
+    let mut ctx = match ThreadContext::allocate(0x1_4000_0000, 0x7FFF_1000, 0x7FFF_0000) {
+        Ok(c) => c,
+        Err(err) => panic!("ThreadContext failed: {err:?}"),
+    };
+    // Muat hanya ntdll.dll, kernel32.dll, dan 1 FallbackAfterDisk (vcruntime140.dll, absen di disk).
+    let Ok(ntdll_h) = state.module_loader.load_library("ntdll.dll", &mut ctx) else {
+        panic!("load ntdll failed");
+    };
+    let Ok(k32_h) = state.module_loader.load_library("kernel32.dll", &mut ctx) else {
+        panic!("load kernel32 failed");
+    };
+    let Ok(vcrt_h) = state.module_loader.load_library("vcruntime140.dll", &mut ctx) else {
+        panic!("load FallbackAfterDisk vcruntime140 failed");
+    };
+
+    assert!(ntdll_h.0 < crate::runtime::guest_va::GUEST_VA_MAX);
+    assert!(k32_h.0 < crate::runtime::guest_va::GUEST_VA_MAX);
+    assert!(
+        vcrt_h.0 < crate::runtime::guest_va::GUEST_VA_MAX,
+        "FallbackAfterDisk builtin must be promoted below GUEST_VA_MAX, got {:#x}",
+        vcrt_h.0
+    );
+
+    let unloaded_sentinel = crate::win32::handles::pe64_module_handle_for(
+        crate::win32::handles::BUILTIN_SHELL32_HANDLE,
+    );
+    assert!(
+        state.module_loader.get_module_file_name_w(unloaded_sentinel).is_none(),
+        "unloaded host sentinel must not return path"
+    );
+    assert!(
+        state.module_loader.module_info_for_handle(unloaded_sentinel).is_none(),
+        "unloaded host sentinel must not return module info"
+    );
+    assert!(
+        state.module_loader.get_module_file_name_w(pre_mapped_unloaded).is_none(),
+        "unloaded pre-mapped extra_builtin not in PEB->Ldr must not return path"
+    );
+    assert!(
+        state.module_loader.module_info_for_handle(pre_mapped_unloaded).is_none(),
+        "unloaded pre-mapped extra_builtin not in PEB->Ldr must not return module info"
+    );
+
+    let lock = crate::runtime::sync_primitives::FutexLock::new(state);
+    let _rt_guard = crate::win32::kernel32::ActiveRuntimeGuard::install(&lock);
+
+    // K32EnumProcessModules wajib hanya mengembalikan modul yang ada di PEB->Ldr (< GUEST_VA_MAX).
+    let Some(enum_va) = crate::win32::kernel32::resolve_kernel32_symbol(SymbolLookup::Name(
+        "K32EnumProcessModules",
+    )) else {
+        panic!("missing K32EnumProcessModules");
+    };
+    let Some(gmh_va) = crate::win32::kernel32::resolve_kernel32_symbol(SymbolLookup::Name(
+        "GetModuleHandleW",
+    )) else {
+        panic!("missing GetModuleHandleW");
+    };
+    // SAFETY: Signature fungsi cocok dengan ABI `extern "win64"`.
+    unsafe {
+        let enum_fn: extern "win64" fn(u64, *mut u64, u32, *mut u32) -> i32 =
+            core::mem::transmute(core::ptr::with_exposed_provenance::<()>(
+                usize::try_from(enum_va.as_u64()).unwrap_or(0),
+            ));
+        let gmh_w: extern "win64" fn(*const u16) -> u64 =
+            core::mem::transmute(core::ptr::with_exposed_provenance::<()>(
+                usize::try_from(gmh_va.as_u64()).unwrap_or(0),
+            ));
+        let mut out = [0u64; 32];
+        let mut needed = 0u32;
+        assert_eq!(enum_fn(u64::MAX, out.as_mut_ptr(), 32 * 8, &mut needed), 1);
+        let count = usize::try_from(needed / 8).unwrap_or(0);
+        assert_eq!(count, 3, "expected exactly ntdll, kernel32, vcruntime140 in PEB->Ldr");
+        for &h in &out[..count] {
+            assert!(h < crate::runtime::guest_va::GUEST_VA_MAX, "leaked host addr: {h:#x}");
+        }
+        assert!(out[..count].contains(&ntdll_h.0));
+        assert!(out[..count].contains(&k32_h.0));
+        assert!(out[..count].contains(&vcrt_h.0));
+
+        // GetModuleHandleW pada builtin belum dimuat wajib mengembalikan 0 (nol sentinel 0x55..).
+        let mut shell32_w = windows_runtime::core::unicode::utf8_to_utf16le("shell32.dll");
+        shell32_w.push(0);
+        assert_eq!(gmh_w(shell32_w.as_ptr()), 0, "GetModuleHandleW leaked unloaded shell32 sentinel");
+        let mut winhttp_w = windows_runtime::core::unicode::utf8_to_utf16le("winhttp.dll");
+        winhttp_w.push(0);
+        assert_eq!(gmh_w(winhttp_w.as_ptr()), 0, "GetModuleHandleW leaked unloaded winhttp");
+        let mut ntdll_w = windows_runtime::core::unicode::utf8_to_utf16le("ntdll.dll");
+        ntdll_w.push(0);
+        assert_eq!(gmh_w(ntdll_w.as_ptr()), ntdll_h.0);
     }
-    // Builtin sentinel host yang belum dipromosikan tidak boleh mengembalikan path maupun info.
-    assert!(loader.get_module_file_name_w(sentinel_unloaded).is_none());
-    assert!(loader.module_info_for_handle(sentinel_unloaded).is_none());
 }

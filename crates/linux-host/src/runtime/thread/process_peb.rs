@@ -37,8 +37,8 @@ const DEFAULT_DESKTOP_INFO: &str = r"WinSta0\Default";
 const DEFAULT_DLL_PATH: &str = r"C:\windows\system32;C:\windows";
 
 static ACTIVE_PEB_ADDR: AtomicU64 = AtomicU64::new(0);
-static ACTIVE_IMAGE_PATH_PTR: AtomicPtr<u16> = AtomicPtr::new(core::ptr::null_mut());
-static ACTIVE_IMAGE_PATH_WORDS: AtomicUsize = AtomicUsize::new(0);
+static ACTIVE_IMAGE_PATH: FutexLock<Option<smallvec::SmallVec<[u16; 256]>>> =
+    FutexLock::new(None);
 static ACTIVE_PEB_PTR: AtomicPtr<ProcessPeb> = AtomicPtr::new(core::ptr::null_mut());
 
 /// ProcessPeb - Kepemilikan tunggal `PEB`, `PEB_LDR_DATA`, `RTL_USER_PROCESS_PARAMETERS`, dan arena string proses.
@@ -353,8 +353,9 @@ impl ProcessPeb {
                 self.image_path_ptr.store(img_ptr, Ordering::Release);
                 self.image_path_words.store(words, Ordering::Release);
                 if ACTIVE_PEB_PTR.load(Ordering::Acquire) == core::ptr::from_ref(self).cast_mut() {
-                    ACTIVE_IMAGE_PATH_PTR.store(img_ptr, Ordering::Release);
-                    ACTIVE_IMAGE_PATH_WORDS.store(words, Ordering::Release);
+                    let mut snap = smallvec::SmallVec::<[u16; 256]>::new();
+                    snap.extend_from_slice(core::slice::from_raw_parts(img_ptr.cast_const(), words));
+                    *ACTIVE_IMAGE_PATH.lock() = Some(snap);
                 }
             }
             (*params).command_line = append_utf16_into_arena(
@@ -438,11 +439,12 @@ impl ProcessPeb {
         let ptr = core::ptr::from_ref(self).cast_mut();
         ACTIVE_PEB_PTR.store(ptr, Ordering::Release);
         ACTIVE_PEB_ADDR.store(self.peb_addr(), Ordering::Release);
-        ACTIVE_IMAGE_PATH_PTR.store(self.image_path_ptr.load(Ordering::Acquire), Ordering::Release);
-        ACTIVE_IMAGE_PATH_WORDS.store(
-            self.image_path_words.load(Ordering::Acquire),
-            Ordering::Release,
-        );
+        let snap = self.image_path_utf16().map(|slice| {
+            let mut copy = smallvec::SmallVec::<[u16; 256]>::new();
+            copy.extend_from_slice(slice);
+            copy
+        });
+        *ACTIVE_IMAGE_PATH.lock() = snap;
     }
 
     /// unregister_if_active - Mengosongkan pointer global `ACTIVE_PEB_*` bila masih menunjuk `self`.
@@ -458,8 +460,7 @@ impl ProcessPeb {
             .is_ok()
         {
             ACTIVE_PEB_ADDR.store(0, Ordering::Release);
-            ACTIVE_IMAGE_PATH_PTR.store(core::ptr::null_mut(), Ordering::Release);
-            ACTIVE_IMAGE_PATH_WORDS.store(0, Ordering::Release);
+            *ACTIVE_IMAGE_PATH.lock() = None;
         }
     }
 }
@@ -493,18 +494,12 @@ pub fn update_active_current_directory(new_dir_dos: &str) {
     }
 }
 
-/// active_peb_image_path_utf16 - Mengembalikan irisan UTF-16LE `ImagePathName` dari `ProcessPeb` aktif.
+/// active_peb_image_path_utf16 - Mengembalikan salinan dimiliki UTF-16LE `ImagePathName` dari `ProcessPeb` aktif.
 ///
 /// # Returns
-/// `Some(&[u16])` bila proses aktif memiliki `ProcessPeb` dengan `ImagePathName` terisi.
-pub fn active_peb_image_path_utf16() -> Option<&'static [u16]> {
-    let ptr = ACTIVE_IMAGE_PATH_PTR.load(Ordering::Acquire);
-    let words = ACTIVE_IMAGE_PATH_WORDS.load(Ordering::Acquire);
-    if ptr.is_null() || words == 0 {
-        return None;
-    }
-    // SAFETY: Buffer `ImagePathName` pada arena `ProcessPeb` bersifat immutable selama guard hidup.
-    Some(unsafe { core::slice::from_raw_parts(ptr.cast_const(), words) })
+/// `Some(SmallVec<[u16; 256]>)` bila proses aktif memiliki `ProcessPeb` dengan `ImagePathName` terisi.
+pub fn active_peb_image_path_utf16() -> Option<smallvec::SmallVec<[u16; 256]>> {
+    ACTIVE_IMAGE_PATH.lock().clone()
 }
 
 /// active_peb_append_ldr_module - Menambahkan modul ke `PEB->Ldr` aktif jika terpasang.

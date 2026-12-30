@@ -115,7 +115,7 @@ fn write_unicode_image_name(
             words.extend_from_slice(&utf8_to_utf16le(r"C:\app.exe"));
         }
     } else if let Some(img) = active_peb_image_path_utf16() {
-        words.extend_from_slice(img);
+        words.extend_from_slice(&img);
     } else {
         let fallback = utf8_to_utf16le(r"C:\app.exe");
         words.extend_from_slice(&fallback);
@@ -157,6 +157,16 @@ pub(crate) extern "win64" fn ntdll_nt_query_information_process_impl(
     info_len: u32,
     ret_len: *mut u32,
 ) -> u32 {
+    let Some((target_pid, target_ppid)) = resolve_target_pid_and_parent(process_handle) else {
+        // SAFETY: `ret_len` null atau valid writable 4 byte.
+        unsafe { write_ret_len(ret_len, 0) };
+        trace_named_call(
+            "ntdll.dll",
+            "NtQueryInformationProcess",
+            u64::from(STATUS_INVALID_HANDLE),
+        );
+        return STATUS_INVALID_HANDLE;
+    };
     let status = match info_class {
         // ProcessBasicInformation (0): 48 bytes
         0 => {
@@ -165,11 +175,6 @@ pub(crate) extern "win64" fn ntdll_nt_query_information_process_impl(
             if info_buf.is_null() || info_len < 48 {
                 STATUS_INFO_LENGTH_MISMATCH
             } else {
-                let Some((pid, ppid)) = resolve_target_pid_and_parent(process_handle) else {
-                    // SAFETY: `ret_len` null atau valid writable 4 byte.
-                    unsafe { write_ret_len(ret_len, 0) };
-                    return STATUS_INVALID_HANDLE;
-                };
                 let peb = if is_self_process_handle(process_handle) {
                     active_peb_addr()
                 } else {
@@ -182,8 +187,8 @@ pub(crate) extern "win64" fn ntdll_nt_query_information_process_impl(
                     info_buf.add(0x08).cast::<u64>().write_unaligned(peb); // PebBaseAddress
                     info_buf.add(0x10).cast::<u64>().write_unaligned(0xFF); // AffinityMask
                     info_buf.add(0x18).cast::<i32>().write_unaligned(8); // BasePriority
-                    info_buf.add(0x20).cast::<u64>().write_unaligned(u64::from(pid)); // UniqueProcessId
-                    info_buf.add(0x28).cast::<u64>().write_unaligned(u64::from(ppid)); // InheritedFromUniqueProcessId
+                    info_buf.add(0x20).cast::<u64>().write_unaligned(u64::from(target_pid)); // UniqueProcessId
+                    info_buf.add(0x28).cast::<u64>().write_unaligned(u64::from(target_ppid)); // InheritedFromUniqueProcessId
                 }
                 STATUS_SUCCESS
             }

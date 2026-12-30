@@ -30,6 +30,7 @@ pub struct ThreadContext {
     pub(super) fls_slots: [FlsSlot; FLS_SLOT_COUNT],
     pub(super) fls_generations: [u32; FLS_SLOT_COUNT],
     pub(super) gs_installed: bool,
+    pub(super) sud_installed: bool,
     pub(super) owns_peb: bool,
     pub(super) control_block_ptr: *mut u8,
     pub(super) alt_stack: Option<crate::platform::crash_handler::CrashAltStackGuard>,
@@ -230,6 +231,7 @@ impl ThreadContext {
             }; FLS_SLOT_COUNT],
             fls_generations: [0; FLS_SLOT_COUNT],
             gs_installed: false,
+            sud_installed: false,
             owns_peb: true,
             control_block_ptr: core::ptr::null_mut(),
             alt_stack: None,
@@ -330,6 +332,7 @@ impl ThreadContext {
             }; FLS_SLOT_COUNT],
             fls_generations: [0; FLS_SLOT_COUNT],
             gs_installed: false,
+            sud_installed: false,
             owns_peb: false,
             control_block_ptr: core::ptr::null_mut(),
             alt_stack: None,
@@ -363,10 +366,22 @@ impl ThreadContext {
 
     /// syscall_dispatch_selector_ptr - Mengembalikan pointer byte selector SUD pada `HostTebPage`.
     pub fn syscall_dispatch_selector_ptr(&mut self) -> *mut u8 {
+        self.sud_installed = true;
         // SAFETY: `teb_mapping` berukuran `TEB_PAGE_SIZE >= size_of::<HostTebPage>()`.
         unsafe {
             let page = self.teb_mapping.cast::<HostTebPage>().as_ptr();
             core::ptr::addr_of_mut!((*page).syscall_dispatch)
+        }
+    }
+
+    /// disable_sud - Menonaktifkan filter SUD pada thread aktif bila sebelumnya dipasang.
+    pub fn disable_sud(&mut self) {
+        if self.sud_installed {
+            self.set_syscall_dispatch_selector(
+                crate::platform::syscall::SYSCALL_DISPATCH_FILTER_ALLOW,
+            );
+            crate::platform::nt_syscall_trap::disable_nt_syscall_trap_for_current_thread();
+            self.sud_installed = false;
         }
     }
 
@@ -855,6 +870,7 @@ impl ThreadContext {
 
 impl Drop for ThreadContext {
     fn drop(&mut self) {
+        self.disable_sud();
         self.reset_gs();
         let allocator = MmapAllocator::new();
         for slot in &mut self.static_tls_blocks {

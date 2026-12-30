@@ -118,7 +118,7 @@ pub(super) struct CryptProviderSgnrLayout {
 
 const _: () = assert!(core::mem::size_of::<CryptProviderSgnrLayout>() == 56);
 
-/// CryptProviderDataLayout - Representasi stabil `CRYPT_PROVIDER_DATA` untuk `WTHelperProvDataFromStateData`.
+/// CryptProviderDataLayout - Representasi stabil `CRYPT_PROVIDER_DATA` Win64 untuk `WTHelperProvDataFromStateData`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct CryptProviderDataLayout {
@@ -126,15 +126,36 @@ pub(super) struct CryptProviderDataLayout {
     pub(super) padding0: u32,
     pub(super) p_wintrust_data: u64,
     pub(super) f_opened_file: i32,
-    pub(super) dw_error: u32,
-    pub(super) cs_signers: u32,
     pub(super) padding1: u32,
+    pub(super) h_wnd_parent: u64,
+    pub(super) pg_action_id: u64,
+    pub(super) h_prov: u64,
+    pub(super) dw_error: u32,
+    pub(super) dw_reg_security_settings: u32,
+    pub(super) dw_reg_policy_settings: u32,
+    pub(super) padding2: u32,
+    pub(super) ps_pfns: u64,
+    pub(super) cdw_trust_step_errors: u32,
+    pub(super) padding3: u32,
+    pub(super) padw_trust_step_errors: u64,
+    pub(super) ch_stores: u32,
+    pub(super) padding4: u32,
+    pub(super) pah_stores: u64,
+    pub(super) dw_encoding: u32,
+    pub(super) padding5: u32,
+    pub(super) h_msg: u64,
+    pub(super) cs_signers: u32,
+    pub(super) padding6: u32,
     pub(super) pas_signers: u64,
     pub(super) cs_prov_priv_data: u32,
-    pub(super) padding2: u32,
+    pub(super) padding7: u32,
+    pub(super) pas_prov_priv_data: u64,
 }
 
-const _: () = assert!(core::mem::size_of::<CryptProviderDataLayout>() == 48);
+const _: () = assert!(core::mem::size_of::<CryptProviderDataLayout>() == 152);
+const _: () = assert!(core::mem::offset_of!(CryptProviderDataLayout, dw_error) == 0x30);
+const _: () = assert!(core::mem::offset_of!(CryptProviderDataLayout, cs_signers) == 0x78);
+const _: () = assert!(core::mem::offset_of!(CryptProviderDataLayout, pas_signers) == 0x80);
 
 /// SpcIndirectData - Algoritma hash dan digest hasil ekstraksi dari `SpcIndirectDataContent`.
 pub(super) struct SpcIndirectData {
@@ -233,10 +254,19 @@ struct WvtStateEntry {
     prov_data: Box<CryptProviderDataLayout>,
     signers: Box<[CryptProviderSgnrLayout]>,
     certs: Box<[CryptProviderCertLayout]>,
+    cert_contexts: Vec<*const super::cert_store::CertContextLayout>,
     _raw_certs: Vec<Vec<u8>>,
 }
 
-// SAFETY: Alamat `Box<CryptProviderDataLayout>`/`signers`/`certs` heap-pinned stabil selama entry berada di tabel.
+impl Drop for WvtStateEntry {
+    fn drop(&mut self) {
+        for &ctx_ptr in &self.cert_contexts {
+            let _ = super::cert_store::crypt32_free_cert_ctx(ctx_ptr);
+        }
+    }
+}
+
+// SAFETY: Alamat `Box<CryptProviderDataLayout>`/`signers`/`certs`/`cert_contexts` heap-pinned stabil selama entry berada di tabel.
 unsafe impl Send for WvtStateEntry {}
 
 static NEXT_WVT_STATE: AtomicU64 = AtomicU64::new(0xB000_0001);
@@ -250,6 +280,8 @@ pub(super) fn store_wvt_state(
 ) -> u64 {
     let handle = NEXT_WVT_STATE.fetch_add(1, Ordering::Relaxed);
     let mut cert_layouts = Vec::with_capacity(raw_certs.len().max(1));
+    let mut cert_contexts: Vec<*const super::cert_store::CertContextLayout> =
+        Vec::with_capacity(raw_certs.len());
     if raw_certs.is_empty() {
         cert_layouts.push(CryptProviderCertLayout {
             cb_struct: u32::try_from(core::mem::size_of::<CryptProviderCertLayout>()).unwrap_or(48),
@@ -259,9 +291,18 @@ pub(super) fn store_wvt_state(
         });
     } else {
         let last = raw_certs.len().saturating_sub(1);
-        for (idx, _der) in raw_certs.iter().enumerate() {
+        for (idx, der) in raw_certs.iter().enumerate() {
+            let arc_der: alloc::sync::Arc<[u8]> = alloc::sync::Arc::from(der.as_slice());
+            let ctx_ptr = super::cert_store::alloc_cert_context_from_arc(0, arc_der, idx);
+            let p_cert = if !ctx_ptr.is_null() {
+                cert_contexts.push(ctx_ptr);
+                u64::try_from(ctx_ptr.addr()).unwrap_or(0)
+            } else {
+                0
+            };
             cert_layouts.push(CryptProviderCertLayout {
                 cb_struct: u32::try_from(core::mem::size_of::<CryptProviderCertLayout>()).unwrap_or(48),
+                p_cert,
                 f_trusted_root: i32::from(idx == last && dw_error == WT_ERROR_SUCCESS),
                 dw_error,
                 ..CryptProviderCertLayout::default()
@@ -283,7 +324,7 @@ pub(super) fn store_wvt_state(
     let signers_ptr = u64::try_from(signers_box.as_mut_ptr().addr()).unwrap_or(0);
 
     let prov_data = Box::new(CryptProviderDataLayout {
-        cb_struct: u32::try_from(core::mem::size_of::<CryptProviderDataLayout>()).unwrap_or(48),
+        cb_struct: u32::try_from(core::mem::size_of::<CryptProviderDataLayout>()).unwrap_or(152),
         p_wintrust_data: wintrust_data_ptr,
         f_opened_file: 1,
         dw_error,
@@ -297,6 +338,7 @@ pub(super) fn store_wvt_state(
         prov_data,
         signers: signers_box,
         certs: certs_box,
+        cert_contexts,
         _raw_certs: raw_certs,
     });
     handle

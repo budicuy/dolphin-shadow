@@ -194,3 +194,78 @@ fn first_request_gate_ignores_zero_len_send_and_caps_initial_dns() {
     assert!(gate.should_block_send(true, SocketProtocol::StreamTcp, IpKind::NonLoopback));
     assert!(!gate.should_block_send(true, SocketProtocol::StreamTcp, IpKind::NonLoopback));
 }
+
+#[test]
+fn review_fix_ws2_fd_accept_so_linger_getsockopt_and_ipv6_sockaddr_translate() {
+    let _serial = crate::win32::kernel32::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
+    let state = crate::win32::kernel32::tests::make_test_state_for_sibling();
+    let lock = crate::runtime::sync_primitives::FutexLock::new(state);
+    let _guard = crate::win32::kernel32::ActiveRuntimeGuard::install(&lock);
+
+    // 1. FD_ACCEPT reported by WSAEnumNetworkEvents on listening socket with pending connection.
+    let listener = ws2_socket(2, 1, 6);
+    assert_ne!(listener, INVALID_SOCKET);
+    let mut addr4 = [0u8; 16];
+    addr4[0..2].copy_from_slice(&2u16.to_le_bytes());
+    addr4[4..8].copy_from_slice(&[127, 0, 0, 1]);
+    assert_eq!(ws2_bind(listener, addr4.as_ptr(), 16), 0);
+    assert_eq!(ws2_listen(listener, 2), 0);
+    let mut bound4 = [0u8; 16];
+    let mut bound4_len = 16i32;
+    assert_eq!(ws2_getsockname(listener, bound4.as_mut_ptr(), &mut bound4_len), 0);
+
+    let h_ev = ws2_create_event();
+    assert_ne!(h_ev, 0);
+    assert_eq!(ws2_event_select(listener, h_ev, 0x08), 0); // FD_ACCEPT
+
+    let client = ws2_socket(2, 1, 6);
+    assert_ne!(client, INVALID_SOCKET);
+    assert_eq!(ws2_connect(client, bound4.as_ptr(), 16), 0);
+    let _ = crate::platform::syscall::sys_nanosleep(15_000_000);
+
+    let mut ne = [0u8; 44];
+    assert_eq!(ws2_enum_network_events(listener, h_ev, ne.as_mut_ptr()), 0);
+    let events_mask = i32::from_le_bytes([ne[0], ne[1], ne[2], ne[3]]);
+    assert_ne!(
+        events_mask & 0x08,
+        0,
+        "WSAEnumNetworkEvents must emit FD_ACCEPT (0x08), got {events_mask:#x}"
+    );
+    let peer = ws2_accept(listener, core::ptr::null_mut(), core::ptr::null_mut());
+    assert_ne!(peer, INVALID_SOCKET);
+
+    // 2. getsockopt(SO_LINGER) translates Linux 8-byte linger to Windows 4-byte {u16, u16}.
+    let win_linger: [u16; 2] = [1, 5];
+    assert_eq!(
+        ws2_setsockopt(client, 0xFFFF, 0x0080, win_linger.as_ptr().cast(), 4),
+        0
+    );
+    let mut got_linger: [u16; 2] = [0, 0];
+    let mut got_len = 4i32;
+    assert_eq!(
+        ws2_getsockopt(client, 0xFFFF, 0x0080, got_linger.as_mut_ptr().cast(), &mut got_len),
+        0
+    );
+    assert_eq!(got_len, 4);
+    assert_eq!(got_linger, [1, 5]);
+
+    // 3. IPv6 (Windows AF_INET6 = 23) bind + getsockname translates family back to 23 (not Linux 10).
+    let s6 = ws2_socket(23, 1, 6);
+    if s6 != INVALID_SOCKET {
+        let mut sa6 = [0u8; 28];
+        sa6[0..2].copy_from_slice(&23u16.to_le_bytes()); // Windows AF_INET6 = 23
+        sa6[23] = 1; // ::1
+        assert_eq!(ws2_bind(s6, sa6.as_ptr(), 28), 0, "IPv6 bind with Win AF_INET6=23 failed");
+        let mut out6 = [0u8; 28];
+        let mut out6_len = 28i32;
+        assert_eq!(ws2_getsockname(s6, out6.as_mut_ptr(), &mut out6_len), 0);
+        let fam = u16::from_le_bytes([out6[0], out6[1]]);
+        assert_eq!(fam, 23, "getsockname must translate Linux AF_INET6(10) back to Windows 23");
+        let _ = ws2_closesocket(s6);
+    }
+
+    let _ = ws2_close_event(h_ev);
+    let _ = ws2_closesocket(peer);
+    let _ = ws2_closesocket(client);
+    let _ = ws2_closesocket(listener);
+}

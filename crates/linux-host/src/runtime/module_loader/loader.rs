@@ -222,6 +222,59 @@ impl ModuleLoader {
             .map(windows_runtime::ModuleEntry::canonical_str)
     }
 
+    /// get_loaded_module_handle_by_name - Mencari `HMODULE` yang benar-benar sudah termuat di `PEB->Ldr` (untuk `GetModuleHandle*`).
+    pub fn get_loaded_module_handle_by_name(&self, name: &str) -> Option<ModuleHandle> {
+        let basename = extract_module_basename(name);
+        let lowered_base = normalize_ascii_lower(basename);
+        let canonical_base = core::str::from_utf8(&lowered_base)
+            .map(SymbolRegistry::canonicalize_library_name)
+            .unwrap_or(basename);
+        let with_ext = ensure_dll_extension(basename);
+        let find_loaded_builtin = |candidate: &str| {
+            self.builtins.find(candidate).filter(|b| {
+                b.loaded_in_ldr && b.handle.0 < crate::runtime::guest_va::GUEST_VA_MAX
+            })
+        };
+        if let Some(builtin) = find_loaded_builtin(canonical_base).or_else(|| find_loaded_builtin(basename))
+            && builtin.priority == windows_runtime::core::module_table::BuiltinPriority::OverrideDisk
+        {
+            return Some(builtin.handle);
+        }
+        if let Ok(ext_str) = core::str::from_utf8(&with_ext) {
+            let canonical_ext = SymbolRegistry::canonicalize_library_name(ext_str);
+            if let Some(builtin) = find_loaded_builtin(canonical_ext).or_else(|| find_loaded_builtin(ext_str))
+                && builtin.priority == windows_runtime::core::module_table::BuiltinPriority::OverrideDisk
+            {
+                return Some(builtin.handle);
+            }
+        }
+        if let Some(entry) = self
+            .modules
+            .find_by_name(canonical_base)
+            .or_else(|| self.modules.find_by_name(basename))
+            .or_else(|| {
+                core::str::from_utf8(&with_ext).ok().and_then(|s| {
+                    let canonical_ext = SymbolRegistry::canonicalize_library_name(s);
+                    self.modules
+                        .find_by_name(canonical_ext)
+                        .or_else(|| self.modules.find_by_name(s))
+                })
+            })
+        {
+            return Some(entry.handle);
+        }
+        if let Some(builtin) = find_loaded_builtin(canonical_base).or_else(|| find_loaded_builtin(basename)) {
+            return Some(builtin.handle);
+        }
+        if let Ok(ext_str) = core::str::from_utf8(&with_ext) {
+            let canonical_ext = SymbolRegistry::canonicalize_library_name(ext_str);
+            if let Some(builtin) = find_loaded_builtin(canonical_ext).or_else(|| find_loaded_builtin(ext_str)) {
+                return Some(builtin.handle);
+            }
+        }
+        None
+    }
+
     /// get_module_handle_by_address - Mencari `HMODULE` yang mencakup `address`.
     ///
     /// # Parameters
@@ -238,7 +291,7 @@ impl ModuleLoader {
         }
         self.builtins
             .find_by_address(address.as_u64())
-            .filter(|b| b.handle.0 < crate::runtime::guest_va::GUEST_VA_MAX)
+            .filter(|b| b.loaded_in_ldr && b.handle.0 < crate::runtime::guest_va::GUEST_VA_MAX)
             .map(|b| b.handle)
     }
 
@@ -415,7 +468,7 @@ impl ModuleLoader {
             return Some(&entry.full_path_utf16);
         }
         let builtin = self.builtins.find_by_handle(handle)?;
-        if builtin.handle.0 >= crate::runtime::guest_va::GUEST_VA_MAX {
+        if !builtin.loaded_in_ldr || builtin.handle.0 >= crate::runtime::guest_va::GUEST_VA_MAX {
             return None;
         }
         Some(&builtin.full_path_utf16)
@@ -436,7 +489,7 @@ impl ModuleLoader {
             return Some((base, size, entry));
         }
         let builtin = self.builtins.find_by_handle(handle)?;
-        if builtin.handle.0 >= crate::runtime::guest_va::GUEST_VA_MAX {
+        if !builtin.loaded_in_ldr || builtin.handle.0 >= crate::runtime::guest_va::GUEST_VA_MAX {
             return None;
         }
         Some((builtin.handle.0, builtin.image_size.max(0x1000), builtin.entry_point))
@@ -666,6 +719,7 @@ impl ModuleLoader {
                 true,
                 0x0000_4000,
             );
+            self.builtins.mark_loaded_in_ldr(canonical_name);
             return Some((old_handle, existing_size));
         }
         let (new_handle, image_size, disk_bytes) =
@@ -694,6 +748,7 @@ impl ModuleLoader {
             0,
             &win_path,
         );
+        self.builtins.mark_loaded_in_ldr(canonical_name);
         let full_w = windows_runtime::core::unicode::utf8_to_utf16le(
             core::str::from_utf8(&win_path).unwrap_or(canonical_name),
         );
@@ -760,6 +815,12 @@ impl ModuleLoader {
                     windows_runtime::core::module_table::BuiltinPriority::FallbackAfterDisk,
                 )) = matched_builtin
                 {
+                    if let Some((promoted_h, _)) = self.ensure_builtin_promoted(canonical_name) {
+                        return Ok(promoted_h);
+                    }
+                    if let Some((promoted_h, _)) = self.ensure_builtin_promoted(normalized_name) {
+                        return Ok(promoted_h);
+                    }
                     return Ok(handle);
                 }
                 return Err(err);

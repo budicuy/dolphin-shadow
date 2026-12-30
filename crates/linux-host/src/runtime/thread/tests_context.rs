@@ -450,6 +450,7 @@ fn child_thread_bootstrap_populates_stack_range_and_teb_base() {
         let (lim, base) = cb.as_ref().stack_range();
         let teb_b = cb.as_ref().teb_base();
         if let Some(ctx_ptr) = ThreadContext::current_thread_context() {
+            (*ctx_ptr).disable_sud();
             (*ctx_ptr).clear_host_context_ptr();
             (*ctx_ptr).reset_gs();
             core::ptr::drop_in_place(ctx_ptr);
@@ -516,4 +517,162 @@ fn ldr_list_unlink_preserves_forward_link_for_lockless_walkers() {
         peb.enum_ldr_module_bases().as_slice(),
         &[0x1_4000_0000, 0x2_0010_0000]
     );
+}
+
+#[test]
+fn review_fix_ldr_list_unlink_sole_element_leaves_empty_ring() {
+    use windows_runtime::core::unicode::utf8_to_utf16le;
+    let peb = match ProcessPeb::allocate(0x1_4000_0000, 8) {
+        Ok(p) => p,
+        Err(err) => panic!("expected ProcessPeb: {err:?}"),
+    };
+    peb.append_ldr_module(
+        0x2_0000_0000,
+        0,
+        0x10_0000,
+        &utf8_to_utf16le(r"C:\windows\system32\only.dll"),
+        &utf8_to_utf16le("only.dll"),
+        true,
+        0x0000_4000,
+    );
+    assert_eq!(peb.enum_ldr_module_bases().as_slice(), &[0x2_0000_0000]);
+    assert!(peb.unlink_ldr_module(0x2_0000_0000));
+    assert!(
+        peb.enum_ldr_module_bases().is_empty(),
+        "unlinking sole module must leave PEB->Ldr empty, got: {:?}",
+        peb.enum_ldr_module_bases()
+    );
+}
+
+#[test]
+fn review_fix_active_peb_image_path_returns_owned_copy_not_aliasing_params_arena() {
+    let peb = match ProcessPeb::allocate(0x1_4000_0000, 8) {
+        Ok(p) => p,
+        Err(err) => panic!("expected ProcessPeb: {err:?}"),
+    };
+    let guard = ActiveProcessPebGuard::install(&peb);
+    let env_empty = [0u16, 0u16];
+    peb.populate_process_parameters(
+        r"D:\Game\test.exe",
+        "\"D:\\Game\\test.exe\"",
+        r"D:\Game",
+        "test",
+        &env_empty,
+        [0, 0, 0],
+    );
+    let Some(arena_slice) = peb.image_path_utf16() else {
+        panic!("expected image_path_utf16");
+    };
+    let Some(active_snap) = active_peb_image_path_utf16() else {
+        panic!("expected active_peb_image_path_utf16");
+    };
+    assert_eq!(active_snap.as_ref(), arena_slice);
+    assert_ne!(
+        active_snap.as_ptr().addr(),
+        arena_slice.as_ptr().addr(),
+        "active_peb_image_path_utf16 must not return a pointer aliasing ProcessPeb params_arena"
+    );
+    drop(guard);
+    drop(peb);
+    assert!(active_peb_image_path_utf16().is_none());
+}
+
+#[test]
+fn review_fix_thread_context_drop_disables_sud_before_unmapping_teb() {
+    use core::num::NonZeroUsize;
+    use crate::platform::syscall::{PROT_EXEC, PROT_READ, PROT_WRITE, sys_getpid, sys_mprotect, sys_munmap};
+    use crate::runtime::guest_va::mmap_in_guest_arena;
+
+    // Map a guest-VA stub executing Linux SYS_getpid (39): mov eax, 39; syscall; ret.
+    // If SUD is disabled on ThreadContext::drop, this executes native Linux getpid() == sys_getpid().
+    let Some(page_len) = NonZeroUsize::new(4096) else {
+        panic!("const page");
+    };
+    let Ok(stub) = mmap_in_guest_arena(None, page_len, PROT_READ | PROT_WRITE, true) else {
+        panic!("mmap_in_guest_arena failed");
+    };
+    let code: [u8; 8] = [0xB8, 39, 0, 0, 0, 0x0F, 0x05, 0xC3];
+    // SAFETY: `stub` adalah halaman RW baru 4096 byte.
+    unsafe { core::ptr::copy_nonoverlapping(code.as_ptr(), stub.as_ptr(), code.len()) };
+    assert_eq!(sys_mprotect(stub, page_len, PROT_READ | PROT_EXEC), Ok(()));
+
+    let _ = crate::platform::crash_handler::install_current_thread_sigaltstack();
+    {
+        let mut ctx = match ThreadContext::allocate(0x1_4000_0000, 0x7FFF_1000, 0x7FFF_0000) {
+            Ok(c) => c,
+            Err(err) => panic!("ThreadContext failed: {err:?}"),
+        };
+        let ctx_ptr = core::ptr::from_mut(&mut ctx);
+        ctx.set_host_context_ptr(ctx_ptr);
+        assert_eq!(ctx.install_gs(), Ok(()));
+        let sel = ctx.syscall_dispatch_selector_ptr();
+        // SAFETY: `sel` berada di `HostTebPage` milik `ctx`.
+        let sud_res = unsafe {
+            crate::platform::nt_syscall_trap::install_nt_syscall_trap_for_current_thread(sel)
+        };
+        assert_eq!(sud_res, Ok(()));
+        ctx.clear_host_context_ptr();
+        // `ctx` drops here — MUST disable SUD before `sys_munmap(self.teb_mapping)`!
+    }
+
+    // SAFETY: `stub` berisi `mov eax, 39; syscall; ret` di halaman RX valid.
+    let getpid_stub: extern "C" fn() -> u32 = unsafe { core::mem::transmute(stub.as_ptr()) };
+    let pid = getpid_stub();
+    let _ = sys_munmap(stub, page_len);
+    assert_eq!(pid, sys_getpid());
+}
+
+#[test]
+fn review_fix_raw_clone_spawner_sets_teb_base_before_clone_returns() {
+    use windows_runtime::core::nt_types::ThreadObjectId;
+    use windows_runtime::sync::ntsync::{EventResetMode, InitialEventState, NtSyncBackend};
+    use crate::platform::ntsync_device::LinuxNtSyncDevice;
+    use crate::runtime::module_loader::DllCallReason;
+    use smallvec::SmallVec;
+
+    let Ok(mut dev) = LinuxNtSyncDevice::open() else {
+        return;
+    };
+    extern "win64" fn noop_worker(_: *mut u8) -> u32 {
+        0
+    }
+    fn no_cbs(_: DllCallReason) -> SmallVec<[crate::runtime::module_loader::PendingModuleCallback; 16]> {
+        SmallVec::new()
+    }
+    extern "C" fn noop_exit(_: u32) -> ! {
+        crate::platform::syscall::sys_exit_thread(0);
+    }
+    let mut saw_zero = false;
+    for i in 1u32..=12 {
+        let Ok(ev) = dev.create_event(EventResetMode::Manual, InitialEventState::Nonsignaled) else {
+            panic!("event failed");
+        };
+        let Ok((cb, _tid)) = spawn_guest_thread(
+            ThreadObjectId(i),
+            ev,
+            0x1_4000_0000,
+            crate::win32::kernel32::tests::Vec::new(),
+            0,
+            noop_worker,
+            core::ptr::null_mut(),
+            no_cbs,
+            noop_exit,
+        ) else {
+            panic!("spawn_guest_thread failed");
+        };
+        // SAFETY: `cb` hidup di bawah ref milik test ini.
+        let teb_now = unsafe { cb.as_ref().teb_base() };
+        if teb_now == 0 {
+            saw_zero = true;
+        }
+        // SAFETY: tunggu thread selesai dan lepas kedua ref via `ThreadManager::reap_all` (menunggu CLONE_CHILD_CLEARTID).
+        unsafe {
+            ThreadControlBlock::release_raw(cb, false);
+        }
+        let mut mgr = ThreadManager::new();
+        mgr.register(cb);
+        mgr.reap_all();
+        let _ = dev.close_object(ev);
+    }
+    assert!(!saw_zero, "spawn_guest_thread returned TCB with teb_base == 0");
 }

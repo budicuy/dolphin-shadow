@@ -197,6 +197,17 @@ fn prepare_inherited_fd_dups(
     })
 }
 
+fn apply_child_pe_env(cmd: &mut std::process::Command, spec: &PeChildLaunchSpec) {
+    cmd.env("WIN64_GUEST_CMDLINE_UTF8", &spec.guest_cmdline_utf8);
+    cmd.env("WIN64_PARENT_PID", std::process::id().to_string());
+    cmd.env_remove("BLOCK_FIRST_REQ");
+    cmd.env_remove("WIN64_USE_STEAM_SHIM");
+    cmd.env_remove("WIN64_PARENT_PROCESS");
+    if let Some(ipc_root) = &spec.ipc_root {
+        cmd.env("WIN64_IPC_ROOT", ipc_root);
+    }
+}
+
 impl ProcessSpawner for PosixProcessSpawner {
     fn owns_wait_reap(&self) -> bool {
         true
@@ -218,13 +229,7 @@ impl ProcessSpawner for PosixProcessSpawner {
             for arg in &spec.args {
                 cmd.arg(arg);
             }
-            cmd.env("WIN64_GUEST_CMDLINE_UTF8", &spec.guest_cmdline_utf8);
-            cmd.env("WIN64_PARENT_PID", std::process::id().to_string());
-            cmd.env_remove("BLOCK_FIRST_REQ");
-            cmd.env_remove("WIN64_USE_STEAM_SHIM");
-            if let Some(ipc_root) = &spec.ipc_root {
-                cmd.env("WIN64_IPC_ROOT", ipc_root);
-            }
+            apply_child_pe_env(&mut cmd, &spec);
             // Selalu bersihkan env warisan lama agar proses cucu dengan `bInheritHandles=FALSE`
             // tidak pernah membaca nomor fd basi dari proses induk.
             cmd.env_remove("WIN64_NTSYNC_DEVICE_FD");
@@ -749,5 +754,23 @@ mod tests {
         // Descriptor sumber asli di induk tetap hidup dan valid.
         assert!(sys_fcntl(ntsync_src, F_GETFD, 0).is_ok());
         assert!(sys_fcntl(handle_src, F_GETFD, 0).is_ok());
+    }
+
+    #[test]
+    fn review_fix_child_pe_env_strips_parent_process_emulation_var() {
+        let mut cmd = std::process::Command::new("/bin/true");
+        let spec = build_pe_child_launch_spec(b"/tmp/game.exe", "\"C:\\game.exe\"")
+            .unwrap_or_else(|err| panic!("build_pe_child_launch_spec failed: {err:?}"));
+        apply_child_pe_env(&mut cmd, &spec);
+        let removed: Vec<&std::ffi::OsStr> = cmd
+            .get_envs()
+            .filter_map(|(k, v)| if v.is_none() { Some(k) } else { None })
+            .collect();
+        assert!(
+            removed.iter().any(|k| *k == "WIN64_PARENT_PROCESS"),
+            "child PE command must env_remove WIN64_PARENT_PROCESS, got: {removed:?}"
+        );
+        assert!(removed.iter().any(|k| *k == "BLOCK_FIRST_REQ"));
+        assert!(removed.iter().any(|k| *k == "WIN64_USE_STEAM_SHIM"));
     }
 }

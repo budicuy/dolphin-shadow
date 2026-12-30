@@ -380,6 +380,7 @@ pub fn spawn_guest_thread(
     }
 
     let tls_array_ptr = thread_context.static_tls_array_ptr();
+    let teb_self_ptr = thread_context.teb().self_pointer;
     let allocator = MmapAllocator::new();
     let ctx_layout = Layout::new::<ThreadContext>()
         .align_to(16)
@@ -424,7 +425,7 @@ pub fn spawn_guest_thread(
             tls_array_ptr: AtomicU64::new(tls_array_ptr),
             dbg_hidden: AtomicBool::new(false),
             win32_start_address: AtomicU64::new(u64::try_from((start_routine as *const ()).addr()).unwrap_or(0)),
-            teb_base: AtomicU64::new(0),
+            teb_base: AtomicU64::new(teb_self_ptr),
             // 1 untuk registri `ThreadManager` + 1 untuk thread child itu sendiri.
             ref_count: AtomicU32::new(2),
             has_exited: AtomicBool::new(false),

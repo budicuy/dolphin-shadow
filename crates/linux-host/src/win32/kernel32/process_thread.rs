@@ -76,6 +76,7 @@ pub fn finalize_thread_exit_without_os_exit(exit_code: u32) -> bool {
         if let Some(ctx_ptr) = ctx_ptr_opt {
             // SAFETY: Child `ThreadContext` dialokasikan via `MmapAllocator`.
             unsafe {
+                (*ctx_ptr).disable_sud();
                 (*ctx_ptr).clear_host_context_ptr();
                 (*ctx_ptr).reset_gs();
                 core::ptr::drop_in_place(ctx_ptr);

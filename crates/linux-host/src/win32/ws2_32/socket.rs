@@ -172,9 +172,10 @@ pub(super) extern "win64" fn ws2_bind(sock: u64, addr: *const u8, addr_len: i32)
         ws2_set_last_error(WSAENOTSOCK);
         return SOCKET_ERROR;
     };
-    let len_u32 = u32::try_from(addr_len.max(0)).unwrap_or(0);
-    // SAFETY: Pemanggil Win64 menjamin `addr` valid sepanjang `len_u32` byte.
-    match unsafe { sys_bind(FileDescriptor::from_raw(fd_i32), addr, len_u32) } {
+    let mut sa_buf = [0u8; 28];
+    let (linux_addr, len_u32) = translate_win_sockaddr_to_linux(addr, addr_len, &mut sa_buf);
+    // SAFETY: Pemanggil Win64 menjamin `linux_addr` valid sepanjang `len_u32` byte.
+    match unsafe { sys_bind(FileDescriptor::from_raw(fd_i32), linux_addr, len_u32) } {
         Ok(()) => 0,
         Err(err) => {
             ws2_set_last_error(errno_to_wsa(err));
@@ -237,6 +238,7 @@ pub(super) extern "win64" fn ws2_accept(sock: u64, addr: *mut u8, addr_len: *mut
             )
         } {
             Ok(new_fd) => {
+                translate_linux_sockaddr_to_win(addr, len_u32);
                 if !addr_len.is_null() {
                     // SAFETY: `addr_len` non-null writable 4 byte.
                     unsafe { addr_len.write(i32::try_from(len_u32).unwrap_or(0)) };
@@ -585,6 +587,7 @@ pub(super) extern "win64" fn ws2_recvfrom(
             sys_recvfrom(FileDescriptor::from_raw(fd_i32), buf, n, linux_flags, from, len_ptr)
         } {
             Ok(read) => {
+                translate_linux_sockaddr_to_win(from, len_u32);
                 if !from_len.is_null() {
                     // SAFETY: `from_len` non-null writable 4 byte.
                     unsafe { from_len.write(i32::try_from(len_u32).unwrap_or(0)) };
@@ -630,6 +633,7 @@ pub(super) extern "win64" fn ws2_getsockname(sock: u64, addr: *mut u8, addr_len:
     // SAFETY: `addr` valid sepanjang `len_u32` byte.
     match unsafe { sys_getsockname(FileDescriptor::from_raw(fd_i32), addr, &mut len_u32) } {
         Ok(()) => {
+            translate_linux_sockaddr_to_win(addr, len_u32);
             // SAFETY: `addr_len` writable 4 byte.
             unsafe { addr_len.write(i32::try_from(len_u32).unwrap_or(0)) };
             0
@@ -653,6 +657,7 @@ pub(super) extern "win64" fn ws2_getpeername(sock: u64, addr: *mut u8, addr_len:
     // SAFETY: `addr` valid.
     match unsafe { sys_getpeername(FileDescriptor::from_raw(fd_i32), addr, &mut len_u32) } {
         Ok(()) => {
+            translate_linux_sockaddr_to_win(addr, len_u32);
             // SAFETY: `addr_len` writable 4 byte.
             unsafe { addr_len.write(i32::try_from(len_u32).unwrap_or(0)) };
             0
@@ -784,6 +789,47 @@ pub(super) extern "win64" fn ws2_getsockopt(
     };
     if optlen.is_null() {
         return SOCKET_ERROR;
+    }
+    if level == 0xFFFF && (optname == 0x0080 || optname == !0x0080i32) {
+        // SAFETY: `optlen` non-null readable 4 byte.
+        let cap = unsafe { optlen.read() };
+        if optval.is_null() || cap < 4 {
+            ws2_set_last_error(10014); // WSAEFAULT
+            return SOCKET_ERROR;
+        }
+        let mut lin_linger = [0i32; 2];
+        let mut lin_len = 8u32;
+        // SAFETY: `lin_linger` berukuran 8 byte (`struct linger` Linux).
+        return match unsafe {
+            sys_getsockopt(
+                FileDescriptor::from_raw(fd_i32),
+                1,
+                13,
+                lin_linger.as_mut_ptr().cast::<u8>(),
+                &mut lin_len,
+            )
+        } {
+            Ok(()) => {
+                // SAFETY: `optval` dan `optlen` non-null writable 4 byte.
+                unsafe {
+                    if optname == 0x0080 {
+                        let onoff = u16::try_from(lin_linger[0].max(0)).unwrap_or(u16::MAX);
+                        let linger = u16::try_from(lin_linger[1].max(0)).unwrap_or(u16::MAX);
+                        optval.cast::<u16>().write_unaligned(onoff);
+                        optval.add(2).cast::<u16>().write_unaligned(linger);
+                    } else {
+                        let dont_linger = i32::from(lin_linger[0] == 0);
+                        optval.cast::<i32>().write_unaligned(dont_linger);
+                    }
+                    optlen.write(4);
+                }
+                0
+            }
+            Err(err) => {
+                ws2_set_last_error(errno_to_wsa(err));
+                SOCKET_ERROR
+            }
+        };
     }
     if level == 0xFFFF && (optname == 0x1005 || optname == 0x1006) {
         // SAFETY: `optlen` non-null readable 4 byte.

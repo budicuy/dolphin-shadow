@@ -1133,6 +1133,26 @@ mod cert_wintrust_tests {
             assert_ne!(prov, 0);
             let sgnr = wintrust_helper_get_prov_signer_from_chain(prov, 0, 0, 0);
             assert_ne!(sgnr, 0);
+            let cert_entry = wintrust_helper_get_prov_cert_from_chain(sgnr, 0);
+            assert_ne!(cert_entry, 0);
+            // Verify Win64 CRYPT_PROVIDER_DATA offsets (csSigners@0x78, pasSigners@0x80) and non-null pCert.
+            assert_eq!(
+                core::mem::offset_of!(super::super::authenticode::CryptProviderDataLayout, cs_signers),
+                0x78
+            );
+            assert_eq!(
+                core::mem::offset_of!(super::super::authenticode::CryptProviderDataLayout, pas_signers),
+                0x80
+            );
+            // SAFETY: `cert_entry` menunjuk `CryptProviderCertLayout` valid selama `st_h` belum ditutup.
+            let p_cert = unsafe {
+                core::ptr::with_exposed_provenance::<super::super::authenticode::CryptProviderCertLayout>(
+                    usize::try_from(cert_entry).unwrap_or(0),
+                )
+                .read_unaligned()
+                .p_cert
+            };
+            assert_ne!(p_cert, 0, "CRYPT_PROVIDER_CERT.pCert must be populated for signed PE");
             let (rc_c, cleared) = run_wvt(r"C:\temp\wt_good.exe", 2, st_h);
             assert_eq!(rc_c, 0);
             assert_eq!(cleared, 0);

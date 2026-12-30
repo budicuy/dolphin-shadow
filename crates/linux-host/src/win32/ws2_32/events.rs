@@ -357,6 +357,12 @@ pub(super) extern "win64" fn ws2_enum_network_events(
     let is_connected = snap.connected || (should_report_connect && so_err_wsa == 0);
     let mut fired = 0i32;
     let mut err_codes = [0i32; 10];
+    if (rev & POLLIN) != 0 && (mask & FD_ACCEPT) != 0 && snap.listening {
+        fired |= FD_ACCEPT;
+        if so_err_wsa != 0 {
+            err_codes[3] = so_err_wsa;
+        }
+    }
     if (rev & POLLIN) != 0 && (mask & FD_READ) != 0 && (is_connected || snap.proto != SocketProtocol::StreamTcp) {
         fired |= FD_READ;
         if so_err_wsa != 0 {

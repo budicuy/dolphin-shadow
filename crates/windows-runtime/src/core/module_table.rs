@@ -302,6 +302,8 @@ pub struct BuiltinModuleEntry {
     pub entry_point: u64,
     /// Path Windows kanonis UTF-16LE (mis. `C:\windows\system32\ntdll.dll`).
     pub full_path_utf16: SmallVec<[u16; 128]>,
+    /// Menandai modul builtin sudah dimuat dan tertaut di `PEB->Ldr`.
+    pub loaded_in_ldr: bool,
 }
 
 /// BuiltinModuleRegistry - Hook registrasi modul virtual/builtin sebelum pencarian `.dll` di disk.
@@ -391,6 +393,7 @@ impl BuiltinModuleRegistry {
             image_size: 0x1000,
             entry_point: 0,
             full_path_utf16,
+            loaded_in_ldr: false,
         });
     }
 
@@ -434,7 +437,20 @@ impl BuiltinModuleRegistry {
             image_size: image_size.max(0x1000),
             entry_point,
             full_path_utf16,
+            loaded_in_ldr: false,
         });
+    }
+
+    /// mark_loaded_in_ldr - Menandai modul builtin sudah tertaut di `PEB->Ldr`.
+    pub fn mark_loaded_in_ldr(&mut self, name: &str) {
+        let key = normalize_ascii_lower(name);
+        if let Some(entry) = self
+            .entries
+            .iter_mut()
+            .find(|entry| entry.canonical_name.as_slice() == key.as_slice())
+        {
+            entry.loaded_in_ldr = true;
+        }
     }
 
     /// find_by_address - Mencari modul builtin yang rentang `[handle, handle + image_size)`-nya mencakup `address`.

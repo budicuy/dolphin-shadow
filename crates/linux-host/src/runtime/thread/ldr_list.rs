@@ -452,14 +452,20 @@ unsafe fn list_insert_head(head_addr: u64, entry_addr: u64) {
 
 unsafe fn list_unlink(entry_addr: u64) {
     // SAFETY: Seluruh alamat berasal dari `PEB_LDR_DATA` atau slab `mmap` aktif.
+    // Menulis field `flink` dan `blink` secara terpisah agar kasus 1 elemen (`blink == flink == head`)
+    // tidak saling menimpa dan meninggalkan head menunjuk ke node yang sudah dilepas.
     unsafe {
         let entry = read_list_entry(entry_addr);
-        let mut prev = read_list_entry(entry.blink);
-        let mut next = read_list_entry(entry.flink);
-        prev.flink = entry.flink;
-        next.blink = entry.blink;
-        write_list_entry(entry.blink, prev);
-        write_list_entry(entry.flink, next);
+        core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+        let prev_ptr = core::ptr::with_exposed_provenance_mut::<ListEntry64>(
+            usize::try_from(entry.blink).unwrap_or(0),
+        );
+        core::ptr::addr_of_mut!((*prev_ptr).flink).write_unaligned(entry.flink);
+        let next_ptr = core::ptr::with_exposed_provenance_mut::<ListEntry64>(
+            usize::try_from(entry.flink).unwrap_or(0),
+        );
+        core::ptr::addr_of_mut!((*next_ptr).blink).write_unaligned(entry.blink);
+        core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
         // Biarkan `entry.flink` / `entry.blink` menunjuk ke tetangga asli agar walker
         // lockless yang terlanjur melangkah ke `entry_addr` tidak terjebak self-loop.
     }

@@ -1018,3 +1018,42 @@ use super::*;
         );
     }
 
+    #[test]
+    fn review_fix_query_full_process_image_name_rejects_invalid_handle() {
+        let _serial = super::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
+        let mut state = super::tests::make_test_state_for_sibling();
+        let main_h = ModuleHandle(0x1_4000_0000);
+        state.module_loader.modules_mut().insert(windows_runtime::ModuleEntry {
+            handle: main_h,
+            canonical_name: windows_runtime::normalize_ascii_lower("self.exe"),
+            full_path_utf16: utf8_to_utf16le(r"D:\Self\self.exe"),
+            image_size: 0x1000,
+            ref_count: 1,
+            tls_slot_index: None,
+            origin: windows_runtime::ModuleOrigin::MappedImage,
+            state: windows_runtime::ModuleInitState::Attached,
+        });
+        state.set_main_module(main_h);
+        let lock = crate::runtime::sync_primitives::FutexLock::new(state);
+        let _guard = super::ActiveRuntimeGuard::install(&lock);
+
+        let mut wbuf = [0u16; 128];
+        let mut cap = 128u32;
+        assert_eq!(
+            super::k32_query_full_process_image_name_w(0xDEAD_BEEF, 0, wbuf.as_mut_ptr(), &mut cap),
+            0,
+            "QueryFullProcessImageNameW must reject invalid process handle"
+        );
+        assert_eq!(
+            super::k32_k32_get_module_file_name_ex_w(0xDEAD_BEEF, 0, wbuf.as_mut_ptr(), 128),
+            0,
+            "K32GetModuleFileNameExW must reject invalid process handle"
+        );
+        let mut abuf = [0u8; 128];
+        assert_eq!(
+            super::k32_k32_get_module_file_name_ex_a(0xDEAD_BEEF, 0, abuf.as_mut_ptr(), 128),
+            0,
+            "K32GetModuleFileNameExA must reject invalid process handle"
+        );
+    }
+

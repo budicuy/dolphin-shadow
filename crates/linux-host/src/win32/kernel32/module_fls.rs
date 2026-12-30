@@ -53,7 +53,7 @@ pub(crate) extern "win64" fn win64_free_library(module: u64) -> i32 {
 pub(super) fn get_module_handle_by_opt_str(name: Option<&str>, api_name: &str) -> u64 {
     let handle = with_runtime(|state| match name {
         None => Some(state.main_module),
-        Some(text) => state.module_loader.get_module_handle_by_name(text),
+        Some(text) => state.module_loader.get_loaded_module_handle_by_name(text),
     })
     .flatten();
     match handle {
@@ -141,7 +141,7 @@ pub(super) extern "win64" fn win64_get_module_handle_ex_a(
         let Some(name) = read_ansi_c_str(name_or_addr) else {
             return 0;
         };
-        with_runtime(|state| state.module_loader.get_module_handle_by_name(name)).flatten()
+        with_runtime(|state| state.module_loader.get_loaded_module_handle_by_name(name)).flatten()
     };
     finish_get_module_handle_ex(flags, handle, out_module, "GetModuleHandleExA")
 }
@@ -171,7 +171,7 @@ pub(super) extern "win64" fn win64_get_module_handle_ex_w(
         let Ok(name) = core::str::from_utf8(&bytes) else {
             return 0;
         };
-        with_runtime(|state| state.module_loader.get_module_handle_by_name(name)).flatten()
+        with_runtime(|state| state.module_loader.get_loaded_module_handle_by_name(name)).flatten()
     };
     finish_get_module_handle_ex(flags, handle, out_module, "GetModuleHandleExW")
 }

@@ -605,6 +605,7 @@ pub fn load_and_run_executable_with_options(
                     true,
                     0x0000_4000,
                 );
+                guard.module_loader.builtins_mut().mark_loaded_in_ldr(core_dll);
             }
         }
         let loaded = guard.module_loader.load_executable_bytes(

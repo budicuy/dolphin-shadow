@@ -16,7 +16,6 @@ use crate::win32::ntdll::{STATUS_INVALID_HANDLE, STATUS_OBJECT_NAME_NOT_FOUND, S
 const STATUS_BUFFER_OVERFLOW: u32 = 0x8000_0005;
 const STATUS_NO_MORE_ENTRIES: u32 = 0x8000_001A;
 const STATUS_INVALID_INFO_CLASS: u32 = 0xC000_0003;
-const STATUS_INFO_LENGTH_MISMATCH: u32 = 0xC000_0004;
 const STATUS_INVALID_PARAMETER: u32 = 0xC000_000D;
 const STATUS_BUFFER_TOO_SMALL: u32 = 0xC000_0023;
 
@@ -420,8 +419,20 @@ pub(crate) extern "win64" fn ntdll_nt_query_value_key_impl(
                 // SAFETY: `ret_len` non-null writable 4 byte.
                 unsafe { ret_len.write_unaligned(needed) };
             }
-            if info_buf.is_null() || info_len < needed {
-                STATUS_INFO_LENGTH_MISMATCH
+            if info_buf.is_null() || info_len < 12 {
+                STATUS_BUFFER_TOO_SMALL
+            } else if info_len < needed {
+                let copy_len = usize::try_from(info_len - 12).unwrap_or(0).min(data.len());
+                // SAFETY: `info_buf` non-null dan `info_len >= 12 + copy_len`.
+                unsafe {
+                    info_buf.add(0).cast::<u32>().write_unaligned(0);
+                    info_buf.add(4).cast::<u32>().write_unaligned(val_type);
+                    info_buf.add(8).cast::<u32>().write_unaligned(data_len);
+                    if copy_len > 0 {
+                        core::ptr::copy_nonoverlapping(data.as_ptr(), info_buf.add(12), copy_len);
+                    }
+                }
+                STATUS_BUFFER_OVERFLOW
             } else {
                 // SAFETY: `info_buf` non-null dan `info_len >= 12 + data_len`.
                 unsafe {

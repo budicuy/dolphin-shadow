@@ -450,7 +450,11 @@ pub(super) extern "win64" fn wintrust_win_verify_trust(
 
     if stub_wintrust_applies() {
         if wd.dw_state_action == WTD_STATEACTION_VERIFY {
-            let h_state = store_wvt_state(data_ptr, Vec::new(), WT_ERROR_SUCCESS);
+            let certs = read_target_bytes_for_wvt(&wd)
+                .and_then(|bytes| super::cert_store::extract_pe_authenticode_pkcs7(&bytes))
+                .map(|pkcs7| super::cert_store::extract_pkcs7_certificates(&pkcs7))
+                .unwrap_or_default();
+            let h_state = store_wvt_state(data_ptr, certs, WT_ERROR_SUCCESS);
             wd.h_wvt_state_data = h_state;
             // SAFETY: Menyimpan handle state agar `WTHelper*` tetap berfungsi saat `STUB_WINTRUST=1`.
             unsafe { wd_ptr.write_unaligned(wd) };
