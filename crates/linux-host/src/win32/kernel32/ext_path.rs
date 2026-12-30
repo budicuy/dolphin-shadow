@@ -694,7 +694,12 @@ pub(crate) extern "win64" fn k32_get_module_information(
 }
 
 /// resolve_kernel32_ext_symbol - Meresolusi 247 simbol tambahan `kernel32.dll` Wave 3A.
-pub(crate) extern "win64" fn k32_set_process_affinity_mask(_process: u64, _mask: u64) -> i32 {
+pub(crate) extern "win64" fn k32_set_process_affinity_mask(_process: u64, mask: u64) -> i32 {
+    if mask == 0 {
+        set_current_last_error(ERROR_INVALID_PARAMETER);
+        trace_named_call("kernel32.dll", "SetProcessAffinityMask", 0);
+        return 0;
+    }
     trace_named_call("kernel32.dll", "SetProcessAffinityMask", 1);
     1
 }

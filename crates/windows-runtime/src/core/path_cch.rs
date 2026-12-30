@@ -92,6 +92,12 @@ fn canonicalize_path(raw: &[u16]) -> SmallVec<[u16; 256]> {
         if seg == [b'.' as u16, b'.' as u16] {
             if let Some(prev) = seg_starts.pop() {
                 out.truncate(prev);
+            } else if root_end == 0 {
+                if !out.is_empty() {
+                    out.push(b'\\' as u16);
+                }
+                out.push(b'.' as u16);
+                out.push(b'.' as u16);
             }
             continue;
         }
@@ -140,9 +146,9 @@ pub fn path_cch_combine_ex(
         joined.extend_from_slice(more_s);
     } else if is_rooted_single_sep(more_s) {
         let rlen = root_prefix_len(base_s);
-        if rlen > 0 {
+        if rlen > 1 {
             let root = &base_s[..rlen];
-            let trimmed_root = if root.len() > 1 && is_sep(root[root.len() - 1]) {
+            let trimmed_root = if is_sep(root[root.len() - 1]) {
                 &root[..root.len() - 1]
             } else {
                 root
@@ -269,5 +275,23 @@ mod tests {
         // RemoveFileSpec on root returns S_FALSE unchanged.
         assert_eq!(path_cch_remove_file_spec(&mut p1), S_FALSE);
         assert_eq!(from_nul_u16(&p1), br"C:\");
+
+        // Review fix #7: rooted `base` = "\dir" + rooted `more` = "\other" must NOT become UNC "\\other".
+        let root_base = to_u16_vec(r"\dir");
+        let root_more = to_u16_vec(r"\other");
+        assert_eq!(
+            path_cch_combine_ex(&mut out, Some(&root_base), Some(&root_more), 0),
+            S_OK
+        );
+        assert_eq!(from_nul_u16(&out), br"\other");
+
+        // Review fix #7: relative path preserves unmatched leading `..` segments.
+        let rel_base = to_u16_vec(r"a\b");
+        let rel_more = to_u16_vec(r"..\..\..\c");
+        assert_eq!(
+            path_cch_combine_ex(&mut out, Some(&rel_base), Some(&rel_more), 0),
+            S_OK
+        );
+        assert_eq!(from_nul_u16(&out), br"..\c");
     }
 }

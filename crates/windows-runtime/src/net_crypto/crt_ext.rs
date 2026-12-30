@@ -11,12 +11,14 @@ fn skip_ascii_ws(bytes: &[u8]) -> usize {
     i
 }
 
-fn parse_radix_prefix(bytes: &[u8], mut idx: usize, base: u32) -> Option<(u32, usize)> {
+fn parse_radix_prefix(bytes: &[u8], mut idx: usize, base: u32) -> Option<(u32, usize, Option<usize>)> {
     let mut radix = base;
+    let mut zero_fallback: Option<usize> = None;
     if radix == 0 {
         if bytes.get(idx) == Some(&b'0') {
             if matches!(bytes.get(idx + 1), Some(b'x' | b'X')) {
                 radix = 16;
+                zero_fallback = Some(idx + 1);
                 idx += 2;
             } else {
                 radix = 8;
@@ -28,12 +30,13 @@ fn parse_radix_prefix(bytes: &[u8], mut idx: usize, base: u32) -> Option<(u32, u
         && bytes.get(idx) == Some(&b'0')
         && matches!(bytes.get(idx + 1), Some(b'x' | b'X'))
     {
+        zero_fallback = Some(idx + 1);
         idx += 2;
     }
     if !(2..=36).contains(&radix) {
         return None;
     }
-    Some((radix, idx))
+    Some((radix, idx, zero_fallback))
 }
 
 fn ascii_digit_val(b: u8) -> Option<u32> {
@@ -69,7 +72,7 @@ pub fn parse_i64_base(bytes: &[u8], base: u32, min: i64, max: i64) -> (i64, usiz
             idx += 1;
         }
     }
-    let Some((radix, start_digits)) = parse_radix_prefix(bytes, idx, base) else {
+    let Some((radix, start_digits, zero_fallback)) = parse_radix_prefix(bytes, idx, base) else {
         return (0, 0, false);
     };
     idx = start_digits;
@@ -105,6 +108,9 @@ pub fn parse_i64_base(bytes: &[u8], base: u32, min: i64, max: i64) -> (i64, usiz
         idx += 1;
     }
     if !any_digit {
+        if let Some(end_zero) = zero_fallback {
+            return (0, end_zero, false);
+        }
         return (0, 0, false);
     }
     if overflow {
@@ -145,7 +151,7 @@ pub fn parse_u64_base_clamped(bytes: &[u8], base: u32, max: u64) -> (u64, usize,
             idx += 1;
         }
     }
-    let Some((radix, start_digits)) = parse_radix_prefix(bytes, idx, base) else {
+    let Some((radix, start_digits, zero_fallback)) = parse_radix_prefix(bytes, idx, base) else {
         return (0, 0, false);
     };
     idx = start_digits;
@@ -176,6 +182,9 @@ pub fn parse_u64_base_clamped(bytes: &[u8], base: u32, max: u64) -> (u64, usize,
         idx += 1;
     }
     if !any_digit {
+        if let Some(end_zero) = zero_fallback {
+            return (0, end_zero, false);
+        }
         return (0, 0, false);
     }
     if overflow {
@@ -478,6 +487,11 @@ mod tests {
             parse_u64_base_clamped(b"0xFFFFFFFFFFFFFFFF", 16, u64::from(u32::MAX)),
             (u64::from(u32::MAX), 18, true)
         );
+        // Review fix #4: "0x" / "0xZZ" with base 0 or 16 parses leading '0' (consumed = 1).
+        assert_eq!(parse_i64_base(b"0xZZ", 0, i64::MIN, i64::MAX), (0, 1, false));
+        assert_eq!(parse_i64_base(b"0x", 16, i64::MIN, i64::MAX), (0, 1, false));
+        assert_eq!(parse_u64_base_clamped(b"0xZZ", 0, u64::MAX), (0, 1, false));
+        assert_eq!(parse_u64_base_clamped(b"0x", 16, u64::MAX), (0, 1, false));
     }
 
     #[test]

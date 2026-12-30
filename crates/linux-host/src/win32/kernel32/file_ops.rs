@@ -401,9 +401,12 @@ pub(crate) extern "win64" fn k32_path_cch_combine_ex(
     let Ok(cap) = usize::try_from(out_len) else {
         return windows_runtime::core::path_cch::E_INVALIDARG;
     };
+    if cap > (isize::MAX as usize) / 2 {
+        return windows_runtime::core::path_cch::E_INVALIDARG;
+    }
     let base = read_wide_slice(base_ptr);
     let more = read_wide_slice(more_ptr);
-    // SAFETY: `out_ptr` non-null dan pemanggil menjamin kapasitas `cap` elemen `u16`.
+    // SAFETY: `out_ptr` non-null, `cap * 2 <= isize::MAX`, dan pemanggil menjamin kapasitas `cap` elemen `u16`.
     let out = unsafe { core::slice::from_raw_parts_mut(out_ptr, cap) };
     let hr = windows_runtime::core::path_cch::path_cch_combine_ex(
         out,
@@ -426,7 +429,10 @@ pub(crate) extern "win64" fn k32_path_cch_remove_file_spec(
     let Ok(cap) = usize::try_from(buf_len) else {
         return windows_runtime::core::path_cch::E_INVALIDARG;
     };
-    // SAFETY: `buf_ptr` non-null dan pemanggil menjamin kapasitas `cap` elemen `u16`.
+    if cap > (isize::MAX as usize) / 2 {
+        return windows_runtime::core::path_cch::E_INVALIDARG;
+    }
+    // SAFETY: `buf_ptr` non-null, `cap * 2 <= isize::MAX`, dan pemanggil menjamin kapasitas `cap` elemen `u16`.
     let buf = unsafe { core::slice::from_raw_parts_mut(buf_ptr, cap) };
     let hr = windows_runtime::core::path_cch::path_cch_remove_file_spec(buf);
     trace_named_call("kernel32.dll", "PathCchRemoveFileSpec", u64::from(hr));

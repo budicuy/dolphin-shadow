@@ -104,18 +104,27 @@ unsafe fn write_endptr_u16(endptr: *mut *const u16, start: *const u16, consumed:
     }
 }
 
+fn parse_valid_base(base: i32) -> Option<u32> {
+    if base == 0 || (2..=36).contains(&base) {
+        u32::try_from(base).ok()
+    } else {
+        None
+    }
+}
+
 pub(crate) extern "win64" fn ucrt_strtol(s: *const u8, endptr: *mut *const u8, base: i32) -> i32 {
+    let Some(radix) = parse_valid_base(base) else {
+        set_crt_errno(CRT_EINVAL_LOCAL);
+        // SAFETY: `endptr` aman ditulis bila non-null.
+        unsafe { write_endptr_u8(endptr, s, 0) };
+        return 0;
+    };
     let Some(bytes) = c_str_bytes(s) else {
         // SAFETY: `s` null, `endptr` ditulis null bila non-null.
         unsafe { write_endptr_u8(endptr, s, 0) };
         return 0;
     };
-    let (val, consumed, ov) = parse_i64_base(
-        bytes,
-        u32::try_from(base.max(0)).unwrap_or(0),
-        i64::from(i32::MIN),
-        i64::from(i32::MAX),
-    );
+    let (val, consumed, ov) = parse_i64_base(bytes, radix, i64::from(i32::MIN), i64::from(i32::MAX));
     if ov {
         set_crt_errno(CRT_ERANGE);
     }
@@ -125,17 +134,18 @@ pub(crate) extern "win64" fn ucrt_strtol(s: *const u8, endptr: *mut *const u8, b
 }
 
 pub(crate) extern "win64" fn ucrt_strtoll(s: *const u8, endptr: *mut *const u8, base: i32) -> i64 {
+    let Some(radix) = parse_valid_base(base) else {
+        set_crt_errno(CRT_EINVAL_LOCAL);
+        // SAFETY: `endptr` aman ditulis bila non-null.
+        unsafe { write_endptr_u8(endptr, s, 0) };
+        return 0;
+    };
     let Some(bytes) = c_str_bytes(s) else {
         // SAFETY: `endptr` aman ditulis bila non-null.
         unsafe { write_endptr_u8(endptr, s, 0) };
         return 0;
     };
-    let (val, consumed, ov) = parse_i64_base(
-        bytes,
-        u32::try_from(base.max(0)).unwrap_or(0),
-        i64::MIN,
-        i64::MAX,
-    );
+    let (val, consumed, ov) = parse_i64_base(bytes, radix, i64::MIN, i64::MAX);
     if ov {
         set_crt_errno(CRT_ERANGE);
     }
@@ -145,13 +155,18 @@ pub(crate) extern "win64" fn ucrt_strtoll(s: *const u8, endptr: *mut *const u8, 
 }
 
 pub(crate) extern "win64" fn ucrt_strtoull(s: *const u8, endptr: *mut *const u8, base: i32) -> u64 {
+    let Some(radix) = parse_valid_base(base) else {
+        set_crt_errno(CRT_EINVAL_LOCAL);
+        // SAFETY: `endptr` aman ditulis bila non-null.
+        unsafe { write_endptr_u8(endptr, s, 0) };
+        return 0;
+    };
     let Some(bytes) = c_str_bytes(s) else {
         // SAFETY: `endptr` aman ditulis bila non-null.
         unsafe { write_endptr_u8(endptr, s, 0) };
         return 0;
     };
-    let (val, consumed, ov) =
-        parse_u64_base_clamped(bytes, u32::try_from(base.max(0)).unwrap_or(0), u64::MAX);
+    let (val, consumed, ov) = parse_u64_base_clamped(bytes, radix, u64::MAX);
     if ov {
         set_crt_errno(CRT_ERANGE);
     }
@@ -180,17 +195,19 @@ pub(crate) extern "win64" fn ucrt_strtod_l(
 }
 
 pub(crate) extern "win64" fn ucrt_wcstol(s: *const u16, endptr: *mut *const u16, base: i32) -> i32 {
+    let Some(radix) = parse_valid_base(base) else {
+        set_crt_errno(CRT_EINVAL_LOCAL);
+        // SAFETY: `endptr` aman ditulis bila non-null.
+        unsafe { write_endptr_u16(endptr, s, 0) };
+        return 0;
+    };
     let Some((bytes, _)) = read_wide_ascii_prefix(s) else {
         // SAFETY: `endptr` aman ditulis bila non-null.
         unsafe { write_endptr_u16(endptr, s, 0) };
         return 0;
     };
-    let (val, consumed, ov) = parse_i64_base(
-        &bytes,
-        u32::try_from(base.max(0)).unwrap_or(0),
-        i64::from(i32::MIN),
-        i64::from(i32::MAX),
-    );
+    let (val, consumed, ov) =
+        parse_i64_base(&bytes, radix, i64::from(i32::MIN), i64::from(i32::MAX));
     if ov {
         set_crt_errno(CRT_ERANGE);
     }
@@ -200,17 +217,18 @@ pub(crate) extern "win64" fn ucrt_wcstol(s: *const u16, endptr: *mut *const u16,
 }
 
 pub(crate) extern "win64" fn ucrt_wcstoll(s: *const u16, endptr: *mut *const u16, base: i32) -> i64 {
+    let Some(radix) = parse_valid_base(base) else {
+        set_crt_errno(CRT_EINVAL_LOCAL);
+        // SAFETY: `endptr` aman ditulis bila non-null.
+        unsafe { write_endptr_u16(endptr, s, 0) };
+        return 0;
+    };
     let Some((bytes, _)) = read_wide_ascii_prefix(s) else {
         // SAFETY: `endptr` aman ditulis bila non-null.
         unsafe { write_endptr_u16(endptr, s, 0) };
         return 0;
     };
-    let (val, consumed, ov) = parse_i64_base(
-        &bytes,
-        u32::try_from(base.max(0)).unwrap_or(0),
-        i64::MIN,
-        i64::MAX,
-    );
+    let (val, consumed, ov) = parse_i64_base(&bytes, radix, i64::MIN, i64::MAX);
     if ov {
         set_crt_errno(CRT_ERANGE);
     }
@@ -220,16 +238,18 @@ pub(crate) extern "win64" fn ucrt_wcstoll(s: *const u16, endptr: *mut *const u16
 }
 
 pub(crate) extern "win64" fn ucrt_wcstoul(s: *const u16, endptr: *mut *const u16, base: i32) -> u32 {
+    let Some(radix) = parse_valid_base(base) else {
+        set_crt_errno(CRT_EINVAL_LOCAL);
+        // SAFETY: `endptr` aman ditulis bila non-null.
+        unsafe { write_endptr_u16(endptr, s, 0) };
+        return 0;
+    };
     let Some((bytes, _)) = read_wide_ascii_prefix(s) else {
         // SAFETY: `endptr` aman ditulis bila non-null.
         unsafe { write_endptr_u16(endptr, s, 0) };
         return 0;
     };
-    let (val, consumed, ov) = parse_u64_base_clamped(
-        &bytes,
-        u32::try_from(base.max(0)).unwrap_or(0),
-        u64::from(u32::MAX),
-    );
+    let (val, consumed, ov) = parse_u64_base_clamped(&bytes, radix, u64::from(u32::MAX));
     if ov {
         set_crt_errno(CRT_ERANGE);
     }
@@ -239,13 +259,18 @@ pub(crate) extern "win64" fn ucrt_wcstoul(s: *const u16, endptr: *mut *const u16
 }
 
 pub(crate) extern "win64" fn ucrt_wcstoull(s: *const u16, endptr: *mut *const u16, base: i32) -> u64 {
+    let Some(radix) = parse_valid_base(base) else {
+        set_crt_errno(CRT_EINVAL_LOCAL);
+        // SAFETY: `endptr` aman ditulis bila non-null.
+        unsafe { write_endptr_u16(endptr, s, 0) };
+        return 0;
+    };
     let Some((bytes, _)) = read_wide_ascii_prefix(s) else {
         // SAFETY: `endptr` aman ditulis bila non-null.
         unsafe { write_endptr_u16(endptr, s, 0) };
         return 0;
     };
-    let (val, consumed, ov) =
-        parse_u64_base_clamped(&bytes, u32::try_from(base.max(0)).unwrap_or(0), u64::MAX);
+    let (val, consumed, ov) = parse_u64_base_clamped(&bytes, radix, u64::MAX);
     if ov {
         set_crt_errno(CRT_ERANGE);
     }
@@ -270,7 +295,12 @@ pub(crate) extern "win64" fn ucrt_wcstod(s: *const u16, endptr: *mut *const u16)
 }
 
 pub(crate) extern "win64" fn ucrt_wcstof(s: *const u16, endptr: *mut *const u16) -> f32 {
-    ucrt_wcstod(s, endptr) as f32
+    let d = ucrt_wcstod(s, endptr);
+    let f = d as f32;
+    if (d.is_finite() && f.is_infinite()) || (d != 0.0 && f == 0.0) {
+        set_crt_errno(CRT_ERANGE);
+    }
+    f
 }
 
 pub(crate) extern "win64" fn ucrt_mbrtowc(
@@ -285,10 +315,30 @@ pub(crate) extern "win64" fn ucrt_mbrtowc(
     if n == 0 {
         return u64::MAX.wrapping_sub(1);
     }
-    let avail = usize::try_from(n.min(4)).unwrap_or(4);
-    // SAFETY: `s` non-null dan pemanggil menjamin minimal `n` byte dapat dibaca.
-    let slice = unsafe { core::slice::from_raw_parts(s, avail) };
-    match decode_utf8_step(slice) {
+    // SAFETY: `s` non-null dan `n >= 1`, baca byte pertama dahulu tanpa membentuk slice 4-byte.
+    let b0 = unsafe { s.read() };
+    let expected_len: usize = if b0 < 0x80 {
+        1
+    } else if (0xC2..=0xDF).contains(&b0) {
+        2
+    } else if (0xE0..=0xEF).contains(&b0) {
+        3
+    } else if (0xF0..=0xF4).contains(&b0) {
+        4
+    } else {
+        set_crt_errno(CRT_EILSEQ);
+        return u64::MAX;
+    };
+    let max_read = usize::try_from(n.min(4)).unwrap_or(4);
+    let mut local = [0u8; 4];
+    local[0] = b0;
+    let mut got = 1usize;
+    while got < expected_len && got < max_read {
+        // SAFETY: `got < max_read <= n` dan byte sebelumnya valid (bukan terminator `\0`).
+        local[got] = unsafe { s.add(got).read() };
+        got += 1;
+    }
+    match decode_utf8_step(&local[..got]) {
         Utf8Step::Char(cp, used) => {
             if !pwc.is_null() {
                 let unit = u16::try_from(cp).unwrap_or(0xFFFD);

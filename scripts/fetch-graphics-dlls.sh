@@ -80,6 +80,19 @@ verify_sha256() {
     fi
 }
 
+ACTIVE_PART=""
+TMP_STAGE=""
+cleanup() {
+    if [[ -n "${ACTIVE_PART}" ]]; then
+        rm -f "${ACTIVE_PART}"
+    fi
+    if [[ -n "${TMP_STAGE}" ]]; then
+        rm -rf "${TMP_STAGE}"
+    fi
+    rm -f "${STAMP_FILE}.tmp.$$"
+}
+trap cleanup EXIT
+
 fetch_archive() {
     local url="$1"
     local out="$2"
@@ -91,12 +104,11 @@ fetch_archive() {
         echo "error: cached archive failed SHA-256 verification: ${out}" >&2
         return 1
     fi
-    local tmp_part="${out}.part.$$"
-    trap 'rm -f "${tmp_part}"' RETURN
-    curl -fL --retry 3 -o "${tmp_part}" "${url}"
-    verify_sha256 "${tmp_part}" "${expected_sha}"
-    mv -f "${tmp_part}" "${out}"
-    trap - RETURN
+    ACTIVE_PART="${out}.part.$$"
+    curl -fL --retry 3 -o "${ACTIVE_PART}" "${url}"
+    verify_sha256 "${ACTIVE_PART}" "${expected_sha}"
+    mv -f "${ACTIVE_PART}" "${out}"
+    ACTIVE_PART=""
 }
 
 DXVK_ARCHIVE="${DOWNLOAD_DIR}/dxvk-${DXVK_VERSION}.tar.gz"
@@ -106,7 +118,6 @@ fetch_archive "${DXVK_URL}" "${DXVK_ARCHIVE}" "${DXVK_SHA256}"
 fetch_archive "${VKD3D_PROTON_URL}" "${VKD3D_ARCHIVE}" "${VKD3D_PROTON_SHA256}"
 
 TMP_STAGE="$(mktemp -d "${RUNTIME_DIR}/.stage.XXXXXX")"
-trap 'rm -rf "${TMP_STAGE}"' EXIT
 
 mkdir -p "${TMP_STAGE}/dxvk" "${TMP_STAGE}/vkd3d-proton" "${TMP_STAGE}/extract-dxvk" "${TMP_STAGE}/extract-vkd3d"
 

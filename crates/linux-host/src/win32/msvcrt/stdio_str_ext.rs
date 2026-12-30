@@ -153,6 +153,38 @@ pub(crate) extern "win64" fn ucrt_rewind(stream: *mut CrtFile) {
 
 pub(crate) extern "win64" fn ucrt_setbuf(_stream: *mut CrtFile, _buf: *mut u8) {}
 
+fn format_wide_bytes(fmt: &[u8], args: &[u64]) -> SmallVec<[u8; 256]> {
+    // Pada UCRT `vfwprintf`: `%s` adalah `const wchar_t*`, sedangkan `%S` adalah `const char*`.
+    let mut swapped = SmallVec::<[u8; 256]>::new();
+    let mut i = 0usize;
+    while i < fmt.len() {
+        swapped.push(fmt[i]);
+        if fmt[i] == b'%' && i + 1 < fmt.len() {
+            i += 1;
+            if fmt[i] == b'%' {
+                swapped.push(b'%');
+                i += 1;
+                continue;
+            }
+            while i < fmt.len() && fmt[i] == b'l' {
+                swapped.push(fmt[i]);
+                i += 1;
+            }
+            if i >= fmt.len() {
+                break;
+            }
+            let spec = fmt[i];
+            swapped.push(match spec {
+                b's' => b'S',
+                b'S' => b's',
+                other => other,
+            });
+        }
+        i += 1;
+    }
+    format_minimal_bytes(&swapped, args)
+}
+
 pub(crate) extern "win64" fn ucrt_stdio_common_vfwprintf(
     _options: u64,
     stream: *mut CrtFile,
@@ -174,7 +206,7 @@ pub(crate) extern "win64" fn ucrt_stdio_common_vfwprintf(
             *dst = unsafe { arg_list.add(idx).read() };
         }
     }
-    let formatted = format_minimal_bytes(&fmt_utf8, &args[..needed]);
+    let formatted = format_wide_bytes(&fmt_utf8, &args[..needed]);
     if let Some(fd) = lookup_open_crt_fd_any(stream) {
         let _ = write_all_fd(fd, &formatted);
     }

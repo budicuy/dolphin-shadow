@@ -639,5 +639,134 @@ mod crt_plugins_tests {
             assert_eq!(rc, 42);
         }
     }
+
+    #[test]
+    fn review_fixes_crt_fd_mbcurmax_base_vfwprintf_and_affinity_mask() {
+        let fn_addr = |name: &str| -> *const () {
+            let Some(va) = resolve_msvcrt_symbol(SymbolLookup::Name(name)) else {
+                panic!("missing {name}");
+            };
+            core::ptr::with_exposed_provenance::<()>(usize::try_from(va.as_u64()).unwrap_or(0))
+        };
+
+        // SAFETY: Seluruh alamat berasal dari resolver fungsi `extern "win64"`.
+        unsafe {
+            // #3: SetProcessAffinityMask(MAX, 0) must return 0 (not shadowed stub returning 1).
+            let Some(aff_va) = crate::win32::kernel32::resolve_kernel32_symbol(SymbolLookup::Name(
+                "SetProcessAffinityMask",
+            )) else {
+                panic!("missing SetProcessAffinityMask");
+            };
+            let set_aff: extern "win64" fn(u64, u64) -> i32 = core::mem::transmute(
+                core::ptr::with_exposed_provenance::<()>(usize::try_from(aff_va.as_u64()).unwrap_or(0)),
+            );
+            assert_eq!(set_aff(u64::MAX, 0), 0);
+            assert_eq!(set_aff(u64::MAX, 1), 1);
+
+            // #2: ___mb_cur_max_func must be 4 for UTF-8 code page 65001.
+            assert_eq!(msvcrt_mb_cur_max_func(), 4);
+
+            // #4: strtol invalid base (-1, 1, 37) sets CRT_EINVAL and endptr = s; "0xZZ" sets endptr = s + 1.
+            let strtol_fn: extern "win64" fn(*const u8, *mut *const u8, i32) -> i32 =
+                core::mem::transmute(fn_addr("strtol"));
+            let wcstof_fn: extern "win64" fn(*const u16, *mut *const u16) -> f32 =
+                core::mem::transmute(fn_addr("wcstof"));
+            for bad_base in [-1i32, 1, 37] {
+                set_crt_errno(0);
+                let s = c"123".as_ptr().cast::<u8>();
+                let mut endp = core::ptr::null();
+                assert_eq!(strtol_fn(s, &mut endp, bad_base), 0);
+                assert_eq!(endp, s);
+                assert_eq!(*msvcrt_errno(), CRT_EINVAL);
+            }
+            let hex_prefix = c"0xZZ".as_ptr().cast::<u8>();
+            let mut hex_end = core::ptr::null();
+            assert_eq!(strtol_fn(hex_prefix, &mut hex_end, 0), 0);
+            assert_eq!(hex_end, hex_prefix.add(1));
+
+            set_crt_errno(0);
+            let big_w = windows_runtime::core::unicode::utf8_to_utf16le("1e50\0");
+            let big_f = wcstof_fn(big_w.as_ptr(), core::ptr::null_mut());
+            assert!(big_f.is_infinite());
+            assert_eq!(*msvcrt_errno(), 34); // ERANGE
+
+            // #1: _open -> _write -> _lseeki64 -> _read -> _filelengthi64 -> _close roundtrip.
+            let open_fn: extern "win64" fn(*const u8, i32, i32) -> i32 =
+                core::mem::transmute(fn_addr("_open"));
+            let close_fn: extern "win64" fn(i32) -> i32 =
+                core::mem::transmute(fn_addr("_close"));
+            let tmp_path = c"/tmp/win64_crt_open_roundtrip.bin";
+            let _ = crate::platform::syscall::sys_unlinkat(
+                crate::platform::syscall::FileDescriptor::AT_FDCWD,
+                tmp_path.to_bytes_with_nul(),
+                0,
+            );
+            let crt_fd = open_fn(tmp_path.as_ptr().cast(), 0x0002 | 0x0100 | 0x0200, 0o644);
+            assert!(crt_fd >= 3);
+            assert_eq!(msvcrt_write(crt_fd, b"hello".as_ptr(), 5), 5);
+            assert_eq!(msvcrt_filelengthi64(crt_fd), 5);
+            assert_eq!(msvcrt_lseeki64(crt_fd, 0, 0), 0);
+            let mut rbuf = [0u8; 8];
+            assert_eq!(msvcrt_read(crt_fd, rbuf.as_mut_ptr(), 5), 5);
+            assert_eq!(&rbuf[..5], b"hello");
+            assert_eq!(close_fn(crt_fd), 0);
+            let _ = crate::platform::syscall::sys_unlinkat(
+                crate::platform::syscall::FileDescriptor::AT_FDCWD,
+                tmp_path.to_bytes_with_nul(),
+                0,
+            );
+
+            // #5: __stdio_common_vfwprintf treats %s as wide UTF-16LE and %S as narrow UTF-8.
+            let vfwprintf_fn: extern "win64" fn(u64, *mut CrtFile, *const u16, *const u8, *const u64) -> i32 =
+                core::mem::transmute(fn_addr("__stdio_common_vfwprintf"));
+            let fmt_w = windows_runtime::core::unicode::utf8_to_utf16le("%s-%S\0");
+            let wide_arg = windows_runtime::core::unicode::utf8_to_utf16le("WIDE\0");
+            let narrow_arg = c"NARROW";
+            let args = [
+                u64::try_from(wide_arg.as_ptr().addr()).unwrap_or(0),
+                u64::try_from(narrow_arg.as_ptr().addr()).unwrap_or(0),
+            ];
+            let p_out = c"/tmp/win64_vfwprintf_probe.txt";
+            let _ = crate::platform::syscall::sys_unlinkat(
+                crate::platform::syscall::FileDescriptor::AT_FDCWD,
+                p_out.to_bytes_with_nul(),
+                0,
+            );
+            let fd = match crate::platform::syscall::sys_openat(
+                crate::platform::syscall::FileDescriptor::AT_FDCWD,
+                p_out.to_bytes_with_nul(),
+                crate::platform::syscall::O_CREAT
+                    | crate::platform::syscall::O_RDWR
+                    | crate::platform::syscall::O_TRUNC
+                    | crate::platform::syscall::O_CLOEXEC,
+                0o644,
+            ) {
+                Ok(f) => f,
+                Err(e) => panic!("open failed: {e:?}"),
+            };
+            let _serial = crate::win32::kernel32::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
+            let lock = crate::runtime::sync_primitives::FutexLock::new(
+                crate::win32::kernel32::tests::make_test_state_for_sibling(),
+            );
+            let _guard = crate::win32::kernel32::ActiveRuntimeGuard::install(&lock);
+            let mut fake = CrtFile { fd, open: true, pushback: -1, pushback_w: -1, reserved: [0; 32] };
+            let fake_ptr = core::ptr::from_mut(&mut fake);
+            if let Some(nn) = core::ptr::NonNull::new(fake_ptr) {
+                lock.lock().crt_files.push(nn);
+            }
+            let _ = vfwprintf_fn(0, fake_ptr, fmt_w.as_ptr(), core::ptr::null(), args.as_ptr());
+            let _ = crate::platform::syscall::sys_lseek(fd, 0, crate::platform::syscall::SEEK_SET);
+            let mut got = [0u8; 32];
+            let n = crate::platform::syscall::sys_read(fd, &mut got).unwrap_or(0);
+            lock.lock().crt_files.retain(|p| p.as_ptr() != fake_ptr);
+            let _ = crate::platform::syscall::sys_close(fd);
+            let _ = crate::platform::syscall::sys_unlinkat(
+                crate::platform::syscall::FileDescriptor::AT_FDCWD,
+                p_out.to_bytes_with_nul(),
+                0,
+            );
+            assert_eq!(&got[..n], b"WIDE-NARROW");
+        }
+    }
     
 }

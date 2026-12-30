@@ -457,8 +457,8 @@ pub(crate) extern "win64" fn msvcrt_lc_codepage_func() -> u32 {
 }
 
 pub(crate) extern "win64" fn msvcrt_mb_cur_max_func() -> i32 {
-    trace_named_call("msvcrt.dll", "___mb_cur_max_func", 1);
-    1
+    trace_named_call("msvcrt.dll", "___mb_cur_max_func", 4);
+    4
 }
 
 pub(crate) extern "win64" fn msvcrt_iob_func() -> *mut CrtFile {
@@ -500,11 +500,11 @@ pub(crate) extern "win64" fn msvcrt_amsg_exit(code: i32) -> ! {
 }
 
 pub(crate) extern "win64" fn msvcrt_fdopen(fd_raw: i32, _mode: *const u8) -> *mut CrtFile {
-    if fd_raw < 0 {
+    let Some(real_fd) = super::ucrt::resolve_crt_fd(fd_raw) else {
         set_crt_errno(CRT_EBADF);
         return core::ptr::null_mut();
-    }
-    let ptr = alloc_crt_file_for_fd(FileDescriptor::from_raw(fd_raw));
+    };
+    let ptr = alloc_crt_file_for_fd(real_fd);
     trace_named_call(
         "msvcrt.dll",
         "_fdopen",
@@ -514,11 +514,11 @@ pub(crate) extern "win64" fn msvcrt_fdopen(fd_raw: i32, _mode: *const u8) -> *mu
 }
 
 pub(crate) extern "win64" fn msvcrt_filelengthi64(fd_raw: i32) -> i64 {
-    if fd_raw < 0 {
+    let Some(real_fd) = super::ucrt::resolve_crt_fd(fd_raw) else {
         set_crt_errno(CRT_EBADF);
         return -1;
-    }
-    let result = match sys_fstat_size(FileDescriptor::from_raw(fd_raw)) {
+    };
+    let result = match sys_fstat_size(real_fd) {
         Ok(sz) => i64::try_from(sz).unwrap_or(-1),
         Err(err) => {
             set_crt_errno(err.0);
@@ -553,11 +553,12 @@ pub(crate) extern "win64" fn msvcrt_fileno(stream: *mut CrtFile) -> i32 {
 }
 
 pub(crate) extern "win64" fn msvcrt_get_osfhandle(fd_raw: i32) -> i64 {
-    let val = if fd_raw < 0 {
-        set_crt_errno(CRT_EBADF);
-        -1
-    } else {
-        i64::from(fd_raw)
+    let val = match super::ucrt::resolve_crt_fd(fd_raw) {
+        Some(real_fd) => i64::from(real_fd.as_raw()),
+        None => {
+            set_crt_errno(CRT_EBADF);
+            -1
+        }
     };
     trace_named_call(
         "msvcrt.dll",
@@ -568,10 +569,10 @@ pub(crate) extern "win64" fn msvcrt_get_osfhandle(fd_raw: i32) -> i64 {
 }
 
 pub(crate) extern "win64" fn msvcrt_lseeki64(fd_raw: i32, offset: i64, origin: i32) -> i64 {
-    if fd_raw < 0 {
+    let Some(real_fd) = super::ucrt::resolve_crt_fd(fd_raw) else {
         set_crt_errno(CRT_EBADF);
         return -1;
-    }
+    };
     let whence = match origin {
         0 => SEEK_SET,
         1 => SEEK_CUR,
@@ -581,7 +582,7 @@ pub(crate) extern "win64" fn msvcrt_lseeki64(fd_raw: i32, offset: i64, origin: i
             return -1;
         }
     };
-    let pos = match sys_lseek(FileDescriptor::from_raw(fd_raw), offset, whence) {
+    let pos = match sys_lseek(real_fd, offset, whence) {
         Ok(p) => i64::try_from(p).unwrap_or(-1),
         Err(err) => {
             set_crt_errno(err.0);
@@ -597,10 +598,14 @@ pub(crate) extern "win64" fn msvcrt_lseeki64(fd_raw: i32, offset: i64, origin: i
 }
 
 pub(crate) extern "win64" fn msvcrt_read(fd_raw: i32, buf: *mut u8, count: u32) -> i32 {
-    if fd_raw < 0 || (buf.is_null() && count > 0) {
+    if buf.is_null() && count > 0 {
         set_crt_errno(CRT_EINVAL);
         return -1;
     }
+    let Some(real_fd) = super::ucrt::resolve_crt_fd(fd_raw) else {
+        set_crt_errno(CRT_EBADF);
+        return -1;
+    };
     if count == 0 {
         return 0;
     }
@@ -609,7 +614,7 @@ pub(crate) extern "win64" fn msvcrt_read(fd_raw: i32, buf: *mut u8, count: u32) 
     };
     // SAFETY: Pemanggil Win64 menjamin `buf` writable sepanjang `count` byte.
     let slice = unsafe { core::slice::from_raw_parts_mut(buf, len) };
-    let res = match sys_read(FileDescriptor::from_raw(fd_raw), slice) {
+    let res = match sys_read(real_fd, slice) {
         Ok(n) => i32::try_from(n).unwrap_or(-1),
         Err(err) => {
             set_crt_errno(err.0);
@@ -625,10 +630,14 @@ pub(crate) extern "win64" fn msvcrt_read(fd_raw: i32, buf: *mut u8, count: u32) 
 }
 
 pub(crate) extern "win64" fn msvcrt_write(fd_raw: i32, buf: *const u8, count: u32) -> i32 {
-    if fd_raw < 0 || (buf.is_null() && count > 0) {
+    if buf.is_null() && count > 0 {
         set_crt_errno(CRT_EINVAL);
         return -1;
     }
+    let Some(real_fd) = super::ucrt::resolve_crt_fd(fd_raw) else {
+        set_crt_errno(CRT_EBADF);
+        return -1;
+    };
     if count == 0 {
         return 0;
     }
@@ -637,7 +646,7 @@ pub(crate) extern "win64" fn msvcrt_write(fd_raw: i32, buf: *const u8, count: u3
     };
     // SAFETY: Pemanggil Win64 menjamin `buf` readable sepanjang `count` byte.
     let slice = unsafe { core::slice::from_raw_parts(buf, len) };
-    let res = match sys_write(FileDescriptor::from_raw(fd_raw), slice) {
+    let res = match sys_write(real_fd, slice) {
         Ok(n) => i32::try_from(n).unwrap_or(-1),
         Err(err) => {
             set_crt_errno(err.0);

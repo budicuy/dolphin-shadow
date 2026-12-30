@@ -22,6 +22,20 @@ static ONEXIT_ENTRIES: FutexLock<Option<OnexitList>> = FutexLock::new(None);
 pub(super) static NEXT_CRT_FD: AtomicI32 = AtomicI32::new(3);
 pub(super) static CRT_OWNED_FDS: FutexLock<Option<CrtOwnedFdList>> = FutexLock::new(None);
 
+/// resolve_crt_fd - Memetakan CRT fd (`0..=2` langsung, `>= 3` lewat tabel `CRT_OWNED_FDS`).
+pub(super) fn resolve_crt_fd(fd_raw: i32) -> Option<FileDescriptor> {
+    if fd_raw < 0 {
+        return None;
+    }
+    if fd_raw <= 2 {
+        return Some(FileDescriptor::from_raw(fd_raw));
+    }
+    let guard = CRT_OWNED_FDS.lock();
+    guard
+        .as_ref()
+        .and_then(|list| list.iter().find(|(id, _)| *id == fd_raw).map(|(_, fd)| *fd))
+}
+
 /// OnexitTableLayout - Layout ABI `_onexit_table_t` Windows x64 (`24` byte).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
