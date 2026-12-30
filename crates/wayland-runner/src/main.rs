@@ -172,11 +172,11 @@ fn run_cli() -> Result<i32, String> {
                         .parent()
                         .map(|p| p.to_string_lossy().to_string())
                         .unwrap_or_else(|| exe_parent.clone());
-                    let drive_c_prefix = format!("{pfx_str}/drive_c");
-                    let inside_drive_c = parent_abs == drive_c_prefix
-                        || parent_abs.starts_with(&format!("{drive_c_prefix}/"));
-                    if !inside_drive_c {
-                        let _ = map.add_drive(DriveLetter::D, parent_abs.as_bytes());
+                    if let Some((auto_d_root, flag)) =
+                        cli::resolve_auto_drive_d_flag(has_d, &parent_abs, &pfx_str)
+                    {
+                        let _ = map.add_drive(DriveLetter::D, auto_d_root.as_bytes());
+                        forwarded_flags.push(flag);
                     }
                 }
                 let fs_init = HostFilesystem::new_with_drives(map.clone(), PrefixMode::ThinPrefix);

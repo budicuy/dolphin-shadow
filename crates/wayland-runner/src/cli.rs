@@ -303,6 +303,32 @@ pub(crate) fn build_steam_shim_launch_plan(
     }
 }
 
+/// resolve_auto_drive_d_flag - Menentukan mapping otomatis `D:` dan flag `--drive=D=...` untuk child `.exe`.
+///
+/// Ketika pengguna meluncurkan executable di luar `prefix/drive_c` tanpa flag `--drive=D=...`,
+/// direktori induk executable dipetakan ke `D:` dan wajib diteruskan ke proses anak (mis. CEF
+/// `ZFGameBrowser.exe` di subdirektori `Plugins/x86_64/`) agar `D:` tidak di-remap ke subdirektori anak.
+pub(crate) fn resolve_auto_drive_d_flag(
+    has_d: bool,
+    exe_parent_abs: &str,
+    prefix_dir: &str,
+) -> Option<(String, String)> {
+    if has_d || exe_parent_abs.is_empty() {
+        return None;
+    }
+    let trimmed_pfx = prefix_dir.trim_end_matches('/');
+    let drive_c_prefix = format!("{trimmed_pfx}/drive_c");
+    let inside_drive_c = exe_parent_abs == drive_c_prefix
+        || exe_parent_abs.starts_with(&format!("{drive_c_prefix}/"));
+    if inside_drive_c {
+        return None;
+    }
+    Some((
+        exe_parent_abs.to_string(),
+        format!("--drive=D={exe_parent_abs}"),
+    ))
+}
+
 
 #[cfg(test)]
 mod tests {
@@ -507,5 +533,28 @@ mod tests {
         );
         assert_eq!(plan.one_hop_child_args, vec!["--block-first-net-req".to_string()]);
         assert!(plan.strip_block_first_env_for_children);
+    }
+
+    #[test]
+    fn resolve_auto_drive_d_forwards_flag_for_external_exe_and_skips_explicit_or_drive_c() {
+        assert_eq!(
+            super::resolve_auto_drive_d_flag(false, "/mnt/SSD_Data/GAME/HSR", "/tmp/pfx"),
+            Some((
+                "/mnt/SSD_Data/GAME/HSR".to_string(),
+                "--drive=D=/mnt/SSD_Data/GAME/HSR".to_string(),
+            ))
+        );
+        assert_eq!(
+            super::resolve_auto_drive_d_flag(true, "/mnt/SSD_Data/GAME/HSR", "/tmp/pfx"),
+            None
+        );
+        assert_eq!(
+            super::resolve_auto_drive_d_flag(false, "/tmp/pfx/drive_c/windows/system32", "/tmp/pfx"),
+            None
+        );
+        assert_eq!(
+            super::resolve_auto_drive_d_flag(false, "/tmp/pfx/drive_c", "/tmp/pfx"),
+            None
+        );
     }
 }
