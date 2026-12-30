@@ -146,10 +146,16 @@ pub(super) extern "win64" fn ws2_select(
     };
 
     let mut pfds = SmallVec::<[PollFdLayout; 64]>::new();
+    let mut invalid_sock = false;
     let mut add_fd = |sock: u64, ev: i16| {
         let Ok(fd) = i32::try_from(sock) else {
+            invalid_sock = true;
             return;
         };
+        if lookup_socket_meta(fd).is_none() {
+            invalid_sock = true;
+            return;
+        }
         if let Some(existing) = pfds.iter_mut().find(|p| p.fd == fd) {
             existing.events |= ev;
         } else {
@@ -168,6 +174,10 @@ pub(super) extern "win64" fn ws2_select(
     }
     for &s in &excepts {
         add_fd(s, POLLERR | POLLHUP);
+    }
+    if invalid_sock {
+        ws2_set_last_error(WSAENOTSOCK);
+        return SOCKET_ERROR;
     }
     if pfds.is_empty() {
         if timeout_ms > 0 {
@@ -239,15 +249,10 @@ pub(super) extern "win64" fn ws2_event_select(sock: u64, event_handle: u64, netw
         ws2_set_last_error(WSAENOTSOCK);
         return SOCKET_ERROR;
     }
-    let mut nonblock = u32::from(event_handle != 0 && network_events != 0);
-    if let Err(err) = sys_ioctl(
-        FileDescriptor::from_raw(fd_i32),
-        LINUX_FIONBIO,
-        core::ptr::from_mut(&mut nonblock).cast::<u8>(),
-    ) {
-        ws2_set_last_error(errno_to_wsa(err));
-        return SOCKET_ERROR;
-    }
+    // Kontrak Wine server/sock.c:3112: WSAEventSelect SELALU menyetel nonblocking = true,
+    // termasuk saat (NULL, 0). Hanya ioctlsocket(FIONBIO, 0) saat event_mask == 0 yang mengembalikannya.
+    set_socket_nonblocking(fd_i32, true);
+    set_socket_event_mask(fd_i32, if event_handle != 0 { network_events } else { 0 });
     let owner_device_fd = current_ntsync_device_fd().unwrap_or(-1);
     let event_obj = if event_handle != 0 { resolve_event_obj(event_handle) } else { None };
     let mut table = EVENT_SELECT_TABLE.lock();
@@ -279,13 +284,23 @@ pub(super) extern "win64" fn ws2_enum_network_events(
         ws2_set_last_error(WSAENOTSOCK);
         return SOCKET_ERROR;
     };
-    if lookup_socket_meta(fd_i32).is_none() {
+    let Some(snap) = snapshot_socket_meta(fd_i32) else {
         ws2_set_last_error(WSAENOTSOCK);
         return SOCKET_ERROR;
-    }
+    };
     if out_ptr.is_null() {
         ws2_set_last_error(WSAEINVAL);
         return SOCKET_ERROR;
+    }
+    let unconnected_tcp = snap.proto == SocketProtocol::StreamTcp && !snap.connect_started && !snap.listening;
+    if unconnected_tcp {
+        // Pada Linux, socket TCP yang belum `connect`/`listen` mengembalikan `POLLOUT|POLLHUP`.
+        // SAFETY: `WSANETWORKEVENTS` berukuran 44 byte.
+        unsafe { core::ptr::write_bytes(out_ptr, 0, 44) };
+        if event_handle != 0 {
+            let _ = ws2_reset_event(event_handle);
+        }
+        return 0;
     }
     let mut pfd = [PollFdLayout {
         fd: fd_i32,
@@ -303,9 +318,10 @@ pub(super) extern "win64" fn ws2_enum_network_events(
             .iter_mut()
             .find(|b| b.fd == fd_i32 && (event_handle == 0 || b.event_handle == event_handle))
         {
-            let report_conn = (rev & (POLLOUT | POLLERR)) != 0
+            let report_conn = (rev & (POLLOUT | POLLERR | POLLHUP)) != 0
                 && (b.network_events & FD_CONNECT) != 0
-                && !b.connect_reported;
+                && !b.connect_reported
+                && snap.connect_started;
             if report_conn {
                 b.connect_reported = true;
             }
@@ -316,7 +332,7 @@ pub(super) extern "win64" fn ws2_enum_network_events(
         }
     };
     let mut so_err_wsa = 0i32;
-    if (rev & POLLERR) != 0 {
+    if (rev & (POLLERR | POLLHUP)) != 0 || should_report_connect {
         let mut so_err: i32 = 0;
         let mut opt_len: u32 = 4;
         // SAFETY: `so_err` dan `opt_len` valid writable 4 byte untuk `SOL_SOCKET/SO_ERROR`.
@@ -335,15 +351,19 @@ pub(super) extern "win64" fn ws2_enum_network_events(
             so_err_wsa = errno_to_wsa(Errno(so_err));
         }
     }
+    if should_report_connect && so_err_wsa == 0 {
+        mark_socket_connected(fd_i32);
+    }
+    let is_connected = snap.connected || (should_report_connect && so_err_wsa == 0);
     let mut fired = 0i32;
     let mut err_codes = [0i32; 10];
-    if (rev & POLLIN) != 0 && (mask & FD_READ) != 0 {
+    if (rev & POLLIN) != 0 && (mask & FD_READ) != 0 && (is_connected || snap.proto != SocketProtocol::StreamTcp) {
         fired |= FD_READ;
         if so_err_wsa != 0 {
             err_codes[0] = so_err_wsa;
         }
     }
-    if (rev & POLLOUT) != 0 && (mask & FD_WRITE) != 0 && (rev & POLLERR) == 0 {
+    if (rev & POLLOUT) != 0 && (mask & FD_WRITE) != 0 && (rev & POLLERR) == 0 && so_err_wsa == 0 && (is_connected || snap.proto != SocketProtocol::StreamTcp) {
         fired |= FD_WRITE;
     }
     if should_report_connect {
@@ -352,7 +372,7 @@ pub(super) extern "win64" fn ws2_enum_network_events(
             err_codes[4] = so_err_wsa;
         }
     }
-    if (rev & (POLLHUP | POLLERR)) != 0 && (mask & FD_CLOSE) != 0 {
+    if (rev & (POLLHUP | POLLERR)) != 0 && (mask & FD_CLOSE) != 0 && !should_report_connect && (is_connected || snap.proto != SocketProtocol::StreamTcp) {
         fired |= FD_CLOSE;
         if so_err_wsa != 0 {
             err_codes[5] = so_err_wsa;
@@ -425,19 +445,40 @@ pub(super) extern "win64" fn ws2_wait_for_multiple_events(
                     ready[i] = true;
                 }
                 for b in bindings.iter().filter(|b| b.event_handle == h) {
-                    let mut ev = POLLERR | POLLHUP;
-                    if (b.network_events & FD_READ) != 0 {
+                    let Some(snap) = snapshot_socket_meta(b.fd) else {
+                        continue;
+                    };
+                    if snap.proto == SocketProtocol::StreamTcp
+                        && !snap.connect_started
+                        && !snap.listening
+                    {
+                        continue;
+                    }
+                    let mut ev = 0i16;
+                    if (b.network_events & (FD_READ | FD_ACCEPT)) != 0 {
                         ev |= POLLIN;
                     }
-                    if (b.network_events & (FD_WRITE | FD_CONNECT)) != 0 {
+                    if ((b.network_events & FD_WRITE) != 0
+                        && (snap.connected || snap.proto != SocketProtocol::StreamTcp))
+                        || ((b.network_events & FD_CONNECT) != 0
+                            && !b.connect_reported
+                            && snap.connect_started)
+                    {
                         ev |= POLLOUT;
                     }
-                    pfds.push(PollFdLayout {
-                        fd: b.fd,
-                        events: ev,
-                        revents: 0,
-                    });
-                    pfd_event_idx.push(i);
+                    if (b.network_events & FD_CLOSE) != 0
+                        && (snap.connected || snap.proto != SocketProtocol::StreamTcp)
+                    {
+                        ev |= POLLERR | POLLHUP;
+                    }
+                    if ev != 0 {
+                        pfds.push(PollFdLayout {
+                            fd: b.fd,
+                            events: ev,
+                            revents: 0,
+                        });
+                        pfd_event_idx.push(i);
+                    }
                 }
             }
         }

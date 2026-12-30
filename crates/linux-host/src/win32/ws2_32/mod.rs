@@ -7,13 +7,14 @@ mod reactor;
 mod socket;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_afd;
 
 use dns::*;
 use events::*;
 use reactor::*;
 use socket::*;
 pub(crate) use reactor::{shutdown_socket_reactors_for_device, ws2_get_overlapped_result, ws2_wsa_recv_from, ws2_wsa_send_to};
-
 
 extern crate alloc;
 
@@ -32,12 +33,14 @@ pub(super) use windows_runtime::sync::ntsync::{EventResetMode, InitialEventState
 
 pub(super) use crate::define_traced_stub;
 pub(super) use crate::platform::ntsync_device::LinuxNtSyncDevice;
+pub(super) use crate::runtime::state::trace_named_call;
 pub(super) use crate::runtime::sync_primitives::FutexLock;
+pub(super) use crate::runtime::thread::active_peb_image_path_utf16;
 pub(super) use crate::platform::syscall::{
-    EFD_CLOEXEC, EFD_NONBLOCK, Errno, FileDescriptor, PollFdLayout, sys_accept4, sys_bind,
-    sys_close, sys_connect, sys_eventfd2, sys_getpeername, sys_getsockname, sys_getsockopt,
-    sys_ioctl, sys_listen, sys_poll, sys_read, sys_recvfrom, sys_sendto, sys_setsockopt,
-    sys_shutdown, sys_socket, sys_write,
+    EFD_CLOEXEC, EFD_NONBLOCK, Errno, FileDescriptor, PollFdLayout, SHUT_RDWR, SOCK_NONBLOCK,
+    sys_accept4, sys_bind, sys_clock_gettime_monotonic_ns, sys_close, sys_connect, sys_eventfd2,
+    sys_getpeername, sys_getsockname, sys_getsockopt, sys_ioctl, sys_listen, sys_poll, sys_read,
+    sys_recvfrom, sys_sendto, sys_setsockopt, sys_shutdown, sys_socket, sys_write,
 };
 pub(super) use crate::runtime::traced_stub::StubReturnKind;
 pub(super) use crate::win32::kernel32::{win64_close_handle, win64_create_thread, with_active_runtime};
@@ -112,6 +115,10 @@ const _: () = assert!(core::mem::size_of::<LinuxTimeValLayout>() == 16);
 
 pub(super) const MSG_DONTWAIT: i32 = 0x0040;
 pub(super) const MSG_NOSIGNAL: i32 = 0x4000;
+pub(super) const WIN_MSG_WAITALL: i32 = 0x0008;
+pub(super) const LINUX_MSG_WAITALL: i32 = 0x0100;
+pub(super) const WSAEINTR: i32 = 10004;
+pub(super) const WSAETIMEDOUT: i32 = 10060;
 pub(super) const WSA_OPERATION_ABORTED: i32 = 995;
 pub(super) const WSA_IO_INCOMPLETE: i32 = 996;
 pub(super) const WSA_IO_PENDING: i32 = 997;
@@ -120,6 +127,41 @@ pub(super) const WSAECONNRESET: i32 = 10054;
 pub(super) const STATUS_PENDING_U64: u64 = 0x0000_0103;
 pub(super) const SIO_GET_EXTENSION_FUNCTION_POINTER: u32 = 0xC800_0006;
 pub(super) const FD_ACCEPT: i32 = 0x08;
+
+/// translate_win_msg_flags - Menerjemahkan bitmask `MSG_*` Winsock2 ke flag Linux (`MSG_WAITALL: 0x8 -> 0x100`).
+pub(super) fn translate_win_msg_flags(flags: i32) -> i32 {
+    const KNOWN_SAME: i32 = 0x0001 | 0x0002 | 0x0004 | MSG_DONTWAIT | MSG_NOSIGNAL;
+    let mut out = flags & KNOWN_SAME;
+    if (flags & WIN_MSG_WAITALL) != 0 {
+        out |= LINUX_MSG_WAITALL;
+    }
+    out
+}
+
+/// is_system32_process - Memeriksa apakah proses aktif berjalan dari `C:\windows\system32\`.
+///
+/// # Returns
+/// `true` jika `PEB->ProcessParameters->ImagePathName` diawali `C:\windows\system32\` (ASCII case-insensitive).
+pub fn is_system32_process() -> bool {
+    const PREFIX: &[u8] = b"c:\\windows\\system32\\";
+    let Some(image_path) = active_peb_image_path_utf16() else {
+        return false;
+    };
+    if image_path.len() < PREFIX.len() {
+        return false;
+    }
+    PREFIX.iter().enumerate().all(|(idx, &expected)| {
+        let ch = image_path[idx];
+        let norm = if ch == u16::from(b'/') {
+            b'\\'
+        } else if ch <= 0x7F {
+            u8::try_from(ch).unwrap_or(0).to_ascii_lowercase()
+        } else {
+            return false;
+        };
+        norm == expected
+    })
+}
 
 /// SocketOverlappedLayout - Layout ABI `OVERLAPPED` Windows x64 (32 byte fixed-width).
 #[repr(C)]
@@ -155,11 +197,31 @@ pub trait DnsResolver: Send + Sync {
     fn resolve(&self, node: &str, service: Option<&str>) -> Result<SmallVec<[DnsAddressRecord; 4]>, i32>;
 }
 
+pub(super) struct SocketCancelState {
+    pub(super) closed: AtomicBool,
+    pub(super) cancel_fd: FileDescriptor,
+}
+
+impl Drop for SocketCancelState {
+    fn drop(&mut self) {
+        if self.cancel_fd.as_raw() >= 0 {
+            let _ = sys_close(self.cancel_fd);
+        }
+    }
+}
+
 pub(super) struct SocketMeta {
     pub(super) fd: i32,
     pub(super) proto: SocketProtocol,
     pub(super) peer_ip: IpKind,
     pub(super) connect_started: bool,
+    pub(super) connected: bool,
+    pub(super) listening: bool,
+    pub(super) nonblocking: bool,
+    pub(super) event_mask: i32,
+    pub(super) rcvtimeo_ms: u32,
+    pub(super) sndtimeo_ms: u32,
+    pub(super) cancel: Arc<SocketCancelState>,
 }
 
 pub(super) static BLOCK_FIRST_REQ_ENABLED: AtomicBool = AtomicBool::new(false);
@@ -244,6 +306,12 @@ pub(super) fn record_socket(fd: i32, sock_type: i32) {
         SOCK_DGRAM => SocketProtocol::DatagramUdp,
         _ => SocketProtocol::Other,
     };
+    let cancel_fd = sys_eventfd2(0, EFD_NONBLOCK | EFD_CLOEXEC)
+        .unwrap_or_else(|_| FileDescriptor::from_raw(-1));
+    let cancel = Arc::new(SocketCancelState {
+        closed: AtomicBool::new(false),
+        cancel_fd,
+    });
     let mut tbl = SOCKET_TABLE.lock();
     tbl.retain(|m| m.fd != fd);
     tbl.push(SocketMeta {
@@ -251,13 +319,108 @@ pub(super) fn record_socket(fd: i32, sock_type: i32) {
         proto,
         peer_ip: IpKind::NonLoopback,
         connect_started: false,
+        connected: false,
+        listening: false,
+        nonblocking: false,
+        event_mask: 0,
+        rcvtimeo_ms: 0,
+        sndtimeo_ms: 0,
+        cancel,
     });
+}
+
+pub(super) fn take_socket_meta(fd: i32) -> Option<SocketMeta> {
+    let mut tbl = SOCKET_TABLE.lock();
+    let idx = tbl.iter().position(|m| m.fd == fd)?;
+    Some(tbl.swap_remove(idx))
+}
+
+pub(super) fn set_socket_nonblocking(fd: i32, nonblocking: bool) {
+    let mut tbl = SOCKET_TABLE.lock();
+    if let Some(m) = tbl.iter_mut().find(|m| m.fd == fd) {
+        m.nonblocking = nonblocking;
+    }
+}
+
+pub(super) fn set_socket_event_mask(fd: i32, mask: i32) {
+    let mut tbl = SOCKET_TABLE.lock();
+    if let Some(m) = tbl.iter_mut().find(|m| m.fd == fd) {
+        m.event_mask = mask;
+    }
+}
+
+pub(super) fn get_socket_event_mask(fd: i32) -> i32 {
+    SOCKET_TABLE
+        .lock()
+        .iter()
+        .find(|m| m.fd == fd)
+        .map_or(0, |m| m.event_mask)
+}
+
+pub(super) fn set_socket_timeout(fd: i32, is_recv: bool, ms: u32) {
+    let mut tbl = SOCKET_TABLE.lock();
+    if let Some(m) = tbl.iter_mut().find(|m| m.fd == fd) {
+        if is_recv {
+            m.rcvtimeo_ms = ms;
+        } else {
+            m.sndtimeo_ms = ms;
+        }
+    }
+}
+
+pub(super) fn get_socket_timeout(fd: i32, is_recv: bool) -> Option<u32> {
+    let tbl = SOCKET_TABLE.lock();
+    tbl.iter()
+        .find(|m| m.fd == fd)
+        .map(|m| if is_recv { m.rcvtimeo_ms } else { m.sndtimeo_ms })
+}
+
+pub(super) struct SocketSnapshot {
+    pub(super) proto: SocketProtocol,
+    pub(super) peer_ip: IpKind,
+    pub(super) connect_started: bool,
+    pub(super) connected: bool,
+    pub(super) listening: bool,
+    pub(super) nonblocking: bool,
+    pub(super) rcvtimeo_ms: u32,
+    pub(super) sndtimeo_ms: u32,
+    pub(super) cancel: Arc<SocketCancelState>,
+}
+
+pub(super) fn snapshot_socket_meta(fd: i32) -> Option<SocketSnapshot> {
+    let tbl = SOCKET_TABLE.lock();
+    tbl.iter().find(|m| m.fd == fd).map(|m| SocketSnapshot {
+        proto: m.proto,
+        peer_ip: m.peer_ip,
+        connect_started: m.connect_started,
+        connected: m.connected,
+        listening: m.listening,
+        nonblocking: m.nonblocking,
+        rcvtimeo_ms: m.rcvtimeo_ms,
+        sndtimeo_ms: m.sndtimeo_ms,
+        cancel: Arc::clone(&m.cancel),
+    })
 }
 
 pub(super) fn mark_socket_connect_started(fd: i32) {
     let mut tbl = SOCKET_TABLE.lock();
     if let Some(m) = tbl.iter_mut().find(|m| m.fd == fd) {
         m.connect_started = true;
+    }
+}
+
+pub(super) fn mark_socket_connected(fd: i32) {
+    let mut tbl = SOCKET_TABLE.lock();
+    if let Some(m) = tbl.iter_mut().find(|m| m.fd == fd) {
+        m.connect_started = true;
+        m.connected = true;
+    }
+}
+
+pub(super) fn mark_socket_listening(fd: i32) {
+    let mut tbl = SOCKET_TABLE.lock();
+    if let Some(m) = tbl.iter_mut().find(|m| m.fd == fd) {
+        m.listening = true;
     }
 }
 
@@ -297,27 +460,55 @@ pub(super) fn translate_win_sockaddr_to_linux(addr: *const u8, addr_len: i32, ou
 }
 
 pub(super) fn map_sockopt_to_linux(level: i32, optname: i32) -> (i32, i32) {
-    if level == 0xFFFF {
-        let mapped = match optname {
-            0x0004 => 2,  // SO_REUSEADDR
-            0x0008 => 9,  // SO_KEEPALIVE
-            0x0020 => 6,  // SO_BROADCAST
-            0x1001 => 7,  // SO_SNDBUF
-            0x1002 => 8,  // SO_RCVBUF
-            0x1005 => 21, // SO_SNDTIMEO
-            0x1006 => 20, // SO_RCVTIMEO
-            0x1007 => 4,  // SO_ERROR
-            0x1008 => 3,  // SO_TYPE
-            other => other,
-        };
-        (1, mapped) // SOL_SOCKET = 1 di Linux
-    } else {
-        (level, optname)
+    match level {
+        0xFFFF => {
+            let mapped = match optname {
+                0x0004 => 2,  // SO_REUSEADDR
+                0x0008 => 9,  // SO_KEEPALIVE
+                0x0020 => 6,  // SO_BROADCAST
+                0x0080 => 13, // SO_LINGER
+                0x1001 => 7,  // SO_SNDBUF
+                0x1002 => 8,  // SO_RCVBUF
+                0x1005 => 21, // SO_SNDTIMEO
+                0x1006 => 20, // SO_RCVTIMEO
+                0x1007 => 4,  // SO_ERROR
+                0x1008 => 3,  // SO_TYPE
+                other => other,
+            };
+            (1, mapped) // SOL_SOCKET = 1 di Linux
+        }
+        41 => {
+            let mapped = match optname {
+                27 => 26, // IPV6_V6ONLY
+                other => other,
+            };
+            (41, mapped)
+        }
+        6 => {
+            let mapped = match optname {
+                1 => 1,  // TCP_NODELAY
+                3 => 4,  // TCP_KEEPIDLE
+                16 => 6, // TCP_KEEPCNT
+                17 => 5, // TCP_KEEPINTVL
+                other => other,
+            };
+            (6, mapped)
+        }
+        0 => {
+            let mapped = match optname {
+                3 => 1,   // IP_TOS
+                4 => 2,   // IP_TTL
+                10 => 33, // IP_MULTICAST_TTL
+                11 => 34, // IP_MULTICAST_LOOP
+                other => other,
+            };
+            (0, mapped)
+        }
+        _ => (level, optname),
     }
 }
 
 
-pub(super) const LINUX_FIONBIO: u64 = 0x5421;
 pub(super) const LINUX_FIONREAD: u64 = 0x541B;
 pub(super) const POLLIN: i16 = 0x0001;
 pub(super) const POLLOUT: i16 = 0x0004;
@@ -354,12 +545,49 @@ define_traced_stub!(ws2_stub_async_host, "ws2_32.dll", "WSAAsyncGetHostByName", 
 define_traced_stub!(ws2_stub_cancel_async, "ws2_32.dll", "WSACancelAsyncRequest", StubReturnKind::Zero);
 
 
-/// resolve_ws2_32_symbol - Resolver modul builtin `ws2_32.dll` (18 nama + 35 ordinal).
+/// resolve_ws2_32_symbol - Resolver modul builtin `ws2_32.dll` (nama + 35 ordinal BSD).
 pub fn resolve_ws2_32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> {
     let addr = match lookup {
         SymbolLookup::Name(name) => match name {
+            "accept" => (ws2_accept as *const ()).addr(),
+            "bind" => (ws2_bind as *const ()).addr(),
+            "closesocket" => (ws2_closesocket as *const ()).addr(),
+            "connect" => (ws2_connect as *const ()).addr(),
+            "getpeername" => (ws2_getpeername as *const ()).addr(),
+            "getsockname" => (ws2_getsockname as *const ()).addr(),
+            "getsockopt" => (ws2_getsockopt as *const ()).addr(),
+            "htonl" => (ws2_htonl as *const ()).addr(),
+            "htons" => (ws2_htons as *const ()).addr(),
+            "ioctlsocket" => (ws2_ioctlsocket as *const ()).addr(),
+            "inet_addr" => (ws2_inet_addr as *const ()).addr(),
+            "inet_ntoa" => (ws2_inet_ntoa as *const ()).addr(),
+            "listen" => (ws2_listen as *const ()).addr(),
+            "ntohl" => (ws2_ntohl as *const ()).addr(),
+            "ntohs" => (ws2_ntohs as *const ()).addr(),
+            "recv" => (ws2_recv as *const ()).addr(),
+            "recvfrom" => (ws2_recvfrom as *const ()).addr(),
+            "select" => (ws2_select as *const ()).addr(),
+            "send" => (ws2_send as *const ()).addr(),
+            "sendto" => (ws2_sendto as *const ()).addr(),
+            "setsockopt" => (ws2_setsockopt as *const ()).addr(),
+            "shutdown" => (ws2_shutdown as *const ()).addr(),
+            "socket" => (ws2_socket as *const ()).addr(),
+            "gethostbyaddr" => (ws2_stub_gethostbyaddr as *const ()).addr(),
+            "gethostbyname" => (ws2_gethostbyname as *const ()).addr(),
+            "getprotobyname" => (ws2_getprotobyname as *const ()).addr(),
+            "getservbyname" => (ws2_stub_getservbyname as *const ()).addr(),
+            "getservbyport" => (ws2_stub_getservbyport as *const ()).addr(),
+            "gethostname" => (ws2_gethostname as *const ()).addr(),
+            "WSAAsyncGetHostByName" => (ws2_stub_async_host as *const ()).addr(),
+            "WSACancelAsyncRequest" => (ws2_stub_cancel_async as *const ()).addr(),
+            "WSAGetLastError" => (ws2_get_last_error as *const ()).addr(),
+            "WSASetLastError" => (ws2_set_last_error as *const ()).addr(),
+            "WSAStartup" => (ws2_startup as *const ()).addr(),
+            "WSACleanup" => (ws2_cleanup as *const ()).addr(),
+            "__WSAFDIsSet" => (ws2_fd_isset as *const ()).addr(),
             "WSAAccept" => (ws2_wsa_accept as *const ()).addr(),
             "WSACloseEvent" => (ws2_close_event as *const ()).addr(),
+            "WSAConnect" => (ws2_wsa_connect as *const ()).addr(),
             "WSACreateEvent" => (ws2_create_event as *const ()).addr(),
             "WSAEnumNetworkEvents" => (ws2_enum_network_events as *const ()).addr(),
             "WSAEventSelect" => (ws2_event_select as *const ()).addr(),
@@ -374,7 +602,6 @@ pub fn resolve_ws2_32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress>
             "WSAWaitForMultipleEvents" => (ws2_wait_for_multiple_events as *const ()).addr(),
             "freeaddrinfo" => (ws2_freeaddrinfo as *const ()).addr(),
             "getaddrinfo" => (ws2_getaddrinfo as *const ()).addr(),
-            "gethostbyname" => (ws2_gethostbyname as *const ()).addr(),
             "getnameinfo" => (ws2_getnameinfo as *const ()).addr(),
             "inet_ntop" => (ws2_inet_ntop as *const ()).addr(),
             "inet_pton" => (ws2_inet_pton as *const ()).addr(),

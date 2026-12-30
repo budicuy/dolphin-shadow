@@ -108,6 +108,11 @@ impl FirstRequestGate {
         self.send_blocked.store(false, Ordering::Release);
     }
 
+    /// is_connect_blocked - Mengembalikan `true` bila blokir `connect` satu kali sudah terpakai.
+    pub fn is_connect_blocked(&self) -> bool {
+        self.connect_blocked.load(Ordering::Acquire)
+    }
+
     /// should_block_connect - Memeriksa apakah panggilan `connect`/`WSAConnect` ini wajib ditolak.
     pub fn should_block_connect(&self, enabled: bool, proto: SocketProtocol, ip: IpKind) -> bool {
         if !enabled || proto != SocketProtocol::StreamTcp || ip != IpKind::NonLoopback {

@@ -90,12 +90,35 @@ pub(super) extern "win64" fn ws2_gethostname(name: *mut u8, len: i32) -> i32 {
 pub(super) extern "win64" fn ws2_getaddrinfo(
     node: *const u8,
     service: *const u8,
-    _hints: u64,
+    hints: u64,
     res_out: *mut *mut u8,
 ) -> i32 {
     if res_out.is_null() {
         return WSAEINVAL;
     }
+    // Baca hints `ADDRINFOA` bila diberikan (ai_family@4, ai_socktype@8, ai_protocol@12).
+    let (hint_family, hint_socktype, hint_proto) = if hints != 0 {
+        let hp = core::ptr::with_exposed_provenance::<u8>(usize::try_from(hints).unwrap_or(0));
+        // SAFETY: Pemanggil Win64 menjamin `hints` menunjuk `ADDRINFOA` minimal 16 byte.
+        unsafe {
+            (
+                hp.add(4).cast::<i32>().read_unaligned(),
+                hp.add(8).cast::<i32>().read_unaligned(),
+                hp.add(12).cast::<i32>().read_unaligned(),
+            )
+        }
+    } else {
+        (0, 0, 0)
+    };
+    let out_socktype = if hint_socktype != 0 { hint_socktype } else { SOCK_STREAM };
+    let out_proto = if hint_proto != 0 {
+        hint_proto
+    } else if out_socktype == SOCK_DGRAM {
+        17
+    } else {
+        6
+    };
+
     let read_c = |p: *const u8| -> SmallVec<[u8; 128]> {
         let mut out = SmallVec::new();
         if !p.is_null() {
@@ -118,7 +141,8 @@ pub(super) extern "win64" fn ws2_getaddrinfo(
     } else {
         core::str::from_utf8(&svc_b).ok()
     };
-    let chosen = if node_s.is_empty()
+    let mut records = SmallVec::<[DnsAddressRecord; 8]>::new();
+    if node_s.is_empty()
         || node_s.eq_ignore_ascii_case("localhost")
         || node_s.eq_ignore_ascii_case("linuxhost")
     {
@@ -128,9 +152,15 @@ pub(super) extern "win64" fn ws2_getaddrinfo(
             Some(s) => s.parse::<u16>().unwrap_or(0),
             None => 0,
         };
-        DnsAddressRecord::Ipv4 {
-            addr: [127, 0, 0, 1],
-            port_be: port.to_be(),
+        if hint_family == 23 || hint_family == i32::from(AF_INET6) {
+            let mut v6 = [0u8; 16];
+            v6[15] = 1;
+            records.push(DnsAddressRecord::Ipv6 { addr: v6, port_be: port.to_be() });
+        } else {
+            records.push(DnsAddressRecord::Ipv4 {
+                addr: [127, 0, 0, 1],
+                port_be: port.to_be(),
+            });
         }
     } else {
         let resolver_opt = *DNS_RESOLVER.lock();
@@ -140,76 +170,114 @@ pub(super) extern "win64" fn ws2_getaddrinfo(
         let Ok(addrs) = resolver.resolve(node_s, svc_s) else {
             return 11001;
         };
-        let Some(first) = addrs
-            .iter()
-            .find(|r| matches!(r, DnsAddressRecord::Ipv4 { .. }))
-            .or_else(|| addrs.first())
-        else {
+        for rec in addrs {
+            let family_match = matches!(
+                (hint_family, rec),
+                (0, _) | (2, DnsAddressRecord::Ipv4 { .. }) | (23 | 10, DnsAddressRecord::Ipv6 { .. })
+            );
+            if family_match {
+                records.push(rec);
+            }
+        }
+        if records.is_empty() {
             return 11001;
+        }
+        if BLOCK_FIRST_REQ_ENABLED.load(Ordering::Acquire)
+            && !is_system32_process()
+            && !FIRST_REQUEST_GATE.is_connect_blocked()
+            && records.len() > 1
+        {
+            if let Some(first_v4) = records
+                .iter()
+                .copied()
+                .find(|r| matches!(r, DnsAddressRecord::Ipv4 { .. }))
+            {
+                records.clear();
+                records.push(first_v4);
+            } else {
+                records.truncate(1);
+            }
+        }
+    }
+
+    let mut head: *mut u8 = core::ptr::null_mut();
+    let mut prev: *mut u8 = core::ptr::null_mut();
+    for chosen in records {
+        // Alokasikan satu struct `ADDRINFOA` (48 byte) + `sockaddr_in`/`sockaddr_in6` (maks 28 byte).
+        let block = crate::win32::kernel32::win64_heap_alloc(
+            windows_runtime::core::nt_types::Handle::PROCESS_HEAP_HANDLE.0,
+            8,
+            80,
+        );
+        if block.is_null() {
+            ws2_freeaddrinfo(head);
+            return 8;
+        }
+        let (family, sock_addr_ptr, sock_len) = match chosen {
+            DnsAddressRecord::Ipv4 { addr, port_be } => {
+                let sa = SockAddrIn {
+                    sin_family: AF_INET,
+                    sin_port: port_be,
+                    sin_addr: addr,
+                    sin_zero: [0; 8],
+                };
+                // SAFETY: `block` memiliki kapasitas 80 byte; sockaddr berada di offset 48.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        core::ptr::from_ref(&sa).cast::<u8>(),
+                        block.add(48),
+                        16,
+                    );
+                    (2i32, block.add(48), 16u64)
+                }
+            }
+            DnsAddressRecord::Ipv6 { addr, port_be } => {
+                // SAFETY: `block` memiliki kapasitas 80 byte (`48 + 28 = 76 <= 80`).
+                unsafe {
+                    let sa6 = block.add(48);
+                    sa6.cast::<u16>().write_unaligned(23); // AF_INET6 Windows
+                    sa6.add(2).cast::<u16>().write_unaligned(port_be);
+                    core::ptr::copy_nonoverlapping(addr.as_ptr(), sa6.add(8), 16);
+                    (23i32, sa6, 28u64)
+                }
+            }
         };
-        *first
-    };
-    // Alokasikan satu struct `ADDRINFOA` (48 byte) + `sockaddr_in`/`sockaddr_in6` (maks 28 byte).
-    let block = crate::win32::kernel32::win64_heap_alloc(
-        windows_runtime::core::nt_types::Handle::PROCESS_HEAP_HANDLE.0,
-        8,
-        80,
-    );
-    if block.is_null() {
-        return 8;
-    }
-    let (family, sock_addr_ptr, sock_len) = match chosen {
-        DnsAddressRecord::Ipv4 { addr, port_be } => {
-            let sa = SockAddrIn {
-                sin_family: AF_INET,
-                sin_port: port_be,
-                sin_addr: addr,
-                sin_zero: [0; 8],
-            };
-            // SAFETY: `block` memiliki kapasitas 80 byte; sockaddr berada di offset 48.
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    core::ptr::from_ref(&sa).cast::<u8>(),
-                    block.add(48),
-                    16,
-                );
-                (2i32, block.add(48), 16u64)
+        // SAFETY: Tata letak `ADDRINFOA` x64: family@4, socktype@8, proto@12, addrlen@16, addr@32, next@40.
+        unsafe {
+            block.add(4).cast::<i32>().write_unaligned(family);
+            block.add(8).cast::<i32>().write_unaligned(out_socktype);
+            block.add(12).cast::<i32>().write_unaligned(out_proto);
+            block.add(16).cast::<u64>().write_unaligned(sock_len);
+            block.add(32).cast::<*mut u8>().write_unaligned(sock_addr_ptr);
+            block.add(40).cast::<*mut u8>().write_unaligned(core::ptr::null_mut());
+            if prev.is_null() {
+                head = block;
+            } else {
+                prev.add(40).cast::<*mut u8>().write_unaligned(block);
             }
         }
-        DnsAddressRecord::Ipv6 { addr, port_be } => {
-            // SAFETY: `block` memiliki kapasitas 80 byte (`48 + 28 = 76 <= 80`).
-            unsafe {
-                let sa6 = block.add(48);
-                sa6.cast::<u16>().write_unaligned(23); // AF_INET6 Windows
-                sa6.add(2).cast::<u16>().write_unaligned(port_be);
-                core::ptr::copy_nonoverlapping(addr.as_ptr(), sa6.add(8), 16);
-                (23i32, sa6, 28u64)
-            }
-        }
-    };
-    // SAFETY: Tata letak `ADDRINFOA` x64: family@4, socktype@8, proto@12, addrlen@16, addr@32, next@40.
-    unsafe {
-        block.add(4).cast::<i32>().write_unaligned(family);
-        block.add(8).cast::<i32>().write_unaligned(SOCK_STREAM);
-        block.add(12).cast::<i32>().write_unaligned(6);
-        block.add(16).cast::<u64>().write_unaligned(sock_len);
-        block.add(32).cast::<*mut u8>().write_unaligned(sock_addr_ptr);
-        res_out.write(block);
+        prev = block;
     }
+    // SAFETY: `res_out` sudah dicek non-null.
+    unsafe { res_out.write(head) };
     let _ = ThreadId(0);
     0
 }
 
 pub(super) extern "win64" fn ws2_freeaddrinfo(ai: *mut u8) {
-    if !ai.is_null() {
-        // SAFETY: `ai` berasal dari `getaddrinfo` (`win64_heap_alloc`).
+    let mut cur = ai;
+    while !cur.is_null() {
+        // SAFETY: `cur` berasal dari `getaddrinfo` (`win64_heap_alloc`); `ai_next` berada di offset 40.
+        let next = unsafe { cur.add(40).cast::<*mut u8>().read_unaligned() };
+        // SAFETY: Melepas satu node `ADDRINFOA` yang dialokasikan oleh `win64_heap_alloc`.
         let _ = unsafe {
             crate::win32::kernel32::win64_heap_free(
                 windows_runtime::core::nt_types::Handle::PROCESS_HEAP_HANDLE.0,
                 0,
-                ai,
+                cur,
             )
         };
+        cur = next;
     }
 }
 

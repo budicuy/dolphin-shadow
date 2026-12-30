@@ -266,18 +266,24 @@ pub(super) extern "win64" fn socket_reactor_worker(raw: *mut u8) -> u32 {
                 if b.owner_device_fd != args.owner_device_fd || b.signaled {
                     continue;
                 }
+                let Some(snap) = snapshot_socket_meta(b.fd) else {
+                    continue;
+                };
+                if snap.proto == SocketProtocol::StreamTcp && !snap.connect_started && !snap.listening {
+                    continue;
+                }
                 let mut ev = 0i16;
                 if (b.network_events & (FD_READ | FD_ACCEPT)) != 0 {
                     ev |= POLLIN;
                 }
-                if (b.network_events & FD_WRITE) != 0
+                if ((b.network_events & FD_WRITE) != 0 && (snap.connected || snap.proto != SocketProtocol::StreamTcp))
                     || ((b.network_events & FD_CONNECT) != 0
                         && !b.connect_reported
-                        && is_socket_connect_started(b.fd))
+                        && snap.connect_started)
                 {
                     ev |= POLLOUT;
                 }
-                if ev != 0 || (b.network_events & FD_CLOSE) != 0 {
+                if ev != 0 || ((b.network_events & FD_CLOSE) != 0 && (snap.connected || snap.proto != SocketProtocol::StreamTcp)) {
                     pollfds.push(PollFdLayout { fd: b.fd, events: ev, revents: 0 });
                 }
             }
@@ -325,14 +331,16 @@ pub(super) extern "win64" fn socket_reactor_worker(raw: *mut u8) -> u32 {
                         continue;
                     }
                     let rev = pfd.revents;
+                    let is_conn = snapshot_socket_meta(b.fd)
+                        .is_some_and(|s| s.connected || s.proto != SocketProtocol::StreamTcp);
                     let matched = ((rev & POLLIN) != 0
                         && (b.network_events & (FD_READ | FD_ACCEPT)) != 0)
-                        || ((rev & POLLOUT) != 0 && (b.network_events & FD_WRITE) != 0)
+                        || ((rev & POLLOUT) != 0 && (b.network_events & FD_WRITE) != 0 && is_conn)
                         || ((rev & (POLLOUT | POLLERR | POLLHUP)) != 0
                             && (b.network_events & FD_CONNECT) != 0
                             && !b.connect_reported
                             && is_socket_connect_started(b.fd))
-                        || ((rev & (POLLHUP | POLLERR)) != 0 && (b.network_events & FD_CLOSE) != 0);
+                        || ((rev & (POLLHUP | POLLERR)) != 0 && (b.network_events & FD_CLOSE) != 0 && is_conn);
                     if matched {
                         b.signaled = true;
                         if let Some(obj) = b.event_obj {
@@ -527,20 +535,22 @@ pub(super) fn wsa_send_common(
         ws2_set_last_error(WSAENOTSOCK);
         return SOCKET_ERROR;
     };
-    let mut sa_buf = [0u8; 28];
-    let (dst_ptr, dst_len) = if !to_ptr.is_null() && to_len > 0 {
-        let ip_kind = classify_raw_sockaddr(to_ptr, to_len);
-        if FIRST_REQUEST_GATE.should_block_send(
-            BLOCK_FIRST_REQ_ENABLED.load(Ordering::Acquire),
-            proto,
-            ip_kind,
-        ) {
-            ws2_set_last_error(WSAECONNREFUSED);
-            return SOCKET_ERROR;
-        }
-        translate_win_sockaddr_to_linux(to_ptr, to_len, &mut sa_buf)
-    } else {
-        if FIRST_REQUEST_GATE.should_block_send(
+    let has_payload = (0..usize::try_from(count).unwrap_or(0)).any(|idx| {
+        // SAFETY: `bufs` non-null valid sepanjang `count` entri `WSABUF`.
+        unsafe { (*bufs.add(idx)).len > 0 }
+    });
+    if has_payload && !is_system32_process() {
+        if !to_ptr.is_null() && to_len > 0 {
+            let ip_kind = classify_raw_sockaddr(to_ptr, to_len);
+            if FIRST_REQUEST_GATE.should_block_send(
+                BLOCK_FIRST_REQ_ENABLED.load(Ordering::Acquire),
+                proto,
+                ip_kind,
+            ) {
+                ws2_set_last_error(WSAECONNREFUSED);
+                return SOCKET_ERROR;
+            }
+        } else if FIRST_REQUEST_GATE.should_block_send(
             BLOCK_FIRST_REQ_ENABLED.load(Ordering::Acquire),
             proto,
             peer_ip,
@@ -548,13 +558,19 @@ pub(super) fn wsa_send_common(
             ws2_set_last_error(WSAECONNREFUSED);
             return SOCKET_ERROR;
         }
+    }
+    let mut sa_buf = [0u8; 28];
+    let (dst_ptr, dst_len) = if !to_ptr.is_null() && to_len > 0 {
+        translate_win_sockaddr_to_linux(to_ptr, to_len, &mut sa_buf)
+    } else {
         (core::ptr::null(), 0)
     };
 
-    let flags_i32 = i32::from_ne_bytes(flags.to_ne_bytes());
+    let flags_i32 = translate_win_msg_flags(i32::from_ne_bytes(flags.to_ne_bytes()));
+    let n_bufs = usize::try_from(count).unwrap_or(0);
     if ov == 0 {
         let mut total = 0u32;
-        for i in 0..usize::try_from(count).unwrap_or(0) {
+        for i in 0..n_bufs {
             // SAFETY: Pemanggil menjamin array `bufs` berisi `count` elemen.
             let b = unsafe { bufs.add(i).read() };
             let r = if dst_len > 0 {
@@ -575,64 +591,76 @@ pub(super) fn wsa_send_common(
     }
 
     let (ov_addr, event_obj) = prepare_overlapped_start(ov);
-    // SAFETY: `count >= 1`.
-    let first = unsafe { bufs.read() };
-    let send_len = usize::try_from(first.len).unwrap_or(0);
-    // SAFETY: `first.buf` valid sepanjang `send_len` byte.
-    match unsafe {
-        sys_sendto(
-            FileDescriptor::from_raw(fd_i32),
-            first.buf.cast_const(),
-            send_len,
-            flags_i32 | MSG_NOSIGNAL | MSG_DONTWAIT,
-            dst_ptr,
-            dst_len,
-        )
-    } {
-        Ok(n) => {
-            let sent = u32::try_from(n).unwrap_or(u32::MAX);
-            if !sent_out.is_null() {
-                // SAFETY: writable 4 byte.
-                unsafe { sent_out.write(sent) };
-            }
-            complete_socket_overlapped_ok(sock, ov_addr, event_obj, sent);
-            0
-        }
-        Err(Errno::EAGAIN) | Err(Errno::EINTR) => {
-            if let Some(owner_device_fd) = current_ntsync_device_fd() {
-                let mut to_copy = [0u8; 28];
-                if !dst_ptr.is_null() && dst_len > 0 {
-                    let n = usize::try_from(dst_len).unwrap_or(0).min(28);
-                    // SAFETY: `dst_ptr` readable sepanjang `n` byte.
-                    unsafe { core::ptr::copy_nonoverlapping(dst_ptr, to_copy.as_mut_ptr(), n) };
+    let mut total_sent = 0u32;
+    for i in 0..n_bufs {
+        // SAFETY: Pemanggil menjamin array `bufs` berisi `count` elemen.
+        let cur = unsafe { bufs.add(i).read() };
+        let send_len = usize::try_from(cur.len).unwrap_or(0);
+        // SAFETY: `cur.buf` valid sepanjang `send_len` byte.
+        match unsafe {
+            sys_sendto(
+                FileDescriptor::from_raw(fd_i32),
+                cur.buf.cast_const(),
+                send_len,
+                flags_i32 | MSG_NOSIGNAL | MSG_DONTWAIT,
+                dst_ptr,
+                dst_len,
+            )
+        } {
+            Ok(n) => {
+                total_sent = total_sent.saturating_add(u32::try_from(n).unwrap_or(u32::MAX));
+                if n < send_len {
+                    break;
                 }
-                PENDING_SOCKET_IO.lock().push(PendingSocketIo {
-                    owner_device_fd,
-                    sock,
-                    fd: fd_i32,
-                    ov_addr,
-                    event_obj,
-                    op: PendingSocketOp::Send {
-                        buf_addr: first.buf.addr(),
-                        len: send_len,
-                        flags: flags_i32,
-                        to_addr: to_copy,
-                        to_len: dst_len.min(28),
-                    },
-                });
-                ensure_socket_reactor_started(owner_device_fd);
-                ws2_set_last_error(WSA_IO_PENDING);
-                SOCKET_ERROR
-            } else {
-                ws2_set_last_error(WSAEWOULDBLOCK);
-                SOCKET_ERROR
             }
-        }
-        Err(err) => {
-            ws2_set_last_error(errno_to_wsa(err));
-            SOCKET_ERROR
+            Err(Errno::EAGAIN) | Err(Errno::EINTR) => {
+                if total_sent > 0 {
+                    break;
+                }
+                if let Some(owner_device_fd) = current_ntsync_device_fd() {
+                    let mut to_copy = [0u8; 28];
+                    if !dst_ptr.is_null() && dst_len > 0 {
+                        let n = usize::try_from(dst_len).unwrap_or(0).min(28);
+                        // SAFETY: `dst_ptr` readable sepanjang `n` byte.
+                        unsafe { core::ptr::copy_nonoverlapping(dst_ptr, to_copy.as_mut_ptr(), n) };
+                    }
+                    PENDING_SOCKET_IO.lock().push(PendingSocketIo {
+                        owner_device_fd,
+                        sock,
+                        fd: fd_i32,
+                        ov_addr,
+                        event_obj,
+                        op: PendingSocketOp::Send {
+                            buf_addr: cur.buf.addr(),
+                            len: send_len,
+                            flags: flags_i32,
+                            to_addr: to_copy,
+                            to_len: dst_len.min(28),
+                        },
+                    });
+                    ensure_socket_reactor_started(owner_device_fd);
+                    ws2_set_last_error(WSA_IO_PENDING);
+                    return SOCKET_ERROR;
+                } else {
+                    ws2_set_last_error(WSAEWOULDBLOCK);
+                    return SOCKET_ERROR;
+                }
+            }
+            Err(err) => {
+                if total_sent > 0 {
+                    break;
+                }
+                ws2_set_last_error(errno_to_wsa(err));
+                return SOCKET_ERROR;
+            }
         }
     }
+    if !sent_out.is_null() {
+        // SAFETY: writable 4 byte.
+        unsafe { sent_out.write(total_sent) };
+    }
+    complete_socket_overlapped_ok(sock, ov_addr, event_obj, total_sent);
+    0
 }
 
 pub(super) fn wsa_recv_common(
@@ -661,83 +689,108 @@ pub(super) fn wsa_recv_common(
         0i32
     } else {
         // SAFETY: readable 4 byte.
-        i32::from_ne_bytes(unsafe { flags_ptr.read() }.to_ne_bytes())
+        translate_win_msg_flags(i32::from_ne_bytes(unsafe { flags_ptr.read() }.to_ne_bytes()))
     };
-    // SAFETY: `count >= 1`.
-    let b = unsafe { bufs.read() };
+    let n_bufs = usize::try_from(count).unwrap_or(0);
     if ov == 0 {
-        let r = if !from_ptr.is_null() && !from_len_ptr.is_null() {
-            ws2_recvfrom(sock, b.buf, i32::try_from(b.len).unwrap_or(0), flags, from_ptr, from_len_ptr)
-        } else {
-            ws2_recv(sock, b.buf, i32::try_from(b.len).unwrap_or(0), flags)
-        };
-        if r == SOCKET_ERROR {
-            return SOCKET_ERROR;
+        let mut total = 0u32;
+        for i in 0..n_bufs {
+            // SAFETY: Pemanggil menjamin array `bufs` berisi `count` elemen.
+            let b = unsafe { bufs.add(i).read() };
+            let r = if !from_ptr.is_null() && !from_len_ptr.is_null() {
+                ws2_recvfrom(sock, b.buf, i32::try_from(b.len).unwrap_or(0), flags, from_ptr, from_len_ptr)
+            } else {
+                ws2_recv(sock, b.buf, i32::try_from(b.len).unwrap_or(0), flags)
+            };
+            if r == SOCKET_ERROR {
+                if total > 0 {
+                    break;
+                }
+                return SOCKET_ERROR;
+            }
+            total = total.saturating_add(u32::try_from(r.max(0)).unwrap_or(0));
+            if usize::try_from(r.max(0)).unwrap_or(0) < usize::try_from(b.len).unwrap_or(0) {
+                break;
+            }
         }
         if !recvd_out.is_null() {
             // SAFETY: writable 4 byte.
-            unsafe { recvd_out.write(u32::try_from(r.max(0)).unwrap_or(0)) };
+            unsafe { recvd_out.write(total) };
         }
         return 0;
     }
 
     let (ov_addr, event_obj) = prepare_overlapped_start(ov);
-    let recv_len = usize::try_from(b.len).unwrap_or(0);
     let src_len_u32 = from_len_ptr.cast::<u32>();
-    // SAFETY: `b.buf` valid sepanjang `recv_len` byte.
-    match unsafe {
-        sys_recvfrom(
-            FileDescriptor::from_raw(fd_i32),
-            b.buf,
-            recv_len,
-            flags | MSG_DONTWAIT,
-            from_ptr,
-            src_len_u32,
-        )
-    } {
-        Ok(n) => {
-            if !from_ptr.is_null() && !src_len_u32.is_null() {
-                // SAFETY: `src_len_u32` readable 4 byte.
-                let slen = unsafe { src_len_u32.read() };
-                translate_linux_sockaddr_to_win(from_ptr, slen);
+    let mut total_got = 0u32;
+    for i in 0..n_bufs {
+        // SAFETY: Pemanggil menjamin array `bufs` berisi `count` elemen.
+        let b = unsafe { bufs.add(i).read() };
+        let recv_len = usize::try_from(b.len).unwrap_or(0);
+        // SAFETY: `b.buf` valid sepanjang `recv_len` byte.
+        match unsafe {
+            sys_recvfrom(
+                FileDescriptor::from_raw(fd_i32),
+                b.buf,
+                recv_len,
+                flags | MSG_DONTWAIT,
+                from_ptr,
+                src_len_u32,
+            )
+        } {
+            Ok(n) => {
+                if !from_ptr.is_null() && !src_len_u32.is_null() {
+                    // SAFETY: `src_len_u32` readable 4 byte.
+                    let slen = unsafe { src_len_u32.read() };
+                    translate_linux_sockaddr_to_win(from_ptr, slen);
+                }
+                total_got = total_got.saturating_add(u32::try_from(n).unwrap_or(u32::MAX));
+                if n < recv_len {
+                    break;
+                }
             }
-            let got = u32::try_from(n).unwrap_or(u32::MAX);
-            if !recvd_out.is_null() {
-                // SAFETY: writable 4 byte.
-                unsafe { recvd_out.write(got) };
+            Err(Errno::EAGAIN) | Err(Errno::EINTR) => {
+                if total_got > 0 {
+                    break;
+                }
+                if let Some(owner_device_fd) = current_ntsync_device_fd() {
+                    PENDING_SOCKET_IO.lock().push(PendingSocketIo {
+                        owner_device_fd,
+                        sock,
+                        fd: fd_i32,
+                        ov_addr,
+                        event_obj,
+                        op: PendingSocketOp::Recv {
+                            buf_addr: b.buf.addr(),
+                            len: recv_len,
+                            flags,
+                            from_addr: if from_ptr.is_null() { 0 } else { from_ptr.addr() },
+                            from_len_addr: if from_len_ptr.is_null() { 0 } else { from_len_ptr.addr() },
+                        },
+                    });
+                    ensure_socket_reactor_started(owner_device_fd);
+                    ws2_set_last_error(WSA_IO_PENDING);
+                    return SOCKET_ERROR;
+                } else {
+                    ws2_set_last_error(WSAEWOULDBLOCK);
+                    return SOCKET_ERROR;
+                }
             }
-            complete_socket_overlapped_ok(sock, ov_addr, event_obj, got);
-            0
-        }
-        Err(Errno::EAGAIN) | Err(Errno::EINTR) => {
-            if let Some(owner_device_fd) = current_ntsync_device_fd() {
-                PENDING_SOCKET_IO.lock().push(PendingSocketIo {
-                    owner_device_fd,
-                    sock,
-                    fd: fd_i32,
-                    ov_addr,
-                    event_obj,
-                    op: PendingSocketOp::Recv {
-                        buf_addr: b.buf.addr(),
-                        len: recv_len,
-                        flags,
-                        from_addr: if from_ptr.is_null() { 0 } else { from_ptr.addr() },
-                        from_len_addr: if from_len_ptr.is_null() { 0 } else { from_len_ptr.addr() },
-                    },
-                });
-                ensure_socket_reactor_started(owner_device_fd);
-                ws2_set_last_error(WSA_IO_PENDING);
-                SOCKET_ERROR
-            } else {
-                ws2_set_last_error(WSAEWOULDBLOCK);
-                SOCKET_ERROR
+            Err(err) => {
+                if total_got > 0 {
+                    break;
+                }
+                ws2_set_last_error(errno_to_wsa(err));
+                return SOCKET_ERROR;
             }
-        }
-        Err(err) => {
-            ws2_set_last_error(errno_to_wsa(err));
-            SOCKET_ERROR
         }
     }
+    if !recvd_out.is_null() {
+        // SAFETY: writable 4 byte.
+        unsafe { recvd_out.write(total_got) };
+    }
+    complete_socket_overlapped_ok(sock, ov_addr, event_obj, total_got);
+    0
 }
 
 pub(super) extern "win64" fn ws2_wsa_send(

@@ -90,9 +90,32 @@ impl DnsResolver for GlibcDnsResolver {
         let service_ptr = c_service
             .as_ref()
             .map_or(core::ptr::null(), |s| s.as_ptr());
+        const AI_ADDRCONFIG: i32 = 0x0020;
+        const SOCK_STREAM: i32 = 1;
+        let hints = AddrInfoLayout {
+            ai_flags: AI_ADDRCONFIG,
+            ai_family: 0,
+            ai_socktype: SOCK_STREAM,
+            ai_protocol: 0,
+            ai_addrlen: 0,
+            padding0: 0,
+            ai_addr: core::ptr::null_mut(),
+            ai_canonname: core::ptr::null_mut(),
+            ai_next: core::ptr::null_mut(),
+        };
         let mut res_head: *mut AddrInfoLayout = core::ptr::null_mut();
-        // SAFETY: `c_node` dan `service_ptr` null-terminated valid; `res_head` pointer stack valid.
-        let rc = unsafe { getaddrinfo(c_node.as_ptr(), service_ptr, core::ptr::null(), &mut res_head) };
+        // SAFETY: `c_node`, `service_ptr`, `hints`, dan `res_head` valid sesuai ABI `getaddrinfo`.
+        let mut rc = unsafe { getaddrinfo(c_node.as_ptr(), service_ptr, &hints, &mut res_head) };
+        if rc != 0 || res_head.is_null() {
+            let fallback_hints = AddrInfoLayout {
+                ai_flags: 0,
+                ..hints
+            };
+            // SAFETY: fallback tanpa `AI_ADDRCONFIG` untuk lingkungan loopback-only.
+            rc = unsafe {
+                getaddrinfo(c_node.as_ptr(), service_ptr, &fallback_hints, &mut res_head)
+            };
+        }
         if rc != 0 || res_head.is_null() {
             return Err(11001);
         }
@@ -105,20 +128,26 @@ impl DnsResolver for GlibcDnsResolver {
             if entry.ai_family == AF_INET && !entry.ai_addr.is_null() && entry.ai_addrlen >= 16 {
                 // SAFETY: `ai_addr` valid sepanjang minimal 16 byte untuk `AF_INET`.
                 let sa = unsafe { core::ptr::read_unaligned(entry.ai_addr.cast::<SockAddrInLayout>()) };
-                records.push(DnsAddressRecord::Ipv4 {
+                let rec = DnsAddressRecord::Ipv4 {
                     addr: sa.sin_addr,
                     port_be: sa.sin_port,
-                });
+                };
+                if !records.contains(&rec) {
+                    records.push(rec);
+                }
             } else if entry.ai_family == AF_INET6
                 && !entry.ai_addr.is_null()
                 && entry.ai_addrlen >= 28
             {
                 // SAFETY: `ai_addr` valid sepanjang minimal 28 byte untuk `AF_INET6`.
                 let sa6 = unsafe { core::ptr::read_unaligned(entry.ai_addr.cast::<SockAddrIn6Layout>()) };
-                records.push(DnsAddressRecord::Ipv6 {
+                let rec = DnsAddressRecord::Ipv6 {
                     addr: sa6.sin6_addr,
                     port_be: sa6.sin6_port,
-                });
+                };
+                if !records.contains(&rec) {
+                    records.push(rec);
+                }
             }
             cursor = entry.ai_next;
         }

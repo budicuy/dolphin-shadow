@@ -347,6 +347,7 @@ fn ws2_32_select_reports_wsaenotsock_for_closed_fd() {
 
 #[test]
 fn ws2_32_poll_16byte_layout_sockopt_timeval_errno_and_inet_ntop_getnameinfo_work() {
+    let _serial = crate::win32::kernel32::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
     let _guard = WS2_TEST_LOCK.lock();
     set_block_first_req_enabled(false);
 
@@ -459,7 +460,6 @@ fn ws2_32_poll_16byte_layout_sockopt_timeval_errno_and_inet_ntop_getnameinfo_wor
     }
     // Gunakan `ActiveRuntimeGuard` kecil untuk menjalankan satu worker OS via `win64_create_thread`.
     {
-        let _serial = crate::win32::kernel32::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
         let state = crate::win32::kernel32::tests::make_test_state_for_sibling();
         let lock = crate::runtime::sync_primitives::FutexLock::new(state);
         let _guard = crate::win32::kernel32::ActiveRuntimeGuard::install(&lock);
@@ -765,4 +765,312 @@ fn ws2_32_wsa_socket_a_delegates_and_closes_cleanly() {
         wsa_socket_a(-1, 1, 6, core::ptr::null(), 0, 0),
         INVALID_SOCKET
     );
+}
+
+#[test]
+fn ws2_32_resolves_all_35_bsd_symbols_by_both_name_and_ordinal() {
+    let pairs: &[(&str, u16)] = &[
+        ("accept", 1),
+        ("bind", 2),
+        ("closesocket", 3),
+        ("connect", 4),
+        ("getpeername", 5),
+        ("getsockname", 6),
+        ("getsockopt", 7),
+        ("htonl", 8),
+        ("htons", 9),
+        ("ioctlsocket", 10),
+        ("inet_addr", 11),
+        ("inet_ntoa", 12),
+        ("listen", 13),
+        ("ntohl", 14),
+        ("ntohs", 15),
+        ("recv", 16),
+        ("recvfrom", 17),
+        ("select", 18),
+        ("send", 19),
+        ("sendto", 20),
+        ("setsockopt", 21),
+        ("shutdown", 22),
+        ("socket", 23),
+        ("gethostbyaddr", 51),
+        ("gethostbyname", 52),
+        ("getprotobyname", 53),
+        ("getservbyname", 55),
+        ("getservbyport", 56),
+        ("gethostname", 57),
+        ("WSAAsyncGetHostByName", 103),
+        ("WSACancelAsyncRequest", 108),
+        ("WSAGetLastError", 111),
+        ("WSASetLastError", 112),
+        ("WSAStartup", 115),
+        ("WSACleanup", 116),
+        ("__WSAFDIsSet", 151),
+    ];
+    for &(name, ord) in pairs {
+        let by_name = resolve_ws2_32_symbol(SymbolLookup::Name(name));
+        let by_ord = resolve_ws2_32_symbol(SymbolLookup::Ordinal(ord));
+        assert!(by_name.is_some(), "missing ws2_32 name export: {name}");
+        assert_eq!(by_name, by_ord, "mismatch between {name} and #{ord}");
+    }
+    assert!(resolve_ws2_32_symbol(SymbolLookup::Name("WSAConnect")).is_some());
+}
+
+#[test]
+fn ws2_32_blocking_recv_timeout_returns_wsaetimedout_and_getsockopt_roundtrips() {
+    let _guard = WS2_TEST_LOCK.lock();
+    set_block_first_req_enabled(false);
+
+    let listener = ws2_socket(2, 1, 6);
+    assert_ne!(listener, INVALID_SOCKET);
+    let mut bind_addr = SockAddrIn {
+        sin_family: AF_INET,
+        sin_port: 0,
+        sin_addr: [127, 0, 0, 1],
+        sin_zero: [0; 8],
+    };
+    assert_eq!(ws2_bind(listener, core::ptr::from_ref(&bind_addr).cast(), 16), 0);
+    let mut name_len = 16i32;
+    assert_eq!(ws2_getsockname(listener, core::ptr::from_mut(&mut bind_addr).cast(), &mut name_len), 0);
+    assert_eq!(ws2_listen(listener, 4), 0);
+
+    let client = ws2_socket(2, 1, 6);
+    assert_eq!(ws2_connect(client, core::ptr::from_ref(&bind_addr).cast(), 16), 0);
+    let accepted = ws2_accept(listener, core::ptr::null_mut(), core::ptr::null_mut());
+    assert_ne!(accepted, INVALID_SOCKET);
+
+    let rcvtimeo_ms: u32 = 80;
+    assert_eq!(
+        ws2_setsockopt(
+            client,
+            0xFFFF,
+            0x1006, // SO_RCVTIMEO
+            core::ptr::from_ref(&rcvtimeo_ms).cast::<u8>(),
+            4,
+        ),
+        0
+    );
+    let mut got_ms: u32 = 0;
+    let mut got_len: i32 = 4;
+    assert_eq!(
+        ws2_getsockopt(
+            client,
+            0xFFFF,
+            0x1006,
+            core::ptr::from_mut(&mut got_ms).cast::<u8>(),
+            &mut got_len,
+        ),
+        0
+    );
+    assert_eq!(got_len, 4);
+    assert_eq!(got_ms, 80, "getsockopt(SO_RCVTIMEO) must round-trip DWORD ms");
+
+    let mut rbuf = [0u8; 16];
+    let rc = ws2_recv(client, rbuf.as_mut_ptr(), 16, 0);
+    assert_eq!(rc, SOCKET_ERROR);
+    assert_eq!(
+        ws2_get_last_error(),
+        10060,
+        "blocking recv timeout must return WSAETIMEDOUT (10060), not WSAEWOULDBLOCK (10035)"
+    );
+
+    let _ = ws2_closesocket(accepted);
+    let _ = ws2_closesocket(client);
+    let _ = ws2_closesocket(listener);
+}
+
+#[test]
+fn ws2_32_closesocket_wakes_blocked_recv_on_another_thread() {
+    let _serial = crate::win32::kernel32::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
+    let _guard = WS2_TEST_LOCK.lock();
+    let state = crate::win32::kernel32::tests::make_test_state_for_sibling();
+    let lock = FutexLock::new(state);
+    let _rt = crate::win32::kernel32::ActiveRuntimeGuard::install(&lock);
+
+    let listener = ws2_socket(2, 1, 6);
+    let mut bind_addr = SockAddrIn {
+        sin_family: AF_INET,
+        sin_port: 0,
+        sin_addr: [127, 0, 0, 1],
+        sin_zero: [0; 8],
+    };
+    assert_eq!(ws2_bind(listener, core::ptr::from_ref(&bind_addr).cast(), 16), 0);
+    let mut name_len = 16i32;
+    assert_eq!(ws2_getsockname(listener, core::ptr::from_mut(&mut bind_addr).cast(), &mut name_len), 0);
+    assert_eq!(ws2_listen(listener, 4), 0);
+
+    let client = ws2_socket(2, 1, 6);
+    assert_eq!(ws2_connect(client, core::ptr::from_ref(&bind_addr).cast(), 16), 0);
+    let accepted = ws2_accept(listener, core::ptr::null_mut(), core::ptr::null_mut());
+    assert_ne!(accepted, INVALID_SOCKET);
+
+    struct RecvJob {
+        sock: u64,
+        started: AtomicBool,
+        result: AtomicI32,
+    }
+    extern "win64" fn recv_worker(raw: *mut u8) -> u32 {
+        // SAFETY: `raw` menunjuk `RecvJob` di stack thread utama yang menunggu `win64_wait_for_single_object`.
+        let job = unsafe { &*raw.cast::<RecvJob>() };
+        job.started.store(true, Ordering::Release);
+        let mut buf = [0u8; 32];
+        let rc = ws2_recv(job.sock, buf.as_mut_ptr(), 32, 0);
+        job.result.store(rc, Ordering::Release);
+        0
+    }
+
+    let job = RecvJob {
+        sock: client,
+        started: AtomicBool::new(false),
+        result: AtomicI32::new(999),
+    };
+    let th = win64_create_thread(
+        core::ptr::null_mut(),
+        0,
+        Some(recv_worker),
+        core::ptr::from_ref(&job).cast_mut().cast::<u8>(),
+        0,
+        core::ptr::null_mut(),
+    );
+    assert_ne!(th, 0);
+    while !job.started.load(Ordering::Acquire) {
+        let _ = crate::platform::syscall::sys_nanosleep(1_000_000);
+    }
+    let _ = crate::platform::syscall::sys_nanosleep(40_000_000);
+    let close_ns = crate::platform::syscall::sys_clock_gettime_monotonic_ns().unwrap_or(0);
+    let _ = ws2_closesocket(client);
+    let wait_rc = crate::win32::kernel32::win64_wait_for_single_object(th, 500);
+    let done_ns = crate::platform::syscall::sys_clock_gettime_monotonic_ns().unwrap_or(0);
+    let _ = win64_close_handle(th);
+
+    assert_eq!(wait_rc, 0, "closesocket must wake blocked recv within 500 ms");
+    assert!(
+        done_ns.saturating_sub(close_ns) < 500_000_000,
+        "wakeup elapsed must be < 500 ms"
+    );
+    assert_eq!(job.result.load(Ordering::Acquire), SOCKET_ERROR);
+
+    let _ = ws2_closesocket(accepted);
+    let _ = ws2_closesocket(listener);
+}
+
+#[test]
+fn ws2_32_translates_msg_waitall_ipv6_v6only_overlapped_multi_wsabuf_and_multi_ip_dns() {
+    let _serial = crate::win32::kernel32::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
+    let _guard = WS2_TEST_LOCK.lock();
+    let state = crate::win32::kernel32::tests::make_test_state_for_sibling();
+    let lock = FutexLock::new(state);
+    let _rt = crate::win32::kernel32::ActiveRuntimeGuard::install(&lock);
+
+    assert_eq!(translate_win_msg_flags(0x8), 0x100);
+    assert_eq!(translate_win_msg_flags(0x8008), 0x100); // MSG_PARTIAL masked out
+    assert_eq!(map_sockopt_to_linux(41, 27), (41, 26));
+    assert_eq!(map_sockopt_to_linux(6, 3), (6, 4)); // TCP_KEEPIDLE
+    assert_eq!(map_sockopt_to_linux(6, 16), (6, 6)); // TCP_KEEPCNT
+    assert_eq!(map_sockopt_to_linux(6, 17), (6, 5)); // TCP_KEEPINTVL
+    assert_eq!(map_sockopt_to_linux(0xFFFF, 0x0080), (1, 13));
+
+    // Multi-WSABUF overlapped WSASend
+    let listener = ws2_socket(2, 1, 6);
+    let mut bind_addr = SockAddrIn {
+        sin_family: AF_INET,
+        sin_port: 0,
+        sin_addr: [127, 0, 0, 1],
+        sin_zero: [0; 8],
+    };
+    assert_eq!(ws2_bind(listener, core::ptr::from_ref(&bind_addr).cast(), 16), 0);
+    let mut name_len = 16i32;
+    assert_eq!(ws2_getsockname(listener, core::ptr::from_mut(&mut bind_addr).cast(), &mut name_len), 0);
+    assert_eq!(ws2_listen(listener, 4), 0);
+    let client = ws2_socket(2, 1, 6);
+    assert_eq!(ws2_connect(client, core::ptr::from_ref(&bind_addr).cast(), 16), 0);
+    let accepted = ws2_accept(listener, core::ptr::null_mut(), core::ptr::null_mut());
+
+    let p1 = b"hello-";
+    let p2 = b"world!";
+    let bufs = [
+        WsaBufLayout { len: 6, padding0: 0, buf: p1.as_ptr().cast_mut() },
+        WsaBufLayout { len: 6, padding0: 0, buf: p2.as_ptr().cast_mut() },
+    ];
+    let ev = ws2_create_event();
+    let mut ov = TestOverlapped { internal: 0, internal_high: 0, offset_low: 0, offset_high: 0, h_event: ev };
+    let mut sent = 0u32;
+    let ov_addr = u64::try_from(core::ptr::from_mut(&mut ov).addr()).unwrap_or(0);
+    assert_eq!(ws2_wsa_send(client, bufs.as_ptr(), 2, &mut sent, 0, ov_addr, 0), 0);
+    assert_eq!(sent, 12, "overlapped WSASend must send all bytes from both WSABUFs");
+    let mut rx = [0u8; 16];
+    assert_eq!(ws2_recv(accepted, rx.as_mut_ptr(), 12, 0x8), 12);
+    assert_eq!(&rx[..12], b"hello-world!");
+    let _ = ws2_close_event(ev);
+    let _ = ws2_closesocket(accepted);
+    let _ = ws2_closesocket(client);
+    let _ = ws2_closesocket(listener);
+
+    // Multi-IP DNS linked list
+    struct MultiIpResolver;
+    impl DnsResolver for MultiIpResolver {
+        fn resolve(&self, _node: &str, _service: Option<&str>) -> Result<SmallVec<[DnsAddressRecord; 4]>, i32> {
+            let mut out = SmallVec::new();
+            out.push(DnsAddressRecord::Ipv4 { addr: [192, 0, 2, 1], port_be: 443u16.to_be() });
+            out.push(DnsAddressRecord::Ipv4 { addr: [192, 0, 2, 2], port_be: 443u16.to_be() });
+            out.push(DnsAddressRecord::Ipv6 { addr: [0; 16], port_be: 443u16.to_be() });
+            Ok(out)
+        }
+    }
+    static MULTI_RES: MultiIpResolver = MultiIpResolver;
+    set_dns_resolver(Some(&MULTI_RES));
+    let mut head: *mut u8 = core::ptr::null_mut();
+    let rc = ws2_getaddrinfo(c"multi.example".as_ptr().cast(), c"443".as_ptr().cast(), 0, &mut head);
+    set_dns_resolver(None);
+    assert_eq!(rc, 0);
+    let mut count = 0usize;
+    let mut cur = head;
+    while !cur.is_null() {
+        count += 1;
+        // SAFETY: `ADDRINFOA.ai_next` di offset 40.
+        cur = unsafe { cur.add(40).cast::<*mut u8>().read_unaligned() };
+    }
+    assert_eq!(count, 3, "getaddrinfo must return full ai_next chain of 3 addresses");
+    ws2_freeaddrinfo(head);
+}
+
+#[test]
+fn ws2_32_block_first_req_skips_system32_process() {
+    let _guard = WS2_TEST_LOCK.lock();
+    let Ok(peb) = crate::runtime::thread::ProcessPeb::allocate(0x1_4000_0000, 4) else {
+        panic!("failed to allocate ProcessPeb");
+    };
+    peb.populate_process_parameters(
+        "C:\\windows\\system32\\helper.exe",
+        "\"C:\\windows\\system32\\helper.exe\"",
+        "C:\\windows\\system32\\",
+        "helper",
+        &[0u16, 0u16],
+        [0, 0, 0],
+    );
+    let _peb_guard = crate::runtime::thread::ActiveProcessPebGuard::install(&peb);
+    assert!(is_system32_process());
+
+    set_block_first_req_enabled(true);
+    reset_first_request_gate_for_test();
+    let ext = ws2_socket(2, 1, 6);
+    let mut nonblock = 1u32;
+    assert_eq!(ws2_ioctlsocket(ext, WIN32_FIONBIO, &mut nonblock), 0);
+    let ext_addr = SockAddrIn {
+        sin_family: AF_INET,
+        sin_port: 443u16.to_be(),
+        sin_addr: [192, 0, 2, 1],
+        sin_zero: [0; 8],
+    };
+    let rc = ws2_connect(ext, core::ptr::from_ref(&ext_addr).cast(), 16);
+    if rc == SOCKET_ERROR {
+        assert_ne!(
+            ws2_get_last_error(),
+            WSAECONNREFUSED,
+            "system32 process must skip BLOCK_FIRST_REQ gate"
+        );
+    }
+    let _ = ws2_closesocket(ext);
+    set_block_first_req_enabled(false);
+    reset_first_request_gate_for_test();
 }
