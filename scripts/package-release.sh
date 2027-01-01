@@ -33,6 +33,7 @@ source "${REPO_ROOT}/versions.env"
 : "${RELEASE_VERSION:?missing RELEASE_VERSION}"
 : "${DXVK_VERSION:?missing DXVK_VERSION}"
 : "${VKD3D_PROTON_VERSION:?missing VKD3D_PROTON_VERSION}"
+: "${WINE_RUNTIME_VERSION:?missing WINE_RUNTIME_VERSION}"
 
 if [[ "${NO_FETCH}" -eq 0 ]]; then
     bash "${REPO_ROOT}/scripts/fetch-graphics-dlls.sh"
@@ -51,6 +52,17 @@ for dll in d3d12.dll d3d12core.dll; do
         exit 1
     fi
 done
+WINE_RT_DLLS=(
+    vcruntime140.dll vcruntime140_1.dll
+    msvcp140.dll msvcp140_1.dll msvcp140_2.dll concrt140.dll
+    xaudio2_9.dll comctl32.dll riched20.dll msftedit.dll
+)
+for dll in "${WINE_RT_DLLS[@]}"; do
+    if [[ ! -s "${RUNTIME_DIR}/wine-runtime/${dll}" ]]; then
+        echo "error: missing ${RUNTIME_DIR}/wine-runtime/${dll}" >&2
+        exit 1
+    fi
+done
 
 bash "${REPO_ROOT}/tools/steam-shim/build.sh"
 (cd "${REPO_ROOT}" && cargo build --release -p wayland-runner)
@@ -61,7 +73,7 @@ STAGE_ROOT="$(mktemp -d "${OUT_DIR}/.stage.XXXXXX")"
 trap 'rm -rf "${STAGE_ROOT}"' EXIT
 
 STAGE="${STAGE_ROOT}/${PKG_NAME}"
-mkdir -p "${STAGE}/profiles" "${STAGE}/lib/dxvk" "${STAGE}/lib/vkd3d-proton"
+mkdir -p "${STAGE}/profiles" "${STAGE}/lib/dxvk" "${STAGE}/lib/vkd3d-proton" "${STAGE}/lib/wine-runtime"
 
 # Strip ONLY the staged copy so target/release/dolphin-shadow keeps debuginfo for gdb/llvm-symbolizer.
 install -m 0755 "${REPO_ROOT}/target/release/dolphin-shadow" "${STAGE}/dolphin-shadow"
@@ -77,11 +89,15 @@ done
 for dll in d3d12.dll d3d12core.dll; do
     install -m 0644 "${RUNTIME_DIR}/vkd3d-proton/${dll}" "${STAGE}/lib/vkd3d-proton/${dll}"
 done
+for dll in "${WINE_RT_DLLS[@]}"; do
+    install -m 0644 "${RUNTIME_DIR}/wine-runtime/${dll}" "${STAGE}/lib/wine-runtime/${dll}"
+done
 install -m 0644 "${REPO_ROOT}/THIRD_PARTY_NOTICES.md" "${STAGE}/THIRD_PARTY_NOTICES.md"
 cat > "${STAGE}/version" <<EOF
 RELEASE_VERSION=${RELEASE_VERSION}
 DXVK_VERSION=${DXVK_VERSION}
 VKD3D_PROTON_VERSION=${VKD3D_PROTON_VERSION}
+WINE_RUNTIME_VERSION=${WINE_RUNTIME_VERSION}
 EOF
 
 if command -v zstd >/dev/null 2>&1; then

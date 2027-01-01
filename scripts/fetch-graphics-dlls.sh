@@ -40,12 +40,22 @@ source "${VERSIONS_FILE}"
 : "${VKD3D_PROTON_VERSION:?missing VKD3D_PROTON_VERSION}"
 : "${VKD3D_PROTON_URL:?missing VKD3D_PROTON_URL}"
 : "${VKD3D_PROTON_SHA256:?missing VKD3D_PROTON_SHA256}"
+: "${WINE_RUNTIME_VERSION:?missing WINE_RUNTIME_VERSION}"
+: "${WINE_RUNTIME_URL:?missing WINE_RUNTIME_URL}"
+: "${WINE_RUNTIME_SHA256:?missing WINE_RUNTIME_SHA256}"
 
 DXVK_DEST="${RUNTIME_DIR}/dxvk"
 VKD3D_DEST="${RUNTIME_DIR}/vkd3d-proton"
+WINE_RT_DEST="${RUNTIME_DIR}/wine-runtime"
+WINE_RT_DLLS=(
+    vcruntime140.dll vcruntime140_1.dll
+    msvcp140.dll msvcp140_1.dll msvcp140_2.dll concrt140.dll
+    xaudio2_9.dll comctl32.dll riched20.dll msftedit.dll
+)
 STAMP_FILE="${RUNTIME_DIR}/.fetch.stamp"
 EXPECTED_STAMP="dxvk=${DXVK_VERSION}:${DXVK_SHA256}
-vkd3d-proton=${VKD3D_PROTON_VERSION}:${VKD3D_PROTON_SHA256}"
+vkd3d-proton=${VKD3D_PROTON_VERSION}:${VKD3D_PROTON_SHA256}
+wine-runtime=${WINE_RUNTIME_VERSION}:${WINE_RUNTIME_SHA256}"
 
 all_dlls_present() {
     local dll
@@ -55,12 +65,15 @@ all_dlls_present() {
     for dll in d3d12.dll d3d12core.dll; do
         [[ -s "${VKD3D_DEST}/${dll}" ]] || return 1
     done
+    for dll in "${WINE_RT_DLLS[@]}"; do
+        [[ -s "${WINE_RT_DEST}/${dll}" ]] || return 1
+    done
     return 0
 }
 
 if [[ "${FORCE}" -eq 0 && -f "${STAMP_FILE}" ]] && all_dlls_present; then
     if [[ "$(cat "${STAMP_FILE}")" == "${EXPECTED_STAMP}" ]]; then
-        echo "[fetch-graphics-dlls] up to date (dxvk ${DXVK_VERSION}, vkd3d-proton ${VKD3D_PROTON_VERSION})"
+        echo "[fetch-graphics-dlls] up to date (dxvk ${DXVK_VERSION}, vkd3d-proton ${VKD3D_PROTON_VERSION}, wine-runtime ${WINE_RUNTIME_VERSION})"
         exit 0
     fi
 fi
@@ -113,13 +126,16 @@ fetch_archive() {
 
 DXVK_ARCHIVE="${DOWNLOAD_DIR}/dxvk-${DXVK_VERSION}.tar.gz"
 VKD3D_ARCHIVE="${DOWNLOAD_DIR}/vkd3d-proton-${VKD3D_PROTON_VERSION}.tar.zst"
+WINE_RT_ARCHIVE="${DOWNLOAD_DIR}/wine-${WINE_RUNTIME_VERSION}-amd64.tar.xz"
 
 fetch_archive "${DXVK_URL}" "${DXVK_ARCHIVE}" "${DXVK_SHA256}"
 fetch_archive "${VKD3D_PROTON_URL}" "${VKD3D_ARCHIVE}" "${VKD3D_PROTON_SHA256}"
+fetch_archive "${WINE_RUNTIME_URL}" "${WINE_RT_ARCHIVE}" "${WINE_RUNTIME_SHA256}"
 
 TMP_STAGE="$(mktemp -d "${RUNTIME_DIR}/.stage.XXXXXX")"
 
-mkdir -p "${TMP_STAGE}/dxvk" "${TMP_STAGE}/vkd3d-proton" "${TMP_STAGE}/extract-dxvk" "${TMP_STAGE}/extract-vkd3d"
+mkdir -p "${TMP_STAGE}/dxvk" "${TMP_STAGE}/vkd3d-proton" "${TMP_STAGE}/wine-runtime" \
+    "${TMP_STAGE}/extract-dxvk" "${TMP_STAGE}/extract-vkd3d" "${TMP_STAGE}/extract-wine"
 
 tar -xzf "${DXVK_ARCHIVE}" -C "${TMP_STAGE}/extract-dxvk"
 for dll in d3d11.dll dxgi.dll d3d10core.dll d3d9.dll; do
@@ -141,14 +157,31 @@ for dll in d3d12.dll d3d12core.dll; do
     install -m 0644 "${src}" "${TMP_STAGE}/vkd3d-proton/${dll}"
 done
 
-mkdir -p "${DXVK_DEST}" "${VKD3D_DEST}"
+WINE_TAR_PATHS=()
+for dll in "${WINE_RT_DLLS[@]}"; do
+    WINE_TAR_PATHS+=("wine-${WINE_RUNTIME_VERSION}-amd64/lib/wine/x86_64-windows/${dll}")
+done
+tar -xJf "${WINE_RT_ARCHIVE}" -C "${TMP_STAGE}/extract-wine" "${WINE_TAR_PATHS[@]}"
+for dll in "${WINE_RT_DLLS[@]}"; do
+    src="${TMP_STAGE}/extract-wine/wine-${WINE_RUNTIME_VERSION}-amd64/lib/wine/x86_64-windows/${dll}"
+    if [[ ! -s "${src}" ]]; then
+        echo "error: missing ${src} in wine-runtime archive" >&2
+        exit 1
+    fi
+    install -m 0644 "${src}" "${TMP_STAGE}/wine-runtime/${dll}"
+done
+
+mkdir -p "${DXVK_DEST}" "${VKD3D_DEST}" "${WINE_RT_DEST}"
 for dll in d3d11.dll dxgi.dll d3d10core.dll d3d9.dll; do
     mv -f "${TMP_STAGE}/dxvk/${dll}" "${DXVK_DEST}/${dll}"
 done
 for dll in d3d12.dll d3d12core.dll; do
     mv -f "${TMP_STAGE}/vkd3d-proton/${dll}" "${VKD3D_DEST}/${dll}"
 done
+for dll in "${WINE_RT_DLLS[@]}"; do
+    mv -f "${TMP_STAGE}/wine-runtime/${dll}" "${WINE_RT_DEST}/${dll}"
+done
 
 printf '%s\n' "${EXPECTED_STAMP}" > "${STAMP_FILE}.tmp.$$"
 mv -f "${STAMP_FILE}.tmp.$$" "${STAMP_FILE}"
-echo "[fetch-graphics-dlls] staged 6 x64 DLLs (dxvk ${DXVK_VERSION}, vkd3d-proton ${VKD3D_PROTON_VERSION})"
+echo "[fetch-graphics-dlls] staged 16 x64 DLLs (dxvk ${DXVK_VERSION}, vkd3d-proton ${VKD3D_PROTON_VERSION}, wine-runtime ${WINE_RUNTIME_VERSION})"

@@ -41,7 +41,45 @@ These DLLs are distributed in unmodified binary form as dynamically loaded sidec
 
 ### LGPL-2.1 §6(b) Written Source Offer
 
-In accordance with Section 6(b) of the GNU Lesser General Public License, Version 2.1, the corresponding machine-readable source code for `vkd3d-proton v3.2` (as distributed in this release) is available from the official upstream release URL above, and upon written request via https://github.com/budicuy/dolphin-shadow/issues for a period of at least **3 years** from the date of distribution, for a charge no more than the cost of performing such source distribution.
+In accordance with Section 6(b) of the GNU Lesser General Public License, Version 2.1, the corresponding machine-readable source code for `vkd3d-proton v3.2` and `Wine 10.0` (as distributed in this release) is available from their official upstream release URLs above/below, and upon written request via https://github.com/budicuy/dolphin-shadow/issues for a period of at least **3 years** from the date of distribution, for a charge no more than the cost of performing such source distribution.
+
+## 3. Wine & FAudio Runtime DLLs
+
+- **Version:** `Wine 10.0` (built via Kron4ek/Wine-Builds, incorporating FAudio for XAudio2)
+- **Source Release:**
+  - Wine upstream: https://gitlab.winehq.org/wine/wine/-/tags/wine-10.0
+  - Binary build scripts: https://github.com/Kron4ek/Wine-Builds/releases/tag/10.0
+  - FAudio upstream: https://github.com/FNA-XNA/FAudio
+- **Bundled Binaries:**
+  - `lib/wine-runtime/vcruntime140.dll`, `lib/wine-runtime/vcruntime140_1.dll`
+  - `lib/wine-runtime/msvcp140.dll`, `lib/wine-runtime/msvcp140_1.dll`, `lib/wine-runtime/msvcp140_2.dll`
+  - `lib/wine-runtime/concrt140.dll`
+  - `lib/wine-runtime/xaudio2_9.dll` (Wine XAudio2 + FAudio)
+  - `lib/wine-runtime/comctl32.dll`, `lib/wine-runtime/riched20.dll`, `lib/wine-runtime/msftedit.dll`
+- **License:** GNU Lesser General Public License v2.1 or later (LGPL-2.1-or-later) for Wine DLLs; zlib License for FAudio.
+
+These DLLs are distributed in unmodified binary form as dynamically loaded sidecar libraries inside `lib/wine-runtime/` and can be replaced directly by the user (or disabled/overridden via `WIN64_WINE_RUNTIME_DIR`).
+
+```text
+FAudio - XAudio Reimplementation for FNA
+Copyright (c) 2018-2025 Ethan Lee and the FNA-XNA Contributors
+
+This software is provided 'as-is', without any express or implied warranty.
+In no event will the authors be held liable for any damages arising from
+the use of this software.
+
+Permission is granted to anyone to use this software for any purpose,
+including commercial applications, and to alter it and redistribute it
+freely, subject to the following restrictions:
+
+1. The origin of this software must not be misrepresented; you must not
+   claim that you wrote the original software. If you use this software in
+   a product, an acknowledgment in the product documentation would be
+   appreciated but is not required.
+2. Altered source versions must be plainly marked as such, and must not be
+   misrepresented as being the original software.
+3. This notice may not be removed or altered from any source distribution.
+```
 
 ### Full Text of GNU Lesser General Public License v2.1
 
