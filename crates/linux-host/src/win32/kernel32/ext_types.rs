@@ -578,6 +578,22 @@ static CS_DEBUG_SLOTS: [CsDebugSlot; CS_DEBUG_SLOT_COUNT] = [const {
     ])
 }; CS_DEBUG_SLOT_COUNT];
 static CS_DEBUG_NEXT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+static CS_DEBUG_FREELIST: crate::runtime::sync_primitives::FutexLock<alloc::vec::Vec<usize>> =
+    crate::runtime::sync_primitives::FutexLock::new(alloc::vec::Vec::new());
+
+fn allocate_cs_debug_slot() -> *mut CsDebugSlot {
+    let idx = CS_DEBUG_NEXT.fetch_add(1, Ordering::Relaxed);
+    if idx < CS_DEBUG_SLOT_COUNT {
+        return core::ptr::addr_of!(CS_DEBUG_SLOTS[idx]).cast_mut();
+    }
+    if let Some(addr) = CS_DEBUG_FREELIST.lock().pop() {
+        return core::ptr::with_exposed_provenance_mut::<CsDebugSlot>(addr);
+    }
+    let boxed = alloc::boxed::Box::new(CsDebugSlot([const { AtomicU64::new(0) }; 8]));
+    let raw = alloc::boxed::Box::into_raw(boxed);
+    let _ = raw.expose_provenance();
+    raw
+}
 
 pub(crate) fn assign_cs_debug_info(cs: *mut CriticalSectionLayout, spin: u32, flags: u32) {
     if cs.is_null() {
@@ -590,24 +606,49 @@ pub(crate) fn assign_cs_debug_info(cs: *mut CriticalSectionLayout, spin: u32, fl
     // SAFETY: `cs` non-null dan baru saja diinisialisasi oleh `CriticalSectionLayout::initialize`.
     unsafe {
         (*cs).spin_count = u64::from(spin & 0x00FF_FFFF);
-        let idx = if want_debug {
-            CS_DEBUG_NEXT.fetch_add(1, Ordering::Relaxed)
-        } else {
-            CS_DEBUG_SLOT_COUNT
-        };
-        if idx < CS_DEBUG_SLOT_COUNT {
-            let slot_ptr = core::ptr::addr_of!(CS_DEBUG_SLOTS[idx]);
-            CS_DEBUG_SLOTS[idx].0[1].store(u64::try_from(cs.addr()).unwrap_or(0), Ordering::Relaxed);
-            (*cs).debug_info = u64::try_from(slot_ptr.addr()).unwrap_or(0);
+        if want_debug {
+            let slot_ptr = allocate_cs_debug_slot();
+            for word in &(*slot_ptr).0 {
+                word.store(0, Ordering::Relaxed);
+            }
+            (*slot_ptr).0[1].store(u64::try_from(cs.addr()).unwrap_or(0), Ordering::Relaxed);
+            (*cs).debug_info = u64::try_from(slot_ptr.expose_provenance()).unwrap_or(0);
         } else {
             (*cs).debug_info = 0;
         }
     }
 }
 
+pub(crate) fn release_cs_debug_info(cs: *mut CriticalSectionLayout) {
+    if cs.is_null() {
+        return;
+    }
+    // SAFETY: `cs` non-null dan sedang dihapus di `DeleteCriticalSection`.
+    let dbg_u64 = unsafe { (*cs).debug_info };
+    if dbg_u64 == 0 {
+        return;
+    }
+    let Ok(dbg_addr) = usize::try_from(dbg_u64) else {
+        return;
+    };
+    let slot_ptr = core::ptr::with_exposed_provenance_mut::<CsDebugSlot>(dbg_addr);
+    // SAFETY: Slot dialokasikan oleh `allocate_cs_debug_slot` dengan pemilik tunggal `cs`.
+    unsafe {
+        let owner = (*slot_ptr).0[1].load(Ordering::Relaxed);
+        if owner != u64::try_from(cs.addr()).unwrap_or(0) {
+            return;
+        }
+        (*slot_ptr).0[1].store(0, Ordering::Relaxed);
+        (*cs).debug_info = 0;
+    }
+    CS_DEBUG_FREELIST.lock().push(dbg_addr);
+}
+
 pub(super) extern "win64" fn k32_init_cs_spin_count(cs: *mut CriticalSectionLayout, spin: u32) -> i32 {
-    win64_initialize_critical_section(cs);
+    // SAFETY: Pemanggil Win64 menjamin `cs` valid 40 byte.
+    unsafe { CriticalSectionLayout::initialize(cs) };
     assign_cs_debug_info(cs, spin, 0);
+    trace_named_call("kernel32.dll", "InitializeCriticalSectionAndSpinCount", 1);
     1
 }
 
@@ -616,8 +657,10 @@ pub(super) extern "win64" fn k32_init_cs_ex(
     spin: u32,
     flags: u32,
 ) -> i32 {
-    win64_initialize_critical_section(cs);
+    // SAFETY: Pemanggil Win64 menjamin `cs` valid 40 byte.
+    unsafe { CriticalSectionLayout::initialize(cs) };
     assign_cs_debug_info(cs, spin, flags);
+    trace_named_call("kernel32.dll", "InitializeCriticalSectionEx", 1);
     1
 }
 

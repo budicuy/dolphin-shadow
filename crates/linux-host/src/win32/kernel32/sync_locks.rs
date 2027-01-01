@@ -27,6 +27,7 @@ pub(super) extern "win64" fn win64_leave_critical_section(cs: *mut CriticalSecti
 }
 
 pub(super) extern "win64" fn win64_delete_critical_section(cs: *mut CriticalSectionLayout) {
+    super::ext_types::release_cs_debug_info(cs);
     // SAFETY: Pemanggil Win64 menjamin tidak ada thread lain mengakses `cs`.
     unsafe { CriticalSectionLayout::delete(cs) };
     trace_named_call("kernel32.dll", "DeleteCriticalSection", 0);

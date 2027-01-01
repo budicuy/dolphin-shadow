@@ -326,3 +326,42 @@ use super::*;
         );
     }
 
+    #[test]
+    fn critical_section_debug_info_stays_non_null_and_unique_past_512() {
+        const RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO: u32 = 0x1000_0000;
+        let mut sections = alloc::vec::Vec::with_capacity(520);
+        let mut seen = alloc::collections::BTreeSet::new();
+        for _ in 0..520 {
+            // SAFETY: `CriticalSectionLayout` is POD (`#[repr(C)]` integers/atomics), all-zeros is valid.
+            let mut cs: CriticalSectionLayout =
+                unsafe { core::mem::MaybeUninit::zeroed().assume_init() };
+            assert_eq!(
+                super::ext_types::k32_init_cs_ex(
+                    &mut cs,
+                    0,
+                    RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO,
+                ),
+                1
+            );
+            assert_ne!(
+                cs.debug_info, 0,
+                "FORCE_DEBUG_INFO must always provide non-null DebugInfo even past 512 live sections"
+            );
+            assert!(
+                seen.insert(cs.debug_info),
+                "live CRITICAL_SECTION DebugInfo pointers must never alias"
+            );
+            // SAFETY: `cs.debug_info` must point to a writable 64-byte debug info slot (msvcp140 writes +0x28).
+            unsafe {
+                let p = core::ptr::with_exposed_provenance_mut::<u64>(
+                    usize::try_from(cs.debug_info + 0x28).unwrap_or(0),
+                );
+                p.write_unaligned(0xCAFE_BABE);
+            }
+            sections.push(cs);
+        }
+        for cs in &mut sections {
+            super::sync::win64_delete_critical_section(cs);
+        }
+    }
+
