@@ -137,9 +137,55 @@ pub const BUILTIN_PDH_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0040)
 pub const BUILTIN_KERNELBASE_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0041);
 /// Slot `0x42`: `ucrtbase.dll`.
 pub const BUILTIN_UCRTBASE_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0042);
+/// Slot `0x43`: `mswsock.dll`.
+pub const BUILTIN_MSWSOCK_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0043);
+/// Slot `0x44`: `x3daudio1_7.dll`.
+pub const BUILTIN_X3DAUDIO1_7_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0044);
+/// Slot `0x45`: `xapofx1_5.dll`.
+pub const BUILTIN_XAPOFX1_5_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0045);
+/// Slot `0x46`: `bcryptprimitives.dll`.
+pub const BUILTIN_BCRYPTPRIMITIVES_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0046);
+/// Slot `0x47`: `msimg32.dll`.
+pub const BUILTIN_MSIMG32_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0047);
+/// Slot `0x48`: `shcore.dll`.
+pub const BUILTIN_SHCORE_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0048);
+/// Slot `0x49`: `mpr.dll`.
+pub const BUILTIN_MPR_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0049);
+/// Slot `0x4A`: `msacm32.dll`.
+pub const BUILTIN_MSACM32_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_004A);
+/// Slot `0x4B`: `dnsapi.dll`.
+pub const BUILTIN_DNSAPI_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_004B);
+/// Slot `0x4C`: `gdiplus.dll`.
+pub const BUILTIN_GDIPLUS_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_004C);
+/// Slot `0x4D`: `dcomp.dll`.
+pub const BUILTIN_DCOMP_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_004D);
+/// Slot `0x4E`: `rasapi32.dll`.
+pub const BUILTIN_RASAPI32_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_004E);
+/// Slot `0x4F`: `tbs.dll`.
+pub const BUILTIN_TBS_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_004F);
+/// Slot `0x50`: `avicap32.dll`.
+pub const BUILTIN_AVICAP32_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0050);
+/// Slot `0x51`: `msftedit.dll`.
+pub const BUILTIN_MSFTEDIT_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0051);
+/// Slot `0x52`: `ntoskrnl.exe` (host driver mode pengguna).
+pub const BUILTIN_NTOSKRNL_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0052);
+/// Slot `0x53`: `fltmgr.sys` (host driver mode pengguna).
+pub const BUILTIN_FLTMGR_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0053);
+/// Slot `0x54`: `hal.dll` (host driver mode pengguna).
+pub const BUILTIN_HAL_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0054);
+/// Slot `0x55`: `ndis.sys` (host driver mode pengguna).
+pub const BUILTIN_NDIS_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0055);
+/// Slot `0x56`: `hidparse.sys` (host driver mode pengguna).
+pub const BUILTIN_HIDPARSE_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0056);
+/// Slot `0x57`: `d3dcompiler_47.dll`.
+pub const BUILTIN_D3DCOMPILER47_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0057);
+/// Slot `0x58`: `mfreadwrite.dll`.
+pub const BUILTIN_MFREADWRITE_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0058);
+/// Slot `0x59`: `tdh.dll`.
+pub const BUILTIN_TDH_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0059);
 
-/// Seluruh 66 slot `BUILTIN_*_HANDLE` sintetis (`0x01..=0x42`) untuk verifikasi keunikan.
-pub const ALL_BUILTIN_HANDLES: [(&str, ModuleHandle); 66] = [
+/// Seluruh 89 slot `BUILTIN_*_HANDLE` sintetis (`0x01..=0x59`) untuk verifikasi keunikan.
+pub const ALL_BUILTIN_HANDLES: [(&str, ModuleHandle); 89] = [
     ("kernel32.dll", BUILTIN_KERNEL32_HANDLE),
     ("msvcrt.dll", BUILTIN_MSVCRT_HANDLE),
     ("advapi32.dll", BUILTIN_ADVAPI32_HANDLE),
@@ -206,6 +252,29 @@ pub const ALL_BUILTIN_HANDLES: [(&str, ModuleHandle); 66] = [
     ("pdh.dll", BUILTIN_PDH_HANDLE),
     ("kernelbase.dll", BUILTIN_KERNELBASE_HANDLE),
     ("ucrtbase.dll", BUILTIN_UCRTBASE_HANDLE),
+    ("mswsock.dll", BUILTIN_MSWSOCK_HANDLE),
+    ("x3daudio1_7.dll", BUILTIN_X3DAUDIO1_7_HANDLE),
+    ("xapofx1_5.dll", BUILTIN_XAPOFX1_5_HANDLE),
+    ("bcryptprimitives.dll", BUILTIN_BCRYPTPRIMITIVES_HANDLE),
+    ("msimg32.dll", BUILTIN_MSIMG32_HANDLE),
+    ("shcore.dll", BUILTIN_SHCORE_HANDLE),
+    ("mpr.dll", BUILTIN_MPR_HANDLE),
+    ("msacm32.dll", BUILTIN_MSACM32_HANDLE),
+    ("dnsapi.dll", BUILTIN_DNSAPI_HANDLE),
+    ("gdiplus.dll", BUILTIN_GDIPLUS_HANDLE),
+    ("dcomp.dll", BUILTIN_DCOMP_HANDLE),
+    ("rasapi32.dll", BUILTIN_RASAPI32_HANDLE),
+    ("tbs.dll", BUILTIN_TBS_HANDLE),
+    ("avicap32.dll", BUILTIN_AVICAP32_HANDLE),
+    ("msftedit.dll", BUILTIN_MSFTEDIT_HANDLE),
+    ("ntoskrnl.exe", BUILTIN_NTOSKRNL_HANDLE),
+    ("fltmgr.sys", BUILTIN_FLTMGR_HANDLE),
+    ("hal.dll", BUILTIN_HAL_HANDLE),
+    ("ndis.sys", BUILTIN_NDIS_HANDLE),
+    ("hidparse.sys", BUILTIN_HIDPARSE_HANDLE),
+    ("d3dcompiler_47.dll", BUILTIN_D3DCOMPILER47_HANDLE),
+    ("mfreadwrite.dll", BUILTIN_MFREADWRITE_HANDLE),
+    ("tdh.dll", BUILTIN_TDH_HANDLE),
 ];
 
 #[repr(C, align(4096))]
@@ -240,7 +309,7 @@ const fn build_minimal_pe64_stub() -> AlignedPeStub {
 }
 
 const BUILTIN_SLOT_BASE: u64 = 0xFFFF_0000_0000_0001;
-const BUILTIN_SLOT_COUNT: usize = 66;
+const BUILTIN_SLOT_COUNT: usize = ALL_BUILTIN_HANDLES.len();
 
 const fn build_all_pe64_stubs() -> [AlignedPeStub; BUILTIN_SLOT_COUNT] {
     [build_minimal_pe64_stub(); BUILTIN_SLOT_COUNT]
@@ -295,12 +364,13 @@ mod tests {
 
     #[test]
     fn builtin_handles_are_unique_contiguous_and_nonzero() {
-        assert_eq!(ALL_BUILTIN_HANDLES.len(), 66);
-        let mut seen = [0u64; 66];
+        let count = ALL_BUILTIN_HANDLES.len();
+        assert_eq!(count, 89);
+        let mut seen = [0u64; 89];
         for (idx, &(name, handle)) in ALL_BUILTIN_HANDLES.iter().enumerate() {
             let raw = handle.0;
             assert!(
-                (0xFFFF_0000_0000_0001..=0xFFFF_0000_0000_0042).contains(&raw),
+                (0xFFFF_0000_0000_0001..=0xFFFF_0000_0000_0059).contains(&raw),
                 "out of range handle for {name}: {raw:#x}"
             );
             for prev in &seen[..idx] {
@@ -316,7 +386,7 @@ mod tests {
 
     #[test]
     fn all_builtin_module_handles_point_to_distinct_minimal_pe64_headers() {
-        let mut seen = [0u64; 66];
+        let mut seen = [0u64; 89];
         for (idx, &(name, slot)) in ALL_BUILTIN_HANDLES.iter().enumerate() {
             let mapped = pe64_module_handle_for(slot);
             assert_ne!(mapped.0, slot.0, "slot {name} must map to PE64 stub");

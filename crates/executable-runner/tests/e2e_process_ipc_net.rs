@@ -40,7 +40,7 @@ fn prefix_parent_and_child_process_fixture_passes_e2e() {
         "expected deduplicated first-call stub log, stderr:\n{stderr}"
     );
     assert!(pfx_dir.join("drive_c/windows/Fonts").is_dir());
-    assert!(pfx_dir.join("dxvk_cache").is_dir());
+    assert!(pfx_dir.join("drive_c/dxvk_cache").is_dir());
     let _ = std::fs::remove_dir_all(&pfx_dir);
 }
 

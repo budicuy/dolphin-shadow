@@ -328,6 +328,51 @@ fn thread_context_exception_dispatch_stack_pushes_bridges_above_and_prunes() {
 }
 
 #[test]
+fn thread_context_peek_exception_dispatch_context_preserves_stack() {
+    let mut ctx = match ThreadContext::allocate(0x1_4000_0000, 0x7FFF_1000, 0x7FFF_0000) {
+        Ok(context) => context,
+        Err(err) => panic!("expected TEB/PEB allocation: {err:?}"),
+    };
+    let outer = windows_runtime::core::unwind::X64Context {
+        rsp: 0x7000_4000,
+        rip: 0x1_4000_1111,
+        ..windows_runtime::core::unwind::X64Context::default()
+    };
+    let inner = windows_runtime::core::unwind::X64Context {
+        rsp: 0x7000_2000,
+        rip: 0x1_4000_2222,
+        ..windows_runtime::core::unwind::X64Context::default()
+    };
+    assert!(ctx.push_exception_dispatch_context(outer));
+    assert!(ctx.push_exception_dispatch_context(inner));
+    assert_eq!(ctx.exception_dispatch_depth(), 2);
+
+    let mut cursor = ctx.exception_dispatch_depth();
+    let first = ctx.peek_exception_dispatch_context_above(0x7000_1000, &mut cursor);
+    assert_eq!(first.map(|c| c.rip), Some(0x1_4000_2222));
+    assert_eq!(cursor, 1);
+
+    let second = ctx.peek_exception_dispatch_context_above(0x7000_3000, &mut cursor);
+    assert_eq!(second.map(|c| c.rip), Some(0x1_4000_1111));
+    assert_eq!(cursor, 0);
+
+    assert!(
+        ctx.peek_exception_dispatch_context_above(0x7000_1000, &mut cursor)
+            .is_none()
+    );
+    // Stack asli harus tetap utuh agar guard exception luar bisa melakukan pop bersih.
+    assert_eq!(ctx.exception_dispatch_depth(), 2);
+    assert_eq!(
+        ctx.pop_exception_dispatch_context().map(|c| c.rip),
+        Some(0x1_4000_2222)
+    );
+    assert_eq!(
+        ctx.pop_exception_dispatch_context().map(|c| c.rip),
+        Some(0x1_4000_1111)
+    );
+}
+
+#[test]
 fn thread_context_fast_current_tid_and_rdgsbase_match_os_tid() {
     let os_tid = crate::platform::syscall::sys_gettid();
     // Tanpa GS terpasang, fallback `fast_current_tid` tetap mengembalikan TID OS yang benar.
@@ -438,6 +483,7 @@ fn child_thread_bootstrap_populates_stack_range_and_teb_base() {
         parameter: core::ptr::null_mut(),
         callbacks_provider: no_callbacks,
         exit_hook: noop_exit,
+        create_suspended: false,
     };
     let arg = match prepare_child_bootstrap(&req, cb, 0, 0) {
         Ok(p) => p,

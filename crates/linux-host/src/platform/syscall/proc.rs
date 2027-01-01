@@ -2,6 +2,42 @@
 //! Syscall proses, thread (`clone`), sinyal, `arch_prctl`, dan waktu.
 
 use super::*;
+use core::sync::atomic::{AtomicUsize, Ordering};
+
+/// Fungsi vDSO `clock_gettime(clk_id, tp) -> i32` yang didaftarkan oleh binary `std`.
+static VDSO_CLOCK_GETTIME: AtomicUsize = AtomicUsize::new(0);
+
+/// register_vdso_clock_gettime - Mendaftarkan `clock_gettime` vDSO glibc agar pembacaan jam tanpa syscall kernel.
+pub fn register_vdso_clock_gettime(func: extern "C" fn(i32, *mut LinuxTimespec) -> i32) {
+    VDSO_CLOCK_GETTIME.store((func as *const ()).addr(), Ordering::Release);
+}
+
+#[inline]
+fn read_clock_timespec(clock_id: i32) -> Result<LinuxTimespec, Errno> {
+    let mut ts = LinuxTimespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    let vdso = VDSO_CLOCK_GETTIME.load(Ordering::Acquire);
+    if vdso != 0 {
+        // SAFETY: `vdso` berasal dari `register_vdso_clock_gettime` dengan ABI `extern "C" fn(i32, *mut LinuxTimespec) -> i32`.
+        let func: extern "C" fn(i32, *mut LinuxTimespec) -> i32 =
+            unsafe { core::mem::transmute(core::ptr::with_exposed_provenance::<()>(vdso)) };
+        if func(clock_id, &raw mut ts) == 0 {
+            return Ok(ts);
+        }
+    }
+    // SAFETY: `ts` dialokasikan di stack dan writable sepanjang 16 byte.
+    let raw = unsafe {
+        syscall2(
+            SYS_CLOCK_GETTIME,
+            usize::from_ne_bytes(i64::from(clock_id).to_ne_bytes()),
+            core::ptr::from_mut(&mut ts).addr(),
+        )
+    };
+    decode_result(raw)?;
+    Ok(ts)
+}
 
 /// sys_arch_prctl - Mengatur parameter arsitektur thread (mis. `ARCH_SET_GS`).
 ///
@@ -65,19 +101,7 @@ pub fn sys_arch_prctl_get_gs() -> Result<u64, Errno> {
 /// # Context
 /// Syscall Linux x86-64 `clock_gettime(CLOCK_MONOTONIC, ...)`.
 pub fn sys_clock_gettime_monotonic_ns() -> Result<u64, Errno> {
-    let mut ts = LinuxTimespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    // SAFETY: `ts` dialokasikan di stack dan writable sepanjang 16 byte.
-    let raw = unsafe {
-        syscall2(
-            SYS_CLOCK_GETTIME,
-            usize::from_ne_bytes(i64::from(CLOCK_MONOTONIC).to_ne_bytes()),
-            core::ptr::from_mut(&mut ts).addr(),
-        )
-    };
-    decode_result(raw)?;
+    let ts = read_clock_timespec(CLOCK_MONOTONIC)?;
     let secs = u64::try_from(ts.tv_sec).map_err(|_| Errno::EINVAL)?;
     let nsecs = u64::try_from(ts.tv_nsec).map_err(|_| Errno::EINVAL)?;
     secs.checked_mul(1_000_000_000)
@@ -95,6 +119,20 @@ pub fn sys_clock_gettime_monotonic_ns() -> Result<u64, Errno> {
 pub fn sys_getpid() -> u32 {
     // SAFETY: `getpid` tidak mengambil pointer dan selalu berhasil di Linux.
     let raw = unsafe { syscall1(SYS_GETPID, 0) };
+    u32::try_from(raw).unwrap_or(0)
+}
+
+/// sys_getppid - Mengembalikan Parent Process ID Linux saat ini sebagai `u32`.
+///
+/// # Returns
+/// PPID proses induk aktif.
+///
+/// # Context
+/// Syscall Linux x86-64 `getppid` (`110`).
+pub fn sys_getppid() -> u32 {
+    const SYS_GETPPID: usize = 110;
+    // SAFETY: `getppid` tidak mengambil pointer dan selalu berhasil di Linux.
+    let raw = unsafe { syscall1(SYS_GETPPID, 0) };
     u32::try_from(raw).unwrap_or(0)
 }
 
@@ -280,20 +318,7 @@ pub unsafe fn sys_sigaltstack(
 /// # Context
 /// Dipakai oleh `GetSystemTimeAsFileTime`.
 pub fn sys_clock_gettime_realtime_ns() -> Result<i128, Errno> {
-    let mut ts = LinuxTimespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    let clock_usize = usize::from_ne_bytes(i64::from(CLOCK_REALTIME).to_ne_bytes());
-    // SAFETY: `ts` valid dan writable pada stack selama `clock_gettime`.
-    let raw = unsafe {
-        syscall2(
-            SYS_CLOCK_GETTIME,
-            clock_usize,
-            core::ptr::from_mut(&mut ts).addr(),
-        )
-    };
-    decode_result(raw)?;
+    let ts = read_clock_timespec(CLOCK_REALTIME)?;
     Ok(i128::from(ts.tv_sec) * 1_000_000_000 + i128::from(ts.tv_nsec))
 }
 

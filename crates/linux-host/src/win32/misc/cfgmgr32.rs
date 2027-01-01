@@ -24,12 +24,17 @@ define_traced_stub!(cm_get_sibling, "cfgmgr32.dll", "CM_Get_Sibling", StubReturn
 define_traced_stub!(cm_locate_devnode_w, "cfgmgr32.dll", "CM_Locate_DevNodeW", StubReturnKind::Hresult(CR_NO_SUCH_DEVNODE));
 define_traced_stub!(cm_open_devnode_key, "cfgmgr32.dll", "CM_Open_DevNode_Key", StubReturnKind::Hresult(CR_NO_SUCH_DEVNODE));
 
-/// resolve_cfgmgr32_symbol - Resolver modul builtin `cfgmgr32.dll` (11 traced stubs).
+extern "win64" fn cm_map_cr_to_win32_err(cr: u32, default_err: u32) -> u32 {
+    if cr == 0 { 0 } else { default_err }
+}
+
+/// resolve_cfgmgr32_symbol - Resolver modul builtin `cfgmgr32.dll`.
 pub fn resolve_cfgmgr32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> {
     let SymbolLookup::Name(name) = lookup else {
         return None;
     };
     let addr = match name {
+        "CM_MapCrToWin32Err" => (cm_map_cr_to_win32_err as *const ()).addr(),
         "CM_Get_Child" => (cm_get_child as *const ()).addr(),
         "CM_Get_DevNode_PropertyW" => (cm_get_devnode_property_w as *const ()).addr(),
         "CM_Get_DevNode_Registry_PropertyW" => (cm_get_devnode_prop_w as *const ()).addr(),

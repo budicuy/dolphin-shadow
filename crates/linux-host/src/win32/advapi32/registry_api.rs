@@ -34,7 +34,7 @@ pub(super) extern "win64" fn advapi32_reg_open_key_a(
     advapi32_reg_open_key_ex_a(hkey, sub_key, 0, 0x0002_0019, out_hkey)
 }
 
-pub(super) extern "win64" fn advapi32_reg_open_key_ex_a(
+pub(crate) extern "win64" fn advapi32_reg_open_key_ex_a(
     hkey: u64,
     sub_key: *const u8,
     _opts: u32,
@@ -62,7 +62,7 @@ pub(super) extern "win64" fn advapi32_reg_open_key_ex_a(
     }
 }
 
-pub(super) extern "win64" fn advapi32_reg_query_value_ex_w(
+pub(crate) extern "win64" fn advapi32_reg_query_value_ex_w(
     hkey: u64,
     val_name: *const u16,
     _res: u64,
@@ -81,7 +81,7 @@ pub(super) extern "win64" fn advapi32_reg_query_value_ex_w(
     )
 }
 
-pub(super) extern "win64" fn advapi32_reg_query_value_ex_a(
+pub(crate) extern "win64" fn advapi32_reg_query_value_ex_a(
     hkey: u64,
     val_name: *const u8,
     _res: u64,
@@ -123,7 +123,7 @@ pub(super) extern "win64" fn advapi32_reg_query_value_ex_a(
     ERROR_SUCCESS
 }
 
-pub(super) extern "win64" fn advapi32_reg_close_key_store(_hkey: u64) -> u32 {
+pub(crate) extern "win64" fn advapi32_reg_close_key_store(_hkey: u64) -> u32 {
     ERROR_SUCCESS
 }
 
@@ -210,7 +210,7 @@ pub(super) extern "win64" fn advapi32_reg_enum_value_w(
     ERROR_SUCCESS
 }
 
-pub(super) extern "win64" fn advapi32_reg_enum_key_ex_w(
+pub(crate) extern "win64" fn advapi32_reg_enum_key_ex_w(
     hkey: u64,
     index: u32,
     name_out: *mut u16,
@@ -653,6 +653,7 @@ pub fn resolve_advapi32_ext_symbol(name: &str) -> Option<VirtualAddress> {
         "CryptSetKeyParam" => (adv_stub_crypt_skp as *const ()).addr(),
         "DeleteService" => (crate::win32::advapi32::scm::advapi32_delete_service as *const ()).addr(),
         "DeregisterEventSource" => (adv_stub_dereg_ev as *const ()).addr(),
+        "EnumServicesStatusExA" => (crate::win32::advapi32::scm::advapi32_enum_services_status_ex_a as *const ()).addr(),
         "EnumServicesStatusExW" => (crate::win32::advapi32::scm::advapi32_enum_services_status_ex_w as *const ()).addr(),
         "GetCurrentHwProfileA" => (advapi32_get_current_hw_profile_a as *const ()).addr(),
         "GetSidSubAuthority" => (adv_stub_sid_sub as *const ()).addr(),
@@ -678,6 +679,15 @@ pub fn resolve_advapi32_ext_symbol(name: &str) -> Option<VirtualAddress> {
         "RegisterEventSourceW" => (adv_stub_reg_ev as *const ()).addr(),
         "ReportEventW" => (adv_stub_rep_ev as *const ()).addr(),
         "StartServiceW" => (crate::win32::advapi32::scm::advapi32_start_service_w as *const ()).addr(),
+        "StartServiceCtrlDispatcherW" => (crate::win32::advapi32::scm::advapi32_start_service_ctrl_dispatcher_w as *const ()).addr(),
+        "StartServiceCtrlDispatcherA" => (crate::win32::advapi32::scm::advapi32_start_service_ctrl_dispatcher_a as *const ()).addr(),
+        "RegisterServiceCtrlHandlerExW" => (crate::win32::advapi32::scm::advapi32_register_service_ctrl_handler_ex_w as *const ()).addr(),
+        "RegisterServiceCtrlHandlerExA" => (crate::win32::advapi32::scm::advapi32_register_service_ctrl_handler_ex_a as *const ()).addr(),
+        "RegisterServiceCtrlHandlerW" => (crate::win32::advapi32::scm::advapi32_register_service_ctrl_handler_w as *const ()).addr(),
+        "RegisterServiceCtrlHandlerA" => (crate::win32::advapi32::scm::advapi32_register_service_ctrl_handler_a as *const ()).addr(),
+        "SetServiceStatus" => (crate::win32::advapi32::scm::advapi32_set_service_status as *const ()).addr(),
+        "SetServiceObjectSecurity" => (adv_stub_lk_priv as *const ()).addr(),
+        "ChangeServiceConfig2W" => (crate::win32::advapi32::scm::advapi32_change_service_config2_w as *const ()).addr(),
         "RegOpenKeyW" => (advapi32_reg_open_key_w as *const ()).addr(),
         "RegDeleteValueW" => (advapi32_reg_delete_value_w as *const ()).addr(),
         "RegEnumKeyExA" => (advapi32_reg_enum_key_ex_a as *const ()).addr(),

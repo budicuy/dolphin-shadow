@@ -1,6 +1,8 @@
 // Copyright (c) budicuy by dolphin developer 2026
 //! Sinkronisasi NTSync (`Event`, `Mutex`, `Semaphore`, `WaitFor*`, `CloseHandle`) serta `CriticalSection`, `SRWLock`, dan `ConditionVariable`.
 
+extern crate alloc;
+
 use smallvec::SmallVec;
 use windows_runtime::core::handle_table::HandleEntry;
 use windows_runtime::core::nt_types::{
@@ -14,9 +16,6 @@ use windows_runtime::sync::ntsync::{
 
 use super::*;
 use crate::platform::ntsync_device::LinuxNtSyncDevice;
-use crate::runtime::sync_primitives::{
-    ConditionVariableLayout, CriticalSectionLayout, LockMode, SrwLockLayout,
-};
 use crate::platform::syscall::{
     FileDescriptor, sys_close, sys_gettid,
 };
@@ -26,9 +25,31 @@ pub(crate) extern "win64" fn win64_create_event_w(
     attrs: *mut u8,
     manual_reset: i32,
     initial_state: i32,
-    _name: *const u16,
+    name: *const u16,
 ) -> u64 {
     let inheritable = security_attributes_inheritable(attrs.cast_const());
+    let name_buf = (!name.is_null()).then(|| read_wide_c_str(name)).flatten();
+    if let Some(name_str) = name_buf
+        .as_ref()
+        .and_then(|b| core::str::from_utf8(b).ok())
+        .filter(|s| !s.is_empty())
+        && let Some((sync_id, existed)) =
+            crate::ipc::shared_sync::create_shared_event(name_str, manual_reset != 0, initial_state != 0)
+    {
+        let raw = with_runtime(|state| {
+            state
+                .handles
+                .insert_with_inherit(HandleEntry::SharedEvent(sync_id), inheritable)
+                .map(|h| h.0)
+        })
+        .flatten();
+        if let Some(h) = raw {
+            set_current_last_error(if existed { 183 } else { 0 });
+            trace_named_call("kernel32.dll", "CreateEventW", h);
+            return h;
+        }
+        crate::ipc::shared_sync::close_shared_sync(sync_id);
+    }
     let reset_mode = EventResetMode::from_win32_flag(manual_reset);
     let init_state = InitialEventState::from_win32_flag(initial_state);
     let handle = with_runtime(|state| {
@@ -78,7 +99,10 @@ pub(crate) fn resolve_waitable_ntsync(state: &RuntimeState, handle: Handle) -> O
         | HandleEntry::IoCompletionPort(_)
         | HandleEntry::JobObject(_)
         | HandleEntry::RemoteProcess(_)
-        | HandleEntry::RegistryKey(_) => None,
+        | HandleEntry::RegistryKey(_)
+        | HandleEntry::SharedEvent(_)
+        | HandleEntry::SharedMutex(_)
+        | HandleEntry::SharedSemaphore(_) => None,
     }
 }
 
@@ -137,43 +161,117 @@ pub fn close_win32_event_handle(handle: u64) {
     }
 }
 
+static OPEN_VIRTUAL_DEVICES: crate::runtime::sync_primitives::FutexLock<
+    alloc::vec::Vec<(u64, smallvec::SmallVec<[u8; 64]>)>,
+> = crate::runtime::sync_primitives::FutexLock::new(alloc::vec::Vec::new());
+
+pub(super) fn track_open_virtual_device(handle: u64, dev_name: &str) {
+    let mut name = smallvec::SmallVec::<[u8; 64]>::new();
+    name.extend_from_slice(dev_name.as_bytes());
+    let mut guard = OPEN_VIRTUAL_DEVICES.lock();
+    if !guard.iter().any(|(h, _)| *h == handle) {
+        guard.push((handle, name));
+    }
+}
+
+pub(super) fn untrack_open_virtual_device(handle: u64) {
+    let mut guard = OPEN_VIRTUAL_DEVICES.lock();
+    guard.retain(|(h, _)| *h != handle);
+}
+
+/// close_all_open_virtual_devices_on_exit - Menutup seluruh handle perangkat virtual terbuka saat proses keluar.
+pub(super) fn close_all_open_virtual_devices_on_exit() {
+    let items = {
+        let mut guard = OPEN_VIRTUAL_DEVICES.lock();
+        core::mem::take(&mut *guard)
+    };
+    let pid = u64::from(crate::platform::syscall::sys_getpid());
+    for (handle, dev_buf) in items {
+        if let Ok(dev_name) = core::str::from_utf8(&dev_buf) {
+            let file_key = (pid << 32) | (handle & 0xFFFF_FFFF);
+            let _ = crate::ipc::driver_ipc::send_driver_irp(
+                dev_name,
+                crate::ipc::driver_ipc::IRP_MJ_CLEANUP,
+                0,
+                file_key,
+                &[],
+                &mut [],
+            );
+            let _ = crate::ipc::driver_ipc::send_driver_irp(
+                dev_name,
+                crate::ipc::driver_ipc::IRP_MJ_CLOSE,
+                0,
+                file_key,
+                &[],
+                &mut [],
+            );
+        }
+    }
+}
+
 pub(crate) extern "win64" fn win64_set_event(handle: u64) -> i32 {
-    let Some(object_id) = with_runtime(|state| match state.handles.get(Handle(handle)) {
-        Some(HandleEntry::NtSyncEvent(id)) => Some(id),
-        _ => None,
-    })
-    .flatten() else {
-        set_current_last_error(Win32Error::ERROR_INVALID_HANDLE.0);
-        trace_named_call("kernel32.dll", "SetEvent", 0);
-        return 0;
+    let kind = with_runtime(|state| state.handles.get(Handle(handle))).flatten();
+    let ok = match kind {
+        Some(HandleEntry::NtSyncEvent(id)) => {
+            if LinuxNtSyncDevice::set_event_raw(id).is_ok() {
+                1
+            } else {
+                set_current_last_error(Win32Error::ERROR_INVALID_HANDLE.0);
+                0
+            }
+        }
+        Some(HandleEntry::SharedEvent(id)) => {
+            if is_loader_trace_enabled() {
+                let pid = crate::platform::syscall::sys_getpid();
+                let mut msg = SmallVec::<[u8; 96]>::new();
+                let _ = core::fmt::Write::write_fmt(
+                    &mut StackFmtBuf(&mut msg),
+                    format_args!("[SYNC pid={pid}] SetEvent(h=0x{handle:x})\n"),
+                );
+                let _ = crate::platform::syscall::sys_write(FileDescriptor::STANDARD_ERROR, msg.as_slice());
+            }
+            if crate::ipc::shared_sync::set_shared_event(id) {
+                1
+            } else {
+                set_current_last_error(Win32Error::ERROR_INVALID_HANDLE.0);
+                0
+            }
+        }
+        _ => {
+            set_current_last_error(Win32Error::ERROR_INVALID_HANDLE.0);
+            0
+        }
     };
-    let ok = if LinuxNtSyncDevice::set_event_raw(object_id).is_ok() {
-        1
-    } else {
-        set_current_last_error(Win32Error::ERROR_INVALID_HANDLE.0);
-        0
-    };
-    trace_named_call("kernel32.dll", "SetEvent", u64::try_from(ok).unwrap_or(0));
+    crate::runtime::state::trace_hot_call("kernel32.dll", "SetEvent", u64::try_from(ok).unwrap_or(0));
     ok
 }
 
 pub(crate) extern "win64" fn win64_reset_event(handle: u64) -> i32 {
-    let Some(object_id) = with_runtime(|state| match state.handles.get(Handle(handle)) {
-        Some(HandleEntry::NtSyncEvent(id)) => Some(id),
-        _ => None,
-    })
-    .flatten() else {
-        set_current_last_error(Win32Error::ERROR_INVALID_HANDLE.0);
-        trace_named_call("kernel32.dll", "ResetEvent", 0);
-        return 0;
+    let kind = with_runtime(|state| state.handles.get(Handle(handle))).flatten();
+    let ok = match kind {
+        Some(HandleEntry::NtSyncEvent(id)) => {
+            if LinuxNtSyncDevice::reset_event_raw(id).is_ok() {
+                1
+            } else {
+                set_current_last_error(Win32Error::ERROR_INVALID_HANDLE.0);
+                0
+            }
+        }
+        Some(HandleEntry::SharedEvent(id))
+            if crate::ipc::shared_sync::reset_shared_event(id) =>
+        {
+            1
+        }
+        Some(HandleEntry::SharedEvent(_)) => {
+            set_current_last_error(Win32Error::ERROR_INVALID_HANDLE.0);
+            0
+        }
+        _ => {
+            set_current_last_error(Win32Error::ERROR_INVALID_HANDLE.0);
+            0
+        }
     };
-    let ok = if LinuxNtSyncDevice::reset_event_raw(object_id).is_ok() {
-        1
-    } else {
-        set_current_last_error(Win32Error::ERROR_INVALID_HANDLE.0);
-        0
-    };
-    trace_named_call("kernel32.dll", "ResetEvent", u64::try_from(ok).unwrap_or(0));
+    crate::runtime::state::trace_hot_call("kernel32.dll", "ResetEvent", u64::try_from(ok).unwrap_or(0));
     ok
 }
 
@@ -186,13 +284,38 @@ pub(crate) extern "win64" fn win64_reset_event(handle: u64) -> i32 {
 /// # Returns
 /// `WAIT_OBJECT_0` (`0`), `WAIT_TIMEOUT` (`0x102`), atau `WAIT_FAILED` (`0xFFFF_FFFF`).
 pub extern "win64" fn win64_wait_for_single_object(handle: u64, timeout_ms: u32) -> u32 {
+    let kind = with_runtime(|state| state.handles.get(Handle(handle))).flatten();
+    if let Some(HandleEntry::SharedEvent(id)) = kind {
+        let outcome = crate::ipc::shared_sync::wait_shared_event(id, timeout_ms);
+        if is_loader_trace_enabled() {
+            let pid = crate::platform::syscall::sys_getpid();
+            let mut msg = SmallVec::<[u8; 96]>::new();
+            let _ = core::fmt::Write::write_fmt(
+                &mut StackFmtBuf(&mut msg),
+                format_args!("[SYNC pid={pid}] WaitEvent(h=0x{handle:x}, timeout={timeout_ms}) -> 0x{outcome:x}\n"),
+            );
+            let _ = crate::platform::syscall::sys_write(FileDescriptor::STANDARD_ERROR, msg.as_slice());
+        }
+        crate::runtime::state::trace_hot_call("kernel32.dll", "WaitForSingleObject", u64::from(outcome));
+        return outcome;
+    }
+    if let Some(HandleEntry::SharedMutex(id)) = kind {
+        let outcome = crate::ipc::shared_sync::wait_shared_mutex(id, timeout_ms);
+        crate::runtime::state::trace_hot_call("kernel32.dll", "WaitForSingleObject", u64::from(outcome));
+        return outcome;
+    }
+    if let Some(HandleEntry::SharedSemaphore(id)) = kind {
+        let outcome = crate::ipc::shared_sync::wait_shared_semaphore(id, timeout_ms);
+        crate::runtime::state::trace_hot_call("kernel32.dll", "WaitForSingleObject", u64::from(outcome));
+        return outcome;
+    }
     let Some((device_fd, object_id)) = with_runtime(|state| {
         let obj = resolve_waitable_ntsync(state, Handle(handle))?;
         Some((state.ntsync.device_fd(), obj))
     })
     .flatten() else {
         set_current_last_error(Win32Error::ERROR_INVALID_HANDLE.0);
-        trace_named_call(
+        crate::runtime::state::trace_hot_call(
             "kernel32.dll",
             "WaitForSingleObject",
             u64::from(WAIT_FAILED),
@@ -208,7 +331,7 @@ pub extern "win64" fn win64_wait_for_single_object(handle: u64, timeout_ms: u32)
             WAIT_FAILED
         }
     };
-    trace_named_call("kernel32.dll", "WaitForSingleObject", u64::from(outcome));
+    crate::runtime::state::trace_hot_call("kernel32.dll", "WaitForSingleObject", u64::from(outcome));
     outcome
 }
 
@@ -216,6 +339,41 @@ pub(crate) extern "win64" fn win64_close_handle(handle: u64) -> i32 {
     if let Some(ok) = crate::runtime::hid_hook::close_hid_handle(handle) {
         trace_named_call("kernel32.dll", "CloseHandle", u64::try_from(ok).unwrap_or(0));
         return ok;
+    }
+    let closing_dev = with_runtime(|state| {
+        if let Some(HandleEntry::VirtualDevice(dev_id)) = state.handles.get(Handle(handle)) {
+            state.device_namespace.get(dev_id).map(|view| {
+                let mut buf = SmallVec::<[u8; 64]>::new();
+                buf.extend_from_slice(view.name.as_bytes());
+                buf
+            })
+        } else {
+            None
+        }
+    })
+    .flatten();
+    if let Some(dev_buf) = closing_dev
+        && let Ok(dev_name) = core::str::from_utf8(&dev_buf)
+    {
+        untrack_open_virtual_device(handle);
+        let file_key = (u64::from(crate::platform::syscall::sys_getpid()) << 32)
+            | (handle & 0xFFFF_FFFF);
+        let _ = crate::ipc::driver_ipc::send_driver_irp(
+            dev_name,
+            crate::ipc::driver_ipc::IRP_MJ_CLEANUP,
+            0,
+            file_key,
+            &[],
+            &mut [],
+        );
+        let _ = crate::ipc::driver_ipc::send_driver_irp(
+            dev_name,
+            crate::ipc::driver_ipc::IRP_MJ_CLOSE,
+            0,
+            file_key,
+            &[],
+            &mut [],
+        );
     }
     let outcome = with_runtime(|state| state.close_handle_inner(Handle(handle)));
     let close_out = match outcome {
@@ -320,9 +478,31 @@ pub(super) extern "win64" fn win64_create_event_a(
 pub(super) extern "win64" fn win64_create_mutex_w(
     attrs: *mut u8,
     initial_owner: i32,
-    _name: *const u16,
+    name: *const u16,
 ) -> u64 {
     let inheritable = security_attributes_inheritable(attrs.cast_const());
+    let name_buf = (!name.is_null()).then(|| read_wide_c_str(name)).flatten();
+    if let Some(name_str) = name_buf
+        .as_ref()
+        .and_then(|b| core::str::from_utf8(b).ok())
+        .filter(|s| !s.is_empty())
+        && let Some((sync_id, existed)) =
+            crate::ipc::shared_sync::create_shared_mutex(name_str, initial_owner != 0)
+    {
+        let raw = with_runtime(|state| {
+            state
+                .handles
+                .insert_with_inherit(HandleEntry::SharedMutex(sync_id), inheritable)
+                .map(|h| h.0)
+        })
+        .flatten();
+        if let Some(h) = raw {
+            set_current_last_error(if existed { 183 } else { 0 });
+            trace_named_call("kernel32.dll", "CreateMutexW", h);
+            return h;
+        }
+        crate::ipc::shared_sync::close_shared_sync(sync_id);
+    }
     let owner = if initial_owner != 0 {
         Some(ThreadId(sys_gettid()))
     } else {
@@ -343,7 +523,10 @@ pub(super) extern "win64" fn win64_create_mutex_w(
     })
     .flatten();
     let raw = match handle {
-        Some(h) => h.0,
+        Some(h) => {
+            set_current_last_error(0);
+            h.0
+        }
         None => {
             set_current_last_error(Win32Error::ERROR_NOT_ENOUGH_MEMORY.0);
             0
@@ -353,17 +536,57 @@ pub(super) extern "win64" fn win64_create_mutex_w(
     raw
 }
 
-pub(crate) extern "win64" fn win64_release_mutex(handle: u64) -> i32 {
-    let Some(object_id) = with_runtime(|state| match state.handles.get(Handle(handle)) {
-        Some(HandleEntry::NtSyncMutex(id)) => Some(id),
-        _ => None,
-    })
-    .flatten() else {
-        set_current_last_error(Win32Error::ERROR_INVALID_HANDLE.0);
-        trace_named_call("kernel32.dll", "ReleaseMutex", 0);
+pub(crate) extern "win64" fn win64_open_mutex_w(
+    _desired_access: u32,
+    inherit_handle: i32,
+    name: *const u16,
+) -> u64 {
+    let Some(name_buf) = (!name.is_null()).then(|| read_wide_c_str(name)).flatten() else {
+        set_current_last_error(Win32Error::ERROR_INVALID_PARAMETER.0);
+        trace_named_call("kernel32.dll", "OpenMutexW", 0);
         return 0;
     };
-    let ok = match LinuxNtSyncDevice::release_mutex_raw(object_id, ThreadId(sys_gettid())) {
+    let name_str = core::str::from_utf8(&name_buf).unwrap_or("");
+    let Some(sync_id) = (!name_str.is_empty())
+        .then(|| crate::ipc::shared_sync::open_shared_mutex(name_str))
+        .flatten()
+    else {
+        set_current_last_error(2); // ERROR_FILE_NOT_FOUND
+        trace_named_call("kernel32.dll", "OpenMutexW", 0);
+        return 0;
+    };
+    let handle = with_runtime(|state| {
+        state
+            .handles
+            .insert_with_inherit(HandleEntry::SharedMutex(sync_id), inherit_handle != 0)
+            .map(|h| h.0)
+    })
+    .flatten();
+    let raw = match handle {
+        Some(h) => {
+            set_current_last_error(0);
+            h
+        }
+        None => {
+            crate::ipc::shared_sync::close_shared_sync(sync_id);
+            set_current_last_error(Win32Error::ERROR_NOT_ENOUGH_MEMORY.0);
+            0
+        }
+    };
+    trace_named_call("kernel32.dll", "OpenMutexW", raw);
+    raw
+}
+
+pub(crate) extern "win64" fn win64_release_mutex(handle: u64) -> i32 {
+    let kind = with_runtime(|state| state.handles.get(Handle(handle))).flatten();
+    let res = match kind {
+        Some(HandleEntry::NtSyncMutex(id)) => {
+            LinuxNtSyncDevice::release_mutex_raw(id, ThreadId(sys_gettid()))
+        }
+        Some(HandleEntry::SharedMutex(id)) => crate::ipc::shared_sync::release_shared_mutex(id),
+        _ => Err(NtSyncError::InvalidObject),
+    };
+    let ok = match res {
         Ok(_) => 1,
         Err(NtSyncError::NotOwner) => {
             set_current_last_error(ERROR_NOT_OWNER);
@@ -382,6 +605,7 @@ pub(super) fn create_semaphore_common(
     initial_count: i32,
     max_count: i32,
     inheritable: bool,
+    name: Option<&str>,
     api_name: &str,
 ) -> u64 {
     if initial_count < 0 || max_count <= 0 || initial_count > max_count {
@@ -395,6 +619,27 @@ pub(super) fn create_semaphore_common(
         trace_named_call("kernel32.dll", api_name, 0);
         return 0;
     };
+    if let Some(name_str) = name.filter(|s| !s.is_empty())
+        && let Some((sync_id, existed)) =
+            crate::ipc::shared_sync::create_shared_semaphore(name_str, init_u32, max_u32)
+    {
+        let raw = with_runtime(|state| {
+            state
+                .handles
+                .insert_with_inherit(HandleEntry::SharedSemaphore(sync_id), inheritable)
+                .map(|h| h.0)
+        })
+        .flatten();
+        if let Some(h) = raw {
+            set_current_last_error(if existed { 183 } else { 0 });
+            trace_named_call("kernel32.dll", api_name, h);
+            return h;
+        }
+        crate::ipc::shared_sync::close_shared_sync(sync_id);
+        set_current_last_error(Win32Error::ERROR_NOT_ENOUGH_MEMORY.0);
+        trace_named_call("kernel32.dll", api_name, 0);
+        return 0;
+    }
     let handle = with_runtime(|state| {
         let object_id = state.ntsync.create_semaphore(init_u32, max_u32).ok()?;
         match state
@@ -410,7 +655,10 @@ pub(super) fn create_semaphore_common(
     })
     .flatten();
     let raw = match handle {
-        Some(h) => h.0,
+        Some(h) => {
+            set_current_last_error(0);
+            h.0
+        }
         None => {
             set_current_last_error(Win32Error::ERROR_NOT_ENOUGH_MEMORY.0);
             0
@@ -424,20 +672,78 @@ pub(super) extern "win64" fn win64_create_semaphore_a(
     attrs: *mut u8,
     initial_count: i32,
     max_count: i32,
-    _name: *const u8,
+    name: *const u8,
 ) -> u64 {
     let inheritable = security_attributes_inheritable(attrs.cast_const());
-    create_semaphore_common(initial_count, max_count, inheritable, "CreateSemaphoreA")
+    let name_str = (!name.is_null()).then(|| read_ansi_c_str(name)).flatten();
+    create_semaphore_common(
+        initial_count,
+        max_count,
+        inheritable,
+        name_str,
+        "CreateSemaphoreA",
+    )
 }
 
 pub(super) extern "win64" fn win64_create_semaphore_w(
     attrs: *mut u8,
     initial_count: i32,
     max_count: i32,
-    _name: *const u16,
+    name: *const u16,
 ) -> u64 {
     let inheritable = security_attributes_inheritable(attrs.cast_const());
-    create_semaphore_common(initial_count, max_count, inheritable, "CreateSemaphoreW")
+    let name_buf = (!name.is_null()).then(|| read_wide_c_str(name)).flatten();
+    let name_str = name_buf
+        .as_ref()
+        .and_then(|b| core::str::from_utf8(b).ok());
+    create_semaphore_common(
+        initial_count,
+        max_count,
+        inheritable,
+        name_str,
+        "CreateSemaphoreW",
+    )
+}
+
+pub(crate) extern "win64" fn win64_open_semaphore_w(
+    _desired_access: u32,
+    inherit_handle: i32,
+    name: *const u16,
+) -> u64 {
+    let Some(name_buf) = (!name.is_null()).then(|| read_wide_c_str(name)).flatten() else {
+        set_current_last_error(Win32Error::ERROR_INVALID_PARAMETER.0);
+        trace_named_call("kernel32.dll", "OpenSemaphoreW", 0);
+        return 0;
+    };
+    let name_str = core::str::from_utf8(&name_buf).unwrap_or("");
+    let Some(sync_id) = (!name_str.is_empty())
+        .then(|| crate::ipc::shared_sync::open_shared_semaphore(name_str))
+        .flatten()
+    else {
+        set_current_last_error(2); // ERROR_FILE_NOT_FOUND
+        trace_named_call("kernel32.dll", "OpenSemaphoreW", 0);
+        return 0;
+    };
+    let handle = with_runtime(|state| {
+        state
+            .handles
+            .insert_with_inherit(HandleEntry::SharedSemaphore(sync_id), inherit_handle != 0)
+            .map(|h| h.0)
+    })
+    .flatten();
+    let raw = match handle {
+        Some(h) => {
+            set_current_last_error(0);
+            h
+        }
+        None => {
+            crate::ipc::shared_sync::close_shared_sync(sync_id);
+            set_current_last_error(Win32Error::ERROR_NOT_ENOUGH_MEMORY.0);
+            0
+        }
+    };
+    trace_named_call("kernel32.dll", "OpenSemaphoreW", raw);
+    raw
 }
 
 pub(crate) extern "win64" fn win64_release_semaphore(
@@ -455,16 +761,21 @@ pub(crate) extern "win64" fn win64_release_semaphore(
         trace_named_call("kernel32.dll", "ReleaseSemaphore", 0);
         return 0;
     };
-    let Some(object_id) = with_runtime(|state| match state.handles.get(Handle(handle)) {
-        Some(HandleEntry::NtSyncSemaphore(id)) => Some(id),
-        _ => None,
-    })
-    .flatten() else {
-        set_current_last_error(Win32Error::ERROR_INVALID_HANDLE.0);
-        trace_named_call("kernel32.dll", "ReleaseSemaphore", 0);
-        return 0;
+    let kind = with_runtime(|state| state.handles.get(Handle(handle))).flatten();
+    let res = match kind {
+        Some(HandleEntry::NtSyncSemaphore(object_id)) => {
+            LinuxNtSyncDevice::release_semaphore_raw(object_id, rel_u32)
+        }
+        Some(HandleEntry::SharedSemaphore(id)) => {
+            crate::ipc::shared_sync::release_shared_semaphore(id, rel_u32)
+        }
+        _ => {
+            set_current_last_error(Win32Error::ERROR_INVALID_HANDLE.0);
+            trace_named_call("kernel32.dll", "ReleaseSemaphore", 0);
+            return 0;
+        }
     };
-    let ok = match LinuxNtSyncDevice::release_semaphore_raw(object_id, rel_u32) {
+    let ok = match res {
         Ok(prev) => {
             if !previous_count_out.is_null() {
                 // SAFETY: Pemanggil Win64 menjamin `previous_count_out` writable bila non-null.
@@ -548,100 +859,4 @@ pub(super) extern "win64" fn win64_wait_for_multiple_objects(
 
 // --- Wave 1B Handlers: Primitif Futex (`CriticalSection`, `SRWLock`, `ConditionVariable`) ---
 
-pub(crate) extern "win64" fn win64_initialize_critical_section(cs: *mut CriticalSectionLayout) {
-    // SAFETY: Pemanggil Win64 menjamin `cs` valid 40 byte.
-    unsafe { CriticalSectionLayout::initialize(cs) };
-    trace_named_call("kernel32.dll", "InitializeCriticalSection", 0);
-}
-
-pub(super) extern "win64" fn win64_enter_critical_section(cs: *mut CriticalSectionLayout) {
-    // SAFETY: Pemanggil Win64 menjamin `cs` menunjuk `CRITICAL_SECTION` aktif.
-    unsafe { CriticalSectionLayout::enter(cs) };
-    trace_named_call("kernel32.dll", "EnterCriticalSection", 0);
-}
-
-pub(super) extern "win64" fn win64_leave_critical_section(cs: *mut CriticalSectionLayout) {
-    // SAFETY: Pemanggil Win64 menjamin `cs` menunjuk `CRITICAL_SECTION` aktif.
-    unsafe { CriticalSectionLayout::leave(cs) };
-    trace_named_call("kernel32.dll", "LeaveCriticalSection", 0);
-}
-
-pub(super) extern "win64" fn win64_delete_critical_section(cs: *mut CriticalSectionLayout) {
-    // SAFETY: Pemanggil Win64 menjamin tidak ada thread lain mengakses `cs`.
-    unsafe { CriticalSectionLayout::delete(cs) };
-    trace_named_call("kernel32.dll", "DeleteCriticalSection", 0);
-}
-
-pub(super) extern "win64" fn win64_initialize_srw_lock(srw: *mut SrwLockLayout) {
-    // SAFETY: Pemanggil Win64 menjamin `srw` valid 8 byte.
-    unsafe { SrwLockLayout::initialize(srw) };
-    trace_named_call("kernel32.dll", "InitializeSRWLock", 0);
-}
-
-pub(super) extern "win64" fn win64_acquire_srw_lock_exclusive(srw: *mut SrwLockLayout) {
-    // SAFETY: Pemanggil Win64 menjamin `srw` menunjuk `SRWLOCK` aktif.
-    unsafe { SrwLockLayout::acquire_exclusive(srw) };
-    trace_named_call("kernel32.dll", "AcquireSRWLockExclusive", 0);
-}
-
-pub(super) extern "win64" fn win64_release_srw_lock_exclusive(srw: *mut SrwLockLayout) {
-    // SAFETY: Pemanggil Win64 menjamin `srw` sedang dikunci eksklusif.
-    unsafe { SrwLockLayout::release_exclusive(srw) };
-    trace_named_call("kernel32.dll", "ReleaseSRWLockExclusive", 0);
-}
-
-pub(super) extern "win64" fn win64_acquire_srw_lock_shared(srw: *mut SrwLockLayout) {
-    // SAFETY: Pemanggil Win64 menjamin `srw` menunjuk `SRWLOCK` aktif.
-    unsafe { SrwLockLayout::acquire_shared(srw) };
-    trace_named_call("kernel32.dll", "AcquireSRWLockShared", 0);
-}
-
-pub(super) extern "win64" fn win64_release_srw_lock_shared(srw: *mut SrwLockLayout) {
-    // SAFETY: Pemanggil Win64 menjamin `srw` sedang dikunci shared.
-    unsafe { SrwLockLayout::release_shared(srw) };
-    trace_named_call("kernel32.dll", "ReleaseSRWLockShared", 0);
-}
-
-pub(super) extern "win64" fn win64_initialize_condition_variable(cv: *mut ConditionVariableLayout) {
-    // SAFETY: Pemanggil Win64 menjamin `cv` valid 8 byte.
-    unsafe { ConditionVariableLayout::initialize(cv) };
-    trace_named_call("kernel32.dll", "InitializeConditionVariable", 0);
-}
-
-pub(super) extern "win64" fn win64_sleep_condition_variable_srw(
-    cv: *mut ConditionVariableLayout,
-    srw: *mut SrwLockLayout,
-    timeout_ms: u32,
-    flags: u32,
-) -> i32 {
-    let mode = if (flags & CONDITION_VARIABLE_LOCKMODE_SHARED) != 0 {
-        LockMode::Shared
-    } else {
-        LockMode::Exclusive
-    };
-    // SAFETY: Pemanggil Win64 menjamin `cv` dan `srw` aktif serta `srw` sedang dipegang sesuai `mode`.
-    let woken = unsafe { ConditionVariableLayout::sleep_srw(cv, srw, timeout_ms, mode) };
-    if !woken {
-        set_current_last_error(ERROR_TIMEOUT);
-    }
-    let ok = i32::from(woken);
-    trace_named_call(
-        "kernel32.dll",
-        "SleepConditionVariableSRW",
-        u64::try_from(ok).unwrap_or(0),
-    );
-    ok
-}
-
-pub(super) extern "win64" fn win64_wake_condition_variable(cv: *mut ConditionVariableLayout) {
-    // SAFETY: Pemanggil Win64 menjamin `cv` menunjuk `CONDITION_VARIABLE` aktif.
-    unsafe { ConditionVariableLayout::wake_one(cv) };
-    trace_named_call("kernel32.dll", "WakeConditionVariable", 0);
-}
-
-pub(super) extern "win64" fn win64_wake_all_condition_variable(cv: *mut ConditionVariableLayout) {
-    // SAFETY: Pemanggil Win64 menjamin `cv` menunjuk `CONDITION_VARIABLE` aktif.
-    unsafe { ConditionVariableLayout::wake_all(cv) };
-    trace_named_call("kernel32.dll", "WakeAllConditionVariable", 0);
-}
-
+pub(crate) use super::sync_locks::*;

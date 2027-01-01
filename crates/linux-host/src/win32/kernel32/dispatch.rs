@@ -24,6 +24,7 @@ pub fn resolve_kernel32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddres
         return Some(handler_address(id));
     }
     super::resolve_kernel32_ext_symbol(name)
+        .or_else(|| super::compat_ext::resolve_kernel32_compat_ext_symbol(name))
 }
 
 /// handler_address - Mengembalikan `VirtualAddress` handler `extern "win64"` untuk `id`.

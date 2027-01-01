@@ -121,6 +121,8 @@ pub const MAP_SHARED: i32 = 0x01;
 pub const MAP_PRIVATE: i32 = 0x02;
 /// Flag `mmap`: pemetaan anonim tidak berdasar berkas (`MAP_ANONYMOUS`).
 pub const MAP_ANONYMOUS: i32 = 0x20;
+/// Flag `mmap`: tempatkan tepat di alamat `hint` menggantikan reservasi internal (`MAP_FIXED`).
+pub const MAP_FIXED: i32 = 0x10;
 /// Flag `mmap`: tempatkan tepat di hint tanpa menimpa pemetaan lama (`MAP_FIXED_NOREPLACE`).
 pub const MAP_FIXED_NOREPLACE: i32 = 0x10_0000;
 
@@ -368,6 +370,7 @@ const _: () = assert!(core::mem::offset_of!(StatLayout, st_mtime_sec) == 88);
 const CLOCK_REALTIME: i32 = 0;
 const CLOCK_MONOTONIC: i32 = 1;
 const FUTEX_WAIT: i32 = 0;
+const FUTEX_WAKE: i32 = 1;
 const FUTEX_WAIT_PRIVATE: i32 = 128;
 const FUTEX_WAKE_PRIVATE: i32 = 129;
 
@@ -437,7 +440,7 @@ const _: () = assert!(core::mem::offset_of!(LinuxStat, st_size) == 48);
 
 /// LinuxTimespec - Layout ABI `struct timespec` Linux x86-64 (16 byte).
 #[repr(C)]
-pub(super) struct LinuxTimespec {
+pub struct LinuxTimespec {
     tv_sec: i64,
     tv_nsec: i64,
 }

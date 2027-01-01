@@ -591,13 +591,20 @@ define_traced_stub!(c32_stub_subj, "crypt32.dll", "CertGetSubjectCertificateFrom
 define_traced_stub!(c32_stub_name_str, "crypt32.dll", "CertNameToStrW", StubReturnKind::Zero);
 define_traced_stub!(c32_stub_decode, "crypt32.dll", "CryptDecodeObject", StubReturnKind::Zero);
 define_traced_stub!(c32_stub_unprot, "crypt32.dll", "CryptUnprotectMemory", StubReturnKind::Zero);
+define_traced_stub!(c32_stub_msg_open_dec, "crypt32.dll", "CryptMsgOpenToDecode", StubReturnKind::Zero);
+define_traced_stub!(c32_stub_msg_update, "crypt32.dll", "CryptMsgUpdate", StubReturnKind::Zero);
 
-/// resolve_crypt32_symbol - Resolver modul builtin `crypt32.dll` (24 simbol).
+extern "win64" fn crypt32_ret_zero() -> u64 {
+    0
+}
+
+/// resolve_crypt32_symbol - Resolver modul builtin `crypt32.dll`.
 pub fn resolve_crypt32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> {
     let SymbolLookup::Name(name) = lookup else {
         return None;
     };
     let addr = match name {
+        "CryptStringToBinaryA" | "PFXImportCertStore" => (crypt32_ret_zero as *const ()).addr(),
         "CertOpenSystemStoreW" => (crypt32_open_system_store_w as *const ()).addr(),
         "CertOpenSystemStoreA" => (crypt32_open_system_store_a as *const ()).addr(),
         "CertOpenStore" => (crypt32_open_store as *const ()).addr(),
@@ -622,6 +629,8 @@ pub fn resolve_crypt32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress
         "CryptMsgGetParam" => (crypt32_msg_get_param as *const ()).addr(),
         "CryptQueryObject" => (crypt32_query_object as *const ()).addr(),
         "CryptUnprotectMemory" => (c32_stub_unprot as *const ()).addr(),
+        "CryptMsgOpenToDecode" => (c32_stub_msg_open_dec as *const ()).addr(),
+        "CryptMsgUpdate" => (c32_stub_msg_update as *const ()).addr(),
         _ => {
             return crate::win32::kernel32::ext_a::resolve_crypt32_compat_symbol(name)
                 .or_else(|| resolve_crypt32_ext_symbol(name));
@@ -641,6 +650,9 @@ define_traced_stub!(crypt32_ext_106, "crypt32.dll", "CertVerifyTimeValidity", St
 define_traced_stub!(crypt32_ext_107, "crypt32.dll", "CryptAcquireCertificatePrivateKey", StubReturnKind::Zero);
 define_traced_stub!(crypt32_ext_108, "crypt32.dll", "CryptProtectData", StubReturnKind::Zero);
 define_traced_stub!(crypt32_ext_109, "crypt32.dll", "CryptUnprotectData", StubReturnKind::Zero);
+extern "win64" fn crypt32_protect_memory(_data: *mut u8, _len: u32, _flags: u32) -> i32 {
+    1
+}
 
 /// resolve_crypt32_ext_symbol - Resolver perluasan `crypt32.dll` tambahan.
 ///
@@ -659,6 +671,7 @@ pub fn resolve_crypt32_ext_symbol(name: &str) -> Option<VirtualAddress> {
         "CertVerifyTimeValidity" => (crypt32_ext_106 as *const ()).addr(),
         "CryptAcquireCertificatePrivateKey" => (crypt32_ext_107 as *const ()).addr(),
         "CryptProtectData" => (crypt32_ext_108 as *const ()).addr(),
+        "CryptProtectMemory" => (crypt32_protect_memory as *const ()).addr(),
         "CryptUnprotectData" => (crypt32_ext_109 as *const ()).addr(),
         _ => return None,
     };

@@ -148,6 +148,20 @@ pub fn sys_futex_wake(addr: *const AtomicU32, count: i32) -> Result<usize, Errno
     decode_result(raw)
 }
 
+/// sys_futex_wake_shared - Membangunkan hingga `count` thread lintas-proses pada alamat `MAP_SHARED`.
+pub fn sys_futex_wake_shared(addr: *const AtomicU32, count: i32) -> Result<usize, Errno> {
+    // SAFETY: `addr` valid & ter-align 4 byte pada halaman `MAP_SHARED`.
+    let raw = unsafe {
+        syscall3(
+            SYS_FUTEX,
+            addr.addr(),
+            usize::from_ne_bytes(i64::from(FUTEX_WAKE).to_ne_bytes()),
+            usize::from_ne_bytes(i64::from(count).to_ne_bytes()),
+        )
+    };
+    decode_result(raw)
+}
+
 /// sys_sched_yield - Menyerahkan sisa kuantum CPU thread aktif ke scheduler Linux.
 ///
 /// # Returns

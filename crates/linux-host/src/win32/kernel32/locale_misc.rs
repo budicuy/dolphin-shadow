@@ -127,9 +127,9 @@ pub(crate) fn with_resolved_guest_path<R>(win_path: &str, f: impl FnOnce(&[u8]) 
 pub(crate) extern "win64" fn win64_device_io_control(
     device: u64,
     io_control_code: u32,
-    _in_buffer: *const u8,
+    in_buffer: *const u8,
     in_size: u32,
-    _out_buffer: *mut u8,
+    out_buffer: *mut u8,
     out_size: u32,
     bytes_returned: *mut u32,
     _overlapped: *mut u8,
@@ -142,8 +142,11 @@ pub(crate) extern "win64" fn win64_device_io_control(
     {
         return crate::win32::advapi32::scm::handle_virtual_device_ioctl(
             dev_id,
+            device,
             io_control_code,
+            in_buffer,
             in_size,
+            out_buffer,
             out_size,
             bytes_returned,
         );
@@ -273,7 +276,7 @@ pub(crate) extern "win64" fn win64_get_system_time_as_file_time(out: *mut FileTi
             high_date_time: high,
         });
     }
-    trace_named_call("kernel32.dll", "GetSystemTimeAsFileTime", 0);
+    crate::runtime::state::trace_hot_call("kernel32.dll", "GetSystemTimeAsFileTime", 0);
 }
 
 pub(crate) extern "win64" fn win64_get_temp_path_w(buffer_len: u32, buffer: *mut u16) -> u32 {
@@ -388,14 +391,14 @@ pub(super) extern "win64" fn win64_sleep_condition_variable_cs(
 
 pub(super) extern "win64" fn win64_switch_to_thread() -> i32 {
     let ok = i32::from(sys_sched_yield().is_ok());
-    trace_named_call("kernel32.dll", "SwitchToThread", u64::try_from(ok).unwrap_or(0));
+    crate::runtime::state::trace_hot_call("kernel32.dll", "SwitchToThread", u64::try_from(ok).unwrap_or(0));
     ok
 }
 
 pub(super) extern "win64" fn win64_try_enter_critical_section(cs: *mut CriticalSectionLayout) -> i32 {
     // SAFETY: Pemanggil Win64 menjamin `cs` valid 40 byte.
     let ok = i32::from(unsafe { CriticalSectionLayout::try_enter(cs) });
-    trace_named_call(
+    crate::runtime::state::trace_hot_call(
         "kernel32.dll",
         "TryEnterCriticalSection",
         u64::try_from(ok).unwrap_or(0),
@@ -443,6 +446,10 @@ pub(super) extern "win64" fn win64_wide_char_to_multi_byte(
     }
     let cap = usize::try_from(mb_len).unwrap_or(0);
     if utf8.len() > cap {
+        if cap > 0 {
+            // SAFETY: `mb_ptr` writable sepanjang `cap` byte, dan `cap < utf8.len()`.
+            unsafe { core::ptr::copy_nonoverlapping(utf8.as_ptr(), mb_ptr, cap) };
+        }
         set_current_last_error(122); // ERROR_INSUFFICIENT_BUFFER
         return 0;
     }

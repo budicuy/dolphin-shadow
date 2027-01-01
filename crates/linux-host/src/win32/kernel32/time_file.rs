@@ -62,9 +62,11 @@ pub(super) fn refresh_kuser_shared_data_with_mono(mono_ns: u64, force: bool) {
     let s_lo = u32::try_from(sys_100ns & 0xFFFF_FFFF).unwrap_or(0);
     let s_hi = u32::try_from((sys_100ns >> 32) & 0xFFFF_FFFF).unwrap_or(0);
     let tick_ms = mono_100ns / 10_000;
+    let t_lo = u32::try_from(tick_ms & 0xFFFF_FFFF).unwrap_or(0);
+    let t_hi = u32::try_from((tick_ms >> 32) & 0xFFFF_FFFF).unwrap_or(0);
     let base = core::ptr::with_exposed_provenance_mut::<u8>(0x7FFE_0000);
     // SAFETY: `KUSER_MAPPED` menjamin halaman `0x7FFE_0000` dipetakan RW 4096 byte dan seluruh offset
-    // `0x008/0x00C/0x010/0x014/0x018/0x01C` ter-align 4 byte, serta `0x320` ter-align 8 byte.
+    // `0x000/0x008/0x00C/0x010/0x014/0x018/0x01C/0x320/0x324/0x328` ter-align 4 byte.
     unsafe {
         core::sync::atomic::AtomicU32::from_ptr(base.add(0x010).cast::<u32>())
             .store(m_hi, Ordering::Release);
@@ -78,8 +80,14 @@ pub(super) fn refresh_kuser_shared_data_with_mono(mono_ns: u64, force: bool) {
             .store(s_lo, Ordering::Release);
         core::sync::atomic::AtomicU32::from_ptr(base.add(0x018).cast::<u32>())
             .store(s_hi, Ordering::Release);
-        core::sync::atomic::AtomicU64::from_ptr(base.add(0x320).cast::<u64>())
-            .store(tick_ms, Ordering::Release);
+        core::sync::atomic::AtomicU32::from_ptr(base.add(0x328).cast::<u32>())
+            .store(t_hi, Ordering::Release);
+        core::sync::atomic::AtomicU32::from_ptr(base.add(0x320).cast::<u32>())
+            .store(t_lo, Ordering::Release);
+        core::sync::atomic::AtomicU32::from_ptr(base.add(0x324).cast::<u32>())
+            .store(t_hi, Ordering::Release);
+        core::sync::atomic::AtomicU32::from_ptr(base.add(0x000).cast::<u32>())
+            .store(t_lo, Ordering::Release);
     }
 }
 
@@ -99,10 +107,12 @@ pub(super) extern "win64" fn win64_query_performance_counter(out: *mut i64) -> i
         return 0;
     };
     refresh_kuser_shared_data_with_mono(ns, false);
-    let val = i64::try_from(ns).unwrap_or(i64::MAX);
+    // Selaras Wine/Windows: frekuensi QPC 10 MHz (satuan 100ns).
+    let ticks = ns / 100;
+    let val = i64::try_from(ticks).unwrap_or(i64::MAX);
     // SAFETY: `out` sudah dicek non-null dan writable sepanjang 8 byte.
     unsafe { out.write(val) };
-    trace_named_call("kernel32.dll", "QueryPerformanceCounter", ns);
+    crate::runtime::state::trace_hot_call("kernel32.dll", "QueryPerformanceCounter", ticks);
     1
 }
 
@@ -111,26 +121,26 @@ pub(super) extern "win64" fn win64_query_performance_frequency(out: *mut i64) ->
         return 0;
     }
     // SAFETY: `out` sudah dicek non-null dan writable sepanjang 8 byte.
-    unsafe { out.write(1_000_000_000) };
-    trace_named_call("kernel32.dll", "QueryPerformanceFrequency", 1_000_000_000);
+    unsafe { out.write(10_000_000) };
+    crate::runtime::state::trace_hot_call("kernel32.dll", "QueryPerformanceFrequency", 10_000_000);
     1
 }
 
 pub(crate) extern "win64" fn win64_sleep(milliseconds: u32) {
     let ns = u64::from(milliseconds).saturating_mul(1_000_000);
     let _ = sys_nanosleep(ns);
-    trace_named_call("kernel32.dll", "Sleep", u64::from(milliseconds));
+    crate::runtime::state::trace_hot_call("kernel32.dll", "Sleep", u64::from(milliseconds));
 }
 
 pub(super) extern "win64" fn win64_get_tick_count_64() -> u64 {
     let mono_ns = sys_clock_gettime_monotonic_ns().unwrap_or(0);
     refresh_kuser_shared_data_with_mono(mono_ns, false);
     let ms = mono_ns / 1_000_000;
-    trace_named_call("kernel32.dll", "GetTickCount64", ms);
+    crate::runtime::state::trace_hot_call("kernel32.dll", "GetTickCount64", ms);
     ms
 }
 
-pub(super) extern "win64" fn win64_get_environment_variable_w(
+pub(crate) extern "win64" fn win64_get_environment_variable_w(
     name: *const u16,
     buffer: *mut u16,
     size: u32,
@@ -193,8 +203,11 @@ pub(super) extern "win64" fn win64_multi_byte_to_wide_char(
         // SAFETY: Pemanggil menjamin `input` valid sepanjang `len` byte.
         unsafe { core::slice::from_raw_parts(input, len) }
     };
-    let text = core::str::from_utf8(slice).unwrap_or("");
-    let wide = utf8_to_utf16le(text);
+    let wide: smallvec::SmallVec<[u16; 128]> = if let Ok(text) = core::str::from_utf8(slice) {
+        utf8_to_utf16le(text)
+    } else {
+        slice.iter().map(|&b| u16::from(b)).collect()
+    };
     let needed = i32::try_from(wide.len()).unwrap_or(0);
     if output_cap == 0 || output.is_null() {
         trace_named_call(
@@ -208,6 +221,12 @@ pub(super) extern "win64" fn win64_multi_byte_to_wide_char(
         return 0;
     };
     if wide.len() > cap {
+        // Sesuai kontrak Windows/Wine (dimanfaatkan MFC `CStringW(const char*)`):
+        // tetap salin `cap` unit pertama sebelum mengembalikan `0` + `ERROR_INSUFFICIENT_BUFFER`.
+        if cap > 0 {
+            // SAFETY: `output` writable sepanjang `cap` elemen `u16`, dan `cap < wide.len()`.
+            unsafe { core::ptr::copy_nonoverlapping(wide.as_ptr(), output, cap) };
+        }
         set_current_last_error(Win32Error::ERROR_INSUFFICIENT_BUFFER.0);
         return 0;
     }
@@ -253,10 +272,19 @@ pub(super) fn create_file_common(
         return pipe_handle;
     }
     if let Some(dev_name) = windows_runtime::sync::device_namespace::parse_device_path(path) {
+        let shared = crate::ipc::shared_sync::is_shared_device_published(dev_name);
         let dev_res = with_runtime(|state| {
             let dev_id = state
                 .device_namespace
                 .open(dev_name)
+                .or_else(|| {
+                    if shared {
+                        let _ = state.device_namespace.register(dev_name, Some(dev_name));
+                        state.device_namespace.open(dev_name)
+                    } else {
+                        None
+                    }
+                })
                 .ok_or(ERROR_FILE_NOT_FOUND)?;
             state
                 .handles
@@ -268,6 +296,17 @@ pub(super) fn create_file_common(
         });
         let raw = match dev_res {
             Some(Ok(h)) => {
+                super::sync::track_open_virtual_device(h.0, dev_name);
+                let file_key = (u64::from(crate::platform::syscall::sys_getpid()) << 32)
+                    | (h.0 & 0xFFFF_FFFF);
+                let _ = crate::ipc::driver_ipc::send_driver_irp(
+                    dev_name,
+                    crate::ipc::driver_ipc::IRP_MJ_CREATE,
+                    0,
+                    file_key,
+                    &[],
+                    &mut [],
+                );
                 set_current_last_error(Win32Error::ERROR_SUCCESS.0);
                 h.0
             }
@@ -277,6 +316,17 @@ pub(super) fn create_file_common(
             }
             None => Handle::INVALID_HANDLE_VALUE.0,
         };
+        if super::is_loader_trace_enabled() {
+            let mut msg = smallvec::SmallVec::<[u8; 96]>::new();
+            let _ = core::fmt::Write::write_fmt(
+                &mut super::StackFmtBuf(&mut msg),
+                format_args!("[DEV pid={}] open(\"{dev_name}\") -> 0x{raw:x}\n", crate::platform::syscall::sys_getpid()),
+            );
+            let _ = crate::platform::syscall::sys_write(
+                crate::platform::syscall::FileDescriptor::STANDARD_ERROR,
+                msg.as_slice(),
+            );
+        }
         trace_named_call("kernel32.dll", api_name, raw);
         return raw;
     }
@@ -330,14 +380,26 @@ pub(super) extern "win64" fn win64_create_file_a(
     let Some(path) = read_ansi_c_str(file_name) else {
         return Handle::INVALID_HANDLE_VALUE.0;
     };
-    create_file_common(
+    let h = create_file_common(
         path,
         desired_access,
         security_attrs,
         creation_disposition,
         flags,
         "CreateFileA",
-    )
+    );
+    if path.to_ascii_lowercase().contains("ntdll")
+        || path.to_ascii_lowercase().contains("ace-base")
+        || path.to_ascii_lowercase().contains("kernel32")
+    {
+        let mut msg = StackWriter::new();
+        let _ = core::fmt::Write::write_fmt(
+            &mut msg,
+            format_args!("[CF-A] CreateFileA(\"{path}\", acc=0x{desired_access:x}) -> 0x{h:x}\n"),
+        );
+        let _ = crate::platform::syscall::sys_write(FileDescriptor::STANDARD_ERROR, msg.as_bytes());
+    }
+    h
 }
 
 pub(crate) extern "win64" fn win64_create_file_w(
@@ -527,7 +589,7 @@ pub(super) extern "win64" fn win64_get_file_size_ex(handle: u64, out_size: *mut 
     ok
 }
 
-pub(super) extern "win64" fn win64_create_directory_w(path_ptr: *const u16, _attrs: *mut u8) -> i32 {
+pub(crate) extern "win64" fn win64_create_directory_w(path_ptr: *const u16, _attrs: *mut u8) -> i32 {
     let Some(bytes) = read_wide_c_str(path_ptr) else {
         return 0;
     };

@@ -376,7 +376,32 @@ pub(crate) fn reg_create_key_inner(parent: u64, subkey: &[u8]) -> u64 {
     handle
 }
 
+pub(crate) const HKEY_VIRTUAL_VC_RUNTIMES_X64: u64 = 0x8FFE_0001;
+
+fn virtual_vc_runtime_value(name: &[u8]) -> Option<(u32, [u8; 4])> {
+    const REG_DWORD: u32 = 4;
+    if name.eq_ignore_ascii_case(b"Installed") {
+        Some((REG_DWORD, 1u32.to_le_bytes()))
+    } else if name.eq_ignore_ascii_case(b"Major") {
+        Some((REG_DWORD, 14u32.to_le_bytes()))
+    } else if name.eq_ignore_ascii_case(b"Minor") {
+        Some((REG_DWORD, 40u32.to_le_bytes()))
+    } else if name.eq_ignore_ascii_case(b"Bld") {
+        Some((REG_DWORD, 33810u32.to_le_bytes()))
+    } else {
+        None
+    }
+}
+
 pub(crate) fn reg_open_key_inner(parent: u64, subkey: &[u8]) -> Option<u64> {
+    if (parent == 0x8000_0002 || parent == 0xFFFF_FFFF_8000_0002)
+        && (subkey.eq_ignore_ascii_case(b"software\\microsoft\\visualstudio\\14.0\\vc\\runtimes\\x64")
+            || subkey.eq_ignore_ascii_case(
+                b"software\\wow6432node\\microsoft\\visualstudio\\14.0\\vc\\runtimes\\x64",
+            ))
+    {
+        return Some(HKEY_VIRTUAL_VC_RUNTIMES_X64);
+    }
     let path = reg_key_path(parent, subkey);
     let store = REG_STORE.lock();
     store
@@ -538,6 +563,30 @@ pub(crate) extern "win64" fn advapi32_reg_get_value_w(
         hkey
     };
     let name = read_wide_bytes(val_name).unwrap_or_default();
+    if target_handle == HKEY_VIRTUAL_VC_RUNTIMES_X64 {
+        let Some((vtype, bytes)) = virtual_vc_runtime_value(&name) else {
+            return ERROR_FILE_NOT_FOUND;
+        };
+        if !type_out.is_null() {
+            // SAFETY: writable 4 byte.
+            unsafe { type_out.write(vtype) };
+        }
+        if !cb_data.is_null() {
+            // SAFETY: `cb_data` non-null readable/writable 4 byte.
+            let cap = unsafe { cb_data.read() };
+            // SAFETY: `cb_data` non-null writable 4 byte.
+            unsafe { cb_data.write(4) };
+            if !data_out.is_null() {
+                if cap >= 4 {
+                    // SAFETY: `cap >= 4`.
+                    unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), data_out, 4) };
+                } else {
+                    return ERROR_MORE_DATA;
+                }
+            }
+        }
+        return ERROR_SUCCESS;
+    }
     let store = REG_STORE.lock();
     let Some(node) = store.iter().find(|n| n.handle == target_handle) else {
         return ERROR_FILE_NOT_FOUND;

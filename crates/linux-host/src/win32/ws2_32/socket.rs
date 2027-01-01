@@ -142,7 +142,6 @@ pub(super) extern "win64" fn ws2_closesocket(sock: u64) -> i32 {
     let cancelled = drain_pending_socket_io_for_fd(fd_i32);
     let removed_meta = take_socket_meta(fd_i32);
     EVENT_SELECT_TABLE.lock().retain(|b| b.fd != fd_i32);
-    crate::win32::kernel32::clear_iocp_assoc(sock);
     if let Some(meta) = &removed_meta {
         meta.cancel.closed.store(true, Ordering::Release);
         if meta.cancel.cancel_fd.as_raw() >= 0 {
@@ -155,6 +154,7 @@ pub(super) extern "win64" fn ws2_closesocket(sock: u64) -> i32 {
     for item in &cancelled {
         complete_socket_overlapped_error(item.sock, item.ov_addr, item.event_obj, WSA_OPERATION_ABORTED);
     }
+    crate::win32::kernel32::clear_iocp_assoc(sock);
     wake_all_socket_reactors();
     let res = match close_res {
         Ok(()) => 0,

@@ -49,17 +49,83 @@ const _: () = assert!(core::mem::size_of::<ProcessMemoryCountersLayout>() == 72)
 const _: () = assert!(core::mem::offset_of!(ProcessMemoryCountersLayout, working_set_size) == 16);
 const _: () = assert!(core::mem::offset_of!(ProcessMemoryCountersLayout, pagefile_usage) == 56);
 
-define_traced_stub!(avrt_set_mm, "avrt.dll", "AvSetMmThreadCharacteristicsA", StubReturnKind::One);
-define_traced_stub!(avrt_revert_mm, "avrt.dll", "AvRevertMmThreadCharacteristics", StubReturnKind::One);
+const ERROR_INVALID_TASK_NAME: u32 = 1550;
+const AVRT_FAKE_HANDLE: u64 = 0x1234_5678;
 
-/// resolve_avrt_symbol - Resolver modul builtin `avrt.dll` (2 simbol).
+extern "win64" fn avrt_set_mm_a(name: *const u8, index: *mut u32) -> u64 {
+    if name.is_null() {
+        crate::win32::kernel32::set_last_error_code(ERROR_INVALID_TASK_NAME);
+        return 0;
+    }
+    if index.is_null() {
+        crate::win32::kernel32::set_last_error_code(6);
+        return 0;
+    }
+    trace_named_call("avrt.dll", "AvSetMmThreadCharacteristicsA", AVRT_FAKE_HANDLE);
+    AVRT_FAKE_HANDLE
+}
+
+extern "win64" fn avrt_set_mm_w(name: *const u16, index: *mut u32) -> u64 {
+    if name.is_null() {
+        crate::win32::kernel32::set_last_error_code(ERROR_INVALID_TASK_NAME);
+        return 0;
+    }
+    if index.is_null() {
+        crate::win32::kernel32::set_last_error_code(6);
+        return 0;
+    }
+    trace_named_call("avrt.dll", "AvSetMmThreadCharacteristicsW", AVRT_FAKE_HANDLE);
+    AVRT_FAKE_HANDLE
+}
+
+extern "win64" fn avrt_set_mm_max_a(task1: *const u8, _task2: *const u8, index: *mut u32) -> u64 {
+    avrt_set_mm_a(task1, index)
+}
+
+extern "win64" fn avrt_set_mm_max_w(task1: *const u16, _task2: *const u16, index: *mut u32) -> u64 {
+    avrt_set_mm_w(task1, index)
+}
+
+extern "win64" fn avrt_revert_mm(_handle: u64) -> i32 {
+    trace_named_call("avrt.dll", "AvRevertMmThreadCharacteristics", 1);
+    1
+}
+
+extern "win64" fn avrt_set_mm_priority(_handle: u64, _prio: i32) -> i32 {
+    trace_named_call("avrt.dll", "AvSetMmThreadPriority", 1);
+    1
+}
+
+extern "win64" fn avrt_query_system_responsiveness(_handle: u64, _value: *mut u32) -> i32 {
+    trace_named_call("avrt.dll", "AvQuerySystemResponsiveness", 0);
+    0
+}
+
+extern "win64" fn avrt_thread_ordering_stub() -> i32 {
+    crate::win32::kernel32::set_last_error_code(ERROR_CALL_NOT_IMPLEMENTED);
+    0
+}
+
+/// resolve_avrt_symbol - Resolver modul builtin `avrt.dll` (14 simbol lengkap sesuai Wine `avrt.spec`).
 pub fn resolve_avrt_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> {
     let SymbolLookup::Name(name) = lookup else {
         return None;
     };
     let addr = match name {
-        "AvSetMmThreadCharacteristicsA" => (avrt_set_mm as *const ()).addr(),
+        "AvSetMmThreadCharacteristicsA" => (avrt_set_mm_a as *const ()).addr(),
+        "AvSetMmThreadCharacteristicsW" => (avrt_set_mm_w as *const ()).addr(),
+        "AvSetMmMaxThreadCharacteristicsA" => (avrt_set_mm_max_a as *const ()).addr(),
+        "AvSetMmMaxThreadCharacteristicsW" => (avrt_set_mm_max_w as *const ()).addr(),
         "AvRevertMmThreadCharacteristics" => (avrt_revert_mm as *const ()).addr(),
+        "AvSetMmThreadPriority" => (avrt_set_mm_priority as *const ()).addr(),
+        "AvQuerySystemResponsiveness" => (avrt_query_system_responsiveness as *const ()).addr(),
+        "AvRtCreateThreadOrderingGroup"
+        | "AvRtCreateThreadOrderingGroupExA"
+        | "AvRtCreateThreadOrderingGroupExW"
+        | "AvRtDeleteThreadOrderingGroup"
+        | "AvRtJoinThreadOrderingGroup"
+        | "AvRtLeaveThreadOrderingGroup"
+        | "AvRtWaitOnThreadOrderingGroup" => (avrt_thread_ordering_stub as *const ()).addr(),
         _ => return None,
     };
     Some(VirtualAddress::new(u64::try_from(addr).ok()?))
@@ -169,6 +235,20 @@ pub fn resolve_psapi_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> 
         "GetModuleInformation" => {
             (crate::win32::kernel32::k32_get_module_information as *const ()).addr()
         }
+        "GetMappedFileNameW" | "InitializeProcessForWsWatch" => (sys_stub_zero as *const ()).addr(),
+        "EnumDeviceDrivers" => {
+            (crate::win32::kernel32::k32_enum_device_drivers as *const ()).addr()
+        }
+        "GetDeviceDriverBaseNameW" => {
+            (crate::win32::kernel32::k32_get_device_driver_base_name_w as *const ()).addr()
+        }
+        "GetDeviceDriverBaseNameA" => (sys_stub_zero as *const ()).addr(),
+        "GetModuleBaseNameA" => {
+            (crate::win32::kernel32::compat_ext::k32_get_module_base_name_a as *const ()).addr()
+        }
+        "GetModuleBaseNameW" => {
+            (crate::win32::kernel32::compat_ext::k32_get_module_base_name_w as *const ()).addr()
+        }
         _ => return None,
     };
     Some(VirtualAddress::new(u64::try_from(addr).ok()?))
@@ -191,12 +271,134 @@ extern "win64" fn rpcrt4_uuid_create(uuid_out: *mut [u8; 16]) -> i32 {
     0
 }
 
-/// resolve_rpcrt4_symbol - Resolver modul builtin `rpcrt4.dll` (1 simbol).
+fn format_uuid_ascii(bytes: &[u8; 16]) -> [u8; 37] {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let d1 = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    let d2 = u16::from_le_bytes([bytes[4], bytes[5]]);
+    let d3 = u16::from_le_bytes([bytes[6], bytes[7]]);
+    let mut out = [0u8; 37];
+    let mut p = 0usize;
+    for shift in (0..8).rev() {
+        out[p] = HEX[((d1 >> (shift * 4)) & 0xF) as usize];
+        p += 1;
+    }
+    out[p] = b'-'; p += 1;
+    for shift in (0..4).rev() {
+        out[p] = HEX[((d2 >> (shift * 4)) & 0xF) as usize];
+        p += 1;
+    }
+    out[p] = b'-'; p += 1;
+    for shift in (0..4).rev() {
+        out[p] = HEX[((d3 >> (shift * 4)) & 0xF) as usize];
+        p += 1;
+    }
+    out[p] = b'-'; p += 1;
+    for &b in &bytes[8..10] {
+        out[p] = HEX[(b >> 4) as usize];
+        out[p + 1] = HEX[(b & 0xF) as usize];
+        p += 2;
+    }
+    out[p] = b'-'; p += 1;
+    for &b in &bytes[10..16] {
+        out[p] = HEX[(b >> 4) as usize];
+        out[p + 1] = HEX[(b & 0xF) as usize];
+        p += 2;
+    }
+    out[36] = 0;
+    out
+}
+
+extern "win64" fn rpcrt4_uuid_to_string_a(uuid: *const [u8; 16], out_str: *mut *mut u8) -> i32 {
+    if out_str.is_null() {
+        return 87;
+    }
+    // SAFETY: Input pointer was null-checked and must be readable per Win32/CRT ABI contract.
+    let bytes = if uuid.is_null() { [0u8; 16] } else { unsafe { uuid.read_unaligned() } };
+    let text = format_uuid_ascii(&bytes);
+    let ptr = crate::win32::msvcrt::msvcrt_malloc(40);
+    if ptr.is_null() {
+        return 14;
+    }
+    // SAFETY: Caller guarantees pointer validity, alignment, and lifetime per Win32 ABI contract.
+    unsafe {
+        core::ptr::copy_nonoverlapping(text.as_ptr(), ptr, 37);
+        out_str.write_unaligned(ptr);
+    }
+    0
+}
+
+extern "win64" fn rpcrt4_uuid_to_string_w(uuid: *const [u8; 16], out_str: *mut *mut u16) -> i32 {
+    if out_str.is_null() {
+        return 87;
+    }
+    // SAFETY: Input pointer was null-checked and must be readable per Win32/CRT ABI contract.
+    let bytes = if uuid.is_null() { [0u8; 16] } else { unsafe { uuid.read_unaligned() } };
+    let text = format_uuid_ascii(&bytes);
+    let ptr = crate::win32::msvcrt::msvcrt_malloc(80).cast::<u16>();
+    if ptr.is_null() {
+        return 14;
+    }
+    for (i, &b) in text.iter().enumerate() {
+        // SAFETY: Output pointer was null-checked and must be writable per Win32/CRT ABI contract.
+        unsafe { ptr.add(i).write_unaligned(u16::from(b)) };
+    }
+    // SAFETY: Output pointer was null-checked and must be writable per Win32/CRT ABI contract.
+    unsafe { out_str.write_unaligned(ptr) };
+    0
+}
+
+extern "win64" fn rpcrt4_rpc_string_free_a(str_ptr: *mut *mut u8) -> i32 {
+    if !str_ptr.is_null() {
+        // SAFETY: Input pointer was null-checked and must be readable per Win32/CRT ABI contract.
+        let p = unsafe { str_ptr.read_unaligned() };
+        if !p.is_null() {
+            crate::win32::msvcrt::msvcrt_free(p);
+            // SAFETY: Output pointer was null-checked and must be writable per Win32/CRT ABI contract.
+            unsafe { str_ptr.write_unaligned(core::ptr::null_mut()) };
+        }
+    }
+    0
+}
+
+extern "win64" fn rpcrt4_rpc_string_free_w(str_ptr: *mut *mut u16) -> i32 {
+    if !str_ptr.is_null() {
+        // SAFETY: Input pointer was null-checked and must be readable per Win32/CRT ABI contract.
+        let p = unsafe { str_ptr.read_unaligned() };
+        if !p.is_null() {
+            crate::win32::msvcrt::msvcrt_free(p.cast());
+            // SAFETY: Output pointer was null-checked and must be writable per Win32/CRT ABI contract.
+            unsafe { str_ptr.write_unaligned(core::ptr::null_mut()) };
+        }
+    }
+    0
+}
+
+extern "win64" fn sys_stub_zero() -> u64 {
+    0
+}
+
+extern "win64" fn rpcrt4_uuid_from_string_a(_s: *const u8, uuid_out: *mut [u8; 16]) -> i32 {
+    if !uuid_out.is_null() {
+        // SAFETY: `uuid_out` non-null 16 byte.
+        unsafe { uuid_out.write_unaligned([0u8; 16]) };
+    }
+    0
+}
+
+/// resolve_rpcrt4_symbol - Resolver modul builtin `rpcrt4.dll`.
 pub fn resolve_rpcrt4_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> {
-    let SymbolLookup::Name("UuidCreate") = lookup else {
+    let SymbolLookup::Name(name) = lookup else {
         return None;
     };
-    let addr = (rpcrt4_uuid_create as *const ()).addr();
+    let addr = match name {
+        "UuidCreate" | "UuidCreateSequential" => (rpcrt4_uuid_create as *const ()).addr(),
+        "UuidToStringA" => (rpcrt4_uuid_to_string_a as *const ()).addr(),
+        "UuidToStringW" => (rpcrt4_uuid_to_string_w as *const ()).addr(),
+        "RpcStringFreeA" => (rpcrt4_rpc_string_free_a as *const ()).addr(),
+        "RpcStringFreeW" => (rpcrt4_rpc_string_free_w as *const ()).addr(),
+        "UuidFromStringA" => (rpcrt4_uuid_from_string_a as *const ()).addr(),
+        _ => return None,
+    };
     Some(VirtualAddress::new(u64::try_from(addr).ok()?))
 }
 
@@ -207,37 +409,169 @@ define_traced_stub!(
     StubReturnKind::Hresult(0x8000_4001)
 );
 
-/// resolve_propsys_symbol - Resolver modul builtin `propsys.dll` (1 simbol).
+fn propvar_read_i64(pv: *const u8) -> Option<i64> {
+    if pv.is_null() {
+        return None;
+    }
+    // SAFETY: `PROPVARIANT` Win64 berukuran 24 byte dengan `vt: u16` di offset 0 dan payload di offset 8.
+    let vt = unsafe { pv.cast::<u16>().read_unaligned() };
+    // SAFETY: Pointer offset stays within the validated guest buffer/instruction/string bounds.
+    let val = unsafe { pv.add(8).cast::<u64>().read_unaligned() };
+    match vt {
+        0 => Some(0), // VT_EMPTY
+        2 => Some(i64::from((val & 0xFFFF) as u16 as i16)), // VT_I2
+        3 | 22 => Some(i64::from((val & 0xFFFF_FFFF) as u32 as i32)), // VT_I4 | VT_INT
+        16 => Some(i64::from((val & 0xFF) as u8 as i8)), // VT_I1
+        17 => Some(i64::from((val & 0xFF) as u8)), // VT_UI1
+        18 => Some(i64::from((val & 0xFFFF) as u16)), // VT_UI2
+        19 | 23 => Some(i64::from((val & 0xFFFF_FFFF) as u32)), // VT_UI4 | VT_UINT
+        20 => Some(i64::from_ne_bytes(val.to_ne_bytes())), // VT_I8
+        21 => i64::try_from(val).ok(), // VT_UI8
+        _ => None,
+    }
+}
+
+extern "win64" fn propsys_propvar_to_int64(pv: *const u8, out: *mut i64) -> u32 {
+    if out.is_null() {
+        return 0x8000_4003; // E_POINTER
+    }
+    match propvar_read_i64(pv) {
+        Some(v) => {
+            // SAFETY: `out` non-null writable 8 byte.
+            unsafe { out.write_unaligned(v) };
+            0 // S_OK
+        }
+        None => {
+            // SAFETY: `out` non-null writable 8 byte.
+            unsafe { out.write_unaligned(0) };
+            0x8007_0057 // E_INVALIDARG
+        }
+    }
+}
+
+extern "win64" fn propsys_propvar_to_uint64(pv: *const u8, out: *mut u64) -> u32 {
+    if out.is_null() {
+        return 0x8000_4003;
+    }
+    if pv.is_null() {
+        // SAFETY: `out` non-null writable 8 byte.
+        unsafe { out.write_unaligned(0) };
+        return 0x8007_0057;
+    }
+    // SAFETY: `PROPVARIANT` Win64 valid 24 byte.
+    let vt = unsafe { pv.cast::<u16>().read_unaligned() };
+    if vt == 21 {
+        // SAFETY: Pointer offset stays within the validated guest buffer/instruction/string bounds.
+        let val = unsafe { pv.add(8).cast::<u64>().read_unaligned() };
+        // SAFETY: Output pointer was null-checked and must be writable per Win32/CRT ABI contract.
+        unsafe { out.write_unaligned(val) };
+        return 0;
+    }
+    match propvar_read_i64(pv).and_then(|v| u64::try_from(v).ok()) {
+        Some(v) => {
+            // SAFETY: `out` non-null writable 8 byte.
+            unsafe { out.write_unaligned(v) };
+            0
+        }
+        None => {
+            // SAFETY: `out` non-null writable 8 byte.
+            unsafe { out.write_unaligned(0) };
+            0x8007_0057
+        }
+    }
+}
+
+extern "win64" fn propsys_propvar_to_int32(pv: *const u8, out: *mut i32) -> u32 {
+    if out.is_null() {
+        return 0x8000_4003;
+    }
+    match propvar_read_i64(pv).and_then(|v| i32::try_from(v).ok()) {
+        Some(v) => {
+            // SAFETY: `out` non-null writable 4 byte.
+            unsafe { out.write_unaligned(v) };
+            0
+        }
+        None => {
+            // SAFETY: `out` non-null writable 4 byte.
+            unsafe { out.write_unaligned(0) };
+            0x8007_0057
+        }
+    }
+}
+
+extern "win64" fn propsys_propvar_to_uint32(pv: *const u8, out: *mut u32) -> u32 {
+    if out.is_null() {
+        return 0x8000_4003;
+    }
+    match propvar_read_i64(pv).and_then(|v| u32::try_from(v).ok()) {
+        Some(v) => {
+            // SAFETY: `out` non-null writable 4 byte.
+            unsafe { out.write_unaligned(v) };
+            0
+        }
+        None => {
+            // SAFETY: `out` non-null writable 4 byte.
+            unsafe { out.write_unaligned(0) };
+            0x8007_0057
+        }
+    }
+}
+
+/// resolve_propsys_symbol - Resolver modul builtin `propsys.dll`.
 pub fn resolve_propsys_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> {
     let SymbolLookup::Name(name) = lookup else {
         return None;
     };
-    if name == "PropVariantToStringAlloc" {
-        let addr = (propsys_propvar_to_str_alloc as *const ()).addr();
-        return Some(VirtualAddress::new(u64::try_from(addr).ok()?));
-    }
-    resolve_propsys_ext_symbol(name)
+    let addr = match name {
+        "PropVariantToStringAlloc" => (propsys_propvar_to_str_alloc as *const ()).addr(),
+        "PropVariantToInt64" => (propsys_propvar_to_int64 as *const ()).addr(),
+        "PropVariantToUInt64" => (propsys_propvar_to_uint64 as *const ()).addr(),
+        "PropVariantToInt32" => (propsys_propvar_to_int32 as *const ()).addr(),
+        "PropVariantToUInt32" => (propsys_propvar_to_uint32 as *const ()).addr(),
+        _ => return resolve_propsys_ext_symbol(name),
+    };
+    Some(VirtualAddress::new(u64::try_from(addr).ok()?))
 }
 
 define_traced_stub!(mf_aligned_buf, "mfplat.dll", "MFCreateAlignedMemoryBuffer", StubReturnKind::Hresult(0x8000_4001));
+define_traced_stub!(mf_create_attributes, "mfplat.dll", "MFCreateAttributes", StubReturnKind::Hresult(0x8000_4001));
 define_traced_stub!(mf_media_type, "mfplat.dll", "MFCreateMediaType", StubReturnKind::Hresult(0x8000_4001));
 define_traced_stub!(mf_mem_buf, "mfplat.dll", "MFCreateMemoryBuffer", StubReturnKind::Hresult(0x8000_4001));
 define_traced_stub!(mf_sample, "mfplat.dll", "MFCreateSample", StubReturnKind::Hresult(0x8000_4001));
 define_traced_stub!(mf_shutdown, "mfplat.dll", "MFShutdown", StubReturnKind::Zero);
 define_traced_stub!(mf_startup, "mfplat.dll", "MFStartup", StubReturnKind::Zero);
 
-/// resolve_mfplat_symbol - Resolver modul builtin `mfplat.dll` (6 simbol).
+/// resolve_mfplat_symbol - Resolver modul builtin `mfplat.dll` (7 simbol).
 pub fn resolve_mfplat_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> {
     let SymbolLookup::Name(name) = lookup else {
         return None;
     };
     let addr = match name {
         "MFCreateAlignedMemoryBuffer" => (mf_aligned_buf as *const ()).addr(),
+        "MFCreateAttributes" => (mf_create_attributes as *const ()).addr(),
         "MFCreateMediaType" => (mf_media_type as *const ()).addr(),
         "MFCreateMemoryBuffer" => (mf_mem_buf as *const ()).addr(),
         "MFCreateSample" => (mf_sample as *const ()).addr(),
         "MFShutdown" => (mf_shutdown as *const ()).addr(),
         "MFStartup" => (mf_startup as *const ()).addr(),
+        _ => return None,
+    };
+    Some(VirtualAddress::new(u64::try_from(addr).ok()?))
+}
+
+define_traced_stub!(mfrw_from_url, "mfreadwrite.dll", "MFCreateSourceReaderFromURL", StubReturnKind::Hresult(0x8000_4001));
+define_traced_stub!(mfrw_from_stream, "mfreadwrite.dll", "MFCreateSourceReaderFromByteStream", StubReturnKind::Hresult(0x8000_4001));
+define_traced_stub!(mfrw_from_source, "mfreadwrite.dll", "MFCreateSourceReaderFromMediaSource", StubReturnKind::Hresult(0x8000_4001));
+
+/// resolve_mfreadwrite_symbol - Resolver modul builtin `mfreadwrite.dll`.
+pub fn resolve_mfreadwrite_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> {
+    let SymbolLookup::Name(name) = lookup else {
+        return None;
+    };
+    let addr = match name {
+        "MFCreateSourceReaderFromURL" => (mfrw_from_url as *const ()).addr(),
+        "MFCreateSourceReaderFromByteStream" => (mfrw_from_stream as *const ()).addr(),
+        "MFCreateSourceReaderFromMediaSource" => (mfrw_from_source as *const ()).addr(),
         _ => return None,
     };
     Some(VirtualAddress::new(u64::try_from(addr).ok()?))
@@ -307,6 +641,10 @@ pub fn resolve_imm32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> 
         "ImmNotifyIME" => (imm_notify as *const ()).addr(),
         "ImmReleaseContext" => (imm_release as *const ()).addr(),
         "ImmSetCompositionStringW" => (imm_set_comp as *const ()).addr(),
+        "ImmCreateContext" | "ImmGetProperty" | "ImmSetCompositionFontW" | "ImmGetDescriptionW" => {
+            (sys_stub_zero as *const ()).addr()
+        }
+        "ImmDestroyContext" => (imm_release as *const ()).addr(),
         _ => return resolve_imm32_ext_symbol(name),
     };
     Some(VirtualAddress::new(u64::try_from(addr).ok()?))
@@ -453,6 +791,17 @@ define_traced_stub!(userenv_ext_118, "userenv.dll", "EnterCriticalPolicySection"
 define_traced_stub!(userenv_ext_119, "userenv.dll", "LeaveCriticalPolicySection", StubReturnKind::Zero);
 define_traced_stub!(userenv_ext_120, "userenv.dll", "RegisterGPNotification", StubReturnKind::Zero);
 define_traced_stub!(userenv_ext_121, "userenv.dll", "UnregisterGPNotification", StubReturnKind::Zero);
+extern "win64" fn userenv_e_notimpl() -> u32 {
+    0x8000_4001 // E_NOTIMPL
+}
+extern "win64" fn userenv_get_profile_type(out: *mut u32) -> i32 {
+    if out.is_null() {
+        return 0;
+    }
+    // SAFETY: `out` diverifikasi non-null; profil lokal standar = `0`.
+    unsafe { out.write_unaligned(0) };
+    1
+}
 
 /// resolve_userenv_ext_symbol - Resolver perluasan `userenv.dll` tambahan.
 ///
@@ -472,6 +821,9 @@ pub fn resolve_userenv_ext_symbol(name: &str) -> Option<VirtualAddress> {
         "LeaveCriticalPolicySection" => (userenv_ext_119 as *const ()).addr(),
         "RegisterGPNotification" => (userenv_ext_120 as *const ()).addr(),
         "UnregisterGPNotification" => (userenv_ext_121 as *const ()).addr(),
+        "CreateAppContainerProfile"
+        | "DeriveAppContainerSidFromAppContainerName" => (userenv_e_notimpl as *const ()).addr(),
+        "GetProfileType" => (userenv_get_profile_type as *const ()).addr(),
         _ => return None,
     };
     Some(VirtualAddress::new(u64::try_from(addr).ok()?))

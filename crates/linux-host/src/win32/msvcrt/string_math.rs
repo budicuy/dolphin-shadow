@@ -1,6 +1,11 @@
 // Copyright (c) budicuy by dolphin developer 2026
 //! Pemformatan `printf`/`fwprintf`, konversi string/wide-char, locale, dan helper matematika CRT.
 
+extern crate alloc;
+
+use alloc::boxed::Box;
+use alloc::vec::Vec;
+
 use super::*;
 
 pub(super) struct FmtBytes(SmallVec<[u8; 256]>);
@@ -200,9 +205,52 @@ pub(crate) extern "win64" fn msvcrt_fwprintf(
     i32::try_from(wide_count).unwrap_or(0)
 }
 
-pub(crate) extern "win64" fn msvcrt_getenv(_name: *const u8) -> *const u8 {
-    trace_named_call("msvcrt.dll", "getenv", 0);
-    core::ptr::null()
+type EnvCacheList = Vec<(Vec<u8>, Box<[u8]>)>;
+
+static GETENV_CACHE: crate::runtime::sync_primitives::FutexLock<EnvCacheList> =
+    crate::runtime::sync_primitives::FutexLock::new(Vec::new());
+
+pub(crate) extern "win64" fn msvcrt_getenv(name: *const u8) -> *const u8 {
+    if name.is_null() {
+        trace_named_call("msvcrt.dll", "getenv", 0);
+        return core::ptr::null();
+    }
+    let Some(key) = read_c_str(name).map(str::as_bytes) else {
+        trace_named_call("msvcrt.dll", "getenv", 0);
+        return core::ptr::null();
+    };
+    let Some(val) = crate::win32::kernel32::lookup_env_value(key) else {
+        trace_named_call("msvcrt.dll", "getenv", 0);
+        return core::ptr::null();
+    };
+    let mut cache = GETENV_CACHE.lock();
+    if let Some((_, existing)) = cache
+        .iter_mut()
+        .find(|(k, _)| k.eq_ignore_ascii_case(key))
+    {
+        if existing.len() == val.len() + 1 && &existing[..val.len()] == val.as_slice() {
+            let ptr = existing.as_ptr();
+            trace_named_call("msvcrt.dll", "getenv", ptr.addr() as u64);
+            return ptr;
+        }
+        // Perbarui slot dengan alokasi `Box<[u8]>` NUL-terminated baru.
+        let mut owned = Vec::with_capacity(val.len() + 1);
+        owned.extend_from_slice(&val);
+        owned.push(0);
+        let boxed = owned.into_boxed_slice();
+        let ptr = boxed.as_ptr();
+        *existing = boxed;
+        trace_named_call("msvcrt.dll", "getenv", ptr.addr() as u64);
+        return ptr;
+    }
+    let mut owned = Vec::with_capacity(val.len() + 1);
+    owned.extend_from_slice(&val);
+    owned.push(0);
+    let boxed = owned.into_boxed_slice();
+    let ptr = boxed.as_ptr();
+    cache.push((key.to_vec(), boxed));
+    trace_named_call("msvcrt.dll", "getenv", ptr.addr() as u64);
+    ptr
 }
 
 pub(crate) extern "win64" fn msvcrt_iswctype(ch: u16, desc: u16) -> i32 {

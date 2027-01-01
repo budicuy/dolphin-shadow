@@ -185,8 +185,37 @@ pub(super) extern "win64" fn k32_local_alloc(_flags: u32, bytes: u64) -> *mut u8
     win64_heap_alloc(Handle::PROCESS_HEAP_HANDLE.0, 8, bytes.max(1))
 }
 
-pub(super) extern "win64" fn k32_heap_create(_opts: u32, _init: u64, _max: u64) -> u64 {
-    Handle::PROCESS_HEAP_HANDLE.0
+pub(super) unsafe extern "win64" fn k32_local_realloc(
+    mem: *mut u8,
+    bytes: u64,
+    flags: u32,
+) -> *mut u8 {
+    let heap_flags = if (flags & 0x40) != 0 { 8 } else { 0 };
+    if mem.is_null() {
+        return win64_heap_alloc(Handle::PROCESS_HEAP_HANDLE.0, heap_flags, bytes.max(1));
+    }
+    // SAFETY: Pemanggil `LocalReAlloc` menjamin `mem` berasal dari alokasi heap proses aktif.
+    unsafe { win64_heap_realloc(Handle::PROCESS_HEAP_HANDLE.0, heap_flags, mem, bytes.max(1)) }
+}
+
+pub(super) extern "win64" fn k32_local_size(mem: *const u8) -> u64 {
+    if mem.is_null() {
+        return 0;
+    }
+    let sz = win64_heap_size(Handle::PROCESS_HEAP_HANDLE.0, 0, mem);
+    if sz == u64::MAX { 0 } else { sz }
+}
+
+pub(super) extern "win64" fn k32_local_flags(_mem: *const u8) -> u32 {
+    0
+}
+
+pub(super) extern "win64" fn k32_heap_create(opts: u32, _init: u64, _max: u64) -> u64 {
+    if (opts & 0x0004_0000) != 0 {
+        super::memory::EXEC_HEAP_HANDLE.0
+    } else {
+        Handle::PROCESS_HEAP_HANDLE.0
+    }
 }
 
 pub(super) extern "win64" fn k32_global_memory_status_ex(out: *mut MemoryStatusExLayout) -> i32 {
@@ -340,7 +369,7 @@ pub(super) extern "win64" fn k32_lstrcmpi_w(a: *const u16, b: *const u16) -> i32
     }
 }
 
-pub(super) extern "win64" fn k32_compare_string_w(
+pub(crate) extern "win64" fn k32_compare_string_w(
     _locale: u32,
     flags: u32,
     s1: *const u16,
@@ -396,6 +425,52 @@ pub(super) extern "win64" fn k32_compare_string_w(
     }
 }
 
+pub(crate) extern "win64" fn k32_compare_string_a(
+    locale: u32,
+    flags: u32,
+    s1: *const u8,
+    c1: i32,
+    s2: *const u8,
+    c2: i32,
+) -> i32 {
+    let mut w1 = SmallVec::<[u16; 64]>::new();
+    let mut w2 = SmallVec::<[u16; 64]>::new();
+    if !s1.is_null() {
+        let mut i = 0usize;
+        let max_len = if c1 < 0 { 65_536 } else { usize::try_from(c1).unwrap_or(0) };
+        while i < max_len {
+            // SAFETY: Pemanggil menjamin `s1` readable hingga `c1` atau NUL.
+            let b = unsafe { s1.add(i).read() };
+            if c1 < 0 && b == 0 {
+                break;
+            }
+            w1.push(u16::from(b));
+            i += 1;
+        }
+    }
+    if !s2.is_null() {
+        let mut i = 0usize;
+        let max_len = if c2 < 0 { 65_536 } else { usize::try_from(c2).unwrap_or(0) };
+        while i < max_len {
+            // SAFETY: Pemanggil menjamin `s2` readable hingga `c2` atau NUL.
+            let b = unsafe { s2.add(i).read() };
+            if c2 < 0 && b == 0 {
+                break;
+            }
+            w2.push(u16::from(b));
+            i += 1;
+        }
+    }
+    k32_compare_string_w(
+        locale,
+        flags,
+        w1.as_ptr(),
+        i32::try_from(w1.len()).unwrap_or(0),
+        w2.as_ptr(),
+        i32::try_from(w2.len()).unwrap_or(0),
+    )
+}
+
 pub(super) extern "win64" fn k32_compare_string_ex(
     _locale_name: *const u16,
     flags: u32,
@@ -410,7 +485,7 @@ pub(super) extern "win64" fn k32_compare_string_ex(
     k32_compare_string_w(0, flags, s1, c1, s2, c2)
 }
 
-pub(super) extern "win64" fn k32_lc_map_string_w(
+pub(crate) extern "win64" fn k32_lc_map_string_w(
     _locale: u32,
     flags: u32,
     src: *const u16,

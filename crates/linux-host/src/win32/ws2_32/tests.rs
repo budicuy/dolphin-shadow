@@ -7,7 +7,7 @@ use windows_runtime::symbols::SymbolRegistry;
 use super::*;
 use super::dns::*;
 use super::events::*;
-use super::reactor::*;
+use super::reactor_io::*;
 use super::socket::*;
 
 static WS2_TEST_LOCK: FutexLock<()> = FutexLock::new(());

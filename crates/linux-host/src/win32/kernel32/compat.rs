@@ -299,12 +299,89 @@ define_traced_stub!(k32_compat_020, "kernel32.dll", "GetCommState", StubReturnKi
 define_traced_stub!(k32_compat_021, "kernel32.dll", "GetConsoleDisplayMode", StubReturnKind::Zero);
 define_traced_stub!(k32_compat_022, "kernel32.dll", "GetCurrencyFormatEx", StubReturnKind::Zero);
 define_traced_stub!(k32_compat_023, "kernel32.dll", "GetDateFormatEx", StubReturnKind::Zero);
-define_traced_stub!(k32_compat_024, "kernel32.dll", "GetGeoInfoW", StubReturnKind::Zero);
+extern "win64" fn k32_get_user_geo_id(geo_class: u32) -> i32 {
+    let id = if geo_class == 16 { 244 } else { -1 }; // GEOCLASS_NATION -> US (244)
+    trace_named_call("kernel32.dll", "GetUserGeoID", u64::try_from(id).unwrap_or(0));
+    id
+}
+
+extern "win64" fn k32_get_geo_info_w(
+    _location: i32,
+    geo_type: u32,
+    lp_geo_data: *mut u16,
+    cch_data: i32,
+    _lang_id: u16,
+) -> i32 {
+    let val = match geo_type {
+        1 => "244",            // GEO_NATION
+        4 => "US",             // GEO_ISO2
+        5 => "USA",            // GEO_ISO3
+        6 => "en-US",          // GEO_RFC1766
+        7 => "0409",           // GEO_LCID
+        8 | 9 => "United States", // GEO_FRIENDLYNAME | GEO_OFFICIALNAME
+        12 => "840",           // GEO_ISO_UN_NUMBER
+        _ => "US",
+    };
+    let needed = i32::try_from(val.len() + 1).unwrap_or(0);
+    if cch_data == 0 || lp_geo_data.is_null() {
+        trace_named_call("kernel32.dll", "GetGeoInfoW", u64::try_from(needed).unwrap_or(0));
+        return needed;
+    }
+    if cch_data < needed {
+        set_current_last_error(windows_runtime::Win32Error::ERROR_INSUFFICIENT_BUFFER.0);
+        trace_named_call("kernel32.dll", "GetGeoInfoW", 0);
+        return 0;
+    }
+    for (i, b) in val.bytes().enumerate() {
+        // SAFETY: `lp_geo_data` writable sepanjang `cch_data >= needed`.
+        unsafe { lp_geo_data.add(i).write_unaligned(u16::from(b)) };
+    }
+    // SAFETY: NUL terminator berada di dalam `needed`.
+    unsafe { lp_geo_data.add(val.len()).write_unaligned(0) };
+    trace_named_call("kernel32.dll", "GetGeoInfoW", u64::try_from(needed).unwrap_or(0));
+    needed
+}
 define_traced_stub!(k32_compat_025, "kernel32.dll", "GetNumberFormatEx", StubReturnKind::Zero);
 define_traced_stub!(k32_compat_026, "kernel32.dll", "GetShortPathNameW", StubReturnKind::Zero);
-define_traced_stub!(k32_compat_027, "kernel32.dll", "GetThreadPreferredUILanguages", StubReturnKind::Zero);
+extern "win64" fn k32_get_preferred_ui_languages(
+    flags: u32,
+    pul_num_languages: *mut u32,
+    pwsz_languages_buffer: *mut u16,
+    pcch_languages_buffer: *mut u32,
+) -> i32 {
+    if pul_num_languages.is_null() || pcch_languages_buffer.is_null() {
+        return 0;
+    }
+    // MUI_LANGUAGE_ID (0x4) -> "0409\0\0", default MUI_LANGUAGE_NAME (0x8) -> "en-US\0\0"
+    let val: &[u8] = if (flags & 0x4) != 0 { b"0409" } else { b"en-US" };
+    let needed = u32::try_from(val.len() + 2).unwrap_or(7);
+    // SAFETY: Input pointer was null-checked and must be readable per Win32/CRT ABI contract.
+    let cap = unsafe { pcch_languages_buffer.read_unaligned() };
+    // SAFETY: Caller guarantees pointer validity, alignment, and lifetime per Win32 ABI contract.
+    unsafe {
+        pul_num_languages.write_unaligned(1);
+        pcch_languages_buffer.write_unaligned(needed);
+    }
+    if pwsz_languages_buffer.is_null() || cap == 0 {
+        return 1;
+    }
+    if cap < needed {
+        set_current_last_error(windows_runtime::Win32Error::ERROR_INSUFFICIENT_BUFFER.0);
+        return 0;
+    }
+    for (i, &b) in val.iter().enumerate() {
+        // SAFETY: Output pointer was null-checked and must be writable per Win32/CRT ABI contract.
+        unsafe { pwsz_languages_buffer.add(i).write_unaligned(u16::from(b)) };
+    }
+    // SAFETY: Caller guarantees pointer validity, alignment, and lifetime per Win32 ABI contract.
+    unsafe {
+        pwsz_languages_buffer.add(val.len()).write_unaligned(0);
+        pwsz_languages_buffer.add(val.len() + 1).write_unaligned(0);
+    }
+    1
+}
 define_traced_stub!(k32_compat_028, "kernel32.dll", "GetTimeFormatEx", StubReturnKind::Zero);
-define_traced_stub!(k32_compat_029, "kernel32.dll", "GetUserGeoID", StubReturnKind::Zero);
+// GetUserGeoID implemented above as k32_get_user_geo_id
 define_traced_stub!(k32_compat_030, "kernel32.dll", "GetVolumeNameForVolumeMountPointW", StubReturnKind::Zero);
 define_traced_stub!(k32_compat_031, "kernel32.dll", "GetVolumePathNamesForVolumeNameW", StubReturnKind::Zero);
 define_traced_stub!(k32_compat_032, "kernel32.dll", "HeapWalk", StubReturnKind::Zero);
@@ -537,7 +614,7 @@ pub fn resolve_kernel32_compat_symbol(name: &str) -> Option<VirtualAddress> {
         "GetCurrencyFormatEx" => (k32_compat_022 as *const ()).addr(),
         "GetCurrentPackageId" => (k32_get_current_package_id as *const ()).addr(),
         "GetDateFormatEx" => (k32_compat_023 as *const ()).addr(),
-        "GetGeoInfoW" => (k32_compat_024 as *const ()).addr(),
+        "GetGeoInfoW" => (k32_get_geo_info_w as *const ()).addr(),
         "GetNumberFormatEx" => (k32_compat_025 as *const ()).addr(),
         "GetPriorityClass" => (k32_get_priority_class as *const ()).addr(),
         "GetProcessHandleCount" => (k32_get_process_handle_count as *const ()).addr(),
@@ -546,12 +623,14 @@ pub fn resolve_kernel32_compat_symbol(name: &str) -> Option<VirtualAddress> {
         "GetShortPathNameW" => (k32_compat_026 as *const ()).addr(),
         "GetSystemDefaultLCID" => (k32_get_system_default_lcid as *const ()).addr(),
         "GetThreadGroupAffinity" => (k32_get_thread_group_affinity as *const ()).addr(),
-        "GetThreadPreferredUILanguages" => (k32_compat_027 as *const ()).addr(),
+        "GetThreadPreferredUILanguages" | "GetUserPreferredUILanguages" | "GetSystemPreferredUILanguages" => {
+            (k32_get_preferred_ui_languages as *const ()).addr()
+        }
         "GetThreadPriorityBoost" => (k32_get_thread_priority_boost as *const ()).addr(),
         "GetTimeFormatEx" => (k32_compat_028 as *const ()).addr(),
         "GetUserDefaultLangID" => (k32_get_user_default_lang_id as *const ()).addr(),
         "GetUserDefaultUILanguage" => (k32_get_user_default_ui_language as *const ()).addr(),
-        "GetUserGeoID" => (k32_compat_029 as *const ()).addr(),
+        "GetUserGeoID" => (k32_get_user_geo_id as *const ()).addr(),
         "GetVolumeNameForVolumeMountPointW" => (k32_compat_030 as *const ()).addr(),
         "GetVolumePathNamesForVolumeNameW" => (k32_compat_031 as *const ()).addr(),
         "GlobalSize" => (k32_global_size as *const ()).addr(),

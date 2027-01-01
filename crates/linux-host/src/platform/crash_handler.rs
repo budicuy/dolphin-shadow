@@ -519,14 +519,169 @@ extern "C" fn crash_signal_handler(sig: i32, siginfo: *const u8, ucontext: *mut 
         };
         if exc_code != 0 {
             let mut x64_ctx = build_x64_context_from_ucontext(ucontext);
-            if crate::win32::kernel32::try_dispatch_hardware_exception(
-                exc_code,
-                rip,
-                num_params,
-                info0,
-                info1,
-                core::ptr::from_mut(&mut x64_ctx),
-            ) {
+            if (sig == SIGSEGV || sig == SIGILL)
+                && crate::win32::ntoskrnl::instr_emu::is_enabled()
+            {
+                if crate::win32::ntoskrnl::instr_emu::try_emulate_kernel_instruction(&mut x64_ctx) {
+                    write_x64_context_to_ucontext(ucontext, &x64_ctx);
+                    return;
+                }
+                let mut fb = [0u8; 160];
+                let mut flen = 0usize;
+                push_bytes(&mut fb, &mut flen, b"[DRV-FAULT] sig=");
+                push_dec_u32(&mut fb, &mut flen, u32::try_from(sig).unwrap_or(0));
+                push_bytes(&mut fb, &mut flen, b" rip=0x");
+                push_hex_u64(&mut fb, &mut flen, rip);
+                push_bytes(&mut fb, &mut flen, b" si_addr=0x");
+                push_hex_u64(&mut fb, &mut flen, si_addr);
+                push_bytes(&mut fb, &mut flen, b" code=");
+                if let Ok(raddr) = usize::try_from(rip) {
+                    let p = core::ptr::with_exposed_provenance::<u8>(raddr);
+                    for i in 0..8usize {
+                        // SAFETY: `rip` berada pada kode guest executable yang baru dieksekusi.
+                        let b = unsafe { p.add(i).read() };
+                        push_hex_u64(&mut fb, &mut flen, u64::from(b));
+                        push_bytes(&mut fb, &mut flen, b" ");
+                    }
+                }
+                push_bytes(&mut fb, &mut flen, b"\n");
+                let _ = sys_write(FileDescriptor::STANDARD_ERROR, &fb[..flen]);
+            }
+            if sig == SIGSEGV && si_code == 128 {
+                let mut gb = [0u8; 768];
+                let mut glen = 0usize;
+                push_bytes(&mut gb, &mut glen, b"[GP-FAULT] rip=0x");
+                push_hex_u64(&mut gb, &mut glen, rip);
+                push_bytes(&mut gb, &mut glen, b" rsp=0x");
+                push_hex_u64(&mut gb, &mut glen, x64_ctx.rsp);
+                push_bytes(&mut gb, &mut glen, b" rax=0x");
+                push_hex_u64(&mut gb, &mut glen, x64_ctx.rax);
+                push_bytes(&mut gb, &mut glen, b" rbx=0x");
+                push_hex_u64(&mut gb, &mut glen, x64_ctx.rbx);
+                push_bytes(&mut gb, &mut glen, b" rcx=0x");
+                push_hex_u64(&mut gb, &mut glen, x64_ctx.rcx);
+                push_bytes(&mut gb, &mut glen, b" rdx=0x");
+                push_hex_u64(&mut gb, &mut glen, x64_ctx.rdx);
+                push_bytes(&mut gb, &mut glen, b" rsi=0x");
+                push_hex_u64(&mut gb, &mut glen, x64_ctx.rsi);
+                push_bytes(&mut gb, &mut glen, b" rdi=0x");
+                push_hex_u64(&mut gb, &mut glen, x64_ctx.rdi);
+                push_bytes(&mut gb, &mut glen, b" r8=0x");
+                push_hex_u64(&mut gb, &mut glen, x64_ctx.r8);
+                push_bytes(&mut gb, &mut glen, b" r9=0x");
+                push_hex_u64(&mut gb, &mut glen, x64_ctx.r9);
+                push_bytes(&mut gb, &mut glen, b" rbp=0x");
+                push_hex_u64(&mut gb, &mut glen, x64_ctx.rbp);
+                push_bytes(&mut gb, &mut glen, b" bytes=");
+                if let Ok(raddr) = usize::try_from(rip) {
+                    let p = core::ptr::with_exposed_provenance::<u8>(raddr);
+                    for i in 0..16usize {
+                        // SAFETY: Pointer offset stays within the validated guest buffer/instruction/string bounds.
+                        let b = unsafe { p.add(i).read() };
+                        push_hex_u64(&mut gb, &mut glen, u64::from(b));
+                        push_bytes(&mut gb, &mut glen, b" ");
+                    }
+                }
+                push_bytes(&mut gb, &mut glen, b"\n[GP-STK]");
+                if let Ok(saddr) = usize::try_from(x64_ctx.rsp) {
+                    let sp = core::ptr::with_exposed_provenance::<u64>(saddr);
+                    for i in 0..16usize {
+                        // SAFETY: `saddr` was checked readable in `/proc/self/maps` or alt-stack bounds.
+                        let v = unsafe { sp.add(i).read_unaligned() };
+                        if (0x1_0000_0000..0x3_0000_0000).contains(&v) {
+                            push_bytes(&mut gb, &mut glen, b" +");
+                            push_hex_u64(&mut gb, &mut glen, u64::try_from(i * 8).unwrap_or(0));
+                            push_bytes(&mut gb, &mut glen, b"=0x");
+                            push_hex_u64(&mut gb, &mut glen, v);
+                        }
+                    }
+                }
+                push_bytes(&mut gb, &mut glen, b"\n");
+                let _ = sys_write(FileDescriptor::STANDARD_ERROR, &gb[..glen]);
+            }
+            let ctx_ptr = core::ptr::from_mut(&mut x64_ctx);
+            let handled = if let Some((lim, base)) =
+                crate::win32::kernel32::with_current_thread(|ctx| ctx.stack_bounds())
+                && x64_ctx.rsp > lim.saturating_add(0x4000)
+                && x64_ctx.rsp <= base
+            {
+                let mut cur_rsp: u64;
+                // SAFETY: Membaca `rsp` aktif untuk mendeteksi apakah kita berada di `sigaltstack`.
+                unsafe {
+                    core::arch::asm!("mov {}, rsp", out(reg) cur_rsp, options(nomem, nostack, preserves_flags));
+                }
+                if cur_rsp < lim || cur_rsp > base {
+                    // Jalankan dispatch VEH/SEH di atas stack guest (selaras Wine `setup_exception_record`),
+                    // bukan di `sigaltstack` 64 KiB di luar `[TEB.StackLimit..TEB.StackBase]`.
+                    #[repr(C)]
+                    struct PivotArgs {
+                        exc_code: u32,
+                        num_params: u32,
+                        rip: u64,
+                        info0: u64,
+                        info1: u64,
+                        ctx: *mut windows_runtime::core::unwind::X64Context,
+                    }
+                    extern "C" fn pivot_entry(raw: *mut PivotArgs) -> u8 {
+                        // SAFETY: `raw` valid selama panggilan ini; `ctx` hidup di frame caller.
+                        let a = unsafe { &*raw };
+                        u8::from(crate::win32::kernel32::try_dispatch_hardware_exception(
+                            a.exc_code,
+                            a.rip,
+                            a.num_params,
+                            a.info0,
+                            a.info1,
+                            a.ctx,
+                        ))
+                    }
+                    let mut pargs = PivotArgs {
+                        exc_code,
+                        num_params,
+                        rip,
+                        info0,
+                        info1,
+                        ctx: ctx_ptr,
+                    };
+                    let target_rsp = (x64_ctx.rsp.saturating_sub(0x200)) & !0xF;
+                    let ret_flag: u8;
+                    // SAFETY: `target_rsp` berada di dalam `[TEB.StackLimit + 0x3E00 .. TEB.StackBase]`,
+                    // dan `r12` callee-saved menyimpan `rsp` `sigaltstack` asli.
+                    unsafe {
+                        core::arch::asm!(
+                            "mov r12, rsp",
+                            "mov rsp, {target_rsp}",
+                            "call {entry}",
+                            "mov rsp, r12",
+                            target_rsp = in(reg) target_rsp,
+                            entry = in(reg) pivot_entry as *const (),
+                            in("rdi") core::ptr::from_mut(&mut pargs),
+                            lateout("al") ret_flag,
+                            out("r12") _,
+                            clobber_abi("C"),
+                        );
+                    }
+                    ret_flag != 0
+                } else {
+                    crate::win32::kernel32::try_dispatch_hardware_exception(
+                        exc_code,
+                        rip,
+                        num_params,
+                        info0,
+                        info1,
+                        ctx_ptr,
+                    )
+                }
+            } else {
+                crate::win32::kernel32::try_dispatch_hardware_exception(
+                    exc_code,
+                    rip,
+                    num_params,
+                    info0,
+                    info1,
+                    ctx_ptr,
+                )
+            };
+            if handled {
                 write_x64_context_to_ucontext(ucontext, &x64_ctx);
                 return;
             }
@@ -542,10 +697,24 @@ extern "C" fn crash_signal_handler(sig: i32, siginfo: *const u8, ucontext: *mut 
         _ => b"SIGNAL",
     };
     let pid = crate::platform::syscall::sys_getpid();
+    let tid = crate::platform::syscall::sys_gettid();
     let mut pos = format_crash_header(pid, sig_name, rip, si_addr, &mut buf);
     if si_code != 0 {
-        push_bytes(&mut buf, &mut pos, b"  si_code=");
+        let fs_base: u64;
+        let gs_base: u64;
+        // SAFETY: `rdfsbase`/`rdgsbase` read active thread FS/GS base registers when FSGSBASE is enabled.
+        unsafe {
+            core::arch::asm!("rdfsbase {}", out(reg) fs_base, options(nomem, nostack, preserves_flags));
+            core::arch::asm!("rdgsbase {}", out(reg) gs_base, options(nomem, nostack, preserves_flags));
+        }
+        push_bytes(&mut buf, &mut pos, b"  tid=");
+        push_dec_u32(&mut buf, &mut pos, tid);
+        push_bytes(&mut buf, &mut pos, b" si_code=");
         push_dec_u32(&mut buf, &mut pos, u32::try_from(si_code).unwrap_or(0));
+        push_bytes(&mut buf, &mut pos, b" fs=0x");
+        push_hex_u64(&mut buf, &mut pos, fs_base);
+        push_bytes(&mut buf, &mut pos, b" gs=0x");
+        push_hex_u64(&mut buf, &mut pos, gs_base);
         push_bytes(&mut buf, &mut pos, b"\n");
     }
 

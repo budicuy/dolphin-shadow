@@ -218,8 +218,20 @@ pub(crate) extern "win64" fn ntdll_nt_query_information_process_impl(
                 STATUS_SUCCESS
             }
         }
-        // ProcessSessionInformation (12): 4-byte session id = 1
+        // ProcessDefaultHardErrorMode (12): 4-byte mode (0)
         12 => {
+            // SAFETY: `ret_len` null atau valid writable 4 byte.
+            unsafe { write_ret_len(ret_len, 4) };
+            if info_buf.is_null() || info_len < 4 {
+                STATUS_INFO_LENGTH_MISMATCH
+            } else {
+                // SAFETY: `info_buf` non-null dan `info_len >= 4`.
+                unsafe { info_buf.cast::<u32>().write_unaligned(0) };
+                STATUS_SUCCESS
+            }
+        }
+        // ProcessSessionInformation (24): 4-byte session id = 1
+        24 => {
             // SAFETY: `ret_len` null atau valid writable 4 byte.
             unsafe { write_ret_len(ret_len, 4) };
             if info_buf.is_null() || info_len < 4 {
@@ -232,8 +244,27 @@ pub(crate) extern "win64" fn ntdll_nt_query_information_process_impl(
         }
         // ProcessImageFileName (27): `\??\D:\...`
         27 => write_unicode_image_name(process_handle, info_buf, info_len, ret_len, true),
-        // ProcessDebugObjectHandle (30)
-        30 => STATUS_PORT_NOT_SET,
+        // ProcessDebugObjectHandle (30) - selaras Wine `process.c:1420-1434,1675`:
+        // validasi misalignment, `ret_len`, ukuran, tulis HANDLE 0 lalu `*ret_len = 8`.
+        30 => {
+            if info_len != 0 && (info_buf.addr() & 3) != 0 {
+                0x8000_0002 // STATUS_DATATYPE_MISALIGNMENT
+            } else if !ret_len.is_null() && ret_len.addr() >= 0x0000_8000_0000_0000 {
+                0xC000_0005 // STATUS_ACCESS_VIOLATION
+            } else if info_len != 8 {
+                STATUS_INFO_LENGTH_MISMATCH
+            } else if info_buf.is_null() {
+                0xC000_0005 // STATUS_ACCESS_VIOLATION
+            } else {
+                // SAFETY: `info_buf` non-null dan `info_len == 8`; `ret_len` ditulis SETELAH `info_buf`
+                // sesuai `wine-cachyos/dlls/ntdll/unix/process.c:1431,1675` (penting saat `ret_len == info_buf`).
+                unsafe {
+                    info_buf.cast::<u64>().write_unaligned(0);
+                    write_ret_len(ret_len, 8);
+                }
+                STATUS_PORT_NOT_SET
+            }
+        }
         // ProcessDebugFlags (31): 1 (no debug inherit)
         31 => {
             // SAFETY: `ret_len` null atau valid writable 4 byte.

@@ -289,6 +289,7 @@ pub fn resolve_dhcpcsvc_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddres
 // --- `dwmapi.dll` (6 bernama, 0 ordinal) ---
 define_traced_stub!(thin5b_dwmapi_008, "dwmapi.dll", "DwmDefWindowProc", StubReturnKind::Hresult(E_NOTIMPL));
 define_traced_stub!(thin5b_dwmapi_009, "dwmapi.dll", "DwmExtendFrameIntoClientArea", StubReturnKind::Hresult(E_NOTIMPL));
+define_traced_stub!(thin5b_dwmapi_flush, "dwmapi.dll", "DwmFlush", StubReturnKind::Zero);
 define_traced_stub!(thin5b_dwmapi_010, "dwmapi.dll", "DwmGetCompositionTimingInfo", StubReturnKind::Hresult(E_NOTIMPL));
 define_traced_stub!(thin5b_dwmapi_011, "dwmapi.dll", "DwmGetWindowAttribute", StubReturnKind::Hresult(E_NOTIMPL));
 define_traced_stub!(thin5b_dwmapi_012, "dwmapi.dll", "DwmSetWindowAttribute", StubReturnKind::Hresult(E_NOTIMPL));
@@ -307,6 +308,7 @@ pub fn resolve_dwmapi_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress>
     let addr = match lookup {
         SymbolLookup::Name("DwmDefWindowProc") => (thin5b_dwmapi_008 as *const ()).addr(),
         SymbolLookup::Name("DwmExtendFrameIntoClientArea") => (thin5b_dwmapi_009 as *const ()).addr(),
+        SymbolLookup::Name("DwmFlush") => (thin5b_dwmapi_flush as *const ()).addr(),
         SymbolLookup::Name("DwmGetCompositionTimingInfo") => (thin5b_dwmapi_010 as *const ()).addr(),
         SymbolLookup::Name("DwmGetWindowAttribute") => (thin5b_dwmapi_011 as *const ()).addr(),
         SymbolLookup::Name("DwmIsCompositionEnabled") => (dwm_is_composition_enabled as *const ()).addr(),
@@ -423,6 +425,69 @@ define_traced_stub!(thin5b_netapi32_035, "netapi32.dll", "DsRoleGetPrimaryDomain
 define_traced_stub!(thin5b_netapi32_036, "netapi32.dll", "NetApiBufferFree", StubReturnKind::Zero);
 define_traced_stub!(thin5b_netapi32_037, "netapi32.dll", "NetGetJoinInformation", StubReturnKind::Hresult(ERROR_CALL_NOT_IMPLEMENTED));
 define_traced_stub!(thin5b_netapi32_038, "netapi32.dll", "NetUserGetInfo", StubReturnKind::Hresult(ERROR_CALL_NOT_IMPLEMENTED));
+extern "win64" fn netapi32_netbios(ncb: *mut u8) -> u8 {
+    // Layout NCB on x64 (Windows SDK nb30.h):
+    //   0x00: ncb_command (u8)
+    //   0x01: ncb_retcode (u8)
+    //   0x02: ncb_lsn (u8)
+    //   0x03: ncb_num (u8)
+    //   0x08: ncb_buffer (*mut u8)
+    //   0x10: ncb_length (u16)
+    //   0x38: ncb_lana_num (u8)
+    //   0x39: ncb_cmd_cplt (u8)
+    const NRC_GOODRET: u8 = 0x00;
+    const NRC_INVADDRESS: u8 = 0x0C;
+    const NRC_BUFLEN: u8 = 0x01;
+    const NCBENUM: u8 = 0x37;
+    const NCBRESET: u8 = 0x32;
+    const NCBASTAT: u8 = 0x33;
+    if ncb.is_null() {
+        return NRC_INVADDRESS;
+    }
+    // SAFETY: `ncb` diverifikasi non-null, minimal 64 byte sesuai ABI `NCB` x64.
+    let (cmd, buf_ptr, buf_len) = unsafe {
+        (
+            ncb.read() & 0x7F,
+            ncb.add(0x08).cast::<*mut u8>().read_unaligned(),
+            usize::from(ncb.add(0x10).cast::<u16>().read_unaligned()),
+        )
+    };
+    let ret = match cmd {
+        NCBENUM => {
+            if buf_ptr.is_null() || buf_len < 2 {
+                NRC_BUFLEN
+            } else {
+                // SAFETY: `buf_len >= 2`.
+                unsafe {
+                    buf_ptr.write(1); // length = 1 adapter
+                    buf_ptr.add(1).write(0); // lana[0] = 0
+                }
+                NRC_GOODRET
+            }
+        }
+        NCBRESET => NRC_GOODRET,
+        NCBASTAT => {
+            if buf_ptr.is_null() || buf_len < 60 {
+                NRC_BUFLEN
+            } else {
+                // SAFETY: `buf_len >= 60` (`sizeof(ADAPTER_STATUS)` = 60 byte).
+                unsafe {
+                    core::ptr::write_bytes(buf_ptr, 0, 60);
+                    let mac: [u8; 6] = [0x02, 0x00, 0x5E, 0x10, 0x00, 0x01];
+                    core::ptr::copy_nonoverlapping(mac.as_ptr(), buf_ptr, 6);
+                }
+                NRC_GOODRET
+            }
+        }
+        _ => NRC_GOODRET,
+    };
+    // SAFETY: `ncb` non-null writable 64 byte.
+    unsafe {
+        ncb.add(0x01).write(ret);
+        ncb.add(0x39).write(ret);
+    }
+    ret
+}
 
 /// resolve_netapi32_symbol - Resolver modul builtin `netapi32.dll`.
 ///
@@ -441,6 +506,7 @@ pub fn resolve_netapi32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddres
         SymbolLookup::Name("NetApiBufferFree") => (thin5b_netapi32_036 as *const ()).addr(),
         SymbolLookup::Name("NetGetJoinInformation") => (thin5b_netapi32_037 as *const ()).addr(),
         SymbolLookup::Name("NetUserGetInfo") => (thin5b_netapi32_038 as *const ()).addr(),
+        SymbolLookup::Name("Netbios") => (netapi32_netbios as *const ()).addr(),
         _ => return None,
     };
     Some(VirtualAddress::new(u64::try_from(addr).ok()?))
@@ -481,6 +547,7 @@ define_traced_stub!(thin5b_uiautomationcore_045, "uiautomationcore.dll", "UiaRai
 define_traced_stub!(thin5b_uiautomationcore_046, "uiautomationcore.dll", "UiaRaiseAutomationPropertyChangedEvent", StubReturnKind::Hresult(E_NOTIMPL));
 define_traced_stub!(thin5b_uiautomationcore_047, "uiautomationcore.dll", "UiaRaiseStructureChangedEvent", StubReturnKind::Hresult(E_NOTIMPL));
 define_traced_stub!(thin5b_uiautomationcore_048, "uiautomationcore.dll", "UiaReturnRawElementProvider", StubReturnKind::Hresult(E_NOTIMPL));
+define_traced_stub!(thin5b_uiautomationcore_049, "uiautomationcore.dll", "UiaClientsAreListening", StubReturnKind::Zero);
 
 /// resolve_uiautomationcore_symbol - Resolver modul builtin `uiautomationcore.dll`.
 ///
@@ -501,6 +568,7 @@ pub fn resolve_uiautomationcore_symbol(lookup: SymbolLookup<'_>) -> Option<Virtu
         SymbolLookup::Name("UiaRaiseAutomationPropertyChangedEvent") => (thin5b_uiautomationcore_046 as *const ()).addr(),
         SymbolLookup::Name("UiaRaiseStructureChangedEvent") => (thin5b_uiautomationcore_047 as *const ()).addr(),
         SymbolLookup::Name("UiaReturnRawElementProvider") => (thin5b_uiautomationcore_048 as *const ()).addr(),
+        SymbolLookup::Name("UiaClientsAreListening") => (thin5b_uiautomationcore_049 as *const ()).addr(),
         _ => return None,
     };
     Some(VirtualAddress::new(u64::try_from(addr).ok()?))
@@ -559,16 +627,15 @@ define_traced_stub!(thin5b_uxtheme_055, "uxtheme.dll", "GetThemePartSize", StubR
 define_traced_stub!(thin5b_uxtheme_056, "uxtheme.dll", "OpenThemeData", StubReturnKind::Zero);
 define_traced_stub!(thin5b_uxtheme_ord_47, "uxtheme.dll", "#47", StubReturnKind::Hresult(E_NOTIMPL));
 
+extern "win64" fn uxtheme_ret_zero() -> u32 {
+    0
+}
+
+extern "win64" fn uxtheme_e_fail() -> u32 {
+    0x8000_4005
+}
+
 /// resolve_uxtheme_symbol - Resolver modul builtin `uxtheme.dll`.
-///
-/// # Parameters
-/// - `lookup`: Nama atau ordinal simbol yang diminta.
-///
-/// # Returns
-/// `Some(VirtualAddress)` jika simbol didukung oleh modul builtin ini.
-///
-/// # Context
-/// Dipanggil oleh `ModuleLoader` untuk impor statis maupun `GetProcAddress`.
 pub fn resolve_uxtheme_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> {
     let addr = match lookup {
         SymbolLookup::Name("CloseThemeData") => (thin5b_uxtheme_052 as *const ()).addr(),
@@ -576,6 +643,25 @@ pub fn resolve_uxtheme_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress
         SymbolLookup::Name("GetThemeBackgroundContentRect") => (thin5b_uxtheme_054 as *const ()).addr(),
         SymbolLookup::Name("GetThemePartSize") => (thin5b_uxtheme_055 as *const ()).addr(),
         SymbolLookup::Name("OpenThemeData") => (thin5b_uxtheme_056 as *const ()).addr(),
+        SymbolLookup::Name("DrawThemeEdge")
+        | SymbolLookup::Name("DrawThemeParentBackground")
+        | SymbolLookup::Name("DrawThemeText")
+        | SymbolLookup::Name("DrawThemeTextEx")
+        | SymbolLookup::Name("GetCurrentThemeName")
+        | SymbolLookup::Name("GetThemeBackgroundExtent")
+        | SymbolLookup::Name("GetThemeColor")
+        | SymbolLookup::Name("GetThemeFont")
+        | SymbolLookup::Name("GetThemeInt")
+        | SymbolLookup::Name("GetThemeMargins")
+        | SymbolLookup::Name("GetThemeTextExtent") => (uxtheme_e_fail as *const ()).addr(),
+        SymbolLookup::Name("EnableThemeDialogTexture")
+        | SymbolLookup::Name("GetThemeSysColor")
+        | SymbolLookup::Name("GetWindowTheme")
+        | SymbolLookup::Name("IsAppThemed")
+        | SymbolLookup::Name("IsThemeBackgroundPartiallyTransparent")
+        | SymbolLookup::Name("IsThemePartDefined")
+        | SymbolLookup::Name("OpenThemeDataForDpi")
+        | SymbolLookup::Name("SetWindowTheme") => (uxtheme_ret_zero as *const ()).addr(),
         SymbolLookup::Ordinal(47) => (thin5b_uxtheme_ord_47 as *const ()).addr(),
         _ => return None,
     };

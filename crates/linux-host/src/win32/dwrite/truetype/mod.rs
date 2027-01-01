@@ -1,6 +1,7 @@
 // Copyright (c) budicuy by dolphin developer 2026
 //! Parser tabel TrueType/SFNT (`head`, `hhea`, `hmtx`, `maxp`, `OS/2`, `cmap`, `loca`, `glyf`) dan rasterizer scanline `#![no_std]`.
 
+mod cff;
 mod cmap;
 mod glyf;
 mod rasterizer;
@@ -391,6 +392,35 @@ impl<'a> SfntFont<'a> {
             x_max = i32::from(x1);
             y_max = i32::from(y1);
             has_box = true;
+        } else if self.table_slice(*b"CFF ").is_some() {
+            let contours = self.glyph_contours(glyph_id);
+            let mut min_x = f32::INFINITY;
+            let mut min_y = f32::INFINITY;
+            let mut max_x = f32::NEG_INFINITY;
+            let mut max_y = f32::NEG_INFINITY;
+            for c in &contours {
+                for seg in c {
+                    let (x0, y0, x1, y1) = match *seg {
+                        OutlineSegment::Line { x0, y0, x1, y1 } => (x0, y0, x1, y1),
+                        OutlineSegment::Quad { x0, y0, x1, y1, .. } => (x0, y0, x1, y1),
+                    };
+                    if x0 < min_x { min_x = x0; }
+                    if x1 < min_x { min_x = x1; }
+                    if x0 > max_x { max_x = x0; }
+                    if x1 > max_x { max_x = x1; }
+                    if y0 < min_y { min_y = y0; }
+                    if y1 < min_y { min_y = y1; }
+                    if y0 > max_y { max_y = y0; }
+                    if y1 > max_y { max_y = y1; }
+                }
+            }
+            if min_x.is_finite() && min_y.is_finite() && max_x.is_finite() && max_y.is_finite() {
+                x_min = floor_i32(min_x);
+                y_min = floor_i32(min_y);
+                x_max = ceil_i32(max_x);
+                y_max = ceil_i32(max_y);
+                has_box = true;
+            }
         }
 
         let aw_i32 = i32::try_from(advance_width).unwrap_or(i32::MAX);

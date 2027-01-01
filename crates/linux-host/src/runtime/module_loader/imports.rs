@@ -251,6 +251,10 @@ impl ModuleLoader {
                 zero_fill: tls_zero_fill,
             });
         }
+        let rsrc_dir = executable
+            .data_directory(portable_executable::RESOURCE_DIRECTORY_INDEX)
+            .filter(|d| d.virtual_address.as_u32() != 0 && d.size != 0)
+            .map(|d| (d.virtual_address, d.size));
         self.images.push(LoadedImageData {
             handle,
             base,
@@ -264,6 +268,7 @@ impl ModuleLoader {
             tls_template,
             tls_zero_fill,
             pdata_dir,
+            rsrc_dir,
             readable_spans,
         });
         crate::platform::crash_handler::publish_module_snapshot(

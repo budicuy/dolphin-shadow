@@ -51,6 +51,7 @@ pub use runtime::thread::{
 pub use win32::kernel32::{
     close_win32_event_handle, dup_win32_event_handle, finalize_thread_exit_without_os_exit,
     set_last_error_code, signal_win32_event, trace_named_call, win64_heap_alloc, win64_heap_free,
+    win64_heap_realloc,
 };
 pub use win32::ws2_32::{
     BUILTIN_WS2_32_HANDLE, DnsAddressRecord, DnsResolver, resolve_ws2_32_symbol,
@@ -92,4 +93,16 @@ impl From<PortableExecutableError> for HostError {
     fn from(value: PortableExecutableError) -> Self {
         Self::PortableExecutable(value)
     }
+}
+
+/// resolve_active_existing_path - Menerjemahkan path Windows ke path host Linux null-terminated menggunakan `HostFilesystem` aktif.
+pub fn resolve_active_existing_path(windows_path: &str) -> Option<smallvec::SmallVec<[u8; 256]>> {
+    runtime::state::with_active_runtime(|state| {
+        state
+            .module_loader
+            .filesystem()
+            .resolve_existing_path(windows_path)
+            .ok()
+    })
+    .flatten()
 }

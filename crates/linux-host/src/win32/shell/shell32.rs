@@ -52,12 +52,7 @@ extern "win64" fn shell32_sh_get_folder_path_w(
     _flags: u32,
     out: *mut u16,
 ) -> u32 {
-    let base = csidl & 0xFF;
-    let path = match base {
-        0x1A => r"C:\users\player\AppData\Roaming",
-        0x1C => r"C:\users\player\AppData\Local",
-        _ => r"C:\users\player",
-    };
+    let path = csidl_special_folder_path(csidl);
     let _ = write_wide_out(out, 260, path);
     0
 }
@@ -69,12 +64,7 @@ extern "win64" fn shell32_sh_get_folder_path_a(
     _flags: u32,
     out: *mut u8,
 ) -> u32 {
-    let base = csidl & 0xFF;
-    let path = match base {
-        0x1A => r"C:\users\player\AppData\Roaming",
-        0x1C => r"C:\users\player\AppData\Local",
-        _ => r"C:\users\player",
-    };
+    let path = csidl_special_folder_path(csidl);
     let _ = write_ansi_out(out, 260, path);
     0
 }
@@ -234,16 +224,31 @@ pub fn resolve_shell32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress
 
 
 
+fn csidl_special_folder_path(csidl: i32) -> &'static str {
+    match csidl & 0x00FF {
+        0x001A => r"C:\users\player\AppData\Roaming",
+        0x001C => r"C:\users\player\AppData\Local",
+        0x0023 => r"C:\ProgramData",
+        0x0024 => r"C:\windows",
+        0x0025 => r"C:\windows\system32",
+        0x0026 => r"C:\Program Files",
+        0x0029 => r"C:\windows\syswow64",
+        0x002A => r"C:\Program Files (x86)",
+        0x002E => r"C:\users\Public\Documents",
+        _ => r"C:\users\player\AppData\Local",
+    }
+}
+
 extern "win64" fn shell32_sh_get_special_folder_path_w(
     _hwnd: u64,
     out_buf: *mut u16,
-    _csidl: i32,
+    csidl: i32,
     _create: i32,
 ) -> i32 {
     if out_buf.is_null() {
         return 0;
     }
-    let fallback = windows_runtime::core::unicode::utf8_to_utf16le(r"C:\users\player\AppData\Local");
+    let fallback = windows_runtime::core::unicode::utf8_to_utf16le(csidl_special_folder_path(csidl));
     // SAFETY: Kontrak `SHGetSpecialFolderPathW` menjamin buffer `MAX_PATH` (260 unit UTF-16).
     unsafe {
         core::ptr::copy_nonoverlapping(fallback.as_ptr(), out_buf, fallback.len());
@@ -252,8 +257,77 @@ extern "win64" fn shell32_sh_get_special_folder_path_w(
     1
 }
 
+extern "win64" fn shell32_sh_get_special_folder_path_a(
+    _hwnd: u64,
+    out_buf: *mut u8,
+    csidl: i32,
+    _create: i32,
+) -> i32 {
+    if out_buf.is_null() {
+        return 0;
+    }
+    let path = csidl_special_folder_path(csidl).as_bytes();
+    // SAFETY: Kontrak `SHGetSpecialFolderPathA` menjamin buffer `MAX_PATH` (260 byte).
+    unsafe {
+        core::ptr::copy_nonoverlapping(path.as_ptr(), out_buf, path.len());
+        out_buf.add(path.len()).write(0);
+    }
+    1
+}
+
 pub(crate) extern "win64" fn sh32_ord_680() -> i32 {
-    0 // IsUserAnAdmin -> FALSE
+    i32::from(crate::win32::advapi32::is_process_elevated())
+}
+
+extern "win64" fn shell32_init_network_address_control() -> i32 {
+    1
+}
+
+extern "win64" fn shell32_sh_get_folder_path_and_sub_dir_w(
+    hwnd: u64,
+    csidl: i32,
+    token: u64,
+    flags: u32,
+    sub_dir: *const u16,
+    out: *mut u16,
+) -> u32 {
+    let hr = shell32_sh_get_folder_path_w(hwnd, csidl, token, flags, out);
+    if hr != 0 || out.is_null() || sub_dir.is_null() {
+        return hr;
+    }
+    let mut base_len = 0usize;
+    while base_len < 259 {
+        // SAFETY: `out` berkapasitas `MAX_PATH` (260) unit UTF-16LE.
+        if unsafe { out.add(base_len).read_unaligned() } == 0 {
+            break;
+        }
+        base_len += 1;
+    }
+    let mut sub_len = 0usize;
+    while sub_len < 259 {
+        // SAFETY: `sub_dir` NUL-terminated UTF-16LE.
+        if unsafe { sub_dir.add(sub_len).read_unaligned() } == 0 {
+            break;
+        }
+        sub_len += 1;
+    }
+    if sub_len > 0 && base_len + 1 + sub_len < 260 {
+        // SAFETY: Berada dalam kapasitas `MAX_PATH`.
+        unsafe {
+            out.add(base_len).write_unaligned(u16::from(b'\\'));
+            core::ptr::copy_nonoverlapping(sub_dir, out.add(base_len + 1), sub_len);
+            out.add(base_len + 1 + sub_len).write_unaligned(0);
+        }
+    }
+    0
+}
+
+extern "win64" fn shell32_stub_zero() -> u64 {
+    0
+}
+
+extern "win64" fn shell32_stub_e_notimpl() -> u32 {
+    0x8000_4001
 }
 
 // --- `shell32.dll` (+19 bernama, +3 ordinal) ---
@@ -273,10 +347,151 @@ define_traced_stub!(shell32_ext_082, "shell32.dll", "SHOpenFolderAndSelectItems"
 define_traced_stub!(shell32_ext_083, "shell32.dll", "SHOpenWithDialog", StubReturnKind::Hresult(0x8000_4001u32));
 define_traced_stub!(shell32_ext_084, "shell32.dll", "SHQueryUserNotificationState", StubReturnKind::Hresult(0x8000_4001u32));
 define_traced_stub!(shell32_ext_085, "shell32.dll", "ShellExecuteA", StubReturnKind::Zero);
-define_traced_stub!(shell32_ext_086, "shell32.dll", "ShellExecuteExW", StubReturnKind::Zero);
+#[repr(C)]
+struct ShellExecuteInfoWLayout {
+    cb_size: u32,
+    f_mask: u32,
+    hwnd: u64,
+    lp_verb: *const u16,
+    lp_file: *const u16,
+    lp_parameters: *const u16,
+    lp_directory: *const u16,
+    n_show: i32,
+    _pad0: u32,
+    h_inst_app: u64,
+    lp_id_list: u64,
+    lp_class: *const u16,
+    hkey_class: u64,
+    dw_hot_key: u32,
+    _pad1: u32,
+    h_icon_or_monitor: u64,
+    h_process: u64,
+}
+
+const _: () = assert!(core::mem::size_of::<ShellExecuteInfoWLayout>() == 112);
+const _: () = assert!(core::mem::offset_of!(ShellExecuteInfoWLayout, h_inst_app) == 56);
+const _: () = assert!(core::mem::offset_of!(ShellExecuteInfoWLayout, h_process) == 104);
+
+extern "win64" fn shell32_shell_execute_ex_w(info_ptr: *mut ShellExecuteInfoWLayout) -> i32 {
+    const SEE_MASK_NOCLOSEPROCESS: u32 = 0x0000_0040;
+    if info_ptr.is_null() {
+        return 0;
+    }
+    // SAFETY: Pemanggil Win64 menjamin `info_ptr` readable/writable minimal `cb_size` (112 byte).
+    let info = unsafe { &mut *info_ptr };
+    if info.cb_size < 60 || info.lp_file.is_null() {
+        info.h_inst_app = 2; // SE_ERR_FNF
+        return 0;
+    }
+    let mut cmd_w: alloc::vec::Vec<u16> = alloc::vec::Vec::new();
+    cmd_w.push(u16::from(b'"'));
+    let mut i = 0usize;
+    while i < 1024 {
+        // SAFETY: `lp_file` UTF-16LE null-terminated.
+        let ch = unsafe { info.lp_file.add(i).read_unaligned() };
+        if ch == 0 {
+            break;
+        }
+        cmd_w.push(ch);
+        i += 1;
+    }
+    cmd_w.push(u16::from(b'"'));
+    if !info.lp_parameters.is_null() {
+        let mut first = true;
+        let mut j = 0usize;
+        while j < 4096 {
+            // SAFETY: `lp_parameters` UTF-16LE null-terminated.
+            let ch = unsafe { info.lp_parameters.add(j).read_unaligned() };
+            if ch == 0 {
+                break;
+            }
+            if first {
+                cmd_w.push(u16::from(b' '));
+                first = false;
+            }
+            cmd_w.push(ch);
+            j += 1;
+        }
+    }
+    cmd_w.push(0);
+    let si = crate::StartupInfoWLayout::default();
+    let mut pi = crate::ProcessInformationLayout::default();
+    let ok = crate::win32::kernel32::k32_create_process_w(
+        info.lp_file,
+        cmd_w.as_mut_ptr(),
+        0,
+        0,
+        0,
+        0,
+        0,
+        info.lp_directory,
+        &si,
+        &mut pi,
+    );
+    if ok == 0 {
+        info.h_inst_app = 2; // SE_ERR_FNF
+        if info.cb_size >= 112 {
+            info.h_process = 0;
+        }
+        return 0;
+    }
+    info.h_inst_app = 42; // > 32 = sukses sesuai kontrak ShellExecuteExW
+    if pi.thread_handle != 0 {
+        let _ = crate::win32::kernel32::win64_close_handle(pi.thread_handle);
+    }
+    if (info.f_mask & SEE_MASK_NOCLOSEPROCESS) != 0 && info.cb_size >= 112 {
+        info.h_process = pi.process_handle;
+    } else {
+        if pi.process_handle != 0 {
+            let _ = crate::win32::kernel32::win64_close_handle(pi.process_handle);
+        }
+        if info.cb_size >= 112 {
+            info.h_process = 0;
+        }
+    }
+    1
+}
 define_traced_stub!(shell32_ext_087, "shell32.dll", "Shell_NotifyIconW", StubReturnKind::Zero);
 define_traced_stub!(shell32_ext_ord_2, "shell32.dll", "#2", StubReturnKind::Zero);
 define_traced_stub!(shell32_ext_ord_4, "shell32.dll", "#4", StubReturnKind::Zero);
+
+extern "win64" fn shell32_sh_create_directory_ex_w(
+    _hwnd: u64,
+    psz_path: *const u16,
+    _psa: *const u8,
+) -> i32 {
+    if psz_path.is_null() {
+        return 87; // ERROR_INVALID_PARAMETER
+    }
+    let mut bytes = smallvec::SmallVec::<[u8; 256]>::new();
+    for i in 0..512 {
+        // SAFETY: Pointer offset stays within the validated guest buffer/instruction/string bounds.
+        let c = unsafe { psz_path.add(i).read_unaligned() };
+        if c == 0 { break; }
+        bytes.push(u8::try_from(c).unwrap_or(b'?'));
+    }
+    let Ok(full) = core::str::from_utf8(&bytes) else {
+        return 123;
+    };
+    let _ = crate::runtime::state::with_active_runtime(|state| {
+        let fs = state.module_loader.filesystem();
+        // Buat seluruh komponen direktori secara bertahap (mis. C:\users\player\AppData\Roaming\...)
+        let b = full.as_bytes();
+        for i in 0..b.len() {
+            if (b[i] == b'\\' || b[i] == b'/') && i >= 3
+                && let Ok(prefix) = core::str::from_utf8(&b[..i])
+            {
+                let _ = fs.create_directory(prefix);
+            }
+        }
+        let _ = fs.create_directory(full);
+    });
+    0 // ERROR_SUCCESS
+}
+
+extern "win64" fn shell32_sh_create_directory(hwnd: u64, path: *const u16) -> i32 {
+    shell32_sh_create_directory_ex_w(hwnd, path, core::ptr::null())
+}
 
 /// resolve_shell32_ext_symbol - Resolver perluasan `shell32.dll` tambahan (nama & ordinal).
 ///
@@ -294,6 +509,10 @@ pub fn resolve_shell32_ext_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAdd
         SymbolLookup::Name("SHAppBarMessage") => (shell32_ext_071 as *const ()).addr(),
         SymbolLookup::Name("SHBrowseForFolderW") => (shell32_ext_072 as *const ()).addr(),
         SymbolLookup::Name("SHChangeNotify") => (shell32_ext_073 as *const ()).addr(),
+        SymbolLookup::Name("SHCreateDirectory") | SymbolLookup::Ordinal(165) => {
+            (shell32_sh_create_directory as *const ()).addr()
+        }
+        SymbolLookup::Name("SHCreateDirectoryExW") => (shell32_sh_create_directory_ex_w as *const ()).addr(),
         SymbolLookup::Name("SHCreateItemFromParsingName") => (shell32_ext_074 as *const ()).addr(),
         SymbolLookup::Name("SHGetDesktopFolder") => (shell32_ext_075 as *const ()).addr(),
         SymbolLookup::Name("SHGetFileInfoW") => (shell32_ext_076 as *const ()).addr(),
@@ -301,17 +520,33 @@ pub fn resolve_shell32_ext_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAdd
         SymbolLookup::Name("SHGetPathFromIDListW") => (shell32_ext_078 as *const ()).addr(),
         SymbolLookup::Name("SHGetPropertyStoreForWindow") => (shell32_ext_079 as *const ()).addr(),
         SymbolLookup::Name("SHGetSpecialFolderLocation") => (shell32_ext_080 as *const ()).addr(),
+        SymbolLookup::Name("SHGetSpecialFolderPathA") => (shell32_sh_get_special_folder_path_a as *const ()).addr(),
         SymbolLookup::Name("SHGetSpecialFolderPathW") => (shell32_sh_get_special_folder_path_w as *const ()).addr(),
         SymbolLookup::Name("SHGetStockIconInfo") => (shell32_ext_081 as *const ()).addr(),
         SymbolLookup::Name("SHOpenFolderAndSelectItems") => (shell32_ext_082 as *const ()).addr(),
         SymbolLookup::Name("SHOpenWithDialog") => (shell32_ext_083 as *const ()).addr(),
         SymbolLookup::Name("SHQueryUserNotificationState") => (shell32_ext_084 as *const ()).addr(),
         SymbolLookup::Name("ShellExecuteA") => (shell32_ext_085 as *const ()).addr(),
-        SymbolLookup::Name("ShellExecuteExW") => (shell32_ext_086 as *const ()).addr(),
+        SymbolLookup::Name("ShellExecuteExW") => (shell32_shell_execute_ex_w as *const ()).addr(),
         SymbolLookup::Name("Shell_NotifyIconW") => (shell32_ext_087 as *const ()).addr(),
+        SymbolLookup::Name("InitNetworkAddressControl") => {
+            (shell32_init_network_address_control as *const ()).addr()
+        }
+        SymbolLookup::Name("SHGetFolderPathAndSubDirW") => {
+            (shell32_sh_get_folder_path_and_sub_dir_w as *const ()).addr()
+        }
+        SymbolLookup::Name("SHCreateAssociationRegistration") => {
+            (shell32_stub_e_notimpl as *const ()).addr()
+        }
+        SymbolLookup::Name("DragAcceptFiles")
+        | SymbolLookup::Name("DragFinish")
+        | SymbolLookup::Name("ExtractIconW")
+        | SymbolLookup::Name("SHAddToRecentDocs") => (shell32_stub_zero as *const ()).addr(),
         SymbolLookup::Ordinal(2) => (shell32_ext_ord_2 as *const ()).addr(),
         SymbolLookup::Ordinal(4) => (shell32_ext_ord_4 as *const ()).addr(),
-        SymbolLookup::Ordinal(680) => (sh32_ord_680 as *const ()).addr(),
+        SymbolLookup::Name("IsUserAnAdmin") | SymbolLookup::Ordinal(680) => {
+            (sh32_ord_680 as *const ()).addr()
+        }
         _ => return None,
     };
     Some(VirtualAddress::new(u64::try_from(addr).ok()?))

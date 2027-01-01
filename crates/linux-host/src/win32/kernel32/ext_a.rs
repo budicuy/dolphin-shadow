@@ -436,19 +436,76 @@ pub(super) fn wildcard_match_ci_u16(text: &[u16], pattern: &[u16]) -> bool {
     pi == pattern.len()
 }
 
-pub(super) extern "win64" fn shlwapi_str_cmp_w(lhs: *const u16, rhs: *const u16) -> i32 {
+pub(crate) extern "win64" fn shlwapi_str_cmp_w(lhs: *const u16, rhs: *const u16) -> i32 {
     if lhs.is_null() || rhs.is_null() {
         return 0;
     }
     let mut idx = 0usize;
     loop {
         // SAFETY: Kedua string UTF-16LE berakhir nol.
-        let (a, b) = unsafe { (lhs.add(idx).read(), rhs.add(idx).read()) };
+        let (a, b) = unsafe { (lhs.add(idx).read_unaligned(), rhs.add(idx).read_unaligned()) };
         if a != b || a == 0 {
             return i32::from(a) - i32::from(b);
         }
         idx = idx.saturating_add(1);
     }
+}
+
+pub(crate) extern "win64" fn shlwapi_str_cmp_iw(lhs: *const u16, rhs: *const u16) -> i32 {
+    if lhs.is_null() || rhs.is_null() {
+        return 0;
+    }
+    let mut idx = 0usize;
+    loop {
+        // SAFETY: Kedua string UTF-16LE berakhir nol.
+        let (ra, rb) = unsafe { (lhs.add(idx).read_unaligned(), rhs.add(idx).read_unaligned()) };
+        let a = windows_runtime::net_crypto::crt_helpers::ascii_to_lower_u16(ra);
+        let b = windows_runtime::net_crypto::crt_helpers::ascii_to_lower_u16(rb);
+        if a != b || ra == 0 {
+            return i32::from(a) - i32::from(b);
+        }
+        idx = idx.saturating_add(1);
+    }
+}
+
+pub(crate) extern "win64" fn shlwapi_str_cmp_nw(
+    lhs: *const u16,
+    rhs: *const u16,
+    max_chars: i32,
+) -> i32 {
+    if lhs.is_null() || rhs.is_null() || max_chars <= 0 {
+        return 0;
+    }
+    let limit = usize::try_from(max_chars).unwrap_or(0);
+    for idx in 0..limit {
+        // SAFETY: Pemanggil menjamin `lhs`/`rhs` readable hingga `max_chars` atau NUL.
+        let (a, b) = unsafe { (lhs.add(idx).read_unaligned(), rhs.add(idx).read_unaligned()) };
+        if a != b || a == 0 {
+            return i32::from(a) - i32::from(b);
+        }
+    }
+    0
+}
+
+pub(crate) extern "win64" fn shlwapi_str_cmp_niw(
+    lhs: *const u16,
+    rhs: *const u16,
+    max_chars: i32,
+) -> i32 {
+    if lhs.is_null() || rhs.is_null() || max_chars <= 0 {
+        return 0;
+    }
+    let limit = usize::try_from(max_chars).unwrap_or(0);
+    for idx in 0..limit {
+        // SAFETY: Pemanggil menjamin `lhs`/`rhs` readable hingga `max_chars` atau NUL.
+        let (ra, rb) = unsafe { (lhs.add(idx).read_unaligned(), rhs.add(idx).read_unaligned()) };
+        let a = windows_runtime::net_crypto::crt_helpers::ascii_to_lower_u16(ra);
+        let b = windows_runtime::net_crypto::crt_helpers::ascii_to_lower_u16(rb);
+        if a != b || ra == 0 {
+            return i32::from(a) - i32::from(b);
+        }
+    }
+    0
 }
 
 pub(super) extern "win64" fn shlwapi_path_match_spec_w(file: *const u16, spec: *const u16) -> i32 {
@@ -465,11 +522,14 @@ pub(super) extern "win64" fn shlwapi_path_match_spec_w(file: *const u16, spec: *
     0
 }
 
-/// resolve_shlwapi_compat_symbol - Resolver 2 simbol tambahan `shlwapi.dll` Wave 5A.
+/// resolve_shlwapi_compat_symbol - Resolver simbol tambahan `shlwapi.dll`.
 pub fn resolve_shlwapi_compat_symbol(name: &str) -> Option<VirtualAddress> {
     let addr = match name {
         "PathMatchSpecW" => (shlwapi_path_match_spec_w as *const ()).addr(),
         "StrCmpW" => (shlwapi_str_cmp_w as *const ()).addr(),
+        "StrCmpIW" => (shlwapi_str_cmp_iw as *const ()).addr(),
+        "StrCmpNW" => (shlwapi_str_cmp_nw as *const ()).addr(),
+        "StrCmpNIW" => (shlwapi_str_cmp_niw as *const ()).addr(),
         _ => return None,
     };
     Some(VirtualAddress::new(u64::try_from(addr).ok()?))

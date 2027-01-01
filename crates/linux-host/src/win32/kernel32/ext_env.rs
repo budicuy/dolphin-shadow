@@ -75,7 +75,7 @@ pub(crate) fn set_initial_current_dir(dir: &str) {
     guard.extend_from_slice(dir.as_bytes());
 }
 
-pub(super) extern "win64" fn k32_get_command_line_w() -> *const u16 {
+pub(crate) extern "win64" fn k32_get_command_line_w() -> *const u16 {
     static FALLBACK_W: [u16; 9] = [
         b'a' as u16,
         b'p' as u16,
@@ -95,7 +95,7 @@ pub(super) extern "win64" fn k32_get_command_line_w() -> *const u16 {
     }
 }
 
-pub(super) extern "win64" fn k32_get_command_line_a() -> *const u8 {
+pub(crate) extern "win64" fn k32_get_command_line_a() -> *const u8 {
     static FALLBACK_A: &[u8] = b"app.exe\0";
     let ptr = CMD_LINE_UTF8_PTR.load(Ordering::Acquire);
     if ptr.is_null() {
@@ -122,12 +122,28 @@ pub(super) extern "win64" fn k32_get_startup_info_a(info: *mut StartupInfoWLayou
 }
 
 pub(super) extern "win64" fn k32_get_environment_strings_w() -> *mut u16 {
-    let raw = win64_heap_alloc(Handle::PROCESS_HEAP_HANDLE.0, 8, 4).cast::<u16>();
+    // Check if ENV_STORE has entries; otherwise return minimal valid block.
+    let store = ENV_STORE.lock();
+    let mut words: alloc::vec::Vec<u16> = alloc::vec::Vec::new();
+    for (k, v) in store.iter() {
+        if let (Ok(ks), Ok(vs)) = (core::str::from_utf8(k), core::str::from_utf8(v)) {
+            words.extend_from_slice(&utf8_to_utf16le(ks));
+            words.push(b'=' as u16);
+            words.extend_from_slice(&utf8_to_utf16le(vs));
+            words.push(0);
+        }
+    }
+    drop(store);
+    if words.is_empty() {
+        words.push(0);
+    }
+    words.push(0);
+    let bytes = words.len().saturating_mul(2);
+    let raw = win64_heap_alloc(Handle::PROCESS_HEAP_HANDLE.0, 8, u64::try_from(bytes).unwrap_or(4)).cast::<u16>();
     if !raw.is_null() {
-        // SAFETY: Dialokasikan 4 byte nol (`\0\0`).
+        // SAFETY: Dialokasikan `words.len() * 2` byte.
         unsafe {
-            raw.write_unaligned(0);
-            raw.add(1).write_unaligned(0);
+            core::ptr::copy_nonoverlapping(words.as_ptr(), raw, words.len());
         }
     }
     raw
@@ -301,16 +317,32 @@ pub(super) extern "win64" fn k32_expand_env_w(src: *const u16, dst: *mut u16, si
     needed
 }
 
+fn write_sys_dir_w(buf: *mut u16, size: u32, text: &str) -> u32 {
+    let needed = u32::try_from(text.encode_utf16().count().saturating_add(1)).unwrap_or(0);
+    if buf.is_null() || size < needed {
+        return needed;
+    }
+    write_wide_cstr(buf, size, text)
+}
+
+fn write_sys_dir_a(buf: *mut u8, size: u32, text: &str) -> u32 {
+    let needed = u32::try_from(text.len().saturating_add(1)).unwrap_or(0);
+    if buf.is_null() || size < needed {
+        return needed;
+    }
+    write_ansi_cstr(buf, size, text)
+}
+
 pub(super) extern "win64" fn k32_get_windows_dir_w(buf: *mut u16, size: u32) -> u32 {
-    write_wide_cstr(buf, size, r"C:\windows")
+    write_sys_dir_w(buf, size, r"C:\windows")
 }
 
 pub(super) extern "win64" fn k32_get_windows_dir_a(buf: *mut u8, size: u32) -> u32 {
-    write_ansi_cstr(buf, size, r"C:\windows")
+    write_sys_dir_a(buf, size, r"C:\windows")
 }
 
 pub(super) extern "win64" fn k32_get_system_dir_w(buf: *mut u16, size: u32) -> u32 {
-    write_wide_cstr(buf, size, r"C:\windows\system32")
+    write_sys_dir_w(buf, size, r"C:\windows\system32")
 }
 
 pub(super) extern "win64" fn k32_get_computer_name_w(buf: *mut u16, size_ptr: *mut u32) -> i32 {
@@ -906,7 +938,7 @@ pub(super) extern "win64" fn k32_set_end_of_file(handle: u64) -> i32 {
     i32::from(sys_ftruncate(fd, len).is_ok())
 }
 
-pub(super) extern "win64" fn k32_remove_directory_w(path: *const u16) -> i32 {
+pub(crate) extern "win64" fn k32_remove_directory_w(path: *const u16) -> i32 {
     let Some(bytes) = read_wide_string(path) else {
         return 0;
     };

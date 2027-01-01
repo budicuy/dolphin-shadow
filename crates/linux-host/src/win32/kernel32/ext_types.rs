@@ -44,25 +44,21 @@ pub(super) struct ProcessSnapSession {
 }
 
 pub(super) struct FileMappingRecord {
-    pub(super) id: u32,
     pub(super) fd: Option<FileDescriptor>,
     pub(super) size: usize,
     pub(super) writable: bool,
-}
-
-pub(super) struct MappedViewRecord {
-    pub(super) addr: usize,
-    pub(super) len: usize,
 }
 
 pub(super) static FIND_SESSIONS: crate::runtime::sync_primitives::FutexLock<alloc::vec::Vec<FindSession>> =
     crate::runtime::sync_primitives::FutexLock::new(alloc::vec::Vec::new());
 pub(super) static SNAP_SESSIONS: crate::runtime::sync_primitives::FutexLock<alloc::vec::Vec<ProcessSnapSession>> =
     crate::runtime::sync_primitives::FutexLock::new(alloc::vec::Vec::new());
-pub(super) static FILE_MAPPINGS: crate::runtime::sync_primitives::FutexLock<alloc::vec::Vec<FileMappingRecord>> =
-    crate::runtime::sync_primitives::FutexLock::new(alloc::vec::Vec::new());
-pub(super) static MAPPED_VIEWS: crate::runtime::sync_primitives::FutexLock<alloc::vec::Vec<MappedViewRecord>> =
-    crate::runtime::sync_primitives::FutexLock::new(alloc::vec::Vec::new());
+pub(super) static FILE_MAPPINGS: crate::runtime::sync_primitives::FutexLock<
+    alloc::collections::BTreeMap<u32, FileMappingRecord>,
+> = crate::runtime::sync_primitives::FutexLock::new(alloc::collections::BTreeMap::new());
+pub(super) static MAPPED_VIEWS: crate::runtime::sync_primitives::FutexLock<
+    alloc::collections::BTreeMap<usize, usize>,
+> = crate::runtime::sync_primitives::FutexLock::new(alloc::collections::BTreeMap::new());
 pub(super) static SLIST_LOCK: crate::runtime::sync_primitives::FutexLock<()> =
     crate::runtime::sync_primitives::FutexLock::new(());
 
@@ -82,26 +78,27 @@ pub(crate) fn register_inherited_file_mapping(
     writable: bool,
 ) -> u32 {
     let id = NEXT_MAP_ID.fetch_add(1, Ordering::Relaxed).max(1);
-    FILE_MAPPINGS.lock().push(FileMappingRecord {
+    FILE_MAPPINGS.lock().insert(
         id,
-        fd: Some(fd),
-        size,
-        writable,
-    });
+        FileMappingRecord {
+            fd: Some(fd),
+            size,
+            writable,
+        },
+    );
     id
 }
 
 /// file_mapping_size_for_id - Mengembalikan ukuran byte mapping berdasarkan ID internal.
 pub(crate) fn file_mapping_size_for_id(id: u32) -> Option<usize> {
-    let guard = FILE_MAPPINGS.lock();
-    guard.iter().find(|r| r.id == id).map(|r| r.size)
+    FILE_MAPPINGS.lock().get(&id).map(|r| r.size)
 }
 
 /// file_mapping_export_info - Mengekspor `(dup_fd, size, writable)` untuk pewarisan / `SCM_RIGHTS`.
 pub(crate) fn file_mapping_export_info(id: u32) -> Option<(FileDescriptor, usize, bool)> {
     let (fd, size, writable) = {
         let guard = FILE_MAPPINGS.lock();
-        let rec = guard.iter().find(|r| r.id == id)?;
+        let rec = guard.get(&id)?;
         (rec.fd?, rec.size, rec.writable)
     };
     let dup_fd = crate::platform::syscall::sys_dup(fd).ok()?;
@@ -110,27 +107,19 @@ pub(crate) fn file_mapping_export_info(id: u32) -> Option<(FileDescriptor, usize
 
 /// file_mapping_is_writable - Mengembalikan apakah handle `FileMapping` memiliki hak tulis.
 pub(crate) fn file_mapping_is_writable(id: u32) -> Option<bool> {
-    let guard = FILE_MAPPINGS.lock();
-    guard.iter().find(|r| r.id == id).map(|r| r.writable)
+    FILE_MAPPINGS.lock().get(&id).map(|r| r.writable)
 }
 
 /// set_file_mapping_writable - Memperbarui hak tulis handle `FileMapping` lokal hasil duplikasi.
 pub(crate) fn set_file_mapping_writable(id: u32, writable: bool) {
-    let mut guard = FILE_MAPPINGS.lock();
-    if let Some(rec) = guard.iter_mut().find(|r| r.id == id) {
+    if let Some(rec) = FILE_MAPPINGS.lock().get_mut(&id) {
         rec.writable = writable;
     }
 }
 
 /// release_file_mapping - Menutup fd duplikat dan menghapus metadata `CreateFileMapping*`.
 pub(crate) fn release_file_mapping(id: u32) {
-    let removed = {
-        let mut guard = FILE_MAPPINGS.lock();
-        guard
-            .iter()
-            .position(|rec| rec.id == id)
-            .map(|pos| guard.remove(pos))
-    };
+    let removed = FILE_MAPPINGS.lock().remove(&id);
     if let Some(rec) = removed
         && let Some(fd) = rec.fd
     {
@@ -572,17 +561,59 @@ pub(crate) extern "win64" fn k32_init_once_complete(
     1
 }
 
-pub(super) extern "win64" fn k32_init_cs_spin_count(cs: *mut CriticalSectionLayout, _spin: u32) -> i32 {
+#[repr(C, align(64))]
+struct CsDebugSlot([AtomicU64; 8]);
+
+const CS_DEBUG_SLOT_COUNT: usize = 512;
+static CS_DEBUG_SLOTS: [CsDebugSlot; CS_DEBUG_SLOT_COUNT] = [const {
+    CsDebugSlot([
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+    ])
+}; CS_DEBUG_SLOT_COUNT];
+static CS_DEBUG_NEXT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+pub(crate) fn assign_cs_debug_info(cs: *mut CriticalSectionLayout, spin: u32, flags: u32) {
+    if cs.is_null() {
+        return;
+    }
+    const CRITICAL_SECTION_NO_DEBUG_INFO: u32 = 0x0100_0000;
+    const RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO: u32 = 0x1000_0000;
+    let want_debug = (flags & RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO) != 0
+        || (flags & CRITICAL_SECTION_NO_DEBUG_INFO) == 0;
+    // SAFETY: `cs` non-null dan baru saja diinisialisasi oleh `CriticalSectionLayout::initialize`.
+    unsafe {
+        (*cs).spin_count = u64::from(spin & 0x00FF_FFFF);
+        if want_debug {
+            let idx = CS_DEBUG_NEXT.fetch_add(1, Ordering::Relaxed) & (CS_DEBUG_SLOT_COUNT - 1);
+            let slot_ptr = core::ptr::addr_of!(CS_DEBUG_SLOTS[idx]);
+            CS_DEBUG_SLOTS[idx].0[1].store(u64::try_from(cs.addr()).unwrap_or(0), Ordering::Relaxed);
+            (*cs).debug_info = u64::try_from(slot_ptr.addr()).unwrap_or(0);
+        } else {
+            (*cs).debug_info = 0;
+        }
+    }
+}
+
+pub(super) extern "win64" fn k32_init_cs_spin_count(cs: *mut CriticalSectionLayout, spin: u32) -> i32 {
     win64_initialize_critical_section(cs);
+    assign_cs_debug_info(cs, spin, 0);
     1
 }
 
 pub(super) extern "win64" fn k32_init_cs_ex(
     cs: *mut CriticalSectionLayout,
-    _spin: u32,
-    _flags: u32,
+    spin: u32,
+    flags: u32,
 ) -> i32 {
     win64_initialize_critical_section(cs);
+    assign_cs_debug_info(cs, spin, flags);
     1
 }
 

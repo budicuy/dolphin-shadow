@@ -55,14 +55,21 @@ pub(super) fn setup_static_tls(
         let rva_start = raw_start_va
             .checked_sub(preferred_base.as_u64())
             .ok_or(HostError::IoError("TLS start VA out of image"))?;
-        let rva = u32::try_from(rva_start).map_err(|_| HostError::IoError("TLS start overflow"))?;
-        let file_off = executable
-            .rva_to_file_offset(RelativeVirtualAddress::new(rva))?
-            .as_usize();
-        if file_off.saturating_add(template_len) > executable.raw_bytes().len() {
+        let rva_off =
+            usize::try_from(rva_start).map_err(|_| HostError::IoError("TLS start overflow"))?;
+        let rva_end = rva_off
+            .checked_add(template_len)
+            .ok_or(HostError::IoError("TLS template overflow"))?;
+        if rva_end > image_size {
             return Err(HostError::IoError("TLS template out of bounds"));
         }
-        template_buf.copy_from_slice(&executable.raw_bytes()[file_off..file_off + template_len]);
+        // Salin dari image terpetakan `base` (bukan `executable.raw_bytes()`) agar entri
+        // base relocation (`IMAGE_REL_BASED_DIR64`) di dalam `.tls` ikut ter-relokasi ke `actual_base`.
+        // SAFETY: `copy_and_relocate` memetakan `base` minimal `image_size` byte dan `rva_end <= image_size`.
+        unsafe {
+            let src = core::slice::from_raw_parts(base.byte_add(rva_off).as_ptr(), template_len);
+            template_buf.copy_from_slice(src);
+        }
     }
 
     let _ = thread_context.allocate_static_tls_block(slot, &template_buf, zero_fill)?;

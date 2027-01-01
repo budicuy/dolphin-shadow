@@ -44,3 +44,5 @@ mod iocp_timer;
 mod runtime;
 
 pub(crate) use self::core_api::{make_test_state, make_test_state_for_sibling};
+mod ext_io_sync;
+mod runtime_compat;

@@ -283,6 +283,8 @@ pub(super) fn store_wvt_state(
     let mut cert_contexts: Vec<*const super::cert_store::CertContextLayout> =
         Vec::with_capacity(raw_certs.len());
     if raw_certs.is_empty() {
+        // Jangan kembalikan CryptProviderCert dengan p_cert = NULL (mencegah null-deref di caller Windows).
+    } else if false {
         cert_layouts.push(CryptProviderCertLayout {
             cb_struct: u32::try_from(core::mem::size_of::<CryptProviderCertLayout>()).unwrap_or(48),
             f_trusted_root: i32::from(dw_error == WT_ERROR_SUCCESS),

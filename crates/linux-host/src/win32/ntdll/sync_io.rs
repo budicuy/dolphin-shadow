@@ -33,9 +33,44 @@ pub(crate) extern "win64" fn ntdll_wine_get_host_version(
     }
 }
 
-/// ntdll_wine_dbg_output - No-op sink output diagnostik kompatibilitas.
-pub(crate) extern "win64" fn ntdll_wine_dbg_output(_msg: *const u8) -> i32 {
-    0
+/// ntdll_wine_dbg_output - Sink output diagnostik kompatibilitas Wine (`__wine_dbg_output`).
+///
+/// Menulis ke `stderr` bila `DXVK_LOG_LEVEL` atau `DS_WINE_DBG` diset agar log DXVK/vkd3d
+/// terlihat langsung tanpa membebani jalur rilis normal.
+pub(crate) extern "win64" fn ntdll_wine_dbg_output(msg: *const u8) -> i32 {
+    use core::sync::atomic::{AtomicU8, Ordering};
+    static ENABLED: AtomicU8 = AtomicU8::new(0);
+    if msg.is_null() {
+        return 0;
+    }
+    let mode = match ENABLED.load(Ordering::Relaxed) {
+        0 => {
+            let on = crate::win32::kernel32::lookup_env_value(b"DXVK_LOG_LEVEL").is_some()
+                || crate::win32::kernel32::lookup_env_value(b"DS_WINE_DBG").is_some();
+            let v = if on { 2 } else { 1 };
+            ENABLED.store(v, Ordering::Relaxed);
+            v
+        }
+        v => v,
+    };
+    if mode != 2 {
+        return 0;
+    }
+    let mut len = 0usize;
+    // SAFETY: Pemanggil Wine/DXVK menjamin string C berakhir `\0`.
+    while len < 4096 && unsafe { msg.add(len).read() } != 0 {
+        len += 1;
+    }
+    if len == 0 {
+        return 0;
+    }
+    // SAFETY: Rentang `[msg, msg + len)` valid selama panggilan.
+    let bytes = unsafe { core::slice::from_raw_parts(msg, len) };
+    let _ = crate::platform::syscall::sys_write(
+        crate::platform::syscall::FileDescriptor::STANDARD_ERROR,
+        bytes,
+    );
+    i32::try_from(len).unwrap_or(i32::MAX)
 }
 
 /// ntdll_nt_set_event - Mensinyalkan objek event Win32 dan mengembalikan `NTSTATUS`.
@@ -173,4 +208,54 @@ pub(crate) extern "win64" fn ntdll_rtl_nt_status_to_dos_error(status: u32) -> u3
         0xC000_00BB => 50,  // STATUS_NOT_SUPPORTED -> ERROR_NOT_SUPPORTED
         _ => 317,
     }
+}
+
+/// resolve_ntdll_rtl_forward - Memetakan ekspor `Rtl*`/`VerSetConditionMask` `ntdll.dll` ke handler `kernel32`.
+pub(crate) fn resolve_ntdll_rtl_forward(name: &str) -> Option<portable_executable::VirtualAddress> {
+    let k32_name = match name {
+        "RtlAcquireSRWLockExclusive" => "AcquireSRWLockExclusive",
+        "RtlAcquireSRWLockShared" => "AcquireSRWLockShared",
+        "RtlReleaseSRWLockExclusive" => "ReleaseSRWLockExclusive",
+        "RtlReleaseSRWLockShared" => "ReleaseSRWLockShared",
+        "RtlInitializeSRWLock" => "InitializeSRWLock",
+        "RtlTryAcquireSRWLockExclusive" => "TryAcquireSRWLockExclusive",
+        "RtlInitializeCriticalSection" => "InitializeCriticalSection",
+        "RtlEnterCriticalSection" => "EnterCriticalSection",
+        "RtlLeaveCriticalSection" => "LeaveCriticalSection",
+        "RtlDeleteCriticalSection" => "DeleteCriticalSection",
+        "RtlTryEnterCriticalSection" => "TryEnterCriticalSection",
+        "RtlAllocateHeap" => "HeapAlloc",
+        "RtlReAllocateHeap" => "HeapReAlloc",
+        "RtlSizeHeap" => "HeapSize",
+        "RtlEncodePointer" => "EncodePointer",
+        "RtlExitUserThread" => "ExitThread",
+        "RtlInitializeSListHead" => "InitializeSListHead",
+        "RtlInterlockedPushEntrySList" => "InterlockedPushEntrySList",
+        "RtlInterlockedPopEntrySList" => "InterlockedPopEntrySList",
+        "RtlInterlockedFlushSList" => "InterlockedFlushSList",
+        "RtlQueryDepthSList" => "QueryDepthSList",
+        "RtlUnwindEx" => "RtlUnwindEx",
+        "RtlVirtualUnwind" => "RtlVirtualUnwind",
+        "RtlFreeHeap" => "HeapFree",
+        "RtlLookupFunctionEntry" => "RtlLookupFunctionEntry",
+        "RtlCaptureContext" => "RtlCaptureContext",
+        "RtlRestoreContext" => "RtlRestoreContext",
+        "RtlInitializeCriticalSectionEx" => "InitializeCriticalSectionEx",
+        "RtlInitializeCriticalSectionAndSpinCount" => "InitializeCriticalSectionAndSpinCount",
+        "RtlInitializeConditionVariable" => "InitializeConditionVariable",
+        "RtlWakeConditionVariable" => "WakeConditionVariable",
+        "RtlWakeAllConditionVariable" => "WakeAllConditionVariable",
+        "RtlRestoreLastWin32Error" => "SetLastError",
+        "RtlRaiseException" => "RaiseException",
+        "RtlUnwind" => "RtlUnwind",
+        "RtlRunOnceExecuteOnce" => "InitOnceExecuteOnce",
+        "RtlQueryPerformanceCounter" => "QueryPerformanceCounter",
+        "RtlQueryPerformanceFrequency" => "QueryPerformanceFrequency",
+        "RtlExitUserProcess" => "ExitProcess",
+        "VerSetConditionMask" => "VerSetConditionMask",
+        _ => return None,
+    };
+    crate::win32::kernel32::resolve_kernel32_symbol(portable_executable::SymbolLookup::Name(
+        k32_name,
+    ))
 }

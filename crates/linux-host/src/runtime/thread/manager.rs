@@ -16,7 +16,6 @@ use crate::HostError;
 use crate::platform::allocator::MmapAllocator;
 use crate::runtime::module_loader::{DllCallReason, PendingModuleCallback, StaticTlsTemplate};
 use crate::platform::syscall::{sys_close, sys_futex_wait_cleartid, sys_munmap};
-use super::bootstrap::spawn_guest_thread;
 
 pub(super) const PAGE_SIZE: usize = 4096;
 pub(super) const DEFAULT_STACK_SIZE: usize = 1024 * 1024;
@@ -63,6 +62,8 @@ pub struct ThreadLaunchRequest {
     pub callbacks_provider: ThreadCallbackProvider,
     /// Hook pembersihan dan keluar thread.
     pub exit_hook: ThreadExitHook,
+    /// `true` bila pemanggil menyertakan `CREATE_SUSPENDED` (`0x0000_0004`).
+    pub create_suspended: bool,
 }
 
 /// ThreadSpawner - Trait pluggable pembuat thread OS (`clone()` vs `pthread_create`).
@@ -101,17 +102,7 @@ impl ThreadSpawner for RawCloneSpawner {
         &self,
         request: ThreadLaunchRequest,
     ) -> Result<(NonNull<ThreadControlBlock>, ThreadId), HostError> {
-        spawn_guest_thread(
-            request.id,
-            request.done_event,
-            request.peb_image_base,
-            request.tls_templates,
-            request.stack_size_bytes,
-            request.start_routine,
-            request.parameter,
-            request.callbacks_provider,
-            request.exit_hook,
-        )
+        super::bootstrap::spawn_guest_thread_with_flags(request)
     }
 
     fn exit_current_thread(&self, _code: u32) -> ! {
@@ -136,6 +127,7 @@ pub struct ThreadControlBlock {
     pub(super) dbg_hidden: AtomicBool,
     pub(super) win32_start_address: AtomicU64,
     pub(super) teb_base: AtomicU64,
+    pub(super) start_suspend_count: AtomicU32,
     pub(super) ref_count: AtomicU32,
     pub(super) has_exited: AtomicBool,
 }
@@ -272,6 +264,62 @@ impl ThreadControlBlock {
         self.teb_base.load(Ordering::Acquire)
     }
 
+    /// set_initial_suspended - Menandai thread dimulai dalam keadaan `CREATE_SUSPENDED` (count = 1).
+    pub fn set_initial_suspended(&self) {
+        self.start_suspend_count.store(1, Ordering::Release);
+    }
+
+    /// wait_while_initial_suspended - Memblokir thread baru di gerbang `CREATE_SUSPENDED` hingga `ResumeThread`.
+    pub fn wait_while_initial_suspended(&self) {
+        loop {
+            let cur = self.start_suspend_count.load(Ordering::Acquire);
+            if cur == 0 {
+                break;
+            }
+            let _ = crate::platform::syscall::sys_futex_wait(&self.start_suspend_count, cur, None);
+        }
+    }
+
+    /// try_resume_initial_suspend - Menurunkan suspend count awal; mengembalikan `Some(prev)` jika tertahan.
+    pub fn try_resume_initial_suspend(&self) -> Option<u32> {
+        loop {
+            let cur = self.start_suspend_count.load(Ordering::Acquire);
+            if cur == 0 {
+                return None;
+            }
+            if self
+                .start_suspend_count
+                .compare_exchange_weak(cur, cur - 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                if cur == 1 {
+                    let _ = crate::platform::syscall::sys_futex_wake(
+                        &self.start_suspend_count,
+                        i32::MAX,
+                    );
+                }
+                return Some(cur);
+            }
+        }
+    }
+
+    /// try_increment_initial_suspend - Menaikkan suspend count awal jika thread masih tertahan di gerbang awal.
+    pub fn try_increment_initial_suspend(&self) -> Option<u32> {
+        loop {
+            let cur = self.start_suspend_count.load(Ordering::Acquire);
+            if cur == 0 {
+                return None;
+            }
+            if self
+                .start_suspend_count
+                .compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return Some(cur);
+            }
+        }
+    }
+
     /// mark_exited - Menyimpan exit code akhir thread sebelum `done_event` di-signal.
     ///
     /// # Parameters
@@ -345,6 +393,7 @@ impl ThreadControlBlock {
                 dbg_hidden: AtomicBool::new(false),
                 win32_start_address: AtomicU64::new(0),
                 teb_base: AtomicU64::new(0),
+                start_suspend_count: AtomicU32::new(0),
                 ref_count: AtomicU32::new(2),
                 has_exited: AtomicBool::new(false),
             });
@@ -401,6 +450,7 @@ impl ThreadControlBlock {
                 dbg_hidden: AtomicBool::new(false),
                 win32_start_address: AtomicU64::new(0),
                 teb_base: AtomicU64::new(0),
+                start_suspend_count: AtomicU32::new(0),
                 ref_count: AtomicU32::new(1),
                 has_exited: AtomicBool::new(false),
             });

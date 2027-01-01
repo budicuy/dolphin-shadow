@@ -169,9 +169,13 @@ pub(crate) extern "win64" fn msvcrt_fread(
     }
     while read_total < total {
         match sys_read(fd, &mut slice[read_total..]) {
-            Ok(0) => break,
+            Ok(0) => {
+                crt_file_set_flag(stream, CRT_FLAG_EOF);
+                break;
+            }
             Ok(n) => read_total = read_total.saturating_add(n),
             Err(err) => {
+                crt_file_set_flag(stream, CRT_FLAG_ERR);
                 set_crt_errno(err.0);
                 break;
             }
@@ -211,6 +215,7 @@ pub(crate) extern "win64" fn msvcrt_fwrite(
             Ok(0) => break,
             Ok(n) => written_total = written_total.saturating_add(n),
             Err(err) => {
+                crt_file_set_flag(stream, CRT_FLAG_ERR);
                 set_crt_errno(err.0);
                 break;
             }
@@ -430,7 +435,10 @@ pub(super) fn alloc_crt_file_for_fd(fd: FileDescriptor) -> *mut CrtFile {
                 open: true,
                 pushback: -1,
                 pushback_w: -1,
-                reserved: [0; 32],
+                buf_ptr: core::ptr::null_mut(),
+                buf_base: core::ptr::null_mut(),
+                buf_cnt: 0,
+                reserved: [0; 12],
             });
         }
         state.crt_files.push(typed);
@@ -782,8 +790,10 @@ pub(crate) extern "win64" fn msvcrt_fseek(stream: *mut CrtFile, offset: i32, ori
         if let Some(entry) = state.crt_files.iter_mut().find(|p| p.as_ptr() == stream) {
             // SAFETY: `entry` dimiliki oleh `state.crt_files`.
             unsafe {
-                entry.as_mut().pushback = -1;
-                entry.as_mut().pushback_w = -1;
+                let f = entry.as_mut();
+                f.pushback = -1;
+                f.pushback_w = -1;
+                f.reserved[0] &= !CRT_FLAG_EOF;
             }
         }
     });
@@ -846,8 +856,10 @@ pub(crate) extern "win64" fn msvcrt_fsetpos(stream: *mut CrtFile, pos_in: *const
         if let Some(entry) = state.crt_files.iter_mut().find(|p| p.as_ptr() == stream) {
             // SAFETY: `entry` dimiliki oleh `state.crt_files`.
             unsafe {
-                entry.as_mut().pushback = -1;
-                entry.as_mut().pushback_w = -1;
+                let f = entry.as_mut();
+                f.pushback = -1;
+                f.pushback_w = -1;
+                f.reserved[0] &= !CRT_FLAG_EOF;
             }
         }
     });
@@ -859,21 +871,29 @@ pub(crate) extern "win64" fn msvcrt_fsetpos(stream: *mut CrtFile, pos_in: *const
 }
 
 pub(crate) extern "win64" fn msvcrt_getc(stream: *mut CrtFile) -> i32 {
-    let pushed = with_active_runtime(|state| {
+    let state_info = with_active_runtime(|state| {
         let entry = state.crt_files.iter_mut().find(|p| p.as_ptr() == stream)?;
         // SAFETY: `entry` dimiliki oleh `state.crt_files`.
         let file = unsafe { entry.as_mut() };
+        if !file.open {
+            return Some((false, -1, false));
+        }
         if file.pushback >= 0 {
             let b = file.pushback;
             file.pushback = -1;
-            Some(b)
-        } else {
-            None
+            return Some((true, b, false));
         }
+        let is_eof = (file.reserved[0] & CRT_FLAG_EOF) != 0;
+        Some((true, -1, is_eof))
     })
     .flatten();
-    if let Some(b) = pushed {
+    if let Some((true, b, _)) = state_info
+        && b >= 0
+    {
         return b;
+    }
+    if let Some((_, _, true)) = state_info {
+        return -1;
     }
     let Some(fd) = lookup_open_crt_fd_any(stream) else {
         return -1;
@@ -881,7 +901,14 @@ pub(crate) extern "win64" fn msvcrt_getc(stream: *mut CrtFile) -> i32 {
     let mut byte = [0u8; 1];
     match sys_read(fd, &mut byte) {
         Ok(1) => i32::from(byte[0]),
-        _ => -1,
+        Ok(0) => {
+            crt_file_set_flag(stream, CRT_FLAG_EOF);
+            -1
+        }
+        _ => {
+            crt_file_set_flag(stream, CRT_FLAG_ERR);
+            -1
+        }
     }
 }
 
@@ -913,7 +940,11 @@ pub(crate) extern "win64" fn msvcrt_ungetc(ch: i32, stream: *mut CrtFile) -> i32
     let stored = with_active_runtime(|state| {
         let entry = state.crt_files.iter_mut().find(|p| p.as_ptr() == stream)?;
         // SAFETY: `entry` dimiliki oleh `state.crt_files`.
-        unsafe { entry.as_mut().pushback = byte };
+        unsafe {
+            let f = entry.as_mut();
+            f.pushback = byte;
+            f.reserved[0] &= !CRT_FLAG_EOF;
+        }
         Some(byte)
     })
     .flatten();
@@ -928,7 +959,11 @@ pub(crate) extern "win64" fn msvcrt_ungetwc(ch: i32, stream: *mut CrtFile) -> i3
     let stored = with_active_runtime(|state| {
         let entry = state.crt_files.iter_mut().find(|p| p.as_ptr() == stream)?;
         // SAFETY: `entry` dimiliki oleh `state.crt_files`.
-        unsafe { entry.as_mut().pushback_w = val };
+        unsafe {
+            let f = entry.as_mut();
+            f.pushback_w = val;
+            f.reserved[0] &= !CRT_FLAG_EOF;
+        }
         Some(val)
     })
     .flatten();

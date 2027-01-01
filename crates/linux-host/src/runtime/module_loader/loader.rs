@@ -48,6 +48,7 @@ impl ModuleLoader {
             filesystem,
             dll_directory: None,
             exe_directory: None,
+            system32_override_dlls: SmallVec::new(),
             module_section_prots: Vec::new(),
             module_page_prots: Vec::new(),
             common_trap_handler,
@@ -72,6 +73,24 @@ impl ModuleLoader {
             buf.extend_from_slice(s.as_bytes());
             buf
         });
+    }
+
+    /// set_system32_override_dlls - Mengatur basename DLL yang diprioritaskan dari `C:\windows\system32\`.
+    pub fn set_system32_override_dlls(&mut self, dlls: &[SmallVec<[u8; 64]>]) {
+        self.system32_override_dlls.clear();
+        for item in dlls {
+            self.system32_override_dlls.push(item.clone());
+        }
+    }
+
+    /// image_resource_dir - Mengembalikan `(base, image_size, rsrc_rva, rsrc_size)` modul PE terpetakan.
+    pub(crate) fn image_resource_dir(
+        &self,
+        handle: ModuleHandle,
+    ) -> Option<(NonNull<u8>, usize, RelativeVirtualAddress, u32)> {
+        let img = self.images.iter().find(|im| im.handle == handle)?;
+        let (rsrc_rva, rsrc_size) = img.rsrc_dir?;
+        Some((img.base, img.image_size, rsrc_rva, rsrc_size))
     }
 
     /// filesystem_mut - Mengembalikan referensi mutable ke `HostFilesystem`.
@@ -334,7 +353,7 @@ impl ModuleLoader {
         {
             return Some(prot);
         }
-        Some(0x02) // Default header PE: PAGE_READONLY.
+        None
     }
 
     /// query_module_region - Mengembalikan `MemoryBasicInformation` (`MEM_IMAGE`) untuk halaman modul PE.
@@ -518,6 +537,7 @@ impl ModuleLoader {
             tls_template: Vec::new(),
             tls_zero_fill: 0,
             pdata_dir,
+            rsrc_dir: None,
             readable_spans,
         });
     }
@@ -637,6 +657,24 @@ impl ModuleLoader {
     }
 
     pub(super) fn resolve_dll_path_with_fallbacks(&self, name: &str, basename: &str) -> Result<SmallVec<[u8; 256]>, HostError> {
+        let lower_base = normalize_ascii_lower(basename);
+        let force_sys32 = self.system32_override_dlls.iter().any(|entry| {
+            let mut norm = SmallVec::<[u8; 64]>::new();
+            for &b in entry.iter() {
+                norm.push(b.to_ascii_lowercase());
+            }
+            norm.as_slice() == lower_base.as_slice()
+        });
+        if force_sys32 {
+            let mut sys32 = SmallVec::<[u8; 128]>::new();
+            sys32.extend_from_slice(br"C:\windows\system32\");
+            sys32.extend_from_slice(basename.as_bytes());
+            if let Ok(sys32_str) = core::str::from_utf8(&sys32)
+                && let Ok(path) = self.filesystem.resolve_existing_path(sys32_str)
+            {
+                return Ok(path);
+            }
+        }
         if let Ok(path) = self.filesystem.resolve_existing_path(name) {
             return Ok(path);
         }
@@ -724,18 +762,20 @@ impl ModuleLoader {
         }
         let (new_handle, image_size, disk_bytes) =
             crate::win32::pe_export_image::cached_mapped_builtin_for(canonical_name, resolver)?;
-        let cfg = crate::win32::pe_export_image::current_pe_synth_config();
-        let stamp = crate::platform::prefix_materializer::stamp_key_for_pe(
-            canonical_name,
-            &disk_bytes,
-            cfg.compat_builtin_dos_stub,
-        );
-        let _ = crate::platform::prefix_materializer::materialize_builtin_pe_on_disk(
-            &self.filesystem,
-            canonical_name,
-            &disk_bytes,
-            stamp,
-        );
+        if priority == windows_runtime::core::module_table::BuiltinPriority::OverrideDisk {
+            let cfg = crate::win32::pe_export_image::current_pe_synth_config();
+            let stamp = crate::platform::prefix_materializer::stamp_key_for_pe(
+                canonical_name,
+                &disk_bytes,
+                cfg.compat_builtin_dos_stub,
+            );
+            let _ = crate::platform::prefix_materializer::materialize_builtin_pe_on_disk(
+                &self.filesystem,
+                canonical_name,
+                &disk_bytes,
+                stamp,
+            );
+        }
         let mut win_path = SmallVec::<[u8; 128]>::new();
         win_path.extend_from_slice(br"C:\windows\system32\");
         win_path.extend_from_slice(canonical_name.as_bytes());

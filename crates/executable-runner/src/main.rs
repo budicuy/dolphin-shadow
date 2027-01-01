@@ -223,6 +223,7 @@ extern "C" fn runner_main(argc: usize, argv: *const *const u8) -> ! {
             block_first_net_req,
             stub_wintrust,
             compat_builtin_dos_stub,
+            elevated_token,
             driver_mode,
             trace_filter,
             loader_trace,
@@ -277,6 +278,10 @@ extern "C" fn runner_main(argc: usize, argv: *const *const u8) -> ! {
                 stub_wintrust,
                 driver_mode,
                 compat_builtin_dos_stub,
+                elevated_token,
+                disabled_exes: SmallVec::new(),
+                system32_override_dlls: SmallVec::new(),
+                virtual_files: SmallVec::new(),
             };
             let mut rebuilt_cmdline = alloc::string::String::new();
             let guest_cmdline_opt = if !guest_args.is_empty() {

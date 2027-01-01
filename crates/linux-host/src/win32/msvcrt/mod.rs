@@ -10,7 +10,15 @@ mod stl_stubs;
 mod string_math;
 #[cfg(test)]
 mod tests;
-mod ucrt;
+pub(crate) mod ucrt;
+pub(crate) mod ucrt_eh_rtti;
+pub(crate) mod ucrt_ext;
+mod ucrt_ext_io;
+mod ucrt_sdk_ext;
+mod ucrt_sdk_scanf;
+mod ucrt_startup_math;
+pub(crate) mod ucrt_wine_compat;
+mod ucrt_wine_math;
 mod vcruntime;
 
 pub use crate::win32::handles::{
@@ -103,11 +111,57 @@ pub struct CrtFile {
     pub pushback: i32,
     /// Slot pushback wide char untuk `ungetwc` (`-1` bila kosong).
     pub pushback_w: i32,
+    /// Pointer posisi buffer stream (`_ptr`, selalu null pada mode unbuffered).
+    pub buf_ptr: *mut u8,
+    /// Pointer awal buffer stream (`_base`, selalu null pada mode unbuffered).
+    pub buf_base: *mut u8,
+    /// Sisa byte di buffer stream (`_cnt`, selalu 0 pada mode unbuffered).
+    pub buf_cnt: i32,
     /// Padding penyelarasan hingga 48 byte sesuai `sizeof(FILE)` x64.
-    pub reserved: [u8; 32],
+    pub reserved: [u8; 12],
 }
 
 const _: () = assert!(core::mem::size_of::<CrtFile>() == 48);
+
+pub(super) const CRT_FLAG_EOF: u8 = 0x01;
+pub(super) const CRT_FLAG_ERR: u8 = 0x02;
+
+pub(super) fn crt_file_set_flag(stream: *mut CrtFile, flag: u8) {
+    if stream.is_null() {
+        return;
+    }
+    let _ = with_active_runtime(|state| {
+        if let Some(entry) = state.crt_files.iter_mut().find(|p| p.as_ptr() == stream) {
+            // SAFETY: `entry` dimiliki dan dikelola oleh `state.crt_files`.
+            unsafe { entry.as_mut().reserved[0] |= flag };
+        }
+    });
+}
+
+pub(super) fn crt_file_clear_flags(stream: *mut CrtFile, mask: u8) {
+    if stream.is_null() {
+        return;
+    }
+    let _ = with_active_runtime(|state| {
+        if let Some(entry) = state.crt_files.iter_mut().find(|p| p.as_ptr() == stream) {
+            // SAFETY: `entry` dimiliki dan dikelola oleh `state.crt_files`.
+            unsafe { entry.as_mut().reserved[0] &= !mask };
+        }
+    });
+}
+
+pub(super) fn crt_file_has_flag(stream: *mut CrtFile, flag: u8) -> bool {
+    if stream.is_null() {
+        return false;
+    }
+    with_active_runtime(|state| {
+        let entry = state.crt_files.iter().find(|p| p.as_ptr() == stream)?;
+        // SAFETY: `entry` dimiliki dan dikelola oleh `state.crt_files`.
+        Some((unsafe { entry.as_ref().reserved[0] } & flag) != 0)
+    })
+    .flatten()
+    .unwrap_or(false)
+}
 
 static mut STANDARD_IOB: [CrtFile; 3] = [
     CrtFile {
@@ -115,21 +169,30 @@ static mut STANDARD_IOB: [CrtFile; 3] = [
         open: true,
         pushback: -1,
         pushback_w: -1,
-        reserved: [0; 32],
+        buf_ptr: core::ptr::null_mut(),
+        buf_base: core::ptr::null_mut(),
+        buf_cnt: 0,
+        reserved: [0; 12],
     },
     CrtFile {
         fd: FileDescriptor::STANDARD_OUTPUT,
         open: true,
         pushback: -1,
         pushback_w: -1,
-        reserved: [0; 32],
+        buf_ptr: core::ptr::null_mut(),
+        buf_base: core::ptr::null_mut(),
+        buf_cnt: 0,
+        reserved: [0; 12],
     },
     CrtFile {
         fd: FileDescriptor::STANDARD_ERROR,
         open: true,
         pushback: -1,
         pushback_w: -1,
-        reserved: [0; 32],
+        buf_ptr: core::ptr::null_mut(),
+        buf_base: core::ptr::null_mut(),
+        buf_cnt: 0,
+        reserved: [0; 12],
     },
 ];
 
@@ -332,26 +395,56 @@ pub(super) fn alloc_crt_bytes(size: usize, align: usize, zeroed: bool) -> *mut u
     }
 }
 
+pub(super) fn read_aligned_crt_base(mem: *const u8) -> Option<*mut u8> {
+    if mem.is_null() || mem.addr() < 16 {
+        return None;
+    }
+    let hdr_ptr = mem.wrapping_sub(16);
+    let owned = crate::runtime::state::with_active_heap(|pool| pool.contains_pointer(hdr_ptr))
+        .unwrap_or(false);
+    if !owned {
+        return None;
+    }
+    // SAFETY: `contains_pointer(hdr_ptr)` menjamin `[mem - 16, mem)` berada di dalam blok hidup heap proses.
+    let magic = unsafe { hdr_ptr.cast::<u64>().read() };
+    if magic != ALIGNED_CRT_MAGIC {
+        return None;
+    }
+    // SAFETY: Header aligned menyimpan pointer `base` asli di `mem - 8`.
+    let orig_addr = unsafe { usize::try_from(hdr_ptr.cast::<u64>().add(1).read()).unwrap_or(0) };
+    Some(core::ptr::with_exposed_provenance_mut::<u8>(orig_addr))
+}
+
 pub(super) fn free_crt_bytes(mem: *mut u8) {
     if mem.is_null() {
         return;
     }
-    // SAFETY: Blok hasil `_aligned_malloc` (> 16B) maupun `active_heap_alloc` selalu memiliki
-    // header 16 byte valid tepat sebelum `mem` (`ALIGNED_CRT_MAGIC` atau `SlabHeader`/`LargeHeader`).
-    let magic = unsafe { mem.sub(16).cast::<u64>().read() };
-    if magic == ALIGNED_CRT_MAGIC {
-        // SAFETY: Header aligned menyimpan pointer `base` asli di `mem - 8`.
-        unsafe {
-            let hdr = mem.sub(16).cast::<u64>();
-            let orig_addr = usize::try_from(hdr.add(1).read()).unwrap_or(0);
-            hdr.write(0);
-            let orig_ptr = core::ptr::with_exposed_provenance_mut::<u8>(orig_addr);
-            let _ = crate::win32::kernel32::active_heap_free(orig_ptr);
+    let pending_unmap = crate::runtime::state::with_active_heap(|pool| {
+        if mem.addr() >= 16 {
+            let hdr_ptr = mem.wrapping_sub(16);
+            if pool.contains_pointer(hdr_ptr) {
+                // SAFETY: `contains_pointer(hdr_ptr)` menjamin `[mem - 16, mem)` berada di dalam blok hidup heap proses.
+                let magic = unsafe { hdr_ptr.cast::<u64>().read() };
+                if magic == ALIGNED_CRT_MAGIC {
+                    // SAFETY: Header aligned menyimpan pointer `base` asli di `mem - 8`.
+                    let orig_addr = unsafe {
+                        usize::try_from(hdr_ptr.cast::<u64>().add(1).read()).unwrap_or(0)
+                    };
+                    // SAFETY: Bersihkan magic sebelum melepas blok dasar di dalam kunci yang sama.
+                    unsafe { hdr_ptr.cast::<u64>().write(0) };
+                    let orig_ptr = core::ptr::with_exposed_provenance_mut::<u8>(orig_addr);
+                    // SAFETY: `orig_ptr` divalidasi oleh `free_detached`.
+                    return unsafe { pool.free_detached(orig_ptr).1 };
+                }
+            }
         }
-        return;
+        // SAFETY: `free_detached` memvalidasi kepemilikan `mem` di dalam pool heap proses.
+        unsafe { pool.free_detached(mem).1 }
+    })
+    .flatten();
+    if let Some((base_nn, map_len)) = pending_unmap {
+        let _ = crate::platform::syscall::sys_munmap(base_nn, map_len);
     }
-    // SAFETY: `mem` dialokasikan langsung melalui `active_heap_alloc` (`align <= 16`).
-    let _ = unsafe { crate::win32::kernel32::active_heap_free(mem) };
 }
 
 pub(super) fn open_crt_stream(path: &str, mode: &str) -> *mut CrtFile {
@@ -387,7 +480,10 @@ pub(super) fn open_crt_stream(path: &str, mode: &str) -> *mut CrtFile {
                 open: true,
                 pushback: -1,
                 pushback_w: -1,
-                reserved: [0; 32],
+                buf_ptr: core::ptr::null_mut(),
+                buf_base: core::ptr::null_mut(),
+                buf_cnt: 0,
+                reserved: [0; 12],
             });
         }
         state.crt_files.push(typed);

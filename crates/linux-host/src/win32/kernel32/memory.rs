@@ -17,13 +17,21 @@ use crate::platform::syscall::{
     FileDescriptor, MADV_DONTNEED, PROT_NONE, sys_madvise, sys_mprotect, sys_munmap,
 };
 
+/// EXEC_HEAP_HANDLE - Handle heap terpisah dengan `PROT_EXEC` untuk `HeapCreate(HEAP_CREATE_ENABLE_EXECUTE)`.
+pub(crate) const EXEC_HEAP_HANDLE: Handle = Handle(0x0000_0000_0010_0001);
+
 pub extern "win64" fn win64_heap_alloc(heap: u64, flags: u32, bytes: u64) -> *mut u8 {
-    let ptr = if Handle(heap) != Handle::PROCESS_HEAP_HANDLE {
+    let h = Handle(heap);
+    let ptr = if h != Handle::PROCESS_HEAP_HANDLE && h != EXEC_HEAP_HANDLE {
         set_current_last_error(Win32Error::ERROR_INVALID_HANDLE.0);
         core::ptr::null_mut()
     } else if let Ok(size) = usize::try_from(bytes) {
         let zero_init = (flags & HEAP_ZERO_MEMORY) != 0;
-        let allocated = active_heap_alloc(size, zero_init);
+        let allocated = if h == EXEC_HEAP_HANDLE {
+            active_exec_heap_alloc(size, zero_init)
+        } else {
+            active_heap_alloc(size, zero_init)
+        };
         if allocated.is_null() {
             set_current_last_error(Win32Error::ERROR_NOT_ENOUGH_MEMORY.0);
         }
@@ -32,7 +40,7 @@ pub extern "win64" fn win64_heap_alloc(heap: u64, flags: u32, bytes: u64) -> *mu
         set_current_last_error(Win32Error::ERROR_NOT_ENOUGH_MEMORY.0);
         core::ptr::null_mut()
     };
-    trace_named_call(
+    crate::runtime::state::trace_hot_call(
         "kernel32.dll",
         "HeapAlloc",
         u64::try_from(ptr.addr()).unwrap_or(0),
@@ -40,19 +48,29 @@ pub extern "win64" fn win64_heap_alloc(heap: u64, flags: u32, bytes: u64) -> *mu
     ptr
 }
 
-pub(super) extern "win64" fn win64_heap_realloc(
+/// win64_heap_realloc - Mengubah ukuran blok memori heap proses atau heap executable.
+///
+/// # Safety
+/// Pemanggil wajib meneruskan `mem` null atau pointer dari `win64_heap_alloc`/`win64_heap_realloc`.
+pub unsafe extern "win64" fn win64_heap_realloc(
     heap: u64,
     flags: u32,
     mem: *mut u8,
     bytes: u64,
 ) -> *mut u8 {
-    let ptr = if Handle(heap) != Handle::PROCESS_HEAP_HANDLE {
+    let h = Handle(heap);
+    let ptr = if h != Handle::PROCESS_HEAP_HANDLE && h != EXEC_HEAP_HANDLE {
         set_current_last_error(Win32Error::ERROR_INVALID_HANDLE.0);
         core::ptr::null_mut()
     } else if let Ok(new_size) = usize::try_from(bytes) {
         let zero_new = (flags & HEAP_ZERO_MEMORY) != 0;
-        // SAFETY: Kontrak `HeapReAlloc` Win32 mewajibkan `mem` berasal dari `HeapAlloc`/`HeapReAlloc`.
-        let reallocated = unsafe { active_heap_realloc(mem, new_size, zero_new) };
+        let reallocated = if h == EXEC_HEAP_HANDLE {
+            // SAFETY: Kontrak `HeapReAlloc` Win32 mewajibkan `mem` berasal dari `EXEC_HEAP_HANDLE`.
+            unsafe { active_exec_heap_realloc(mem, new_size, zero_new) }
+        } else {
+            // SAFETY: Kontrak `HeapReAlloc` Win32 mewajibkan `mem` berasal dari `PROCESS_HEAP_HANDLE`.
+            unsafe { active_heap_realloc(mem, new_size, zero_new) }
+        };
         if reallocated.is_null() {
             set_current_last_error(Win32Error::ERROR_INVALID_PARAMETER.0);
         }
@@ -61,7 +79,7 @@ pub(super) extern "win64" fn win64_heap_realloc(
         set_current_last_error(Win32Error::ERROR_NOT_ENOUGH_MEMORY.0);
         core::ptr::null_mut()
     };
-    trace_named_call(
+    crate::runtime::state::trace_hot_call(
         "kernel32.dll",
         "HeapReAlloc",
         u64::try_from(ptr.addr()).unwrap_or(0),
@@ -69,31 +87,39 @@ pub(super) extern "win64" fn win64_heap_realloc(
     ptr
 }
 
-/// win64_heap_free - Membebaskan blok memori dari heap proses default.
+/// win64_heap_free - Membebaskan blok memori dari heap proses default atau heap executable.
 ///
 /// # Safety
 /// Pemanggil wajib meneruskan `mem` null atau pointer dari `win64_heap_alloc`/`win64_heap_realloc`.
 pub unsafe extern "win64" fn win64_heap_free(heap: u64, _flags: u32, mem: *mut u8) -> i32 {
-    let ok = if Handle(heap) != Handle::PROCESS_HEAP_HANDLE {
+    let h = Handle(heap);
+    let ok = if h != Handle::PROCESS_HEAP_HANDLE && h != EXEC_HEAP_HANDLE {
         set_current_last_error(Win32Error::ERROR_INVALID_HANDLE.0);
         0
     } else if mem.is_null() {
         1
     } else {
-        // SAFETY: Kontrak `HeapFree` Win32 mewajibkan `mem` null atau berasal dari `HeapAlloc`/`HeapReAlloc`.
-        if unsafe { active_heap_free(mem) } {
+        let freed = if h == EXEC_HEAP_HANDLE {
+            // SAFETY: Kontrak `HeapFree` Win32 mewajibkan `mem` null atau berasal dari `EXEC_HEAP_HANDLE`.
+            unsafe { active_exec_heap_free(mem) }
+        } else {
+            // SAFETY: Kontrak `HeapFree` Win32 mewajibkan `mem` null atau berasal dari `PROCESS_HEAP_HANDLE`.
+            unsafe { active_heap_free(mem) }
+        };
+        if freed {
             1
         } else {
             set_current_last_error(Win32Error::ERROR_INVALID_PARAMETER.0);
             0
         }
     };
-    trace_named_call("kernel32.dll", "HeapFree", u64::try_from(ok).unwrap_or(0));
+    crate::runtime::state::trace_hot_call("kernel32.dll", "HeapFree", u64::try_from(ok).unwrap_or(0));
     ok
 }
 
 pub(super) fn heap_size_inner(pool: &ProcessHeapPool, heap: u64, mem: *const u8) -> Option<usize> {
-    if Handle(heap) != Handle::PROCESS_HEAP_HANDLE || mem.is_null() {
+    let h = Handle(heap);
+    if (h != Handle::PROCESS_HEAP_HANDLE && h != EXEC_HEAP_HANDLE) || mem.is_null() {
         return None;
     }
     if !pool.owns_pointer(mem) {
@@ -104,8 +130,12 @@ pub(super) fn heap_size_inner(pool: &ProcessHeapPool, heap: u64, mem: *const u8)
 }
 
 /// win64_heap_size - Mengembalikan ukuran alokasi blok heap proses (`(SIZE_T)-1` jika tidak valid).
-pub(crate) extern "win64" fn win64_heap_size(heap: u64, _flags: u32, mem: *const u8) -> u64 {
-    let size = with_active_heap(|pool| heap_size_inner(pool, heap, mem)).flatten();
+pub extern "win64" fn win64_heap_size(heap: u64, _flags: u32, mem: *const u8) -> u64 {
+    let size = if Handle(heap) == EXEC_HEAP_HANDLE {
+        with_active_exec_heap(|pool| heap_size_inner(pool, heap, mem)).flatten()
+    } else {
+        with_active_heap(|pool| heap_size_inner(pool, heap, mem)).flatten()
+    };
     let result = match size {
         Some(n) => u64::try_from(n).unwrap_or(u64::MAX),
         None => {
@@ -113,7 +143,7 @@ pub(crate) extern "win64" fn win64_heap_size(heap: u64, _flags: u32, mem: *const
             u64::MAX
         }
     };
-    trace_named_call("kernel32.dll", "HeapSize", result);
+    crate::runtime::state::trace_hot_call("kernel32.dll", "HeapSize", result);
     result
 }
 
@@ -159,9 +189,9 @@ pub(super) fn virtual_alloc_inner(
 
     if !address.is_null() && wants_commit && !wants_reserve {
         let addr_u64 = u64::try_from(address.addr()).unwrap_or(0);
-        // Validasi dengan salinan `VirtualMemoryTracker` lalu terapkan syscall sebelum commit state.
-        let mut preview = state.virtual_memory.clone();
-        let Ok((aligned_base, aligned_size)) = preview.commit(addr_u64, size, prot_enum) else {
+        // Validasi tanpa `clone()`, terapkan syscall, lalu perbarui state in-place.
+        let Ok((aligned_base, aligned_size)) = state.virtual_memory.preview_commit(addr_u64, size)
+        else {
             set_current_last_error(Win32Error::ERROR_INVALID_PARAMETER.0);
             return core::ptr::null_mut();
         };
@@ -182,7 +212,7 @@ pub(super) fn virtual_alloc_inner(
             set_current_last_error(Win32Error::ERROR_INVALID_PARAMETER.0);
             return core::ptr::null_mut();
         }
-        state.virtual_memory = preview;
+        let _ = state.virtual_memory.commit(addr_u64, size, prot_enum);
         return base_ptr.as_ptr();
     }
 
@@ -220,15 +250,15 @@ pub(super) fn virtual_alloc_inner(
     base.as_ptr()
 }
 
-pub(super) fn virtual_free_inner(state: &mut RuntimeState, address: *mut u8, size: u64, free_type: u32) -> i32 {
+pub(crate) fn virtual_free_inner(state: &mut RuntimeState, address: *mut u8, size: u64, free_type: u32) -> i32 {
     if address.is_null() {
         set_current_last_error(Win32Error::ERROR_INVALID_PARAMETER.0);
         return 0;
     }
     let addr_u64 = u64::try_from(address.addr()).unwrap_or(0);
     if (free_type & MEM_DECOMMIT) != 0 {
-        let mut preview = state.virtual_memory.clone();
-        let Ok((aligned_base, aligned_size)) = preview.decommit(addr_u64, size) else {
+        let Ok((aligned_base, aligned_size)) = state.virtual_memory.preview_decommit(addr_u64, size)
+        else {
             set_current_last_error(Win32Error::ERROR_INVALID_PARAMETER.0);
             return 0;
         };
@@ -248,7 +278,7 @@ pub(super) fn virtual_free_inner(state: &mut RuntimeState, address: *mut u8, siz
         }
         // Lepas halaman fisik anonim agar re-commit `VirtualAlloc(MEM_COMMIT)` terisi nol seperti Windows.
         let _ = sys_madvise(ptr, len, MADV_DONTNEED);
-        state.virtual_memory = preview;
+        let _ = state.virtual_memory.decommit(addr_u64, size);
         return 1;
     }
     if (free_type & MEM_RELEASE) != 0 {
@@ -256,8 +286,7 @@ pub(super) fn virtual_free_inner(state: &mut RuntimeState, address: *mut u8, siz
             set_current_last_error(Win32Error::ERROR_INVALID_PARAMETER.0);
             return 0;
         }
-        let mut preview = state.virtual_memory.clone();
-        let Ok(total_u64) = preview.release(addr_u64) else {
+        let Ok(total_u64) = state.virtual_memory.preview_release(addr_u64) else {
             set_current_last_error(Win32Error::ERROR_INVALID_PARAMETER.0);
             return 0;
         };
@@ -270,7 +299,7 @@ pub(super) fn virtual_free_inner(state: &mut RuntimeState, address: *mut u8, siz
         if sys_munmap(ptr, len).is_err() {
             return 0;
         }
-        state.virtual_memory = preview;
+        let _ = state.virtual_memory.release(addr_u64);
         return 1;
     }
     set_current_last_error(Win32Error::ERROR_INVALID_PARAMETER.0);
@@ -289,12 +318,17 @@ pub(super) fn virtual_protect_inner(
         return 0;
     };
     let addr_u64 = u64::try_from(address.addr()).unwrap_or(0);
-    let mut preview = state.virtual_memory.clone();
-    let (aligned_base, aligned_size, old_prot_flags, tracked_module) =
-        match preview.protect(addr_u64, size, prot_enum) {
-            Ok((base, len, old_prot)) => (base, len, old_prot.to_win32_flags(), None),
+    enum ProtectTarget {
+        TrackedVm,
+        Module(windows_runtime::ModuleHandle),
+        OtherMapped,
+    }
+    let (aligned_base, aligned_size, old_prot_flags, target) =
+        match state.virtual_memory.preview_protect(addr_u64, size) {
+            Ok((base, len, old_prot)) => {
+                (base, len, old_prot.to_win32_flags(), ProtectTarget::TrackedVm)
+            }
             Err(_) if size > 0 => {
-                // Izinkan VirtualProtect hanya bila kedua ujung rentang berada dalam modul PE YANG SAMA.
                 let Some(end_u64) = addr_u64.checked_add(size) else {
                     set_current_last_error(Win32Error::ERROR_INVALID_PARAMETER.0);
                     return 0;
@@ -305,28 +339,55 @@ pub(super) fn virtual_protect_inner(
                     return 0;
                 };
                 let aligned_len = aligned_end.saturating_sub(aligned_start);
-                let (Some(start_h), Some(end_h)) = (
-                    state
-                        .module_loader
-                        .get_module_handle_by_address(VirtualAddress::new(aligned_start)),
-                    state
-                        .module_loader
-                        .get_module_handle_by_address(VirtualAddress::new(
-                            aligned_end.saturating_sub(1),
-                        )),
-                ) else {
-                    set_current_last_error(Win32Error::ERROR_INVALID_PARAMETER.0);
-                    return 0;
-                };
-                if start_h != end_h || aligned_len == 0 {
+                if aligned_len == 0 {
                     set_current_last_error(Win32Error::ERROR_INVALID_PARAMETER.0);
                     return 0;
                 }
-                let prior = state
+                let start_mod = state
                     .module_loader
-                    .lookup_module_page_protect(start_h, aligned_start)
-                    .unwrap_or(PAGE_READONLY);
-                (aligned_start, aligned_len, prior, Some(start_h))
+                    .get_module_handle_by_address(VirtualAddress::new(aligned_start));
+                let end_mod = state
+                    .module_loader
+                    .get_module_handle_by_address(VirtualAddress::new(
+                        aligned_end.saturating_sub(1),
+                    ));
+                match (start_mod, end_mod) {
+                    (Some(start_h), Some(end_h)) if start_h == end_h => {
+                        let prior = state
+                            .module_loader
+                            .lookup_module_page_protect(start_h, aligned_start)
+                            .or_else(|| match query_proc_self_maps_region_or_next(aligned_start) {
+                                ProcMapsLookup::Hit(mbi) => Some(mbi.protect),
+                                ProcMapsLookup::FreeUntil(_) => None,
+                            })
+                            .unwrap_or(PAGE_READONLY);
+                        (
+                            aligned_start,
+                            aligned_len,
+                            prior,
+                            ProtectTarget::Module(start_h),
+                        )
+                    }
+                    (Some(_), Some(_)) => {
+                        set_current_last_error(Win32Error::ERROR_INVALID_PARAMETER.0);
+                        return 0;
+                    }
+                    _ => {
+                        if let ProcMapsLookup::Hit(mbi) =
+                            query_proc_self_maps_region_or_next(aligned_start)
+                        {
+                            (
+                                aligned_start,
+                                aligned_len,
+                                mbi.protect,
+                                ProtectTarget::OtherMapped,
+                            )
+                        } else {
+                            set_current_last_error(Win32Error::ERROR_INVALID_PARAMETER.0);
+                            return 0;
+                        }
+                    }
+                }
             }
             Err(_) => {
                 set_current_last_error(Win32Error::ERROR_INVALID_PARAMETER.0);
@@ -348,14 +409,17 @@ pub(super) fn virtual_protect_inner(
         set_current_last_error(Win32Error::ERROR_INVALID_PARAMETER.0);
         return 0;
     }
-    match tracked_module {
-        None => state.virtual_memory = preview,
-        Some(handle) => state.module_loader.set_module_page_protect(
+    match target {
+        ProtectTarget::TrackedVm => {
+            let _ = state.virtual_memory.protect(addr_u64, size, prot_enum);
+        }
+        ProtectTarget::Module(handle) => state.module_loader.set_module_page_protect(
             handle,
             aligned_base,
             aligned_base.saturating_add(aligned_size),
             new_protect,
         ),
+        ProtectTarget::OtherMapped => {}
     }
     if !old_protect_out.is_null() {
         // SAFETY: Pemanggil Win64 menjamin `old_protect_out` writable bila non-null.
@@ -542,21 +606,17 @@ pub(super) fn query_proc_self_maps_region_or_next(page_addr: u64) -> ProcMapsLoo
     }
 }
 
-/// query_proc_self_maps_region - Memindai `/proc/self/maps` secara `no_std` untuk region `page_addr`.
-///
-/// # Parameters
-/// - `page_addr`: Alamat virtual yang telah diselaraskan halaman 4 KiB.
-///
-/// # Returns
-/// `Some(MemoryBasicInformation)` bila ditemukan VMA Linux yang mencakup `page_addr`.
-///
-/// # Context
-/// Wajib dipanggil di luar `FutexLock<RuntimeState>` agar syscall baca tidak menghalangi thread lain.
-pub(crate) fn query_proc_self_maps_region(page_addr: u64) -> Option<MemoryBasicInformation> {
-    match query_proc_self_maps_region_or_next(page_addr) {
-        ProcMapsLookup::Hit(mbi) => Some(mbi),
-        ProcMapsLookup::FreeUntil(_) => None,
+pub(crate) extern "win64" fn win64_virtual_query_ex(
+    h_process: u64,
+    address: *const u8,
+    buffer: *mut MemoryBasicInformation,
+    length: u64,
+) -> u64 {
+    if h_process == u64::MAX {
+        return win64_virtual_query(address, buffer, length);
     }
+    set_current_last_error(6); // ERROR_INVALID_HANDLE
+    0
 }
 
 pub(crate) extern "win64" fn win64_virtual_query(
@@ -619,39 +679,54 @@ pub(crate) extern "win64" fn win64_virtual_query(
 
 pub(super) extern "win64" fn win64_tls_alloc() -> u32 {
     let mut allocated = TLS_OUT_OF_INDEXES;
-    loop {
-        let mask = PROCESS_TLS_ALLOCATED_MASK.load(Ordering::Acquire);
-        let free_idx = (0u32..64).find(|&idx| (mask & (1u64 << idx)) == 0);
-        let Some(idx) = free_idx else {
-            set_current_last_error(Win32Error::ERROR_NOT_ENOUGH_MEMORY.0);
-            break;
-        };
-        if PROCESS_TLS_ALLOCATED_MASK
-            .compare_exchange_weak(
-                mask,
-                mask | (1u64 << idx),
-                Ordering::AcqRel,
-                Ordering::Relaxed,
-            )
-            .is_ok()
-        {
-            let slot_gen = PROCESS_TLS_GENERATIONS[usize::try_from(idx).unwrap_or(0)]
-                .fetch_add(1, Ordering::AcqRel)
-                .wrapping_add(1);
-            let _ = with_current_thread(|ctx| {
-                ctx.tls_set_ptr_slot_gen(idx, core::ptr::null_mut(), slot_gen)
-            });
-            allocated = idx;
-            break;
+    'outer: for (word_idx, atomic_word) in PROCESS_TLS_ALLOCATED_MASK.iter().enumerate() {
+        loop {
+            let mask = atomic_word.load(Ordering::Acquire);
+            let Some(bit_idx) = (0u32..64).find(|&b| (mask & (1u64 << b)) == 0) else {
+                break;
+            };
+            if atomic_word
+                .compare_exchange_weak(
+                    mask,
+                    mask | (1u64 << bit_idx),
+                    Ordering::AcqRel,
+                    Ordering::Relaxed,
+                )
+                .is_ok()
+            {
+                let idx = u32::try_from(word_idx * 64).unwrap_or(0) + bit_idx;
+                let slot_gen = PROCESS_TLS_GENERATIONS[usize::try_from(idx).unwrap_or(0)]
+                    .fetch_add(1, Ordering::AcqRel)
+                    .wrapping_add(1);
+                let _ = with_current_thread(|ctx| {
+                    ctx.tls_set_ptr_slot_gen(idx, core::ptr::null_mut(), slot_gen)
+                });
+                allocated = idx;
+                break 'outer;
+            }
         }
+    }
+    if allocated == TLS_OUT_OF_INDEXES {
+        set_current_last_error(Win32Error::ERROR_NOT_ENOUGH_MEMORY.0);
     }
     trace_named_call("kernel32.dll", "TlsAlloc", u64::from(allocated));
     allocated
 }
 
+fn tls_index_allocated(index: u32) -> bool {
+    let Ok(idx) = usize::try_from(index) else {
+        return false;
+    };
+    let word = idx / 64;
+    let bit = idx % 64;
+    let Some(atomic_word) = PROCESS_TLS_ALLOCATED_MASK.get(word) else {
+        return false;
+    };
+    (atomic_word.load(Ordering::Acquire) & (1u64 << bit)) != 0
+}
+
 pub(super) extern "win64" fn win64_tls_get_value(index: u32) -> *mut u8 {
-    let valid =
-        index < 64 && (PROCESS_TLS_ALLOCATED_MASK.load(Ordering::Acquire) & (1u64 << index)) != 0;
+    let valid = tls_index_allocated(index);
     let ptr = if valid {
         let slot_gen =
             PROCESS_TLS_GENERATIONS[usize::try_from(index).unwrap_or(0)].load(Ordering::Acquire);
@@ -670,7 +745,7 @@ pub(super) extern "win64" fn win64_tls_get_value(index: u32) -> *mut u8 {
         set_current_last_error(Win32Error::ERROR_INVALID_PARAMETER.0);
         core::ptr::null_mut()
     };
-    trace_named_call(
+    crate::runtime::state::trace_hot_call(
         "kernel32.dll",
         "TlsGetValue",
         u64::try_from(ptr.addr()).unwrap_or(0),
@@ -679,8 +754,7 @@ pub(super) extern "win64" fn win64_tls_get_value(index: u32) -> *mut u8 {
 }
 
 pub(super) extern "win64" fn win64_tls_set_value(index: u32, value: *mut u8) -> i32 {
-    let valid =
-        index < 64 && (PROCESS_TLS_ALLOCATED_MASK.load(Ordering::Acquire) & (1u64 << index)) != 0;
+    let valid = tls_index_allocated(index);
     let ok = if valid {
         let slot_gen =
             PROCESS_TLS_GENERATIONS[usize::try_from(index).unwrap_or(0)].load(Ordering::Acquire);
@@ -690,16 +764,18 @@ pub(super) extern "win64" fn win64_tls_set_value(index: u32, value: *mut u8) -> 
         set_current_last_error(Win32Error::ERROR_INVALID_PARAMETER.0);
         0
     };
-    trace_named_call("kernel32.dll", "TlsSetValue", u64::try_from(ok).unwrap_or(0));
+    crate::runtime::state::trace_hot_call("kernel32.dll", "TlsSetValue", u64::try_from(ok).unwrap_or(0));
     ok
 }
 
 pub(super) extern "win64" fn win64_tls_free(index: u32) -> i32 {
-    let ok = if index < 64 {
-        let bit = 1u64 << index;
-        let prev = PROCESS_TLS_ALLOCATED_MASK.fetch_and(!bit, Ordering::AcqRel);
+    let ok = if let Ok(idx) = usize::try_from(index)
+        && let Some(atomic_word) = PROCESS_TLS_ALLOCATED_MASK.get(idx / 64)
+    {
+        let bit = 1u64 << (idx % 64);
+        let prev = atomic_word.fetch_and(!bit, Ordering::AcqRel);
         if (prev & bit) != 0 {
-            let slot_gen = PROCESS_TLS_GENERATIONS[usize::try_from(index).unwrap_or(0)]
+            let slot_gen = PROCESS_TLS_GENERATIONS[idx]
                 .fetch_add(1, Ordering::AcqRel)
                 .wrapping_add(1);
             let _ = with_current_thread(|ctx| {

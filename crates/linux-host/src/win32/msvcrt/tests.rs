@@ -236,7 +236,7 @@ mod crt_plugins_tests {
                 _ => {}
             }
         }
-        assert_eq!(ucrt_count, 36);
+        assert_eq!(ucrt_count, 37);
         assert_eq!(vcr_count, 15);
         assert_eq!(msvcp_count, 118);
         assert_eq!(concrt_count, 6);
@@ -421,7 +421,10 @@ mod crt_plugins_tests {
             open: true,
             pushback: i32::from(b'Z'),
             pushback_w: i32::from(b'Z'),
-            reserved: [0; 32],
+            buf_ptr: core::ptr::null_mut(),
+            buf_base: core::ptr::null_mut(),
+            buf_cnt: 0,
+            reserved: [0; 12],
         };
         let file_ptr = core::ptr::from_mut(&mut fake_file);
         let nn = match core::ptr::NonNull::new(file_ptr) {
@@ -651,7 +654,7 @@ mod crt_plugins_tests {
 
         // SAFETY: Seluruh alamat berasal dari resolver fungsi `extern "win64"`.
         unsafe {
-            // #3: SetProcessAffinityMask(MAX, 0) must return 0 (not shadowed stub returning 1).
+            // #3: SetProcessAffinityMask(MAX, 0) must return 0 (not masked stub returning 1).
             let Some(aff_va) = crate::win32::kernel32::resolve_kernel32_symbol(SymbolLookup::Name(
                 "SetProcessAffinityMask",
             )) else {
@@ -749,7 +752,16 @@ mod crt_plugins_tests {
                 crate::win32::kernel32::tests::make_test_state_for_sibling(),
             );
             let _guard = crate::win32::kernel32::ActiveRuntimeGuard::install(&lock);
-            let mut fake = CrtFile { fd, open: true, pushback: -1, pushback_w: -1, reserved: [0; 32] };
+            let mut fake = CrtFile {
+                fd,
+                open: true,
+                pushback: -1,
+                pushback_w: -1,
+                buf_ptr: core::ptr::null_mut(),
+                buf_base: core::ptr::null_mut(),
+                buf_cnt: 0,
+                reserved: [0; 12],
+            };
             let fake_ptr = core::ptr::from_mut(&mut fake);
             if let Some(nn) = core::ptr::NonNull::new(fake_ptr) {
                 lock.lock().crt_files.push(nn);
@@ -768,5 +780,167 @@ mod crt_plugins_tests {
             assert_eq!(&got[..n], b"WIDE-NARROW");
         }
     }
-    
+
+    #[test]
+    fn ucrt_processing_throw_returns_non_null_i32_pointer() {
+        let Some(addr) = resolve_msvcrt_symbol(SymbolLookup::Name("__processing_throw")) else {
+            panic!("missing __processing_throw");
+        };
+        // SAFETY: `__processing_throw` ber-ABI `extern "win64" fn() -> *mut i32`.
+        let ptr = unsafe {
+            let f: extern "win64" fn() -> *mut i32 = core::mem::transmute(
+                core::ptr::with_exposed_provenance::<()>(usize::try_from(addr.as_u64()).unwrap_or(0)),
+            );
+            f()
+        };
+        assert!(!ptr.is_null(), "__processing_throw must return non-null *mut i32");
+        // SAFETY: `ptr` diverifikasi non-null dan harus menunjuk integer readable.
+        unsafe { assert_eq!(ptr.read(), 0) };
+    }
+
+    #[test]
+    fn free_crt_bytes_and_msize_ignore_unowned_page_aligned_pointer() {
+        let _serial = crate::win32::kernel32::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
+        let lock = crate::runtime::sync_primitives::FutexLock::new(
+            crate::win32::kernel32::tests::make_test_state_for_sibling(),
+        );
+        let _guard = crate::win32::kernel32::ActiveRuntimeGuard::install(&lock);
+
+        let Some(page) = core::num::NonZeroUsize::new(4096) else {
+            panic!("page size must be non-zero");
+        };
+        let Ok(mapped) = crate::platform::syscall::sys_mmap(
+            None,
+            page,
+            crate::platform::syscall::PROT_READ | crate::platform::syscall::PROT_WRITE,
+            crate::platform::syscall::MAP_PRIVATE | crate::platform::syscall::MAP_ANONYMOUS,
+            None,
+            0,
+        ) else {
+            panic!("mmap failed");
+        };
+        // Pastikan halaman tepat di depan `mapped` tidak terpetakan dengan cara memetakan 2 halaman lalu lepas yang pertama.
+        let _ = crate::platform::syscall::sys_munmap(mapped, page);
+        let Some(two) = core::num::NonZeroUsize::new(8192) else {
+            panic!("two-page size must be non-zero");
+        };
+        let Ok(base) = crate::platform::syscall::sys_mmap(
+            None,
+            two,
+            crate::platform::syscall::PROT_READ | crate::platform::syscall::PROT_WRITE,
+            crate::platform::syscall::MAP_PRIVATE | crate::platform::syscall::MAP_ANONYMOUS,
+            None,
+            0,
+        ) else {
+            panic!("mmap 2 failed");
+        };
+        let _ = crate::platform::syscall::sys_munmap(base, page);
+        // SAFETY: `base + 4096` valid, tetapi `base` (tepat di depannya) sudah di-unmap.
+        let foreign = unsafe { base.as_ptr().add(4096) };
+
+        assert_eq!(super::super::ucrt_sdk_ext::sdk_msize(foreign), usize::MAX);
+        super::super::free_crt_bytes(foreign);
+
+        // Pastikan `_aligned_malloc` besar (>256 KiB) tetap dapat diukur dan dibebaskan bersih.
+        let big = super::super::alloc_crt_bytes(300_000, 64, false);
+        assert!(!big.is_null());
+        assert_eq!(big.addr() & 63, 0);
+        assert!(super::super::ucrt_sdk_ext::sdk_msize(big) >= 300_000);
+        super::super::free_crt_bytes(big);
+
+        if let Some(nn) = core::ptr::NonNull::new(foreign) {
+            let _ = crate::platform::syscall::sys_munmap(nn, page);
+        }
+    }
+
+    #[test]
+    fn crt_stream_tracks_eof_error_clearerr_and_fseek_reset() {
+        let p_out = c"/tmp/ds_crt_eof_test.bin";
+        let Ok(fd) = crate::platform::syscall::sys_openat(
+            crate::platform::syscall::FileDescriptor::AT_FDCWD,
+            p_out.to_bytes_with_nul(),
+            crate::platform::syscall::O_CREAT
+                | crate::platform::syscall::O_RDWR
+                | crate::platform::syscall::O_TRUNC
+                | crate::platform::syscall::O_CLOEXEC,
+            0o644,
+        ) else {
+            panic!("open temp file failed");
+        };
+        let _ = crate::platform::syscall::sys_write(fd, b"A");
+        let _ = crate::platform::syscall::sys_lseek(fd, 0, crate::platform::syscall::SEEK_SET);
+
+        let _serial = crate::win32::kernel32::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
+        let lock = crate::runtime::sync_primitives::FutexLock::new(
+            crate::win32::kernel32::tests::make_test_state_for_sibling(),
+        );
+        let _guard = crate::win32::kernel32::ActiveRuntimeGuard::install(&lock);
+        let mut fake = CrtFile {
+            fd,
+            open: true,
+            pushback: -1,
+            pushback_w: -1,
+            buf_ptr: core::ptr::null_mut(),
+            buf_base: core::ptr::null_mut(),
+            buf_cnt: 0,
+            reserved: [0; 12],
+        };
+        let fp = core::ptr::from_mut(&mut fake);
+        if let Some(nn) = core::ptr::NonNull::new(fp) {
+            lock.lock().crt_files.push(nn);
+        }
+
+        // Before EOF: feof == 0, ferror == 0
+        assert_eq!(super::super::ucrt_sdk_ext::sdk_feof(fp), 0);
+        assert_eq!(super::super::ucrt_sdk_ext::sdk_ferror(fp), 0);
+        assert_eq!(msvcrt_getc(fp), i32::from(b'A'));
+        assert_eq!(super::super::ucrt_sdk_ext::sdk_feof(fp), 0);
+
+        // Hit EOF via getc -> feof must become 1
+        assert_eq!(msvcrt_getc(fp), -1);
+        assert_eq!(super::super::ucrt_sdk_ext::sdk_feof(fp), 1);
+
+        // ungetc clears EOF
+        assert_eq!(msvcrt_ungetc(i32::from(b'Z'), fp), i32::from(b'Z'));
+        assert_eq!(super::super::ucrt_sdk_ext::sdk_feof(fp), 0);
+        assert_eq!(msvcrt_getc(fp), i32::from(b'Z'));
+
+        // fread hitting EOF sets feof == 1
+        let mut buf = [0u8; 4];
+        assert_eq!(msvcrt_fread(buf.as_mut_ptr(), 1, 4, fp), 0);
+        assert_eq!(super::super::ucrt_sdk_ext::sdk_feof(fp), 1);
+
+        // fseek clears EOF
+        assert_eq!(msvcrt_fseek(fp, 0, 0), 0);
+        assert_eq!(super::super::ucrt_sdk_ext::sdk_feof(fp), 0);
+
+        // Re-hit EOF then clearerr resets it
+        assert_eq!(msvcrt_fread(buf.as_mut_ptr(), 1, 4, fp), 1);
+        assert_eq!(super::super::ucrt_sdk_ext::sdk_feof(fp), 1);
+        super::super::ucrt_sdk_ext::sdk_clearerr(fp);
+        assert_eq!(super::super::ucrt_sdk_ext::sdk_feof(fp), 0);
+
+        lock.lock().crt_files.retain(|p| p.as_ptr() != fp);
+        let _ = crate::platform::syscall::sys_close(fd);
+        let _ = crate::platform::syscall::sys_unlinkat(
+            crate::platform::syscall::FileDescriptor::AT_FDCWD,
+            p_out.to_bytes_with_nul(),
+            0,
+        );
+    }
+
+    #[test]
+    fn msvcrt_getenv_reads_host_and_guest_env_store_with_stable_nul_terminated_ptr() {
+        crate::win32::kernel32::set_env_value(b"DS_TEST_DXVK_HUD", b"fps,frametimes");
+        let name = b"DS_TEST_DXVK_HUD\0";
+        let ptr = msvcrt_getenv(name.as_ptr());
+        assert!(!ptr.is_null(), "getenv must return non-null for existing env var");
+        // SAFETY: `ptr` menunjuk buffer NUL-terminated stabil yang dikelola cache `getenv`.
+        let got = unsafe { core::ffi::CStr::from_ptr(ptr.cast()) }.to_bytes();
+        assert_eq!(got, b"fps,frametimes");
+
+        let missing = msvcrt_getenv(c"DS_DEFINITELY_MISSING_ENV_VAR_999".as_ptr().cast());
+        assert!(missing.is_null());
+        assert!(msvcrt_getenv(core::ptr::null()).is_null());
+    }
 }

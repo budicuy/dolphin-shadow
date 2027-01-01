@@ -29,7 +29,23 @@ const NTE_BAD_TYPE: u32 = 0x8009_000A;
 const NTE_FAIL: u32 = 0x8009_0020;
 
 const TOKEN_USER_CLASS: u32 = 1;
+const TOKEN_ELEVATION_TYPE_CLASS: u32 = 18;
 const TOKEN_ELEVATION_CLASS: u32 = 20;
+const TOKEN_ELEVATION_TYPE_FULL: u32 = 2;
+const TOKEN_ELEVATION_TYPE_LIMITED: u32 = 3;
+
+static PROCESS_ELEVATED: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+/// set_process_elevated - Mengatur status elevasi token proses saat ini.
+pub fn set_process_elevated(elevated: bool) {
+    PROCESS_ELEVATED.store(elevated, Ordering::Release);
+}
+
+/// is_process_elevated - Mengembalikan `true` bila proses berjalan dengan token terelevasi.
+pub fn is_process_elevated() -> bool {
+    PROCESS_ELEVATED.load(Ordering::Acquire)
+}
 
 const CALG_MD5: u32 = 0x0000_8003;
 const CALG_SHA1: u32 = 0x0000_8004;
@@ -242,9 +258,29 @@ pub(super) extern "win64" fn advapi32_get_token_information(
                 set_last_error_code(ERROR_INSUFFICIENT_BUFFER);
                 return 0;
             }
-            let zero = 0u32.to_le_bytes();
+            let val = u32::from(is_process_elevated()).to_le_bytes();
             // SAFETY: `info_buf` non-null dan `info_len >= 4`.
-            unsafe { core::ptr::copy_nonoverlapping(zero.as_ptr(), info_buf, 4) };
+            unsafe { core::ptr::copy_nonoverlapping(val.as_ptr(), info_buf, 4) };
+            1
+        }
+        TOKEN_ELEVATION_TYPE_CLASS => {
+            let needed = 4u32;
+            if !return_len_out.is_null() {
+                // SAFETY: `return_len_out` telah diverifikasi non-null.
+                unsafe { return_len_out.write_unaligned(needed) };
+            }
+            if info_buf.is_null() || info_len < needed {
+                set_last_error_code(ERROR_INSUFFICIENT_BUFFER);
+                return 0;
+            }
+            let etype = if is_process_elevated() {
+                TOKEN_ELEVATION_TYPE_FULL
+            } else {
+                TOKEN_ELEVATION_TYPE_LIMITED
+            };
+            let val = etype.to_le_bytes();
+            // SAFETY: `info_buf` non-null dan `info_len >= 4`.
+            unsafe { core::ptr::copy_nonoverlapping(val.as_ptr(), info_buf, 4) };
             1
         }
         TOKEN_USER_CLASS => {

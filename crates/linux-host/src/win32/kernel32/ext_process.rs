@@ -18,6 +18,29 @@ use crate::platform::syscall::{
     sys_clock_gettime_monotonic_ns, sys_close,
 };
 
+static DISABLED_EXES: crate::runtime::sync_primitives::FutexLock<Option<alloc::vec::Vec<SmallVec<[u8; 64]>>>> =
+    crate::runtime::sync_primitives::FutexLock::new(None);
+
+/// set_disabled_exes - Mengatur daftar basename executable yang ditolak spawn oleh `CreateProcessW`.
+pub fn set_disabled_exes(exes: &[SmallVec<[u8; 64]>]) {
+    let mut guard = DISABLED_EXES.lock();
+    let mut list = alloc::vec::Vec::with_capacity(exes.len());
+    for item in exes {
+        list.push(item.clone());
+    }
+    *guard = Some(list);
+}
+
+fn is_exe_disabled(target: &str) -> bool {
+    let base = target.rsplit(['\\', '/']).next().unwrap_or(target);
+    let guard = DISABLED_EXES.lock();
+    guard.as_ref().is_some_and(|list| {
+        list.iter().any(|entry| {
+            core::str::from_utf8(entry).is_ok_and(|s| s.eq_ignore_ascii_case(base))
+        })
+    })
+}
+
 /// collect_inheritable_specs - Mengumpulkan `InheritedHandleSpec` untuk `CreateProcessW`.
 pub(crate) fn collect_inheritable_specs(
     handle_list_filter: Option<&[u64]>,
@@ -154,6 +177,13 @@ pub(crate) extern "win64" fn k32_create_process_w(
             .unwrap_or(trimmed_target)
     };
     let cur_dir_buf = read_wide_string(current_dir);
+    if is_exe_disabled(first_token) {
+        release_exported_dup_fds(&inherited_specs);
+        set_current_last_error(5 /* ERROR_ACCESS_DENIED */);
+        log_proc_spawn_trace(inherit_handles != 0, None, cmd_str, 5);
+        trace_named_call("kernel32.dll", "CreateProcessW", 0);
+        return 0;
+    }
 
     let spawn_res: Option<Result<(u64, u64, u32), crate::HostError>> = with_active_runtime(|state| {
         let host_exe = state
@@ -511,30 +541,16 @@ pub(super) extern "win64" fn k32_create_semaphore_ex_w(
     sec: u64,
     initial: i32,
     maximum: i32,
-    _name: *const u16,
+    name: *const u16,
     _flags: u32,
     _access: u32,
 ) -> u64 {
-    let inheritable = super::security_attributes_inheritable(
-        core::ptr::with_exposed_provenance::<u8>(usize::try_from(sec).unwrap_or(0)),
-    );
-    let init = u32::try_from(initial.max(0)).unwrap_or(0);
-    let max_v = u32::try_from(maximum.max(1)).unwrap_or(1);
-    with_active_runtime(|state| {
-        let obj = state.ntsync.create_semaphore(init, max_v).ok()?;
-        match state.handles.insert_with_inherit(
-            windows_runtime::core::handle_table::HandleEntry::NtSyncSemaphore(obj),
-            inheritable,
-        ) {
-            Some(h) => Some(h.0),
-            None => {
-                let _ = state.ntsync.close_object(obj);
-                None
-            }
-        }
-    })
-    .flatten()
-    .unwrap_or(0)
+    super::sync::win64_create_semaphore_w(
+        core::ptr::with_exposed_provenance_mut::<u8>(usize::try_from(sec).unwrap_or(0)),
+        initial,
+        maximum,
+        name,
+    )
 }
 
 pub(super) extern "win64" fn k32_create_mutex_a(sec: u64, initial_owner: i32, _name: *const u8) -> u64 {
@@ -620,7 +636,7 @@ pub(super) extern "win64" fn k32_free_library_and_exit_thread(_module: u64, exit
     super::win64_exit_thread(exit_code);
 }
 
-pub(super) extern "win64" fn k32_get_tick_count() -> u32 {
+pub(crate) extern "win64" fn k32_get_tick_count() -> u32 {
     let ns = sys_clock_gettime_monotonic_ns().unwrap_or(0);
     u32::try_from((ns / 1_000_000) & 0xFFFF_FFFF).unwrap_or(0)
 }

@@ -8,12 +8,144 @@ use super::*;
 
 // --- 15 handler `vcruntime140.dll` (`FallbackAfterDisk`) ---
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ScopeTableEntry {
+    begin_address: u32,
+    end_address: u32,
+    handler_address: u32,
+    jump_target: u32,
+}
+
+#[repr(C)]
+struct ScopeTable {
+    count: u32,
+    records: [ScopeTableEntry; 1],
+}
+
+#[repr(C)]
+struct DispatcherContextView {
+    control_pc: u64,
+    image_base: u64,
+    function_entry: u64,
+    establisher_frame: u64,
+    target_ip: u64,
+    context_record: *mut windows_runtime::X64Context,
+    language_handler: u64,
+    handler_data: *const ScopeTable,
+    history_table: *mut u8,
+    scope_index: u32,
+    fill0: u32,
+}
+
+const EXCEPTION_UNWINDING_MASK: u32 = 0x0000_0006; // EXCEPTION_UNWINDING | EXCEPTION_EXIT_UNWIND
+const EXCEPTION_TARGET_UNWIND: u32 = 0x0000_0020;
+
+/// vcr_c_specific_handler - Implementasi `__C_specific_handler` sesuai `dlls/ntdll/signal_x86_64.c` Wine.
 pub(crate) extern "win64" fn vcr_c_specific_handler(
-    _record: *const u8,
-    _frame: u64,
-    _ctx: *mut u8,
-    _dispatcher: *mut u8,
+    rec: *mut crate::ExceptionRecord,
+    frame: u64,
+    ctx: *mut windows_runtime::X64Context,
+    dispatcher: *mut u8,
 ) -> i32 {
+    if rec.is_null() || dispatcher.is_null() {
+        return 1; // ExceptionContinueSearch
+    }
+    // SAFETY: `dispatcher` menunjuk `DISPATCHER_CONTEXT` valid selama dispatch SEH x64.
+    let dispatch = unsafe { &mut *dispatcher.cast::<DispatcherContextView>() };
+    let table = dispatch.handler_data;
+    if table.is_null() || dispatch.image_base == 0 {
+        return 1;
+    }
+    // SAFETY: `rec` menunjuk `EXCEPTION_RECORD` valid; `table` menunjuk `SCOPE_TABLE` di `.xdata`.
+    let (exc_code, exc_flags, count) = unsafe { ((*rec).exception_code, (*rec).exception_flags, (*table).count) };
+    if count > 4096 {
+        return 1;
+    }
+    let start_idx = usize::try_from(dispatch.scope_index).unwrap_or(0);
+    let count_usize = usize::try_from(count).unwrap_or(0);
+    // SAFETY: `table` non-null menunjuk `SCOPE_TABLE` di `.xdata`.
+    let records_ptr = unsafe { core::ptr::addr_of!((*table).records) }.cast::<ScopeTableEntry>();
+    let pc_rva = dispatch.control_pc.saturating_sub(dispatch.image_base);
+
+    if (exc_flags & EXCEPTION_UNWINDING_MASK) != 0 {
+        for idx in start_idx..count_usize {
+            // SAFETY: `idx < count` berada di dalam `SCOPE_TABLE.ScopeRecord`.
+            let entry = unsafe { records_ptr.add(idx).read_unaligned() };
+            let begin = u64::from(entry.begin_address);
+            let end = u64::from(entry.end_address);
+            if pc_rva < begin || pc_rva >= end {
+                continue;
+            }
+            if entry.jump_target != 0 {
+                if (exc_flags & EXCEPTION_TARGET_UNWIND) != 0
+                    && dispatch.target_ip.saturating_sub(dispatch.image_base) == u64::from(entry.jump_target)
+                {
+                    break;
+                }
+                continue;
+            }
+            if entry.handler_address == 0 {
+                continue;
+            }
+            let next_idx = u32::try_from(idx + 1).unwrap_or(count);
+            dispatch.scope_index = next_idx;
+            let handler_va = dispatch.image_base.saturating_add(u64::from(entry.handler_address));
+            if let Ok(addr) = usize::try_from(handler_va) {
+                // SAFETY: `handler_va` adalah alamat `__finally` valid dalam `.text` modul.
+                let finally_fn: extern "win64" fn(u8, u64) =
+                    unsafe { core::mem::transmute(core::ptr::with_exposed_provenance::<()>(addr)) };
+                finally_fn(1, frame);
+            }
+        }
+        return 1;
+    }
+
+    for idx in start_idx..count_usize {
+        // SAFETY: `idx < count` berada di dalam `SCOPE_TABLE.ScopeRecord`.
+        let entry = unsafe { records_ptr.add(idx).read_unaligned() };
+        let begin = u64::from(entry.begin_address);
+        let end = u64::from(entry.end_address);
+        if pc_rva < begin || pc_rva >= end {
+            continue;
+        }
+        if entry.jump_target == 0 {
+            continue;
+        }
+        let filter_res: i32 = if entry.handler_address == 1 {
+            1 // EXCEPTION_EXECUTE_HANDLER
+        } else if entry.handler_address == 0 {
+            0 // EXCEPTION_CONTINUE_SEARCH
+        } else {
+            let mut ptrs = crate::ExceptionPointers {
+                exception_record: u64::try_from(rec.addr()).unwrap_or(0),
+                context_record: u64::try_from(ctx.addr()).unwrap_or(0),
+            };
+            let filter_va = dispatch.image_base.saturating_add(u64::from(entry.handler_address));
+            let Ok(addr) = usize::try_from(filter_va) else {
+                continue;
+            };
+            // SAFETY: `filter_va` adalah alamat filter `__except(...)` valid dalam `.text` modul.
+            let filter_fn: extern "win64" fn(*mut crate::ExceptionPointers, u64) -> i32 =
+                unsafe { core::mem::transmute(core::ptr::with_exposed_provenance::<()>(addr)) };
+            filter_fn(core::ptr::from_mut(&mut ptrs), frame)
+        };
+        if filter_res < 0 {
+            return 0; // ExceptionContinueExecution
+        }
+        if filter_res > 0 {
+            let target_ip = dispatch.image_base.saturating_add(u64::from(entry.jump_target));
+            crate::win32::kernel32::seh::win64_rtl_unwind_ex(
+                frame,
+                target_ip,
+                rec.cast_const(),
+                u64::from(exc_code),
+                dispatch.context_record,
+                dispatch.history_table,
+            );
+            return 1;
+        }
+    }
     1 // ExceptionContinueSearch
 }
 

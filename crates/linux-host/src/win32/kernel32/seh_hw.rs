@@ -58,9 +58,68 @@ pub(crate) fn try_dispatch_hardware_exception(
     };
 
     let handlers = with_runtime(|state| state.vectored_handlers.snapshot()).unwrap_or_default();
-    if dispatch_vectored_handlers(&handlers, core::ptr::from_mut(&mut pointers))
-        == EXCEPTION_CONTINUE_EXECUTION
-    {
+    let veh_res = dispatch_vectored_handlers(&handlers, core::ptr::from_mut(&mut pointers));
+    if super::is_loader_trace_enabled() {
+        let mut msg = smallvec::SmallVec::<[u8; 96]>::new();
+        let h0 = handlers.first().map(|f| (*f as *const ()).addr()).unwrap_or(0);
+        let _ = core::fmt::Write::write_fmt(
+            &mut super::StackFmtBuf(&mut msg),
+            format_args!(
+                "[EXC] code=0x{exception_code:x} rip=0x{fault_rip:x} addr=0x{info1:x} nveh={} h0=0x{h0:x} veh={veh_res}\n",
+                handlers.len()
+            ),
+        );
+        let _ = crate::platform::syscall::sys_write(
+            crate::platform::syscall::FileDescriptor::STANDARD_ERROR,
+            msg.as_slice(),
+        );
+        if fault_rip != 0x18209c34a && !context_ptr.is_null() {
+            // SAFETY: Caller guarantees pointer validity, alignment, and lifetime per Win32 ABI contract.
+            let ctx = unsafe { &*context_ptr };
+            let mut rbuf = smallvec::SmallVec::<[u8; 96]>::new();
+            let _ = core::fmt::Write::write_fmt(
+                &mut super::StackFmtBuf(&mut rbuf),
+                format_args!(
+                    "[EXC-R] rax=0x{:x} rcx=0x{:x} rdx=0x{:x} rbx=0x{:x}\n",
+                    ctx.rax, ctx.rcx, ctx.rdx, ctx.rbx
+                ),
+            );
+            let _ = crate::platform::syscall::sys_write(
+                crate::platform::syscall::FileDescriptor::STANDARD_ERROR,
+                rbuf.as_slice(),
+            );
+            rbuf.clear();
+            let _ = core::fmt::Write::write_fmt(
+                &mut super::StackFmtBuf(&mut rbuf),
+                format_args!(
+                    "[EXC-R2] rsi=0x{:x} rdi=0x{:x} r8=0x{:x} r9=0x{:x} rsp=0x{:x}\n",
+                    ctx.rsi, ctx.rdi, ctx.r8, ctx.r9, ctx.rsp
+                ),
+            );
+            let _ = crate::platform::syscall::sys_write(
+                crate::platform::syscall::FileDescriptor::STANDARD_ERROR,
+                rbuf.as_slice(),
+            );
+            if fault_rip >= 0x1_4000_0000 {
+                let p = core::ptr::with_exposed_provenance::<u8>(
+                    usize::try_from(fault_rip.saturating_sub(16)).unwrap_or(0),
+                );
+                // SAFETY: Caller guarantees pointer is valid and readable for the specified slice length.
+                let bytes = unsafe { core::slice::from_raw_parts(p, 48) };
+                rbuf.clear();
+                let _ = core::fmt::Write::write_fmt(&mut super::StackFmtBuf(&mut rbuf), format_args!("[EXC-B] "));
+                for &b in bytes.iter().take(32) {
+                    let _ = core::fmt::Write::write_fmt(&mut super::StackFmtBuf(&mut rbuf), format_args!("{b:02x}"));
+                }
+                rbuf.push(b'\n');
+                let _ = crate::platform::syscall::sys_write(
+                    crate::platform::syscall::FileDescriptor::STANDARD_ERROR,
+                    rbuf.as_slice(),
+                );
+            }
+        }
+    }
+    if veh_res == EXCEPTION_CONTINUE_EXECUTION {
         return true;
     }
 

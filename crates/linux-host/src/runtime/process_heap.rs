@@ -4,14 +4,16 @@
 use core::num::NonZeroUsize;
 use core::ptr::NonNull;
 
-use crate::platform::syscall::{MAP_ANONYMOUS, MAP_PRIVATE, PROT_READ, PROT_WRITE, sys_mmap, sys_munmap};
+use crate::platform::syscall::{
+    MAP_ANONYMOUS, MAP_PRIVATE, PROT_EXEC, PROT_READ, PROT_WRITE, sys_mmap, sys_munmap,
+};
 
 const SLAB_HEADER_SIZE: usize = 16;
 const LARGE_HEADER_SIZE: usize = 32;
 const CHUNK_HEADER_SIZE: usize = 16;
 const PAGE_SIZE: usize = 4096;
-const SLAB_CHUNK_SIZE: usize = 256 * 1024;
-const LARGE_SLAB_CHUNK_SIZE: usize = 2 * 1024 * 1024;
+const SLAB_CHUNK_SIZE: usize = 2 * 1024 * 1024;
+const LARGE_SLAB_CHUNK_SIZE: usize = 4 * 1024 * 1024;
 const MAGIC_MASK: u64 = !0xFFu64;
 const LIVE_SLAB_MAGIC: u64 = 0x5736_3453_4C41_4200;
 const LIVE_LARGE_MAGIC: u64 = 0x5736_344C_4152_47FF;
@@ -60,6 +62,176 @@ struct ActiveSlab {
     slot_stride: usize,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct RangeEntry {
+    start: usize,
+    end: usize,
+}
+
+const RANGE_INDEX_INITIAL_CAP: usize = 256;
+
+/// Indeks rentang terurut `[start, end)` berbasis `sys_mmap` (`#![no_std]`, tanpa `alloc`).
+/// Mengubah `owns_pointer` / `contains_pointer` dari walk linked-list `O(N)` menjadi
+/// binary search L1-friendly `O(log N)`.
+struct RangeIndex {
+    entries: *mut RangeEntry,
+    len: usize,
+    cap: usize,
+    complete: bool,
+}
+
+impl RangeIndex {
+    const fn new() -> Self {
+        Self {
+            entries: core::ptr::null_mut(),
+            len: 0,
+            cap: 0,
+            complete: true,
+        }
+    }
+
+    fn lower_bound(&self, start: usize) -> usize {
+        let mut lo = 0usize;
+        let mut hi = self.len;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            // SAFETY: `mid < self.len <= self.cap` menjamin `self.entries` non-null dan valid.
+            let mid_start = unsafe { (*self.entries.add(mid)).start };
+            if mid_start < start {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    }
+
+    fn contains_addr(&self, addr: usize) -> bool {
+        if self.len == 0 || addr == usize::MAX {
+            return false;
+        }
+        let idx = self.lower_bound(addr + 1);
+        if idx == 0 {
+            return false;
+        }
+        // SAFETY: `idx - 1 < self.len <= self.cap` dan seluruh rentang `mmap` tidak tumpang tindih.
+        let entry = unsafe { *self.entries.add(idx - 1) };
+        addr >= entry.start && addr < entry.end
+    }
+
+    fn contains_exact_start(&self, addr: usize) -> bool {
+        let idx = self.lower_bound(addr);
+        if idx >= self.len {
+            return false;
+        }
+        // SAFETY: `idx < self.len <= self.cap` menjamin pembacaan valid.
+        unsafe { (*self.entries.add(idx)).start == addr }
+    }
+
+    fn grow(&mut self) -> bool {
+        let new_cap = if self.cap == 0 {
+            RANGE_INDEX_INITIAL_CAP
+        } else {
+            let Some(doubled) = self.cap.checked_mul(2) else {
+                return false;
+            };
+            doubled
+        };
+        let Some(new_bytes) = new_cap
+            .checked_mul(core::mem::size_of::<RangeEntry>())
+            .and_then(NonZeroUsize::new)
+        else {
+            return false;
+        };
+        let Ok(new_base) = sys_mmap(
+            None,
+            new_bytes,
+            PROT_READ | PROT_WRITE,
+            MAP_PRIVATE | MAP_ANONYMOUS,
+            None,
+            0,
+        ) else {
+            return false;
+        };
+        let new_ptr = new_base.cast::<RangeEntry>().as_ptr();
+        if !self.entries.is_null() {
+            // SAFETY: `self.entries` berisi `self.len` elemen valid dan tidak tumpang tindih dengan `new_ptr`.
+            unsafe {
+                core::ptr::copy_nonoverlapping(self.entries, new_ptr, self.len);
+            }
+            if let Some(old_bytes) = self
+                .cap
+                .checked_mul(core::mem::size_of::<RangeEntry>())
+                .and_then(NonZeroUsize::new)
+                && let Some(old_nn) = NonNull::new(self.entries.cast::<u8>())
+            {
+                let _ = sys_munmap(old_nn, old_bytes);
+            }
+        }
+        self.entries = new_ptr;
+        self.cap = new_cap;
+        true
+    }
+
+    fn insert(&mut self, start: usize, end: usize) {
+        if !self.complete {
+            return;
+        }
+        if self.len == self.cap && !self.grow() {
+            self.complete = false;
+            return;
+        }
+        let idx = self.lower_bound(start);
+        // SAFETY: `self.len < self.cap` menjamin satu slot kosong tersedia di akhir buffer.
+        unsafe {
+            if idx < self.len {
+                core::ptr::copy(self.entries.add(idx), self.entries.add(idx + 1), self.len - idx);
+            }
+            self.entries.add(idx).write(RangeEntry { start, end });
+        }
+        self.len += 1;
+    }
+
+    fn remove_by_start(&mut self, start: usize) {
+        if !self.complete || self.len == 0 {
+            return;
+        }
+        let idx = self.lower_bound(start);
+        if idx >= self.len {
+            return;
+        }
+        // SAFETY: `idx < self.len <= self.cap` menjamin elemen valid.
+        unsafe {
+            if (*self.entries.add(idx)).start != start {
+                return;
+            }
+            let tail = self.len - idx - 1;
+            if tail > 0 {
+                core::ptr::copy(self.entries.add(idx + 1), self.entries.add(idx), tail);
+            }
+        }
+        self.len -= 1;
+    }
+
+    fn release(&mut self) {
+        if !self.entries.is_null() {
+            if let Some(bytes) = self
+                .cap
+                .checked_mul(core::mem::size_of::<RangeEntry>())
+                .and_then(NonZeroUsize::new)
+                && let Some(nn) = NonNull::new(self.entries.cast::<u8>())
+            {
+                let _ = sys_munmap(nn, bytes);
+            }
+            self.entries = core::ptr::null_mut();
+        }
+        self.len = 0;
+        self.cap = 0;
+        self.complete = true;
+    }
+}
+
 fn align_up_page(value: usize) -> Option<usize> {
     let mask = PAGE_SIZE - 1;
     value.checked_add(mask).map(|v| v & !mask)
@@ -71,6 +243,9 @@ pub struct ProcessHeapPool {
     active_slabs: [Option<ActiveSlab>; CLASS_COUNT],
     free_heads: [Option<NonNull<u8>>; CLASS_COUNT],
     large_head: *mut LargeHeader,
+    slab_ranges: RangeIndex,
+    large_ranges: RangeIndex,
+    executable: bool,
 }
 
 // SAFETY: Seluruh mutasi `ProcessHeapPool` dijaga `FutexLock<RuntimeState>`.
@@ -96,6 +271,30 @@ impl ProcessHeapPool {
             active_slabs: [None; CLASS_COUNT],
             free_heads: [None; CLASS_COUNT],
             large_head: core::ptr::null_mut(),
+            slab_ranges: RangeIndex::new(),
+            large_ranges: RangeIndex::new(),
+            executable: false,
+        }
+    }
+
+    /// new_executable - Membuat `ProcessHeapPool` berizin `PROT_READ | PROT_WRITE | PROT_EXEC` untuk `HEAP_CREATE_ENABLE_EXECUTE`.
+    pub const fn new_executable() -> Self {
+        Self {
+            chunks_head: core::ptr::null_mut(),
+            active_slabs: [None; CLASS_COUNT],
+            free_heads: [None; CLASS_COUNT],
+            large_head: core::ptr::null_mut(),
+            slab_ranges: RangeIndex::new(),
+            large_ranges: RangeIndex::new(),
+            executable: true,
+        }
+    }
+
+    const fn prot_flags(executable: bool) -> i32 {
+        if executable {
+            PROT_READ | PROT_WRITE | PROT_EXEC
+        } else {
+            PROT_READ | PROT_WRITE
         }
     }
 
@@ -152,7 +351,7 @@ impl ProcessHeapPool {
             let base = sys_mmap(
                 None,
                 chunk_len,
-                PROT_READ | PROT_WRITE,
+                Self::prot_flags(self.executable),
                 MAP_PRIVATE | MAP_ANONYMOUS,
                 None,
                 0,
@@ -166,6 +365,14 @@ impl ProcessHeapPool {
                 });
             }
             self.chunks_head = base.cast::<ChunkHeader>().as_ptr();
+            if let (Some(payload_start), Some(end)) = (
+                base.as_ptr()
+                    .addr()
+                    .checked_add(CHUNK_HEADER_SIZE + SLAB_HEADER_SIZE),
+                base.as_ptr().addr().checked_add(chunk_bytes),
+            ) {
+                self.slab_ranges.insert(payload_start, end);
+            }
             self.active_slabs[class_index] = Some(ActiveSlab {
                 chunk_base: base,
                 chunk_len: chunk_bytes,
@@ -198,12 +405,20 @@ impl ProcessHeapPool {
     /// # Returns
     /// `Some((header_ptr, payload_ptr))` siap ditautkan via `attach_large`.
     pub fn alloc_large_detached(requested_size: usize) -> Option<(*mut LargeHeader, NonNull<u8>)> {
+        Self::alloc_large_detached_with_exec(requested_size, false)
+    }
+
+    /// alloc_large_detached_with_exec - Memetakan blok besar (> 256 KiB) lewat `sys_mmap` dengan opsi `PROT_EXEC`.
+    pub fn alloc_large_detached_with_exec(
+        requested_size: usize,
+        executable: bool,
+    ) -> Option<(*mut LargeHeader, NonNull<u8>)> {
         let alloc_size = requested_size.max(1);
         let map_len = NonZeroUsize::new(align_up_page(alloc_size.checked_add(LARGE_HEADER_SIZE)?)?)?;
         let base = sys_mmap(
             None,
             map_len,
-            PROT_READ | PROT_WRITE,
+            Self::prot_flags(executable),
             MAP_PRIVATE | MAP_ANONYMOUS,
             None,
             0,
@@ -235,6 +450,12 @@ impl ProcessHeapPool {
                 (*self.large_head).prev = header_ptr;
             }
             self.large_head = header_ptr;
+            if let Ok(req_usize) = usize::try_from((*header_ptr).requested_size)
+                && let Some(payload_start) = header_ptr.addr().checked_add(LARGE_HEADER_SIZE)
+                && let Some(payload_end) = payload_start.checked_add(req_usize)
+            {
+                self.large_ranges.insert(payload_start, payload_end);
+            }
         }
     }
 
@@ -276,6 +497,10 @@ impl ProcessHeapPool {
             return false;
         }
         let target = ptr.addr();
+        if self.slab_ranges.complete && self.large_ranges.complete {
+            return self.slab_ranges.contains_addr(target)
+                || self.large_ranges.contains_exact_start(target);
+        }
         let mut chunk = self.chunks_head;
         while !chunk.is_null() {
             let start = chunk.addr();
@@ -299,6 +524,51 @@ impl ProcessHeapPool {
             }
             // SAFETY: `large` adalah node `LargeHeader` valid yang masih hidup dalam linked list.
             large = unsafe { (*large).next };
+        }
+        false
+    }
+
+    /// contains_pointer - Memeriksa apakah `ptr` berada di dalam payload slab atau blok besar aktif.
+    ///
+    /// # Context
+    /// Dipakai CRT saat memvalidasi header `_aligned_malloc` tepat di `ptr - 16` tanpa risiko `SIGSEGV`.
+    pub fn contains_pointer(&self, ptr: *const u8) -> bool {
+        if ptr.is_null() {
+            return false;
+        }
+        let target = ptr.addr();
+        if self.slab_ranges.complete && self.large_ranges.complete {
+            return self.slab_ranges.contains_addr(target)
+                || self.large_ranges.contains_addr(target);
+        }
+        let mut chunk = self.chunks_head;
+        while !chunk.is_null() {
+            let start = chunk.addr();
+            // SAFETY: `chunk` adalah node `ChunkHeader` valid yang dipetakan oleh pool ini.
+            let (chunk_len, next) = unsafe { ((*chunk).chunk_len, (*chunk).next_chunk) };
+            if let (Some(payload_start), Some(end)) = (
+                start.checked_add(CHUNK_HEADER_SIZE + SLAB_HEADER_SIZE),
+                start.checked_add(chunk_len),
+            ) && target >= payload_start
+                && target < end
+            {
+                return true;
+            }
+            chunk = next;
+        }
+        let mut large = self.large_head;
+        while !large.is_null() {
+            // SAFETY: `large` adalah node `LargeHeader` valid yang masih hidup dalam linked list.
+            let (req_size, next) = unsafe { ((*large).requested_size, (*large).next) };
+            if let Some(payload_start) = large.addr().checked_add(LARGE_HEADER_SIZE)
+                && let Ok(req_usize) = usize::try_from(req_size)
+                && let Some(payload_end) = payload_start.checked_add(req_usize)
+                && target >= payload_start
+                && target < payload_end
+            {
+                return true;
+            }
+            large = next;
         }
         false
     }
@@ -337,7 +607,10 @@ impl ProcessHeapPool {
         if ptr.is_null() {
             return (true, None);
         }
-        // SAFETY: Header 16 byte berada tepat sebelum pointer payload milik pool ini.
+        if !self.owns_pointer(ptr) {
+            return (false, None);
+        }
+        // SAFETY: `owns_pointer(ptr)` menjamin header 16 byte valid tepat sebelum pointer payload milik pool ini.
         let slab_hdr_ptr = unsafe { ptr.byte_sub(SLAB_HEADER_SIZE).cast::<SlabHeader>() };
         // SAFETY: Membaca header 16 byte untuk mengklasifikasikan blok slab vs besar.
         let hdr = unsafe { slab_hdr_ptr.read() };
@@ -389,6 +662,7 @@ impl ProcessHeapPool {
                     (*next).prev = prev;
                 }
                 (*large_ptr).magic_and_tag = FREED_MAGIC;
+                self.large_ranges.remove_by_start(ptr.addr());
                 let pending = NonNull::new(large_ptr.cast::<u8>()).map(|b| (b, map_len));
                 return (true, pending);
             }
@@ -504,6 +778,8 @@ impl ProcessHeapPool {
         }
         self.active_slabs = [None; CLASS_COUNT];
         self.free_heads = [None; CLASS_COUNT];
+        self.slab_ranges.release();
+        self.large_ranges.release();
     }
 }
 
@@ -626,5 +902,46 @@ mod tests {
             assert!(len.get() >= 512 * 1024);
             let _ = sys_munmap(base, len);
         }
+    }
+
+    #[test]
+    fn process_heap_pool_range_index_tracks_many_slabs_and_large_blocks() {
+        let mut pool = ProcessHeapPool::new();
+        let mut large_ptrs = [core::ptr::null_mut::<u8>(); 16];
+        for slot in &mut large_ptrs {
+            let Some((hdr, p)) = ProcessHeapPool::alloc_large_detached(512 * 1024) else {
+                panic!("large alloc failed");
+            };
+            // SAFETY: `hdr` baru dibuat oleh `alloc_large_detached`.
+            unsafe { pool.attach_large(hdr) };
+            *slot = p.as_ptr();
+        }
+        let Some(slab_ptr) = pool.alloc(64, false) else {
+            panic!("slab alloc failed");
+        };
+        assert!(pool.owns_pointer(slab_ptr.as_ptr()));
+        assert!(pool.contains_pointer(slab_ptr.as_ptr()));
+        assert!(!pool.contains_pointer(slab_ptr.as_ptr().wrapping_sub(16)));
+        for &lp in &large_ptrs {
+            assert!(pool.owns_pointer(lp));
+            assert!(pool.contains_pointer(lp));
+            assert!(pool.contains_pointer(lp.wrapping_add(128 * 1024)));
+            assert!(!pool.owns_pointer(lp.wrapping_add(16)));
+            assert!(!pool.contains_pointer(lp.wrapping_sub(16)));
+        }
+        // Bebaskan separuh blok besar dan pastikan terhapus dari `large_ranges`.
+        for &lp in &large_ptrs[..8] {
+            // SAFETY: `lp` baru dialokasikan dari `pool`.
+            assert!(unsafe { pool.free(lp) });
+            assert!(!pool.owns_pointer(lp));
+            assert!(!pool.contains_pointer(lp));
+        }
+        for &lp in &large_ptrs[8..] {
+            assert!(pool.owns_pointer(lp));
+            // SAFETY: `lp` masih hidup di `pool`.
+            assert!(unsafe { pool.free(lp) });
+        }
+        // SAFETY: `slab_ptr` masih hidup di `pool`.
+        assert!(unsafe { pool.free(slab_ptr.as_ptr()) });
     }
 }

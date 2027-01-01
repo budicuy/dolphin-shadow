@@ -37,6 +37,8 @@ pub enum Command<'a> {
         stub_wintrust: bool,
         /// Flag eksperimen opt-in `COMPAT_BUILTIN_DOS_STUB`.
         compat_builtin_dos_stub: bool,
+        /// Flag opt-in token terelevasi (`--elevated-token`).
+        elevated_token: bool,
         /// Mode Virtual SCM / perangkat virtual (`safe` atau `host`).
         driver_mode: DriverMode,
         /// Kebijakan pelacakan panggilan API Win64 pada `stderr`.
@@ -75,6 +77,7 @@ pub fn parse_args<'a>(args: &[&'a [u8]]) -> Result<Command<'a>, &'static str> {
             let mut block_first_net_req = false;
             let mut stub_wintrust = false;
             let mut compat_builtin_dos_stub = false;
+            let mut elevated_token = false;
             let mut driver_mode = DriverMode::Safe;
             let mut target_path: Option<&'a [u8]> = None;
             let mut guest_args: Vec<&'a [u8]> = Vec::new();
@@ -156,6 +159,9 @@ pub fn parse_args<'a>(args: &[&'a [u8]]) -> Result<Command<'a>, &'static str> {
                 } else if token == b"--compat-builtin-dos-stub" {
                     compat_builtin_dos_stub = true;
                     index += 1;
+                } else if token == b"--elevated-token" {
+                    elevated_token = true;
+                    index += 1;
                 } else if let Some(mode_bytes) = token.strip_prefix(b"--driver-mode=") {
                     let Ok(mode_str) = core::str::from_utf8(mode_bytes) else {
                         return Err(USAGE_TEXT);
@@ -183,6 +189,7 @@ pub fn parse_args<'a>(args: &[&'a [u8]]) -> Result<Command<'a>, &'static str> {
                 block_first_net_req,
                 stub_wintrust,
                 compat_builtin_dos_stub,
+                elevated_token,
                 driver_mode,
                 trace_filter,
                 loader_trace,

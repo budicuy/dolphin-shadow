@@ -26,10 +26,10 @@ pub(super) const FILE_TYPE_DISK: u32 = 0x0001;
 pub(super) const FILE_TYPE_CHAR: u32 = 0x0002;
 pub(super) const FILE_TYPE_PIPE: u32 = 0x0003;
 pub(super) const HEAP_ZERO_MEMORY: u32 = 0x0000_0008;
-pub(super) const MEM_COMMIT: u32 = 0x0000_1000;
-pub(super) const MEM_RESERVE: u32 = 0x0000_2000;
-pub(super) const MEM_DECOMMIT: u32 = 0x0000_4000;
-pub(super) const MEM_RELEASE: u32 = 0x0000_8000;
+pub(crate) const MEM_COMMIT: u32 = 0x0000_1000;
+pub(crate) const MEM_RESERVE: u32 = 0x0000_2000;
+pub(crate) const MEM_DECOMMIT: u32 = 0x0000_4000;
+pub(crate) const MEM_RELEASE: u32 = 0x0000_8000;
 pub(super) const PAGE_NOACCESS: u32 = 0x01;
 pub(super) const PAGE_READONLY: u32 = 0x02;
 pub(super) const PAGE_READWRITE: u32 = 0x04;
@@ -74,7 +74,9 @@ pub use crate::runtime::state::{
 };
 pub(crate) use crate::runtime::state::{
     CloseOutcome, LOADER_TRACE_ENABLED, PROCESS_TLS_ALLOCATED_MASK, PROCESS_TLS_GENERATIONS,
-    StackWriter, active_heap_alloc, active_heap_free, active_heap_realloc, console_output_fd,
+    StackWriter, active_exec_heap_alloc, active_exec_heap_free, active_exec_heap_realloc,
+    active_heap_alloc, active_heap_free, active_heap_realloc, console_output_fd,
+    with_active_exec_heap,
     emit_load_miss, emit_proc_miss, file_fd_for_handle, get_current_last_error,
     get_current_last_nt_status,
     module_info_for_handle_active, readable_fd, set_current_last_error,
@@ -128,7 +130,7 @@ pub(super) fn align_up_page(size: usize) -> Option<NonZeroUsize> {
     NonZeroUsize::new(rounded)
 }
 
-pub(super) fn win32_protect_to_linux(protect: u32) -> i32 {
+pub(crate) fn win32_protect_to_linux(protect: u32) -> i32 {
     match protect {
         PAGE_NOACCESS => PROT_NONE,
         PAGE_READONLY => PROT_READ,
@@ -555,6 +557,11 @@ pub(crate) extern "win64" fn win64_exit_process(exit_code: u32) -> ! {
                 if found >= 4 {
                     break;
                 }
+            } else if exit_code == 0xdead_c0de && slot < 24 && candidate > 0x10000 {
+                let _ = core::fmt::Write::write_fmt(
+                    &mut StackFmtBuf(&mut msg),
+                    format_args!(" [{slot}]=0x{candidate:x}"),
+                );
             }
         }
         msg.push(b'\n');
@@ -570,6 +577,7 @@ pub(crate) extern "win64" fn win64_exit_process(exit_code: u32) -> ! {
         crate::runtime::module_loader::execute_pending_callbacks(&cbs);
     }
     let _ = with_current_thread(run_current_thread_fls_destructors);
+    super::sync::close_all_open_virtual_devices_on_exit();
     crate::runtime::job_object::terminate_kill_on_close_jobs_on_exit();
     crate::ipc::namespace::run_exit_cleanup_hook();
     sys_exit_group(i32::from_ne_bytes(exit_code.to_ne_bytes()));
@@ -577,13 +585,13 @@ pub(crate) extern "win64" fn win64_exit_process(exit_code: u32) -> ! {
 
 pub(super) extern "win64" fn win64_get_current_process_id() -> u32 {
     let pid = ProcessId(sys_getpid());
-    trace_named_call("kernel32.dll", "GetCurrentProcessId", u64::from(pid.0));
+    crate::runtime::state::trace_hot_call("kernel32.dll", "GetCurrentProcessId", u64::from(pid.0));
     pid.0
 }
 
 pub(super) extern "win64" fn win64_get_current_thread_id() -> u32 {
     let tid = ThreadId(ThreadContext::fast_current_tid());
-    trace_named_call("kernel32.dll", "GetCurrentThreadId", u64::from(tid.0));
+    crate::runtime::state::trace_hot_call("kernel32.dll", "GetCurrentThreadId", u64::from(tid.0));
     tid.0
 }
 
@@ -593,13 +601,13 @@ pub(crate) fn try_get_current_last_error() -> Option<u32> {
 
 pub(crate) extern "win64" fn win64_get_last_error() -> u32 {
     let err = get_current_last_error();
-    trace_named_call("kernel32.dll", "GetLastError", u64::from(err));
+    crate::runtime::state::trace_hot_call("kernel32.dll", "GetLastError", u64::from(err));
     err
 }
 
 pub(super) extern "win64" fn win64_set_last_error(code: u32) {
     set_current_last_error(code);
-    trace_named_call("kernel32.dll", "SetLastError", u64::from(code));
+    crate::runtime::state::trace_hot_call("kernel32.dll", "SetLastError", u64::from(code));
 }
 
 pub(super) extern "win64" fn win64_get_process_heap() -> u64 {

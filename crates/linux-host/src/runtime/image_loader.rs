@@ -100,6 +100,10 @@ pub struct RunnerOptions<'a> {
     pub inherited_handles: &'a [crate::ipc::handle_passing::InheritedHandleSpec],
     /// PID proses induk OS nyata (`WIN64_PARENT_PID`).
     pub real_parent_pid: Option<u32>,
+    /// Nama service driver kernel jika menjalankan `.sys` dalam mode host (`--driver-service=<name>`).
+    pub driver_service_name: Option<&'a str>,
+    /// PID sesi akar untuk dipantau agar host driver otomatis berhenti saat sesi berakhir.
+    pub driver_watch_pid: Option<u32>,
 }
 
 impl Default for RunnerOptions<'_> {
@@ -122,6 +126,8 @@ impl Default for RunnerOptions<'_> {
             inherited_ntsync_fd: None,
             inherited_handles: &[],
             real_parent_pid: None,
+            driver_service_name: None,
+            driver_watch_pid: None,
         }
     }
 }
@@ -286,10 +292,11 @@ pub fn load_and_run_executable_with_options(
     let common_trap = common_trap_stub_address();
     let trap_table = TrapTable::build(SmallVec::new(), common_trap)?;
 
-    let filesystem = match options.drive_map.clone() {
+    let mut filesystem = match options.drive_map.clone() {
         Some(map) => HostFilesystem::new_with_drives(map, options.compat_options.prefix_mode),
         None => HostFilesystem::new(prefix_dir),
     };
+    filesystem.set_virtual_files(&options.compat_options.virtual_files);
     let main_display_name = options
         .main_exe_host_path
         .and_then(|host_p| filesystem.host_path_to_windows_path(host_p))
@@ -300,6 +307,8 @@ pub fn load_and_run_executable_with_options(
         });
     let main_display_str = core::str::from_utf8(&main_display_name).unwrap_or("app.exe");
     let mut loader = ModuleLoader::new(filesystem, common_trap);
+    loader.set_system32_override_dlls(&options.compat_options.system32_override_dlls);
+    crate::win32::kernel32::set_disabled_exes(&options.compat_options.disabled_exes);
     if let Some(pos) = main_display_str.rfind(['\\', '/'])
         && let Some(dir) = main_display_str.get(..=pos)
     {
@@ -323,8 +332,13 @@ pub fn load_and_run_executable_with_options(
     crate::win32::pe_export_image::set_compat_builtin_dos_stub(
         options.compat_options.compat_builtin_dos_stub,
     );
+    crate::win32::advapi32::set_process_elevated(options.compat_options.elevated_token);
     let _ = crate::platform::prefix_materializer::materialize_thin_prefix_layout(loader.filesystem());
     crate::win32::register_core_builtins(loader.builtins_mut());
+    if options.driver_service_name.is_some() {
+        crate::win32::ntoskrnl::instr_emu::set_enabled(true);
+        crate::win32::ntoskrnl::register_kernel_driver_builtins(loader.builtins_mut());
+    }
     for (core_name, core_resolver) in [
         ("ntdll.dll", crate::win32::ntdll::resolve_ntdll_symbol
             as fn(portable_executable::SymbolLookup<'_>) -> Option<portable_executable::VirtualAddress>),
@@ -421,20 +435,34 @@ pub fn load_and_run_executable_with_options(
     unsafe {
         asm!("mov {}, rsp", out(reg) current_rsp, options(nomem, nostack, preserves_flags));
     }
-    let page_aligned_rsp = current_rsp & !0xFFF;
-    let (stack_limit, stack_base) =
-        if let Some(mbi) = crate::win32::kernel32::query_proc_self_maps_region(page_aligned_rsp) {
-            let vma_top = mbi.base_address.saturating_add(mbi.region_size);
-            let low = mbi
-                .allocation_base
-                .min(current_rsp.saturating_sub(0x0010_0000));
-            (low, vma_top.max(current_rsp))
-        } else {
-            (
-                current_rsp.saturating_sub(0x0010_0000),
-                current_rsp.saturating_add(0xFFF) & !0xFFF,
-            )
-        };
+    let _ = current_rsp;
+    // Alokasikan stack guest terpisah (16 MiB + 4 KiB guard page) agar struktur runtime host
+    // (`ThreadContext`, `RuntimeState`, `ProcessPeb`) dan frame Rust tidak pernah berada di
+    // rentang `[TEB.StackLimit .. TEB.StackBase)` (sesuai kontrak stack thread Wine/Windows).
+    const GUEST_STACK_GUARD: usize = 0x1000;
+    const GUEST_STACK_USABLE: usize = 16 * 1024 * 1024;
+    let total_guest_stack = GUEST_STACK_GUARD + GUEST_STACK_USABLE;
+    let guest_stack_len = core::num::NonZeroUsize::new(total_guest_stack)
+        .ok_or(HostError::IoError("invalid guest stack size"))?;
+    let guest_stack_base_ptr = crate::platform::syscall::sys_mmap(
+        None,
+        guest_stack_len,
+        crate::platform::syscall::PROT_READ | crate::platform::syscall::PROT_WRITE,
+        crate::platform::syscall::MAP_PRIVATE | crate::platform::syscall::MAP_ANONYMOUS,
+        None,
+        0,
+    ).map_err(HostError::SyscallFailed)?;
+    if let Some(guard_len) = core::num::NonZeroUsize::new(GUEST_STACK_GUARD) {
+        let _ = crate::platform::syscall::sys_mprotect(
+            guest_stack_base_ptr,
+            guard_len,
+            crate::platform::syscall::PROT_NONE,
+        );
+    }
+    let stack_limit = u64::try_from(guest_stack_base_ptr.as_ptr().addr().saturating_add(GUEST_STACK_GUARD))
+        .map_err(|_| HostError::IoError("guest stack limit overflow"))?;
+    let stack_base = u64::try_from(guest_stack_base_ptr.as_ptr().addr().saturating_add(total_guest_stack))
+        .map_err(|_| HostError::IoError("guest stack base overflow"))?;
     let cpus = crate::platform::hw_info::logical_cpu_count();
     let process_peb = crate::runtime::thread::ProcessPeb::allocate(0, cpus)?;
     let _active_peb_guard = crate::runtime::thread::ActiveProcessPebGuard::install(&process_peb);
@@ -619,16 +647,223 @@ pub fn load_and_run_executable_with_options(
         main_thread_context.set_peb_image_base(loaded.0.0);
         loaded
     };
-    let _ = main_handle;
-    crate::runtime::module_loader::execute_pending_callbacks(&pending_callbacks);
-
-    let entry_addr = usize::try_from(entry_va.as_u64())
-        .map_err(|_| HostError::IoError("entry point exceeds address space"))?;
-    let entry_ptr = core::ptr::with_exposed_provenance::<()>(entry_addr);
-    // SAFETY: `entry_ptr` berada di `.text` berizin `PROT_EXEC`, `GS` sudah menunjuk `HostTebPage`,
-    // `gs:[0x58]` sudah teralokasi, dan seluruh IAT telah ditambal.
-    let entry_fn: extern "win64" fn() -> u32 = unsafe { core::mem::transmute(entry_ptr) };
-    let exit_code = entry_fn();
+    struct GuestMainArgs {
+        pending_ptr: *const crate::runtime::module_loader::PendingModuleCallback,
+        pending_len: usize,
+        entry_va: u64,
+        main_handle: u64,
+        driver_svc_ptr: *const u8,
+        driver_svc_len: usize,
+        driver_watch_pid: u32,
+    }
+    extern "C" fn guest_main_trampoline(raw: *mut u8) -> u32 {
+        // SAFETY: `raw` menunjuk `GuestMainArgs` hidup di host stack selama panggilan ini.
+        let args = unsafe { &*raw.cast::<GuestMainArgs>() };
+        // SAFETY: `pending_ptr`/`pending_len` menunjuk slice `pending_callbacks` di host stack.
+        let callbacks = if args.pending_len == 0 {
+            &[]
+        } else {
+            // SAFETY: Caller guarantees pointer is valid and readable for the specified slice length.
+            unsafe { core::slice::from_raw_parts(args.pending_ptr, args.pending_len) }
+        };
+        crate::runtime::module_loader::execute_pending_callbacks(callbacks);
+        let Ok(entry_addr) = usize::try_from(args.entry_va) else {
+            return 1;
+        };
+        let entry_ptr = core::ptr::with_exposed_provenance::<()>(entry_addr);
+        if !args.driver_svc_ptr.is_null() && args.driver_svc_len > 0 {
+            // SAFETY: `driver_svc_ptr`/`driver_svc_len` adalah UTF-8 valid dari `options.driver_service_name`.
+            let svc_bytes = unsafe {
+                core::slice::from_raw_parts(args.driver_svc_ptr, args.driver_svc_len)
+            };
+            let svc_name = core::str::from_utf8(svc_bytes).unwrap_or("driver");
+            let mut reg_path_utf8 = SmallVec::<[u8; 256]>::new();
+            reg_path_utf8
+                .extend_from_slice(br"\Registry\Machine\System\CurrentControlSet\Services\");
+            reg_path_utf8.extend_from_slice(svc_name.as_bytes());
+            let reg_str = core::str::from_utf8(&reg_path_utf8).unwrap_or("");
+            let mut reg_wide = windows_runtime::core::unicode::utf8_to_utf16le(reg_str);
+            reg_wide.push(0);
+            let reg_blen =
+                u16::try_from(reg_wide.len().saturating_sub(1).saturating_mul(2)).unwrap_or(0);
+            let mut reg_us = crate::win32::ntoskrnl::types::UnicodeString {
+                length: reg_blen,
+                maximum_length: reg_blen.saturating_add(2),
+                _pad: 0,
+                buffer: u64::try_from(reg_wide.as_ptr().addr()).unwrap_or(0),
+            };
+            let mut drv_name_utf8 = SmallVec::<[u8; 128]>::new();
+            drv_name_utf8.extend_from_slice(br"\Driver\");
+            drv_name_utf8.extend_from_slice(svc_name.as_bytes());
+            let drv_name_str = core::str::from_utf8(&drv_name_utf8).unwrap_or(r"\Driver\driver");
+            let mut drv_name_wide = windows_runtime::core::unicode::utf8_to_utf16le(drv_name_str);
+            drv_name_wide.push(0);
+            let drv_name_blen =
+                u16::try_from(drv_name_wide.len().saturating_sub(1).saturating_mul(2)).unwrap_or(0);
+            // Baca `SizeOfImage` dari header PE32+ image driver di memori (`main_handle`).
+            let drv_size_of_image = if let Ok(base_addr) = usize::try_from(args.main_handle)
+                && base_addr >= 0x1_0000
+            {
+                let base_ptr = core::ptr::with_exposed_provenance::<u8>(base_addr);
+                // SAFETY: `main_handle` adalah basis PE32+ terpetakan valid.
+                unsafe {
+                    let e_lfanew = usize::try_from(base_ptr.add(0x3C).cast::<u32>().read_unaligned())
+                        .unwrap_or(0);
+                    if e_lfanew > 0 && e_lfanew < 0x1000 {
+                        base_ptr.add(e_lfanew + 0x50).cast::<u32>().read_unaligned()
+                    } else {
+                        0
+                    }
+                }
+            } else {
+                0
+            };
+            let drv_ldr_section = {
+                let peb_addr = crate::runtime::thread::active_peb_addr();
+                if peb_addr >= 0x1_0000 {
+                    let peb = core::ptr::with_exposed_provenance::<
+                        crate::runtime::thread::ProcessEnvironmentBlock,
+                    >(usize::try_from(peb_addr).unwrap_or(0));
+                    // SAFETY: `peb_addr` adalah PEB aktif proses driver.
+                    unsafe {
+                        let ldr_addr = (*peb).loader_data;
+                        if ldr_addr >= 0x1_0000 {
+                            let ldr = core::ptr::with_exposed_provenance::<
+                                crate::runtime::thread::PebLdrData,
+                            >(usize::try_from(ldr_addr).unwrap_or(0));
+                            let head = core::ptr::addr_of!((*ldr).in_load_order_module_list).addr() as u64;
+                            let mut cur = (*ldr).in_load_order_module_list.flink;
+                            let mut found = 0u64;
+                            for _ in 0..64 {
+                                if cur == 0 || cur == head {
+                                    break;
+                                }
+                                let ent = core::ptr::with_exposed_provenance::<
+                                    crate::runtime::thread::LdrDataTableEntry64,
+                                >(usize::try_from(cur).unwrap_or(0));
+                                if (*ent).dll_base == args.main_handle {
+                                    found = cur;
+                                    break;
+                                }
+                                cur = (*ent).in_load_order_links.flink;
+                            }
+                            found
+                        } else {
+                            0
+                        }
+                    }
+                } else {
+                    0
+                }
+            };
+            let default_mj = u64::try_from(
+                (crate::win32::ntoskrnl::ntos_unhandled_irp as *const ()).addr(),
+            )
+            .unwrap_or(0);
+            let mut drv_obj = crate::win32::ntoskrnl::types::DriverObject {
+                driver_start: args.main_handle,
+                driver_size: drv_size_of_image,
+                driver_section: drv_ldr_section,
+                driver_name: crate::win32::ntoskrnl::types::UnicodeString {
+                    length: drv_name_blen,
+                    maximum_length: drv_name_blen.saturating_add(2),
+                    _pad: 0,
+                    buffer: u64::try_from(drv_name_wide.as_ptr().addr()).unwrap_or(0),
+                },
+                driver_init: args.entry_va,
+                major_function: [default_mj; 28],
+                ..crate::win32::ntoskrnl::types::DriverObject::default()
+            };
+            // SAFETY: `entry_ptr` adalah `DriverEntry(PDRIVER_OBJECT, PUNICODE_STRING) -> NTSTATUS`.
+            let drv_entry: extern "win64" fn(
+                *mut crate::win32::ntoskrnl::types::DriverObject,
+                *mut crate::win32::ntoskrnl::types::UnicodeString,
+            ) -> u32 = unsafe { core::mem::transmute(entry_ptr) };
+            let status = drv_entry(&mut drv_obj, &mut reg_us);
+            let dev_flags = if drv_obj.device_object >= 0x1_0000 {
+                let dptr = core::ptr::with_exposed_provenance::<
+                    crate::win32::ntoskrnl::types::DeviceObject,
+                >(usize::try_from(drv_obj.device_object).unwrap_or(0));
+                // SAFETY: `device_object` dibuat oleh `IoCreateDevice`.
+                unsafe { (*dptr).flags }
+            } else {
+                0
+            };
+            let mut msg = crate::win32::kernel32::StackWriter::new();
+            let _ = core::fmt::Write::write_fmt(
+                &mut msg,
+                format_args!(
+                    "[DRV] DriverEntry(\"{svc_name}\") -> 0x{status:08X} sec=0x{drv_ldr_section:x} dev=0x{:x} dflags=0x{dev_flags:x} mj0=0x{:x} mj2=0x{:x} mj14=0x{:x}\n",
+                    drv_obj.device_object,
+                    drv_obj.major_function[0],
+                    drv_obj.major_function[2],
+                    drv_obj.major_function[14]
+                ),
+            );
+            let _ = sys_write(FileDescriptor::STANDARD_ERROR, msg.as_bytes());
+            if status == 0 {
+                crate::ipc::driver_ipc::signal_driver_ready(svc_name);
+                let watch = (args.driver_watch_pid != 0).then_some(args.driver_watch_pid);
+                crate::ipc::driver_ipc::serve_driver_sockets_until_owner_exits(
+                    crate::win32::ntoskrnl::snapshot_driver_listeners,
+                    watch,
+                    |dev_ptr, mj, ioctl, fkey, ctid, in_data, out_len| {
+                        crate::win32::ntoskrnl::dispatch_driver_irp_for_device(
+                            &drv_obj, dev_ptr, mj, ioctl, fkey, ctid, in_data, out_len,
+                        )
+                    },
+                );
+                if drv_obj.driver_unload != 0
+                    && let Ok(uaddr) = usize::try_from(drv_obj.driver_unload)
+                {
+                    let ufn: extern "win64" fn(
+                        *mut crate::win32::ntoskrnl::types::DriverObject,
+                    // SAFETY: Caller guarantees pointer validity, alignment, and lifetime per Win32 ABI contract.
+                    ) = unsafe {
+                        core::mem::transmute(core::ptr::with_exposed_provenance::<()>(uaddr))
+                    };
+                    ufn(&mut drv_obj);
+                }
+                crate::win32::ntoskrnl::cleanup_driver_sockets();
+                crate::ipc::driver_ipc::clear_driver_ready(svc_name);
+            }
+            return status;
+        }
+        // SAFETY: `entry_ptr` berada di `.text` berizin `PROT_EXEC`, `GS` sudah menunjuk `HostTebPage`.
+        let entry_fn: extern "win64" fn() -> u32 = unsafe { core::mem::transmute(entry_ptr) };
+        entry_fn()
+    }
+    let (drv_ptr, drv_len) = match options.driver_service_name {
+        Some(s) => (s.as_ptr(), s.len()),
+        None => (core::ptr::null(), 0),
+    };
+    let mut main_args = GuestMainArgs {
+        pending_ptr: pending_callbacks.as_ptr(),
+        pending_len: pending_callbacks.len(),
+        entry_va: entry_va.as_u64(),
+        main_handle: main_handle.0,
+        driver_svc_ptr: drv_ptr,
+        driver_svc_len: drv_len,
+        driver_watch_pid: options.driver_watch_pid.unwrap_or(0),
+    };
+    let exit_code: u32;
+    let guest_rsp = (stack_base.saturating_sub(0x28)) & !0xF;
+    // SAFETY: `guest_rsp` berada di dalam pemetaan RW stack guest (terpisah total dari host stack);
+    // `rbx` callee-saved menyimpan host `rsp` sehingga kembali dengan utuh.
+    unsafe {
+        asm!(
+            "mov r12, rsp",
+            "mov rsp, {guest_rsp}",
+            "call {tramp}",
+            "mov rsp, r12",
+            guest_rsp = in(reg) guest_rsp,
+            tramp = in(reg) guest_main_trampoline as *const (),
+            in("rdi") core::ptr::from_mut(&mut main_args).cast::<u8>(),
+            lateout("eax") exit_code,
+            out("r12") _,
+            clobber_abi("C"),
+        );
+    }
 
     set_process_shutdown_in_progress(true);
     let detach_callbacks = runtime_lock.lock().module_loader.take_detach_callbacks();
@@ -637,6 +872,7 @@ pub fn load_and_run_executable_with_options(
     crate::platform::nt_syscall_trap::disable_nt_syscall_trap_for_current_thread();
     main_thread_context.clear_host_context_ptr();
     main_thread_context.reset_gs();
+    let _ = crate::platform::syscall::sys_munmap(guest_stack_base_ptr, guest_stack_len);
     Ok(i32::from_ne_bytes(exit_code.to_ne_bytes()))
 }
 
@@ -690,7 +926,8 @@ pub fn map_kuser_shared_data() -> Result<(), HostError> {
                 base.add(0x274 + feat).write(1);
             }
             let cpus = crate::platform::hw_info::logical_cpu_count();
-            base.add(0x300).cast::<u64>().write_unaligned(1_000_000_000); // QpcFrequency
+            base.add(0x300).cast::<u64>().write_unaligned(10_000_000); // QpcFrequency (10 MHz selaras Wine/Windows)
+            base.add(0x330).cast::<u32>().write_unaligned(0x5EED_C001); // Cookie
             base.add(0x3C0).cast::<u32>().write_unaligned(cpus); // ActiveProcessorCount
         }
     }

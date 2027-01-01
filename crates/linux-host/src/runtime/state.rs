@@ -340,6 +340,12 @@ impl RuntimeState {
             HandleEntry::ConsoleStream(_)
             | HandleEntry::RemoteProcess(_)
             | HandleEntry::RegistryKey(_) => CloseOutcome::simple(1),
+            HandleEntry::SharedEvent(id)
+            | HandleEntry::SharedMutex(id)
+            | HandleEntry::SharedSemaphore(id) => {
+                crate::ipc::shared_sync::close_shared_sync(id);
+                CloseOutcome::simple(1)
+            }
             HandleEntry::NtSyncEvent(id) => {
                 let timer_stop =
                     crate::win32::kernel32::evict_waitable_timer_for_handle(handle.0, id);
@@ -447,6 +453,11 @@ impl Drop for RuntimeState {
                 HandleEntry::IoCompletionPort(iocp_id) => {
                     self.iocp_table.close_port(iocp_id, &mut self.ntsync);
                 }
+                HandleEntry::SharedEvent(id)
+                | HandleEntry::SharedMutex(id)
+                | HandleEntry::SharedSemaphore(id) => {
+                    crate::ipc::shared_sync::close_shared_sync(id);
+                }
                 HandleEntry::NamedPipe(_)
                 | HandleEntry::JobObject(_)
                 | HandleEntry::RemoteProcess(_)
@@ -495,19 +506,101 @@ impl Drop for RuntimeState {
 }
 
 static ACTIVE_RUNTIME: AtomicPtr<FutexLock<RuntimeState>> = AtomicPtr::new(core::ptr::null_mut());
+// TID pemilik aktif `ACTIVE_RUNTIME` (`0` = bebas, bit 31 = ada waiter yang tidur di futex).
+// Diset dan dibersihkan secara atomik bersama penguncian agar `SIGUSR2` `SuspendThread`
+// tidak pernah menghentikan thread di tengah `RuntimeState` lock (menghindari deadlock dengan
+// `VirtualQuery`/`VirtualAlloc`/dll. dari thread lain, mis. Chromium stack sampler).
+const RUNTIME_LOCK_CONTENDED: u32 = 0x8000_0000;
+const RUNTIME_LOCK_TID_MASK: u32 = 0x7FFF_FFFF;
+static ACTIVE_RUNTIME_OWNER_STATE: AtomicU32 = AtomicU32::new(0);
+
+/// is_tid_holding_runtime_lock - Mengecek secara async-signal-safe apakah `tid` memegang `ACTIVE_RUNTIME`.
+pub(crate) fn is_tid_holding_runtime_lock(tid: u32) -> bool {
+    tid != 0 && (ACTIVE_RUNTIME_OWNER_STATE.load(Ordering::Acquire) & RUNTIME_LOCK_TID_MASK) == tid
+}
+
+struct RuntimeOwnerGuard;
+
+impl RuntimeOwnerGuard {
+    fn lock() -> Self {
+        let fast = crate::runtime::thread::ThreadContext::fast_current_tid();
+        let tid = (if fast != 0 {
+            fast
+        } else {
+            crate::platform::syscall::sys_gettid()
+        }) & RUNTIME_LOCK_TID_MASK;
+        if tid == 0 {
+            return Self;
+        }
+        if ACTIVE_RUNTIME_OWNER_STATE
+            .compare_exchange(0, tid, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+        {
+            return Self;
+        }
+        loop {
+            let cur = ACTIVE_RUNTIME_OWNER_STATE.load(Ordering::Relaxed);
+            if cur == 0 {
+                // Selalu set `RUNTIME_LOCK_CONTENDED` saat akuisisi dari jalur lambat agar
+                // waiter lain yang masih tidur di futex pasti dibangunkan saat `drop()`.
+                if ACTIVE_RUNTIME_OWNER_STATE
+                    .compare_exchange_weak(
+                        0,
+                        tid | RUNTIME_LOCK_CONTENDED,
+                        Ordering::Acquire,
+                        Ordering::Relaxed,
+                    )
+                    .is_ok()
+                {
+                    return Self;
+                }
+                continue;
+            }
+            let contended = cur | RUNTIME_LOCK_CONTENDED;
+            if cur != contended
+                && ACTIVE_RUNTIME_OWNER_STATE
+                    .compare_exchange_weak(cur, contended, Ordering::Acquire, Ordering::Relaxed)
+                    .is_err()
+            {
+                continue;
+            }
+            let _ = crate::platform::syscall::sys_futex_wait(
+                &ACTIVE_RUNTIME_OWNER_STATE,
+                contended,
+                None,
+            );
+        }
+    }
+}
+
+impl Drop for RuntimeOwnerGuard {
+    fn drop(&mut self) {
+        let prev = ACTIVE_RUNTIME_OWNER_STATE.swap(0, Ordering::Release);
+        if (prev & RUNTIME_LOCK_CONTENDED) != 0 {
+            let _ = crate::platform::syscall::sys_futex_wake(&ACTIVE_RUNTIME_OWNER_STATE, 1);
+        }
+    }
+}
 // Pool heap proses dipisahkan dari kunci `ACTIVE_RUNTIME` agar `HeapAlloc`/`HeapFree`/`malloc`/`free`
 // tidak pernah memblokir handle table, NTSync, atau I/O streaming aset lintas thread.
 static ACTIVE_PROCESS_HEAP: AtomicPtr<FutexLock<ProcessHeapPool>> =
     AtomicPtr::new(core::ptr::null_mut());
+static ACTIVE_EXEC_HEAP: AtomicPtr<FutexLock<ProcessHeapPool>> =
+    AtomicPtr::new(core::ptr::null_mut());
 pub(crate) static TRACE_ENABLED: AtomicBool = AtomicBool::new(false);
-// Indeks TLS (`TlsAlloc`/`TlsFree`) bersifat proses-wide di Windows; nilainya tetap per-thread di `TEB`.
-pub(crate) static PROCESS_TLS_ALLOCATED_MASK: AtomicU64 = AtomicU64::new(0);
+// Indeks TLS (`TlsAlloc`/`TlsFree`) bersifat proses-wide di Windows (64 inline + 1024 ekspansi = 1088).
+pub(crate) const TLS_BITMAP_WORDS: usize = 17;
+pub(crate) const TLS_TOTAL_SLOTS: usize = 1088;
+pub(crate) static PROCESS_TLS_ALLOCATED_MASK: [AtomicU64; TLS_BITMAP_WORDS] =
+    [const { AtomicU64::new(0) }; TLS_BITMAP_WORDS];
 // Generasi per-slot mencegah nilai basi terlihat oleh worker thread setelah `TlsFree` + `TlsAlloc`.
-pub(crate) static PROCESS_TLS_GENERATIONS: [AtomicU32; 64] = [const { AtomicU32::new(0) }; 64];
+pub(crate) static PROCESS_TLS_GENERATIONS: [AtomicU32; TLS_TOTAL_SLOTS] =
+    [const { AtomicU32::new(0) }; TLS_TOTAL_SLOTS];
 
 /// ActiveRuntimeGuard - Guard RAII yang menjaga `ACTIVE_RUNTIME` dan `ACTIVE_PROCESS_HEAP` selalu bersih saat keluar.
 pub struct ActiveRuntimeGuard {
     heap_box: *mut FutexLock<ProcessHeapPool>,
+    exec_heap_box: *mut FutexLock<ProcessHeapPool>,
 }
 
 impl ActiveRuntimeGuard {
@@ -524,27 +617,43 @@ impl ActiveRuntimeGuard {
     pub fn install(state: &FutexLock<RuntimeState>) -> Self {
         let trace = state.lock().trace_mode == SymbolTraceMode::Enabled;
         TRACE_ENABLED.store(trace, Ordering::Release);
-        PROCESS_TLS_ALLOCATED_MASK.store(0, Ordering::Release);
+        for word in &PROCESS_TLS_ALLOCATED_MASK {
+            word.store(0, Ordering::Release);
+        }
         let heap_box = Box::into_raw(Box::new(FutexLock::new(ProcessHeapPool::new())));
+        let exec_heap_box =
+            Box::into_raw(Box::new(FutexLock::new(ProcessHeapPool::new_executable())));
         ACTIVE_PROCESS_HEAP.store(heap_box, Ordering::Release);
+        ACTIVE_EXEC_HEAP.store(exec_heap_box, Ordering::Release);
         ACTIVE_RUNTIME.store(
             core::ptr::from_ref(state).cast_mut(),
             Ordering::Release,
         );
-        Self { heap_box }
+        Self {
+            heap_box,
+            exec_heap_box,
+        }
     }
 }
 
 impl Drop for ActiveRuntimeGuard {
     fn drop(&mut self) {
         TRACE_ENABLED.store(false, Ordering::Release);
-        PROCESS_TLS_ALLOCATED_MASK.store(0, Ordering::Release);
+        for word in &PROCESS_TLS_ALLOCATED_MASK {
+            word.store(0, Ordering::Release);
+        }
         ACTIVE_RUNTIME.store(core::ptr::null_mut(), Ordering::Release);
         ACTIVE_PROCESS_HEAP.store(core::ptr::null_mut(), Ordering::Release);
+        ACTIVE_EXEC_HEAP.store(core::ptr::null_mut(), Ordering::Release);
         if !self.heap_box.is_null() {
             // SAFETY: `self.heap_box` dialokasikan via `Box::into_raw` di `install` dan sudah dilepas dari `ACTIVE_PROCESS_HEAP`.
             unsafe { drop(Box::from_raw(self.heap_box)) };
             self.heap_box = core::ptr::null_mut();
+        }
+        if !self.exec_heap_box.is_null() {
+            // SAFETY: `self.exec_heap_box` dialokasikan via `Box::into_raw` di `install` dan sudah dilepas dari `ACTIVE_EXEC_HEAP`.
+            unsafe { drop(Box::from_raw(self.exec_heap_box)) };
+            self.exec_heap_box = core::ptr::null_mut();
         }
     }
 }
@@ -558,6 +667,96 @@ pub(crate) fn with_active_heap<R>(f: impl FnOnce(&mut ProcessHeapPool) -> R) -> 
     let lock = unsafe { &*ptr };
     let mut guard = lock.lock();
     Some(f(&mut guard))
+}
+
+pub(crate) fn with_active_exec_heap<R>(f: impl FnOnce(&mut ProcessHeapPool) -> R) -> Option<R> {
+    let ptr = ACTIVE_EXEC_HEAP.load(Ordering::Acquire);
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: `ACTIVE_EXEC_HEAP` menunjuk `FutexLock<ProcessHeapPool>` hidup selama `ActiveRuntimeGuard` aktif.
+    let lock = unsafe { &*ptr };
+    let mut guard = lock.lock();
+    Some(f(&mut guard))
+}
+
+pub(crate) fn active_exec_heap_alloc(size: usize, zero_init: bool) -> *mut u8 {
+    let alloc_size = size.max(1);
+    if !ProcessHeapPool::is_slab_size(alloc_size) {
+        if ACTIVE_EXEC_HEAP.load(Ordering::Acquire).is_null() {
+            return core::ptr::null_mut();
+        }
+        let Some((hdr, payload)) = ProcessHeapPool::alloc_large_detached_with_exec(alloc_size, true) else {
+            return core::ptr::null_mut();
+        };
+        let linked = with_active_exec_heap(|pool| {
+            // SAFETY: `hdr` unik dan baru dialokasikan oleh `alloc_large_detached_with_exec`.
+            unsafe { pool.attach_large(hdr) };
+        })
+        .is_some();
+        if linked {
+            return payload.as_ptr();
+        }
+        let mut temp = ProcessHeapPool::new_executable();
+        // SAFETY: Bersihkan pemetaan jika runtime sudah shutdown sebelum ditautkan.
+        unsafe {
+            temp.attach_large(hdr);
+        }
+        return core::ptr::null_mut();
+    }
+    with_active_exec_heap(|pool| pool.alloc(alloc_size, zero_init))
+        .flatten()
+        .map_or(core::ptr::null_mut(), NonNull::as_ptr)
+}
+
+pub(crate) unsafe fn active_exec_heap_free(mem: *mut u8) -> bool {
+    if mem.is_null() {
+        return true;
+    }
+    let Some((ok, pending_unmap)) = with_active_exec_heap(|pool| {
+        // SAFETY: Kontrak diteruskan dari pemanggil.
+        unsafe { pool.free_detached(mem) }
+    }) else {
+        return false;
+    };
+    if let Some((base_nn, map_len)) = pending_unmap {
+        let _ = sys_munmap(base_nn, map_len);
+    }
+    ok
+}
+
+pub(crate) unsafe fn active_exec_heap_realloc(mem: *mut u8, new_size: usize, zero_new: bool) -> *mut u8 {
+    if mem.is_null() {
+        return active_exec_heap_alloc(new_size, zero_new);
+    }
+    let target_size = new_size.max(1);
+    let in_place = with_active_exec_heap(|pool| {
+        // SAFETY: Pemanggil menjamin `mem` valid milik exec pool aktif.
+        let old_size = unsafe { pool.size(mem) }?;
+        if ProcessHeapPool::is_slab_size(target_size) && ProcessHeapPool::is_slab_size(old_size) {
+            // SAFETY: Kedua ukuran di dalam slab exec pool.
+            return Some(Ok(unsafe { pool.realloc(mem, target_size, zero_new) }));
+        }
+        Some(Err(old_size))
+    })
+    .flatten();
+    match in_place {
+        Some(Ok(ptr)) => ptr.map_or(core::ptr::null_mut(), NonNull::as_ptr),
+        Some(Err(old_size)) => {
+            let new_ptr = active_exec_heap_alloc(target_size, zero_new);
+            if new_ptr.is_null() {
+                return core::ptr::null_mut();
+            }
+            let copy_len = old_size.min(target_size);
+            // SAFETY: `mem` valid sepanjang `old_size` dan `new_ptr` valid sepanjang `target_size`.
+            unsafe {
+                core::ptr::copy_nonoverlapping(mem, new_ptr, copy_len);
+                let _ = active_exec_heap_free(mem);
+            }
+            new_ptr
+        }
+        None => core::ptr::null_mut(),
+    }
 }
 
 /// active_heap_alloc - Mengalokasikan memori dari heap proses terpisah (O(1) slab s/d 256 KiB; `mmap` di luar kunci untuk > 256 KiB).
@@ -660,6 +859,7 @@ pub(crate) unsafe fn active_heap_realloc(mem: *mut u8, new_size: usize, zero_new
 /// # Context
 /// Jangan panggil syscall blocking panjang atau kode guest di dalam closure `f`.
 pub(crate) fn with_active_runtime<R>(f: impl FnOnce(&mut RuntimeState) -> R) -> Option<R> {
+    let _owner = RuntimeOwnerGuard::lock();
     let ptr = ACTIVE_RUNTIME.load(Ordering::Acquire);
     if ptr.is_null() {
         return None;
@@ -864,6 +1064,18 @@ pub fn trace_named_call(library: &str, name: &str, result_hex: u64) {
     if format_symbol_call(&mut writer, library, name, result_hex).is_ok() {
         let _ = sys_write(FileDescriptor::STANDARD_ERROR, writer.as_bytes());
     }
+}
+
+/// trace_hot_call - Jalur cepat tracing untuk primitif ultra-panas yang tidak dicatat ke `call_ring`.
+///
+/// Ketika `TRACE_ENABLED` bernilai `false`, fungsi ini langsung kembali lewat satu load atomik `Relaxed`
+/// tanpa membaca `rdgsbase` ataupun menjalankan pencocokan nama string.
+#[inline]
+pub fn trace_hot_call(library: &str, name: &str, result_hex: u64) {
+    if !TRACE_ENABLED.load(Ordering::Relaxed) {
+        return;
+    }
+    trace_named_call(library, name, result_hex);
 }
 
 pub(crate) fn trace_call(_state: &RuntimeState, name: &str, result_hex: u64) {

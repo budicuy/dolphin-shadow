@@ -253,6 +253,7 @@ pub struct HostFilesystem {
     prefix_root: SmallVec<[u8; 256]>,
     drive_map: DriveMap,
     prefix_mode: PrefixMode,
+    virtual_files: SmallVec<[SmallVec<[u8; 128]>; 4]>,
 }
 
 impl HostFilesystem {
@@ -279,6 +280,7 @@ impl HostFilesystem {
             prefix_root: root,
             drive_map,
             prefix_mode: PrefixMode::FlatLegacy,
+            virtual_files: SmallVec::new(),
         }
     }
 
@@ -310,7 +312,23 @@ impl HostFilesystem {
             prefix_root: root,
             drive_map,
             prefix_mode,
+            virtual_files: SmallVec::new(),
         }
+    }
+
+    /// set_virtual_files - Mendaftarkan daftar akhiran path virtual read-only 0-byte.
+    pub fn set_virtual_files(&mut self, suffixes: &[SmallVec<[u8; 128]>]) {
+        self.virtual_files.clear();
+        for suf in suffixes {
+            self.virtual_files.push(suf.clone());
+        }
+    }
+
+    fn matches_virtual_file(&self, windows_path: &str) -> bool {
+        self.virtual_files.iter().any(|suf| {
+            core::str::from_utf8(suf)
+                .is_ok_and(|s| windows_runtime::core::compat_config::path_matches_virtual_suffix(windows_path, s))
+        })
     }
 
     /// prefix_root - Mengembalikan byte path root prefix tanpa byte null akhir.
@@ -475,6 +493,20 @@ impl HostFilesystem {
     /// # Errors
     /// Mengembalikan `HostError::SyscallFailed` bila berkas tidak ditemukan atau `lstat` gagal.
     pub fn stat_entry(&self, windows_path: &str) -> Result<DirectoryEntryInfo, HostError> {
+        if self.matches_virtual_file(windows_path) {
+            let base = windows_path
+                .rsplit(['\\', '/'])
+                .find(|seg| !seg.is_empty())
+                .unwrap_or(windows_path);
+            let mut name = SmallVec::<[u8; 64]>::new();
+            name.extend_from_slice(base.as_bytes());
+            return Ok(DirectoryEntryInfo {
+                name,
+                kind: DirectoryEntryKind::File,
+                size: 0,
+                mtime_sec: 0,
+            });
+        }
         let path_nul = self.resolve_existing_path(windows_path)?;
         let st = sys_lstat(&path_nul).map_err(HostError::SyscallFailed)?;
         let path_bytes = path_nul.strip_suffix(&[0]).unwrap_or(&path_nul);
@@ -648,6 +680,14 @@ impl HostFilesystem {
         disposition: FileCreationDisposition,
         extra_flags: i32,
     ) -> Result<FileDescriptor, HostError> {
+        if matches!(access, FileAccessMode::ReadOnly)
+            && matches!(disposition, FileCreationDisposition::OpenExisting | FileCreationDisposition::OpenAlways)
+            && self.matches_virtual_file(windows_path)
+            && self.resolve_existing_path(windows_path).is_err()
+        {
+            return crate::platform::syscall::sys_memfd_create(b"virt_flag\0", 1 /* MFD_CLOEXEC */)
+                .map_err(HostError::SyscallFailed);
+        }
         let access_flag = match access {
             FileAccessMode::ReadOnly => O_RDONLY,
             FileAccessMode::WriteOnly => O_WRONLY,

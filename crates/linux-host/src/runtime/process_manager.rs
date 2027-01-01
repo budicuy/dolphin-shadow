@@ -559,7 +559,7 @@ impl ProcessManager {
         current_pid: u32,
         current_exe_name: &str,
     ) -> SmallVec<[ProcessSnapshotItem; 4]> {
-        let mut items = SmallVec::new();
+        let mut items: SmallVec<[ProcessSnapshotItem; 4]> = SmallVec::new();
         let ipc_root = crate::ipc::namespace::active_ipc_root();
         let live = if !ipc_root.is_empty() {
             crate::ipc::process_registry::list_live_processes(&ipc_root)
@@ -579,19 +579,29 @@ impl ProcessManager {
                 exe_name: name_buf,
             });
         }
+        let has_synthetic_parent = if let Some(parent_name) = self.compat.parent_process_str() {
+            if !items.iter().any(|it| it.pid == SYNTHETIC_PARENT_PID) {
+                let mut name_buf = SmallVec::<[u8; 64]>::new();
+                name_buf.extend_from_slice(parent_name.as_bytes());
+                items.insert(
+                    0,
+                    ProcessSnapshotItem {
+                        pid: SYNTHETIC_PARENT_PID,
+                        parent_pid: 0,
+                        exe_name: name_buf,
+                    },
+                );
+            }
+            true
+        } else {
+            false
+        };
         if !saw_self {
             let parent_pid = if let Some(ppid) = self.real_parent_pid
                 && ppid != 0
             {
                 ppid
-            } else if let Some(parent_name) = self.compat.parent_process_str() {
-                let mut name_buf = SmallVec::<[u8; 64]>::new();
-                name_buf.extend_from_slice(parent_name.as_bytes());
-                items.push(ProcessSnapshotItem {
-                    pid: SYNTHETIC_PARENT_PID,
-                    parent_pid: 0,
-                    exe_name: name_buf,
-                });
+            } else if has_synthetic_parent {
                 SYNTHETIC_PARENT_PID
             } else {
                 0

@@ -12,7 +12,7 @@ use windows_runtime::INFINITE;
 use crate::HostError;
 use crate::platform::syscall::{
     Errno, FileDescriptor, O_CLOEXEC, O_NONBLOCK, O_RDWR, sys_close,
-    sys_clock_gettime_monotonic_ns, sys_gettid, sys_ioctl, sys_openat,
+    sys_clock_gettime_monotonic_ns, sys_ioctl, sys_openat,
 };
 
 const NTSYNC_DEVICE_PATH: &[u8] = b"/dev/ntsync\0";
@@ -343,7 +343,7 @@ impl LinuxNtSyncDevice {
             index: 0,
             flags: 0,
             // Kernel `/dev/ntsync` mewajibkan `owner != 0` pada `WAIT_ANY`/`WAIT_ALL`.
-            owner: sys_gettid(),
+            owner: crate::runtime::thread::ThreadContext::fast_current_tid(),
             alert: 0,
             pad: 0,
         };
@@ -555,7 +555,7 @@ mod tests {
             Ok(dev) => dev,
             Err(err) => panic!("expected /dev/ntsync to be available: {err:?}"),
         };
-        let self_tid = ThreadId(sys_gettid());
+        let self_tid = ThreadId(crate::platform::syscall::sys_gettid());
         let other_tid = ThreadId(self_tid.0.wrapping_add(9999));
         let Ok(mutex) = device.create_mutex(Some(self_tid)) else {
             panic!("expected kernel mutex creation");

@@ -205,9 +205,104 @@ pub(crate) extern "win64" fn shlwapi_str_str_iw(haystack: *const u16, needle: *c
     core::ptr::null()
 }
 
-define_traced_stub!(shlw_stub_canon, "shlwapi.dll", "PathCanonicalizeW", StubReturnKind::Win32Error(120));
-define_traced_stub!(shlw_stub_exists_a, "shlwapi.dll", "PathFileExistsA", StubReturnKind::Zero);
-define_traced_stub!(shlw_stub_isdir_w, "shlwapi.dll", "PathIsDirectoryW", StubReturnKind::Zero);
+extern "win64" fn shlwapi_path_file_exists_w(path: *const u16) -> i32 {
+    let Some(bytes) = read_wide_bytes(path) else {
+        return 0;
+    };
+    let Ok(text) = core::str::from_utf8(&bytes) else {
+        return 0;
+    };
+    let exists = crate::runtime::state::with_active_runtime(|state| {
+        state.module_loader.filesystem().stat_entry(text).is_ok()
+    })
+    .unwrap_or(false);
+    i32::from(exists)
+}
+
+extern "win64" fn shlwapi_path_file_exists_a(path: *const u8) -> i32 {
+    let Some(bytes) = read_ansi_bytes(path) else {
+        return 0;
+    };
+    let Ok(text) = core::str::from_utf8(&bytes) else {
+        return 0;
+    };
+    let exists = crate::runtime::state::with_active_runtime(|state| {
+        state.module_loader.filesystem().stat_entry(text).is_ok()
+    })
+    .unwrap_or(false);
+    i32::from(exists)
+}
+
+extern crate alloc;
+
+extern "win64" fn shlwapi_path_canonicalize_w(dst: *mut u16, src: *const u16) -> i32 {
+    if dst.is_null() || src.is_null() {
+        return 0;
+    }
+    let Some(bytes) = read_wide_bytes(src) else {
+        return 0;
+    };
+    let Ok(text) = core::str::from_utf8(&bytes) else {
+        return 0;
+    };
+    let mut prefix = alloc::string::String::new();
+    let rest = if text.len() >= 2 && text.as_bytes()[1] == b':' {
+        prefix.push_str(&text[..2]);
+        prefix.push('\\');
+        text[2..].trim_start_matches(['\\', '/'])
+    } else if text.starts_with(['\\', '/']) {
+        prefix.push('\\');
+        text.trim_start_matches(['\\', '/'])
+    } else {
+        text
+    };
+    let mut segs: alloc::vec::Vec<&str> = alloc::vec::Vec::new();
+    for part in rest.split(['\\', '/']) {
+        match part {
+            "" | "." => {}
+            ".." => {
+                let _ = segs.pop();
+            }
+            s => segs.push(s),
+        }
+    }
+    let mut out = prefix;
+    for (i, seg) in segs.iter().enumerate() {
+        if i > 0 {
+            out.push('\\');
+        }
+        out.push_str(seg);
+    }
+    if out.is_empty() {
+        out.push('.');
+    }
+    let wide = utf8_to_utf16le(&out);
+    let max_chars = 259usize.min(wide.len());
+    for (i, &u) in wide.iter().take(max_chars).enumerate() {
+        // SAFETY: Kontrak `PathCanonicalizeW` menjamin `dst` berkapasitas `MAX_PATH` (260) UTF-16.
+        unsafe { dst.add(i).write_unaligned(u) };
+    }
+    // SAFETY: Null terminator di dalam batas `MAX_PATH`.
+    unsafe { dst.add(max_chars).write_unaligned(0) };
+    1
+}
+extern "win64" fn shlwapi_path_is_directory_w(path: *const u16) -> i32 {
+    let Some(bytes) = read_wide_bytes(path) else {
+        return 0;
+    };
+    let Ok(text) = core::str::from_utf8(&bytes) else {
+        return 0;
+    };
+    let is_dir = crate::runtime::state::with_active_runtime(|state| {
+        state
+            .module_loader
+            .filesystem()
+            .stat_entry(text)
+            .is_ok_and(|info| matches!(info.kind, crate::platform::filesystem::DirectoryEntryKind::Directory))
+    })
+    .unwrap_or(false);
+    if is_dir { 0x10 } else { 0 }
+}
 define_traced_stub!(shlw_stub_same_root, "shlwapi.dll", "PathIsSameRootA", StubReturnKind::Zero);
 define_traced_stub!(shlw_stub_strip, "shlwapi.dll", "PathStripPathW", StubReturnKind::Zero);
 define_traced_stub!(shlw_stub_del_key, "shlwapi.dll", "SHDeleteKeyW", StubReturnKind::Win32Error(2));
@@ -231,9 +326,10 @@ pub fn resolve_shlwapi_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress
         "PathCombineA" => (shlwapi_path_combine_a as *const ()).addr(),
         "StrStrIA" => (shlwapi_str_str_ia as *const ()).addr(),
         "StrStrIW" => (shlwapi_str_str_iw as *const ()).addr(),
-        "PathCanonicalizeW" => (shlw_stub_canon as *const ()).addr(),
-        "PathFileExistsA" => (shlw_stub_exists_a as *const ()).addr(),
-        "PathIsDirectoryW" => (shlw_stub_isdir_w as *const ()).addr(),
+        "PathCanonicalizeW" => (shlwapi_path_canonicalize_w as *const ()).addr(),
+        "PathFileExistsA" => (shlwapi_path_file_exists_a as *const ()).addr(),
+        "PathFileExistsW" => (shlwapi_path_file_exists_w as *const ()).addr(),
+        "PathIsDirectoryW" => (shlwapi_path_is_directory_w as *const ()).addr(),
         "PathIsSameRootA" => (shlw_stub_same_root as *const ()).addr(),
         "PathStripPathW" => (shlw_stub_strip as *const ()).addr(),
         "SHDeleteKeyW" => (shlw_stub_del_key as *const ()).addr(),
@@ -242,6 +338,7 @@ pub fn resolve_shlwapi_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress
         "StrRStrIW" => (shlw_stub_rstriw as *const ()).addr(),
         _ => {
             return crate::win32::kernel32::ext_a::resolve_shlwapi_compat_symbol(name)
+                .or_else(|| super::shlwapi_path_reg::resolve_shlwapi_path_reg_symbol(name))
                 .or_else(|| resolve_shlwapi_ext_symbol(lookup));
         }
     };

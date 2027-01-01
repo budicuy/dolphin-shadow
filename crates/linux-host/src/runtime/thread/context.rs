@@ -27,6 +27,7 @@ pub struct ThreadContext {
     pub(super) tls_allocated_mask: u64,
     pub(super) tls_ptrs: [*mut u8; TLS_SLOT_COUNT],
     pub(super) tls_generations: [u32; TLS_SLOT_COUNT],
+    pub(super) tls_expansion_mapping: Option<NonNull<TlsExpansionBlock>>,
     pub(super) fls_slots: [FlsSlot; FLS_SLOT_COUNT],
     pub(super) fls_generations: [u32; FLS_SLOT_COUNT],
     pub(super) gs_installed: bool,
@@ -225,6 +226,7 @@ impl ThreadContext {
             tls_allocated_mask: 0,
             tls_ptrs: [core::ptr::null_mut(); TLS_SLOT_COUNT],
             tls_generations: [0; TLS_SLOT_COUNT],
+            tls_expansion_mapping: None,
             fls_slots: [FlsSlot {
                 allocated: false,
                 value: core::ptr::null_mut(),
@@ -326,6 +328,7 @@ impl ThreadContext {
             tls_allocated_mask: 0,
             tls_ptrs: [core::ptr::null_mut(); TLS_SLOT_COUNT],
             tls_generations: [0; TLS_SLOT_COUNT],
+            tls_expansion_mapping: None,
             fls_slots: [FlsSlot {
                 allocated: false,
                 value: core::ptr::null_mut(),
@@ -443,6 +446,29 @@ impl ThreadContext {
     /// Bebas alokasi heap dan bebas lock; pembaruan `call_ring_seq` memakai `Release` setelah slot terisi
     /// agar pembacaan dari signal handler pada thread yang sama selalu konsisten.
     pub fn record_api_call(&mut self, library: &str, name: &str, result: u64) {
+        if matches!(
+            name,
+            "HeapAlloc"
+                | "HeapFree"
+                | "HeapReAlloc"
+                | "HeapSize"
+                | "RtlAllocateHeap"
+                | "RtlFreeHeap"
+                | "FlsGetValue"
+                | "FlsSetValue"
+                | "TlsGetValue"
+                | "TlsSetValue"
+                | "GetLastError"
+                | "SetLastError"
+                | "EnterCriticalSection"
+                | "LeaveCriticalSection"
+                | "AcquireSRWLockExclusive"
+                | "ReleaseSRWLockExclusive"
+                | "AcquireSRWLockShared"
+                | "ReleaseSRWLockShared"
+        ) {
+            return;
+        }
         let seq = self.call_ring_seq.load(Ordering::Relaxed);
         let slot_idx = seq % CALL_RING_CAPACITY;
         let lib_bytes = library.as_bytes();
@@ -562,6 +588,38 @@ impl ThreadContext {
         while self.exception_dispatch_depth > 0 {
             self.exception_dispatch_depth -= 1;
             if let Some(ctx) = self.exception_dispatch_stack[self.exception_dispatch_depth].take()
+                && (on_alt_stack || ctx.rsp >= min_rsp)
+            {
+                return Some(ctx);
+            }
+        }
+        None
+    }
+
+    /// exception_dispatch_depth - Mengembalikan jumlah konteks exception guest yang sedang aktif.
+    pub fn exception_dispatch_depth(&self) -> usize {
+        self.exception_dispatch_depth
+    }
+
+    /// peek_exception_dispatch_context_above - Membaca konteks guest dengan `rsp >= min_rsp` tanpa memodifikasi tumpukan.
+    ///
+    /// # Parameters
+    /// - `min_rsp`: Nilai `rsp` frame saat ini yang menabrak batas frame host tanpa `.pdata`.
+    /// - `cursor`: Kursor mundur dari kedalaman dispatch sebelumnya (diperbarui saat fungsi kembali).
+    ///
+    /// # Returns
+    /// `Some(X64Context)` dari konteks exception guest di atas `min_rsp`, atau `None`.
+    pub fn peek_exception_dispatch_context_above(
+        &self,
+        min_rsp: u64,
+        cursor: &mut usize,
+    ) -> Option<X64Context> {
+        let on_alt_stack = self
+            .alt_stack_bounds()
+            .is_some_and(|(lo, hi)| min_rsp >= lo && min_rsp < hi);
+        while *cursor > 0 {
+            *cursor -= 1;
+            if let Some(ctx) = self.exception_dispatch_stack[*cursor]
                 && (on_alt_stack || ctx.rsp >= min_rsp)
             {
                 return Some(ctx);
@@ -867,6 +925,16 @@ impl ThreadContext {
         self.teb_mut().last_status_value = status;
     }
 
+    /// get_reserved_for_ole - Membaca pointer `ReservedForOle` (`gs:[0x1758]`) dari TEB thread ini.
+    pub fn get_reserved_for_ole(&self) -> u64 {
+        self.teb().reserved_for_ole
+    }
+
+    /// set_reserved_for_ole - Menyimpan pointer `oletls` ke `ReservedForOle` (`gs:[0x1758]`) pada TEB thread ini.
+    pub fn set_reserved_for_ole(&mut self, ptr: u64) {
+        self.teb_mut().reserved_for_ole = ptr;
+    }
+
 }
 
 impl Drop for ThreadContext {
@@ -886,6 +954,11 @@ impl Drop for ThreadContext {
             NonZeroUsize::new(MAX_STATIC_TLS_SLOTS * core::mem::size_of::<u64>())
         {
             let _ = sys_munmap(self.static_tls_array_mapping, tls_array_len);
+        }
+        if let Some(exp_map) = self.tls_expansion_mapping.take()
+            && let Some(exp_len) = NonZeroUsize::new(TLS_EXPANSION_PAGE_SIZE)
+        {
+            let _ = sys_munmap(exp_map.cast::<u8>(), exp_len);
         }
         if let Some(teb_len) = NonZeroUsize::new(TEB_PAGE_SIZE) {
             let _ = sys_munmap(self.teb_mapping, teb_len);

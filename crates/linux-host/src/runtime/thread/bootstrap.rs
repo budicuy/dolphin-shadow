@@ -73,6 +73,9 @@ pub fn prepare_child_bootstrap(
         control_block
             .as_ref()
             .set_teb_base(thread_context.teb().self_pointer);
+        if request.create_suspended {
+            control_block.as_ref().set_initial_suspended();
+        }
     }
 
     let allocator = MmapAllocator::new();
@@ -186,9 +189,9 @@ pub unsafe fn run_child_bootstrap_and_return(
     }
     let resolved_base = if stack_base != 0 { stack_base } else { child_rsp };
     let resolved_limit = if stack_limit != 0 {
-        stack_limit
+        stack_limit & !0xFFF
     } else {
-        child_rsp.saturating_sub(DEFAULT_STACK_SIZE as u64)
+        (child_rsp & !0xFFF).saturating_sub(DEFAULT_STACK_SIZE as u64)
     };
 
     let tid = sys_gettid();
@@ -232,6 +235,8 @@ pub unsafe fn run_child_bootstrap_and_return(
     if let Some(slot) = ready_tid {
         slot.store(tid, Ordering::Release);
     }
+    // SAFETY: `control_block` hidup sampai thread keluar dan menahan thread jika `CREATE_SUSPENDED`.
+    unsafe { bootstrap.control_block.as_ref().wait_while_initial_suspended() };
 
     let attach_callbacks = (bootstrap.callbacks_provider)(DllCallReason::ThreadAttach);
     execute_pending_callbacks(&attach_callbacks);
@@ -283,6 +288,7 @@ extern "C" fn child_thread_trampoline(arg: *mut u8) -> ! {
         let tid = sys_gettid();
         bootstrap.control_block.as_ref().set_thread_id(ThreadId(tid));
         bootstrap.control_block.as_ref().set_teb_base(ctx.teb().self_pointer);
+        bootstrap.control_block.as_ref().wait_while_initial_suspended();
     }
 
     let attach_callbacks = (bootstrap.callbacks_provider)(DllCallReason::ThreadAttach);
@@ -325,6 +331,35 @@ pub fn spawn_guest_thread(
     callbacks_provider: ThreadCallbackProvider,
     exit_hook: ThreadExitHook,
 ) -> Result<(NonNull<ThreadControlBlock>, ThreadId), HostError> {
+    spawn_guest_thread_with_flags(super::manager::ThreadLaunchRequest {
+        id,
+        done_event,
+        peb_image_base,
+        tls_templates,
+        stack_size_bytes,
+        start_routine,
+        parameter,
+        callbacks_provider,
+        exit_hook,
+        create_suspended: false,
+    })
+}
+
+pub(super) fn spawn_guest_thread_with_flags(
+    request: super::manager::ThreadLaunchRequest,
+) -> Result<(NonNull<ThreadControlBlock>, ThreadId), HostError> {
+    let super::manager::ThreadLaunchRequest {
+        id,
+        done_event,
+        peb_image_base,
+        tls_templates,
+        stack_size_bytes,
+        start_routine,
+        parameter,
+        callbacks_provider,
+        exit_hook,
+        create_suspended,
+    } = request;
     let usable_len = align_up_page(stack_size_bytes.max(DEFAULT_STACK_SIZE))
         .ok_or(HostError::IoError("invalid thread stack size"))?;
     let total_len = usable_len
@@ -426,6 +461,7 @@ pub fn spawn_guest_thread(
             dbg_hidden: AtomicBool::new(false),
             win32_start_address: AtomicU64::new(u64::try_from((start_routine as *const ()).addr()).unwrap_or(0)),
             teb_base: AtomicU64::new(teb_self_ptr),
+            start_suspend_count: AtomicU32::new(u32::from(create_suspended)),
             // 1 untuk registri `ThreadManager` + 1 untuk thread child itu sendiri.
             ref_count: AtomicU32::new(2),
             has_exited: AtomicBool::new(false),

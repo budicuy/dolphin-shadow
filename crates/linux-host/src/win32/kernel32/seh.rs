@@ -74,7 +74,7 @@ pub(super) fn read_guest_stack_u64_in_bounds(address: u64, stack_limit: u64, sta
     Some(unsafe { core::ptr::read_unaligned(ptr) })
 }
 
-pub(super) fn read_guest_stack_u64(address: u64) -> Option<u64> {
+pub(crate) fn read_guest_stack_u64(address: u64) -> Option<u64> {
     let (stack_limit, stack_base) = with_current_thread(|ctx| ctx.stack_bounds())?;
     if let Some(v) = read_guest_stack_u64_in_bounds(address, stack_limit, stack_base) {
         return Some(v);
@@ -106,7 +106,7 @@ pub(super) fn handler_kind_matches(kind: UnwindHandlerKind, handler_type: u32) -
     }
 }
 
-pub(super) extern "win64" fn win64_rtl_virtual_unwind(
+pub(crate) extern "win64" fn win64_rtl_virtual_unwind(
     handler_type: u32,
     image_base: u64,
     control_pc: u64,
@@ -282,6 +282,7 @@ pub(super) unsafe extern "win64" fn restore_and_jump_x64_context(context_record:
         "movdqu xmm14, [rcx + 0x280]",
         "movdqu xmm15, [rcx + 0x290]",
         "mov r11, [rcx + 0xF8]",
+        "mov rdx, [rcx + 0x88]",
         "mov rax, [rcx + 0x78]",
         "mov rsp, [rcx + 0x98]",
         "mov rcx, [rcx + 0x80]",
@@ -359,7 +360,7 @@ pub(crate) extern "win64" fn win64_rtl_restore_context(
     unsafe { resume_full_x64_context(context_record) };
 }
 
-pub(super) fn lookup_function_entry_for_pc(
+pub(crate) fn lookup_function_entry_for_pc(
     control_pc: u64,
     is_return_address: bool,
     image_base_out: *mut u64,
@@ -375,6 +376,18 @@ pub(super) fn lookup_function_entry_for_pc(
 
 pub(super) const STATUS_UNWIND_CONSOLIDATE: u32 = 0x8000_0029;
 pub(super) type ConsolidateCallbackFn = extern "win64" fn(*const ExceptionRecord) -> u64;
+
+pub(super) struct ExceptionDispatchGuard(pub(super) bool);
+
+impl Drop for ExceptionDispatchGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            let _ = with_current_thread(|tc| {
+                let _ = tc.pop_exception_dispatch_context();
+            });
+        }
+    }
+}
 
 pub(super) extern "win64" fn rtl_unwind_ex_impl(
     target_frame: u64,
@@ -429,6 +442,8 @@ pub(super) extern "win64" fn rtl_unwind_ex_impl(
     };
 
     if !direct_context_jump {
+        let mut bridge_cursor =
+            with_current_thread(|tc| tc.exception_dispatch_depth()).unwrap_or(0);
         let mut is_ret_addr = true;
         for _frame_idx in 0..MAX_SEH_WALK_FRAMES {
             let mut image_base = 0u64;
@@ -451,10 +466,13 @@ pub(super) extern "win64" fn rtl_unwind_ex_impl(
                     break;
                 }
                 // Jika walk menabrak frame Rust host (`raise_exception_impl` / `crash_signal_handler`),
-                // jembatani kembali ke `X64Context` guest yang disimpan sebelum dispatch language handler.
-                let bridged =
-                    with_current_thread(|tc| tc.pop_exception_dispatch_context_above(ctx.rsp))
-                        .flatten();
+                // jembatani kembali ke `X64Context` guest tanpa menghapus slot secara dini karena
+                // unwind handler (mis. MinGW GCC `_GCC_specific_handler` -> `RaiseException(0x21474343)`)
+                // masih membutuhkan tumpukan ini sebelum `prune_exception_dispatch_contexts_below`.
+                let bridged = with_current_thread(|tc| {
+                    tc.peek_exception_dispatch_context_above(ctx.rsp, &mut bridge_cursor)
+                })
+                .flatten();
                 if let Some(guest_ctx) = bridged {
                     *ctx = guest_ctx;
                     is_ret_addr = false;
@@ -491,6 +509,7 @@ pub(super) extern "win64" fn rtl_unwind_ex_impl(
             if handler_addr != 0 {
                 if at_target {
                     unwind_record.exception_flags |= EXCEPTION_TARGET_UNWIND;
+                    *ctx = prev_ctx;
                 }
                 let mut dispatch_ctx = DispatcherContext {
                     control_pc,
@@ -509,6 +528,14 @@ pub(super) extern "win64" fn rtl_unwind_ex_impl(
                     usize::try_from(handler_addr).unwrap_or(0),
                 );
                 // SAFETY: `handler_addr` berasal dari `.pdata` `UNW_FLAG_UHANDLER` modul terpetakan.
+                // Dorong `prev_ctx` selama callback berjalan agar nested `RaiseException` (mis.
+                // `_Unwind_Resume` -> `RtlUnwindEx` -> `_GCC_specific_handler` -> `0x21474343`)
+                // dapat menjembatani frame Rust host kembali ke frame guest yang sedang di-unwind.
+                let pushed =
+                    with_current_thread(|tc| tc.push_exception_dispatch_context(prev_ctx))
+                        .unwrap_or(false);
+                let _frame_guard = ExceptionDispatchGuard(pushed);
+                // SAFETY: Target ABI function pointer signature matches the resolved Win64 export contract.
                 let handler: LanguageHandlerFn = unsafe { core::mem::transmute(h_ptr) };
                 let _ = handler(
                     core::ptr::from_mut(&mut unwind_record),
@@ -516,8 +543,10 @@ pub(super) extern "win64" fn rtl_unwind_ex_impl(
                     core::ptr::from_mut(ctx),
                     core::ptr::from_mut(&mut dispatch_ctx),
                 );
-            }
-            if at_target {
+                if at_target {
+                    break;
+                }
+            } else if at_target {
                 *ctx = prev_ctx;
                 break;
             }
@@ -556,7 +585,7 @@ pub(super) extern "win64" fn rtl_unwind_ex_impl(
 }
 
 #[unsafe(naked)]
-pub(super) extern "win64" fn win64_rtl_unwind_ex(
+pub(crate) extern "win64" fn win64_rtl_unwind_ex(
     _target_frame: u64,
     _target_ip: u64,
     _exception_record: *const ExceptionRecord,
@@ -728,31 +757,45 @@ pub(super) extern "win64" fn raise_exception_impl(
     // Frame-based SEH / C++ unwind (`.pdata` `UNW_FLAG_EHANDLER`), sepenuhnya di luar `FutexLock`.
     // SAFETY: `context_ptr` valid 1232B di stack stub `win64_raise_exception`.
     let mut walk_ctx = unsafe { *context_ptr };
-    struct ExceptionDispatchGuard(bool);
-    impl Drop for ExceptionDispatchGuard {
-        fn drop(&mut self) {
-            if self.0 {
-                let _ = with_current_thread(|tc| {
-                    let _ = tc.pop_exception_dispatch_context();
-                });
-            }
-        }
-    }
+    // Simpan kursor sebelum mendorong frame ini agar exception nested (mis. MinGW GCC
+    // `_GCC_specific_handler` -> `RaiseException(0x21474343)`) dapat menjembatani frame Rust
+    // host tanpa merusak tumpukan `ExceptionDispatchGuard` milik exception luar.
+    let mut bridge_cursor =
+        with_current_thread(|tc| tc.exception_dispatch_depth()).unwrap_or(0);
     let pushed = with_current_thread(|tc| tc.push_exception_dispatch_context(walk_ctx))
         .unwrap_or(false);
     let _dispatch_guard = ExceptionDispatchGuard(pushed);
+    let mut is_ret_addr = true;
     for _ in 0..MAX_SEH_WALK_FRAMES {
         let mut image_base = 0u64;
         let control_pc = walk_ctx.rip;
-        let fn_entry = lookup_function_entry_for_pc(
+        let mut fn_entry = lookup_function_entry_for_pc(
             control_pc,
-            true,
+            is_ret_addr,
             core::ptr::from_mut(&mut image_base),
             core::ptr::null_mut(),
         );
+        if fn_entry.is_null() && !is_ret_addr {
+            fn_entry = lookup_function_entry_for_pc(
+                control_pc,
+                true,
+                core::ptr::from_mut(&mut image_base),
+                core::ptr::null_mut(),
+            );
+        }
         if fn_entry.is_null() {
+            let bridged = with_current_thread(|tc| {
+                tc.peek_exception_dispatch_context_above(walk_ctx.rsp, &mut bridge_cursor)
+            })
+            .flatten();
+            if let Some(guest_ctx) = bridged {
+                walk_ctx = guest_ctx;
+                is_ret_addr = false;
+                continue;
+            }
             break;
         }
+        is_ret_addr = true;
         let prev_ctx = walk_ctx;
         let mut handler_data = 0u64;
         let mut establisher = 0u64;
@@ -794,6 +837,7 @@ pub(super) extern "win64" fn raise_exception_impl(
             if h_disp == EXCEPTION_DISPOSITION_CONTINUE_EXECUTION
                 && (exception_flags & EXCEPTION_NONCONTINUABLE) == 0
             {
+                drop(_dispatch_guard);
                 // SAFETY: Handler meminta lanjut pada `context_ptr` penuh termasuk register volatil.
                 unsafe { resume_full_x64_context(context_ptr.cast_const()) };
             }

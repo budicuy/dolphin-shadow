@@ -1,10 +1,12 @@
 // Copyright (c) budicuy by dolphin developer 2026
 //! Subsistem `advapi32.dll`: registry, keamanan/ACL, token, CryptoAPI warisan, SCM, dan `DeviceIoControl`.
 
-pub mod dxvk_base;
+pub(crate) mod security_etw;
+pub(crate) mod dxvk_base;
 pub mod registry_api;
 pub mod registry_store;
 pub mod scm;
+pub(crate) mod scm_ctrl;
 pub mod security_sd;
 #[cfg(test)]
 mod tests_dxvk;
@@ -23,4 +25,4 @@ pub use dxvk_base::{
 pub(crate) use token_crypto::resolve_token_crypto_symbol;
 pub use registry_api::resolve_advapi32_ext_symbol;
 pub use registry_store::configure_registry_backing_file;
-pub use token_crypto::{close_token_handle, is_token_handle};
+pub use token_crypto::{close_token_handle, is_process_elevated, is_token_handle, set_process_elevated};

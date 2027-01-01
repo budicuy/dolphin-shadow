@@ -73,6 +73,7 @@ pub(super) struct LoadedImageData {
     pub(super) tls_template: Vec<u8>,
     pub(super) tls_zero_fill: usize,
     pub(super) pdata_dir: Option<(RelativeVirtualAddress, usize)>,
+    pub(super) rsrc_dir: Option<(RelativeVirtualAddress, u32)>,
     pub(super) readable_spans: SmallVec<[(u32, u32); 16]>,
 }
 
@@ -353,6 +354,7 @@ pub struct ModuleLoader {
     pub(super) filesystem: HostFilesystem,
     pub(super) dll_directory: Option<SmallVec<[u8; 256]>>,
     pub(super) exe_directory: Option<SmallVec<[u8; 256]>>,
+    pub(super) system32_override_dlls: SmallVec<[SmallVec<[u8; 64]>; 4]>,
     pub(super) module_section_prots: Vec<(ModuleHandle, u32, u32, u32)>,
     pub(super) module_page_prots: Vec<(ModuleHandle, u64, u32)>,
     pub(super) common_trap_handler: VirtualAddress,

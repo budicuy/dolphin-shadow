@@ -216,7 +216,12 @@ pub fn ensure_ipc_subdirs(root: &[u8]) -> Result<(), Errno> {
     buf.push(0);
     ensure_dir_exists(&buf)?;
 
-    for sub in [b"/pipes\0".as_slice(), b"/shm\0".as_slice(), b"/proc\0".as_slice()] {
+    for sub in [
+        b"/pipes\0".as_slice(),
+        b"/shm\0".as_slice(),
+        b"/proc\0".as_slice(),
+        b"/dev\0".as_slice(),
+    ] {
         buf.clear();
         buf.extend_from_slice(clean);
         buf.extend_from_slice(sub);
@@ -251,6 +256,18 @@ pub fn normalize_ipc_object_hash(raw: &str) -> u64 {
     }
     let mut slice = norm.as_slice();
     if let Some(rest) = slice.strip_prefix(br"\\.\pipe\") {
+        slice = rest;
+    } else if let Some(rest) = slice.strip_prefix(br"\dosdevices\global\") {
+        slice = rest;
+    } else if let Some(rest) = slice.strip_prefix(br"\dosdevices\") {
+        slice = rest;
+    } else if let Some(rest) = slice.strip_prefix(br"\??\") {
+        slice = rest;
+    } else if let Some(rest) = slice.strip_prefix(br"\\.\") {
+        slice = rest;
+    } else if let Some(rest) = slice.strip_prefix(br"\device\") {
+        slice = rest;
+    } else if let Some(rest) = slice.strip_prefix(br"\basenamedobjects\") {
         slice = rest;
     }
     if let Some(rest) = slice.strip_prefix(br"global\") {
@@ -299,6 +316,24 @@ pub fn format_shm_filename(raw: &str) -> SmallVec<[u8; 32]> {
     out.extend_from_slice(b"s_");
     push_u64_hex16(&mut out, normalize_ipc_object_hash(raw));
     out.push(0);
+    out
+}
+
+/// format_driver_sock_filename - Menghasilkan nama berkas socket driver `d_<16hex>.sock\0`.
+pub fn format_driver_sock_filename(raw: &str) -> SmallVec<[u8; 32]> {
+    let mut out = SmallVec::new();
+    out.extend_from_slice(b"d_");
+    push_u64_hex16(&mut out, normalize_ipc_object_hash(raw));
+    out.extend_from_slice(b".sock\0");
+    out
+}
+
+/// format_driver_ready_filename - Menghasilkan nama penanda kesiapan driver `r_<16hex>.ready\0`.
+pub fn format_driver_ready_filename(raw: &str) -> SmallVec<[u8; 32]> {
+    let mut out = SmallVec::new();
+    out.extend_from_slice(b"r_");
+    push_u64_hex16(&mut out, normalize_ipc_object_hash(raw));
+    out.extend_from_slice(b".ready\0");
     out
 }
 

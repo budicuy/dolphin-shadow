@@ -48,9 +48,11 @@ pub const SSN_NT_QUERY_OBJECT: u32 = 0x10;
 pub const SSN_NT_OPEN_KEY: u32 = 0x12;
 pub const SSN_NT_QUERY_KEY: u32 = 0x16;
 pub const SSN_NT_QUERY_VALUE_KEY: u32 = 0x17;
+pub const SSN_NT_ALLOCATE_VIRTUAL_MEMORY: u32 = 0x18;
 pub const SSN_NT_QUERY_INFORMATION_PROCESS: u32 = 0x19;
 pub const SSN_NT_SET_INFORMATION_PROCESS: u32 = 0x1C;
 pub const SSN_NT_CREATE_KEY: u32 = 0x1D;
+pub const SSN_NT_FREE_VIRTUAL_MEMORY: u32 = 0x1E;
 pub const SSN_NT_QUERY_VIRTUAL_MEMORY: u32 = 0x23;
 pub const SSN_NT_QUERY_INFORMATION_THREAD: u32 = 0x25;
 pub const SSN_NT_MAP_VIEW_OF_SECTION: u32 = 0x28;
@@ -68,9 +70,11 @@ pub const SSN_NT_CREATE_SECTION: u32 = 0x4A;
 pub const SSN_NT_IS_PROCESS_IN_JOB: u32 = 0x4F;
 pub const SSN_NT_PROTECT_VIRTUAL_MEMORY: u32 = 0x50;
 pub const SSN_NT_QUERY_SECTION: u32 = 0x51;
+pub const SSN_NT_TERMINATE_THREAD: u32 = 0x53;
 pub const SSN_NT_CREATE_FILE: u32 = 0x55;
 pub const SSN_NT_OPEN_DIRECTORY_OBJECT: u32 = 0x58;
 pub const SSN_NT_SET_VALUE_KEY: u32 = 0x60;
+pub const SSN_NT_ALLOCATE_VIRTUAL_MEMORY_EX: u32 = 0x6B;
 pub const SSN_NT_DELETE_KEY: u32 = 0x8E;
 pub const SSN_NT_OPEN_KEY_EX: u32 = 0xB0;
 pub const SSN_NT_RAISE_HARD_ERROR: u32 = 0xD0;
@@ -167,6 +171,14 @@ fn dispatch_windows_nt_ssn(
     let s5 = |idx: usize| unsafe { read_stack_arg(rsp, idx) };
     let status: u32 = match ssn {
         SSN_NT_CLOSE => ntdll::ntdll_nt_close(a1),
+        SSN_NT_TERMINATE_THREAD => {
+            if a1 == 0 || a1 == u64::MAX.wrapping_sub(1) {
+                crate::win32::kernel32::win64_exit_thread(low_u32(a2));
+            }
+            0
+        }
+        0x00DE => 0,
+        0x002C => crate::win32::kernel32::win64_exit_process(low_u32(a2)),
         SSN_NT_WAIT_FOR_SINGLE_OBJECT => ntdll::ntdll_nt_wait_for_single_object(
             a1,
             u8::try_from(a2 & 0xFF).unwrap_or(0),
@@ -383,6 +395,29 @@ fn dispatch_windows_nt_ssn(
             low_u32(s5(5)),
         ),
         SSN_NT_UNMAP_VIEW_OF_SECTION => ntdll::file_section::ntdll_nt_unmap_view_of_section(a1, a2),
+        SSN_NT_ALLOCATE_VIRTUAL_MEMORY => ntdll::virtual_mem::ntdll_zw_allocate_virtual_memory(
+            a1,
+            core::ptr::with_exposed_provenance_mut::<u64>(usize::try_from(a2).unwrap_or(0)),
+            a3,
+            core::ptr::with_exposed_provenance_mut::<u64>(usize::try_from(a4).unwrap_or(0)),
+            low_u32(s5(0)),
+            low_u32(s5(1)),
+        ),
+        SSN_NT_FREE_VIRTUAL_MEMORY => ntdll::virtual_mem::ntdll_zw_free_virtual_memory(
+            a1,
+            core::ptr::with_exposed_provenance_mut::<u64>(usize::try_from(a2).unwrap_or(0)),
+            core::ptr::with_exposed_provenance_mut::<u64>(usize::try_from(a3).unwrap_or(0)),
+            low_u32(a4),
+        ),
+        SSN_NT_ALLOCATE_VIRTUAL_MEMORY_EX => ntdll::virtual_mem::ntdll_zw_allocate_virtual_memory_ex(
+            a1,
+            core::ptr::with_exposed_provenance_mut::<u64>(usize::try_from(a2).unwrap_or(0)),
+            core::ptr::with_exposed_provenance_mut::<u64>(usize::try_from(a3).unwrap_or(0)),
+            low_u32(a4),
+            low_u32(s5(0)),
+            core::ptr::with_exposed_provenance::<u8>(usize::try_from(s5(1)).unwrap_or(0)),
+            low_u32(s5(2)),
+        ),
         SSN_NT_QUERY_VIRTUAL_MEMORY => ntdll::file_section::ntdll_nt_query_virtual_memory_impl(
             a1,
             a2,

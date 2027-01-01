@@ -187,6 +187,7 @@ pub(super) static NEXT_TIMER_ID: AtomicU64 = AtomicU64::new(1);
 pub(super) static NEXT_TP_OBJECT_ID: AtomicU64 = AtomicU64::new(1);
 pub(super) static TIMER_RECORDS: FutexLock<Vec<Arc<TimerShared>>> = FutexLock::new(Vec::new());
 pub(super) static IOCP_FILE_ASSOCS: FutexLock<Vec<(u64, u64, u64)>> = FutexLock::new(Vec::new());
+pub(super) static IOCP_OVERLAPPED_ERRORS: FutexLock<Vec<(u64, u32)>> = FutexLock::new(Vec::new());
 
 /// Signature callback Threadpool Work (`PTP_WORK_CALLBACK`).
 pub(crate) type TpWorkCallbackFn = extern "win64" fn(u64, *mut u8, u64);
@@ -328,6 +329,27 @@ pub(crate) fn notify_iocp_for_overlapped_io(file_handle: u64, bytes: u32, overla
     };
     if let Some((port_handle, key)) = assoc {
         let _ = k32_post_queued_completion_status(port_handle, bytes, key, overlapped_addr);
+    }
+}
+
+/// notify_iocp_for_overlapped_io_error - Mengirim paket penyelesaian gagal (mis. `ERROR_OPERATION_ABORTED`) ke IOCP.
+pub(crate) fn notify_iocp_for_overlapped_io_error(
+    file_handle: u64,
+    overlapped_addr: u64,
+    win32_err: u32,
+) {
+    let assoc = {
+        let guard = IOCP_FILE_ASSOCS.lock();
+        guard
+            .iter()
+            .find(|(fh, _, _)| *fh == file_handle)
+            .map(|&(_, port, key)| (port, key))
+    };
+    if let Some((port_handle, key)) = assoc {
+        if overlapped_addr != 0 && win32_err != 0 {
+            IOCP_OVERLAPPED_ERRORS.lock().push((overlapped_addr, win32_err));
+        }
+        let _ = k32_post_queued_completion_status(port_handle, 0, key, overlapped_addr);
     }
 }
 
@@ -478,6 +500,20 @@ pub(super) extern "win64" fn k32_get_queued_completion_status(
                         *bytes_out = packet.bytes_transferred;
                         *key_out = packet.completion_key;
                         *overlapped_out = packet.overlapped_addr;
+                    }
+                    let err_code = if packet.overlapped_addr != 0 {
+                        let mut guard = IOCP_OVERLAPPED_ERRORS.lock();
+                        guard
+                            .iter()
+                            .position(|&(ov, _)| ov == packet.overlapped_addr)
+                            .map(|idx| guard.remove(idx).1)
+                    } else {
+                        None
+                    };
+                    if let Some(win_err) = err_code {
+                        set_current_last_error(win_err);
+                        trace_named_call("kernel32.dll", "GetQueuedCompletionStatus", 0);
+                        return 0;
                     }
                     trace_named_call("kernel32.dll", "GetQueuedCompletionStatus", 1);
                     return 1;

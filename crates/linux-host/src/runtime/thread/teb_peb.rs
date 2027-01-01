@@ -130,6 +130,18 @@ pub(super) fn read_gs_base_fast() -> u64 {
 pub(super) const TEB_PAGE_SIZE: usize = 0x2000;
 pub(super) const PEB_PAGE_SIZE: usize = 0x1000;
 pub(super) const TLS_SLOT_COUNT: usize = 64;
+pub(super) const TLS_EXPANSION_SLOT_COUNT: usize = 1024;
+pub(super) const TLS_TOTAL_SLOT_COUNT: usize = TLS_SLOT_COUNT + TLS_EXPANSION_SLOT_COUNT;
+/// TlsExpansionBlock - Blok 1024 slot TLS ekspansi per-thread (`raw_slots` tepat di offset 0 untuk `gs:[0x1780]`).
+#[repr(C)]
+pub(super) struct TlsExpansionBlock {
+    pub(super) raw_slots: [u64; TLS_EXPANSION_SLOT_COUNT],
+    pub(super) ptrs: [*mut u8; TLS_EXPANSION_SLOT_COUNT],
+    pub(super) gens: [u32; TLS_EXPANSION_SLOT_COUNT],
+}
+pub(super) const TLS_EXPANSION_PAGE_SIZE: usize = 0x5000;
+const _: () = assert!(core::mem::size_of::<TlsExpansionBlock>() <= TLS_EXPANSION_PAGE_SIZE);
+const _: () = assert!(core::mem::offset_of!(TlsExpansionBlock, raw_slots) == 0);
 pub(super) const FLS_SLOT_COUNT: usize = 64;
 pub(super) const CALL_RING_CAPACITY: usize = 32;
 pub(super) const CALL_RING_LIB_MAX: usize = 24;
@@ -401,6 +413,14 @@ pub struct ThreadEnvironmentBlock {
     pub reserved_before_tls: [u8; 0x1480 - 0x1254],
     /// 64 slot Thread-Local Storage dinamis (`gs:[0x1480]`).
     pub tls_slots: [u64; TLS_SLOT_COUNT],
+    /// Padding penyelarasan hingga `ReservedForOle` pada offset `0x1758`.
+    pub reserved_before_ole: [u8; 0x1758 - 0x1680],
+    /// Pointer `oletls` / `tlsdata` milik `ole32`/`combase` (`gs:[0x1758]`).
+    pub reserved_for_ole: u64,
+    /// Padding penyelarasan hingga `TlsExpansionSlots` pada offset `0x1780`.
+    pub reserved_after_ole: [u8; 0x1780 - 0x1760],
+    /// Pointer array 1024 slot TLS ekspansi (`gs:[0x1780]`).
+    pub tls_expansion_slots: u64,
 }
 
 const _: () = assert!(core::mem::offset_of!(ThreadEnvironmentBlock, stack_base) == 0x08);
@@ -416,7 +436,9 @@ const _: () =
 const _: () = assert!(core::mem::offset_of!(ThreadEnvironmentBlock, last_error_value) == 0x68);
 const _: () = assert!(core::mem::offset_of!(ThreadEnvironmentBlock, last_status_value) == 0x1250);
 const _: () = assert!(core::mem::offset_of!(ThreadEnvironmentBlock, tls_slots) == 0x1480);
-const _: () = assert!(core::mem::size_of::<ThreadEnvironmentBlock>() == 0x1680);
+const _: () = assert!(core::mem::offset_of!(ThreadEnvironmentBlock, reserved_for_ole) == 0x1758);
+const _: () = assert!(core::mem::offset_of!(ThreadEnvironmentBlock, tls_expansion_slots) == 0x1780);
+const _: () = assert!(core::mem::size_of::<ThreadEnvironmentBlock>() == 0x1788);
 
 /// HostTebPage - Pembungkus halaman TEB dengan tail pointer host di luar layout ABI Windows.
 #[repr(C)]

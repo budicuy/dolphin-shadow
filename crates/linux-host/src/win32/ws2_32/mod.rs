@@ -3,7 +3,9 @@
 
 mod dns;
 mod events;
+pub(crate) mod mswsock;
 mod reactor;
+mod reactor_io;
 mod socket;
 #[cfg(test)]
 mod tests;
@@ -12,9 +14,9 @@ mod tests_afd;
 
 use dns::*;
 use events::*;
-use reactor::*;
 use socket::*;
-pub(crate) use reactor::{shutdown_socket_reactors_for_device, ws2_get_overlapped_result, ws2_wsa_recv_from, ws2_wsa_send_to};
+pub(crate) use reactor_io::{shutdown_socket_reactors_for_device, ws2_get_overlapped_result, ws2_wsa_recv_from, ws2_wsa_send_to};
+use reactor_io::*;
 
 extern crate alloc;
 
@@ -543,6 +545,265 @@ define_traced_stub!(ws2_stub_getservbyname, "ws2_32.dll", "getservbyname", StubR
 define_traced_stub!(ws2_stub_getservbyport, "ws2_32.dll", "getservbyport", StubReturnKind::Zero);
 define_traced_stub!(ws2_stub_async_host, "ws2_32.dll", "WSAAsyncGetHostByName", StubReturnKind::Zero);
 define_traced_stub!(ws2_stub_cancel_async, "ws2_32.dll", "WSACancelAsyncRequest", StubReturnKind::Zero);
+fn fmt_decimal_u16(mut v: u16, out: &mut [u8], pos: &mut usize) {
+    let mut tmp = [0u8; 5];
+    let mut len = 0usize;
+    if v == 0 {
+        tmp[0] = b'0';
+        len = 1;
+    } else {
+        while v > 0 && len < 5 {
+            tmp[len] = b'0' + u8::try_from(v % 10).unwrap_or(0);
+            v /= 10;
+            len += 1;
+        }
+    }
+    for i in (0..len).rev() {
+        if *pos < out.len() {
+            out[*pos] = tmp[i];
+            *pos += 1;
+        }
+    }
+}
+
+extern "win64" fn ws2_wsa_address_to_string_a(
+    addr: *const u8,
+    addr_len: u32,
+    _proto_info: *const u8,
+    out_buf: *mut u8,
+    out_len: *mut u32,
+) -> i32 {
+    if addr.is_null() || out_len.is_null() || addr_len < 8 {
+        ws2_set_last_error(10022); // WSAEINVAL
+        return -1;
+    }
+    // SAFETY: `addr` diverifikasi minimal 8 byte.
+    let family = unsafe { u16::from_le_bytes([addr.read(), addr.add(1).read()]) };
+    let mut formatted = [0u8; 64];
+    let mut pos = 0usize;
+    if family == AF_INET {
+        // SAFETY: `addr_len >= 8`.
+        let port = unsafe { u16::from_be_bytes([addr.add(2).read(), addr.add(3).read()]) };
+        // SAFETY: Caller guarantees pointer validity, alignment, and lifetime per Win32 ABI contract.
+        let b = unsafe {
+            [
+                addr.add(4).read(),
+                addr.add(5).read(),
+                addr.add(6).read(),
+                addr.add(7).read(),
+            ]
+        };
+        for (idx, &oct) in b.iter().enumerate() {
+            if idx > 0 && pos < formatted.len() {
+                formatted[pos] = b'.';
+                pos += 1;
+            }
+            fmt_decimal_u16(u16::from(oct), &mut formatted, &mut pos);
+        }
+        if port != 0 && pos < formatted.len() {
+            formatted[pos] = b':';
+            pos += 1;
+            fmt_decimal_u16(port, &mut formatted, &mut pos);
+        }
+    } else if (family == AF_INET6 || family == 23) && addr_len >= 24 {
+        let mut v4_mapped = true;
+        for i in 0..10usize {
+            // SAFETY: `addr_len >= 24` -> offset `8 + i < 18`.
+            if unsafe { addr.add(8 + i).read() } != 0 {
+                v4_mapped = false;
+                break;
+            }
+        }
+        // SAFETY: `addr_len >= 24`.
+        let port = unsafe { u16::from_be_bytes([addr.add(2).read(), addr.add(3).read()]) };
+        if v4_mapped
+            // SAFETY: Pointer offset stays within the validated guest buffer/instruction/string bounds.
+            && unsafe { addr.add(18).read() == 0xFF && addr.add(19).read() == 0xFF }
+        {
+            formatted[pos] = b':';
+            pos += 1;
+            formatted[pos] = b':';
+            pos += 1;
+            for b in b"ffff:" {
+                formatted[pos] = *b;
+                pos += 1;
+            }
+            for i in 0..4usize {
+                if i > 0 {
+                    formatted[pos] = b'.';
+                    pos += 1;
+                }
+                // SAFETY: Pointer offset stays within the validated guest buffer/instruction/string bounds.
+                let oct = unsafe { addr.add(20 + i).read() };
+                fmt_decimal_u16(u16::from(oct), &mut formatted, &mut pos);
+            }
+        } else {
+            let hex = b"0123456789abcdef";
+            if port != 0 {
+                formatted[pos] = b'[';
+                pos += 1;
+            }
+            for grp in 0..8usize {
+                if grp > 0 {
+                    formatted[pos] = b':';
+                    pos += 1;
+                }
+                // SAFETY: Pointer offset stays within the validated guest buffer/instruction/string bounds.
+                let hi = unsafe { addr.add(8 + grp * 2).read() };
+                // SAFETY: Pointer offset stays within the validated guest buffer/instruction/string bounds.
+                let lo = unsafe { addr.add(9 + grp * 2).read() };
+                let val = u16::from_be_bytes([hi, lo]);
+                let mut started = false;
+                for shift in [12, 8, 4, 0] {
+                    let nib = usize::from((val >> shift) & 0xF);
+                    if nib != 0 || started || shift == 0 {
+                        started = true;
+                        if pos < formatted.len() {
+                            formatted[pos] = hex[nib];
+                            pos += 1;
+                        }
+                    }
+                }
+            }
+            if port != 0 && pos < formatted.len() {
+                formatted[pos] = b']';
+                pos += 1;
+                formatted[pos] = b':';
+                pos += 1;
+                fmt_decimal_u16(port, &mut formatted, &mut pos);
+            }
+        }
+    } else {
+        ws2_set_last_error(10047); // WSAEAFNOSUPPORT
+        return -1;
+    }
+    let needed = u32::try_from(pos + 1).unwrap_or(u32::MAX);
+    // SAFETY: `out_len` diverifikasi non-null.
+    let provided = unsafe { out_len.read_unaligned() };
+    // SAFETY: `out_len` diverifikasi non-null writable 4 byte.
+    unsafe { out_len.write_unaligned(needed) };
+    if out_buf.is_null() || provided < needed {
+        ws2_set_last_error(10014); // WSAEFAULT
+        return -1;
+    }
+    // SAFETY: `provided >= pos + 1`.
+    unsafe {
+        core::ptr::copy_nonoverlapping(formatted.as_ptr(), out_buf, pos);
+        out_buf.add(pos).write(0);
+    }
+    ws2_set_last_error(0);
+    0
+}
+
+extern "win64" fn ws2_wsa_string_to_address_a(
+    addr_str: *const u8,
+    family: i32,
+    _proto_info: *const u8,
+    addr_out: *mut u8,
+    addr_len: *mut i32,
+) -> i32 {
+    if addr_str.is_null() || addr_out.is_null() || addr_len.is_null() {
+        ws2_set_last_error(10022);
+        return -1;
+    }
+    if family != i32::from(AF_INET) {
+        ws2_set_last_error(10047);
+        return -1;
+    }
+    // SAFETY: `addr_len` non-null.
+    let provided = unsafe { addr_len.read_unaligned() };
+    if provided < 16 {
+        // SAFETY: `addr_len` non-null writable.
+        unsafe { addr_len.write_unaligned(16) };
+        ws2_set_last_error(10014);
+        return -1;
+    }
+    let mut bytes = [0u8; 64];
+    let mut n = 0usize;
+    while n < bytes.len() {
+        // SAFETY: membaca C-string hingga NUL.
+        let b = unsafe { addr_str.add(n).read() };
+        if b == 0 {
+            break;
+        }
+        bytes[n] = b;
+        n += 1;
+    }
+    let Ok(s) = core::str::from_utf8(&bytes[..n]) else {
+        ws2_set_last_error(10022);
+        return -1;
+    };
+    let (ip_part, port) = match s.split_once(':') {
+        Some((ip, p)) => (ip, p.parse::<u16>().unwrap_or(0)),
+        None => (s, 0u16),
+    };
+    let mut octs = [0u8; 4];
+    let mut count = 0usize;
+    for part in ip_part.split('.') {
+        if count >= 4 {
+            ws2_set_last_error(10022);
+            return -1;
+        }
+        let Ok(v) = part.parse::<u8>() else {
+            ws2_set_last_error(10022);
+            return -1;
+        };
+        octs[count] = v;
+        count += 1;
+    }
+    if count != 4 {
+        ws2_set_last_error(10022);
+        return -1;
+    }
+    // SAFETY: `provided >= 16`.
+    unsafe {
+        core::ptr::write_bytes(addr_out, 0, 16);
+        let fam_bytes = AF_INET.to_le_bytes();
+        addr_out.write(fam_bytes[0]);
+        addr_out.add(1).write(fam_bytes[1]);
+        let port_bytes = port.to_be_bytes();
+        addr_out.add(2).write(port_bytes[0]);
+        addr_out.add(3).write(port_bytes[1]);
+        core::ptr::copy_nonoverlapping(octs.as_ptr(), addr_out.add(4), 4);
+        addr_len.write_unaligned(16);
+    }
+    ws2_set_last_error(0);
+    0
+}
+define_traced_stub!(ws2_stub_addr_to_str_w, "ws2_32.dll", "WSAAddressToStringW", StubReturnKind::Win32Error(0xFFFF_FFFF));
+define_traced_stub!(ws2_stub_str_to_addr_w, "ws2_32.dll", "WSAStringToAddressW", StubReturnKind::Win32Error(0xFFFF_FFFF));
+define_traced_stub!(ws2_stub_get_addr_info_ex_w, "ws2_32.dll", "GetAddrInfoExW", StubReturnKind::Win32Error(11001));
+define_traced_stub!(ws2_stub_free_addr_info_ex_w, "ws2_32.dll", "FreeAddrInfoExW", StubReturnKind::Zero);
+
+extern "win64" fn ws2_inet_ntop_w(
+    family: i32,
+    p_addr: *const u8,
+    dst: *mut u16,
+    dst_size: usize,
+) -> *const u16 {
+    if dst.is_null() || dst_size == 0 {
+        return core::ptr::null();
+    }
+    let mut ascii = [0u8; 64];
+    let p = ws2_inet_ntop(
+        family,
+        p_addr,
+        ascii.as_mut_ptr(),
+        u64::try_from(ascii.len()).unwrap_or(64),
+    );
+    if p.is_null() {
+        return core::ptr::null();
+    }
+    let mut i = 0usize;
+    while i + 1 < dst_size && i < ascii.len() && ascii[i] != 0 {
+        // SAFETY: `i < dst_size`.
+        unsafe { dst.add(i).write_unaligned(u16::from(ascii[i])) };
+        i += 1;
+    }
+    // SAFETY: `i < dst_size`.
+    unsafe { dst.add(i).write_unaligned(0) };
+    dst.cast_const()
+}
 
 
 /// resolve_ws2_32_symbol - Resolver modul builtin `ws2_32.dll` (nama + 35 ordinal BSD).
@@ -580,6 +841,12 @@ pub fn resolve_ws2_32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress>
             "gethostname" => (ws2_gethostname as *const ()).addr(),
             "WSAAsyncGetHostByName" => (ws2_stub_async_host as *const ()).addr(),
             "WSACancelAsyncRequest" => (ws2_stub_cancel_async as *const ()).addr(),
+            "WSAAddressToStringA" => (ws2_wsa_address_to_string_a as *const ()).addr(),
+            "WSAStringToAddressA" => (ws2_wsa_string_to_address_a as *const ()).addr(),
+            "WSAAddressToStringW" => (ws2_stub_addr_to_str_w as *const ()).addr(),
+            "WSAStringToAddressW" => (ws2_stub_str_to_addr_w as *const ()).addr(),
+            "GetAddrInfoExW" => (ws2_stub_get_addr_info_ex_w as *const ()).addr(),
+            "FreeAddrInfoExW" => (ws2_stub_free_addr_info_ex_w as *const ()).addr(),
             "WSAGetLastError" => (ws2_get_last_error as *const ()).addr(),
             "WSASetLastError" => (ws2_set_last_error as *const ()).addr(),
             "WSAStartup" => (ws2_startup as *const ()).addr(),
@@ -604,6 +871,7 @@ pub fn resolve_ws2_32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress>
             "getaddrinfo" => (ws2_getaddrinfo as *const ()).addr(),
             "getnameinfo" => (ws2_getnameinfo as *const ()).addr(),
             "inet_ntop" => (ws2_inet_ntop as *const ()).addr(),
+            "InetNtopW" => (ws2_inet_ntop_w as *const ()).addr(),
             "inet_pton" => (ws2_inet_pton as *const ()).addr(),
             _ => {
                 return crate::win32::kernel32::ext_a::resolve_ws2_32_compat_symbol(name)
@@ -652,8 +920,6 @@ pub fn resolve_ws2_32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress>
     };
     Some(VirtualAddress::new(u64::try_from(addr).ok()?))
 }
-
-
 
 extern "win64" fn ws2_wsa_set_event(event: u64) -> i32 {
     crate::win32::kernel32::win64_set_event(event)
@@ -790,4 +1056,7 @@ pub fn resolve_ws2_32_ext_symbol(name: &str) -> Option<VirtualAddress> {
     };
     Some(VirtualAddress::new(u64::try_from(addr).ok()?))
 }
+
+pub(crate) use reactor::cancel_pending_socket_io;
+pub use mswsock::resolve_mswsock_symbol;
 

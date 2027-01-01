@@ -165,12 +165,21 @@ extern "win64" fn sec32_init_security_interface() -> *const SecurityFunctionTabl
     core::ptr::from_ref(&SECURITY_FUNCTION_TABLE)
 }
 
+extern "win64" fn sec32_lsa_get_logon_session_data(_luid: *const u8, out: *mut *mut u8) -> u32 {
+    if !out.is_null() {
+        // SAFETY: `out` non-null.
+        unsafe { out.write_unaligned(core::ptr::null_mut()) };
+    }
+    0xC000_005F // STATUS_NO_SUCH_LOGON_SESSION
+}
+
 /// resolve_secur32_symbol - Resolver modul builtin `secur32.dll` dan alias `security.dll`.
 pub fn resolve_secur32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> {
     let SymbolLookup::Name(name) = lookup else {
         return None;
     };
     let addr = match name {
+        "LsaGetLogonSessionData" => (sec32_lsa_get_logon_session_data as *const ()).addr(),
         "InitSecurityInterfaceA" | "InitSecurityInterfaceW" => {
             (sec32_init_security_interface as *const ()).addr()
         }

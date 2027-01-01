@@ -103,6 +103,18 @@ pub(crate) extern "win64" fn ntdll_nt_open_file(
     _open_options: u32,
 ) -> u32 {
     let status = open_nt_file_inner(file_handle_out, desired_access, obj_attr, io_status_block, 1);
+    if status == STATUS_OBJECT_NAME_NOT_FOUND && crate::win32::kernel32::is_loader_trace_enabled() {
+        let name = read_object_attributes_path(obj_attr).map(|(_, s)| s).unwrap_or_default();
+        let mut msg = smallvec::SmallVec::<[u8; 96]>::new();
+        let _ = core::fmt::Write::write_fmt(
+            &mut crate::win32::kernel32::StackFmtBuf(&mut msg),
+            format_args!("[NTOPEN-MISS] \"{name}\"\n"),
+        );
+        let _ = crate::platform::syscall::sys_write(
+            crate::platform::syscall::FileDescriptor::STANDARD_ERROR,
+            msg.as_slice(),
+        );
+    }
     trace_named_call("ntdll.dll", "NtOpenFile", u64::from(status));
     status
 }
@@ -127,6 +139,18 @@ pub(crate) extern "win64" fn ntdll_nt_create_file(
         io_status_block,
         create_disposition,
     );
+    if status == STATUS_OBJECT_NAME_NOT_FOUND && crate::win32::kernel32::is_loader_trace_enabled() {
+        let name = read_object_attributes_path(obj_attr).map(|(_, s)| s).unwrap_or_default();
+        let mut msg = smallvec::SmallVec::<[u8; 96]>::new();
+        let _ = core::fmt::Write::write_fmt(
+            &mut crate::win32::kernel32::StackFmtBuf(&mut msg),
+            format_args!("[NTCREATE-MISS] \"{name}\"\n"),
+        );
+        let _ = crate::platform::syscall::sys_write(
+            crate::platform::syscall::FileDescriptor::STANDARD_ERROR,
+            msg.as_slice(),
+        );
+    }
     trace_named_call("ntdll.dll", "NtCreateFile", u64::from(status));
     status
 }

@@ -58,6 +58,70 @@ pub struct MappedBuiltinPe64 {
 
 static MAPPED_CACHE: FutexLock<Vec<MappedBuiltinPe64>> = FutexLock::new(Vec::new());
 
+fn append_kernelbase_ntdll_idata(
+    synth: &mut windows_runtime::core::pe_synth::SynthesizedPe64,
+    ldr_load_dll_va: u64,
+) -> Option<(u32, u32, u64)> {
+    let idata_rva = synth.image_size;
+    let idata_span: u32 = 0x1000;
+    let new_image_size = idata_rva.checked_add(idata_span)?;
+    let e_lfanew =
+        usize::from(u32::from_le_bytes(synth.bytes.get(0x3C..0x40)?.try_into().ok()?) as u16);
+    let num_sec_off = e_lfanew + 6;
+    let n_sec = u16::from_le_bytes(
+        synth
+            .bytes
+            .get(num_sec_off..num_sec_off + 2)?
+            .try_into()
+            .ok()?,
+    );
+    let opt = e_lfanew + 24;
+    let opt_sz = usize::from(u16::from_le_bytes(
+        synth
+            .bytes
+            .get(e_lfanew + 20..e_lfanew + 22)?
+            .try_into()
+            .ok()?,
+    ));
+    let sec_off = opt + opt_sz + usize::from(n_sec) * 40;
+    if sec_off + 40 > 0x1000 {
+        return None;
+    }
+    synth
+        .bytes
+        .resize(usize::try_from(new_image_size).ok()?, 0);
+    // Update NumberOfSections, SizeOfImage, DataDirectory[1] (Import), DataDirectory[12] (IAT).
+    synth.bytes[num_sec_off..num_sec_off + 2].copy_from_slice(&(n_sec + 1).to_le_bytes());
+    synth.bytes[opt + 56..opt + 60].copy_from_slice(&new_image_size.to_le_bytes());
+    let oft_rva = idata_rva + 0x40;
+    let iat_rva = idata_rva + 0x60;
+    let ibn_rva = idata_rva + 0x80;
+    let dll_rva = idata_rva + 0xA0;
+    synth.bytes[opt + 112 + 8..opt + 112 + 12].copy_from_slice(&idata_rva.to_le_bytes());
+    synth.bytes[opt + 112 + 12..opt + 112 + 16].copy_from_slice(&40u32.to_le_bytes());
+    synth.bytes[opt + 112 + 12 * 8..opt + 112 + 12 * 8 + 4]
+        .copy_from_slice(&iat_rva.to_le_bytes());
+    synth.bytes[opt + 112 + 12 * 8 + 4..opt + 112 + 12 * 8 + 8]
+        .copy_from_slice(&16u32.to_le_bytes());
+    synth.bytes[sec_off..sec_off + 8].copy_from_slice(b".idata\0\0");
+    synth.bytes[sec_off + 8..sec_off + 12].copy_from_slice(&0x100u32.to_le_bytes());
+    synth.bytes[sec_off + 12..sec_off + 16].copy_from_slice(&idata_rva.to_le_bytes());
+    synth.bytes[sec_off + 16..sec_off + 20].copy_from_slice(&idata_span.to_le_bytes());
+    synth.bytes[sec_off + 20..sec_off + 24].copy_from_slice(&idata_rva.to_le_bytes());
+    synth.bytes[sec_off + 36..sec_off + 40].copy_from_slice(&0x4000_0040u32.to_le_bytes());
+    let base = usize::try_from(idata_rva).ok()?;
+    synth.bytes[base..base + 4].copy_from_slice(&oft_rva.to_le_bytes());
+    synth.bytes[base + 12..base + 16].copy_from_slice(&dll_rva.to_le_bytes());
+    synth.bytes[base + 16..base + 20].copy_from_slice(&iat_rva.to_le_bytes());
+    synth.bytes[base + 0x40..base + 0x48].copy_from_slice(&u64::from(ibn_rva).to_le_bytes());
+    let name = b"LdrLoadDll\0";
+    synth.bytes[base + 0x82..base + 0x82 + name.len()].copy_from_slice(name);
+    let dll_name = b"ntdll.dll\0";
+    synth.bytes[base + 0xA0..base + 0xA0 + dll_name.len()].copy_from_slice(dll_name);
+    synth.image_size = new_image_size;
+    Some((idata_rva, idata_span, ldr_load_dll_va))
+}
+
 /// map_synthesized_builtin_image - Membangun dan memetakan citra PE64 sintetis builtin di arena VA guest.
 ///
 /// # Parameters
@@ -67,7 +131,7 @@ static MAPPED_CACHE: FutexLock<Vec<MappedBuiltinPe64>> = FutexLock::new(Vec::new
 ///
 /// # Returns
 /// `Some(MappedBuiltinPe64)` berisi handle guest-VA, ukuran citra, dan `disk_bytes` untuk `ThinPrefix`.
-pub fn map_synthesized_builtin_image(
+pub(crate) fn map_synthesized_builtin_image(
     dll_name: &str,
     resolver: BuiltinSymbolResolver,
     config: PeSynthConfig,
@@ -79,7 +143,24 @@ pub fn map_synthesized_builtin_image(
     let specs: Vec<PeExportSpec<'static>> = pairs.iter().map(|(s, _)| *s).collect();
     let targets: Vec<VirtualAddress> = pairs.iter().map(|(_, va)| *va).collect();
 
-    let synth = synthesize_pe64_export_image(dll_name, 0x1_8000_0000, &specs, config)?;
+    let mut synth = synthesize_pe64_export_image(dll_name, 0x1_8000_0000, &specs, config)?;
+    let extra_idata = if dll_name.eq_ignore_ascii_case("kernelbase.dll") {
+        let ldr_va = {
+            let guard = MAPPED_CACHE.lock();
+            guard
+                .iter()
+                .find(|m| m.dll_name == "ntdll.dll")
+                .and_then(|m| {
+                    m.entries
+                        .iter()
+                        .find(|e| e.name == "LdrLoadDll")
+                        .map(|e| m.handle.0.saturating_add(u64::from(e.thunk_rva)))
+                })
+        };
+        ldr_va.and_then(|va| append_kernelbase_ntdll_idata(&mut synth, va))
+    } else {
+        None
+    };
     let image_len = NonZeroUsize::new(usize::try_from(synth.image_size).ok()?)?;
 
     let mapping = mmap_in_guest_arena(None, image_len, PROT_READ | PROT_WRITE, true).ok()?;
@@ -139,6 +220,26 @@ pub fn map_synthesized_builtin_image(
         if sys_mprotect(hdisp_ptr, hdisp_len, PROT_READ).is_err() {
             let _ = sys_munmap(mapping, image_len);
             return None;
+        }
+        if let Some((idata_rva, idata_span, ldr_va)) = extra_idata {
+            // SAFETY: `.idata` berada di dalam `mapping` RW sebelum diproteksi RO.
+            unsafe {
+                let iat_ptr = mapping
+                    .as_ptr()
+                    .add(usize::try_from(idata_rva + 0x60).unwrap_or(0))
+                    .cast::<u64>();
+                iat_ptr.write_unaligned(ldr_va);
+                let idata_ptr = core::ptr::NonNull::new_unchecked(
+                    mapping
+                        .as_ptr()
+                        .add(usize::try_from(idata_rva).unwrap_or(0)),
+                );
+                if let Some(idata_len) =
+                    NonZeroUsize::new(usize::try_from(idata_span).unwrap_or(0))
+                {
+                    let _ = sys_mprotect(idata_ptr, idata_len, PROT_READ);
+                }
+            }
         }
     }
 

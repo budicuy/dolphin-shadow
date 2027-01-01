@@ -107,7 +107,7 @@ pub(crate) extern "win64" fn win64_create_thread(
     stack_size: u64,
     start_address: Option<GuestThreadStart>,
     parameter: *mut u8,
-    _creation_flags: u32,
+    creation_flags: u32,
     thread_id_out: *mut u32,
 ) -> u64 {
     let Some(start_routine) = start_address else {
@@ -138,6 +138,7 @@ pub(crate) extern "win64" fn win64_create_thread(
         return 0;
     };
 
+    const CREATE_SUSPENDED: u32 = 0x0000_0004;
     let req_stack = usize::try_from(stack_size).unwrap_or(0);
     let spawned = spawner.spawn(crate::runtime::thread::ThreadLaunchRequest {
         id: obj_id,
@@ -149,6 +150,7 @@ pub(crate) extern "win64" fn win64_create_thread(
         parameter,
         callbacks_provider: snapshot_thread_callbacks,
         exit_hook: guest_thread_exit_hook,
+        create_suspended: (creation_flags & CREATE_SUSPENDED) != 0,
     });
     let (cb, tid) = match spawned {
         Ok(pair) => pair,
@@ -343,6 +345,9 @@ pub(super) fn duplicate_handle_inner(state: &mut RuntimeState, source: Handle) -
         | HandleEntry::NamedPipe(_)
         | HandleEntry::JobObject(_) => return None,
         HandleEntry::RegistryKey(id) => HandleEntry::RegistryKey(id),
+        HandleEntry::SharedEvent(_)
+        | HandleEntry::SharedMutex(_)
+        | HandleEntry::SharedSemaphore(_) => return None,
     };
     let Some(inserted) = state.handles.insert(duplicated) else {
         if let HandleEntry::ChildProcess(proc_id) = duplicated {

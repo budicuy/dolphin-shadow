@@ -239,36 +239,21 @@ pub(crate) extern "win64" fn ucrt_stdio_common_vfprintf(
 }
 
 pub(crate) extern "win64" fn ucrt_stdio_common_vsprintf(
-    _options: u64,
+    options: u64,
     buffer: *mut u8,
     buffer_count: u64,
     format: *const u8,
-    _locale: *const u8,
+    locale: *const u8,
     arg_list: *const u64,
 ) -> i32 {
-    let Some(fmt_bytes) = c_str_bytes(format) else {
-        return -1;
-    };
-    let needed = count_format_args(fmt_bytes);
-    let mut args = [0u64; 16];
-    if !arg_list.is_null() {
-        for (idx, dst) in args.iter_mut().take(needed).enumerate() {
-            // SAFETY: Pemanggil Win64 menyediakan minimal `needed` slot argumen variadik 8-byte.
-            *dst = unsafe { arg_list.add(idx).read() };
-        }
-    }
-    let formatted = format_minimal_bytes(fmt_bytes, &args[..needed]);
-    let total_len = i32::try_from(formatted.len()).unwrap_or(0);
-    if !buffer.is_null() && buffer_count > 0 {
-        let cap = usize::try_from(buffer_count).unwrap_or(0);
-        let copy_len = formatted.len().min(cap.saturating_sub(1));
-        // SAFETY: `buffer` writable sepanjang `buffer_count` byte.
-        unsafe {
-            core::ptr::copy_nonoverlapping(formatted.as_ptr(), buffer, copy_len);
-            buffer.add(copy_len).write(0);
-        }
-    }
-    total_len
+    super::ucrt_ext::ext_stdio_common_vsprintf_full(
+        options,
+        buffer,
+        buffer_count,
+        format,
+        locale,
+        arg_list,
+    )
 }
 
 pub(crate) extern "win64" fn ucrt_callnewh(_size: u64) -> i32 {
@@ -394,8 +379,10 @@ pub(crate) extern "win64" fn ucrt_fseeki64(stream: *mut CrtFile, offset: i64, or
                 if let Some(entry) = state.crt_files.iter_mut().find(|p| p.as_ptr() == stream) {
                     // SAFETY: `entry` dimiliki dan dikelola oleh `state.crt_files`.
                     unsafe {
-                        entry.as_mut().pushback = -1;
-                        entry.as_mut().pushback_w = -1;
+                        let f = entry.as_mut();
+                        f.pushback = -1;
+                        f.pushback_w = -1;
+                        f.reserved[0] &= !CRT_FLAG_EOF;
                     }
                 }
             });
@@ -406,22 +393,25 @@ pub(crate) extern "win64" fn ucrt_fseeki64(stream: *mut CrtFile, offset: i64, or
 }
 
 pub(crate) extern "win64" fn ucrt_get_stream_buffer_pointers(
-    _stream: *mut CrtFile,
-    base: *mut *mut u8,
-    ptr: *mut *mut u8,
-    cnt: *mut i32,
+    stream: *mut CrtFile,
+    base: *mut *mut *mut u8,
+    ptr: *mut *mut *mut u8,
+    cnt: *mut *mut i32,
 ) -> i32 {
+    if stream.is_null() {
+        return 22;
+    }
     if !base.is_null() {
-        // SAFETY: `base` non-null dan writable 8 byte.
-        unsafe { base.write(core::ptr::null_mut()) };
+        // SAFETY: `stream` dan `base` pointer valid dari UCRT/msvcp140 `basic_filebuf::_Init`.
+        unsafe { base.write(core::ptr::addr_of_mut!((*stream).buf_base)) };
     }
     if !ptr.is_null() {
-        // SAFETY: `ptr` non-null dan writable 8 byte.
-        unsafe { ptr.write(core::ptr::null_mut()) };
+        // SAFETY: `stream` dan `ptr` pointer valid dari UCRT/msvcp140 `basic_filebuf::_Init`.
+        unsafe { ptr.write(core::ptr::addr_of_mut!((*stream).buf_ptr)) };
     }
     if !cnt.is_null() {
-        // SAFETY: `cnt` non-null dan writable 4 byte.
-        unsafe { cnt.write(0) };
+        // SAFETY: `stream` dan `cnt` pointer valid dari UCRT/msvcp140 `basic_filebuf::_Init`.
+        unsafe { cnt.write(core::ptr::addr_of_mut!((*stream).buf_cnt)) };
     }
     0
 }
@@ -609,6 +599,22 @@ pub(crate) extern "win64" fn ucrt_terminate() -> ! {
     msvcrt_abort()
 }
 
+extern "win64" fn ucrt_std_type_info_name(data: *const u8, _root_node: *mut u8) -> *const u8 {
+    static EMPTY: [u8; 1] = [0];
+    if data.is_null() {
+        return EMPTY.as_ptr();
+    }
+    // SAFETY: `__std_type_info_data` MSVC x64: `_UndecoratedName` (+0), `_DecoratedName` (+8).
+    unsafe {
+        let undecorated = data.cast::<*const u8>().read_unaligned();
+        if !undecorated.is_null() {
+            undecorated
+        } else {
+            data.byte_add(8)
+        }
+    }
+}
+
 /// resolve_ucrt_symbol - Resolver 36 simbol UCRT tambahan untuk `msvcrt.dll`.
 pub(super) fn resolve_ucrt_symbol(name: &str) -> Option<VirtualAddress> {
     let addr = match name {
@@ -649,6 +655,9 @@ pub(super) fn resolve_ucrt_symbol(name: &str) -> Option<VirtualAddress> {
         "sinf" => (ucrt_sinf as *const ()).addr(),
         "sqrt" => (ucrt_sqrt as *const ()).addr(),
         "sqrtf" => (ucrt_sqrtf as *const ()).addr(),
+        "__std_type_info_name" | "_o___std_type_info_name" => {
+            (ucrt_std_type_info_name as *const ()).addr()
+        }
         "terminate" => (ucrt_terminate as *const ()).addr(),
         _ => {
             if let Some(va) = super::convert_locale::resolve_convert_locale_symbol(name) {
@@ -660,7 +669,18 @@ pub(super) fn resolve_ucrt_symbol(name: &str) -> Option<VirtualAddress> {
             if let Some(va) = super::setjmp_math_ext::resolve_setjmp_math_ext_symbol(name) {
                 return Some(va);
             }
-            return super::stdio_str_ext::resolve_stdio_str_ext_symbol(name);
+            if let Some(va) = super::stdio_str_ext::resolve_stdio_str_ext_symbol(name) {
+                return Some(va);
+            }
+            if let Some(va) = super::ucrt_ext::resolve_ucrt_ext_symbol(name) {
+                return Some(va);
+            }
+            if let Some(va) = super::ucrt_startup_math::resolve_ucrt_startup_math_symbol(name) {
+                return Some(va);
+            }
+            return super::ucrt_sdk_ext::resolve_ucrt_sdk_ext_symbol(name)
+                .or_else(|| super::ucrt_wine_compat::resolve_ucrt_wine_compat_symbol(name))
+                .or_else(|| super::ucrt_eh_rtti::resolve_ucrt_eh_rtti_symbol(name));
         }
     };
     Some(VirtualAddress::new(u64::try_from(addr).ok()?))

@@ -356,17 +356,7 @@ pub(super) extern "win64" fn k32_lstrcpy_a(dst: *mut u8, src: *const u8) -> *mut
 ///
 /// # Context
 /// Dipanggil dari fallback `kernel32_wave3a::resolve_kernel32_ext_symbol`.
-pub(super) extern "win64" fn k32_find_resource_ex_w(
-    _module: u64,
-    _res_type: *const u16,
-    _res_name: *const u16,
-    _lang: u16,
-) -> u64 {
-    set_current_last_error(1813);
-    trace_named_call("kernel32.dll", "FindResourceExW", 0);
-    0
-}
-
+/// resolve_kernel32_iocp_symbol - Resolver modul perluasan IOCP dan timer.
 pub fn resolve_kernel32_iocp_symbol(name: &str) -> Option<VirtualAddress> {
     let addr = match name {
         "ChangeTimerQueueTimer" => (k32_change_timer_queue_timer as *const ()).addr(),
@@ -415,7 +405,7 @@ pub fn resolve_kernel32_iocp_symbol(name: &str) -> Option<VirtualAddress> {
         "QueryDepthSList" => (k32_query_depth_slist as *const ()).addr(),
         "QueueUserWorkItem" => (k32_queue_user_work_item as *const ()).addr(),
         "RtlDeleteFunctionTable" => (k32_rtl_delete_function_table as *const ()).addr(),
-        "FindResourceExW" => (k32_find_resource_ex_w as *const ()).addr(),
+        "FindResourceExW" => (super::resources::k32_find_resource_ex_w as *const ()).addr(),
         "SearchPathW" => (k32_search_path_w as *const ()).addr(),
         "SignalObjectAndWait" => (k32_signal_object_and_wait as *const ()).addr(),
         "UnlockFile" => (k32_unlock_file as *const ()).addr(),
@@ -425,6 +415,9 @@ pub fn resolve_kernel32_iocp_symbol(name: &str) -> Option<VirtualAddress> {
         "WaitForThreadpoolTimerCallbacks" => {
             (k32_wait_for_threadpool_timer_callbacks as *const ()).addr()
         }
+        "WaitOnAddress" => (super::sync::k32_wait_on_address as *const ()).addr(),
+        "WakeByAddressSingle" => (super::sync::k32_wake_by_address_single as *const ()).addr(),
+        "WakeByAddressAll" => (super::sync::k32_wake_by_address_all as *const ()).addr(),
         _ => return super::compat_ansi::resolve_kernel32_compat_ansi_symbol(name).map(|a| VirtualAddress::new(u64::try_from(a).unwrap_or(0))),
     };
     Some(VirtualAddress::new(u64::try_from(addr).ok()?))

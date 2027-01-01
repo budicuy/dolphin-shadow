@@ -8,11 +8,66 @@ use windows_runtime::core::nt_types::{FileDescriptorRaw, Handle};
 
 use super::*;
 use crate::platform::syscall::{
-    Errno, FileDescriptor, MAP_ANONYMOUS, MAP_PRIVATE, MFD_CLOEXEC, O_CLOEXEC,
-    O_CREAT, O_DIRECTORY, O_EXCL, O_PATH, O_RDONLY, O_RDWR, PROT_READ, PROT_WRITE, sys_close, sys_fstat_size, sys_ftruncate,
-    sys_getpid, sys_memfd_create, sys_mmap, sys_munmap, sys_openat,
-    sys_pipe2,
+    Errno, FileDescriptor, MAP_ANONYMOUS, MAP_FIXED, MAP_PRIVATE, MFD_CLOEXEC, O_CLOEXEC,
+    O_CREAT, O_DIRECTORY, O_EXCL, O_PATH, O_RDONLY, O_RDWR, PROT_EXEC, PROT_NONE, PROT_READ,
+    PROT_WRITE, sys_close, sys_fstat_size, sys_ftruncate, sys_getpid, sys_memfd_create, sys_mmap,
+    sys_munmap, sys_openat, sys_pipe2,
 };
+
+const VIEW_ALLOC_GRANULARITY: usize = 0x10000;
+const ERROR_INVALID_ADDRESS: u32 = 487;
+
+fn mmap_aligned_64k(
+    len: core::num::NonZeroUsize,
+    prot: i32,
+    flags: i32,
+    fd_opt: Option<FileDescriptor>,
+    off: i64,
+) -> Option<core::ptr::NonNull<u8>> {
+    let view_len = len.get();
+    let reserve_len = core::num::NonZeroUsize::new(view_len.checked_add(VIEW_ALLOC_GRANULARITY)?)?;
+    let reserve = sys_mmap(
+        None,
+        reserve_len,
+        PROT_NONE,
+        MAP_PRIVATE | MAP_ANONYMOUS,
+        None,
+        0,
+    )
+    .ok()?;
+    let reserve_addr = reserve.as_ptr().addr();
+    let aligned_addr = (reserve_addr.checked_add(VIEW_ALLOC_GRANULARITY - 1)?)
+        & !(VIEW_ALLOC_GRANULARITY - 1);
+    let lead = aligned_addr - reserve_addr;
+    let tail_addr = aligned_addr.checked_add(view_len)?;
+    let reserve_end = reserve_addr.checked_add(reserve_len.get())?;
+    let tail = reserve_end - tail_addr;
+
+    let mapped = sys_mmap(
+        Some(portable_executable::VirtualAddress::new(
+            u64::try_from(aligned_addr).ok()?,
+        )),
+        len,
+        prot,
+        flags | MAP_FIXED,
+        fd_opt,
+        off,
+    );
+    let Ok(ptr) = mapped else {
+        let _ = sys_munmap(reserve, reserve_len);
+        return None;
+    };
+    if let Some(lead_len) = core::num::NonZeroUsize::new(lead) {
+        let _ = sys_munmap(reserve, lead_len);
+    }
+    if let Some(tail_len) = core::num::NonZeroUsize::new(tail)
+        && let Some(tail_ptr) =
+            core::ptr::NonNull::new(core::ptr::with_exposed_provenance_mut::<u8>(tail_addr))
+    {
+        let _ = sys_munmap(tail_ptr, tail_len);
+    }
+    Some(ptr)
+}
 
 pub(super) fn resolve_shm_dir_nul() -> SmallVec<[u8; 256]> {
     let mut root = crate::ipc::namespace::active_ipc_root();
@@ -172,20 +227,28 @@ pub(super) fn create_file_mapping_inner(
                     return 0;
                 }
             };
+            let cur_size = sys_fstat_size(fd).unwrap_or(0);
             let eff = if size > 0 {
+                if writable && size > cur_size
+                    && let Ok(target_len) = i64::try_from(size)
+                {
+                    let _ = sys_ftruncate(fd, target_len);
+                }
                 usize::try_from(size).unwrap_or(0)
             } else {
-                usize::try_from(sys_fstat_size(fd).unwrap_or(4096)).unwrap_or(4096)
+                usize::try_from(if cur_size > 0 { cur_size } else { 4096 }).unwrap_or(4096)
             };
             (Some(fd), eff, false)
         };
     let id = NEXT_MAP_ID.fetch_add(1, Ordering::Relaxed).max(1);
-    FILE_MAPPINGS.lock().push(FileMappingRecord {
+    FILE_MAPPINGS.lock().insert(
         id,
-        fd: fd_opt,
-        size: effective_size,
-        writable,
-    });
+        FileMappingRecord {
+            fd: fd_opt,
+            size: effective_size,
+            writable,
+        },
+    );
     let inserted = with_active_runtime(|state| {
         state
             .handles
@@ -198,7 +261,7 @@ pub(super) fn create_file_mapping_inner(
             .map(|h| h.0)
     })
     .flatten();
-    match inserted {
+    let h = match inserted {
         Some(h) => {
             set_current_last_error(if already_exists {
                 ERROR_ALREADY_EXISTS
@@ -211,10 +274,22 @@ pub(super) fn create_file_mapping_inner(
             release_file_mapping(id);
             0
         }
+    };
+    if file_handle != u64::MAX && file_handle != 0 {
+        let mut msg = StackWriter::new();
+        let _ = core::fmt::Write::write_fmt(
+            &mut msg,
+            format_args!("[MAP] CreateFileMapping(fh=0x{file_handle:x}, sz={effective_size}) -> 0x{h:x}\n"),
+        );
+        let _ = crate::platform::syscall::sys_write(
+            crate::platform::syscall::FileDescriptor::STANDARD_ERROR,
+            msg.as_bytes(),
+        );
     }
+    h
 }
 
-pub(crate) extern "win64" fn k32_create_file_mapping_w(
+pub extern "win64" fn k32_create_file_mapping_w(
     file_handle: u64,
     sec: u64,
     protect: u32,
@@ -306,12 +381,14 @@ pub(super) fn open_file_mapping_inner(desired_access: u32, name_utf8: Option<&st
         return 0;
     }
     let id = NEXT_MAP_ID.fetch_add(1, Ordering::Relaxed).max(1);
-    FILE_MAPPINGS.lock().push(FileMappingRecord {
+    FILE_MAPPINGS.lock().insert(
         id,
-        fd: Some(fd),
-        size,
-        writable: needs_write,
-    });
+        FileMappingRecord {
+            fd: Some(fd),
+            size,
+            writable: needs_write,
+        },
+    );
     let inserted = with_active_runtime(|state| {
         state
             .handles
@@ -388,7 +465,7 @@ pub(crate) extern "win64" fn k32_open_file_mapping_a(
     h
 }
 
-pub(crate) extern "win64" fn k32_map_view_of_file(
+pub extern "win64" fn k32_map_view_of_file(
     mapping_handle: u64,
     desired_access: u32,
     offset_high: u32,
@@ -397,6 +474,7 @@ pub(crate) extern "win64" fn k32_map_view_of_file(
 ) -> *mut u8 {
     const FILE_MAP_COPY: u32 = 0x0001;
     const FILE_MAP_WRITE: u32 = 0x0002;
+    const FILE_MAP_EXECUTE: u32 = 0x0020;
     const FILE_MAP_ALL_ACCESS: u32 = 0x000F_001F;
     let map_id = with_active_runtime(|state| match state.handles.get(Handle(mapping_handle)) {
         Some(windows_runtime::core::handle_table::HandleEntry::FileMapping(mid)) => Some(mid.0),
@@ -408,7 +486,7 @@ pub(crate) extern "win64" fn k32_map_view_of_file(
     };
     let (fd_opt, total_size) = {
         let guard = FILE_MAPPINGS.lock();
-        let Some(rec) = guard.iter().find(|r| r.id == id) else {
+        let Some(rec) = guard.get(&id) else {
             return core::ptr::null_mut();
         };
         (rec.fd, rec.size)
@@ -430,38 +508,36 @@ pub(crate) extern "win64" fn k32_map_view_of_file(
     // copy-on-write (`MAP_PRIVATE`) hanya aktif jika `FILE_MAP_COPY` diminta tanpa `FILE_MAP_WRITE`.
     let is_write = (desired_access & FILE_MAP_WRITE) != 0 || desired_access == FILE_MAP_ALL_ACCESS;
     let is_copy = (desired_access & FILE_MAP_COPY) != 0 && !is_write;
-    let prot = if is_copy || is_write || fd_opt.is_none() {
+    let is_exec = (desired_access & FILE_MAP_EXECUTE) != 0;
+    let mut prot = if is_copy || is_write || fd_opt.is_none() {
         PROT_READ | PROT_WRITE
     } else {
         PROT_READ
     };
+    if is_exec {
+        prot |= PROT_EXEC;
+    }
     let flags = match (fd_opt.is_some(), is_copy) {
         (true, true) => MAP_PRIVATE,
         (true, false) => MAP_SHARED,
         (false, _) => MAP_PRIVATE | MAP_ANONYMOUS,
     };
-    let Ok(ptr) = sys_mmap(None, nz, prot, flags, fd_opt, off) else {
+    let Some(ptr) = mmap_aligned_64k(nz, prot, flags, fd_opt, off) else {
         return core::ptr::null_mut();
     };
-    MAPPED_VIEWS.lock().push(MappedViewRecord {
-        addr: ptr.as_ptr().addr(),
-        len: page_len,
-    });
+    MAPPED_VIEWS.lock().insert(ptr.as_ptr().addr(), page_len);
     ptr.as_ptr()
 }
 
-pub(crate) extern "win64" fn k32_unmap_view_of_file(addr: *const u8) -> i32 {
+pub extern "win64" fn k32_unmap_view_of_file(addr: *const u8) -> i32 {
     if addr.is_null() {
+        set_current_last_error(ERROR_INVALID_ADDRESS);
         return 0;
     }
     let key = addr.addr();
-    let len = {
-        let mut guard = MAPPED_VIEWS.lock();
-        guard
-            .iter()
-            .position(|v| v.addr == key)
-            .map(|pos| guard.remove(pos).len)
-            .unwrap_or(4096)
+    let Some(len) = MAPPED_VIEWS.lock().remove(&key) else {
+        set_current_last_error(ERROR_INVALID_ADDRESS);
+        return 0;
     };
     if let Some(nn) = core::ptr::NonNull::new(addr.cast_mut())
         && let Some(nz) = core::num::NonZeroUsize::new(len)

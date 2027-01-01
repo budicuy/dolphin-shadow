@@ -90,7 +90,7 @@ pub(super) extern "win64" fn k32_enum_resource_types_w(
     0
 }
 
-pub(super) extern "win64" fn k32_lc_map_string_a(
+pub(crate) extern "win64" fn k32_lc_map_string_a(
     _locale: u32,
     flags: u32,
     src: *const u8,

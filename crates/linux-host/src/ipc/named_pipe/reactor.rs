@@ -308,6 +308,11 @@ pub(crate) extern "win64" fn k32_cancel_io_ex(h_file: u64, lp_overlapped: *const
         trace_named_call("kernel32.dll", "CancelIoEx", 0);
         return 0;
     }
+    if crate::win32::ws2_32::cancel_pending_socket_io(h_file, lp_overlapped) > 0 {
+        set_last_error_code(Win32Error::ERROR_SUCCESS.0);
+        trace_named_call("kernel32.dll", "CancelIoEx", 1);
+        return 1;
+    }
     set_last_error_code(ERROR_NOT_FOUND);
     trace_named_call("kernel32.dll", "CancelIoEx", 0);
     0

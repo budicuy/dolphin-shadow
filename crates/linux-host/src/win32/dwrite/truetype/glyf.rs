@@ -41,6 +41,11 @@ impl<'a> SfntFont<'a> {
     /// # Returns
     /// Daftar kontur tertutup berisi segmen garis dan kurva Bezier kuadratik.
     pub fn glyph_contours(&self, glyph_id: u16) -> Vec<Vec<OutlineSegment>> {
+        if self.table_slice(*b"glyf").is_none()
+            && let Some(cff) = self.table_slice(*b"CFF ")
+        {
+            return super::cff::decode_cff_glyph_contours(cff, glyph_id);
+        }
         let mut out = Vec::new();
         self.decode_glyph_into(glyph_id, 0, [1.0, 0.0, 0.0, 1.0, 0.0, 0.0], &mut out);
         out

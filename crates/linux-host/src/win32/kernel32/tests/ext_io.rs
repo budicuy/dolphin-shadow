@@ -624,8 +624,8 @@ use super::*;
         assert!(
             FILE_MAPPINGS
                 .lock()
-                .iter()
-                .any(|r| r.id == anon_mid && r.fd.is_some())
+                .get(&anon_mid)
+                .is_some_and(|r| r.fd.is_some())
         );
         let va = k32_map_view_of_file(h_anon, 0x0002, 0, 0, 4096);
         assert!(!va.is_null());
@@ -890,175 +890,68 @@ use super::*;
     }
 
     #[test]
-    fn kernel32_system_time_to_file_time_and_tz_round_trip() {
-        let Some(va_st2ft) = resolve_kernel32_ext_symbol("SystemTimeToFileTime") else {
-            panic!("missing SystemTimeToFileTime");
-        };
-        let Some(va_ft2st) = resolve_kernel32_ext_symbol("FileTimeToSystemTime") else {
-            panic!("missing FileTimeToSystemTime");
-        };
-        let Some(va_tz) = resolve_kernel32_ext_symbol("SystemTimeToTzSpecificLocalTime") else {
-            panic!("missing SystemTimeToTzSpecificLocalTime");
-        };
-        // SAFETY: Ketiga alamat berasal dari `resolve_kernel32_ext_symbol` ber-ABI `extern "win64"`.
-        unsafe {
-            let st2ft: extern "win64" fn(*const [u16; 8], *mut [u32; 2]) -> i32 =
-                core::mem::transmute(core::ptr::with_exposed_provenance::<()>(
-                    usize::try_from(va_st2ft.as_u64()).unwrap_or(0),
-                ));
-            let ft2st: extern "win64" fn(*const [u32; 2], *mut [u16; 8]) -> i32 =
-                core::mem::transmute(core::ptr::with_exposed_provenance::<()>(
-                    usize::try_from(va_ft2st.as_u64()).unwrap_or(0),
-                ));
-            let st2tz: extern "win64" fn(*const u8, *const [u16; 8], *mut [u16; 8]) -> i32 =
-                core::mem::transmute(core::ptr::with_exposed_provenance::<()>(
-                    usize::try_from(va_tz.as_u64()).unwrap_or(0),
-                ));
-
-            // 1970-01-01 00:00:00.000 UTC == 116444736000000000 (100ns)
-            let epoch = [1970u16, 1, 4, 1, 0, 0, 0, 0];
-            let mut ft = [0u32; 2];
-            assert_eq!(st2ft(&epoch, &mut ft), 1);
-            let ft_u64 = (u64::from(ft[1]) << 32) | u64::from(ft[0]);
-            assert_eq!(ft_u64, 116_444_736_000_000_000);
-
-            // Leap day 2024-02-29 12:34:56.789 round-trips cleanly.
-            let leap = [2024u16, 2, 0, 29, 12, 34, 56, 789];
-            assert_eq!(st2ft(&leap, &mut ft), 1);
-            let mut back = [0u16; 8];
-            assert_eq!(ft2st(&ft, &mut back), 1);
-            assert_eq!((back[0], back[1], back[3], back[4], back[5], back[6], back[7]), (2024, 2, 29, 12, 34, 56, 789));
-
-            // Invalid non-leap 2025-02-29 must fail with 0.
-            let bad = [2025u16, 2, 0, 29, 0, 0, 0, 0];
-            assert_eq!(st2ft(&bad, &mut ft), 0);
-
-            // TZ conversion with NULL tz_info copies UTC cleanly.
-            let mut local = [0u16; 8];
-            assert_eq!(st2tz(core::ptr::null(), &leap, &mut local), 1);
-            assert_eq!((local[0], local[1], local[3], local[4]), (2024, 2, 29, 12));
-        }
-    }
-
-    #[test]
-    fn kernel32_verify_version_info_evaluates_win10_hierarchical_and_rejects_nt4() {
-        // VER_MINORVERSION=0x01, VER_MAJORVERSION=0x02, VER_BUILDNUMBER=0x04, VER_PLATFORMID=0x08
-        // VER_EQUAL=1, VER_GREATER=2, VER_GREATER_EQUAL=3, VER_LESS_EQUAL=5
-        let nt4_cond = k32_ver_set_condition_mask(
-            k32_ver_set_condition_mask(
-                k32_ver_set_condition_mask(0, 0x02, 1),
-                0x01,
-                1,
-            ),
-            0x08,
-            1,
-        );
-        assert_ne!(nt4_cond, 0, "VerSetConditionMask must encode condition bits");
-
-        // OSVERSIONINFOEXA: size=156, major=4, minor=0, build=0, platform=2 (NT 4.0)
-        let mut nt4_info = [0u8; 156];
-        nt4_info[0..4].copy_from_slice(&156u32.to_le_bytes());
-        nt4_info[4..8].copy_from_slice(&4u32.to_le_bytes());
-        nt4_info[8..12].copy_from_slice(&0u32.to_le_bytes());
-        nt4_info[16..20].copy_from_slice(&2u32.to_le_bytes());
-        assert_eq!(
-            k32_verify_version_info(
-                nt4_info.as_ptr().addr() as u64,
-                0x02 | 0x01 | 0x08,
-                nt4_cond,
-            ),
-            0,
-            "Windows 10.0 must NOT match Windows NT 4.0 equality check"
-        );
-
-        // Windows 7+ check: >= (6, 1) on Windows 10.0 must succeed hierarchically (10 > 6 even though 0 < 1).
-        let win7_cond = k32_ver_set_condition_mask(
-            k32_ver_set_condition_mask(0, 0x02, 3),
-            0x01,
-            3,
-        );
-        let mut win7_info = [0u8; 284];
-        win7_info[0..4].copy_from_slice(&284u32.to_le_bytes());
-        win7_info[4..8].copy_from_slice(&6u32.to_le_bytes());
-        win7_info[8..12].copy_from_slice(&1u32.to_le_bytes());
-        assert_eq!(
-            k32_verify_version_info(
-                win7_info.as_ptr().addr() as u64,
-                0x02 | 0x01,
-                win7_cond,
-            ),
-            1,
-            "Windows 10.0 must satisfy >= 6.1"
-        );
-
-        // Windows 11 build check: >= (10, 0, build 22000) must return 0 on build 19045.
-        let win11_cond = k32_ver_set_condition_mask(win7_cond, 0x04, 3);
-        let mut win11_info = [0u8; 284];
-        win11_info[0..4].copy_from_slice(&284u32.to_le_bytes());
-        win11_info[4..8].copy_from_slice(&10u32.to_le_bytes());
-        win11_info[8..12].copy_from_slice(&0u32.to_le_bytes());
-        win11_info[12..16].copy_from_slice(&22000u32.to_le_bytes());
-        assert_eq!(
-            k32_verify_version_info(
-                win11_info.as_ptr().addr() as u64,
-                0x02 | 0x01 | 0x04,
-                win11_cond,
-            ),
-            0,
-            "Windows 10.0.19045 must NOT satisfy build >= 22000"
-        );
-    }
-
-    #[test]
-    fn kernel32_set_env_value_overrides_and_returns_via_lookup_env_value() {
-        set_env_value(b"DXVK_STATE_CACHE_PATH", br"C:\dxvk_cache");
-        assert_eq!(
-            lookup_env_value(b"dxvk_state_cache_path").as_deref(),
-            Some(br"C:\dxvk_cache".as_slice())
-        );
-        set_env_value(b"DXVK_STATE_CACHE_PATH", br"C:\dxvk_cache_v2");
-        assert_eq!(
-            lookup_env_value(b"DXVK_STATE_CACHE_PATH").as_deref(),
-            Some(br"C:\dxvk_cache_v2".as_slice())
-        );
-    }
-
-    #[test]
-    fn review_fix_query_full_process_image_name_rejects_invalid_handle() {
+    fn k32_map_view_of_file_is_64k_aligned_and_unmap_rejects_untracked_addr() {
         let _serial = super::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
-        let mut state = super::tests::make_test_state_for_sibling();
-        let main_h = ModuleHandle(0x1_4000_0000);
-        state.module_loader.modules_mut().insert(windows_runtime::ModuleEntry {
-            handle: main_h,
-            canonical_name: windows_runtime::normalize_ascii_lower("self.exe"),
-            full_path_utf16: utf8_to_utf16le(r"D:\Self\self.exe"),
-            image_size: 0x1000,
-            ref_count: 1,
-            tls_slot_index: None,
-            origin: windows_runtime::ModuleOrigin::MappedImage,
-            state: windows_runtime::ModuleInitState::Attached,
-        });
-        state.set_main_module(main_h);
-        let lock = crate::runtime::sync_primitives::FutexLock::new(state);
+        let mut thread_ctx = match crate::runtime::thread::ThreadContext::allocate(
+            0x1_4000_0000,
+            0x7FFF_1000,
+            0x7FFF_0000,
+        ) {
+            Ok(c) => c,
+            Err(err) => panic!("ThreadContext failed: {err:?}"),
+        };
+        let self_ptr = core::ptr::from_mut(&mut thread_ctx);
+        thread_ctx.set_host_context_ptr(self_ptr);
+        assert_eq!(thread_ctx.install_gs(), Ok(()));
+        let state = super::tests::make_test_state_for_sibling();
+        let lock = crate::FutexLock::new(state);
         let _guard = super::ActiveRuntimeGuard::install(&lock);
 
-        let mut wbuf = [0u16; 128];
-        let mut cap = 128u32;
-        assert_eq!(
-            super::k32_query_full_process_image_name_w(0xDEAD_BEEF, 0, wbuf.as_mut_ptr(), &mut cap),
+        const FILE_MAP_ALL_ACCESS: u32 = 0x000F_001F;
+        const ERROR_INVALID_ADDRESS: u32 = 487;
+        let h_map = k32_create_file_mapping_w(
+            INVALID_HANDLE_VALUE,
             0,
-            "QueryFullProcessImageNameW must reject invalid process handle"
-        );
-        assert_eq!(
-            super::k32_k32_get_module_file_name_ex_w(0xDEAD_BEEF, 0, wbuf.as_mut_ptr(), 128),
+            0x04,
             0,
-            "K32GetModuleFileNameExW must reject invalid process handle"
+            262_144,
+            core::ptr::null(),
         );
-        let mut abuf = [0u8; 128];
-        assert_eq!(
-            super::k32_k32_get_module_file_name_ex_a(0xDEAD_BEEF, 0, abuf.as_mut_ptr(), 128),
-            0,
-            "K32GetModuleFileNameExA must reject invalid process handle"
-        );
-    }
+        assert_ne!(h_map, 0);
 
+        let mut views = [core::ptr::null_mut::<u8>(); 8];
+        for slot in &mut views {
+            let view = k32_map_view_of_file(h_map, FILE_MAP_ALL_ACCESS, 0, 0, 4096);
+            assert!(!view.is_null());
+            assert_eq!(
+                view.addr() & 0xFFFF,
+                0,
+                "MapViewOfFile must return 64KB-aligned base address, got 0x{:x}",
+                view.addr()
+            );
+            *slot = view;
+        }
+        for view in views {
+            assert_eq!(k32_unmap_view_of_file(view), 1);
+        }
+
+        let big = k32_map_view_of_file(h_map, FILE_MAP_ALL_ACCESS, 0, 0, 262_144);
+        assert!(!big.is_null());
+        assert_eq!(big.addr() & 0xFFFF, 0);
+        // SAFETY: `big` dipetakan sepanjang 262144 byte.
+        let interior = unsafe { big.add(65_536) };
+        // SAFETY: Pointer was validated non-null and writable for the accessed element.
+        unsafe { interior.cast::<u32>().write(0x1357_9BDF) };
+        assert_eq!(
+            k32_unmap_view_of_file(interior),
+            0,
+            "UnmapViewOfFile must reject untracked/interior pointers without punching a 4KB hole"
+        );
+        assert_eq!(super::get_current_last_error(), ERROR_INVALID_ADDRESS);
+        // SAFETY: `interior` wajib masih terpetakan setelah `UnmapViewOfFile` gagal.
+        unsafe {
+            assert_eq!(interior.cast::<u32>().read(), 0x1357_9BDF);
+        }
+        assert_eq!(k32_unmap_view_of_file(big), 1);
+        assert_eq!(super::win64_close_handle(h_map), 1);
+    }

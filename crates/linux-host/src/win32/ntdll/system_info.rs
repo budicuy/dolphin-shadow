@@ -196,6 +196,56 @@ fn handle_system_module_info(info_buf: *mut u8, info_len: u32, ret_len: *mut u32
     STATUS_SUCCESS
 }
 
+fn handle_system_module_info_ex(info_buf: *mut u8, info_len: u32, ret_len: *mut u32) -> u32 {
+    // RTL_PROCESS_MODULE_INFORMATION_EX on x64 = 312 bytes (u32 NextOffset + 296 BaseInfo + 8 DefaultBase + 4 Flags = wait:
+    // sizeof(RTL_PROCESS_MODULE_INFORMATION) = 296, sizeof(EX) = 296 + 4 (NextOffset) + 4 (pad) + 8 (DefaultBase)?
+    // Check exact layout:
+    //   0x000: ULONG NextOffset (4)
+    //   0x004: pad (4)
+    //   0x008: RTL_PROCESS_MODULE_INFORMATION BaseInfo (296 = 0x128)
+    //   0x130: ULONG DefaultBase (4)
+    //   0x134: ULONG pad (4)
+    // Wait: Wine winternl.h defines NextOffset (4), BaseInfo (296), DefaultBase (4) -> 304?
+    // With 8-byte align before BaseInfo (which contains HANDLE/PVOID at +0):
+    //   0x000: NextOffset (4)
+    //   0x004: pad (4)
+    //   0x008: BaseInfo (296) -> ends at 0x130
+    //   0x130: DefaultBase (4) -> wait: 0x134, rounded to 8 = 0x138 (312 bytes)
+    const BASE_SIZE: usize = 296;
+    const EX_SIZE: usize = 312;
+    const MODS: [&[u8]; 3] = [
+        br"\SystemRoot\system32\ntoskrnl.exe",
+        br"\SystemRoot\system32\hal.dll",
+        br"\SystemRoot\system32\drivers\mountmgr.sys",
+    ];
+    let needed = EX_SIZE * MODS.len() + 4;
+    // SAFETY: `ret_len` null atau valid writable 4 byte.
+    unsafe { write_ret_len(ret_len, u32::try_from(needed).unwrap_or(0)) };
+    if info_buf.is_null() || usize::try_from(info_len).unwrap_or(0) < needed {
+        return STATUS_INFO_LENGTH_MISMATCH;
+    }
+    // SAFETY: `info_buf` writable sepanjang `needed` byte.
+    unsafe {
+        core::ptr::write_bytes(info_buf, 0, needed);
+        for (idx, path) in MODS.iter().enumerate() {
+            let entry = info_buf.add(idx * EX_SIZE);
+            entry.cast::<u32>().write_unaligned(u32::try_from(EX_SIZE).unwrap_or(312));
+            let base = entry.add(8);
+            let img_base = 0xFFFF_F800_0000_0000u64 + u64::try_from(idx).unwrap_or(0) * 0x0020_0000;
+            base.add(16).cast::<u64>().write_unaligned(img_base);
+            base.add(24).cast::<u32>().write_unaligned(0x0020_0000);
+            base.add(32).cast::<u16>().write_unaligned(u16::try_from(idx).unwrap_or(0));
+            base.add(36).cast::<u16>().write_unaligned(1);
+            let name_off = path.iter().rposition(|&b| b == b'\\').map(|p| p + 1).unwrap_or(0);
+            base.add(38).cast::<u16>().write_unaligned(u16::try_from(name_off).unwrap_or(0));
+            let max_copy = path.len().min(255);
+            core::ptr::copy_nonoverlapping(path.as_ptr(), base.add(40), max_copy);
+            let _ = BASE_SIZE;
+        }
+    }
+    STATUS_SUCCESS
+}
+
 /// ntdll_nt_query_system_information_impl - Handler utama `NtQuerySystemInformation` multi-class.
 pub(crate) extern "win64" fn ntdll_nt_query_system_information_impl(
     info_class: u32,
@@ -292,9 +342,35 @@ pub(crate) extern "win64" fn ntdll_nt_query_system_information_impl(
                     // SAFETY: `info_buf` writable sepanjang `len_usize`.
                     unsafe { core::slice::from_raw_parts_mut(info_buf, len_usize) }
                 };
+                let mut name_buf = [0u8; 260];
+                let exe_name = if let Some(units) =
+                    state.module_loader.get_module_file_name_w(state.main_module)
+                {
+                    let mut n = 0usize;
+                    let mut start = 0usize;
+                    for (i, &u) in units.iter().enumerate() {
+                        if u == u16::from(b'\\') || u == u16::from(b'/') {
+                            start = i + 1;
+                        }
+                    }
+                    for &u in &units[start..] {
+                        if n >= name_buf.len() || u == 0 {
+                            break;
+                        }
+                        name_buf[n] = if u < 128 {
+                            u8::try_from(u).unwrap_or(b'?')
+                        } else {
+                            b'?'
+                        };
+                        n += 1;
+                    }
+                    core::str::from_utf8(&name_buf[..n]).unwrap_or("app.exe")
+                } else {
+                    "app.exe"
+                };
                 state
                     .process_manager
-                    .write_system_process_information(pid, "app.exe", slice_buf)
+                    .write_system_process_information(pid, exe_name, slice_buf)
             });
             match res {
                 Some(Ok(written)) => {
@@ -333,17 +409,19 @@ pub(crate) extern "win64" fn ntdll_nt_query_system_information_impl(
             if info_buf.is_null() || info_len < 3 {
                 STATUS_INFO_LENGTH_MISMATCH
             } else {
-                // SAFETY: `info_buf` writable minimal 3 byte (`DebuggerAllowed=0, Enabled=0, NotPresent=1`).
+                // SAFETY: `info_buf` writable minimal 3 byte (`DebuggerAllowed=0, DebuggerEnabled=0, DebuggerPresent=0`).
                 unsafe {
                     info_buf.write(0);
                     info_buf.add(1).write(0);
-                    info_buf.add(2).write(1);
+                    info_buf.add(2).write(0);
                 }
                 STATUS_SUCCESS
             }
         }
         // SystemFirmwareTableInformation (76)
         76 => handle_firmware_table_info(info_buf, info_len, ret_len),
+        // SystemModuleInformationEx (77)
+        77 => handle_system_module_info_ex(info_buf, info_len, ret_len),
         // SystemCodeIntegrityInformation (103)
         103 => {
             // SAFETY: `ret_len` null atau valid writable 4 byte.

@@ -118,6 +118,9 @@ pub(super) const IID_IUNKNOWN: [u8; 16] = [
 pub(super) const IID_IDWRITE_FACTORY: [u8; 16] = [
     0x5A, 0xEE, 0x59, 0xB8, 0x38, 0xD8, 0x5B, 0x4B, 0xA2, 0xE8, 0x1A, 0xDC, 0x7D, 0x93, 0xDB, 0x48,
 ];
+pub(super) const IID_IDWRITE_FACTORY3: [u8; 16] = [
+    0xC3, 0x41, 0x1B, 0x9A, 0xBB, 0xD3, 0x6A, 0x46, 0x87, 0xFC, 0xFE, 0x67, 0x55, 0x6A, 0x3B, 0x65,
+];
 pub(super) const IID_IDWRITE_FONT_COLLECTION: [u8; 16] = [
     0x02, 0xEE, 0x4C, 0xA8, 0xEA, 0x3E, 0xEE, 0x4E, 0xA8, 0x27, 0x87, 0xC1, 0xA0, 0x2A, 0x0F, 0xCC,
 ];
@@ -375,7 +378,7 @@ unsafe impl Sync for ComObj {}
 unsafe impl Send for ComObj {}
 
 struct DWriteVtbls {
-    factory: [usize; 24],
+    factory: [usize; 47],
     collection: [usize; 7],
     family: [usize; 9],
     font: [usize; 14],
@@ -597,7 +600,7 @@ extern "win64" fn dw_generic_qi(this: u64, iid: *const u8, ppv: *mut u64) -> u32
 }
 
 extern "win64" fn dw_factory_qi(this: u64, iid: *const u8, ppv: *mut u64) -> u32 {
-    qi_helper(this, iid, ppv, &[&IID_IDWRITE_FACTORY])
+    qi_helper(this, iid, ppv, &[&IID_IDWRITE_FACTORY, &IID_IDWRITE_FACTORY3])
 }
 
 extern "win64" fn dw_coll_qi(this: u64, iid: *const u8, ppv: *mut u64) -> u32 {
@@ -682,6 +685,10 @@ fn init_dwrite_state() -> (u64, u64) {
                 stub,
                 stub,
                 (dw_factory_create_glyph_run_analysis as *const ()).addr(),
+                // Slot 24..46 (`IDWriteFactory1`..`IDWriteFactory3`) default ke `E_NOTIMPL`.
+                stub, stub, stub, stub, stub, stub, stub, stub,
+                stub, stub, stub, stub, stub, stub, stub, stub,
+                stub, stub, stub, stub, stub, stub, stub,
             ],
             collection: [
                 (dw_coll_qi as *const ()).addr(),
@@ -904,7 +911,10 @@ pub fn dwrite_create_factory_impl(
     if !write_out_u64(factory_out, 0) {
         return E_POINTER;
     }
-    if matches_iid(iid, &IID_IUNKNOWN) || matches_iid(iid, &IID_IDWRITE_FACTORY) {
+    if matches_iid(iid, &IID_IUNKNOWN)
+        || matches_iid(iid, &IID_IDWRITE_FACTORY)
+        || matches_iid(iid, &IID_IDWRITE_FACTORY3)
+    {
         let (factory_addr, _coll_addr) = init_dwrite_state();
         write_out_u64(factory_out, factory_addr);
         S_OK

@@ -9,7 +9,12 @@ use windows_runtime::MAX_STATIC_TLS_SLOTS;
 use crate::HostError;
 use crate::platform::allocator::MmapAllocator;
 use super::context::ThreadContext;
-use super::teb_peb::{FLS_SLOT_COUNT, FlsCallbackFn, StaticTlsBlock, TLS_SLOT_COUNT};
+use core::num::NonZeroUsize;
+use super::teb_peb::{
+    FLS_SLOT_COUNT, FlsCallbackFn, StaticTlsBlock, TLS_EXPANSION_PAGE_SIZE,
+    TLS_SLOT_COUNT, TLS_TOTAL_SLOT_COUNT, TlsExpansionBlock,
+};
+use crate::platform::syscall::{MAP_ANONYMOUS, MAP_PRIVATE, PROT_READ, PROT_WRITE, sys_mmap};
 
 impl ThreadContext {
     /// tls_alloc - Mengalokasikan satu indeks TLS kosong dari 64 slot yang tersedia.
@@ -416,41 +421,76 @@ impl ThreadContext {
         }
     }
 
-    /// tls_get_ptr_slot_gen - Membaca slot TLS sambil mereset nilai basi bila generasi proses berubah.
+    fn ensure_tls_expansion(&mut self) -> Option<&mut TlsExpansionBlock> {
+        if self.tls_expansion_mapping.is_none() {
+            let exp_len = NonZeroUsize::new(TLS_EXPANSION_PAGE_SIZE)?;
+            let mapping = sys_mmap(
+                None,
+                exp_len,
+                PROT_READ | PROT_WRITE,
+                MAP_PRIVATE | MAP_ANONYMOUS,
+                None,
+                0,
+            )
+            .ok()?;
+            let addr = u64::try_from(mapping.as_ptr().addr()).unwrap_or(0);
+            self.teb_mut().tls_expansion_slots = addr;
+            self.tls_expansion_mapping = Some(mapping.cast::<TlsExpansionBlock>());
+        }
+        let mut ptr = self.tls_expansion_mapping?;
+        // SAFETY: `ptr` menunjuk mapping `mmap` unik 0x5000B terinisialisasi nol milik `&mut self`.
+        Some(unsafe { ptr.as_mut() })
+    }
+
+    /// tls_get_ptr_slot_gen - Membaca slot TLS (`0..1088`) sambil mereset nilai basi bila generasi proses berubah.
     ///
     /// # Parameters
-    /// - `index`: Indeks TLS (`0..64`).
+    /// - `index`: Indeks TLS (`0..1088`).
     /// - `process_gen`: Counter generasi proses-wide untuk slot `index`.
     ///
     /// # Returns
-    /// `Some(*mut u8)` bila `index < 64` (otomatis `null` jika slot baru dialokasikan ulang).
+    /// `Some(*mut u8)` bila `index < 1088` (otomatis `null` jika slot baru dialokasikan ulang).
     ///
     /// # Context
     /// Mencegah kebocoran pointer basi antar-thread setelah `TlsFree` diikuti `TlsAlloc`.
     pub fn tls_get_ptr_slot_gen(&mut self, index: u32, process_gen: u32) -> Option<*mut u8> {
         let idx = usize::try_from(index).ok()?;
-        if idx >= TLS_SLOT_COUNT {
+        if idx < TLS_SLOT_COUNT {
+            if self.tls_generations[idx] != process_gen {
+                self.tls_generations[idx] = process_gen;
+                self.tls_ptrs[idx] = core::ptr::null_mut();
+                if let Some(slot) = self.teb_mut().tls_slots.get_mut(idx) {
+                    *slot = 0;
+                }
+            }
+            return self.tls_ptrs.get(idx).copied();
+        }
+        if idx >= TLS_TOTAL_SLOT_COUNT {
             return None;
         }
-        if self.tls_generations[idx] != process_gen {
-            self.tls_generations[idx] = process_gen;
-            self.tls_ptrs[idx] = core::ptr::null_mut();
-            if let Some(slot) = self.teb_mut().tls_slots.get_mut(idx) {
-                *slot = 0;
-            }
+        let exp_idx = idx - TLS_SLOT_COUNT;
+        let Some(mut exp_ptr) = self.tls_expansion_mapping else {
+            return Some(core::ptr::null_mut());
+        };
+        // SAFETY: `exp_ptr` menunjuk `TlsExpansionBlock` milik unik `&mut self`.
+        let block = unsafe { exp_ptr.as_mut() };
+        if block.gens[exp_idx] != process_gen {
+            block.gens[exp_idx] = process_gen;
+            block.ptrs[exp_idx] = core::ptr::null_mut();
+            block.raw_slots[exp_idx] = 0;
         }
-        self.tls_ptrs.get(idx).copied()
+        Some(block.ptrs[exp_idx])
     }
 
-    /// tls_set_ptr_slot_gen - Menyimpan slot TLS dan menyinkronkan generasi proses-wide.
+    /// tls_set_ptr_slot_gen - Menyimpan slot TLS (`0..1088`) dan menyinkronkan generasi proses-wide.
     ///
     /// # Parameters
-    /// - `index`: Indeks TLS (`0..64`).
+    /// - `index`: Indeks TLS (`0..1088`).
     /// - `value`: Pointer `*mut u8` dengan strict provenance.
     /// - `process_gen`: Counter generasi proses-wide untuk slot `index`.
     ///
     /// # Returns
-    /// `true` jika `index < 64` dan slot berhasil diperbarui.
+    /// `true` jika `index < 1088` dan slot berhasil diperbarui.
     ///
     /// # Context
     /// Mencegah penulisan/pembacaan nilai basi setelah reuse slot oleh thread lain.
@@ -458,22 +498,31 @@ impl ThreadContext {
         let Ok(idx) = usize::try_from(index) else {
             return false;
         };
-        if idx >= TLS_SLOT_COUNT {
-            return false;
-        }
-        self.tls_generations[idx] = process_gen;
         let raw_addr = u64::try_from(value.addr()).unwrap_or(0);
-        if let Some(slot) = self.teb_mut().tls_slots.get_mut(idx) {
-            *slot = raw_addr;
-        } else {
+        if idx < TLS_SLOT_COUNT {
+            self.tls_generations[idx] = process_gen;
+            if let Some(slot) = self.teb_mut().tls_slots.get_mut(idx) {
+                *slot = raw_addr;
+            } else {
+                return false;
+            }
+            if let Some(ptr_slot) = self.tls_ptrs.get_mut(idx) {
+                *ptr_slot = value;
+                return true;
+            }
             return false;
         }
-        if let Some(ptr_slot) = self.tls_ptrs.get_mut(idx) {
-            *ptr_slot = value;
-            true
-        } else {
-            false
+        if idx >= TLS_TOTAL_SLOT_COUNT {
+            return false;
         }
+        let Some(block) = self.ensure_tls_expansion() else {
+            return false;
+        };
+        let exp_idx = idx - TLS_SLOT_COUNT;
+        block.gens[exp_idx] = process_gen;
+        block.raw_slots[exp_idx] = raw_addr;
+        block.ptrs[exp_idx] = value;
+        true
     }
 
     /// fls_get_value_gen - Membaca nilai FLS per-thread sambil memeriksa generasi proses-wide.

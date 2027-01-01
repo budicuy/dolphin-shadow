@@ -182,6 +182,12 @@ unsafe extern "C" fn suspend_signal_handler(_sig: i32, _info: *const u8, ucontex
     let Some(slot) = find_slot(my_tid) else {
         return;
     };
+    // Jangan pernah membekukan thread saat sedang memegang `ACTIVE_RUNTIME` lock agar
+    // thread pemanggil (mis. stack sampler Chromium) tidak mengalami lock-inversion deadlock.
+    // Biarkan `state = STATE_SUSPEND_REQUESTED` sehingga `suspend_thread_by_tid` mencoba ulang.
+    if crate::runtime::state::is_tid_holding_runtime_lock(my_tid) {
+        return;
+    }
     slot.in_handler.store(true, Ordering::Release);
     if slot
         .state
@@ -264,8 +270,9 @@ fn thread_tid_for_handle(handle: u64) -> Option<u32> {
     .flatten()
 }
 
-fn wait_until_suspended(slot: &SuspendSlot) -> bool {
-    for _ in 0..40 {
+fn wait_until_suspended(slot: &SuspendSlot, tid: u32, resend_sig: bool) -> bool {
+    let pid = sys_getpid();
+    for attempt in 0..40 {
         match slot.state.load(Ordering::Acquire) {
             STATE_SUSPENDED => return true,
             STATE_RUNNING => return false,
@@ -273,7 +280,14 @@ fn wait_until_suspended(slot: &SuspendSlot) -> bool {
                 let _ = sys_futex_wait(&slot.state, STATE_RESUMING, Some(5_000_000));
             }
             _ => {
-                let _ = sys_futex_wait(&slot.state, STATE_SUSPEND_REQUESTED, Some(5_000_000));
+                let _ = sys_futex_wait(&slot.state, STATE_SUSPEND_REQUESTED, Some(1_000_000));
+                if resend_sig
+                    && attempt > 0
+                    && slot.state.load(Ordering::Acquire) == STATE_SUSPEND_REQUESTED
+                    && !slot.in_handler.load(Ordering::Acquire)
+                {
+                    let _ = sys_tgkill(pid, tid, SIGUSR2);
+                }
             }
         }
     }
@@ -296,7 +310,7 @@ pub(crate) fn suspend_thread_by_tid(tid: u32) -> Option<u32> {
     let prev = slot.suspend_count.fetch_add(1, Ordering::AcqRel);
     if prev > 0 {
         // Tunggu hingga pemanggil pertama menyelesaikan handshake suspensi sebelum kembali.
-        return if wait_until_suspended(slot) {
+        return if wait_until_suspended(slot, tid, false) {
             Some(prev)
         } else {
             None
@@ -318,7 +332,7 @@ pub(crate) fn suspend_thread_by_tid(tid: u32) -> Option<u32> {
         }
         return None;
     }
-    if wait_until_suspended(slot) {
+    if wait_until_suspended(slot, tid, true) {
         return Some(0);
     }
     slot.state.store(STATE_RUNNING, Ordering::Release);
@@ -355,7 +369,12 @@ pub(crate) fn resume_thread_by_tid(tid: u32) -> u32 {
         }
     };
     if prev == 1 {
-        slot.state.store(STATE_RESUMING, Ordering::Release);
+        let prev_state = slot.state.swap(STATE_RESUMING, Ordering::AcqRel);
+        if prev_state == STATE_SUSPEND_REQUESTED && !slot.in_handler.load(Ordering::Acquire) {
+            slot.state.store(STATE_RUNNING, Ordering::Release);
+            let _ = sys_futex_wake(&slot.state, i32::MAX);
+            return prev;
+        }
         let _ = sys_futex_wake(&slot.state, i32::MAX);
         // Jangan pernah melepas `slot.tid` sebelum signal handler target benar-benar keluar.
         for _ in 0..40 {
@@ -403,6 +422,21 @@ pub(crate) fn read_suspended_context_by_tid(tid: u32, ctx_out: &mut X64Context) 
 
 /// k32_suspend_thread - Handler Win64 `kernel32.dll!SuspendThread`.
 pub(crate) extern "win64" fn k32_suspend_thread(handle: u64) -> u32 {
+    if handle != CURRENT_THREAD_PSEUDO_HANDLE && lookup_cached_tid(handle).is_none() {
+        let initial_prev = with_runtime(|state| {
+            let Some(HandleEntry::Thread(obj_id)) = state.handles.get(Handle(handle)) else {
+                return None;
+            };
+            let cb = state.thread_manager.get(obj_id)?;
+            // SAFETY: `cb` hidup di bawah `ThreadManager` selama lock runtime aktif.
+            unsafe { cb.as_ref().try_increment_initial_suspend() }
+        })
+        .flatten();
+        if let Some(prev) = initial_prev {
+            trace_named_call("kernel32.dll", "SuspendThread", u64::from(prev));
+            return prev;
+        }
+    }
     let Some(tid) = thread_tid_for_handle(handle) else {
         set_current_last_error(Win32Error::ERROR_INVALID_HANDLE.0);
         trace_named_call("kernel32.dll", "SuspendThread", 0xFFFF_FFFF);
@@ -415,6 +449,24 @@ pub(crate) extern "win64" fn k32_suspend_thread(handle: u64) -> u32 {
 
 /// k32_resume_thread - Handler Win64 `kernel32.dll!ResumeThread`.
 pub(crate) extern "win64" fn k32_resume_thread(handle: u64) -> u32 {
+    if let Some(tid) = lookup_cached_tid(handle) {
+        let ret = resume_thread_by_tid(tid);
+        trace_named_call("kernel32.dll", "ResumeThread", u64::from(ret));
+        return ret;
+    }
+    let initial_prev = with_runtime(|state| {
+        let Some(HandleEntry::Thread(obj_id)) = state.handles.get(Handle(handle)) else {
+            return None;
+        };
+        let cb = state.thread_manager.get(obj_id)?;
+        // SAFETY: `cb` hidup di bawah `ThreadManager` selama lock runtime aktif.
+        unsafe { cb.as_ref().try_resume_initial_suspend() }
+    })
+    .flatten();
+    if let Some(prev) = initial_prev {
+        trace_named_call("kernel32.dll", "ResumeThread", u64::from(prev));
+        return prev;
+    }
     if let Some(tid) = thread_tid_for_handle(handle) {
         let ret = resume_thread_by_tid(tid);
         trace_named_call("kernel32.dll", "ResumeThread", u64::from(ret));

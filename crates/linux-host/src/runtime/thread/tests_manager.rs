@@ -277,6 +277,7 @@ fn raw_clone_spawner_runs_with_per_thread_sigaltstack() {
         parameter: core::ptr::without_provenance_mut(1),
         callbacks_provider: no_callbacks,
         exit_hook: test_exit_hook,
+        create_suspended: false,
     };
     let (cb, _tid) = match RawCloneSpawner.spawn(req) {
         Ok(pair) => pair,

@@ -1,9 +1,12 @@
 // Copyright (c) budicuy by dolphin developer 2026
 //! DLL pendukung kecil & thin stubs terkelompok (`winmm`, `secur32`, `cfgmgr32`, `desktop_stubs`, `system_stubs`).
 
+pub mod aux_dlls;
 pub mod cfgmgr32;
 pub mod desktop_stubs;
 pub mod os_support;
+pub mod os_support_net;
+pub mod os_support_dbghelp;
 pub mod pdh;
 pub mod secur32;
 pub mod system_stubs;

@@ -199,27 +199,27 @@ pub(super) extern "win64" fn pdh_close_query(query: u64) -> u32 {
     status
 }
 
-/// resolve_pdh_symbol - Meresolusi 6 ekspor standar `pdh.dll`.
-///
-/// # Parameters
-/// - `lookup`: Nama simbol atau ordinal dari tabel impor PE32+.
-///
-/// # Returns
-/// `Some(VirtualAddress)` bila simbol cocok, atau `None` jika tidak dikenal.
-///
-/// # Context
-/// Dipanggil oleh loader saat memetakan `pdh.dll` pada slot `BUILTIN_PDH_HANDLE` (`0x40`).
+extern "win64" fn pdh_ret_zero() -> u32 {
+    ERROR_SUCCESS
+}
+
+/// resolve_pdh_symbol - Meresolusi ekspor standar `pdh.dll`.
 pub fn resolve_pdh_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> {
     let SymbolLookup::Name(name) = lookup else {
         return None;
     };
     let addr = match name {
         "PdhOpenQueryW" => (pdh_open_query_w as *const ()).addr(),
-        "PdhAddEnglishCounterW" => (pdh_add_english_counter_w as *const ()).addr(),
+        "PdhAddEnglishCounterW" | "PdhAddCounterW" => (pdh_add_english_counter_w as *const ()).addr(),
         "PdhCollectQueryData" => (pdh_collect_query_data as *const ()).addr(),
         "PdhGetFormattedCounterValue" => (pdh_get_formatted_counter_value as *const ()).addr(),
         "PdhEnumObjectItemsW" => (pdh_enum_object_items_w as *const ()).addr(),
         "PdhCloseQuery" => (pdh_close_query as *const ()).addr(),
+        "PdhCalculateCounterFromRawValue"
+        | "PdhGetFormattedCounterArrayW"
+        | "PdhGetRawCounterValue"
+        | "PdhRemoveCounter"
+        | "PdhValidatePathW" => (pdh_ret_zero as *const ()).addr(),
         _ => return None,
     };
     Some(VirtualAddress::new(u64::try_from(addr).ok()?))

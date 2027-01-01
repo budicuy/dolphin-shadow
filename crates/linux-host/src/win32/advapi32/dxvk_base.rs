@@ -538,8 +538,12 @@ pub fn resolve_advapi32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddres
     if let Some(addr) = crate::win32::advapi32::resolve_advapi32_ext_symbol(name) {
         return Some(addr);
     }
-    let id = SymbolRegistry::dxvk_prep().resolve("advapi32.dll", name)?;
-    handler_address(id)
+    if let Some(id) = SymbolRegistry::dxvk_prep().resolve("advapi32.dll", name)
+        && let Some(va) = handler_address(id)
+    {
+        return Some(va);
+    }
+    super::security_etw::resolve_advapi32_security_etw_symbol(name)
 }
 
 /// resolve_setupapi_symbol - Callback `BuiltinModuleRegistry` untuk `setupapi.dll`.
@@ -576,9 +580,12 @@ pub fn resolve_version_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress
     let SymbolLookup::Name(name) = lookup else {
         return None;
     };
+    if let Some(va) = crate::win32::misc::os_support::resolve_version_ext_symbol(name) {
+        return Some(va);
+    }
     if let Some(id) = SymbolRegistry::dxvk_prep().resolve("version.dll", name) {
         return handler_address(id);
     }
-    crate::win32::misc::os_support::resolve_version_ext_symbol(name)
+    None
 }
 

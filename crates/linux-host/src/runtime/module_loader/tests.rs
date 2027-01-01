@@ -84,6 +84,7 @@ fn module_loader_rejects_forwarder_cycle_without_infinite_recursion() {
         tls_template: Vec::new(),
         tls_zero_fill: 0,
         pdata_dir: None,
+        rsrc_dir: None,
         readable_spans: SmallVec::new(),
     });
     loader.modules.insert(ModuleEntry {
@@ -144,6 +145,7 @@ fn module_loader_lookup_runtime_function_rejects_non_readable_pdata() {
         tls_template: Vec::new(),
         tls_zero_fill: 0,
         pdata_dir: Some((RelativeVirtualAddress::new(0x400), 1)),
+        rsrc_dir: None,
         readable_spans: SmallVec::new(),
     });
     assert_eq!(
@@ -378,6 +380,7 @@ fn module_loader_lookup_runtime_function_uses_mapped_pdata_without_heap_copy() {
         tls_template: Vec::new(),
         tls_zero_fill: 0,
         pdata_dir: Some((RelativeVirtualAddress::new(0x400), 2)),
+        rsrc_dir: None,
         readable_spans,
     });
     let found = loader.lookup_runtime_function_ptr(VirtualAddress::new(handle.0 + 0x190));
