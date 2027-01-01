@@ -55,6 +55,12 @@ pub enum HandleEntry {
     RemoteProcess(ProcessId),
     /// Key registry Win32/NT yang tersimpan di `advapi32::registry_store` (terpadu dengan `NtClose`).
     RegistryKey(u64),
+    /// Event bernama lintas-proses berbasis `MAP_SHARED` + futex non-private.
+    SharedEvent(u64),
+    /// Mutex bernama lintas-proses berbasis `MAP_SHARED` + futex non-private.
+    SharedMutex(u64),
+    /// Semaphore bernama lintas-proses berbasis `MAP_SHARED` + futex non-private.
+    SharedSemaphore(u64),
 }
 
 #[derive(Clone, Copy, Debug)]

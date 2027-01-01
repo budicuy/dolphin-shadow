@@ -128,28 +128,35 @@ impl VirtualMemoryTracker {
         }
     }
 
-    fn sort_and_coalesce(&mut self) {
-        self.regions.sort_unstable_by_key(|region| region.base);
-        let mut write_idx = 0usize;
-        for read_idx in 0..self.regions.len() {
-            let current = self.regions[read_idx];
-            if write_idx > 0 {
-                let prev = &mut self.regions[write_idx - 1];
-                let prev_end = prev.base.saturating_add(prev.size);
-                if prev_end == current.base
-                    && prev.allocation_base == current.allocation_base
-                    && prev.allocation_protect == current.allocation_protect
-                    && prev.state == current.state
-                    && prev.protect == current.protect
-                {
-                    prev.size = prev.size.saturating_add(current.size);
-                    continue;
-                }
-            }
-            self.regions[write_idx] = current;
-            write_idx = write_idx.saturating_add(1);
+    /// Indeks region pertama dengan `base + size > addr` (asumsi `self.regions` selalu terurut).
+    fn first_ending_after(&self, addr: u64) -> usize {
+        self.regions
+            .partition_point(|r| r.base.saturating_add(r.size) <= addr)
+    }
+
+    fn coalesce_around(&mut self, lo: usize, hi: usize) {
+        if self.regions.len() <= 1 {
+            return;
         }
-        self.regions.truncate(write_idx);
+        let mut idx = lo.saturating_sub(1);
+        let mut end = hi.saturating_add(1).min(self.regions.len());
+        while idx + 1 < end {
+            let prev = self.regions[idx];
+            let curr = self.regions[idx + 1];
+            let prev_end = prev.base.saturating_add(prev.size);
+            if prev_end == curr.base
+                && prev.allocation_base == curr.allocation_base
+                && prev.allocation_protect == curr.allocation_protect
+                && prev.state == curr.state
+                && prev.protect == curr.protect
+            {
+                self.regions[idx].size = prev.size.saturating_add(curr.size);
+                self.regions.remove(idx + 1);
+                end -= 1;
+            } else {
+                idx += 1;
+            }
+        }
     }
 
     fn range_is_within_allocation(
@@ -162,12 +169,16 @@ impl VirtualMemoryTracker {
         let mut allocation_base: Option<u64> = None;
         let mut first_protect: Option<MemoryProtection> = None;
 
-        for region in &self.regions {
+        let begin_idx = self.first_ending_after(start);
+        for region in &self.regions[begin_idx..] {
+            if region.base > cursor {
+                break;
+            }
             let reg_end = region
                 .base
                 .checked_add(region.size)
                 .ok_or(VirtualMemoryError::InvalidRange)?;
-            if reg_end <= cursor || region.base > cursor {
+            if reg_end <= cursor {
                 continue;
             }
             if require_committed && region.state != MemoryState::Commit {
@@ -201,15 +212,19 @@ impl VirtualMemoryTracker {
         new_state: MemoryState,
         new_protect: MemoryProtection,
     ) {
-        let mut updated: SmallVec<[RegionEntry; 32]> = SmallVec::new();
-        for region in self.regions.iter().copied() {
+        let lo = self.first_ending_after(start);
+        let mut hi = lo;
+        while hi < self.regions.len() && self.regions[hi].base < end {
+            hi += 1;
+        }
+        if lo == hi {
+            return;
+        }
+        let mut repl: SmallVec<[RegionEntry; 8]> = SmallVec::new();
+        for &region in &self.regions[lo..hi] {
             let reg_end = region.base.saturating_add(region.size);
-            if reg_end <= start || region.base >= end {
-                updated.push(region);
-                continue;
-            }
             if region.base < start {
-                updated.push(RegionEntry {
+                repl.push(RegionEntry {
                     size: start.saturating_sub(region.base),
                     ..region
                 });
@@ -217,7 +232,7 @@ impl VirtualMemoryTracker {
             let mid_start = region.base.max(start);
             let mid_end = reg_end.min(end);
             if mid_end > mid_start {
-                updated.push(RegionEntry {
+                repl.push(RegionEntry {
                     base: mid_start,
                     size: mid_end.saturating_sub(mid_start),
                     state: new_state,
@@ -226,15 +241,45 @@ impl VirtualMemoryTracker {
                 });
             }
             if reg_end > end {
-                updated.push(RegionEntry {
+                repl.push(RegionEntry {
                     base: end,
                     size: reg_end.saturating_sub(end),
                     ..region
                 });
             }
         }
-        self.regions = updated;
-        self.sort_and_coalesce();
+        let old_len = hi - lo;
+        let repl_len = repl.len();
+        if repl_len <= old_len {
+            for (offset, entry) in repl.into_iter().enumerate() {
+                self.regions[lo + offset] = entry;
+            }
+            if repl_len < old_len {
+                self.regions.drain(lo + repl_len..hi);
+            }
+        } else {
+            let mut it = repl.into_iter();
+            for offset in 0..old_len {
+                if let Some(entry) = it.next() {
+                    self.regions[lo + offset] = entry;
+                }
+            }
+            let extra = repl_len - old_len;
+            let tail = self.regions.len();
+            self.regions.resize(tail + extra, RegionEntry {
+                base: 0,
+                size: 0,
+                state: MemoryState::Reserve,
+                protect: MemoryProtection::NoAccess,
+                allocation_base: 0,
+                allocation_protect: MemoryProtection::NoAccess,
+            });
+            self.regions.copy_within(hi..tail, hi + extra);
+            for (offset, entry) in it.enumerate() {
+                self.regions[hi + offset] = entry;
+            }
+        }
+        self.coalesce_around(lo, lo + repl_len);
     }
 
     /// reserve - Mendaftarkan alokasi baru dalam status `MemoryState::Reserve`.
@@ -264,22 +309,39 @@ impl VirtualMemoryTracker {
         let end = base
             .checked_add(size)
             .ok_or(VirtualMemoryError::InvalidRange)?;
-        for existing in &self.regions {
-            let ex_end = existing.base.saturating_add(existing.size);
-            if base < ex_end && existing.base < end {
+        let idx = self.regions.partition_point(|r| r.base < base);
+        if idx > 0 {
+            let prev = self.regions[idx - 1];
+            if prev.base.saturating_add(prev.size) > base {
                 return Err(VirtualMemoryError::Overlap);
             }
         }
-        self.regions.push(RegionEntry {
-            base,
-            allocation_base: base,
-            allocation_protect,
-            size,
-            state: MemoryState::Reserve,
-            protect: MemoryProtection::NoAccess,
-        });
-        self.sort_and_coalesce();
+        if idx < self.regions.len() && self.regions[idx].base < end {
+            return Err(VirtualMemoryError::Overlap);
+        }
+        self.regions.insert(
+            idx,
+            RegionEntry {
+                base,
+                allocation_base: base,
+                allocation_protect,
+                size,
+                state: MemoryState::Reserve,
+                protect: MemoryProtection::NoAccess,
+            },
+        );
+        self.coalesce_around(idx, idx + 1);
         Ok(())
+    }
+
+    /// preview_commit - Memvalidasi `commit` tanpa alokasi/mutasi sehingga bebas `clone()`.
+    pub fn preview_commit(&self, address: u64, size: u64) -> Result<(u64, u64), VirtualMemoryError> {
+        let (start, aligned_size) = align_range(address, size)?;
+        let end = start
+            .checked_add(aligned_size)
+            .ok_or(VirtualMemoryError::InvalidRange)?;
+        let _ = self.range_is_within_allocation(start, end, false)?;
+        Ok((start, aligned_size))
     }
 
     /// commit - Mengubah sub-rentang di dalam alokasi menjadi `MemoryState::Commit`.
@@ -312,6 +374,20 @@ impl VirtualMemoryTracker {
         Ok((start, aligned_size))
     }
 
+    /// preview_decommit - Memvalidasi `decommit` tanpa alokasi/mutasi sehingga bebas `clone()`.
+    pub fn preview_decommit(
+        &self,
+        address: u64,
+        size: u64,
+    ) -> Result<(u64, u64), VirtualMemoryError> {
+        let (start, aligned_size) = align_range(address, size)?;
+        let end = start
+            .checked_add(aligned_size)
+            .ok_or(VirtualMemoryError::InvalidRange)?;
+        let _ = self.range_is_within_allocation(start, end, false)?;
+        Ok((start, aligned_size))
+    }
+
     /// decommit - Mengembalikan sub-rentang ter-commit ke status `MemoryState::Reserve`.
     ///
     /// # Parameters
@@ -340,6 +416,26 @@ impl VirtualMemoryTracker {
         Ok((start, aligned_size))
     }
 
+    /// preview_release - Memvalidasi `release` dan menghitung ukuran total tanpa `clone()`.
+    pub fn preview_release(&self, allocation_base: u64) -> Result<u64, VirtualMemoryError> {
+        let mut total = 0u64;
+        let mut found = false;
+        let idx = self.regions.partition_point(|r| r.base < allocation_base);
+        for region in &self.regions[idx..] {
+            if region.allocation_base != allocation_base {
+                break;
+            }
+            found = true;
+            total = total
+                .checked_add(region.size)
+                .ok_or(VirtualMemoryError::InvalidRange)?;
+        }
+        if !found {
+            return Err(VirtualMemoryError::InvalidAddress);
+        }
+        Ok(total)
+    }
+
     /// release - Menghapus seluruh region milik alokasi `allocation_base`.
     ///
     /// # Parameters
@@ -354,22 +450,34 @@ impl VirtualMemoryTracker {
     /// # Context
     /// Menolak pelepasan di tengah-tengah alokasi sesuai kontrak Win32 `MEM_RELEASE`.
     pub fn release(&mut self, allocation_base: u64) -> Result<u64, VirtualMemoryError> {
+        let lo = self.regions.partition_point(|r| r.base < allocation_base);
+        let mut hi = lo;
         let mut total = 0u64;
-        let mut found = false;
-        for region in &self.regions {
-            if region.allocation_base == allocation_base {
-                found = true;
-                total = total
-                    .checked_add(region.size)
-                    .ok_or(VirtualMemoryError::InvalidRange)?;
-            }
+        while hi < self.regions.len() && self.regions[hi].allocation_base == allocation_base {
+            total = total
+                .checked_add(self.regions[hi].size)
+                .ok_or(VirtualMemoryError::InvalidRange)?;
+            hi += 1;
         }
-        if !found {
+        if hi == lo {
             return Err(VirtualMemoryError::InvalidAddress);
         }
-        self.regions
-            .retain(|region| region.allocation_base != allocation_base);
+        self.regions.drain(lo..hi);
         Ok(total)
+    }
+
+    /// preview_protect - Memvalidasi `protect` tanpa alokasi/mutasi sehingga bebas `clone()`.
+    pub fn preview_protect(
+        &self,
+        address: u64,
+        size: u64,
+    ) -> Result<(u64, u64, MemoryProtection), VirtualMemoryError> {
+        let (start, aligned_size) = align_range(address, size)?;
+        let end = start
+            .checked_add(aligned_size)
+            .ok_or(VirtualMemoryError::InvalidRange)?;
+        let (_, old_protect) = self.range_is_within_allocation(start, end, true)?;
+        Ok((start, aligned_size, old_protect))
     }
 
     /// protect - Mengubah proteksi halaman pada sub-rentang ter-commit dan mengembalikan proteksi lama.
@@ -414,8 +522,8 @@ impl VirtualMemoryTracker {
     /// Mengembalikan `MEM_FREE` jika alamat tidak berada pada alokasi aktif mana pun.
     pub fn query(&self, address: u64) -> MemoryBasicInformation {
         let page_addr = align_down(address);
-        let mut next_region_base = WIN64_MAX_USER_ADDRESS;
-        for region in &self.regions {
+        let idx = self.first_ending_after(page_addr);
+        if let Some(region) = self.regions.get(idx) {
             let reg_end = region.base.saturating_add(region.size);
             if page_addr >= region.base && page_addr < reg_end {
                 return MemoryBasicInformation {
@@ -431,11 +539,21 @@ impl VirtualMemoryTracker {
                     padding1: 0,
                 };
             }
-            if region.base > page_addr && region.base < next_region_base {
-                next_region_base = region.base;
-            }
+            let free_size = region.base.saturating_sub(page_addr);
+            return MemoryBasicInformation {
+                base_address: page_addr,
+                allocation_base: 0,
+                allocation_protect: 0,
+                partition_id: 0,
+                padding0: 0,
+                region_size: free_size,
+                state: MemoryState::Free.to_win32_flags(),
+                protect: MemoryProtection::NoAccess.to_win32_flags(),
+                memory_type: 0,
+                padding1: 0,
+            };
         }
-        let free_size = next_region_base.saturating_sub(page_addr);
+        let free_size = WIN64_MAX_USER_ADDRESS.saturating_sub(page_addr);
         MemoryBasicInformation {
             base_address: page_addr,
             allocation_base: 0,

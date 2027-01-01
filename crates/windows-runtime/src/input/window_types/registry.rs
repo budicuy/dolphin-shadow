@@ -80,6 +80,13 @@ impl WindowRegistry {
         }
     }
 
+    /// set_next_hwnd - Mengatur basis alokasi `HWND` awal agar unik per proses dalam sesi IPC.
+    pub fn set_next_hwnd(&mut self, base: u64) {
+        if base != 0 {
+            self.next_hwnd = base;
+        }
+    }
+
     fn eq_utf16_ascii_ci(a: &[u16], b: &[u16]) -> bool {
         if a.len() != b.len() {
             return false;

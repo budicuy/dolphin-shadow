@@ -24,6 +24,10 @@ pub fn canonicalize_library_name(lowercase_library: &str) -> &str {
         "advapi32.dll"
     } else if lowercase_library.starts_with("api-ms-win-downlevel-shell32-") {
         "shell32.dll"
+    } else if lowercase_library.starts_with("api-ms-win-shcore-") {
+        "shcore.dll"
+    } else if lowercase_library.starts_with("api-ms-win-power-") {
+        "powrprof.dll"
     } else if lowercase_library == "combase.dll" {
         "ole32.dll"
     } else if lowercase_library.starts_with("ext-ms-win-ntuser-") {

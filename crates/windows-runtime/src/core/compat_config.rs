@@ -75,6 +75,46 @@ pub struct CompatOptions {
     pub driver_mode: DriverMode,
     /// Flag eksperimen opt-in (default `false`): menstempel penanda DOS stub kompatibilitas pada DLL sintetis.
     pub compat_builtin_dos_stub: bool,
+    /// Mengemulasikan token proses terelevasi (`TokenElevation=1`, `IsUserAnAdmin=1`) bagi game/installer yang memerlukan UAC.
+    pub elevated_token: bool,
+    /// Daftar basename executable (case-insensitive) yang ditolak spawn oleh `CreateProcess*`.
+    pub disabled_exes: SmallVec<[SmallVec<[u8; 64]>; 4]>,
+    /// Daftar basename DLL yang diprioritaskan dari `C:\windows\system32\` di atas path lokal/game.
+    pub system32_override_dlls: SmallVec<[SmallVec<[u8; 64]>; 4]>,
+    /// Daftar akhiran path virtual read-only 0-byte pada batas separator `\`/`/`.
+    pub virtual_files: SmallVec<[SmallVec<[u8; 128]>; 4]>,
+}
+
+/// path_matches_virtual_suffix - Mengecek kecocokan akhiran path virtual pada batas separator `\` atau `/`.
+///
+/// # Parameters
+/// - `candidate`: Path Windows/Unix lengkap yang sedang diperiksa.
+/// - `suffix`: Pola akhiran path relatif (tanpa drive letter).
+///
+/// # Returns
+/// `true` bila `candidate` berakhiran `suffix` secara case-insensitive ASCII tepat pada batas separator
+/// atau awal string (mencegah false match substring seperti `XThirdParty/...`).
+///
+/// # Context
+/// Fungsi `no_std` murni tanpa alokasi heap.
+pub fn path_matches_virtual_suffix(candidate: &str, suffix: &str) -> bool {
+    let cand = candidate.as_bytes();
+    let suf = suffix.trim_matches(|c| c == '\\' || c == '/').as_bytes();
+    if suf.is_empty() || cand.len() < suf.len() {
+        return false;
+    }
+    let start = cand.len() - suf.len();
+    if start > 0 {
+        let prev = cand[start - 1];
+        if prev != b'\\' && prev != b'/' && prev != b':' {
+            return false;
+        }
+    }
+    cand[start..].iter().zip(suf.iter()).all(|(&a, &b)| {
+        let na = if a == b'/' { b'\\' } else { a.to_ascii_lowercase() };
+        let nb = if b == b'/' { b'\\' } else { b.to_ascii_lowercase() };
+        na == nb
+    })
 }
 
 impl CompatOptions {

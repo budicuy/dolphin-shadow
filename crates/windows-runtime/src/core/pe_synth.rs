@@ -410,6 +410,8 @@ pub fn synthesize_pe64_export_image(
                 bytes[file_off] = 0xFF;
                 bytes[file_off + 1] = 0x25;
                 bytes[file_off + 2..file_off + 6].copy_from_slice(&disp.to_le_bytes());
+                bytes[file_off + 6] = 0xC3;
+                bytes[file_off + 7] = 0xCC;
             }
         }
     }
