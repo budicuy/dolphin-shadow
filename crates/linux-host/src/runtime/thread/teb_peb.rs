@@ -127,6 +127,23 @@ pub(super) fn read_gs_base_fast() -> u64 {
     }
 }
 
+/// read_fs_gs_bases_cached - Membaca `(fs_base, gs_base)` secara signal-safe tanpa `#UD` pada CPU tanpa `FSGSBASE`.
+#[inline]
+pub(crate) fn read_fs_gs_bases_cached() -> (u64, u64) {
+    if FSGSBASE_STATE.load(Ordering::Relaxed) == 2 {
+        let fs_base: u64;
+        let gs_base: u64;
+        // SAFETY: `FSGSBASE_STATE == 2` hanya diset setelah `AT_HWCAP2 & HWCAP2_FSGSBASE` terkonfirmasi.
+        unsafe {
+            asm!("rdfsbase {}", out(reg) fs_base, options(nomem, nostack, preserves_flags));
+            asm!("rdgsbase {}", out(reg) gs_base, options(nomem, nostack, preserves_flags));
+        }
+        (fs_base, gs_base)
+    } else {
+        (0, sys_arch_prctl_get_gs().unwrap_or(0))
+    }
+}
+
 pub(super) const TEB_PAGE_SIZE: usize = 0x2000;
 pub(super) const PEB_PAGE_SIZE: usize = 0x1000;
 pub(super) const TLS_SLOT_COUNT: usize = 64;

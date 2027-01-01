@@ -108,6 +108,10 @@ pub(super) extern "win64" fn ole_iid_from_string(
         }
         *slot = c;
     }
+    // SAFETY: 38 UTF-16 code units sudah terverifikasi non-NUL; wajib cek NUL terminator di indeks 38.
+    if unsafe { lpsz.add(38).read_unaligned() } != 0 {
+        return CO_E_IIDSTRING;
+    }
     if w[0] != u16::from(b'{')
         || w[9] != u16::from(b'-')
         || w[14] != u16::from(b'-')
@@ -168,22 +172,7 @@ pub(super) extern "win64" fn ole_co_task_mem_alloc(bytes: u64) -> *mut u8 {
     co_alloc(usize::try_from(bytes).unwrap_or(0))
 }
 pub(super) unsafe extern "win64" fn ole_co_task_mem_realloc(pv: *mut u8, cb: u64) -> *mut u8 {
-    if pv.is_null() {
-        return co_alloc(usize::try_from(cb).unwrap_or(0));
-    }
-    if cb == 0 {
-        co_free(pv);
-        return core::ptr::null_mut();
-    }
-    // SAFETY: Pemanggil `CoTaskMemRealloc` menjamin `pv` berasal dari alokator heap proses aktif.
-    unsafe {
-        linux_host::win64_heap_realloc(
-            windows_runtime::core::nt_types::Handle::PROCESS_HEAP_HANDLE.0,
-            0,
-            pv,
-            cb,
-        )
-    }
+    super::wasapi::co_realloc(pv, usize::try_from(cb).unwrap_or(0))
 }
 pub(super) extern "win64" fn ole_co_task_mem_free(ptr: *mut u8) {
     co_free(ptr);

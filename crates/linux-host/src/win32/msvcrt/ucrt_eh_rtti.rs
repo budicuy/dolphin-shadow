@@ -80,7 +80,8 @@ static SE_TRANSLATOR: AtomicUsize = AtomicUsize::new(0);
 static WINRT_OOM_CB: AtomicUsize = AtomicUsize::new(0);
 static CURRENT_EXCEPTION: AtomicPtr<u8> = AtomicPtr::new(core::ptr::null_mut());
 static CURRENT_EXCEPTION_CTX: AtomicPtr<u8> = AtomicPtr::new(core::ptr::null_mut());
-static FRAME_INFO_HEAD: AtomicPtr<FrameInfo> = AtomicPtr::new(core::ptr::null_mut());
+extern crate alloc;
+static ACTIVE_FRAME_INFOS: crate::runtime::sync_primitives::FutexLock<alloc::vec::Vec<(u32, usize, usize)>> = crate::runtime::sync_primitives::FutexLock::new(alloc::vec::Vec::new());
 
 /// FNV-1a 64-bit hash sesuai implementasi MSVC/Wine `__std_type_info_hash`.
 extern "win64" fn crt_std_type_info_hash(data: *const u8) -> usize {
@@ -149,12 +150,16 @@ extern "win64" fn crt_create_frame_info(fi: *mut FrameInfo, obj: *mut u8) -> *mu
     if fi.is_null() {
         return core::ptr::null_mut();
     }
-    let prev = FRAME_INFO_HEAD.swap(fi, Ordering::AcqRel);
-    // SAFETY: `fi` adalah buffer `FrameInfo` milik pemanggil.
+    let tid = crate::platform::syscall::sys_gettid();
+    let fi_addr = fi.addr();
+    let obj_addr = obj.addr();
+    // SAFETY: `fi` adalah buffer `FrameInfo` milik pemanggil yang valid untuk ditulis.
     unsafe {
         (*fi).obj = obj;
-        (*fi).next = prev;
+        (*fi).next = core::ptr::null_mut();
     }
+    let mut list = ACTIVE_FRAME_INFOS.lock();
+    list.push((tid, fi_addr, obj_addr));
     fi
 }
 
@@ -162,25 +167,23 @@ extern "win64" fn crt_find_and_unlink_frame(fi: *mut FrameInfo) {
     if fi.is_null() {
         return;
     }
-    // SAFETY: Melepas `fi` bila berada di puncak rantai `FRAME_INFO_HEAD`.
-    let next = unsafe { (*fi).next };
-    let _ = FRAME_INFO_HEAD.compare_exchange(fi, next, Ordering::AcqRel, Ordering::Acquire);
+    let tid = crate::platform::syscall::sys_gettid();
+    let fi_addr = fi.addr();
+    let mut list = ACTIVE_FRAME_INFOS.lock();
+    if let Some(pos) = list.iter().rposition(|&(t, f, _)| t == tid && f == fi_addr) {
+        list.swap_remove(pos);
+    }
 }
 
 extern "win64" fn crt_is_exception_object_to_be_destroyed(obj: *const u8) -> i32 {
-    let mut cur = FRAME_INFO_HEAD.load(Ordering::Acquire);
-    let mut steps = 0usize;
-    while !cur.is_null() && steps < 64 {
-        // SAFETY: Node yang ditautkan oleh `crt_create_frame_info`.
-        unsafe {
-            if (*cur).obj.cast_const() == obj {
-                return 0;
-            }
-            cur = (*cur).next;
-        }
-        steps += 1;
+    let tid = crate::platform::syscall::sys_gettid();
+    let obj_addr = obj.addr();
+    let list = ACTIVE_FRAME_INFOS.lock();
+    if list.iter().any(|&(t, _, o)| t == tid && o == obj_addr) {
+        0
+    } else {
+        1
     }
-    1
 }
 
 extern "win64" fn crt_current_exception() -> *mut *mut u8 {
@@ -411,4 +414,33 @@ pub(crate) fn resolve_ucrt_eh_rtti_symbol(name: &str) -> Option<VirtualAddress> 
         _ => return None,
     };
     Some(VirtualAddress::new(u64::try_from(addr).ok()?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ucrt_frame_info_unlinks_out_of_order_without_dangling_entry() {
+        let mut fi_a = FrameInfo { obj: core::ptr::null_mut(), next: core::ptr::null_mut() };
+        let mut fi_b = FrameInfo { obj: core::ptr::null_mut(), next: core::ptr::null_mut() };
+        let mut obj_a = 1u8;
+        let mut obj_b = 2u8;
+        let pa = core::ptr::from_mut(&mut obj_a);
+        let pb = core::ptr::from_mut(&mut obj_b);
+        crt_create_frame_info(&mut fi_a, pa);
+        crt_create_frame_info(&mut fi_b, pb);
+        assert_eq!(crt_is_exception_object_to_be_destroyed(pa), 0);
+        assert_eq!(crt_is_exception_object_to_be_destroyed(pb), 0);
+        // Unlink non-head frame first (simulates out-of-order / concurrent unwind).
+        crt_find_and_unlink_frame(&mut fi_a);
+        assert_eq!(
+            crt_is_exception_object_to_be_destroyed(pa),
+            1,
+            "unlinked non-head frame must no longer appear active"
+        );
+        assert_eq!(crt_is_exception_object_to_be_destroyed(pb), 0);
+        crt_find_and_unlink_frame(&mut fi_b);
+        assert_eq!(crt_is_exception_object_to_be_destroyed(pb), 1);
+    }
 }

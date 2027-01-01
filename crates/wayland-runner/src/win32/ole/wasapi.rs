@@ -200,6 +200,47 @@ pub(super) fn co_alloc(size: usize) -> *mut u8 {
     raw
 }
 
+pub(super) fn co_realloc(ptr: *mut u8, size: usize) -> *mut u8 {
+    if ptr.is_null() {
+        return co_alloc(size);
+    }
+    if size == 0 {
+        co_free(ptr);
+        return core::ptr::null_mut();
+    }
+    if let Ok(mut map) = FALLBACK_ALLOCS.lock()
+        && let Some(old_sz) = map.get(&ptr.addr()).copied()
+    {
+        let Ok(old_layout) = Layout::from_size_align(old_sz, 16) else {
+            return core::ptr::null_mut();
+        };
+        let Ok(new_layout) = Layout::from_size_align(size, 16) else {
+            return core::ptr::null_mut();
+        };
+        // SAFETY: `ptr` dialokasikan via `std::alloc::alloc_zeroed(old_layout)` di `co_alloc`.
+        let new_raw = unsafe { std::alloc::alloc_zeroed(new_layout) };
+        if new_raw.is_null() {
+            return core::ptr::null_mut();
+        }
+        // SAFETY: `ptr` valid sepanjang `old_sz` dan `new_raw` valid sepanjang `size`.
+        unsafe { core::ptr::copy_nonoverlapping(ptr, new_raw, old_sz.min(size)) };
+        map.remove(&ptr.addr());
+        map.insert(new_raw.addr(), size);
+        // SAFETY: `ptr` sudah dihapus dari `FALLBACK_ALLOCS` dan valid dibebaskan dengan `old_layout`.
+        unsafe { std::alloc::dealloc(ptr, old_layout) };
+        return new_raw;
+    }
+    // SAFETY: `ptr` bukan milik `FALLBACK_ALLOCS`, sehingga berasal dari `win64_heap_alloc`.
+    unsafe {
+        linux_host::win64_heap_realloc(
+            Handle::PROCESS_HEAP_HANDLE.0,
+            0,
+            ptr,
+            u64::try_from(size).unwrap_or(1),
+        )
+    }
+}
+
 pub(super) fn co_free(ptr: *mut u8) {
     if ptr.is_null() {
         return;

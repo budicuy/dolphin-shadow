@@ -357,20 +357,6 @@ unsafe extern "C" fn run_bootstrap_trampoline(arg: *mut c_void) -> u32 {
 }
 
 unsafe extern "C" fn posix_thread_entry(arg: *mut c_void) -> *mut c_void {
-    let fs_base: u64;
-    // SAFETY: `rdfsbase` reads the active thread's FS base register at pthread entry.
-    unsafe {
-        core::arch::asm!("rdfsbase {}", out(reg) fs_base, options(nomem, nostack, preserves_flags));
-    }
-    // SAFETY: `fs_base - 0xe8` is the glibc/runner thread-local context slot initialized before thread entry.
-    let tc = unsafe {
-        core::ptr::with_exposed_provenance::<u64>(usize::try_from(fs_base - 0xe8).unwrap_or(0))
-            .read_unaligned()
-    };
-    if tc == 0 {
-        let tid = linux_host::platform::syscall::sys_gettid();
-        eprintln!("[PTHREAD-TC0] tid={tid} fs=0x{fs_base:x} fs[-0xe8]=0 at entry!");
-    }
     let mut jmp_buf = SigJmpBuf::zeroed();
     let jmp_ptr = core::ptr::from_mut(&mut jmp_buf);
     ACTIVE_EXIT_JMP.with(|slot| slot.set(jmp_ptr));

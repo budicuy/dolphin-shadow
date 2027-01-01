@@ -700,13 +700,7 @@ extern "C" fn crash_signal_handler(sig: i32, siginfo: *const u8, ucontext: *mut 
     let tid = crate::platform::syscall::sys_gettid();
     let mut pos = format_crash_header(pid, sig_name, rip, si_addr, &mut buf);
     if si_code != 0 {
-        let fs_base: u64;
-        let gs_base: u64;
-        // SAFETY: `rdfsbase`/`rdgsbase` read active thread FS/GS base registers when FSGSBASE is enabled.
-        unsafe {
-            core::arch::asm!("rdfsbase {}", out(reg) fs_base, options(nomem, nostack, preserves_flags));
-            core::arch::asm!("rdgsbase {}", out(reg) gs_base, options(nomem, nostack, preserves_flags));
-        }
+        let (fs_base, gs_base) = crate::runtime::thread::read_fs_gs_bases_cached();
         push_bytes(&mut buf, &mut pos, b"  tid=");
         push_dec_u32(&mut buf, &mut pos, tid);
         push_bytes(&mut buf, &mut pos, b" si_code=");

@@ -357,7 +357,7 @@ extern "win64" fn k32_get_preferred_ui_languages(
     let needed = u32::try_from(val.len() + 2).unwrap_or(7);
     // SAFETY: Input pointer was null-checked and must be readable per Win32/CRT ABI contract.
     let cap = unsafe { pcch_languages_buffer.read_unaligned() };
-    // SAFETY: Caller guarantees pointer validity, alignment, and lifetime per Win32 ABI contract.
+    // SAFETY: `pul_num_languages` dan `pcch_languages_buffer` sudah diverifikasi non-null di atas.
     unsafe {
         pul_num_languages.write_unaligned(1);
         pcch_languages_buffer.write_unaligned(needed);
@@ -373,7 +373,7 @@ extern "win64" fn k32_get_preferred_ui_languages(
         // SAFETY: Output pointer was null-checked and must be writable per Win32/CRT ABI contract.
         unsafe { pwsz_languages_buffer.add(i).write_unaligned(u16::from(b)) };
     }
-    // SAFETY: Caller guarantees pointer validity, alignment, and lifetime per Win32 ABI contract.
+    // SAFETY: `pwsz_languages_buffer` non-null dan `cap >= val.len() + 2` sudah dicek di atas.
     unsafe {
         pwsz_languages_buffer.add(val.len()).write_unaligned(0);
         pwsz_languages_buffer.add(val.len() + 1).write_unaligned(0);

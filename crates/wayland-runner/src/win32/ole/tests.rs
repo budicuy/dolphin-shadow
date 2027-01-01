@@ -607,3 +607,43 @@ use portable_executable::SymbolLookup;
         });
         if handle.join().is_err() { panic!("thread panicked"); }
     }
+
+    #[test]
+    fn ole_iid_from_string_rejects_trailing_garbage_after_brace() {
+        let mut guid = GuidLayout { data1: 0, data2: 0, data3: 0, data4: [0; 8] };
+        let bad: Vec<u16> = "{00000000-0000-0000-0000-000000000000}garbage\0"
+            .encode_utf16()
+            .collect();
+        let hr = super::oleaut32::ole_iid_from_string(bad.as_ptr(), &mut guid);
+        assert_ne!(hr, 0, "IIDFromString must reject trailing characters after closing brace");
+
+        let good: Vec<u16> = "{00000001-0002-0003-0405-060708090a0b}\0"
+            .encode_utf16()
+            .collect();
+        let hr_ok = super::oleaut32::ole_iid_from_string(good.as_ptr(), &mut guid);
+        assert_eq!(hr_ok, 0);
+        assert_eq!(guid.data1, 1);
+    }
+
+    #[test]
+    fn ole_co_task_mem_realloc_handles_fallback_alloc_safely() {
+        use std::alloc::{Layout, alloc_zeroed};
+        let Ok(layout) = Layout::from_size_align(32, 16) else {
+            panic!("layout failed");
+        };
+        // SAFETY: `layout` is valid and non-zero.
+        let raw = unsafe { alloc_zeroed(layout) };
+        assert!(!raw.is_null());
+        // SAFETY: `raw` is 32 bytes writable.
+        unsafe { core::ptr::write_bytes(raw, 0x5A, 32) };
+        if let Ok(mut map) = super::wasapi::FALLBACK_ALLOCS.lock() {
+            map.insert(raw.addr(), 32);
+        }
+        // SAFETY: `raw` is tracked in `FALLBACK_ALLOCS` as a valid 32-byte allocation.
+        let grown = unsafe { super::oleaut32::ole_co_task_mem_realloc(raw, 128) };
+        assert!(!grown.is_null());
+        // SAFETY: `grown` contains the preserved 32 bytes from `raw`.
+        let preserved = unsafe { core::slice::from_raw_parts(grown, 32) };
+        assert!(preserved.iter().all(|&b| b == 0x5A));
+        super::wasapi::co_free(grown);
+    }

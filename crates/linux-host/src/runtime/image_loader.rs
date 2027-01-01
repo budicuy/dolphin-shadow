@@ -818,7 +818,7 @@ pub fn load_and_run_executable_with_options(
                 {
                     let ufn: extern "win64" fn(
                         *mut crate::win32::ntoskrnl::types::DriverObject,
-                    // SAFETY: Caller guarantees pointer validity, alignment, and lifetime per Win32 ABI contract.
+                    // SAFETY: `drv_obj.driver_unload` diset oleh `DriverEntry` guest sesuai ABI WDM `DRIVER_UNLOAD`.
                     ) = unsafe {
                         core::mem::transmute(core::ptr::with_exposed_provenance::<()>(uaddr))
                     };

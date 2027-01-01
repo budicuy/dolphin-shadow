@@ -81,7 +81,7 @@ pub fn co_initialize_ex(coinit: u32) -> u32 {
         ole_inits: 0,
         _rest: [0u8; 0x160 - 0x28],
     });
-    let raw = u64::try_from(Box::into_raw(tls).addr()).unwrap_or(0);
+    let raw = u64::try_from(Box::into_raw(tls).expose_provenance()).unwrap_or(0);
     // SAFETY: `ctx_ptr` valid dan eksklusif milik thread ini.
     unsafe { (*ctx_ptr).set_reserved_for_ole(raw) };
     S_OK

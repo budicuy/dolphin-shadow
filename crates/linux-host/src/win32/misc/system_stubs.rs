@@ -319,7 +319,7 @@ extern "win64" fn rpcrt4_uuid_to_string_a(uuid: *const [u8; 16], out_str: *mut *
     if ptr.is_null() {
         return 14;
     }
-    // SAFETY: Caller guarantees pointer validity, alignment, and lifetime per Win32 ABI contract.
+    // SAFETY: `ptr` baru dialokasikan 40 byte dan `out_str` sudah diverifikasi non-null.
     unsafe {
         core::ptr::copy_nonoverlapping(text.as_ptr(), ptr, 37);
         out_str.write_unaligned(ptr);

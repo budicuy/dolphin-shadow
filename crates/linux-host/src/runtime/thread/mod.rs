@@ -21,6 +21,7 @@ pub use bootstrap::{
     run_child_bootstrap_and_return, spawn_guest_thread,
 };
 pub use context::ThreadContext;
+pub(crate) use teb_peb::read_fs_gs_bases_cached;
 pub use ldr_list::{LdrDataTableEntry64, LdrListManager};
 pub use manager::{
     GuestThreadStart, RAW_CLONE_SPAWNER, RawCloneSpawner, STILL_ACTIVE, SpawnedThreadHandle,

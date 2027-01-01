@@ -37,7 +37,9 @@ const _: () = assert!(
 );
 
 pub(super) fn emit_scm_log(line: &StackWriter) {
-    let _ = sys_write(FileDescriptor::STANDARD_ERROR, line.as_bytes());
+    if crate::win32::kernel32::is_loader_trace_enabled() {
+        let _ = sys_write(FileDescriptor::STANDARD_ERROR, line.as_bytes());
+    }
 }
 
 pub(super) fn read_opt_wide(ptr: *const u16) -> Option<SmallVec<[u8; 256]>> {

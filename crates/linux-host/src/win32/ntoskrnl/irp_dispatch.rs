@@ -192,28 +192,8 @@ pub fn dispatch_driver_irp_for_device(
             usize::try_from(dispatch_addr).unwrap_or(0),
         ))
     };
-    static SEEN_FIRST_IOCTL: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-    let is_first_ioctl = major_fn == IRP_MJ_DEVICE_CONTROL
-        && !SEEN_FIRST_IOCTL.swap(true, Ordering::AcqRel);
-    if is_first_ioctl {
-        let mut dump = StackWriter::new();
-        let _ = write!(dump, "[DRV-IN588] len={in_len}:");
-        for i in 0..(in_len / 4).min(147) {
-            if i % 8 == 0 {
-                let _ = write!(dump, "\n  +{:03x}:", i * 4);
-            }
-            let off = i * 4;
-            let v = u32::from_le_bytes([in_data[off], in_data[off + 1], in_data[off + 2], in_data[off + 3]]);
-            let _ = write!(dump, " {v:08x}");
-            if dump.as_bytes().len() > 1400 {
-                let _ = sys_write(FileDescriptor::STANDARD_ERROR, dump.as_bytes());
-                dump = StackWriter::new();
-            }
-        }
-        let _ = writeln!(dump);
-        let _ = sys_write(FileDescriptor::STANDARD_ERROR, dump.as_bytes());
-        IN_FIRST_IOCTL.store(true, Ordering::Release);
-    }
+    let is_first_ioctl = false;
+    let _ = IN_FIRST_IOCTL.load(Ordering::Relaxed);
     if !dev_obj_ptr.is_null() {
         // SAFETY: `dev_obj_ptr` adalah `DeviceObject` valid milik driver ini.
         unsafe { (*dev_obj_ptr).current_irp = u64::try_from(irp_ptr.addr()).unwrap_or(0) };

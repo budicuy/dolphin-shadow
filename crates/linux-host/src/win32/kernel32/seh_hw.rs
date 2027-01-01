@@ -73,8 +73,8 @@ pub(crate) fn try_dispatch_hardware_exception(
             crate::platform::syscall::FileDescriptor::STANDARD_ERROR,
             msg.as_slice(),
         );
-        if fault_rip != 0x18209c34a && !context_ptr.is_null() {
-            // SAFETY: Caller guarantees pointer validity, alignment, and lifetime per Win32 ABI contract.
+        if !context_ptr.is_null() {
+            // SAFETY: `context_ptr` adalah pointer `X64Context` yang disediakan dispatcher sinyal/exception host.
             let ctx = unsafe { &*context_ptr };
             let mut rbuf = smallvec::SmallVec::<[u8; 96]>::new();
             let _ = core::fmt::Write::write_fmt(
@@ -100,23 +100,6 @@ pub(crate) fn try_dispatch_hardware_exception(
                 crate::platform::syscall::FileDescriptor::STANDARD_ERROR,
                 rbuf.as_slice(),
             );
-            if fault_rip >= 0x1_4000_0000 {
-                let p = core::ptr::with_exposed_provenance::<u8>(
-                    usize::try_from(fault_rip.saturating_sub(16)).unwrap_or(0),
-                );
-                // SAFETY: Caller guarantees pointer is valid and readable for the specified slice length.
-                let bytes = unsafe { core::slice::from_raw_parts(p, 48) };
-                rbuf.clear();
-                let _ = core::fmt::Write::write_fmt(&mut super::StackFmtBuf(&mut rbuf), format_args!("[EXC-B] "));
-                for &b in bytes.iter().take(32) {
-                    let _ = core::fmt::Write::write_fmt(&mut super::StackFmtBuf(&mut rbuf), format_args!("{b:02x}"));
-                }
-                rbuf.push(b'\n');
-                let _ = crate::platform::syscall::sys_write(
-                    crate::platform::syscall::FileDescriptor::STANDARD_ERROR,
-                    rbuf.as_slice(),
-                );
-            }
         }
     }
     if veh_res == EXCEPTION_CONTINUE_EXECUTION {

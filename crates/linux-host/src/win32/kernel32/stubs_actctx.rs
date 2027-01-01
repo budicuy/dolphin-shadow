@@ -135,100 +135,14 @@ define_traced_stub!(stub_enum_system_firmware_tables, "kernel32.dll", "EnumSyste
 define_traced_stub!(stub_enum_system_locales_w, "kernel32.dll", "EnumSystemLocalesW", StubReturnKind::Win32Error(120));
 define_traced_stub!(stub_flush_console_input_buffer, "kernel32.dll", "FlushConsoleInputBuffer", StubReturnKind::Win32Error(120));
 extern "win64" fn k32_format_message_w(
-    flags: u32,
+    _flags: u32,
     _source: *const u8,
-    msg_id: u32,
+    _msg_id: u32,
     _lang_id: u32,
     _buf: *mut u16,
     _size: u32,
     _args: *const u8,
 ) -> u32 {
-    static DUMPED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-    if !DUMPED.swap(true, core::sync::atomic::Ordering::AcqRel) {
-        let mut rsp_val: u64 = 0;
-        let mut stack_base: u64 = 0;
-        // SAFETY: Caller guarantees pointer validity, alignment, and lifetime per Win32 ABI contract.
-        unsafe {
-            core::arch::asm!("mov {}, rsp", out(reg) rsp_val, options(nomem, nostack));
-            core::arch::asm!("mov {}, gs:[0x08]", out(reg) stack_base, options(nostack, readonly));
-        }
-        let tid = crate::platform::syscall::sys_gettid();
-        let max_words = if stack_base > rsp_val {
-            ((stack_base - rsp_val) / 8).min(4096)
-        } else {
-            512
-        };
-        let stderr_fd = crate::platform::syscall::FileDescriptor::from_raw(2);
-        let push_hex = |dst: &mut [u8], pos: &mut usize, mut v: u64| {
-            let mut h = [0u8; 16];
-            let mut d = 0usize;
-            if v == 0 {
-                h[0] = b'0';
-                d = 1;
-            } else {
-                while v > 0 {
-                    h[d] = b"0123456789abcdef"[(v & 0xF) as usize];
-                    v >>= 4;
-                    d += 1;
-                }
-                h[..d].reverse();
-            }
-            let c = d.min(dst.len().saturating_sub(*pos));
-            dst[*pos..*pos + c].copy_from_slice(&h[..c]);
-            *pos += c;
-        };
-        let push_bytes = |dst: &mut [u8], pos: &mut usize, s: &[u8]| {
-            let c = s.len().min(dst.len().saturating_sub(*pos));
-            dst[*pos..*pos + c].copy_from_slice(&s[..c]);
-            *pos += c;
-        };
-        let mut hdr = [0u8; 160];
-        let mut hp = 0usize;
-        push_bytes(&mut hdr, &mut hp, b"[FMTMSG-STK] tid=0x");
-        push_hex(&mut hdr, &mut hp, u64::from(tid));
-        push_bytes(&mut hdr, &mut hp, b" flags=0x");
-        push_hex(&mut hdr, &mut hp, u64::from(flags));
-        push_bytes(&mut hdr, &mut hp, b" id=0x");
-        push_hex(&mut hdr, &mut hp, u64::from(msg_id));
-        push_bytes(&mut hdr, &mut hp, b"\n");
-        let _ = crate::platform::syscall::sys_write(stderr_fd, &hdr[..hp]);
-        let mut hits = 0usize;
-        let _ = super::with_active_runtime(|state| {
-            let mods = state.module_loader.modules().entries();
-            for w in 0..max_words {
-                // SAFETY: Caller guarantees pointer validity, alignment, and lifetime per Win32 ABI contract.
-                let val = unsafe {
-                    core::ptr::with_exposed_provenance::<u64>(
-                        usize::try_from(rsp_val + w * 8).unwrap_or(0),
-                    )
-                    .read_unaligned()
-                };
-                for m in mods {
-                    let base = m.handle.0;
-                    let sz = u64::from(m.image_size);
-                    let end = base.saturating_add(sz);
-                    if val >= base && val < end && base >= 0x1_0000_0000 {
-                        let rva = val - base;
-                        let mut line = [0u8; 192];
-                        let mut p = 0usize;
-                        push_bytes(&mut line, &mut p, b"[FMTMSG+0x");
-                        push_hex(&mut line, &mut p, w * 8);
-                        push_bytes(&mut line, &mut p, b"] ");
-                        push_bytes(&mut line, &mut p, m.canonical_name.as_slice());
-                        push_bytes(&mut line, &mut p, b"+0x");
-                        push_hex(&mut line, &mut p, rva);
-                        push_bytes(&mut line, &mut p, b"\n");
-                        let _ = crate::platform::syscall::sys_write(stderr_fd, &line[..p]);
-                        hits += 1;
-                        break;
-                    }
-                }
-                if hits >= 45 {
-                    break;
-                }
-            }
-        });
-    }
     super::set_current_last_error(120);
     0
 }

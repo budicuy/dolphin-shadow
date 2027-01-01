@@ -584,7 +584,7 @@ extern "win64" fn ws2_wsa_address_to_string_a(
     if family == AF_INET {
         // SAFETY: `addr_len >= 8`.
         let port = unsafe { u16::from_be_bytes([addr.add(2).read(), addr.add(3).read()]) };
-        // SAFETY: Caller guarantees pointer validity, alignment, and lifetime per Win32 ABI contract.
+        // SAFETY: `addr_len >= 8` sudah diverifikasi sehingga offset 4..8 berada di dalam `sockaddr_in`.
         let b = unsafe {
             [
                 addr.add(4).read(),

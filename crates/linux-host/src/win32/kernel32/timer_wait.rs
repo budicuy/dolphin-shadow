@@ -44,29 +44,6 @@ pub(super) extern "win64" fn k32_create_timer_queue_timer(
         trace_named_call("kernel32.dll", "CreateTimerQueueTimer", 0);
         return 0;
     }
-    {
-        let fs_base: u64;
-        // SAFETY: Caller guarantees pointer validity, alignment, and lifetime per Win32 ABI contract.
-        unsafe {
-            core::arch::asm!("rdfsbase {}", out(reg) fs_base, options(nomem, nostack, preserves_flags));
-        }
-        // SAFETY: Caller guarantees pointer validity, alignment, and lifetime per Win32 ABI contract.
-        let tc = unsafe {
-            core::ptr::with_exposed_provenance::<u64>(usize::try_from(fs_base - 0xe8).unwrap_or(0))
-                .read_unaligned()
-        };
-        if tc == 0 {
-            let tid = crate::platform::syscall::sys_gettid();
-            let mut b = [0u8; 96];
-            let msg = b"[TIMER-TC0] CreateTimerQueueTimer sees fs[-0xe8]==0!\n";
-            b[..msg.len()].copy_from_slice(msg);
-            let _ = tid;
-            let _ = crate::platform::syscall::sys_write(
-                crate::platform::syscall::FileDescriptor::from_raw(2),
-                &b[..msg.len()],
-            );
-        }
-    }
     let Some(cb) = callback else {
         set_current_last_error(ERROR_INVALID_PARAMETER);
         trace_named_call("kernel32.dll", "CreateTimerQueueTimer", 0);

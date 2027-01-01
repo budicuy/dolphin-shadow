@@ -17,7 +17,6 @@ use wdm_ps_mm::*;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::fmt::Write as _;
 use core::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 
 use portable_executable::{SymbolLookup, VirtualAddress};
@@ -31,10 +30,10 @@ use crate::ipc::driver_ipc::{
 };
 use crate::platform::syscall::{
     FileDescriptor, sys_clock_gettime_monotonic_ns, sys_close, sys_futex_wait_cleartid,
-    sys_futex_wake_shared, sys_getpid, sys_gettid, sys_nanosleep, sys_write,
+    sys_futex_wake_shared, sys_getpid, sys_gettid, sys_nanosleep,
 };
 use crate::runtime::sync_primitives::FutexLock;
-use crate::win32::kernel32::{StackWriter, win64_heap_alloc, win64_heap_free};
+use crate::win32::kernel32::{win64_heap_alloc, win64_heap_free};
 
 use types::{AnsiString, DeviceObject, DriverObject, FileObject, IoStackLocation, Irp, KEvent, KGuardedMutex, UnicodeString};
 

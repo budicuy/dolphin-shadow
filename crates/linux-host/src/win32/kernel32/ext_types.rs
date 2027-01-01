@@ -590,8 +590,12 @@ pub(crate) fn assign_cs_debug_info(cs: *mut CriticalSectionLayout, spin: u32, fl
     // SAFETY: `cs` non-null dan baru saja diinisialisasi oleh `CriticalSectionLayout::initialize`.
     unsafe {
         (*cs).spin_count = u64::from(spin & 0x00FF_FFFF);
-        if want_debug {
-            let idx = CS_DEBUG_NEXT.fetch_add(1, Ordering::Relaxed) & (CS_DEBUG_SLOT_COUNT - 1);
+        let idx = if want_debug {
+            CS_DEBUG_NEXT.fetch_add(1, Ordering::Relaxed)
+        } else {
+            CS_DEBUG_SLOT_COUNT
+        };
+        if idx < CS_DEBUG_SLOT_COUNT {
             let slot_ptr = core::ptr::addr_of!(CS_DEBUG_SLOTS[idx]);
             CS_DEBUG_SLOTS[idx].0[1].store(u64::try_from(cs.addr()).unwrap_or(0), Ordering::Relaxed);
             (*cs).debug_info = u64::try_from(slot_ptr.addr()).unwrap_or(0);
