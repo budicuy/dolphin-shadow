@@ -209,6 +209,19 @@ pub(super) extern "win64" fn user32_create_icon_indirect(icon_info: *const u8) -
     else {
         return 0;
     };
+    if std::env::var_os("WIN64_TRACE").is_some() {
+        eprintln!(
+            "[CURSOR] CreateIconIndirect fIcon={} {}x{} hs=({},{}) color_h={:?} color_bpp={:?} mask_h={:?}",
+            info.f_icon,
+            converted.width,
+            converted.height,
+            converted.hotspot_x,
+            converted.hotspot_y,
+            color_snap.as_ref().map(|s| s.height),
+            color_snap.as_ref().map(|s| s.bit_count),
+            mask_snap.as_ref().map(|s| s.height),
+        );
+    }
     let mut guard = state_lock().lock().unwrap_or_else(|e| e.into_inner());
     let handle = guard.next_cursor_handle;
     guard.next_cursor_handle = guard.next_cursor_handle.saturating_add(1);
@@ -361,6 +374,69 @@ pub(super) extern "win64" fn user32_get_raw_input_device_info_w(
         .hub
         .get_raw_device_info_w(h_device, command, data, size, &hid_devs)
 }
+
+pub(super) extern "win64" fn user32_get_raw_input_device_info_a(
+    h_device: u64,
+    command: u32,
+    data: *mut u8,
+    size: *mut u32,
+) -> u32 {
+    const RIDI_DEVICENAME: u32 = 0x2000_0007;
+    if command != RIDI_DEVICENAME {
+        return user32_get_raw_input_device_info_w(h_device, command, data, size);
+    }
+    if size.is_null() {
+        return u32::MAX;
+    }
+    let mut w_count = 0u32;
+    let probe = user32_get_raw_input_device_info_w(
+        h_device,
+        RIDI_DEVICENAME,
+        core::ptr::null_mut(),
+        &mut w_count,
+    );
+    if probe == u32::MAX {
+        return u32::MAX;
+    }
+    if data.is_null() {
+        // SAFETY: `size` non-null writable 4 byte.
+        unsafe { size.write_unaligned(w_count) };
+        return 0;
+    }
+    // SAFETY: `size` non-null readable 4 byte.
+    let cap = unsafe { size.read_unaligned() };
+    if cap < w_count {
+        // SAFETY: `size` non-null writable 4 byte.
+        unsafe { size.write_unaligned(w_count) };
+        return u32::MAX;
+    }
+    let n = usize::try_from(w_count).unwrap_or(0);
+    let mut wbuf = vec![0u16; n];
+    let mut w_cap = w_count;
+    let got = user32_get_raw_input_device_info_w(
+        h_device,
+        RIDI_DEVICENAME,
+        wbuf.as_mut_ptr().cast::<u8>(),
+        &mut w_cap,
+    );
+    if got == u32::MAX {
+        return u32::MAX;
+    }
+    let copy_len = usize::try_from(got).unwrap_or(0).min(n);
+    // SAFETY: `data` writable sepanjang `cap >= w_count >= copy_len` byte.
+    unsafe {
+        for (i, &u) in wbuf[..copy_len].iter().enumerate() {
+            data.add(i).write(u8::try_from(u & 0xFF).unwrap_or(b'?'));
+        }
+    }
+    got
+}
+
+pub(super) extern "win64" fn user32_enable_non_client_dpi_scaling(_hwnd: u64) -> i32 {
+    1
+}
+
+pub(super) extern "win64" fn user32_disable_process_windows_ghosting() {}
 pub(super) extern "win64" fn user32_get_last_input_info(info: *mut u8) -> i32 {
     if info.is_null() {
         return 0;

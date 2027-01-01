@@ -232,18 +232,41 @@ pub(super) extern "win64" fn ac_get_service(this: *mut AudioClientObj, iid: *con
         return E_POINTER;
     }
     // SAFETY: `iid` non-null 16 byte.
-    if unsafe { *iid } != IID_IAUDIO_RENDER_CLIENT {
-        return E_NOINTERFACE;
+    let req = unsafe { *iid };
+    if req == IID_IAUDIO_RENDER_CLIENT {
+        let _ = ac_add_ref(this);
+        let rc = Box::into_raw(Box::new(AudioRenderClientObj {
+            vtbl: &AUDIO_RENDER_CLIENT_VTBL,
+            refs: AtomicU32::new(1),
+            parent: this,
+        }));
+        // SAFETY: `out` writable 8 byte.
+        unsafe { out.write(rc.cast::<u8>()) };
+        return S_OK;
     }
-    let _ = ac_add_ref(this);
-    let rc = Box::into_raw(Box::new(AudioRenderClientObj {
-        vtbl: &AUDIO_RENDER_CLIENT_VTBL,
-        refs: AtomicU32::new(1),
-        parent: this,
-    }));
+    if req == IID_IAUDIO_CLOCK {
+        // SAFETY: `out` writable 8 byte.
+        unsafe { out.write(create_audio_clock(this)) };
+        return S_OK;
+    }
+    if req == IID_IAUDIO_SESSION_CONTROL || req == IID_IAUDIO_SESSION_CONTROL2 {
+        // SAFETY: `out` writable 8 byte.
+        unsafe { out.write(create_audio_session_control()) };
+        return S_OK;
+    }
+    if req == IID_ISIMPLE_AUDIO_VOLUME {
+        // SAFETY: `out` writable 8 byte.
+        unsafe { out.write(create_simple_audio_volume()) };
+        return S_OK;
+    }
+    if req == IID_IAUDIO_STREAM_VOLUME || req == IID_ICHANNEL_AUDIO_VOLUME {
+        // SAFETY: `out` writable 8 byte.
+        unsafe { out.write(create_audio_stream_volume()) };
+        return S_OK;
+    }
     // SAFETY: `out` writable 8 byte.
-    unsafe { out.write(rc.cast::<u8>()) };
-    S_OK
+    unsafe { out.write(core::ptr::null_mut()) };
+    E_NOINTERFACE
 }
 
 pub(super) static AUDIO_CLIENT_VTBL: AudioClientVtbl = AudioClientVtbl {
@@ -369,6 +392,7 @@ pub(super) extern "win64" fn arc_release_buffer(this: *mut AudioRenderClientObj,
         }
         let _ = parent.sink.write_frames(&staging[..len]);
     }
+    parent.frames_written.fetch_add(u64::from(num_frames), Ordering::Release);
     S_OK
 }
 

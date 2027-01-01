@@ -22,10 +22,18 @@ pub(crate) struct ProfileConfig {
     pub(crate) stub_wintrust: Option<bool>,
     /// Mengaktifkan penanda DOS stub kompatibilitas pada DLL sintetis.
     pub(crate) compat_builtin_dos_stub: Option<bool>,
+    /// Mengemulasikan token proses terelevasi (`TokenElevation=1`, `IsUserAnAdmin=1`).
+    pub(crate) elevated_token: Option<bool>,
     /// Mode penanganan Virtual SCM / perangkat virtual (`safe` atau `host`).
     pub(crate) driver_mode: Option<DriverMode>,
     /// Argumen command line guest default yang ditambahkan bila belum ada.
     pub(crate) default_args: Vec<String>,
+    /// Daftar basename executable (case-insensitive) yang ditolak spawn oleh `CreateProcess*`.
+    pub(crate) disabled_exes: Vec<String>,
+    /// Daftar basename DLL yang diprioritaskan dari `C:\windows\system32\`.
+    pub(crate) system32_override_dlls: Vec<String>,
+    /// Daftar akhiran path virtual read-only 0-byte pada batas separator.
+    pub(crate) virtual_files: Vec<String>,
 }
 
 /// is_valid_profile_id - Memvalidasi ID profil agar hanya memuat `[a-zA-Z0-9_-]`.
@@ -154,6 +162,9 @@ pub(crate) fn parse_profile_conf(text: &str) -> Result<ProfileConfig, String> {
             "compat_builtin_dos_stub" => {
                 cfg.compat_builtin_dos_stub = Some(parse_bool(val, line_no, key)?);
             }
+            "elevated_token" => {
+                cfg.elevated_token = Some(parse_bool(val, line_no, key)?);
+            }
             "driver_mode" => {
                 let mode = parse_driver_mode(val).map_err(|_| {
                     format!(
@@ -164,6 +175,30 @@ pub(crate) fn parse_profile_conf(text: &str) -> Result<ProfileConfig, String> {
             }
             "default_args" => {
                 cfg.default_args.extend(split_default_args(val, line_no)?);
+            }
+            "disabled_exes" => {
+                for item in val.split(',') {
+                    let trimmed = item.trim();
+                    if !trimmed.is_empty() {
+                        cfg.disabled_exes.push(trimmed.to_string());
+                    }
+                }
+            }
+            "system32_override_dlls" => {
+                for item in val.split(',') {
+                    let trimmed = item.trim();
+                    if !trimmed.is_empty() {
+                        cfg.system32_override_dlls.push(trimmed.to_string());
+                    }
+                }
+            }
+            "virtual_files" => {
+                for item in val.split(',') {
+                    let trimmed = item.trim();
+                    if !trimmed.is_empty() {
+                        cfg.virtual_files.push(trimmed.to_string());
+                    }
+                }
             }
             _ => {
                 return Err(format!(

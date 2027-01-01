@@ -4,6 +4,7 @@
 use super::*;
 
 use std::sync::OnceLock;
+use smallvec::SmallVec;
 
 use windows_runtime::input::input_fabric::PointerConstraintMode;
 use windows_runtime::input::window_types::{
@@ -23,7 +24,39 @@ use crate::backend::wayland::{
 use crate::backend::input::xkb::ModifierFlags;
 
 
+fn is_same_or_subsurface_of(state: &User32State, candidate_hwnd: u64, kbd_top: u64) -> bool {
+    let cand_top = top_level_hwnd_of(state, candidate_hwnd);
+    if cand_top == kbd_top {
+        return true;
+    }
+    let Some(kbd_nid) = lookup_native_window_id(&state.registry, kbd_top) else {
+        return false;
+    };
+    let Some(kbd_surf) = state
+        .windows
+        .iter()
+        .find(|(id, _)| *id == kbd_nid)
+        .map(|(_, w)| w.surface)
+    else {
+        return false;
+    };
+    let Some(cand_nid) = lookup_native_window_id(&state.registry, cand_top) else {
+        return false;
+    };
+    state
+        .windows
+        .iter()
+        .find(|(id, _)| *id == cand_nid)
+        .is_some_and(|(_, w)| !w.subsurface.is_null() && w.parent_surface == kbd_surf)
+}
+
 pub(super) fn apply_wayland_event_to_state(state: &mut User32State, target_hwnd: u64, ev: WaylandInputEvent) {
+    let (ptr_surf, kbd_surf) = state.wayland.as_ref().map_or(
+        (core::ptr::null_mut(), core::ptr::null_mut()),
+        |c| (c.pointer_surface(), c.keyboard_surface()),
+    );
+    let ptr_top = find_hwnd_for_wl_surface(state, ptr_surf).unwrap_or(target_hwnd);
+    let kbd_top = find_hwnd_for_wl_surface(state, kbd_surf).unwrap_or(target_hwnd);
     match ev {
         WaylandInputEvent::Key {
             key,
@@ -31,6 +64,15 @@ pub(super) fn apply_wayland_event_to_state(state: &mut User32State, target_hwnd:
             time_ms,
             key_text,
         } => {
+            let key_target = if state.focus_hwnd != 0
+                && state.registry.is_window(WindowHandle(state.focus_hwnd))
+                && is_same_or_subsurface_of(state, state.focus_hwnd, kbd_top)
+            {
+                state.focus_hwnd
+            } else {
+                kbd_top
+            };
+            let key_top = top_level_hwnd_of(state, key_target);
             if let Some(mapping) = evdev_to_key_mapping(key) {
                 let prev_down = (state.kbd_bytes[usize::from(mapping.vk)] & 0x80) != 0;
                 set_vk_pressed(state, mapping.vk, pressed);
@@ -46,25 +88,29 @@ pub(super) fn apply_wayland_event_to_state(state: &mut User32State, target_hwnd:
                 if mapping.extended {
                     ri_flags |= RI_KEY_E0;
                 }
-                push_raw_packet(
-                    state,
-                    target_hwnd,
-                    RawInputPacket::Keyboard(RawKeyboardPacket {
-                        make_code: u16::from(mapping.scan_code),
-                        flags: ri_flags,
-                        vkey: u16::from(msg_vk),
-                        message: msg_code,
-                        extra_info: 0,
+                let route_raw_kbd =
+                    state.vulkan_hwnds.is_empty() || state.vulkan_hwnds.contains(&key_top);
+                if route_raw_kbd {
+                    push_raw_packet(
+                        state,
+                        key_target,
+                        RawInputPacket::Keyboard(RawKeyboardPacket {
+                            make_code: u16::from(mapping.scan_code),
+                            flags: ri_flags,
+                            vkey: u16::from(msg_vk),
+                            message: msg_code,
+                            extra_info: 0,
+                            time_ms,
+                        }),
                         time_ms,
-                    }),
-                    time_ms,
-                );
-                if !state.hub.kbd_reg.suppress_legacy() {
+                    );
+                }
+                if !route_raw_kbd || !state.hub.kbd_reg.suppress_legacy() {
                     let pt = state.cursor_pos;
                     state.push_msg_for_hwnd(
-                        target_hwnd,
+                        key_target,
                         MsgLayout {
-                            hwnd: target_hwnd,
+                            hwnd: key_target,
                             message: msg_code,
                             padding0: 0,
                             w_param: u64::from(msg_vk),
@@ -78,9 +124,9 @@ pub(super) fn apply_wayland_event_to_state(state: &mut User32State, target_hwnd:
                         && let Some(ch) = resolve_wm_char(mapping.vk, key, key_text, state.modifiers)
                     {
                         state.push_msg_for_hwnd(
-                            target_hwnd,
+                            key_target,
                             MsgLayout {
-                                hwnd: target_hwnd,
+                                hwnd: key_target,
                                 message: WM_CHAR,
                                 padding0: 0,
                                 w_param: u64::from(ch),
@@ -96,12 +142,12 @@ pub(super) fn apply_wayland_event_to_state(state: &mut User32State, target_hwnd:
         }
         WaylandInputEvent::PointerMotion { x, y, time_ms } => {
             state.hub.pointer_fsm.note_pointer_motion();
-            let scale = lookup_native_window_id(&state.registry, target_hwnd)
+            let scale = lookup_native_window_id(&state.registry, ptr_top)
                 .and_then(|native_id| state.windows.iter().find(|(id, _)| *id == native_id))
                 .map_or(FractionalScale120::UNITY, |(_, win)| win.scale_120());
             let (client_w, client_h) = state
                 .registry
-                .get(WindowHandle(target_hwnd))
+                .get(WindowHandle(ptr_top))
                 .map(|r| {
                     (
                         r.client_rect.right.saturating_sub(r.client_rect.left),
@@ -115,30 +161,37 @@ pub(super) fn apply_wayland_event_to_state(state: &mut User32State, target_hwnd:
                         .as_ref()
                         .map_or((1920, 1080), WaylandConnection::output_dimensions)
                 });
-            let mut pt = map_logical_pointer_to_client(x, y, scale, client_w, client_h);
+            let mut client_pt = map_logical_pointer_to_client(x, y, scale, client_w, client_h);
             if let PointerConstraintMode::Confined(clip) = state.hub.pointer_fsm.mode() {
                 let max_cx = clip.right.saturating_sub(1).max(clip.left);
                 let max_cy = clip.bottom.saturating_sub(1).max(clip.top);
-                pt.x = pt.x.clamp(clip.left, max_cx);
-                pt.y = pt.y.clamp(clip.top, max_cy);
+                client_pt.x = client_pt.x.clamp(clip.left, max_cx);
+                client_pt.y = client_pt.y.clamp(clip.top, max_cy);
             }
+            let (top_ox, top_oy) = window_screen_origin(state, ptr_top);
+            let screen_pt = PointLayout {
+                x: top_ox.saturating_add(client_pt.x),
+                y: top_oy.saturating_add(client_pt.y),
+            };
             let prev_pt = state.cursor_pos;
             let had_pos = state.has_cursor_pos;
             state.has_cursor_pos = true;
-            state.cursor_pos = pt;
+            state.cursor_pos = screen_pt;
             state.last_msg_time = time_ms;
             let is_locked = matches!(
                 state.hub.pointer_fsm.mode(),
                 PointerConstraintMode::Locked(_)
             );
-            if had_pos && !is_locked {
-                let dx = pt.x.saturating_sub(prev_pt.x);
-                let dy = pt.y.saturating_sub(prev_pt.y);
+            let route_raw_ptr =
+                state.vulkan_hwnds.is_empty() || state.vulkan_hwnds.contains(&ptr_top);
+            if had_pos && !is_locked && route_raw_ptr {
+                let dx = screen_pt.x.saturating_sub(prev_pt.x);
+                let dy = screen_pt.y.saturating_sub(prev_pt.y);
                 if dx != 0 || dy != 0 {
                     state.hub.record_dinput_mouse_delta(dx, dy);
                     push_raw_packet(
                         state,
-                        target_hwnd,
+                        ptr_top,
                         RawInputPacket::Mouse(RawMousePacket {
                             dx,
                             dy,
@@ -150,19 +203,32 @@ pub(super) fn apply_wayland_event_to_state(state: &mut User32State, target_hwnd:
                     );
                 }
             }
-            if !state.hub.mouse_reg.suppress_legacy() {
-                let l_param = pack_point_lparam(pt);
+            let hit_hwnd = if state.capture_hwnd != 0
+                && state.registry.is_window(WindowHandle(state.capture_hwnd))
+                && top_level_hwnd_of(state, state.capture_hwnd) == ptr_top
+            {
+                state.capture_hwnd
+            } else {
+                hit_test_window_tree(state, ptr_top, client_pt.x, client_pt.y)
+            };
+            let (_, ch_ox, ch_oy) = child_offset_in_top_level(state, hit_hwnd);
+            let local_pt = PointLayout {
+                x: client_pt.x.saturating_sub(ch_ox),
+                y: client_pt.y.saturating_sub(ch_oy),
+            };
+            if !route_raw_ptr || !state.hub.mouse_reg.suppress_legacy() {
+                let l_param = pack_point_lparam(local_pt);
                 let w_param = current_mouse_wparam(state);
                 state.push_msg_coalesced(
-                    target_hwnd,
+                    hit_hwnd,
                     MsgLayout {
-                        hwnd: target_hwnd,
+                        hwnd: hit_hwnd,
                         message: WM_MOUSEMOVE,
                         padding0: 0,
                         w_param,
                         l_param,
                         time: time_ms,
-                        pt,
+                        pt: screen_pt,
                         padding1: 0,
                     },
                 );
@@ -198,30 +264,92 @@ pub(super) fn apply_wayland_event_to_state(state: &mut User32State, target_hwnd:
             set_single_vk(state, vk_u8, pressed);
             let w_param = extra_hiword | current_mouse_wparam(state);
             state.last_msg_time = time_ms;
-            let pt = state.cursor_pos;
-            push_raw_packet(
-                state,
-                target_hwnd,
-                RawInputPacket::Mouse(RawMousePacket {
-                    dx: 0,
-                    dy: 0,
-                    button_flags: ri_flag,
-                    button_data: 0,
+            let screen_pt = state.cursor_pos;
+            let (top_ox, top_oy) = window_screen_origin(state, ptr_top);
+            let cx = screen_pt.x.saturating_sub(top_ox);
+            let cy = screen_pt.y.saturating_sub(top_oy);
+            let hit_hwnd = if state.capture_hwnd != 0
+                && state.registry.is_window(WindowHandle(state.capture_hwnd))
+                && top_level_hwnd_of(state, state.capture_hwnd) == ptr_top
+            {
+                state.capture_hwnd
+            } else {
+                hit_test_window_tree(state, ptr_top, cx, cy)
+            };
+            if pressed && msg_id == WM_LBUTTONDOWN {
+                let top_disabled = state
+                    .registry
+                    .get(WindowHandle(ptr_top))
+                    .is_some_and(|r| (r.style & WS_DISABLED) != 0);
+                let hit_disabled = state
+                    .registry
+                    .get(WindowHandle(hit_hwnd))
+                    .is_some_and(|r| (r.style & WS_DISABLED) != 0);
+                if top_disabled || hit_disabled {
+                    return;
+                }
+                let need_activate = state.active_hwnd != ptr_top
+                    || (hit_hwnd == ptr_top && state.focus_hwnd != ptr_top);
+                state.active_hwnd = ptr_top;
+                // Hanya set focus langsung jika klik pada top-level tanpa child control;
+                // untuk child control (`Edit`/`Button`), `WM_LBUTTONDOWN` akan memanggil `SetFocus`
+                // agar `WM_KILLFOCUS`/`WM_SETFOCUS` terkirim utuh ke subclass kontrol Win32.
+                if hit_hwnd == ptr_top {
+                    state.focus_hwnd = ptr_top;
+                }
+                if need_activate
+                    && hit_hwnd == ptr_top
+                    && state.registry.is_window(WindowHandle(ptr_top))
+                {
+                    for (message, wp) in [(WM_ACTIVATEAPP, 1u64), (WM_ACTIVATE, 2u64), (WM_SETFOCUS, 0u64)] {
+                        state.push_msg_for_hwnd(
+                            ptr_top,
+                            MsgLayout {
+                                hwnd: ptr_top,
+                                message,
+                                padding0: 0,
+                                w_param: wp,
+                                l_param: 0,
+                                time: time_ms,
+                                pt: screen_pt,
+                                padding1: 0,
+                            },
+                        );
+                    }
+                }
+            }
+            let (_, ch_ox, ch_oy) = child_offset_in_top_level(state, hit_hwnd);
+            let local_pt = PointLayout {
+                x: cx.saturating_sub(ch_ox),
+                y: cy.saturating_sub(ch_oy),
+            };
+            let route_raw_ptr =
+                state.vulkan_hwnds.is_empty() || state.vulkan_hwnds.contains(&ptr_top);
+            if route_raw_ptr {
+                push_raw_packet(
+                    state,
+                    ptr_top,
+                    RawInputPacket::Mouse(RawMousePacket {
+                        dx: 0,
+                        dy: 0,
+                        button_flags: ri_flag,
+                        button_data: 0,
+                        time_ms,
+                    }),
                     time_ms,
-                }),
-                time_ms,
-            );
-            if !state.hub.mouse_reg.suppress_legacy() {
+                );
+            }
+            if !route_raw_ptr || !state.hub.mouse_reg.suppress_legacy() {
                 state.push_msg_for_hwnd(
-                    target_hwnd,
+                    hit_hwnd,
                     MsgLayout {
-                        hwnd: target_hwnd,
+                        hwnd: hit_hwnd,
                         message: msg_id,
                         padding0: 0,
                         w_param,
-                        l_param: pack_point_lparam(pt),
+                        l_param: pack_point_lparam(local_pt),
                         time: time_ms,
-                        pt,
+                        pt: screen_pt,
                         padding1: 0,
                     },
                 );
@@ -624,13 +752,46 @@ pub(super) fn pump_wayland_into_state(state: &mut User32State) {
         Some(conn) => conn.pump_events(0),
         None => return,
     };
+    let mut exposed_native_ids: SmallVec<[u64; 4]> = SmallVec::new();
+    for (native_id, wl_win) in &mut state.windows {
+        if wl_win.take_needs_expose() {
+            exposed_native_ids.push(*native_id);
+        }
+    }
+    if !exposed_native_ids.is_empty() {
+        let exposed_hwnds: SmallVec<[u64; 4]> = state
+            .hwnd_owner_tids
+            .iter()
+            .filter_map(|&(h, _)| {
+                let nid = lookup_native_window_id(&state.registry, h)?;
+                if exposed_native_ids.contains(&nid) {
+                    Some(h)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for h in exposed_hwnds {
+            state.mark_needs_paint(h);
+        }
+    }
     let target_hwnd = pick_primary_hwnd(state);
     for ev in events {
         if matches!(ev, WaylandInputEvent::FocusLost) {
             GLOBAL_KEY_BITMAP.clear_non_locks();
         }
+        let (ptr_surf, kbd_surf) = state.wayland.as_ref().map_or(
+            (core::ptr::null_mut(), core::ptr::null_mut()),
+            |c| (c.pointer_surface(), c.keyboard_surface()),
+        );
+        let ptr_top = find_hwnd_for_wl_surface(state, ptr_surf).unwrap_or(target_hwnd);
+        let kbd_top = find_hwnd_for_wl_surface(state, kbd_surf).unwrap_or(target_hwnd);
+        if super::overlay_ipc::maybe_forward_wayland_event(state, ptr_top, kbd_top, &ev) {
+            continue;
+        }
         apply_wayland_event_to_state(state, target_hwnd, ev);
     }
+    super::overlay_ipc::sync_consumer_overlays(state);
     let wants_hid_packets = state.hub.hid_reg.is_registered();
     let (hotplug, hid_reports) = if let Ok(mut ev_hub) = crate::backend::input::evdev::global_evdev_hub().lock()
     {

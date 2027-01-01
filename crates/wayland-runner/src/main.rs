@@ -108,6 +108,11 @@ fn run_executable(args: &[String]) -> Result<i32, String> {
             .as_ref()
             .and_then(|p| p.compat_builtin_dos_stub),
     );
+    let elevated_token = resolve_bool_opt(
+        parsed.elevated_token,
+        "ELEVATED_TOKEN",
+        active_profile.as_ref().and_then(|p| p.elevated_token),
+    );
     let mut forwarded_flags = parsed.forwarded_flags;
     let env_gpu = std::env::var("GPU").ok().filter(|s| !s.trim().is_empty());
     let gpu_raw = parsed.gpu_spec.as_deref().or(env_gpu.as_deref());
@@ -125,6 +130,32 @@ fn run_executable(args: &[String]) -> Result<i32, String> {
     }
     if compat_builtin_dos_stub {
         push_flag_once(&mut forwarded_flags, "--compat-builtin-dos-stub");
+    }
+    if elevated_token {
+        push_flag_once(&mut forwarded_flags, "--elevated-token");
+    }
+    let mut disabled_exes = parsed.disabled_exes;
+    let mut system32_override_dlls = parsed.system32_override_dlls;
+    let mut virtual_files = parsed.virtual_files;
+    if let Some(prof) = active_profile.as_ref() {
+        for item in &prof.disabled_exes {
+            if !disabled_exes.iter().any(|x| x.eq_ignore_ascii_case(item)) {
+                disabled_exes.push(item.clone());
+            }
+            push_flag_once(&mut forwarded_flags, &format!("--disable-exe={item}"));
+        }
+        for item in &prof.system32_override_dlls {
+            if !system32_override_dlls.iter().any(|x| x.eq_ignore_ascii_case(item)) {
+                system32_override_dlls.push(item.clone());
+            }
+            push_flag_once(&mut forwarded_flags, &format!("--system32-override={item}"));
+        }
+        for item in &prof.virtual_files {
+            if !virtual_files.iter().any(|x| x.eq_ignore_ascii_case(item)) {
+                virtual_files.push(item.clone());
+            }
+            push_flag_once(&mut forwarded_flags, &format!("--virtual-file={item}"));
+        }
     }
     let driver_mode = if let Some(cli_mode) = parsed.driver_mode {
         cli_mode
@@ -207,6 +238,16 @@ fn run_executable(args: &[String]) -> Result<i32, String> {
         .ok()
         .and_then(|s| s.parse::<u32>().ok())
         .filter(|&p| p != 0);
+    let root_session_pid = std::env::var("WIN64_ROOT_PID")
+        .ok()
+        .and_then(|s| s.parse::<u32>().ok())
+        .filter(|&p| p != 0 && Path::new(&format!("/proc/{p}")).exists())
+        .unwrap_or_else(|| {
+            let cur = std::process::id();
+            // SAFETY: Dieksekusi sebelum thread guest dibuat.
+            unsafe { std::env::set_var("WIN64_ROOT_PID", cur.to_string()) };
+            cur
+        });
     let cwd_dir = std::env::current_dir().ok();
     let (prefix_dir, prefix_mode, drive_map_opt) = if let Some(pfx) = prefix_override {
         let pfx_abs = std::fs::canonicalize(&pfx)
@@ -241,6 +282,7 @@ fn run_executable(args: &[String]) -> Result<i32, String> {
         let _ = fs_init.sync_system_fonts();
         let env_dxvk = std::env::var("WIN64_DXVK_DIR").ok();
         let env_vkd3d = std::env::var("WIN64_VKD3D_DIR").ok();
+        let env_wine_rt = std::env::var("WIN64_WINE_RUNTIME_DIR").ok();
         let dxvk_src = graphics_sync::resolve_component_source(
             env_dxvk.as_deref(),
             "dxvk",
@@ -253,24 +295,46 @@ fn run_executable(args: &[String]) -> Result<i32, String> {
             runner_exe_dir.as_deref(),
             cwd_dir.as_deref(),
         );
+        let wine_rt_src = graphics_sync::resolve_component_source(
+            env_wine_rt.as_deref(),
+            "wine-runtime",
+            runner_exe_dir.as_deref(),
+            cwd_dir.as_deref(),
+        );
         let _sync_report = graphics_sync::sync_graphics_dlls_to_prefix(
             Path::new(&pfx_str),
             real_parent_pid.is_some(),
             &dxvk_src,
             &vkd3d_src,
+            &wine_rt_src,
         )?;
         let reg_backing = format!("{pfx_str}/user_registry.bin");
         linux_host::win32::advapi32::configure_registry_backing_file(
             reg_backing.as_bytes(),
         );
-        if std::env::var_os("DXVK_STATE_CACHE_PATH").is_none() {
-            let win_cache_dir = cli::prepare_dxvk_state_cache_windows_path(&pfx_str);
-            linux_host::win32::kernel32::set_env_value(
-                b"DXVK_STATE_CACHE_PATH",
-                win_cache_dir.as_bytes(),
-            );
-            // SAFETY: Dieksekusi sebelum thread guest atau Vulkan/Wayland dibuat.
-            unsafe { std::env::set_var("DXVK_STATE_CACHE_PATH", win_cache_dir) };
+        let win_cache_dir = cli::prepare_dxvk_state_cache_windows_path(&pfx_str);
+        for key in ["DXVK_STATE_CACHE_PATH", "DXVK_SHADER_CACHE_PATH"] {
+            if std::env::var_os(key).is_none() {
+                linux_host::win32::kernel32::set_env_value(
+                    key.as_bytes(),
+                    win_cache_dir.as_bytes(),
+                );
+                // SAFETY: Dieksekusi sebelum thread guest atau Vulkan/Wayland dibuat.
+                unsafe { std::env::set_var(key, &win_cache_dir) };
+            }
+        }
+        // Perbesar batas cache shader disk NVIDIA (default 1 GiB) dan Mesa AMD/Intel (RADV/ANV)
+        // agar game UE4/UE5 tidak mengompilasi ulang shader dan memicu stutter saat gameplay.
+        for (k, v) in [
+            ("__GL_SHADER_DISK_CACHE", "1"),
+            ("__GL_SHADER_DISK_CACHE_SKIP_CLEANUP", "1"),
+            ("__GL_SHADER_DISK_CACHE_SIZE", "10737418240"),
+            ("MESA_SHADER_CACHE_MAX_SIZE", "10G"),
+        ] {
+            if std::env::var_os(k).is_none() {
+                // SAFETY: Dieksekusi sebelum thread guest atau Vulkan/Wayland dibuat.
+                unsafe { std::env::set_var(k, v) };
+            }
         }
         (pfx_str, PrefixMode::ThinPrefix, Some(map))
     } else {
@@ -288,6 +352,31 @@ fn run_executable(args: &[String]) -> Result<i32, String> {
         stub_wintrust,
         driver_mode,
         compat_builtin_dos_stub,
+        elevated_token,
+        disabled_exes: disabled_exes
+            .iter()
+            .map(|s| {
+                let mut b = smallvec::SmallVec::<[u8; 64]>::new();
+                b.extend_from_slice(s.as_bytes());
+                b
+            })
+            .collect(),
+        system32_override_dlls: system32_override_dlls
+            .iter()
+            .map(|s| {
+                let mut b = smallvec::SmallVec::<[u8; 64]>::new();
+                b.extend_from_slice(s.as_bytes());
+                b
+            })
+            .collect(),
+        virtual_files: virtual_files
+            .iter()
+            .map(|s| {
+                let mut b = smallvec::SmallVec::<[u8; 128]>::new();
+                b.extend_from_slice(s.as_bytes());
+                b
+            })
+            .collect(),
     };
     let env_ipc = std::env::var("WIN64_IPC_ROOT").ok();
     let env_xdg = std::env::var("XDG_RUNTIME_DIR").ok();
@@ -397,6 +486,7 @@ fn run_executable(args: &[String]) -> Result<i32, String> {
         .ok()
         .map(|s| linux_host::ipc::handle_passing::parse_inherited_handles(&s))
         .unwrap_or_default();
+    let driver_service_name = parsed.driver_service;
     let options = RunnerOptions {
         trace_filter,
         loader_trace,
@@ -415,6 +505,8 @@ fn run_executable(args: &[String]) -> Result<i32, String> {
         inherited_ntsync_fd,
         inherited_handles: &inherited_handles,
         real_parent_pid,
+        driver_service_name: driver_service_name.as_deref(),
+        driver_watch_pid: driver_service_name.as_ref().map(|_| root_session_pid),
     };
     load_and_run_executable_with_options(&bytes, prefix_dir.as_bytes(), options)
         .map_err(|err| format!("execution failed: {err:?}"))
@@ -470,6 +562,20 @@ fn run_cli() -> Result<i32, String> {
 }
 
 fn main() -> ExitCode {
+    unsafe extern "C" {
+        fn clock_gettime(
+            clk_id: i32,
+            tp: *mut linux_host::platform::syscall::LinuxTimespec,
+        ) -> i32;
+    }
+    extern "C" fn vdso_clock_gettime(
+        clk_id: i32,
+        tp: *mut linux_host::platform::syscall::LinuxTimespec,
+    ) -> i32 {
+        // SAFETY: `clock_gettime` adalah fungsi libc/vDSO Linux dengan ABI `struct timespec` 16-byte valid dari pemanggil.
+        unsafe { clock_gettime(clk_id, tp) }
+    }
+    linux_host::platform::syscall::register_vdso_clock_gettime(vdso_clock_gettime);
     match run_cli() {
         Ok(code) => {
             let clamped = u8::try_from(code.clamp(0, 255)).unwrap_or(1);

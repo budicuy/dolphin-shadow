@@ -8,8 +8,8 @@ use std::ffi::CString;
 use crate::backend::input::xkb::XkbKeymapState;
 use crate::backend::wayland::protocol::{
     WL_BUFFER_DESTROY, WL_COMPOSITOR_CREATE_SURFACE, WL_DISPLAY_GET_REGISTRY, WL_MARSHAL_FLAG_DESTROY,
-    WL_SHM_CREATE_POOL, WL_SHM_POOL_CREATE_BUFFER, WL_SHM_POOL_DESTROY, WL_SURFACE_COMMIT,
-    WL_SURFACE_DESTROY, WP_CURSOR_SHAPE_DEFAULT, WP_FRACTIONAL_SCALE_MGR_DESTROY,
+    WL_SHM_CREATE_POOL, WL_SHM_POOL_CREATE_BUFFER, WL_SHM_POOL_DESTROY,
+    WL_SURFACE_COMMIT, WL_SURFACE_DESTROY, WP_CURSOR_SHAPE_DEFAULT, WP_FRACTIONAL_SCALE_MGR_DESTROY,
     WP_FRACTIONAL_SCALE_MGR_GET,
     WP_VIEWPORTER_DESTROY, WP_VIEWPORTER_GET_VIEWPORT, WlArgument, XDG_SURFACE_DESTROY, XDG_SURFACE_GET_TOPLEVEL, XDG_TOPLEVEL_ICON_ADD_BUFFER,
     XDG_TOPLEVEL_ICON_DESTROY, XDG_TOPLEVEL_ICON_MGR_CREATE_ICON, XDG_TOPLEVEL_ICON_MGR_SET_ICON, XDG_TOPLEVEL_SET_APP_ID,
@@ -60,6 +60,7 @@ impl WaylandConnection {
             proxy_add_listener: lib.proxy_add_listener,
             proxy_get_version: lib.proxy_get_version,
             compositor_iface: lib.compositor_iface,
+            subcompositor_iface: lib.subcompositor_iface,
             seat_iface: lib.seat_iface,
             pointer_iface: lib.pointer_iface,
             keyboard_iface: lib.keyboard_iface,
@@ -78,6 +79,7 @@ impl WaylandConnection {
             cursor_shape_dev_iface: lib.cursor_shape.device,
             toplevel_icon_mgr_iface: lib.toplevel_icon.manager,
             compositor: core::ptr::null_mut(),
+            subcompositor: core::ptr::null_mut(),
             shm: core::ptr::null_mut(),
             wm_base: core::ptr::null_mut(),
             seat: core::ptr::null_mut(),
@@ -113,6 +115,8 @@ impl WaylandConnection {
             pointer_locked: false,
             pointer_confined: false,
             pointer_inside: false,
+            pointer_surface: core::ptr::null_mut(),
+            keyboard_surface: core::ptr::null_mut(),
             pointer_enter_serial: 0,
             cursor_hidden: false,
             output_width: 1920,
@@ -320,6 +324,7 @@ impl WaylandConnection {
             scale_120: initial_scale,
             fullscreen: false,
             configured: false,
+            needs_expose: false,
             closed: false,
             viewport: core::ptr::null_mut(),
             xdg_surface,
@@ -541,12 +546,28 @@ impl WaylandConnection {
             surface: wl_surface.cast::<u8>(),
             xdg_surface: xdg_surface.cast::<u8>(),
             xdg_toplevel: xdg_toplevel.cast::<u8>(),
+            subsurface: core::ptr::null_mut(),
+            parent_surface: core::ptr::null_mut(),
             viewport: viewport.cast::<u8>(),
             fractional_scale: fractional_scale.cast::<u8>(),
             icon_buffer,
             _icon_backing: icon_backing,
+            shm_slots: [None, None],
+            shm_slot_idx: 0,
+            shm_w: 0,
+            shm_h: 0,
             callback_ctx,
         }))
+    }
+
+    /// pointer_surface - Mengembalikan `wl_surface*` tempat kursor saat ini berada (atau null).
+    pub fn pointer_surface(&self) -> *mut u8 {
+        self.globals.pointer_surface.cast::<u8>()
+    }
+
+    /// keyboard_surface - Mengembalikan `wl_surface*` yang sedang memegang fokus keyboard (atau null).
+    pub fn keyboard_surface(&self) -> *mut u8 {
+        self.globals.keyboard_surface.cast::<u8>()
     }
 
     fn attach_process_icon(

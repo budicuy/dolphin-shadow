@@ -17,6 +17,7 @@ pub(super) struct RegistryGlobals {
     pub(super) proxy_add_listener: WlProxyAddListenerFn,
     pub(super) proxy_get_version: WlProxyGetVersionFn,
     pub(super) compositor_iface: *const WlInterface,
+    pub(super) subcompositor_iface: *const WlInterface,
     pub(super) seat_iface: *const WlInterface,
     pub(super) pointer_iface: *const WlInterface,
     pub(super) keyboard_iface: *const WlInterface,
@@ -35,6 +36,7 @@ pub(super) struct RegistryGlobals {
     pub(super) cursor_shape_dev_iface: *const WlInterface,
     pub(super) toplevel_icon_mgr_iface: *const WlInterface,
     pub(super) compositor: *mut c_void,
+    pub(super) subcompositor: *mut c_void,
     pub(super) shm: *mut c_void,
     pub(super) wm_base: *mut c_void,
     pub(super) seat: *mut c_void,
@@ -70,6 +72,8 @@ pub(super) struct RegistryGlobals {
     pub(super) pointer_locked: bool,
     pub(super) pointer_confined: bool,
     pub(super) pointer_inside: bool,
+    pub(super) pointer_surface: *mut c_void,
+    pub(super) keyboard_surface: *mut c_void,
     pub(super) pointer_enter_serial: u32,
     pub(super) cursor_hidden: bool,
     pub(super) output_width: i32,
@@ -220,6 +224,11 @@ pub(super) unsafe extern "C" fn on_registry_global(
     match iface_bytes {
         b"wl_compositor" if globals.compositor.is_null() => {
             globals.compositor = bind_global(globals.compositor_iface, version.min(4));
+        }
+        b"wl_subcompositor"
+            if globals.subcompositor.is_null() && !globals.subcompositor_iface.is_null() =>
+        {
+            globals.subcompositor = bind_global(globals.subcompositor_iface, 1);
         }
         b"xdg_wm_base" if globals.wm_base.is_null() => {
             let wm = bind_global(globals.xdg_wm_base_iface, version.min(XDG_SHELL_VERSION));

@@ -29,15 +29,43 @@ pub(super) const RID_INPUT: u32 = 0x1000_0003;
 pub(super) const HWND_MESSAGE: u64 = 0xFFFF_FFFF_FFFF_FFFD;
 pub(super) const WS_VISIBLE: u32 = 0x1000_0000;
 pub(super) const WS_CHILD: u32 = 0x4000_0000;
+pub(super) const WS_POPUP: u32 = 0x8000_0000;
+pub(super) const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
+pub(super) const WS_EX_LAYERED: u32 = 0x0008_0000;
+pub(super) const WS_EX_NOACTIVATE: u32 = 0x0800_0000;
 pub(super) const WM_CREATE: u32 = 0x0001;
+pub(super) const WM_DESTROY: u32 = 0x0002;
+pub(super) const WM_CLOSE: u32 = 0x0010;
 pub(super) const WM_NCCREATE: u32 = 0x0081;
+pub(super) const WM_NCDESTROY: u32 = 0x0082;
 pub(super) const WM_SIZE: u32 = 0x0005;
 pub(super) const WM_ACTIVATE: u32 = 0x0006;
 pub(super) const WM_SETFOCUS: u32 = 0x0007;
 pub(super) const WM_KILLFOCUS: u32 = 0x0008;
+pub(super) const WM_PAINT: u32 = 0x000F;
+pub(super) const WM_ERASEBKGND: u32 = 0x0014;
 pub(super) const WM_SHOWWINDOW: u32 = 0x0018;
 pub(super) const WM_ACTIVATEAPP: u32 = 0x001C;
+pub(super) const WM_SYSCOMMAND: u32 = 0x0112;
+pub(super) const SC_CLOSE: u64 = 0xF060;
 pub(super) const WM_TIMER: u32 = 0x0113;
+
+/// PaintStructLayout - Layout ABI `PAINTSTRUCT` Windows x64 (72 byte fixed-width).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub(super) struct PaintStructLayout {
+    pub(super) hdc: u64,
+    pub(super) f_erase: i32,
+    pub(super) rc_paint: RectLayout,
+    pub(super) f_restore: i32,
+    pub(super) f_inc_update: i32,
+    pub(super) rgb_reserved: [u8; 32],
+    pub(super) _pad: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<PaintStructLayout>() == 72);
+const _: () = assert!(core::mem::offset_of!(PaintStructLayout, rc_paint) == 12);
+const _: () = assert!(core::mem::offset_of!(PaintStructLayout, rgb_reserved) == 36);
 pub(super) const MONITORINFOEXW_SIZE: u32 = 104;
 pub(super) const MONITORINFOEXA_SIZE: u32 = 72;
 pub(super) const DISPLAY_DEVICE_ACTIVE: u32 = 0x0000_0001;

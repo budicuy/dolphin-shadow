@@ -9,7 +9,8 @@ use crate::backend::wayland::protocol::{
     WL_BUFFER_DESTROY, WL_DATA_DEVICE_RELEASE,
     WL_DATA_OFFER_RECEIVE, WL_KEYBOARD_RELEASE, WL_MARSHAL_FLAG_DESTROY,
     WL_POINTER_RELEASE,
-    WL_SHM_CREATE_POOL, WL_SHM_POOL_CREATE_BUFFER, WL_SHM_POOL_DESTROY, WL_SHM_RELEASE, WL_SURFACE_COMMIT,
+    WL_SHM_CREATE_POOL, WL_SHM_POOL_CREATE_BUFFER, WL_SHM_POOL_DESTROY, WL_SHM_RELEASE,
+    WL_SUBCOMPOSITOR_DESTROY, WL_SUBSURFACE_DESTROY, WL_SURFACE_COMMIT,
     WL_SURFACE_DESTROY, WP_CURSOR_SHAPE_DEFAULT,
     WP_CURSOR_SHAPE_DEV_DESTROY, WP_CURSOR_SHAPE_MGR_DESTROY, WP_FRACTIONAL_SCALE_MGR_DESTROY, WP_VIEWPORT_DESTROY,
     WP_VIEWPORTER_DESTROY, WP_VIEWPORTER_GET_VIEWPORT, WlArgument,
@@ -525,12 +526,32 @@ impl WaylandConnection {
     }
 
     /// destroy_window - Menghancurkan `xdg_toplevel`, `xdg_surface`, dan `wl_surface` berurutan.
-    pub fn destroy_window(&mut self, window: Box<WaylandWindowHandle>) {
+    pub fn destroy_window(&mut self, mut window: Box<WaylandWindowHandle>) {
         let surf = window.surface.cast::<c_void>();
+        if self.globals.pointer_surface == surf {
+            self.globals.pointer_surface = core::ptr::null_mut();
+        }
+        if self.globals.keyboard_surface == surf {
+            self.globals.keyboard_surface = core::ptr::null_mut();
+        }
         if should_unlock_on_destroy(self.globals.locked_surface, surf)
             || should_unlock_on_destroy(self.globals.confined_surface, surf)
         {
             self.unlock_pointer();
+        }
+        if !window.subsurface.is_null() {
+            // SAFETY: Hancurkan `wl_subsurface` sebelum `wl_surface` sesuai spesifikasi Wayland.
+            unsafe {
+                let _ = (self.lib.proxy_marshal_array_flags)(
+                    window.subsurface.cast::<c_void>(),
+                    WL_SUBSURFACE_DESTROY,
+                    core::ptr::null(),
+                    1,
+                    WL_MARSHAL_FLAG_DESTROY,
+                    core::ptr::null_mut(),
+                );
+            }
+            window.subsurface = core::ptr::null_mut();
         }
         destroy_window_proxies(
             self.lib,
@@ -541,6 +562,23 @@ impl WaylandConnection {
             window.xdg_surface.cast::<c_void>(),
             window.surface.cast::<c_void>(),
         );
+        for slot in &mut window.shm_slots {
+            if let Some((buf, _backing)) = slot.take()
+                && !buf.is_null()
+            {
+                // SAFETY: `buf` adalah `wl_buffer*` milik jendela ini.
+                unsafe {
+                    let _ = (self.lib.proxy_marshal_array_flags)(
+                        buf,
+                        WL_BUFFER_DESTROY,
+                        core::ptr::null(),
+                        1,
+                        WL_MARSHAL_FLAG_DESTROY,
+                        core::ptr::null_mut(),
+                    );
+                }
+            }
+        }
         if !window.icon_buffer.is_null() {
             // SAFETY: `icon_buffer` adalah `wl_buffer*` milik jendela ini.
             unsafe {
@@ -668,36 +706,112 @@ impl WaylandConnection {
         self.globals.disconnected
     }
 
-    /// pump_events - Melakukan `poll` pada `wl_display_get_fd` hingga `timeout_ms` lalu menguras event input.
+    /// pump_events - Melakukan `prepare_read` + `poll` non-blocking yang aman multi-thread
+    /// terhadap Vulkan WSI (DXVK) yang berbagi `wl_display*` yang sama.
     pub fn pump_events(&mut self, timeout_ms: i32) -> Vec<WaylandInputEvent> {
-        // SAFETY: `self.display` valid selama `WaylandConnection` hidup.
-        unsafe {
-            let _ = (self.lib.display_flush)(self.display);
-            let _ = (self.lib.display_dispatch_pending)(self.display);
-            let fd = (self.lib.display_get_fd)(self.display);
-            if fd >= 0 {
-                let mut pfd = linux_host::platform::syscall::PollFdLayout {
-                    fd,
-                    events: 1, // POLLIN
-                    revents: 0,
-                };
-                let ready = poll(&mut pfd, 1, timeout_ms.max(0));
-                if ready > 0 && (pfd.revents & (0x0008 | 0x0010)) != 0 {
-                    // Compositor menutup socket (POLLERR | POLLHUP); hentikan dispatch.
-                    self.globals.disconnected = true;
-                    return core::mem::take(&mut self.globals.input_events);
-                }
-                if ready > 0 && (pfd.revents & 1) != 0 {
-                    if (self.lib.display_dispatch)(self.display) < 0 {
-                        self.globals.disconnected = true;
-                    }
-                    let _ = (self.lib.display_flush)(self.display);
-                }
-            }
+        let lib = self.lib;
+        let display = self.display;
+        let ok = pump_display_step(
+            DisplayPumpOps {
+                // SAFETY: `display` dan seluruh fungsi `lib` valid selama `WaylandConnection` hidup.
+                prepare_read: || unsafe { (lib.display_prepare_read)(display) },
+                // SAFETY: `display` valid selama `WaylandConnection` hidup.
+                dispatch_pending: || unsafe { (lib.display_dispatch_pending)(display) },
+                // SAFETY: `display` valid selama `WaylandConnection` hidup.
+                flush: || unsafe { (lib.display_flush)(display) },
+                // SAFETY: `display` valid selama `WaylandConnection` hidup.
+                get_fd: || unsafe { (lib.display_get_fd)(display) },
+                poll_fd: |fd, timeout| {
+                    let mut pfd = linux_host::platform::syscall::PollFdLayout {
+                        fd,
+                        events: 1, // POLLIN
+                        revents: 0,
+                    };
+                    // SAFETY: `pfd` valid selama panggilan `poll`.
+                    let ready = unsafe { poll(&mut pfd, 1, timeout) };
+                    (ready, pfd.revents)
+                },
+                // SAFETY: `display` valid selama `WaylandConnection` hidup dan `prepare_read` sukses.
+                read_events: || unsafe { (lib.display_read_events)(display) },
+                // SAFETY: `display` valid selama `WaylandConnection` hidup dan `prepare_read` sukses.
+                cancel_read: || unsafe { (lib.display_cancel_read)(display) },
+            },
+            timeout_ms.max(0),
+        );
+        if !ok {
+            self.globals.disconnected = true;
         }
         self.sync_pending_clipboard_selection();
         core::mem::take(&mut self.globals.input_events)
     }
+}
+
+/// pump_display_step - Protokol baca Wayland multi-thread (`prepare_read` -> `flush` -> `poll` -> `read_events`/`cancel_read` -> `dispatch_pending`).
+///
+/// Mengembalikan `true` bila koneksi masih sehat, atau `false` bila terjadi error/disconnect.
+/// DisplayPumpOps - Kumpulan callback protokol baca Wayland multi-thread untuk `pump_display_step`.
+pub(super) struct DisplayPumpOps<P, D, F, G, O, R, C> {
+    pub(super) prepare_read: P,
+    pub(super) dispatch_pending: D,
+    pub(super) flush: F,
+    pub(super) get_fd: G,
+    pub(super) poll_fd: O,
+    pub(super) read_events: R,
+    pub(super) cancel_read: C,
+}
+
+pub(super) fn pump_display_step<P, D, F, G, O, R, C>(
+    mut ops: DisplayPumpOps<P, D, F, G, O, R, C>,
+    timeout_ms: c_int,
+) -> bool
+where
+    P: FnMut() -> c_int,
+    D: FnMut() -> c_int,
+    F: FnMut() -> c_int,
+    G: FnMut() -> c_int,
+    O: FnMut(c_int, c_int) -> (c_int, i16),
+    R: FnMut() -> c_int,
+    C: FnMut(),
+{
+    const POLLIN: i16 = 0x0001;
+    const POLLERR_HUP: i16 = 0x0008 | 0x0010;
+
+    let mut prepared = false;
+    for _ in 0..8 {
+        if (ops.prepare_read)() == 0 {
+            prepared = true;
+            break;
+        }
+        if (ops.dispatch_pending)() < 0 {
+            return false;
+        }
+    }
+    if !prepared {
+        let _ = (ops.flush)();
+        return true;
+    }
+
+    let _ = (ops.flush)();
+    let fd = (ops.get_fd)();
+    if fd < 0 {
+        (ops.cancel_read)();
+        return true;
+    }
+    let (ready, revents) = (ops.poll_fd)(fd, timeout_ms.max(0));
+    if ready > 0 && (revents & POLLERR_HUP) != 0 {
+        (ops.cancel_read)();
+        return false;
+    }
+    let mut ok = true;
+    if ready > 0 && (revents & POLLIN) != 0 {
+        if (ops.read_events)() < 0 || (ops.dispatch_pending)() < 0 {
+            ok = false;
+        }
+    } else {
+        (ops.cancel_read)();
+    }
+    let _ = (ops.flush)();
+    ok
 }
 
 
@@ -874,6 +988,16 @@ impl Drop for WaylandConnection {
                     XDG_WM_BASE_DESTROY,
                     core::ptr::null(),
                     ver,
+                    WL_MARSHAL_FLAG_DESTROY,
+                    core::ptr::null_mut(),
+                );
+            }
+            if !self.globals.subcompositor.is_null() {
+                let _ = (self.lib.proxy_marshal_array_flags)(
+                    self.globals.subcompositor,
+                    WL_SUBCOMPOSITOR_DESTROY,
+                    core::ptr::null(),
+                    1,
                     WL_MARSHAL_FLAG_DESTROY,
                     core::ptr::null_mut(),
                 );

@@ -6,10 +6,14 @@ use super::*;
     #[test]
     fn setupapi_hid_enumerates_interfaces_with_ig_tag_and_falls_back_cleanly() {
         let non_hid_guid = [0x11u8; 16];
-        assert_eq!(
-            setup_di_get_class_devs_w(&non_hid_guid, core::ptr::null(), 0, 0),
-            INVALID_HANDLE_VALUE
-        );
+        let empty_set = setup_di_get_class_devs_w(&non_hid_guid, core::ptr::null(), 0, 0);
+        assert_ne!(empty_set, INVALID_HANDLE_VALUE);
+        let mut empty_di = SpDevinfoDataLayout {
+            cb_size: 32,
+            ..SpDevinfoDataLayout::default()
+        };
+        assert_eq!(setup_di_enum_device_info(empty_set, 0, &mut empty_di), 0);
+        assert_eq!(setup_di_destroy_device_info_list(empty_set), 1);
         assert!(
             resolve_setupapi_symbol(SymbolLookup::Name("SetupDiOpenDevRegKey")).is_some(),
             "fallback to dxvk_support_api must remain intact"

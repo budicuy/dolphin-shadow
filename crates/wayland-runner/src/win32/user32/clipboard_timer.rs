@@ -3,7 +3,45 @@
 
 use super::*;
 
-define_traced_stub!(u32_stub_call_next_hook, "user32.dll", "CallNextHookEx", StubReturnKind::Zero);
+pub(super) extern "win64" fn user32_call_next_hook_ex(
+    _hhk: u64,
+    _n_code: i32,
+    _w_param: u64,
+    _l_param: i64,
+) -> i64 {
+    0
+}
+
+pub(super) extern "win64" fn user32_set_windows_hook_ex(
+    id_hook: i32,
+    lpfn: u64,
+    _hmod: u64,
+    dw_thread_id: u32,
+) -> u64 {
+    if lpfn == 0 {
+        return 0;
+    }
+    let tid = if dw_thread_id != 0 {
+        dw_thread_id
+    } else {
+        linux_host::platform::syscall::sys_gettid()
+    };
+    let mut guard = state_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let handle = guard.next_hook_handle;
+    guard.next_hook_handle = guard.next_hook_handle.wrapping_add(1).max(1);
+    guard.win_hooks.push((handle, id_hook, lpfn, tid));
+    handle
+}
+
+pub(super) extern "win64" fn user32_unhook_windows_hook_ex(hhk: u64) -> i32 {
+    if hhk == 0 {
+        return 0;
+    }
+    let mut guard = state_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let before = guard.win_hooks.len();
+    guard.win_hooks.retain(|&(h, _, _, _)| h != hhk);
+    i32::from(guard.win_hooks.len() < before)
+}
 define_traced_stub!(u32_stub_dialog_box, "user32.dll", "DialogBoxParamW", StubReturnKind::Zero);
 define_traced_stub!(u32_stub_end_dialog, "user32.dll", "EndDialog", StubReturnKind::One);
 define_traced_stub!(u32_stub_get_key_name, "user32.dll", "GetKeyNameTextW", StubReturnKind::Zero);
@@ -222,8 +260,6 @@ define_traced_stub!(u32_stub_reg_pwr_notif, "user32.dll", "RegisterPowerSettingN
 define_traced_stub!(u32_stub_send_dlg_msg, "user32.dll", "SendDlgItemMessageW", StubReturnKind::Zero);
 define_traced_stub!(u32_stub_set_dlg_text_a, "user32.dll", "SetDlgItemTextA", StubReturnKind::One);
 define_traced_stub!(u32_stub_set_dlg_text_w, "user32.dll", "SetDlgItemTextW", StubReturnKind::One);
-define_traced_stub!(u32_stub_set_win_hook, "user32.dll", "SetWindowsHookExW", StubReturnKind::Zero);
-define_traced_stub!(u32_stub_unhook_win_hook, "user32.dll", "UnhookWindowsHookEx", StubReturnKind::One);
 define_traced_stub!(u32_stub_unreg_pwr_notif, "user32.dll", "UnregisterPowerSettingNotification", StubReturnKind::One);
 
 pub(super) extern "win64" fn user32_create_window_ex_a(
@@ -364,9 +400,13 @@ pub(super) extern "win64" fn user32_get_queue_status(flags: u32) -> u32 {
     let cur_tid = linux_host::platform::syscall::sys_gettid();
     let mut guard = state_lock().lock().unwrap_or_else(|e| e.into_inner());
     guard.pump_expired_timers_for_tid(cur_tid);
+    let has_paint = guard.find_pending_paint_hwnd(cur_tid, 0).is_some();
     let has_msg = guard.has_pending_msg_for_tid(cur_tid);
     if has_msg {
-        let qs_bits = 0x0008u32 | 0x0010u32; // QS_POSTMESSAGE | QS_TIMER
+        let mut qs_bits = 0x0008u32 | 0x0010u32; // QS_POSTMESSAGE | QS_TIMER
+        if has_paint {
+            qs_bits |= 0x0020u32; // QS_PAINT
+        }
         let bits = qs_bits & flags;
         (bits << 16) | bits
     } else {
@@ -374,7 +414,13 @@ pub(super) extern "win64" fn user32_get_queue_status(flags: u32) -> u32 {
     }
 }
 
-pub(super) extern "win64" fn user32_invalidate_rect(_hwnd: u64, _rect: *const RectLayout, _erase: i32) -> i32 {
+pub(super) extern "win64" fn user32_invalidate_rect(hwnd: u64, _rect: *const RectLayout, _erase: i32) -> i32 {
+    if hwnd != 0 {
+        state_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .mark_needs_paint(hwnd);
+    }
     1
 }
 
@@ -543,16 +589,22 @@ pub(super) extern "win64" fn user32_window_from_dc(hdc: u64) -> u64 {
 }
 
 pub(super) fn resolve_user32_ext_base(name: &str) -> Option<usize> {
+    if let Some(addr) = dialog::resolve_dialog_symbol(name) {
+        return Some(addr);
+    }
     let raw = match name {
+        "BeginPaint" => (user32_begin_paint as *const ()).addr(),
         "CreateWindowExA" => (user32_create_window_ex_a as *const ()).addr(),
+        "EndPaint" => (user32_end_paint as *const ()).addr(),
         "GetClassInfoW" => (user32_get_class_info_w as *const ()).addr(),
         "GetQueueStatus" => (user32_get_queue_status as *const ()).addr(),
         "InvalidateRect" => (user32_invalidate_rect as *const ()).addr(),
+        "RedrawWindow" => (user32_redraw_window as *const ()).addr(),
         "LoadCursorW" => (user32_load_cursor_w as *const ()).addr(),
         "MsgWaitForMultipleObjectsEx" => {
             (user32_msg_wait_for_multiple_objects_ex as *const ()).addr()
         }
-        "PostMessageW" => (user32_post_message_w as *const ()).addr(),
+        "PostMessageA" | "PostMessageW" => (user32_post_message_w as *const ()).addr(),
         "SendInput" => (user32_send_input as *const ()).addr(),
         "SetProcessDPIAware" => (user32_set_process_dpi_aware as *const ()).addr(),
         "UnregisterClassA" => (user32_unregister_class_a as *const ()).addr(),
@@ -560,16 +612,33 @@ pub(super) fn resolve_user32_ext_base(name: &str) -> Option<usize> {
         "KillTimer" => (user32_kill_timer as *const ()).addr(),
         "SetTimer" => (user32_set_timer as *const ()).addr(),
         "DestroyCursor" | "DestroyIcon" => (user32_destroy_icon as *const ()).addr(),
-        "AllowSetForegroundWindow" | "SetWindowTextW" | "TrackMouseEvent" => {
+        "AllowSetForegroundWindow" | "TrackMouseEvent" => {
             (user32_ret_one as *const ()).addr()
         }
+        "SetWindowTextW" => (controls::user32_set_window_text_w as *const ()).addr(),
+        "SetWindowTextA" => (controls::user32_set_window_text_a as *const ()).addr(),
+        "GetWindowTextW" => (controls::user32_get_window_text_w as *const ()).addr(),
+        "GetWindowTextLengthW" => (controls::user32_get_window_text_length_w as *const ()).addr(),
+        "FillRect" => (controls::user32_fill_rect as *const ()).addr(),
+        "DrawTextW" => (controls::user32_draw_text_w as *const ()).addr(),
+        "DrawTextExW" => (controls::user32_draw_text_ex_w as *const ()).addr(),
+        "UpdateLayeredWindow" => (controls::user32_update_layered_window as *const ()).addr(),
+        "SetLayeredWindowAttributes" => {
+            (controls::user32_set_layered_window_attributes as *const ()).addr()
+        }
+        "MapWindowPoints" => (controls::user32_map_window_points as *const ()).addr(),
+        "IsChild" => (controls::user32_is_child as *const ()).addr(),
+        "SetParent" => (controls::user32_set_parent as *const ()).addr(),
+        "GetSysColor" => (controls::user32_get_sys_color as *const ()).addr(),
+        "GetSysColorBrush" => (controls::user32_get_sys_color_brush as *const ()).addr(),
+        "WindowFromPoint" => (controls::user32_window_from_point as *const ()).addr(),
         "SystemParametersInfoW" => (user32_system_parameters_info_w as *const ()).addr(),
         "ClipCursor" => (user32_clip_cursor as *const ()).addr(),
         "GetClipCursor" => (user32_get_clip_cursor as *const ()).addr(),
         "DragDetect" => (user32_drag_detect as *const ()).addr(),
         "SwapMouseButton" => (user32_swap_mouse_button as *const ()).addr(),
         "RegisterRawInputDevices" => (user32_register_raw_input_devices as *const ()).addr(),
-        "CallNextHookEx" => (u32_stub_call_next_hook as *const ()).addr(),
+        "CallNextHookEx" => (user32_call_next_hook_ex as *const ()).addr(),
         "CallWindowProcA" | "CallWindowProcW" => (user32_call_window_proc_w as *const ()).addr(),
         "DefWindowProcA" => (user32_def_window_proc_w as *const ()).addr(),
         "GetDCEx" => (user32_get_dc_ex as *const ()).addr(),
@@ -613,8 +682,15 @@ pub(super) fn resolve_user32_ext_base(name: &str) -> Option<usize> {
         "GetMessageTime" => (user32_get_message_time as *const ()).addr(),
         "GetMonitorInfoA" => (user32_get_monitor_info_a as *const ()).addr(),
         "GetParent" => (user32_get_parent as *const ()).addr(),
+        "DisableProcessWindowsGhosting" => {
+            (user32_disable_process_windows_ghosting as *const ()).addr()
+        }
+        "EnableNonClientDpiScaling" => {
+            (user32_enable_non_client_dpi_scaling as *const ()).addr()
+        }
         "GetRawInputBuffer" => (user32_get_raw_input_buffer as *const ()).addr(),
         "GetRawInputData" => (user32_get_raw_input_data as *const ()).addr(),
+        "GetRawInputDeviceInfoA" => (user32_get_raw_input_device_info_a as *const ()).addr(),
         "GetRawInputDeviceInfoW" => (user32_get_raw_input_device_info_w as *const ()).addr(),
         "GetRawInputDeviceList" => (user32_get_raw_input_device_list as *const ()).addr(),
         "GetSystemMetrics" => (user32_get_system_metrics as *const ()).addr(),
@@ -639,6 +715,16 @@ pub(super) fn resolve_user32_ext_base(name: &str) -> Option<usize> {
         "PeekMessageA" | "PeekMessageW" => (user32_peek_message_a as *const ()).addr(),
         "PostQuitMessage" => (user32_post_quit_message as *const ()).addr(),
         "PtInRect" => (user32_pt_in_rect as *const ()).addr(),
+        "EnableScrollBar" => (scroll::user32_enable_scroll_bar as *const ()).addr(),
+        "GetScrollInfo" => (scroll::user32_get_scroll_info as *const ()).addr(),
+        "GetScrollPos" => (scroll::user32_get_scroll_pos as *const ()).addr(),
+        "GetScrollRange" => (scroll::user32_get_scroll_range as *const ()).addr(),
+        "SetScrollInfo" => (scroll::user32_set_scroll_info as *const ()).addr(),
+        "SetScrollPos" => (scroll::user32_set_scroll_pos as *const ()).addr(),
+        "SetScrollRange" => (scroll::user32_set_scroll_range as *const ()).addr(),
+        "ShowScrollBar" => (scroll::user32_show_scroll_bar as *const ()).addr(),
+        "RegisterClassA" => (user32_register_class_a as *const ()).addr(),
+        "RegisterClassExA" => (user32_register_class_ex_a as *const ()).addr(),
         "RegisterClassW" => (user32_register_class_w as *const ()).addr(),
         "RegisterDeviceNotificationW" => (user32_register_device_notification_w as *const ()).addr(),
         "RegisterPowerSettingNotification" => (u32_stub_reg_pwr_notif as *const ()).addr(),
@@ -663,11 +749,11 @@ pub(super) fn resolve_user32_ext_base(name: &str) -> Option<usize> {
         "SetWindowLongPtrA" | "SetWindowLongPtrW" => {
             (user32_set_window_long_ptr_w as *const ()).addr()
         }
-        "SetWindowsHookExW" => (u32_stub_set_win_hook as *const ()).addr(),
+        "SetWindowsHookExA" | "SetWindowsHookExW" => (user32_set_windows_hook_ex as *const ()).addr(),
         "ShowCursor" => (user32_show_cursor as *const ()).addr(),
         "ShowWindow" => (user32_show_window as *const ()).addr(),
         "TranslateMessage" => (user32_translate_message as *const ()).addr(),
-        "UnhookWindowsHookEx" => (u32_stub_unhook_win_hook as *const ()).addr(),
+        "UnhookWindowsHookEx" => (user32_unhook_windows_hook_ex as *const ()).addr(),
         "UnregisterClassW" => (user32_unregister_class_w as *const ()).addr(),
         "UnregisterDeviceNotification" => (user32_unregister_device_notification as *const ()).addr(),
         "UnregisterPowerSettingNotification" => (u32_stub_unreg_pwr_notif as *const ()).addr(),

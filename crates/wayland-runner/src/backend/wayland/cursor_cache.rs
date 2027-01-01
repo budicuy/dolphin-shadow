@@ -152,6 +152,21 @@ impl CursorShmBacking {
             mmap_len: len,
         })
     }
+
+    pub(super) fn write_pixels(&mut self, pixels_argb8888: &[u8]) -> bool {
+        if pixels_argb8888.len() != self.mmap_len.get() {
+            return false;
+        }
+        // SAFETY: `mmap_ptr` valid dan writable sepanjang `mmap_len == pixels_argb8888.len()`.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                pixels_argb8888.as_ptr(),
+                self.mmap_ptr.as_ptr(),
+                pixels_argb8888.len(),
+            );
+        }
+        true
+    }
 }
 
 impl Drop for CursorShmBacking {
@@ -555,7 +570,7 @@ pub(super) unsafe extern "C" fn on_ptr_enter(
     data: *mut c_void,
     _ptr: *mut c_void,
     serial: u32,
-    _surf: *mut c_void,
+    surf: *mut c_void,
     sx: i32,
     sy: i32,
 ) {
@@ -564,6 +579,7 @@ pub(super) unsafe extern "C" fn on_ptr_enter(
         let globals = unsafe { &mut *data.cast::<RegistryGlobals>() };
         globals.pointer_enter_serial = serial;
         globals.pointer_inside = true;
+        globals.pointer_surface = surf;
         apply_wayland_cursor_visibility(globals);
         let ev = WaylandInputEvent::PointerMotion {
             x: f64::from(sx) / 256.0,
@@ -579,12 +595,15 @@ pub(super) unsafe extern "C" fn on_ptr_leave(
     data: *mut c_void,
     _ptr: *mut c_void,
     _serial: u32,
-    _surf: *mut c_void,
+    surf: *mut c_void,
 ) {
     if !data.is_null() {
         // SAFETY: `data` menunjuk `Box<RegistryGlobals>` milik koneksi aktif.
         let globals = unsafe { &mut *data.cast::<RegistryGlobals>() };
         globals.pointer_inside = false;
+        if globals.pointer_surface == surf {
+            globals.pointer_surface = core::ptr::null_mut();
+        }
         globals.pending_frame.push_event(
             WaylandInputEvent::PointerLeave,
             globals.pointer_version,

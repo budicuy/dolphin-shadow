@@ -40,6 +40,7 @@ enum BitmapBacking {
         ptr: *mut u8,
         len: usize,
         from_guest_heap: bool,
+        mapped_view: Option<*mut u8>,
     },
     Owned(Vec<u8>),
 }
@@ -53,6 +54,7 @@ struct BitmapEntry {
     height: i32,
     bit_count: u16,
     stride_bytes: usize,
+    is_ddb: bool,
     backing: BitmapBacking,
 }
 
@@ -136,6 +138,64 @@ pub fn snapshot_bitmap(hbm: u64) -> Option<BitmapSnapshot> {
     })
 }
 
+/// with_bitmap_pixels_ref - Mengakses buffer piksel milik `hbm` secara read-only tanpa alokasi/salinan di bawah lock.
+pub fn with_bitmap_pixels_ref<R>(
+    hbm: u64,
+    f: impl FnOnce(u32, u32, bool, u16, usize, &[u8]) -> R,
+) -> Option<R> {
+    if hbm == 0 {
+        return None;
+    }
+    let g = bitmap_table().lock().unwrap_or_else(|e| e.into_inner());
+    let entry = g.get(&hbm)?;
+    let slice: &[u8] = match &entry.backing {
+        BitmapBacking::DibSection { ptr, len, .. } => {
+            if ptr.is_null() || *len == 0 {
+                return None;
+            }
+            // SAFETY: `GDI_BITMAP_TABLE` terkunci sehingga `ptr` belum dibebaskan `DeleteObject`.
+            unsafe { core::slice::from_raw_parts(*ptr, *len) }
+        }
+        BitmapBacking::Owned(buf) => buf.as_slice(),
+    };
+    Some(f(
+        entry.width,
+        entry.height.unsigned_abs(),
+        entry.height < 0,
+        entry.bit_count,
+        entry.stride_bytes,
+        slice,
+    ))
+}
+
+/// with_bitmap_pixels_mut - Mengakses buffer piksel 32bpp/24bpp milik `hbm` secara mutable di bawah lock.
+pub fn with_bitmap_pixels_mut<R>(
+    hbm: u64,
+    f: impl FnOnce(u32, u32, bool, u16, usize, &mut [u8]) -> R,
+) -> Option<R> {
+    if hbm == 0 {
+        return None;
+    }
+    let mut g = bitmap_table().lock().unwrap_or_else(|e| e.into_inner());
+    let entry = g.get_mut(&hbm)?;
+    let w = entry.width;
+    let abs_h = entry.height.unsigned_abs();
+    let top_down = entry.height < 0;
+    let bpp = entry.bit_count;
+    let stride = entry.stride_bytes;
+    let slice: &mut [u8] = match &mut entry.backing {
+        BitmapBacking::DibSection { ptr, len, .. } => {
+            if ptr.is_null() || *len == 0 {
+                return None;
+            }
+            // SAFETY: `GDI_BITMAP_TABLE` terkunci sehingga buffer belum dibebaskan.
+            unsafe { core::slice::from_raw_parts_mut(*ptr, *len) }
+        }
+        BitmapBacking::Owned(buf) => buf.as_mut_slice(),
+    };
+    Some(f(w, abs_h, top_down, bpp, stride, slice))
+}
+
 /// create_dib_section - Implementasi ABI `gdi32!CreateDIBSection`.
 ///
 /// # Parameters
@@ -156,8 +216,8 @@ pub fn create_dib_section(
     pbmi: *const u8,
     _usage: u32,
     ppv_bits: *mut *mut u8,
-    _hsection: u64,
-    _offset: u32,
+    hsection: u64,
+    offset: u32,
 ) -> u64 {
     if !ppv_bits.is_null() {
         // SAFETY: `ppv_bits` non-null dan writable 8 byte.
@@ -182,39 +242,67 @@ pub fn create_dib_section(
         Ok(n) if n > 0 => n,
         _ => return 0,
     };
-    let heap_ptr = linux_host::win32::kernel32::win64_heap_alloc(
-        Handle::PROCESS_HEAP_HANDLE.0,
-        HEAP_ZERO_MEMORY,
-        total_u64,
-    );
-    #[cfg(test)]
-    let (ptr, from_guest_heap) = if !heap_ptr.is_null() {
-        (heap_ptr, true)
+    let (ptr, from_guest_heap, mapped_view) = if hsection != 0 {
+        const FILE_MAP_ALL_ACCESS: u32 = 0x000F_001F;
+        let off_align = offset & !0xFFF;
+        let sub_off = usize::try_from(offset - off_align).unwrap_or(0);
+        let Some(map_bytes) = total.checked_add(sub_off).and_then(|n| u64::try_from(n).ok())
+        else {
+            return 0;
+        };
+        let view = linux_host::win32::kernel32::k32_map_view_of_file(
+            hsection,
+            FILE_MAP_ALL_ACCESS,
+            0,
+            off_align,
+            map_bytes,
+        );
+        if view.is_null() {
+            return 0;
+        }
+        // SAFETY: `view` dipetakan minimal `sub_off + total` byte oleh `k32_map_view_of_file`.
+        let bits_ptr = unsafe { view.add(sub_off) };
+        (bits_ptr, false, Some(view))
     } else {
-        // Fallback hanya pada unit test terisolasi ketika heap proses guest belum terpasang.
-        let boxed = vec![0u8; total].into_boxed_slice();
-        let raw = Box::into_raw(boxed).cast::<u8>();
-        (raw, false)
-    };
-    #[cfg(not(test))]
-    let (ptr, from_guest_heap) = if !heap_ptr.is_null() {
-        (heap_ptr, true)
-    } else {
-        return 0;
+        let heap_ptr = linux_host::win32::kernel32::win64_heap_alloc(
+            Handle::PROCESS_HEAP_HANDLE.0,
+            HEAP_ZERO_MEMORY,
+            total_u64,
+        );
+        #[cfg(test)]
+        let (p, from_heap) = if !heap_ptr.is_null() {
+            (heap_ptr, true)
+        } else {
+            // Fallback hanya pada unit test terisolasi ketika heap proses guest belum terpasang.
+            let boxed = vec![0u8; total].into_boxed_slice();
+            let raw = Box::into_raw(boxed).cast::<u8>();
+            (raw, false)
+        };
+        #[cfg(not(test))]
+        let (p, from_heap) = if !heap_ptr.is_null() {
+            (heap_ptr, true)
+        } else {
+            return 0;
+        };
+        (p, from_heap, None)
     };
     let hbm = insert_entry(BitmapEntry {
         width,
         height: hdr.bi_height,
         bit_count: hdr.bi_bit_count,
         stride_bytes: stride,
+        is_ddb: false,
         backing: BitmapBacking::DibSection {
             ptr,
             len: total,
             from_guest_heap,
+            mapped_view,
         },
     });
     if hbm == 0 {
-        if from_guest_heap {
+        if let Some(view) = mapped_view {
+            let _ = linux_host::win32::kernel32::k32_unmap_view_of_file(view);
+        } else if from_guest_heap {
             // SAFETY: `ptr` dialokasikan langsung oleh `win64_heap_alloc` di atas.
             let _ = unsafe {
                 linux_host::win32::kernel32::win64_heap_free(Handle::PROCESS_HEAP_HANDLE.0, 0, ptr)
@@ -281,11 +369,15 @@ pub fn create_bitmap(width: i32, height: i32, _planes: u32, bpp: u32, bits: *con
             }
         }
     }
+    // Menurut kontrak Win32 & Wine (`dlls/win32u/bitmap.c`), DDB (`CreateBitmap`) selalu
+    // tersimpan top-down (baris 0 = baris visual teratas), sehingga `height` disimpan negatif.
+    let stored_height = -i32::try_from(abs_h).unwrap_or(1);
     insert_entry(BitmapEntry {
         width: w,
-        height,
+        height: stored_height,
         bit_count,
         stride_bytes: dst_stride,
+        is_ddb: true,
         backing: BitmapBacking::Owned(buf),
     })
 }
@@ -395,10 +487,15 @@ pub fn get_dibits(
         .stride_bytes
         .saturating_mul(usize::try_from(abs_h).unwrap_or(0));
     if lpv_bits.is_null() {
+        let query_height = if entry.is_ddb {
+            i32::try_from(abs_h).unwrap_or(entry.height.saturating_abs())
+        } else {
+            entry.height
+        };
         let out_hdr = BitmapInfoHeaderLayout {
             bi_size: 40,
             bi_width: i32::try_from(entry.width).unwrap_or(0),
-            bi_height: entry.height,
+            bi_height: query_height,
             bi_planes: 1,
             bi_bit_count: entry.bit_count,
             bi_compression: 0,
@@ -566,10 +663,13 @@ pub fn delete_object(hobj: u64) -> Option<i32> {
         ptr,
         len,
         from_guest_heap,
+        mapped_view,
     } = removed.backing
         && !ptr.is_null()
     {
-        if from_guest_heap {
+        if let Some(view) = mapped_view {
+            let _ = linux_host::win32::kernel32::k32_unmap_view_of_file(view);
+        } else if from_guest_heap {
             // SAFETY: `ptr` dialokasikan `win64_heap_alloc(PROCESS_HEAP_HANDLE, ...)` dan telah dicabut dari tabel.
             unsafe {
                 let _ =

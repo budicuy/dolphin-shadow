@@ -9,6 +9,7 @@ mod input_listeners;
 mod pointer_constraints;
 pub mod protocol;
 mod scale;
+mod shm_subsurface;
 #[cfg(test)]
 mod tests;
 mod window;

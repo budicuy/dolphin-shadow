@@ -28,7 +28,6 @@ const ERROR_NOT_FOUND: u32 = 1168;
 const ERROR_INVALID_HANDLE: u32 = 6;
 const ERROR_INVALID_DATA: u32 = 13;
 const ERROR_INVALID_USER_BUFFER: u32 = 1784;
-const ERROR_INVALID_CLASS: u32 = 0xE000_0206;
 const ERROR_NO_SUCH_DEVINST: u32 = 0xE000_020B;
 const ERROR_NO_SUCH_DEVICE_INTERFACE: u32 = 0xE000_0213;
 
@@ -226,8 +225,9 @@ fn get_class_devs_impl(class_guid: *const [u8; 16], flags: u32) -> u64 {
         unsafe { class_guid.read_unaligned() == GUID_DEVINTERFACE_HID }
     };
     if !matches_hid && !wants_all {
-        set_last_error_code(ERROR_INVALID_CLASS);
-        return INVALID_HANDLE_VALUE;
+        // Sesuai Wine `dlls/setupapi/devinst.c`: class GUID non-HID tetap mengembalikan
+        // set `HDEVINFO` kosong yang valid agar loop `SetupDiEnumDeviceInfo` berhenti di `ERROR_NO_MORE_ITEMS`.
+        return insert_devinfo_set(Vec::new());
     }
     let snapshot = global_evdev_hub()
         .lock()
@@ -247,6 +247,18 @@ extern "win64" fn setup_di_get_class_devs_w(
     flags: u32,
 ) -> u64 {
     get_class_devs_impl(class_guid, flags)
+}
+
+extern "win64" fn setup_di_get_class_devs_ex_w(
+    class_guid: *const [u8; 16],
+    enumerator: *const u16,
+    hwnd_parent: u64,
+    flags: u32,
+    _device_info_set: u64,
+    _machine_name: *const u16,
+    _reserved: u64,
+) -> u64 {
+    setup_di_get_class_devs_w(class_guid, enumerator, hwnd_parent, flags)
 }
 
 extern "win64" fn setup_di_get_class_devs_a(
@@ -718,6 +730,7 @@ pub fn resolve_setupapi_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddres
     };
     let addr = match name {
         "SetupDiGetClassDevsW" => (setup_di_get_class_devs_w as *const ()).addr(),
+        "SetupDiGetClassDevsExW" => (setup_di_get_class_devs_ex_w as *const ()).addr(),
         "SetupDiGetClassDevsA" => (setup_di_get_class_devs_a as *const ()).addr(),
         "SetupDiEnumDeviceInterfaces" => (setup_di_enum_device_interfaces as *const ()).addr(),
         "SetupDiGetDeviceInterfaceDetailW" => {

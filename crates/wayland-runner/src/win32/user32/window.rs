@@ -7,7 +7,7 @@ use core::sync::atomic::Ordering;
 
 use smallvec::SmallVec;
 use windows_runtime::input::window_types::{
-    RectLayout, WindowClassRecord, WindowHandle,
+    MsgLayout, RectLayout, WindowClassRecord, WindowHandle,
 };
 use windows_runtime::Win32Error;
 
@@ -39,6 +39,82 @@ pub(super) extern "win64" fn user32_register_class_ex_w(wc_ptr: *const WndClassE
         wnd_extra: wc.wnd_extra,
     });
     linux_host::trace_named_call("user32.dll", "RegisterClassExW", u64::from(atom));
+    atom
+}
+
+fn read_ansi_cstr_as_wide(ptr: *const u8, max_len: usize) -> SmallVec<[u16; 64]> {
+    let mut out = SmallVec::new();
+    if ptr.is_null() || ptr.addr() <= 0xFFFF {
+        return out;
+    }
+    for i in 0..max_len {
+        // SAFETY: Pemanggil menjamin `ptr` C-string null-terminated.
+        let b = unsafe { ptr.add(i).read() };
+        if b == 0 {
+            break;
+        }
+        out.push(u16::from(b));
+    }
+    out
+}
+
+pub(super) extern "win64" fn user32_register_class_ex_a(wc_ptr: *const WndClassExWLayout) -> u16 {
+    if wc_ptr.is_null() {
+        linux_host::set_last_error_code(Win32Error::ERROR_INVALID_PARAMETER.0);
+        return 0;
+    }
+    // SAFETY: `WNDCLASSEXA` memiliki layout identik `WNDCLASSEXW` (80 byte) di Win64.
+    let wc = unsafe { &*wc_ptr };
+    let class_name = read_ansi_cstr_as_wide(wc.class_name.cast::<u8>(), 128);
+    if class_name.is_empty() {
+        linux_host::set_last_error_code(Win32Error::ERROR_INVALID_PARAMETER.0);
+        return 0;
+    }
+    let mut guard = state_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let atom = guard.registry.register_class(WindowClassRecord {
+        class_name,
+        window_proc: wc.wnd_proc,
+        instance: wc.instance,
+        style: wc.style,
+        cls_extra: wc.cls_extra,
+        wnd_extra: wc.wnd_extra,
+    });
+    linux_host::trace_named_call("user32.dll", "RegisterClassExA", u64::from(atom));
+    atom
+}
+
+pub(super) extern "win64" fn user32_register_class_a(wc_ptr: *const u8) -> u16 {
+    if wc_ptr.is_null() {
+        linux_host::set_last_error_code(Win32Error::ERROR_INVALID_PARAMETER.0);
+        return 0;
+    }
+    // SAFETY: `WNDCLASSA` Win64 berukuran 72 byte (`style:0`, `lpfnWndProc:8`, `cbClsExtra:16`,
+    // `cbWndExtra:20`, `hInstance:24`, `lpszClassName:64`).
+    let (style, wnd_proc, cls_extra, wnd_extra, instance, cname_ptr) = unsafe {
+        (
+            wc_ptr.cast::<u32>().read_unaligned(),
+            wc_ptr.add(8).cast::<u64>().read_unaligned(),
+            wc_ptr.add(16).cast::<i32>().read_unaligned(),
+            wc_ptr.add(20).cast::<i32>().read_unaligned(),
+            wc_ptr.add(24).cast::<u64>().read_unaligned(),
+            wc_ptr.add(64).cast::<*const u8>().read_unaligned(),
+        )
+    };
+    let class_name = read_ansi_cstr_as_wide(cname_ptr, 128);
+    if class_name.is_empty() {
+        linux_host::set_last_error_code(Win32Error::ERROR_INVALID_PARAMETER.0);
+        return 0;
+    }
+    let mut guard = state_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let atom = guard.registry.register_class(WindowClassRecord {
+        class_name,
+        window_proc: wnd_proc,
+        instance,
+        style,
+        cls_extra,
+        wnd_extra,
+    });
+    linux_host::trace_named_call("user32.dll", "RegisterClassA", u64::from(atom));
     atom
 }
 
@@ -120,9 +196,13 @@ pub(super) extern "win64" fn user32_create_window_ex_w(
     let class_name = {
         let guard = state_lock().lock().unwrap_or_else(|e| e.into_inner());
         if let Some(atom) = is_atom_ptr(class_name_ptr) {
-            match guard.registry.find_class_by_atom(atom) {
-                Some(rec) => rec.class_name.clone(),
-                None => SmallVec::new(),
+            if atom == 0x8002 {
+                SmallVec::from_slice(&[b'#' as u16, b'3' as u16, b'2' as u16, b'7' as u16, b'7' as u16, b'0' as u16])
+            } else {
+                match guard.registry.find_class_by_atom(atom) {
+                    Some(rec) => rec.class_name.clone(),
+                    None => SmallVec::new(),
+                }
             }
         } else {
             read_wide_cstr(class_name_ptr, 128)
@@ -139,14 +219,84 @@ pub(super) extern "win64" fn user32_create_window_ex_w(
     let is_child = (style & WS_CHILD) != 0 && parent != 0;
     let is_hidden = (style & WS_VISIBLE) == 0;
     let is_tiny = width > 0 && height > 0 && width <= 1 && height <= 1;
-    let skip_wayland = is_message_only || is_child || is_hidden || is_tiny;
+    let skip_activation = is_message_only || is_child || is_hidden || is_tiny;
+    let skip_wayland = skip_activation || should_skip_eager_toplevel(style, ex_style);
     let w = if width > 0 { width } else { 1280 };
     let h = if height > 0 { height } else { 720 };
     let left = if x == i32::MIN { 0 } else { x };
     let top = if y == i32::MIN { 0 } else { y };
 
+    let mut class_registered = {
+        let guard = state_lock().lock().unwrap_or_else(|e| e.into_inner());
+        guard.registry.find_class(&class_name).is_some()
+    };
+    if !class_registered && !class_name.is_empty() {
+        // Selaras Wine `user32`/`comctl32`: minta `comctl32.dll!RegisterClassNameW` mendaftarkan kelas kontrol umum.
+        let cc_name = b"comctl32.dll\0";
+        let h_cc = linux_host::win32::kernel32::win64_get_module_handle_a(cc_name.as_ptr());
+        if h_cc != 0 {
+            let p_reg = linux_host::win32::kernel32::win64_get_proc_address(
+                h_cc,
+                c"RegisterClassNameW".as_ptr().cast(),
+            );
+            if p_reg != 0 && let Ok(reg_addr) = usize::try_from(p_reg) {
+                let mut wide_nul: SmallVec<[u16; 128]> = SmallVec::new();
+                wide_nul.extend_from_slice(&class_name);
+                wide_nul.push(0);
+                // SAFETY: `p_reg` berasal dari ekspor `comctl32.dll!RegisterClassNameW` ber-ABI Win64.
+                let reg_fn: extern "win64" fn(*const u16) -> i32 = unsafe {
+                    core::mem::transmute(core::ptr::with_exposed_provenance::<()>(reg_addr))
+                };
+                if reg_fn(wide_nul.as_ptr()) != 0 {
+                    class_registered = true;
+                }
+            }
+        }
+    }
+    let _ = class_registered;
+
     let created_info = {
         let mut guard = state_lock().lock().unwrap_or_else(|e| e.into_inner());
+        if guard.registry.find_class(&class_name).is_none() {
+            let cname_lower = wide_to_utf8_string(&class_name).to_ascii_lowercase();
+            let builtin_proc: Option<u64> = if cname_lower == "#32770" {
+                Some(u64::try_from((dialog::user32_def_dlg_proc_w as *const ()).addr()).unwrap_or(0))
+            } else if cname_lower == "button" {
+                Some(u64::try_from((controls::button_wnd_proc as *const ()).addr()).unwrap_or(0))
+            } else if cname_lower == "edit" {
+                Some(u64::try_from((controls::edit_wnd_proc as *const ()).addr()).unwrap_or(0))
+            } else if cname_lower == "static" {
+                Some(u64::try_from((controls::static_wnd_proc as *const ()).addr()).unwrap_or(0))
+            } else if matches!(
+                cname_lower.as_str(),
+                "listbox"
+                    | "scrollbar"
+                    | "combobox"
+                    | "combolbox"
+                    | "mdiclient"
+                    | "syslistview32"
+                    | "richedit20w"
+                    | "richedit50w"
+                    | "msctls_progress32"
+                    | "systreeview32"
+                    | "systabcontrol32"
+                    | "tooltips_class32"
+            ) {
+                Some(u64::try_from((user32_def_window_proc_w as *const ()).addr()).unwrap_or(0))
+            } else {
+                None
+            };
+            if let Some(bp) = builtin_proc {
+                let _ = guard.registry.register_class(WindowClassRecord {
+                    class_name: class_name.clone(),
+                    window_proc: bp,
+                    instance: 0,
+                    style: 0,
+                    cls_extra: 0,
+                    wnd_extra: 48,
+                });
+            }
+        }
         if let Some(cls) = guard.registry.find_class(&class_name) {
             let wnd_proc = cls.window_proc;
             let win_rect = RectLayout {
@@ -229,43 +379,117 @@ pub(super) extern "win64" fn user32_create_window_ex_w(
         }
     };
 
-    let Some((hwnd, wnd_proc)) = created_info else {
+    let Some((hwnd, mut wnd_proc)) = created_info else {
         linux_host::trace_named_call("user32.dll", "CreateWindowExW", 0);
         return 0;
     };
-    if !skip_wayland {
+    let _ = (&title_utf8, skip_wayland);
+    {
+        let mut guard = state_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let meta = guard.window_meta.entry(hwnd).or_default();
+        meta.parent = parent;
+        meta.ctrl_id = menu;
+        meta.text = title.to_vec();
+    }
+    if !skip_activation {
         pump_wayland_events();
     }
-    if wnd_proc != 0 {
-        let cs = CreateStructWLayout {
-            lp_create_params: u64::try_from(param.addr()).unwrap_or(0),
-            h_instance: instance,
-            h_menu: menu,
-            hwnd_parent: parent,
-            cy: h,
-            cx: w,
-            y: top,
-            x: left,
-            style: i32::from_ne_bytes(style.to_ne_bytes()),
-            padding0: 0,
-            lpsz_name: u64::try_from(window_name_ptr.addr()).unwrap_or(0),
-            lpsz_class: u64::try_from(class_name_ptr.addr()).unwrap_or(0),
-            dw_ex_style: ex_style,
-            padding1: 0,
+    let cs = CreateStructWLayout {
+        lp_create_params: u64::try_from(param.addr()).unwrap_or(0),
+        h_instance: instance,
+        h_menu: menu,
+        hwnd_parent: parent,
+        cy: h,
+        cx: w,
+        y: top,
+        x: left,
+        style: i32::from_ne_bytes(style.to_ne_bytes()),
+        padding0: 0,
+        lpsz_name: u64::try_from(window_name_ptr.addr()).unwrap_or(0),
+        lpsz_class: u64::try_from(class_name_ptr.addr()).unwrap_or(0),
+        dw_ex_style: ex_style,
+        padding1: 0,
+    };
+    let cs_addr = u64::try_from(core::ptr::from_ref(&cs).addr()).unwrap_or(0);
+    // Panggil thread-local `WH_CBT` (`id_hook = 5`) hook `HCBT_CREATEWND (3)` sebelum `WM_NCCREATE`.
+    // Ini adalah mekanisme standar Windows yang dipakai MFC (`_AfxCbtFilterHook`) untuk meng-attach `CWnd*`
+    // dan men-subclass `GWLP_WNDPROC` sebelum `WM_NCCREATE`/`WM_CREATE`.
+    let cbt_procs: SmallVec<[u64; 4]> = {
+        let cur_tid = linux_host::platform::syscall::sys_gettid();
+        let guard = state_lock().lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .win_hooks
+            .iter()
+            .rev()
+            .filter_map(|&(_, id_hook, lpfn, tid)| {
+                if id_hook == 5 && tid == cur_tid && lpfn != 0 {
+                    Some(lpfn)
+                } else {
+                    None
+                }
+            })
+            .collect()
+    };
+    if !cbt_procs.is_empty() {
+        #[repr(C)]
+        struct CbtCreateWndWLayout {
+            lpcs: u64,
+            hwnd_insert_after: u64,
+        }
+        let cbt = CbtCreateWndWLayout {
+            lpcs: cs_addr,
+            hwnd_insert_after: 0,
         };
-        let cs_lp = i64::from_ne_bytes(
-            u64::try_from(core::ptr::from_ref(&cs).addr())
+        let cbt_lp = i64::from_ne_bytes(
+            u64::try_from(core::ptr::from_ref(&cbt).addr())
                 .unwrap_or(0)
                 .to_ne_bytes(),
         );
+        for lpfn in cbt_procs {
+            if let Ok(addr) = usize::try_from(lpfn) {
+                let ptr = core::ptr::with_exposed_provenance::<()>(addr);
+                // SAFETY: `lpfn` adalah `HOOKPROC` Win64 yang didaftarkan lewat `SetWindowsHookExW`.
+                let hook_fn: extern "win64" fn(i32, u64, i64) -> i64 =
+                    unsafe { core::mem::transmute(ptr) };
+                let _ = hook_fn(3 /* HCBT_CREATEWND */, hwnd, cbt_lp);
+            }
+        }
+        // Baca ulang `wnd_proc` karena CBT hook (seperti MFC) men-subclass `GWLP_WNDPROC`.
+        let guard = state_lock().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(rec) = guard.registry.get(WindowHandle(hwnd)) {
+            wnd_proc = rec.window_proc;
+        }
+    }
+    if wnd_proc != 0 {
+        let cs_lp = i64::from_ne_bytes(cs_addr.to_ne_bytes());
         let _ = call_wndproc_unlocked(wnd_proc, hwnd, WM_NCCREATE, 0, cs_lp);
+        // Baca ulang `wnd_proc` jika diubah saat `WM_NCCREATE`.
+        {
+            let guard = state_lock().lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(rec) = guard.registry.get(WindowHandle(hwnd)) {
+                wnd_proc = rec.window_proc;
+            }
+        }
         let _ = call_wndproc_unlocked(wnd_proc, hwnd, WM_CREATE, 0, cs_lp);
-        if !skip_wayland && (style & WS_VISIBLE) != 0 {
+        if !is_message_only && (style & WS_VISIBLE) != 0 {
+            let mut guard = state_lock().lock().unwrap_or_else(|e| e.into_inner());
+            guard.mark_needs_paint(hwnd);
+        }
+        if !skip_activation && (style & WS_VISIBLE) != 0 {
             deliver_window_activation_messages(wnd_proc, hwnd, w, h);
         }
     }
+    {
+        let guard = state_lock().lock().unwrap_or_else(|e| e.into_inner());
+        super::window_ipc::publish_windows_snapshot(&guard);
+    }
     linux_host::trace_named_call("user32.dll", "CreateWindowExW", hwnd);
     hwnd
+}
+
+pub(super) fn should_skip_eager_toplevel(style: u32, ex_style: u32) -> bool {
+    (style & WS_POPUP) != 0
+        || (ex_style & (WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_NOACTIVATE)) != 0
 }
 
 pub(super) fn deliver_window_activation_messages(wnd_proc: u64, hwnd: u64, w: i32, h: i32) {
@@ -284,36 +508,133 @@ pub(super) fn deliver_window_activation_messages(wnd_proc: u64, hwnd: u64, w: i3
 }
 
 pub(super) extern "win64" fn user32_def_window_proc_w(
-    _hwnd: u64,
+    hwnd: u64,
     msg: u32,
-    _wparam: u64,
-    _lparam: i64,
+    wparam: u64,
+    lparam: i64,
 ) -> i64 {
-    let ret = i64::from(msg == WM_NCCREATE);
+    if let Some(res) = controls::handle_common_window_msg(hwnd, msg, wparam, lparam) {
+        return res;
+    }
+    if msg == WM_CLOSE && hwnd != 0 {
+        let _ = user32_destroy_window(hwnd);
+        linux_host::trace_named_call("user32.dll", "DefWindowProcW", 0);
+        return 0;
+    }
+    if msg == WM_SYSCOMMAND && hwnd != 0 && (wparam & 0xFFF0) == SC_CLOSE {
+        let _ = user32_send_message_w(hwnd, WM_CLOSE, 0, 0);
+        linux_host::trace_named_call("user32.dll", "DefWindowProcW", 0);
+        return 0;
+    }
+    if msg == WM_PAINT && hwnd != 0 {
+        let mut guard = state_lock().lock().unwrap_or_else(|e| e.into_inner());
+        guard.clear_needs_paint(hwnd);
+    }
+    let ret = i64::from(msg == WM_NCCREATE || msg == WM_ERASEBKGND);
     linux_host::trace_named_call("user32.dll", "DefWindowProcW", u64::try_from(ret).unwrap_or(0));
     ret
 }
 
 pub(super) extern "win64" fn user32_destroy_window(hwnd: u64) -> i32 {
+    let wnd_proc = {
+        let guard = state_lock().lock().unwrap_or_else(|e| e.into_inner());
+        guard.registry.get(WindowHandle(hwnd)).map(|r| r.window_proc)
+    };
+    let Some(wnd_proc) = wnd_proc else {
+        linux_host::trace_named_call("user32.dll", "DestroyWindow", 0);
+        return 0;
+    };
+    if wnd_proc != 0 {
+        let _ = call_wndproc_unlocked(wnd_proc, hwnd, WM_DESTROY, 0, 0);
+        let _ = call_wndproc_unlocked(wnd_proc, hwnd, WM_NCDESTROY, 0, 0);
+    }
     let mut guard = state_lock().lock().unwrap_or_else(|e| e.into_inner());
+    super::overlay_ipc::remove_publisher_overlay(&mut guard, hwnd);
     release_pointer_lock_for_hwnd(&mut guard, hwnd);
     guard.dev_notifications.retain(|&(_, h, _, _)| h != hwnd);
     guard.child_hwnds.retain(|&h| h != hwnd);
+    guard.vulkan_hwnds.retain(|&h| h != hwnd);
+    scroll::cleanup_scroll_state(hwnd);
+    crate::win32::gdi32::canvas::drop_window_surface(hwnd);
     let Some(native_id) = guard.registry.destroy_window(WindowHandle(hwnd)) else {
         linux_host::trace_named_call("user32.dll", "DestroyWindow", 0);
         return 0;
     };
+    guard.window_meta.remove(&hwnd);
     if let Some(pos) = guard.windows.iter().position(|(id, _)| *id == native_id) {
-        let (_, wl_win) = guard.windows.swap_remove(pos);
+        let destroyed_surf = guard.windows[pos].1.surface;
+        // Hancurkan seluruh child `wl_subsurface` yang menempel ke permukaan ini terlebih dahulu.
+        let mut orphan_subsurfaces = Vec::new();
+        let mut idx = 0;
+        while idx < guard.windows.len() {
+            if guard.windows[idx].0 != native_id
+                && !guard.windows[idx].1.subsurface.is_null()
+                && guard.windows[idx].1.parent_surface == destroyed_surf
+            {
+                let (child_nid, child_win) = guard.windows.swap_remove(idx);
+                if let Some(child_hwnd) = guard.hwnd_owner_tids.iter().find_map(|&(h, _)| {
+                    (lookup_native_window_id(&guard.registry, h) == Some(child_nid)).then_some(h)
+                }) && let Some(rec) = guard.registry.get_mut(WindowHandle(child_hwnd))
+                {
+                    rec.native_handle = 0;
+                }
+                orphan_subsurfaces.push(child_win);
+            } else {
+                idx += 1;
+            }
+        }
         if let Some(conn) = guard.wayland.as_mut() {
-            conn.destroy_window(wl_win);
+            for child_win in orphan_subsurfaces {
+                conn.destroy_window(child_win);
+            }
+        }
+        if let Some(p2) = guard.windows.iter().position(|(id, _)| *id == native_id) {
+            let (_, wl_win) = guard.windows.swap_remove(p2);
+            if let Some(conn) = guard.wayland.as_mut() {
+                conn.destroy_window(wl_win);
+            }
         }
     }
-    if guard.active_hwnd == hwnd {
-        guard.active_hwnd = 0;
-    }
-    if guard.focus_hwnd == hwnd {
-        guard.focus_hwnd = 0;
+    if guard.active_hwnd == hwnd || guard.focus_hwnd == hwnd {
+        let candidate = pick_primary_hwnd(&guard);
+        let fallback = if candidate != 0
+            && candidate != hwnd
+            && !guard.message_only_hwnds.contains(&candidate)
+            && !guard.child_hwnds.contains(&candidate)
+            && guard.registry.get(WindowHandle(candidate)).is_some_and(|r| {
+                (r.style & WS_VISIBLE) != 0
+                    && (r.style & WS_CHILD) == 0
+                    && (r.style & 0x0800_0000) == 0 // !WS_DISABLED
+            }) {
+            candidate
+        } else {
+            0
+        };
+        if guard.active_hwnd == hwnd {
+            guard.active_hwnd = fallback;
+        }
+        if guard.focus_hwnd == hwnd {
+            guard.focus_hwnd = fallback;
+        }
+        if fallback != 0 {
+            let pt = guard.cursor_pos;
+            let time = guard.last_msg_time;
+            for (message, wp) in [(WM_ACTIVATEAPP, 1u64), (WM_ACTIVATE, 1u64), (WM_SETFOCUS, 0u64)] {
+                guard.push_msg_for_hwnd(
+                    fallback,
+                    MsgLayout {
+                        hwnd: fallback,
+                        message,
+                        padding0: 0,
+                        w_param: wp,
+                        l_param: 0,
+                        time,
+                        pt,
+                        padding1: 0,
+                    },
+                );
+            }
+        }
     }
     if guard.capture_hwnd == hwnd {
         guard.capture_hwnd = 0;
@@ -322,108 +643,8 @@ pub(super) extern "win64" fn user32_destroy_window(hwnd: u64) -> i32 {
     guard.dc_windows.retain(|&(_, h)| h != hwnd);
     guard.hwnd_owner_tids.retain(|&(h, _)| h != hwnd);
     guard.timers.retain(|t| t.hwnd != hwnd);
+    super::window_ipc::publish_windows_snapshot(&guard);
     linux_host::trace_named_call("user32.dll", "DestroyWindow", 1);
-    1
-}
-
-pub(super) extern "win64" fn user32_display_config_get_device_info(_header: *mut u8) -> u32 {
-    // ERROR_NOT_SUPPORTED = 50.
-    linux_host::trace_named_call("user32.dll", "DisplayConfigGetDeviceInfo", 50);
-    50
-}
-
-pub(super) extern "win64" fn user32_enum_display_monitors(
-    _hdc: u64,
-    _clip: *const RectLayout,
-    enum_proc: Option<extern "win64" fn(u64, u64, *mut RectLayout, i64) -> i32>,
-    data: i64,
-) -> i32 {
-    let Some(callback) = enum_proc else {
-        linux_host::trace_named_call("user32.dll", "EnumDisplayMonitors", 0);
-        return 0;
-    };
-    let (w, h) = {
-        let guard = state_lock().lock().unwrap_or_else(|e| e.into_inner());
-        guard
-            .wayland
-            .as_ref()
-            .map_or((1920, 1080), WaylandConnection::output_dimensions)
-    };
-    let mut rect = RectLayout {
-        left: 0,
-        top: 0,
-        right: w,
-        bottom: h,
-    };
-    let _ = callback(PRIMARY_MONITOR_HANDLE, 0, &mut rect, data);
-    linux_host::trace_named_call("user32.dll", "EnumDisplayMonitors", 1);
-    1
-}
-
-pub(crate) extern "win64" fn user32_enum_display_settings_w(
-    _device_name: *const u16,
-    mode_num: u32,
-    dev_mode_out: *mut DevModeWLayout,
-) -> i32 {
-    if mode_num != 0 && mode_num != u32::MAX && mode_num != u32::MAX - 1 {
-        return 0;
-    }
-    if dev_mode_out.is_null() {
-        linux_host::trace_named_call("user32.dll", "EnumDisplaySettingsW", 0);
-        return 0;
-    }
-    let (w, h) = {
-        let guard = state_lock().lock().unwrap_or_else(|e| e.into_inner());
-        guard
-            .wayland
-            .as_ref()
-            .map_or((1920, 1080), WaylandConnection::output_dimensions)
-    };
-    // SAFETY: Pemanggil Win64 menjamin `dev_mode_out` writable sepanjang `sizeof(DEVMODEW)`.
-    unsafe {
-        let dm = &mut *dev_mode_out;
-        dm.dm_size = u16::try_from(core::mem::size_of::<DevModeWLayout>()).unwrap_or(220);
-        dm.dm_fields = DM_BITSPERPEL | DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
-        dm.dm_bits_per_pel = 32;
-        dm.dm_pels_width = u32::try_from(w.max(1)).unwrap_or(1920);
-        dm.dm_pels_height = u32::try_from(h.max(1)).unwrap_or(1080);
-        dm.dm_display_frequency = 60;
-    }
-    linux_host::trace_named_call("user32.dll", "EnumDisplaySettingsW", 1);
-    1
-}
-
-/// user32_enum_display_settings_a - Mengisi `DEVMODEA` (156 byte) dengan dimensi layar Wayland saat ini.
-pub(crate) extern "win64" fn user32_enum_display_settings_a(
-    _device_name: *const u8,
-    mode_num: u32,
-    dev_mode_out: *mut DevModeALayout,
-) -> i32 {
-    if mode_num != 0 && mode_num != u32::MAX && mode_num != u32::MAX - 1 {
-        return 0;
-    }
-    if dev_mode_out.is_null() {
-        linux_host::trace_named_call("user32.dll", "EnumDisplaySettingsA", 0);
-        return 0;
-    }
-    let (w, h) = {
-        let guard = state_lock().lock().unwrap_or_else(|e| e.into_inner());
-        guard
-            .wayland
-            .as_ref()
-            .map_or((1920, 1080), WaylandConnection::output_dimensions)
-    };
-    // SAFETY: Pemanggil Win64 menjamin `dev_mode_out` writable sepanjang `sizeof(DEVMODEA)` (156 byte).
-    unsafe {
-        let dm = &mut *dev_mode_out;
-        dm.dm_size = u16::try_from(core::mem::size_of::<DevModeALayout>()).unwrap_or(156);
-        dm.dm_fields = DM_BITSPERPEL | DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
-        dm.dm_bits_per_pel = 32;
-        dm.dm_pels_width = u32::try_from(w.max(1)).unwrap_or(1920);
-        dm.dm_pels_height = u32::try_from(h.max(1)).unwrap_or(1080);
-        dm.dm_display_frequency = 60;
-    }
-    linux_host::trace_named_call("user32.dll", "EnumDisplaySettingsA", 1);
     1
 }
 
@@ -433,12 +654,18 @@ pub(super) extern "win64" fn user32_get_client_rect(hwnd: u64, rect_out: *mut Re
         return 0;
     }
     let guard = state_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let Some(rec) = guard.registry.get(WindowHandle(hwnd)) else {
-        linux_host::trace_named_call("user32.dll", "GetClientRect", 0);
-        return 0;
+    let rect = if let Some(rec) = guard.registry.get(WindowHandle(hwnd)) {
+        rec.client_rect
+    } else {
+        drop(guard);
+        let Some(remote) = super::window_ipc::query_remote_window(hwnd) else {
+            linux_host::trace_named_call("user32.dll", "GetClientRect", 0);
+            return 0;
+        };
+        remote.client_rect
     };
     // SAFETY: Pemanggil menjamin `rect_out` non-null dan writable 16 byte.
-    unsafe { rect_out.write(rec.client_rect) };
+    unsafe { rect_out.write(rect) };
     linux_host::trace_named_call("user32.dll", "GetClientRect", 1);
     1
 }
@@ -536,20 +763,14 @@ pub(super) extern "win64" fn user32_get_monitor_info_w(
 
 pub(super) extern "win64" fn user32_get_window_long_ptr_a(hwnd: u64, index: i32) -> u64 {
     let guard = state_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let val = guard
-        .registry
-        .get_window_long(WindowHandle(hwnd), index)
-        .unwrap_or(0);
+    let val = guard.get_window_long_ext(hwnd, index);
     linux_host::trace_named_call("user32.dll", "GetWindowLongPtrA", val);
     val
 }
 
 pub(super) extern "win64" fn user32_get_window_long_w(hwnd: u64, index: i32) -> i32 {
     let guard = state_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let val = guard
-        .registry
-        .get_window_long(WindowHandle(hwnd), index)
-        .unwrap_or(0);
+    let val = guard.get_window_long_ext(hwnd, index);
     let truncated = u32::try_from(val & 0xFFFF_FFFF).unwrap_or(0);
     linux_host::trace_named_call("user32.dll", "GetWindowLongW", u64::from(truncated));
     i32::from_ne_bytes(truncated.to_ne_bytes())
@@ -561,19 +782,36 @@ pub(super) extern "win64" fn user32_get_window_rect(hwnd: u64, rect_out: *mut Re
         return 0;
     }
     let guard = state_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let Some(rec) = guard.registry.get(WindowHandle(hwnd)) else {
-        linux_host::trace_named_call("user32.dll", "GetWindowRect", 0);
-        return 0;
+    let screen_rect = if let Some(rec) = guard.registry.get(WindowHandle(hwnd)) {
+        let (sx, sy) = window_screen_origin(&guard, hwnd);
+        let w = rec.window_rect.right.saturating_sub(rec.window_rect.left);
+        let h = rec.window_rect.bottom.saturating_sub(rec.window_rect.top);
+        RectLayout {
+            left: sx,
+            top: sy,
+            right: sx.saturating_add(w),
+            bottom: sy.saturating_add(h),
+        }
+    } else {
+        drop(guard);
+        let Some(remote) = super::window_ipc::query_remote_window(hwnd) else {
+            linux_host::trace_named_call("user32.dll", "GetWindowRect", 0);
+            return 0;
+        };
+        remote.window_rect
     };
     // SAFETY: Pemanggil menjamin `rect_out` non-null dan writable 16 byte.
-    unsafe { rect_out.write(rec.window_rect) };
+    unsafe { rect_out.write(screen_rect) };
     linux_host::trace_named_call("user32.dll", "GetWindowRect", 1);
     1
 }
 
 pub(super) extern "win64" fn user32_is_window(hwnd: u64) -> i32 {
-    let guard = state_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let alive = i32::from(guard.registry.is_window(WindowHandle(hwnd)));
+    let local_alive = {
+        let guard = state_lock().lock().unwrap_or_else(|e| e.into_inner());
+        guard.registry.is_window(WindowHandle(hwnd))
+    };
+    let alive = i32::from(local_alive || super::window_ipc::query_remote_window(hwnd).is_some());
     linux_host::trace_named_call("user32.dll", "IsWindow", u64::from(alive != 0));
     alive
 }
@@ -583,308 +821,4 @@ pub(super) extern "win64" fn user32_monitor_from_point(_pt_packed: u64, _flags: 
     PRIMARY_MONITOR_HANDLE
 }
 
-pub(super) extern "win64" fn user32_move_window(
-    hwnd: u64,
-    x: i32,
-    y: i32,
-    width: i32,
-    height: i32,
-    _repaint: i32,
-) -> i32 {
-    let mut guard = state_lock().lock().unwrap_or_else(|e| e.into_inner());
-    if !guard
-        .registry
-        .set_window_rect(WindowHandle(hwnd), x, y, width, height)
-    {
-        linux_host::trace_named_call("user32.dll", "MoveWindow", 0);
-        return 0;
-    }
-    if let Some(native_id) = guard.registry.get(WindowHandle(hwnd)).map(|r| r.native_handle)
-        && let Some(pos) = guard.windows.iter().position(|(id, _)| *id == native_id)
-    {
-        let mut wl_win = guard.windows.swap_remove(pos);
-        if let Some(conn) = guard.wayland.as_ref() {
-            conn.resize_window(&mut wl_win.1, width, height);
-        }
-        guard.windows.push(wl_win);
-    }
-    linux_host::trace_named_call("user32.dll", "MoveWindow", 1);
-    1
-}
-
-pub(super) extern "win64" fn user32_offset_rect(rect: *mut RectLayout, dx: i32, dy: i32) -> i32 {
-    if rect.is_null() {
-        linux_host::trace_named_call("user32.dll", "OffsetRect", 0);
-        return 0;
-    }
-    // SAFETY: Pemanggil menjamin `rect` non-null dan writable 16 byte.
-    unsafe { (*rect).offset_rect(dx, dy) };
-    linux_host::trace_named_call("user32.dll", "OffsetRect", 1);
-    1
-}
-
-pub(super) extern "win64" fn user32_query_display_config(
-    _flags: u32,
-    path_count: *mut u32,
-    _paths: *mut u8,
-    mode_count: *mut u32,
-    _modes: *mut u8,
-    _topology_id: *mut u32,
-) -> u32 {
-    if !path_count.is_null() {
-        // SAFETY: Pointer diperiksa non-null.
-        unsafe { path_count.write(0) };
-    }
-    if !mode_count.is_null() {
-        // SAFETY: Pointer diperiksa non-null.
-        unsafe { mode_count.write(0) };
-    }
-    linux_host::trace_named_call("user32.dll", "QueryDisplayConfig", u64::from(ERROR_SUCCESS));
-    ERROR_SUCCESS
-}
-
-pub(super) extern "win64" fn user32_set_rect(
-    rect: *mut RectLayout,
-    left: i32,
-    top: i32,
-    right: i32,
-    bottom: i32,
-) -> i32 {
-    if rect.is_null() {
-        linux_host::trace_named_call("user32.dll", "SetRect", 0);
-        return 0;
-    }
-    // SAFETY: Pemanggil menjamin `rect` non-null dan writable 16 byte.
-    unsafe { (*rect).set_rect(left, top, right, bottom) };
-    linux_host::trace_named_call("user32.dll", "SetRect", 1);
-    1
-}
-
-pub(super) extern "win64" fn user32_set_window_long_w(hwnd: u64, index: i32, new_long: i32) -> i32 {
-    let mut guard = state_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let val = u64::from(u32::from_ne_bytes(new_long.to_ne_bytes()));
-    let old = guard
-        .registry
-        .set_window_long(WindowHandle(hwnd), index, val)
-        .unwrap_or(0);
-    let truncated = u32::try_from(old & 0xFFFF_FFFF).unwrap_or(0);
-    linux_host::trace_named_call("user32.dll", "SetWindowLongW", u64::from(truncated));
-    i32::from_ne_bytes(truncated.to_ne_bytes())
-}
-
-pub(super) extern "win64" fn user32_set_window_pos(
-    hwnd: u64,
-    _insert_after: u64,
-    x: i32,
-    y: i32,
-    cx: i32,
-    cy: i32,
-    flags: u32,
-) -> i32 {
-    let (wnd_proc, resized, next_w, next_h) = {
-        let mut guard = state_lock().lock().unwrap_or_else(|e| e.into_inner());
-        let Some(rec) = guard.registry.get(WindowHandle(hwnd)) else {
-            linux_host::trace_named_call("user32.dll", "SetWindowPos", 0);
-            return 0;
-        };
-        let wnd_proc = rec.window_proc;
-        let next_x = if (flags & SWP_NOMOVE) != 0 {
-            rec.window_rect.left
-        } else {
-            x
-        };
-        let next_y = if (flags & SWP_NOMOVE) != 0 {
-            rec.window_rect.top
-        } else {
-            y
-        };
-        let next_w = if (flags & SWP_NOSIZE) != 0 {
-            rec.client_rect.right.saturating_sub(rec.client_rect.left)
-        } else {
-            cx
-        };
-        let next_h = if (flags & SWP_NOSIZE) != 0 {
-            rec.client_rect.bottom.saturating_sub(rec.client_rect.top)
-        } else {
-            cy
-        };
-        let native_id = rec.native_handle;
-        let _ = guard
-            .registry
-            .set_window_rect(WindowHandle(hwnd), next_x, next_y, next_w, next_h);
-        if (flags & SWP_NOSIZE) == 0
-            && let Some(pos) = guard.windows.iter().position(|(id, _)| *id == native_id)
-        {
-            let mut wl_win = guard.windows.swap_remove(pos);
-            if let Some(conn) = guard.wayland.as_ref() {
-                conn.resize_window(&mut wl_win.1, next_w, next_h);
-            }
-            guard.windows.push(wl_win);
-        }
-        (wnd_proc, (flags & SWP_NOSIZE) == 0, next_w, next_h)
-    };
-    if resized && wnd_proc != 0 {
-        let size_lp = i64::from(
-            ((u32::from_ne_bytes(next_h.max(0).to_ne_bytes()) & 0xFFFF) << 16)
-                | (u32::from_ne_bytes(next_w.max(0).to_ne_bytes()) & 0xFFFF),
-        );
-        let _ = call_wndproc_unlocked(wnd_proc, hwnd, WM_SIZE, 0, size_lp);
-    }
-    linux_host::trace_named_call("user32.dll", "SetWindowPos", 1);
-    1
-}
-
-/// resolve_user32_symbol - Resolver modul builtin `user32.dll` (25 simbol DXVK).
-///
-/// # Parameters
-/// - `lookup`: Lookup nama atau ordinal simbol.
-///
-/// # Returns
-/// `Some(VirtualAddress)` jika simbol termasuk 25 simbol `user32.dll` Wave 2B.
-pub(super) extern "win64" fn user32_system_parameters_info_w(
-    ui_action: u32,
-    ui_param: u32,
-    pv_param: *mut u8,
-    _f_win_ini: u32,
-) -> i32 {
-    const SPI_GETNONCLIENTMETRICS: u32 = 0x0029;
-    const SPI_GETFONTSMOOTHING: u32 = 0x004A;
-    const SPI_GETFONTSMOOTHINGTYPE: u32 = 0x200A;
-    const SPI_GETFONTSMOOTHINGCONTRAST: u32 = 0x200C;
-    const SPI_GETFONTSMOOTHINGORIENTATION: u32 = 0x2012;
-    const FE_FONTSMOOTHINGSTANDARD: u32 = 0x0001;
-    const FE_FONTSMOOTHINGORIENTATIONRGB: u32 = 0x0001;
-    const NCM_SIZE: usize = 504;
-    match ui_action {
-        SPI_GETFONTSMOOTHING | SPI_GETFONTSMOOTHINGTYPE | SPI_GETFONTSMOOTHINGCONTRAST | SPI_GETFONTSMOOTHINGORIENTATION => {
-            if pv_param.is_null() {
-                return 0;
-            }
-            let val = match ui_action {
-                SPI_GETFONTSMOOTHING => 1u32,
-                SPI_GETFONTSMOOTHINGTYPE => FE_FONTSMOOTHINGSTANDARD,
-                SPI_GETFONTSMOOTHINGCONTRAST => 1200u32,
-                _ => FE_FONTSMOOTHINGORIENTATIONRGB,
-            };
-            // SAFETY: Pemanggil Win64 menjamin `pv_param` writable 4 byte (`BOOL`/`UINT`) bila non-null.
-            unsafe { pv_param.cast::<u32>().write_unaligned(val) };
-            return 1;
-        }
-        _ => {}
-    }
-    if ui_action == SPI_GETNONCLIENTMETRICS && !pv_param.is_null() {
-        let cap = usize::try_from(ui_param).unwrap_or(0);
-        if cap >= 500 {
-            let write_len = cap.min(NCM_SIZE);
-            // SAFETY: Pemanggil Win64 menjamin `pv_param` writable sepanjang `ui_param`.
-            unsafe { core::ptr::write_bytes(pv_param, 0, write_len) };
-            let mut lf = [0u8; 92];
-            lf[0..4].copy_from_slice(&(-12i32).to_le_bytes());
-            lf[16..20].copy_from_slice(&400i32.to_le_bytes());
-            for (i, ch) in "DejaVu Sans\0".encode_utf16().enumerate() {
-                let off = 28 + i * 2;
-                lf[off..off + 2].copy_from_slice(&ch.to_le_bytes());
-            }
-            // SAFETY: `write_len >= 500` menjamin semua field berikut berada dalam buffer.
-            unsafe {
-                pv_param.cast::<u32>().write_unaligned(u32::try_from(write_len).unwrap_or(500));
-                pv_param.add(4).cast::<i32>().write_unaligned(1); // iBorderWidth
-                pv_param.add(8).cast::<i32>().write_unaligned(17); // iScrollWidth
-                pv_param.add(12).cast::<i32>().write_unaligned(17); // iScrollHeight
-                pv_param.add(16).cast::<i32>().write_unaligned(36); // iCaptionWidth
-                pv_param.add(20).cast::<i32>().write_unaligned(22); // iCaptionHeight
-                core::ptr::copy_nonoverlapping(lf.as_ptr(), pv_param.add(24), 92);
-                pv_param.add(116).cast::<i32>().write_unaligned(22); // iSmCaptionWidth
-                pv_param.add(120).cast::<i32>().write_unaligned(22); // iSmCaptionHeight
-                core::ptr::copy_nonoverlapping(lf.as_ptr(), pv_param.add(124), 92);
-                pv_param.add(216).cast::<i32>().write_unaligned(19); // iMenuWidth
-                pv_param.add(220).cast::<i32>().write_unaligned(19); // iMenuHeight
-                core::ptr::copy_nonoverlapping(lf.as_ptr(), pv_param.add(224), 92);
-                core::ptr::copy_nonoverlapping(lf.as_ptr(), pv_param.add(316), 92);
-                core::ptr::copy_nonoverlapping(lf.as_ptr(), pv_param.add(408), 92);
-                if write_len >= NCM_SIZE {
-                    pv_param.add(500).cast::<i32>().write_unaligned(4); // iPaddedBorderWidth
-                }
-            }
-        }
-    }
-    1
-}
-
-pub(super) extern "win64" fn user32_get_class_name_w(hwnd: u64, buf: *mut u16, max_count: i32) -> i32 {
-    if hwnd == 0 || buf.is_null() || max_count <= 0 {
-        return 0;
-    }
-    let name = {
-        let g = state_lock().lock().unwrap_or_else(|e| e.into_inner());
-        g.registry.get(WindowHandle(hwnd)).map(|r| r.class_name.clone())
-    };
-    let Some(name) = name else {
-        return 0;
-    };
-    let cap = usize::try_from(max_count).unwrap_or(0).saturating_sub(1);
-    let copy_len = name.len().min(cap);
-    // SAFETY: `buf` non-null dan pemanggil menjamin kapasitas minimal `max_count` elemen `u16`.
-    unsafe {
-        if copy_len > 0 {
-            core::ptr::copy_nonoverlapping(name.as_ptr(), buf, copy_len);
-        }
-        buf.add(copy_len).write(0);
-    }
-    i32::try_from(copy_len).unwrap_or(0)
-}
-
-pub(super) extern "win64" fn user32_get_class_name_a(hwnd: u64, buf: *mut u8, max_count: i32) -> i32 {
-    if hwnd == 0 || buf.is_null() || max_count <= 0 {
-        return 0;
-    }
-    let name = {
-        let g = state_lock().lock().unwrap_or_else(|e| e.into_inner());
-        g.registry.get(WindowHandle(hwnd)).map(|r| r.class_name.clone())
-    };
-    let Some(name) = name else {
-        return 0;
-    };
-    let utf8 = String::from_utf16_lossy(&name);
-    let bytes = utf8.as_bytes();
-    let cap = usize::try_from(max_count).unwrap_or(0).saturating_sub(1);
-    let copy_len = bytes.len().min(cap);
-    // SAFETY: `buf` non-null dan pemanggil menjamin kapasitas minimal `max_count` byte.
-    unsafe {
-        if copy_len > 0 {
-            core::ptr::copy_nonoverlapping(bytes.as_ptr(), buf, copy_len);
-        }
-        buf.add(copy_len).write(0);
-    }
-    i32::try_from(copy_len).unwrap_or(0)
-}
-
-pub(super) extern "win64" fn user32_enum_thread_windows(
-    _thread_id: u32,
-    callback: Option<extern "win64" fn(u64, i64) -> i32>,
-    l_param: i64,
-) -> i32 {
-    let Some(cb) = callback else {
-        return 0;
-    };
-    let mut hwnds = SmallVec::<[u64; 4]>::new();
-    {
-        let g = state_lock().lock().unwrap_or_else(|e| e.into_inner());
-        for candidate in [
-            g.active_hwnd,
-            g.focus_hwnd,
-            g.registry.foreground_window().map(|h| h.0).unwrap_or(0),
-        ] {
-            if candidate != 0 && !hwnds.contains(&candidate) {
-                hwnds.push(candidate);
-            }
-        }
-    }
-    for hwnd in hwnds {
-        if cb(hwnd, l_param) == 0 {
-            return 0;
-        }
-    }
-    1
-}
-
+pub(super) use super::window_props::*;

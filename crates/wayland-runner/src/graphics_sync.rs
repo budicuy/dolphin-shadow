@@ -7,6 +7,19 @@ use std::time::UNIX_EPOCH;
 const DXVK_REQUIRED_DLLS: &[&str] = &["d3d11.dll", "dxgi.dll"];
 const DXVK_ALL_DLLS: &[&str] = &["d3d11.dll", "dxgi.dll", "d3d10core.dll", "d3d9.dll"];
 const VKD3D_REQUIRED_DLLS: &[&str] = &["d3d12.dll", "d3d12core.dll"];
+const WINE_RUNTIME_REQUIRED_DLLS: &[&str] = &["vcruntime140.dll", "msvcp140.dll"];
+const WINE_RUNTIME_ALL_DLLS: &[&str] = &[
+    "vcruntime140.dll",
+    "vcruntime140_1.dll",
+    "msvcp140.dll",
+    "msvcp140_1.dll",
+    "msvcp140_2.dll",
+    "concrt140.dll",
+    "xaudio2_9.dll",
+    "comctl32.dll",
+    "riched20.dll",
+    "msftedit.dll",
+];
 
 /// GraphicsSource - Sumber direktori DLL grafis hasil resolusi env dan auto-discovery.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -26,6 +39,8 @@ pub(crate) struct SyncReport {
     pub(crate) dxvk_copied: usize,
     /// Jumlah DLL vkd3d-proton yang disalin ke `system32/`.
     pub(crate) vkd3d_copied: usize,
+    /// Jumlah DLL runtime open-source Wine (CRT/FAudio/UI) yang disalin ke `system32/`.
+    pub(crate) wine_runtime_copied: usize,
 }
 
 /// resolve_component_source - Menentukan sumber DLL komponen grafis berdasarkan env dan lokasi binary.
@@ -198,6 +213,7 @@ pub(crate) fn sync_graphics_dlls_to_prefix(
     is_child_process: bool,
     dxvk_source: &GraphicsSource,
     vkd3d_source: &GraphicsSource,
+    wine_runtime_source: &GraphicsSource,
 ) -> Result<SyncReport, String> {
     if is_child_process {
         return Ok(SyncReport::default());
@@ -211,9 +227,18 @@ pub(crate) fn sync_graphics_dlls_to_prefix(
         Some(dir) => sync_dir_dlls(&dir, &system32, VKD3D_REQUIRED_DLLS)?,
         None => 0,
     };
+    let wine_runtime_copied = match resolve_active_dir(
+        wine_runtime_source,
+        WINE_RUNTIME_REQUIRED_DLLS,
+        "wine-runtime",
+    )? {
+        Some(dir) => sync_dir_dlls(&dir, &system32, WINE_RUNTIME_ALL_DLLS)?,
+        None => 0,
+    };
     Ok(SyncReport {
         dxvk_copied,
         vkd3d_copied,
+        wine_runtime_copied,
     })
 }
 
@@ -288,15 +313,16 @@ mod tests {
         }
         let dxvk = GraphicsSource::Explicit(dxvk_dir);
         let vkd3d = GraphicsSource::Explicit(vkd3d_dir);
+        let wine_rt = GraphicsSource::Disabled;
 
-        let child_rep = match sync_graphics_dlls_to_prefix(&prefix, true, &dxvk, &vkd3d) {
+        let child_rep = match sync_graphics_dlls_to_prefix(&prefix, true, &dxvk, &vkd3d, &wine_rt) {
             Ok(r) => r,
             Err(e) => panic!("child sync failed: {e}"),
         };
         assert_eq!(child_rep, SyncReport::default());
         assert!(!prefix.join("drive_c/windows/system32/d3d11.dll").exists());
 
-        let root_rep = match sync_graphics_dlls_to_prefix(&prefix, false, &dxvk, &vkd3d) {
+        let root_rep = match sync_graphics_dlls_to_prefix(&prefix, false, &dxvk, &vkd3d, &wine_rt) {
             Ok(r) => r,
             Err(e) => panic!("root sync failed: {e}"),
         };
@@ -322,16 +348,31 @@ mod tests {
         }
         let dxvk = GraphicsSource::Explicit(dxvk_dir.clone());
         let vkd3d = GraphicsSource::Explicit(vkd3d_dir);
+        let wine_rt = GraphicsSource::Disabled;
 
-        let first = sync_graphics_dlls_to_prefix(&prefix, false, &dxvk, &vkd3d);
-        assert_eq!(first, Ok(SyncReport { dxvk_copied: 4, vkd3d_copied: 2 }));
+        let first = sync_graphics_dlls_to_prefix(&prefix, false, &dxvk, &vkd3d, &wine_rt);
+        assert_eq!(
+            first,
+            Ok(SyncReport {
+                dxvk_copied: 4,
+                vkd3d_copied: 2,
+                wine_runtime_copied: 0,
+            })
+        );
 
-        let second = sync_graphics_dlls_to_prefix(&prefix, false, &dxvk, &vkd3d);
+        let second = sync_graphics_dlls_to_prefix(&prefix, false, &dxvk, &vkd3d, &wine_rt);
         assert_eq!(second, Ok(SyncReport::default()));
 
         write_file(&dxvk_dir.join("d3d11.dll"), b"v2-updated-payload");
-        let third = sync_graphics_dlls_to_prefix(&prefix, false, &dxvk, &vkd3d);
-        assert_eq!(third, Ok(SyncReport { dxvk_copied: 1, vkd3d_copied: 0 }));
+        let third = sync_graphics_dlls_to_prefix(&prefix, false, &dxvk, &vkd3d, &wine_rt);
+        assert_eq!(
+            third,
+            Ok(SyncReport {
+                dxvk_copied: 1,
+                vkd3d_copied: 0,
+                wine_runtime_copied: 0,
+            })
+        );
         let got = std::fs::read(prefix.join("drive_c/windows/system32/d3d11.dll")).unwrap_or_default();
         assert_eq!(got, b"v2-updated-payload");
         let _ = std::fs::remove_dir_all(&root);
@@ -352,13 +393,22 @@ mod tests {
             false,
             &GraphicsSource::Explicit(ok_dir),
             &GraphicsSource::Disabled,
+            &GraphicsSource::Disabled,
         );
-        assert_eq!(ok_rep, Ok(SyncReport { dxvk_copied: 2, vkd3d_copied: 0 }));
+        assert_eq!(
+            ok_rep,
+            Ok(SyncReport {
+                dxvk_copied: 2,
+                vkd3d_copied: 0,
+                wine_runtime_copied: 0,
+            })
+        );
 
         let bad_rep = sync_graphics_dlls_to_prefix(
             &prefix,
             false,
             &GraphicsSource::Explicit(bad_dir),
+            &GraphicsSource::Disabled,
             &GraphicsSource::Disabled,
         );
         assert!(bad_rep.is_err());
@@ -380,6 +430,7 @@ mod tests {
             false,
             &GraphicsSource::Disabled,
             &GraphicsSource::Explicit(bad_dir),
+            &GraphicsSource::Disabled,
         );
         assert!(bad_rep.is_err());
 
@@ -388,8 +439,57 @@ mod tests {
             false,
             &GraphicsSource::Disabled,
             &GraphicsSource::Explicit(ok_dir),
+            &GraphicsSource::Disabled,
         );
-        assert_eq!(ok_rep, Ok(SyncReport { dxvk_copied: 0, vkd3d_copied: 2 }));
+        assert_eq!(
+            ok_rep,
+            Ok(SyncReport {
+                dxvk_copied: 0,
+                vkd3d_copied: 2,
+                wine_runtime_copied: 0,
+            })
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn graphics_sync_wine_runtime_syncs_all_ten_dlls_and_requires_crt_markers() {
+        let root = make_temp_dir("wine_rt");
+        let ok_dir = root.join("ok");
+        let bad_dir = root.join("bad");
+        let prefix = root.join("prefix");
+        for name in WINE_RUNTIME_ALL_DLLS {
+            write_file(&ok_dir.join(name), b"wine-pe-v1");
+        }
+        write_file(&bad_dir.join("vcruntime140.dll"), b"only-one");
+
+        let bad_rep = sync_graphics_dlls_to_prefix(
+            &prefix,
+            false,
+            &GraphicsSource::Disabled,
+            &GraphicsSource::Disabled,
+            &GraphicsSource::Explicit(bad_dir),
+        );
+        assert!(bad_rep.is_err());
+
+        let ok_rep = sync_graphics_dlls_to_prefix(
+            &prefix,
+            false,
+            &GraphicsSource::Disabled,
+            &GraphicsSource::Disabled,
+            &GraphicsSource::Explicit(ok_dir),
+        );
+        assert_eq!(
+            ok_rep,
+            Ok(SyncReport {
+                dxvk_copied: 0,
+                vkd3d_copied: 0,
+                wine_runtime_copied: 10,
+            })
+        );
+        for name in WINE_RUNTIME_ALL_DLLS {
+            assert!(prefix.join("drive_c/windows/system32").join(name).is_file());
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -401,6 +501,7 @@ mod tests {
         let rep = sync_graphics_dlls_to_prefix(
             &prefix,
             false,
+            &GraphicsSource::Auto(vec![missing.clone()]),
             &GraphicsSource::Auto(vec![missing.clone()]),
             &GraphicsSource::Auto(vec![missing]),
         );

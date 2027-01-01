@@ -406,12 +406,27 @@ pub(super) extern "win64" fn wh_crack_url(
     1
 }
 
-/// resolve_winhttp_symbol - Mencari alamat handler builtin `winhttp.dll` (21 simbol).
+extern "win64" fn wh_check_platform() -> i32 {
+    1
+}
+
+extern "win64" fn wh_ret_not_supported() -> u32 {
+    120 // ERROR_CALL_NOT_IMPLEMENTED
+}
+
+extern "win64" fn wh_free_proxy_result(_res: *mut u8) {}
+
+/// resolve_winhttp_symbol - Mencari alamat handler builtin `winhttp.dll`.
 pub fn resolve_winhttp_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> {
     let SymbolLookup::Name(name) = lookup else {
         return None;
     };
     let addr = match name {
+        "WinHttpCheckPlatform" => (wh_check_platform as *const ()).addr(),
+        "WinHttpCreateProxyResolver"
+        | "WinHttpGetProxyForUrlEx"
+        | "WinHttpGetProxyResult" => (wh_ret_not_supported as *const ()).addr(),
+        "WinHttpFreeProxyResult" => (wh_free_proxy_result as *const ()).addr(),
         "WinHttpAddRequestHeaders" => (wh_add_request_headers as *const ()).addr(),
         "WinHttpCloseHandle" => (wh_close_handle as *const ()).addr(),
         "WinHttpConnect" => (wh_connect as *const ()).addr(),

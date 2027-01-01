@@ -27,6 +27,7 @@ pub(super) struct WindowCallbackCtx {
     pub(super) scale_120: FractionalScale120,
     pub(super) fullscreen: bool,
     pub(super) configured: bool,
+    pub(super) needs_expose: bool,
     pub(super) closed: bool,
     pub(super) viewport: *mut c_void,
     pub(super) xdg_surface: *mut c_void,
@@ -144,6 +145,7 @@ pub(super) unsafe extern "C" fn on_xdg_surface_configure(
         )
     };
     ctx.configured = true;
+    ctx.needs_expose = true;
 }
 
 pub(super) static XDG_SURFACE_LISTENER: XdgSurfaceListener = XdgSurfaceListener {
@@ -232,12 +234,20 @@ pub struct WaylandWindowHandle {
     pub xdg_surface: *mut u8,
     /// Pointer `xdg_toplevel*` aktif.
     pub xdg_toplevel: *mut u8,
+    /// Pointer `wl_subsurface*` aktif bila jendela berupa subsurface dialog.
+    pub subsurface: *mut u8,
+    /// Pointer `wl_surface*` milik jendela induk bila jendela berupa subsurface.
+    pub parent_surface: *mut u8,
     /// Pointer `wp_viewport*` opsional untuk pemetaan 1:1 piksel fisik.
     pub(super) viewport: *mut u8,
     /// Pointer `wp_fractional_scale_v1*` opsional untuk menerima skala fraksional.
     pub(super) fractional_scale: *mut u8,
     pub(super) icon_buffer: *mut c_void,
     pub(super) _icon_backing: Option<CursorShmBacking>,
+    pub(super) shm_slots: [Option<(*mut c_void, CursorShmBacking)>; 2],
+    pub(super) shm_slot_idx: usize,
+    pub(super) shm_w: i32,
+    pub(super) shm_h: i32,
     pub(super) callback_ctx: Box<WindowCallbackCtx>,
 }
 
@@ -270,6 +280,11 @@ impl WaylandWindowHandle {
     /// configured - Mengembalikan `true` setelah `xdg_surface.configure` pertama di-ack.
     pub fn configured(&self) -> bool {
         self.callback_ctx.configured
+    }
+
+    /// take_needs_expose - Mengambil dan mereset flag expose pasca-`xdg_surface.configure`.
+    pub fn take_needs_expose(&mut self) -> bool {
+        core::mem::replace(&mut self.callback_ctx.needs_expose, false)
     }
 
     /// closed - Mengembalikan `true` setelah compositor mengirim `xdg_toplevel.close`.

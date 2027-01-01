@@ -2,6 +2,7 @@
 //! Proyeksi ABI Win32 grafis, audio, COM, jaringan HTTP, dan input untuk `wayland-runner`.
 
 pub mod gdi32;
+pub mod gdiplus;
 pub mod input_api;
 pub mod ole;
 pub mod user32;
@@ -10,7 +11,7 @@ pub mod winhttp;
 use linux_host::BuiltinRegistration;
 
 /// graphics_builtins - Mengembalikan seluruh registrasi modul DLL grafis, audio, COM, jaringan HTTP, dan input.
-pub fn graphics_builtins() -> [BuiltinRegistration; 12] {
+pub fn graphics_builtins() -> [BuiltinRegistration; 13] {
     [
         BuiltinRegistration {
             name: "user32.dll",
@@ -21,6 +22,11 @@ pub fn graphics_builtins() -> [BuiltinRegistration; 12] {
             name: "gdi32.dll",
             handle: gdi32::BUILTIN_GDI32_HANDLE,
             resolver: gdi32::resolve_gdi32_symbol,
+        },
+        BuiltinRegistration {
+            name: "gdiplus.dll",
+            handle: gdiplus::BUILTIN_GDIPLUS_HANDLE,
+            resolver: gdiplus::resolve_gdiplus_symbol,
         },
         BuiltinRegistration {
             name: "vulkan-1.dll",

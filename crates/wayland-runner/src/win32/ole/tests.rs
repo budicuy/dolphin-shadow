@@ -542,3 +542,68 @@ use portable_executable::SymbolLookup;
             assert_eq!(((*(*enumerator).vtbl).release)(enumerator), 0);
         }
     }
+
+    #[test]
+    fn ole_co_initialize_ex_sets_teb_reserved_for_ole_apartment_flags() {
+        let handle = std::thread::spawn(|| {
+            let Ok(mut ctx) = linux_host::runtime::thread::ThreadContext::allocate(
+                0x1_4000_0000,
+                0x7FFF_1000,
+                0x7FFF_0000,
+            ) else {
+                panic!("ThreadContext::allocate failed");
+            };
+            let self_ptr = core::ptr::from_mut(&mut ctx);
+            ctx.set_host_context_ptr(self_ptr);
+            assert_eq!(ctx.install_gs(), Ok(()));
+
+            let read_reserved_for_ole = || -> u64 {
+                let val: u64;
+                // SAFETY: `ctx.install_gs()` memasang TEB valid >= 0x1788 byte di `GS`.
+                unsafe {
+                    core::arch::asm!(
+                        "mov {}, gs:[0x1758]",
+                        out(reg) val,
+                        options(nostack, readonly, preserves_flags),
+                    );
+                }
+                val
+            };
+
+            assert_eq!(read_reserved_for_ole(), 0);
+            assert_eq!(ole_co_init_ex(0, 0), S_OK); // COINIT_MULTITHREADED
+            let tls_mta = read_reserved_for_ole();
+            assert_ne!(tls_mta, 0, "CoInitializeEx(MTA) must populate TEB->ReservedForOle (gs:[0x1758])");
+            // SAFETY: `tls_mta` adalah struct `oletls` valid minimal 0x28 byte.
+            let flags_mta = unsafe {
+                core::ptr::with_exposed_provenance::<u32>(usize::try_from(tls_mta + 0x14).unwrap_or(0))
+                    .read_unaligned()
+            };
+            assert_eq!(flags_mta & 0x140, 0x140, "MTA must set OLETLS_MULTITHREADED | OLETLS_DISABLE_OLE1DDE");
+            assert_eq!(flags_mta & 0x80, 0, "MTA must not set OLETLS_APARTMENTTHREADED");
+
+            // Nested init with same apartment returns S_FALSE (1); mismatched returns RPC_E_CHANGED_MODE.
+            assert_eq!(ole_co_init_ex(0, 0), 1);
+            assert_eq!(ole_co_init_ex(0, 2), 0x8001_0106);
+
+            ole_co_uninit();
+            assert_ne!(read_reserved_for_ole(), 0, "first CoUninitialize must keep TLS while refcount > 0");
+            ole_co_uninit();
+            assert_eq!(read_reserved_for_ole(), 0, "final CoUninitialize must clear TEB->ReservedForOle");
+
+            // STA via CoInitialize(NULL)
+            assert_eq!(ole_co_init(0), S_OK);
+            let tls_sta = read_reserved_for_ole();
+            assert_ne!(tls_sta, 0);
+            // SAFETY: `tls_sta` adalah struct `oletls` valid minimal 0x28 byte.
+            let flags_sta = unsafe {
+                core::ptr::with_exposed_provenance::<u32>(usize::try_from(tls_sta + 0x14).unwrap_or(0))
+                    .read_unaligned()
+            };
+            assert_eq!(flags_sta & 0x80, 0x80, "STA must set OLETLS_APARTMENTTHREADED");
+            assert_eq!(flags_sta & 0x100, 0, "STA must not set OLETLS_MULTITHREADED");
+            ole_co_uninit();
+            assert_eq!(read_reserved_for_ole(), 0);
+        });
+        if handle.join().is_err() { panic!("thread panicked"); }
+    }

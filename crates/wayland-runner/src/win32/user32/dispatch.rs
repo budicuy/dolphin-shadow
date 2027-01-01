@@ -286,7 +286,9 @@ pub fn resolve_user32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress>
     if let Some(raw) = resolve_user32_ext_base(name) {
         return Some(VirtualAddress::new(u64::try_from(raw).ok()?));
     }
-    let id = SymbolRegistry::graphics_base().resolve("user32.dll", name)?;
+    let Some(id) = SymbolRegistry::graphics_base().resolve("user32.dll", name) else {
+        return super::compat_ext::resolve_user32_compat_ext_symbol(name);
+    };
     let raw = match id {
         SymbolId::AdjustWindowRectEx => (user32_adjust_window_rect_ex as *const ()).addr(),
         SymbolId::ChangeDisplaySettingsExW => {

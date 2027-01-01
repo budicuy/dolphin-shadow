@@ -181,8 +181,10 @@ pub enum WaylandInputEvent {
 pub(super) type WlDisplayConnectFn = unsafe extern "C" fn(*const c_char) -> *mut c_void;
 pub(super) type WlDisplayDisconnectFn = unsafe extern "C" fn(*mut c_void);
 pub(super) type WlDisplayRoundtripFn = unsafe extern "C" fn(*mut c_void) -> c_int;
-pub(super) type WlDisplayDispatchFn = unsafe extern "C" fn(*mut c_void) -> c_int;
 pub(super) type WlDisplayDispatchPendingFn = unsafe extern "C" fn(*mut c_void) -> c_int;
+pub(super) type WlDisplayPrepareReadFn = unsafe extern "C" fn(*mut c_void) -> c_int;
+pub(super) type WlDisplayReadEventsFn = unsafe extern "C" fn(*mut c_void) -> c_int;
+pub(super) type WlDisplayCancelReadFn = unsafe extern "C" fn(*mut c_void);
 pub(super) type WlDisplayFlushFn = unsafe extern "C" fn(*mut c_void) -> c_int;
 pub(super) type WlDisplayGetFdFn = unsafe extern "C" fn(*mut c_void) -> c_int;
 pub(super) type WlProxyMarshalArrayFlagsFn = unsafe extern "C" fn(
@@ -203,8 +205,10 @@ pub(super) struct WaylandLibrary {
     pub(super) display_connect: WlDisplayConnectFn,
     pub(super) display_disconnect: WlDisplayDisconnectFn,
     pub(super) display_roundtrip: WlDisplayRoundtripFn,
-    pub(super) display_dispatch: WlDisplayDispatchFn,
     pub(super) display_dispatch_pending: WlDisplayDispatchPendingFn,
+    pub(super) display_prepare_read: WlDisplayPrepareReadFn,
+    pub(super) display_read_events: WlDisplayReadEventsFn,
+    pub(super) display_cancel_read: WlDisplayCancelReadFn,
     pub(super) display_flush: WlDisplayFlushFn,
     pub(super) display_get_fd: WlDisplayGetFdFn,
     pub(super) proxy_marshal_array_flags: WlProxyMarshalArrayFlagsFn,
@@ -213,6 +217,8 @@ pub(super) struct WaylandLibrary {
     pub(super) proxy_get_version: WlProxyGetVersionFn,
     pub(super) registry_iface: *const WlInterface,
     pub(super) compositor_iface: *const WlInterface,
+    pub(super) subcompositor_iface: *const WlInterface,
+    pub(super) subsurface_iface: *const WlInterface,
     pub(super) surface_iface: *const WlInterface,
     pub(super) seat_iface: *const WlInterface,
     pub(super) pointer_iface: *const WlInterface,
@@ -255,10 +261,14 @@ impl WaylandLibrary {
                 core::mem::transmute(lib.symbol("wl_display_disconnect")?.as_ptr());
             let display_roundtrip: WlDisplayRoundtripFn =
                 core::mem::transmute(lib.symbol("wl_display_roundtrip")?.as_ptr());
-            let display_dispatch: WlDisplayDispatchFn =
-                core::mem::transmute(lib.symbol("wl_display_dispatch")?.as_ptr());
             let display_dispatch_pending: WlDisplayDispatchPendingFn =
                 core::mem::transmute(lib.symbol("wl_display_dispatch_pending")?.as_ptr());
+            let display_prepare_read: WlDisplayPrepareReadFn =
+                core::mem::transmute(lib.symbol("wl_display_prepare_read")?.as_ptr());
+            let display_read_events: WlDisplayReadEventsFn =
+                core::mem::transmute(lib.symbol("wl_display_read_events")?.as_ptr());
+            let display_cancel_read: WlDisplayCancelReadFn =
+                core::mem::transmute(lib.symbol("wl_display_cancel_read")?.as_ptr());
             let display_flush: WlDisplayFlushFn =
                 core::mem::transmute(lib.symbol("wl_display_flush")?.as_ptr());
             let display_get_fd: WlDisplayGetFdFn =
@@ -274,6 +284,12 @@ impl WaylandLibrary {
 
             let registry_iface = lib.symbol("wl_registry_interface")?.as_ptr().cast();
             let compositor_iface = lib.symbol("wl_compositor_interface")?.as_ptr().cast();
+            let subcompositor_iface = lib
+                .symbol("wl_subcompositor_interface")
+                .map_or(core::ptr::null(), |s| s.as_ptr().cast());
+            let subsurface_iface = lib
+                .symbol("wl_subsurface_interface")
+                .map_or(core::ptr::null(), |s| s.as_ptr().cast());
             let surface_iface = lib.symbol("wl_surface_interface")?.as_ptr().cast();
             let seat_iface = lib.symbol("wl_seat_interface")?.as_ptr().cast();
             let pointer_iface = lib.symbol("wl_pointer_interface")?.as_ptr().cast();
@@ -305,8 +321,10 @@ impl WaylandLibrary {
                 display_connect,
                 display_disconnect,
                 display_roundtrip,
-                display_dispatch,
                 display_dispatch_pending,
+                display_prepare_read,
+                display_read_events,
+                display_cancel_read,
                 display_flush,
                 display_get_fd,
                 proxy_marshal_array_flags,
@@ -315,6 +333,8 @@ impl WaylandLibrary {
                 proxy_get_version,
                 registry_iface,
                 compositor_iface,
+                subcompositor_iface,
+                subsurface_iface,
                 surface_iface,
                 seat_iface,
                 pointer_iface,

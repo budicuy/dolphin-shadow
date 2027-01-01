@@ -47,6 +47,18 @@ pub const WL_SURFACE_COMMIT: u32 = 6;
 pub const WL_SURFACE_SET_BUFFER_SCALE: u32 = 8;
 /// Opcode `wl_surface.damage_buffer` (since v4).
 pub const WL_SURFACE_DAMAGE_BUFFER: u32 = 9;
+/// Opcode `wl_subcompositor.destroy` (since v1).
+pub const WL_SUBCOMPOSITOR_DESTROY: u32 = 0;
+/// Opcode `wl_subcompositor.get_subsurface` (since v1).
+pub const WL_SUBCOMPOSITOR_GET_SUBSURFACE: u32 = 1;
+/// Opcode `wl_subsurface.destroy` (since v1).
+pub const WL_SUBSURFACE_DESTROY: u32 = 0;
+/// Opcode `wl_subsurface.set_position` (since v1).
+pub const WL_SUBSURFACE_SET_POSITION: u32 = 1;
+/// Opcode `wl_subsurface.place_above` (since v1).
+pub const WL_SUBSURFACE_PLACE_ABOVE: u32 = 2;
+/// Opcode `wl_subsurface.set_desync` (since v1).
+pub const WL_SUBSURFACE_SET_DESYNC: u32 = 5;
 /// Opcode `wl_shm.create_pool` (since v1).
 pub const WL_SHM_CREATE_POOL: u32 = 0;
 /// Opcode `wl_shm.release` (since v2).
@@ -88,6 +100,8 @@ pub const XDG_SURFACE_SET_WINDOW_GEOMETRY: u32 = 3;
 pub const XDG_SURFACE_ACK_CONFIGURE: u32 = 4;
 /// Opcode `xdg_toplevel.destroy`.
 pub const XDG_TOPLEVEL_DESTROY: u32 = 0;
+/// Opcode `xdg_toplevel.set_parent`.
+pub const XDG_TOPLEVEL_SET_PARENT: u32 = 1;
 /// Opcode `xdg_toplevel.set_title`.
 pub const XDG_TOPLEVEL_SET_TITLE: u32 = 2;
 /// Opcode `xdg_toplevel.set_app_id`.

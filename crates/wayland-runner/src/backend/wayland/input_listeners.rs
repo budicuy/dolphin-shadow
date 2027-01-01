@@ -225,12 +225,13 @@ pub(super) unsafe extern "C" fn on_kbd_enter(
     data: *mut c_void,
     _kbd: *mut c_void,
     _serial: u32,
-    _surf: *mut c_void,
+    surf: *mut c_void,
     _keys: *mut c_void,
 ) {
     if !data.is_null() {
         // SAFETY: `data` menunjuk `Box<RegistryGlobals>` milik koneksi aktif.
         let globals = unsafe { &mut *data.cast::<RegistryGlobals>() };
+        globals.keyboard_surface = surf;
         globals.input_events.push(WaylandInputEvent::FocusGained);
     }
 }
@@ -238,11 +239,14 @@ pub(super) unsafe extern "C" fn on_kbd_leave(
     data: *mut c_void,
     _kbd: *mut c_void,
     _serial: u32,
-    _surf: *mut c_void,
+    surf: *mut c_void,
 ) {
     if !data.is_null() {
         // SAFETY: `data` menunjuk `Box<RegistryGlobals>` milik koneksi aktif.
         let globals = unsafe { &mut *data.cast::<RegistryGlobals>() };
+        if globals.keyboard_surface == surf {
+            globals.keyboard_surface = core::ptr::null_mut();
+        }
         globals.input_events.push(WaylandInputEvent::FocusLost);
     }
 }

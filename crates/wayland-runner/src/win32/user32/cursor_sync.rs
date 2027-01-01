@@ -65,7 +65,14 @@ pub(super) fn push_raw_packet(state: &mut User32State, target_hwnd: u64, pkt: Ra
     } else {
         target_hwnd
     };
-    let focused = state.focus_hwnd == 0 || state.focus_hwnd == dest_hwnd;
+    // Sesuai Win32 & Wine `server/queue.c:queue_rawinput_message`: `RIM_INPUT` (foreground)
+    // adalah status foreground proses (bukan `focus_hwnd == hwndTarget`), karena engine seperti
+    // UE4 (`UnrealRawInputWindow`) mendaftarkan `HWND_MESSAGE` yang tidak pernah memegang fokus.
+    let focused = state.focus_hwnd == 0
+        || state.focus_hwnd == dest_hwnd
+        || (state.message_only_hwnds.contains(&dest_hwnd)
+            && (state.focus_hwnd == target_hwnd
+                || state.registry.is_window(WindowHandle(state.focus_hwnd))));
     if let Some((hraw, wp)) = state.hub.push_raw_packet(pkt, focused) {
         let pt = state.cursor_pos;
         state.push_msg_for_hwnd(

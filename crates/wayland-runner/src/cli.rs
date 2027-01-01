@@ -24,7 +24,12 @@ pub(crate) struct ParsedRunArgs {
     pub(crate) block_first_net: bool,
     pub(crate) stub_wintrust: bool,
     pub(crate) compat_builtin_dos_stub: bool,
+    pub(crate) elevated_token: bool,
+    pub(crate) disabled_exes: Vec<String>,
+    pub(crate) system32_override_dlls: Vec<String>,
+    pub(crate) virtual_files: Vec<String>,
     pub(crate) driver_mode: Option<DriverMode>,
+    pub(crate) driver_service: Option<String>,
     pub(crate) trace_symbols: bool,
     pub(crate) trace_loader: bool,
     pub(crate) trace_module: Option<String>,
@@ -45,7 +50,12 @@ pub(crate) fn parse_run_args(args: &[String]) -> Result<ParsedRunArgs, String> {
     let mut block_first_net = false;
     let mut stub_wintrust = false;
     let mut compat_builtin_dos_stub = false;
+    let mut elevated_token = false;
+    let mut disabled_exes: Vec<String> = Vec::new();
+    let mut system32_override_dlls: Vec<String> = Vec::new();
+    let mut virtual_files: Vec<String> = Vec::new();
     let mut driver_mode: Option<DriverMode> = None;
+    let mut driver_service: Option<String> = None;
     let mut trace_symbols = false;
     let mut trace_loader = false;
     let mut trace_module: Option<String> = None;
@@ -135,11 +145,34 @@ pub(crate) fn parse_run_args(args: &[String]) -> Result<ParsedRunArgs, String> {
         } else if arg == "--compat-builtin-dos-stub" {
             compat_builtin_dos_stub = true;
             forwarded_flags.push(arg.clone());
+        } else if arg == "--elevated-token" {
+            elevated_token = true;
+            forwarded_flags.push(arg.clone());
+        } else if let Some(csv) = arg.strip_prefix("--disable-exe=") {
+            for item in csv.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                disabled_exes.push(item.to_string());
+            }
+            forwarded_flags.push(arg.clone());
+        } else if let Some(csv) = arg.strip_prefix("--system32-override=") {
+            for item in csv.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                system32_override_dlls.push(item.to_string());
+            }
+            forwarded_flags.push(arg.clone());
+        } else if let Some(csv) = arg.strip_prefix("--virtual-file=") {
+            for item in csv.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                virtual_files.push(item.to_string());
+            }
+            forwarded_flags.push(arg.clone());
         } else if let Some(mode_raw) = arg.strip_prefix("--driver-mode=") {
             let parsed = parse_driver_mode(mode_raw)
                 .map_err(|_| format!("invalid --driver-mode={mode_raw}\n{USAGE}"))?;
             driver_mode = Some(parsed);
             forwarded_flags.push(arg.clone());
+        } else if let Some(svc_raw) = arg.strip_prefix("--driver-service=") {
+            if svc_raw.is_empty() {
+                return Err(USAGE.to_string());
+            }
+            driver_service = Some(svc_raw.to_string());
         } else if arg == "--trace-loader" {
             trace_loader = true;
             forwarded_flags.push(arg.clone());
@@ -177,7 +210,12 @@ pub(crate) fn parse_run_args(args: &[String]) -> Result<ParsedRunArgs, String> {
         block_first_net,
         stub_wintrust,
         compat_builtin_dos_stub,
+        elevated_token,
+        disabled_exes,
+        system32_override_dlls,
+        virtual_files,
         driver_mode,
+        driver_service,
         trace_symbols,
         trace_loader,
         trace_module,
@@ -358,10 +396,22 @@ pub(crate) fn resolve_auto_drive_d_flag(
     if inside_drive_c {
         return None;
     }
-    Some((
-        exe_parent_abs.to_string(),
-        format!("--drive=D={exe_parent_abs}"),
-    ))
+    // Deteksi layout standar Unreal Engine (`<root>/<Project>/Binaries/Win64` dengan `<root>/Engine`)
+    // agar path relatif `../../../Engine` & `../../../<Project>` tetap dapat diakses pada drive `D:`.
+    let mut d_root = exe_parent_abs.to_string();
+    let p = std::path::Path::new(exe_parent_abs);
+    if let (Some(leaf), Some(bin_dir)) = (p.file_name(), p.parent())
+        && leaf.to_string_lossy().eq_ignore_ascii_case("Win64")
+        && bin_dir
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("Binaries"))
+        && let Some(project_dir) = bin_dir.parent()
+        && let Some(game_root) = project_dir.parent()
+        && game_root.join("Engine").is_dir()
+    {
+        d_root = game_root.to_string_lossy().to_string();
+    }
+    Some((d_root.clone(), format!("--drive=D={d_root}")))
 }
 
 /// resolve_prefix_path - Menyelesaikan path prefix dari CLI, env Proton/runner, atau default XDG `ThinPrefix`.

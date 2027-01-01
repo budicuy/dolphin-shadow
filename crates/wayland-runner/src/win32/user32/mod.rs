@@ -3,21 +3,30 @@
 
 mod abi;
 mod clipboard_timer;
+mod controls;
 mod cursor_sync;
+mod dialog;
+mod display_spi;
+mod compat_ext;
 mod dispatch;
 mod input_cursor;
 mod keyboard;
 mod message_pump;
+mod overlay_ipc;
+mod scroll;
 mod state;
 mod stubs;
 mod wayland_pump;
 mod window;
+mod window_props;
+mod window_ipc;
 #[cfg(test)]
 mod tests;
 
 use abi::*;
 use clipboard_timer::*;
 use cursor_sync::*;
+use display_spi::*;
 pub use dispatch::resolve_user32_symbol;
 use dispatch::*;
 use input_cursor::*;
@@ -40,4 +49,8 @@ pub(crate) use input_cursor::{
 pub(crate) use keyboard::{
     apply_keyboard_state, copy_keyboard_state, map_virtual_key, translate_vk_to_unicode,
 };
-pub(crate) use state::{active_wayland_display_ptr, lookup_wayland_window_ptrs};
+pub(crate) use message_pump::{release_dc_internal, user32_get_dc};
+pub(crate) use state::{
+    active_wayland_display_ptr, lookup_wayland_window_ptrs, mark_hwnd_vulkan,
+    present_software_window, resolve_paint_target_geometry, window_from_dc_internal,
+};

@@ -419,13 +419,21 @@ fn check_graphics_dlls(family: DistroFamily) -> DoctorCheck {
         exe_dir.as_deref(),
         cwd.as_deref(),
     );
+    let env_wine_rt = std::env::var("WIN64_WINE_RUNTIME_DIR").ok();
+    let wine_rt_src = resolve_component_source(
+        env_wine_rt.as_deref(),
+        "wine-runtime",
+        exe_dir.as_deref(),
+        cwd.as_deref(),
+    );
     let dxvk_ok = source_has_dlls(&dxvk_src, &["d3d11.dll", "dxgi.dll"]);
     let vkd3d_ok = source_has_dlls(&vkd3d_src, &["d3d12.dll", "d3d12core.dll"]);
-    if dxvk_ok && vkd3d_ok {
+    let wine_rt_ok = source_has_dlls(&wine_rt_src, &["vcruntime140.dll", "msvcp140.dll"]);
+    if dxvk_ok && vkd3d_ok && wine_rt_ok {
         DoctorCheck {
             name: "graphics-dlls",
             severity: CheckSeverity::Ok,
-            detail: "DXVK & vkd3d-proton DLLs ready".to_string(),
+            detail: "DXVK, vkd3d-proton & wine-runtime DLLs ready".to_string(),
             hint: None,
         }
     } else {
@@ -433,9 +441,10 @@ fn check_graphics_dlls(family: DistroFamily) -> DoctorCheck {
             name: "graphics-dlls",
             severity: CheckSeverity::Warn,
             detail: format!(
-                "dxvk={}, vkd3d-proton={}",
+                "dxvk={}, vkd3d-proton={}, wine-runtime={}",
                 if dxvk_ok { "ok" } else { "missing" },
-                if vkd3d_ok { "ok" } else { "missing" }
+                if vkd3d_ok { "ok" } else { "missing" },
+                if wine_rt_ok { "ok" } else { "missing" }
             ),
             hint: Some(distro_hint(family, DoctorHintTopic::GraphicsBundle)),
         }

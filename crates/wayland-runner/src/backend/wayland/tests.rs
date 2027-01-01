@@ -2,6 +2,7 @@
 //! Unit test klien Wayland, skala fraksional, kursor LRU, dan constraint pointer.
 
 use super::*;
+use super::pointer_constraints::{DisplayPumpOps, pump_display_step};
 use crate::backend::input::xkb::{XkbKeyText, XkbKeymapState};
 use crate::backend::wayland::protocol::{
     WL_MARSHAL_FLAG_DESTROY, WL_SURFACE_COMMIT, WP_CURSOR_SHAPE_DEFAULT, WlArray,
@@ -142,6 +143,7 @@ use core::ffi::c_void;
             scale_120: FractionalScale120::UNITY,
             fullscreen: false,
             configured: false,
+            needs_expose: false,
             closed: false,
             viewport: core::ptr::null_mut(),
             xdg_surface: core::ptr::null_mut(),
@@ -205,6 +207,7 @@ use core::ffi::c_void;
             scale_120: scale_150,
             fullscreen: false,
             configured: false,
+            needs_expose: false,
             closed: false,
             viewport: core::ptr::null_mut(),
             xdg_surface: core::ptr::null_mut(),
@@ -293,6 +296,7 @@ use core::ffi::c_void;
             proxy_add_listener: lib.proxy_add_listener,
             proxy_get_version: lib.proxy_get_version,
             compositor_iface: lib.compositor_iface,
+            subcompositor_iface: lib.subcompositor_iface,
             seat_iface: lib.seat_iface,
             pointer_iface: lib.pointer_iface,
             keyboard_iface: lib.keyboard_iface,
@@ -311,6 +315,7 @@ use core::ffi::c_void;
             cursor_shape_dev_iface: lib.cursor_shape.device,
             toplevel_icon_mgr_iface: lib.toplevel_icon.manager,
             compositor: core::ptr::null_mut(),
+            subcompositor: core::ptr::null_mut(),
             shm: core::ptr::null_mut(),
             wm_base: core::ptr::null_mut(),
             seat: core::ptr::null_mut(),
@@ -346,6 +351,8 @@ use core::ffi::c_void;
             pointer_locked: false,
             pointer_confined: false,
             pointer_inside: false,
+            pointer_surface: core::ptr::null_mut(),
+            keyboard_surface: core::ptr::null_mut(),
             pointer_enter_serial: 0,
             cursor_hidden: false,
             output_width: 1920,
@@ -639,4 +646,116 @@ use core::ffi::c_void;
             plan_visible_cursor_action(false, false, false),
             VisibleCursorAction::NoOp
         );
+    }
+
+    #[test]
+    fn wayland_pump_display_step_follows_mt_safe_prepare_read_protocol() {
+        use core::cell::RefCell;
+
+        // 1) Idle (poll timeout): harus memanggil cancel_read, tidak pernah read_events.
+        let ops = RefCell::new(Vec::<&'static str>::new());
+        let ok = pump_display_step(
+            DisplayPumpOps {
+                prepare_read: || {
+                    ops.borrow_mut().push("prepare");
+                    0
+                },
+                dispatch_pending: || {
+                    ops.borrow_mut().push("dispatch");
+                    0
+                },
+                flush: || {
+                    ops.borrow_mut().push("flush");
+                    0
+                },
+                get_fd: || 42,
+                poll_fd: |fd, t| {
+                    assert_eq!((fd, t), (42, 0));
+                    ops.borrow_mut().push("poll");
+                    (0, 0)
+                },
+                read_events: || {
+                    ops.borrow_mut().push("read");
+                    0
+                },
+                cancel_read: || ops.borrow_mut().push("cancel"),
+            },
+            0,
+        );
+        assert!(ok);
+        assert_eq!(
+            *ops.borrow(),
+            vec!["prepare", "flush", "poll", "cancel", "flush"]
+        );
+
+        // 2) Queue kotor (prepare=-1 sekali) lalu POLLIN: dispatch -> prepare -> flush -> poll -> read -> dispatch -> flush.
+        let ops2 = RefCell::new(Vec::<&'static str>::new());
+        let mut prep_calls = 0;
+        let ok2 = pump_display_step(
+            DisplayPumpOps {
+                prepare_read: || {
+                    ops2.borrow_mut().push("prepare");
+                    prep_calls += 1;
+                    if prep_calls == 1 { -1 } else { 0 }
+                },
+                dispatch_pending: || {
+                    ops2.borrow_mut().push("dispatch");
+                    0
+                },
+                flush: || {
+                    ops2.borrow_mut().push("flush");
+                    0
+                },
+                get_fd: || 7,
+                poll_fd: |_, _| {
+                    ops2.borrow_mut().push("poll");
+                    (1, 0x0001)
+                },
+                read_events: || {
+                    ops2.borrow_mut().push("read");
+                    0
+                },
+                cancel_read: || ops2.borrow_mut().push("cancel"),
+            },
+            0,
+        );
+        assert!(ok2);
+        assert_eq!(
+            *ops2.borrow(),
+            vec!["prepare", "dispatch", "prepare", "flush", "poll", "read", "dispatch", "flush"]
+        );
+
+        // 3) POLLHUP: harus cancel_read dan mengembalikan false (disconnected).
+        let mut cancelled = false;
+        let ok3 = pump_display_step(
+            DisplayPumpOps {
+                prepare_read: || 0,
+                dispatch_pending: || 0,
+                flush: || 0,
+                get_fd: || 7,
+                poll_fd: |_, _| (1, 0x0010),
+                read_events: || panic!("read_events must not run on POLLHUP"),
+                cancel_read: || cancelled = true,
+            },
+            0,
+        );
+        assert!(!ok3);
+        assert!(cancelled);
+
+        // 4) fd < 0: harus cancel_read agar reader_count dilepas.
+        let mut cancelled_fd = false;
+        let ok4 = pump_display_step(
+            DisplayPumpOps {
+                prepare_read: || 0,
+                dispatch_pending: || 0,
+                flush: || 0,
+                get_fd: || -1,
+                poll_fd: |_, _| panic!("poll must not run when fd < 0"),
+                read_events: || panic!("read_events must not run when fd < 0"),
+                cancel_read: || cancelled_fd = true,
+            },
+            0,
+        );
+        assert!(ok4);
+        assert!(cancelled_fd);
     }

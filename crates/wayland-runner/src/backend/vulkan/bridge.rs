@@ -179,6 +179,192 @@ static RAW_CREATE_WAYLAND_SURFACE: AtomicUsize = AtomicUsize::new(0);
 static RAW_WAYLAND_PRESENT_SUPPORT: AtomicUsize = AtomicUsize::new(0);
 static RAW_INST_QUEUE_PRESENT: AtomicUsize = AtomicUsize::new(0);
 static RAW_DEV_QUEUE_PRESENT: AtomicUsize = AtomicUsize::new(0);
+static RAW_GET_SURFACE_FORMATS: AtomicUsize = AtomicUsize::new(0);
+static RAW_GET_SURFACE_FORMATS2: AtomicUsize = AtomicUsize::new(0);
+
+const VK_FORMAT_R8G8B8A8_UNORM: u32 = 37;
+const VK_FORMAT_R8G8B8A8_SRGB: u32 = 43;
+const VK_FORMAT_B8G8R8A8_UNORM: u32 = 44;
+const VK_FORMAT_B8G8R8A8_SRGB: u32 = 50;
+const VK_COLOR_SPACE_SRGB_NONLINEAR_KHR: u32 = 0;
+
+/// VkSurfaceFormatKhr - Layout ABI `VkSurfaceFormatKHR` (8 byte).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct VkSurfaceFormatKhr {
+    pub(super) format: u32,
+    pub(super) color_space: u32,
+}
+
+/// VkSurfaceFormat2Khr - Layout ABI `VkSurfaceFormat2KHR` (24 byte pada x86-64).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(super) struct VkSurfaceFormat2Khr {
+    pub(super) s_type: u32,
+    pub(super) p_next: *mut u8,
+    pub(super) surface_format: VkSurfaceFormatKhr,
+}
+
+const _: () = assert!(core::mem::size_of::<VkSurfaceFormatKhr>() == 8);
+const _: () = assert!(core::mem::size_of::<VkSurfaceFormat2Khr>() == 24);
+const _: () = assert!(core::mem::offset_of!(VkSurfaceFormat2Khr, surface_format) == 16);
+
+type SysVkGetSurfaceFormats =
+    unsafe extern "C" fn(u64, u64, *mut u32, *mut VkSurfaceFormatKhr) -> i32;
+type SysVkGetSurfaceFormats2 =
+    unsafe extern "C" fn(u64, *const u8, *mut u32, *mut VkSurfaceFormat2Khr) -> i32;
+
+fn is_preferred_sdr_format(sf: VkSurfaceFormatKhr) -> bool {
+    sf.color_space != VK_COLOR_SPACE_SRGB_NONLINEAR_KHR
+        || matches!(
+            sf.format,
+            VK_FORMAT_R8G8B8A8_UNORM
+                | VK_FORMAT_R8G8B8A8_SRGB
+                | VK_FORMAT_B8G8R8A8_UNORM
+                | VK_FORMAT_B8G8R8A8_SRGB
+        )
+}
+
+/// filter_sdr_a2b10g10r10 - Membatasi `SRGB_NONLINEAR` ke format 8-bit standar bila tersedia.
+///
+/// Pada Wayland/NVIDIA + DXVK 3.2.1, swapchain SDR >8-bit (`A2B10G10R10_UNORM_PACK32` dan
+/// `R16G16B16A16_SFLOAT`) membuat `DXVK_HUD` tidak tampil, sedangkan ruang warna HDR10 tetap utuh.
+fn filter_sdr_a2b10g10r10(formats: &mut Vec<VkSurfaceFormatKhr>) {
+    if formats.iter().any(|sf| {
+        sf.color_space == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR && is_preferred_sdr_format(*sf)
+    }) {
+        formats.retain(|sf| is_preferred_sdr_format(*sf));
+    }
+}
+
+fn filter_sdr_a2b10g10r10_v2(formats: &mut Vec<VkSurfaceFormat2Khr>) {
+    if formats.iter().any(|sf| {
+        sf.surface_format.color_space == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR
+            && is_preferred_sdr_format(sf.surface_format)
+    }) {
+        formats.retain(|sf| is_preferred_sdr_format(sf.surface_format));
+    }
+}
+
+extern "win64" fn vk_get_physical_device_surface_formats_khr(
+    physical_device: u64,
+    surface: u64,
+    count_out: *mut u32,
+    formats_out: *mut VkSurfaceFormatKhr,
+) -> i32 {
+    let raw_fn = RAW_GET_SURFACE_FORMATS.load(Ordering::Acquire);
+    if raw_fn == 0 || count_out.is_null() {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    // SAFETY: `raw_fn` berasal dari `libvulkan.so.1` sesuai signature `vkGetPhysicalDeviceSurfaceFormatsKHR`.
+    let f: SysVkGetSurfaceFormats = unsafe { core::mem::transmute(raw_fn) };
+    let mut host_count: u32 = 0;
+    // SAFETY: Panggilan query jumlah format.
+    let rc0 = unsafe { f(physical_device, surface, &mut host_count, core::ptr::null_mut()) };
+    if rc0 != VK_SUCCESS {
+        return rc0;
+    }
+    let mut formats = vec![
+        VkSurfaceFormatKhr {
+            format: 0,
+            color_space: 0,
+        };
+        usize::try_from(host_count).unwrap_or(0)
+    ];
+    let mut fetched = host_count;
+    if fetched > 0 {
+        // SAFETY: `formats` valid sepanjang `fetched` elemen.
+        let rc1 = unsafe { f(physical_device, surface, &mut fetched, formats.as_mut_ptr()) };
+        if rc1 != VK_SUCCESS && rc1 != VK_INCOMPLETE {
+            return rc1;
+        }
+        formats.truncate(usize::try_from(fetched).unwrap_or(formats.len()));
+    }
+    filter_sdr_a2b10g10r10(&mut formats);
+    let total = u32::try_from(formats.len()).unwrap_or(0);
+    if formats_out.is_null() {
+        // SAFETY: `count_out` sudah diverifikasi non-null.
+        unsafe { count_out.write(total) };
+        return VK_SUCCESS;
+    }
+    // SAFETY: `count_out` berisi kapasitas buffer pemanggil.
+    let cap = usize::try_from(unsafe { count_out.read() }).unwrap_or(0);
+    let n = cap.min(formats.len());
+    // SAFETY: `formats_out` writable sepanjang `n` elemen.
+    unsafe {
+        if n > 0 {
+            core::ptr::copy_nonoverlapping(formats.as_ptr(), formats_out, n);
+        }
+        count_out.write(u32::try_from(n).unwrap_or(0));
+    }
+    if n < formats.len() {
+        VK_INCOMPLETE
+    } else {
+        VK_SUCCESS
+    }
+}
+
+extern "win64" fn vk_get_physical_device_surface_formats2_khr(
+    physical_device: u64,
+    surface_info: *const u8,
+    count_out: *mut u32,
+    formats_out: *mut VkSurfaceFormat2Khr,
+) -> i32 {
+    let raw_fn = RAW_GET_SURFACE_FORMATS2.load(Ordering::Acquire);
+    if raw_fn == 0 || count_out.is_null() {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    // SAFETY: `raw_fn` berasal dari `libvulkan.so.1` sesuai signature `vkGetPhysicalDeviceSurfaceFormats2KHR`.
+    let f: SysVkGetSurfaceFormats2 = unsafe { core::mem::transmute(raw_fn) };
+    let mut host_count: u32 = 0;
+    // SAFETY: Panggilan query jumlah format.
+    let rc0 = unsafe { f(physical_device, surface_info, &mut host_count, core::ptr::null_mut()) };
+    if rc0 != VK_SUCCESS {
+        return rc0;
+    }
+    let mut formats = vec![
+        VkSurfaceFormat2Khr {
+            s_type: 1_000_119_002, // VK_STRUCTURE_TYPE_SURFACE_FORMAT_2_KHR
+            p_next: core::ptr::null_mut(),
+            surface_format: VkSurfaceFormatKhr {
+                format: 0,
+                color_space: 0,
+            },
+        };
+        usize::try_from(host_count).unwrap_or(0)
+    ];
+    let mut fetched = host_count;
+    if fetched > 0 {
+        // SAFETY: `formats` valid sepanjang `fetched` elemen.
+        let rc1 = unsafe { f(physical_device, surface_info, &mut fetched, formats.as_mut_ptr()) };
+        if rc1 != VK_SUCCESS && rc1 != VK_INCOMPLETE {
+            return rc1;
+        }
+        formats.truncate(usize::try_from(fetched).unwrap_or(formats.len()));
+    }
+    filter_sdr_a2b10g10r10_v2(&mut formats);
+    let total = u32::try_from(formats.len()).unwrap_or(0);
+    if formats_out.is_null() {
+        // SAFETY: `count_out` sudah diverifikasi non-null.
+        unsafe { count_out.write(total) };
+        return VK_SUCCESS;
+    }
+    // SAFETY: `count_out` berisi kapasitas buffer pemanggil.
+    let cap = usize::try_from(unsafe { count_out.read() }).unwrap_or(0);
+    let n = cap.min(formats.len());
+    // SAFETY: `formats_out` writable sepanjang `n` elemen.
+    unsafe {
+        if n > 0 {
+            core::ptr::copy_nonoverlapping(formats.as_ptr(), formats_out, n);
+        }
+        count_out.write(u32::try_from(n).unwrap_or(0));
+    }
+    if n < formats.len() {
+        VK_INCOMPLETE
+    } else {
+        VK_SUCCESS
+    }
+}
 
 impl VulkanLibrary {
     pub(super) fn get() -> Result<&'static Self, String> {
@@ -482,6 +668,7 @@ extern "win64" fn vk_create_win32_surface_khr(
     // SAFETY: `wl_display` dan `wl_surface` adalah pointer asli `libwayland-client.so.0`.
     let rc = unsafe { create_fn(instance, &wayland_info, allocator_ptr, surface_out) };
     let surface_handle = if rc == VK_SUCCESS {
+        crate::win32::user32::mark_hwnd_vulkan(win32_info.hwnd);
         // SAFETY: `surface_out` telah diverifikasi non-null di awal fungsi.
         unsafe { *surface_out }
     } else {
@@ -721,6 +908,24 @@ extern "win64" fn vk_get_instance_proc_addr(instance: u64, name_ptr: *const u8) 
         RAW_INST_QUEUE_PRESENT.store(raw.addr(), Ordering::Release);
         return (vk_inst_queue_present_khr as *const ()).addr();
     }
+    if name == "vkGetPhysicalDeviceSurfaceFormatsKHR" {
+        // SAFETY: Query pointer asli dari `libvulkan.so.1`.
+        let raw = unsafe { (vk.get_instance_proc_addr)(instance, name_ptr.cast::<c_char>()) };
+        if raw.is_null() {
+            return 0;
+        }
+        RAW_GET_SURFACE_FORMATS.store(raw.addr(), Ordering::Release);
+        return (vk_get_physical_device_surface_formats_khr as *const ()).addr();
+    }
+    if name == "vkGetPhysicalDeviceSurfaceFormats2KHR" {
+        // SAFETY: Query pointer asli dari `libvulkan.so.1`.
+        let raw = unsafe { (vk.get_instance_proc_addr)(instance, name_ptr.cast::<c_char>()) };
+        if raw.is_null() {
+            return 0;
+        }
+        RAW_GET_SURFACE_FORMATS2.store(raw.addr(), Ordering::Release);
+        return (vk_get_physical_device_surface_formats2_khr as *const ()).addr();
+    }
     // SAFETY: Query pointer SysV asli dari `libvulkan.so.1`; JANGAN pernah dikembalikan mentah!
     let raw = unsafe { (vk.get_instance_proc_addr)(instance, name_ptr.cast::<c_char>()) };
     if raw.is_null() {
@@ -795,202 +1000,5 @@ pub fn resolve_vulkan1_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn vulkan_bridge_abi_structs_match_spec() {
-        assert_eq!(core::mem::size_of::<VkExtensionProperties>(), 260);
-        assert_eq!(core::mem::offset_of!(VkExtensionProperties, spec_version), 256);
-        assert_eq!(core::mem::size_of::<VkInstanceCreateInfo>(), 64);
-        assert_eq!(core::mem::offset_of!(VkInstanceCreateInfo, enabled_extension_count), 48);
-        assert_eq!(core::mem::offset_of!(VkInstanceCreateInfo, pp_enabled_extension_names), 56);
-        assert_eq!(core::mem::size_of::<VkWin32SurfaceCreateInfoKhr>(), 40);
-        assert_eq!(core::mem::offset_of!(VkWin32SurfaceCreateInfoKhr, hwnd), 32);
-        assert_eq!(core::mem::size_of::<VkWaylandSurfaceCreateInfoKhr>(), 40);
-        assert_eq!(core::mem::offset_of!(VkWaylandSurfaceCreateInfoKhr, display), 24);
-        assert_eq!(core::mem::offset_of!(VkWaylandSurfaceCreateInfoKhr, surface), 32);
-    }
-
-    #[test]
-    fn vulkan_bridge_exposes_win32_surface_when_host_has_wayland() {
-        let mut count: u32 = 0;
-        let rc = vk_enumerate_instance_extension_properties(
-            core::ptr::null(),
-            &mut count,
-            core::ptr::null_mut(),
-        );
-        assert_eq!(rc, VK_SUCCESS);
-        assert!(count > 0);
-        let mut props = vec![VkExtensionProperties::zeroed(); usize::try_from(count).unwrap_or(0)];
-        let rc2 = vk_enumerate_instance_extension_properties(
-            core::ptr::null(),
-            &mut count,
-            props.as_mut_ptr(),
-        );
-        assert_eq!(rc2, VK_SUCCESS);
-        let has_win32 = props.iter().any(|p| p.name_bytes() == VK_KHR_WIN32_SURFACE_NAME);
-        assert!(
-            has_win32,
-            "expected VK_KHR_win32_surface translated from VK_KHR_wayland_surface"
-        );
-    }
-
-    #[test]
-    fn vulkan_bridge_rejects_invalid_win32_surface_and_unknown_proc() {
-        assert_eq!(
-            vk_create_win32_surface_khr(0, core::ptr::null(), core::ptr::null(), core::ptr::null_mut()),
-            VK_ERROR_INITIALIZATION_FAILED
-        );
-        let info = VkWin32SurfaceCreateInfoKhr {
-            s_type: VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR,
-            p_next: core::ptr::null(),
-            flags: 0,
-            hinstance: 0,
-            hwnd: 0xDEAD,
-        };
-        let mut surface: u64 = 0;
-        assert_eq!(
-            vk_create_win32_surface_khr(0, &info, core::ptr::null(), &mut surface),
-            VK_ERROR_SURFACE_LOST_KHR
-        );
-        let missing = vk_get_instance_proc_addr(0, c"vkDoesNotExistFake".as_ptr().cast::<u8>());
-        assert_eq!(missing, 0);
-    }
-
-    #[test]
-    fn vulkan_bridge_separates_instance_and_device_queue_present_thunks() {
-        let inst_p = vk_get_instance_proc_addr(0, c"vkQueuePresentKHR".as_ptr().cast::<u8>());
-        let dev_p = vk_get_device_proc_addr(0, c"vkQueuePresentKHR".as_ptr().cast::<u8>());
-        // Even if loader returns 0 for instance=0/device=0, our distinct wrappers must differ.
-        let _ = (inst_p, dev_p);
-        assert_ne!(
-            (vk_inst_queue_present_khr as *const ()).addr(),
-            (vk_dev_queue_present_khr as *const ()).addr()
-        );
-    }
-
-    #[test]
-    fn vulkan_thunks_classify_enum_args_as_u32_not_u64() {
-        // Verifikasi tipe fungsi Win64 pada `vkCmdSetFrontFace` (VkFrontFace = u32, bukan u64).
-        let addr = vulkan_thunks::resolve_device_thunk("vkCmdSetFrontFace", 0x4444);
-        assert!(addr.is_some());
-        let expected_sig: extern "win64" fn(u64, u32) = vulkan_thunks::assert_front_face_sig;
-        assert_ne!((expected_sig as *const ()).addr(), 0);
-    }
-
-    #[test]
-    fn vulkan_thunks_keep_instance_and_device_slots_distinct_and_cover_float_funcs() {
-        assert!(vulkan_thunks::thunk_count() >= 300);
-        let inst_fn = vulkan_thunks::resolve_instance_thunk("vkCmdSetDepthBias", 0x1111);
-        let dev_fn = vulkan_thunks::resolve_device_thunk("vkCmdSetDepthBias", 0x2222);
-        assert!(inst_fn.is_some() && dev_fn.is_some());
-        assert_ne!(inst_fn, dev_fn);
-        for name in [
-            "vkCmdSetDepthBounds",
-            "vkCmdSetLineWidth",
-            "vkSetDeviceMemoryPriorityEXT",
-            "vkQueuePresentKHR",
-        ] {
-            assert!(
-                vulkan_thunks::resolve_device_thunk(name, 0x3333).is_some(),
-                "missing thunk: {name}"
-            );
-        }
-    }
-
-    #[test]
-    fn vulkan_bridge_creates_real_instance_and_wayland_surface() {
-        if std::env::var_os("WAYLAND_DISPLAY").is_none() {
-            return;
-        }
-        let exts = [
-            c"VK_KHR_surface".as_ptr().cast::<u8>(),
-            c"VK_KHR_win32_surface".as_ptr().cast::<u8>(),
-        ];
-        let info = VkInstanceCreateInfo {
-            s_type: 1, // VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO
-            p_next: core::ptr::null(),
-            flags: 0,
-            p_application_info: core::ptr::null(),
-            enabled_layer_count: 0,
-            pp_enabled_layer_names: core::ptr::null(),
-            enabled_extension_count: u32::try_from(exts.len()).unwrap_or(0),
-            pp_enabled_extension_names: exts.as_ptr(),
-        };
-        let mut instance: u64 = 0;
-        let rc = vk_create_instance(&info, core::ptr::null(), &mut instance);
-        assert_eq!(rc, VK_SUCCESS, "vkCreateInstance failed: {rc}");
-        assert_ne!(instance, 0);
-
-        crate::win32::user32::create_and_destroy_test_window(|hwnd| {
-            let surf_info = VkWin32SurfaceCreateInfoKhr {
-                s_type: VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR,
-                p_next: core::ptr::null(),
-                flags: 0,
-                hinstance: 0,
-                hwnd,
-            };
-            let mut surface: u64 = 0;
-            let src =
-                vk_create_win32_surface_khr(instance, &surf_info, core::ptr::null(), &mut surface);
-            assert_eq!(src, VK_SUCCESS, "vkCreateWin32SurfaceKHR->Wayland failed: {src}");
-            assert_ne!(surface, 0);
-
-            let destroy_surf_addr = vk_get_instance_proc_addr(
-                instance,
-                c"vkDestroySurfaceKHR".as_ptr().cast::<u8>(),
-            );
-            assert_ne!(destroy_surf_addr, 0);
-            // SAFETY: Trampoline `extern "win64"` bertipe `(u64, u64, u64)`.
-            let destroy_surf: extern "win64" fn(u64, u64, u64) =
-                unsafe { core::mem::transmute(destroy_surf_addr) };
-            destroy_surf(instance, surface, 0);
-        });
-
-        let destroy_inst_addr = vk_get_instance_proc_addr(
-            instance,
-            c"vkDestroyInstance".as_ptr().cast::<u8>(),
-        );
-        assert_ne!(destroy_inst_addr, 0);
-        // SAFETY: Trampoline `extern "win64"` bertipe `(u64, u64)`.
-        let destroy_inst: extern "win64" fn(u64, u64) =
-            unsafe { core::mem::transmute(destroy_inst_addr) };
-        destroy_inst(instance, 0);
-    }
-
-    #[test]
-    fn vulkan_bridge_should_log_present_frame_samples_milestones_and_errors() {
-        for frame in [1u64, 10, 60, 300, 600] {
-            assert!(should_log_present_frame(frame, 0), "expected log at frame {frame}");
-        }
-        assert!(should_log_present_frame(2, -1));
-        for frame in [2u64, 11, 59, 61] {
-            assert!(!should_log_present_frame(frame, 0), "unexpected log at frame {frame}");
-        }
-    }
-
-    #[test]
-    fn vulkan_thunks_cover_dx12_vkd3d_core_functions() {
-        for name in [
-            "vkBindBufferMemory2",
-            "vkBindImageMemory2",
-            "vkCmdPushDescriptorSetKHR",
-            "vkCmdDrawMeshTasksEXT",
-            "vkCmdBuildAccelerationStructuresKHR",
-            "vkQueueSubmit2",
-            "vkWaitSemaphores",
-            "vkSignalSemaphore",
-            "vkGetSemaphoreCounterValue",
-        ] {
-            assert!(
-                vulkan_thunks::resolve_device_thunk(name, 0x5555).is_some(),
-                "missing device thunk for vkd3d-proton function: {name}"
-            );
-            assert!(
-                vulkan_thunks::resolve_instance_thunk(name, 0x6666).is_some(),
-                "missing instance thunk for vkd3d-proton function: {name}"
-            );
-        }
-    }
-}
+#[path = "tests.rs"]
+mod tests;

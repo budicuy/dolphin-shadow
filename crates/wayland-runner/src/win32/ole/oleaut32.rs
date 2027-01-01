@@ -10,13 +10,31 @@ use portable_executable::{SymbolLookup, VirtualAddress};
 
 // --- `ole32.dll` (14 simbol) ---
 
+pub(super) extern "win64" fn ole_ret_s_ok(_a: u64) -> u32 {
+    S_OK
+}
+
 pub(super) extern "win64" fn ole_co_init(_reserved: u64) -> u32 {
-    S_OK
+    linux_host::win32::ole_tls::co_initialize_ex(
+        linux_host::win32::ole_tls::COINIT_APARTMENTTHREADED,
+    )
 }
-pub(super) extern "win64" fn ole_co_init_ex(_reserved: u64, _coinit: u32) -> u32 {
-    S_OK
+
+pub(super) extern "win64" fn ole_co_init_ex(_reserved: u64, coinit: u32) -> u32 {
+    linux_host::win32::ole_tls::co_initialize_ex(coinit)
 }
-pub(super) extern "win64" fn ole_co_uninit() {}
+
+pub(super) extern "win64" fn ole_co_uninit() {
+    linux_host::win32::ole_tls::co_uninitialize();
+}
+
+pub(super) unsafe extern "win64" fn ole_co_get_apartment_type(
+    apt_type_out: *mut i32,
+    apt_qualifier_out: *mut u32,
+) -> u32 {
+    // SAFETY: Pemanggil `CoGetApartmentType` menjamin pointer output null atau writable 4 byte.
+    unsafe { linux_host::win32::ole_tls::co_get_apartment_type(apt_type_out, apt_qualifier_out) }
+}
 pub(super) extern "win64" fn ole_co_init_security(_a: u64, _b: i32, _c: u64, _d: u64, _e: u32, _f: u32, _g: u64, _h: u32, _i: u64) -> u32 {
     S_OK
 }
@@ -47,6 +65,85 @@ pub(super) extern "win64" fn ole_co_create_guid(guid_out: *mut GuidLayout) -> u3
     }
     S_OK
 }
+fn parse_hex_u16_slice(units: &[u16]) -> Option<u32> {
+    let mut acc = 0u32;
+    for &u in units {
+        let d = match u8::try_from(u).ok()? {
+            b'0'..=b'9' => u32::from(u as u8 - b'0'),
+            b'a'..=b'f' => u32::from(u as u8 - b'a' + 10),
+            b'A'..=b'F' => u32::from(u as u8 - b'A' + 10),
+            _ => return None,
+        };
+        acc = (acc << 4) | d;
+    }
+    Some(acc)
+}
+
+pub(super) extern "win64" fn ole_iid_from_string(
+    lpsz: *const u16,
+    lpiid: *mut GuidLayout,
+) -> u32 {
+    const CO_E_IIDSTRING: u32 = 0x8004_01F3;
+    if lpiid.is_null() {
+        return E_INVALIDARG;
+    }
+    if lpsz.is_null() {
+        // SAFETY: `lpiid` non-null writable 16 byte.
+        unsafe {
+            lpiid.write_unaligned(GuidLayout {
+                data1: 0,
+                data2: 0,
+                data3: 0,
+                data4: [0; 8],
+            })
+        };
+        return S_OK;
+    }
+    let mut w = [0u16; 38];
+    for (i, slot) in w.iter_mut().enumerate() {
+        // SAFETY: `lpsz` adalah string GUID UTF-16LE NUL-terminated.
+        let c = unsafe { lpsz.add(i).read_unaligned() };
+        if c == 0 {
+            return CO_E_IIDSTRING;
+        }
+        *slot = c;
+    }
+    if w[0] != u16::from(b'{')
+        || w[9] != u16::from(b'-')
+        || w[14] != u16::from(b'-')
+        || w[19] != u16::from(b'-')
+        || w[24] != u16::from(b'-')
+        || w[37] != u16::from(b'}')
+    {
+        return CO_E_IIDSTRING;
+    }
+    let (Some(d1), Some(d2), Some(d3)) = (
+        parse_hex_u16_slice(&w[1..9]),
+        parse_hex_u16_slice(&w[10..14]),
+        parse_hex_u16_slice(&w[15..19]),
+    ) else {
+        return CO_E_IIDSTRING;
+    };
+    let mut d4 = [0u8; 8];
+    let offsets = [20usize, 22, 25, 27, 29, 31, 33, 35];
+    for (i, &off) in offsets.iter().enumerate() {
+        let Some(v) = parse_hex_u16_slice(&w[off..off + 2]) else {
+            return CO_E_IIDSTRING;
+        };
+        d4[i] = u8::try_from(v).unwrap_or(0);
+    }
+    // SAFETY: `lpiid` non-null writable 16 byte.
+    unsafe {
+        lpiid.write_unaligned(GuidLayout {
+            data1: d1,
+            data2: u16::try_from(d2).unwrap_or(0),
+            data3: u16::try_from(d3).unwrap_or(0),
+            data4: d4,
+        });
+    }
+    S_OK
+}
+
 pub(super) extern "win64" fn ole_string_from_guid2(guid: *const GuidLayout, buf: *mut u16, cch_max: i32) -> i32 {
     if guid.is_null() || buf.is_null() || cch_max < 39 {
         return 0;
@@ -69,6 +166,24 @@ pub(super) extern "win64" fn ole_string_from_guid2(guid: *const GuidLayout, buf:
 }
 pub(super) extern "win64" fn ole_co_task_mem_alloc(bytes: u64) -> *mut u8 {
     co_alloc(usize::try_from(bytes).unwrap_or(0))
+}
+pub(super) unsafe extern "win64" fn ole_co_task_mem_realloc(pv: *mut u8, cb: u64) -> *mut u8 {
+    if pv.is_null() {
+        return co_alloc(usize::try_from(cb).unwrap_or(0));
+    }
+    if cb == 0 {
+        co_free(pv);
+        return core::ptr::null_mut();
+    }
+    // SAFETY: Pemanggil `CoTaskMemRealloc` menjamin `pv` berasal dari alokator heap proses aktif.
+    unsafe {
+        linux_host::win64_heap_realloc(
+            windows_runtime::core::nt_types::Handle::PROCESS_HEAP_HANDLE.0,
+            0,
+            pv,
+            cb,
+        )
+    }
 }
 pub(super) extern "win64" fn ole_co_task_mem_free(ptr: *mut u8) {
     co_free(ptr);
@@ -201,6 +316,32 @@ pub(super) extern "win64" fn oa_sys_string_len(bstr: *const u16) -> u32 {
     // SAFETY: Panjang byte BSTR disimpan di `bstr - 4`.
     let byte_len = unsafe { bstr.cast::<u8>().sub(4).cast::<u32>().read_unaligned() };
     byte_len / 2
+}
+pub(super) extern "win64" fn oa_sys_string_byte_len(bstr: *const u16) -> u32 {
+    if bstr.is_null() {
+        return 0;
+    }
+    // SAFETY: Panjang byte BSTR disimpan di `bstr - 4`.
+    unsafe { bstr.cast::<u8>().sub(4).cast::<u32>().read_unaligned() }
+}
+pub(super) extern "win64" fn oa_sys_alloc_string_byte_len(psz: *const u8, len: u32) -> *mut u16 {
+    let byte_len = usize::try_from(len).unwrap_or(0);
+    let total = 4usize.saturating_add(byte_len).saturating_add(2);
+    let base = co_alloc(total);
+    if base.is_null() {
+        return core::ptr::null_mut();
+    }
+    // SAFETY: `base` writable sepanjang `total` byte (`4` header panjang + `byte_len` + `2` null).
+    unsafe {
+        base.cast::<u32>().write_unaligned(len);
+        let data_ptr = base.add(4);
+        if !psz.is_null() && byte_len > 0 {
+            core::ptr::copy_nonoverlapping(psz, data_ptr, byte_len);
+        }
+        data_ptr.add(byte_len).write(0);
+        data_ptr.add(byte_len + 1).write(0);
+        data_ptr.cast::<u16>()
+    }
 }
 pub(super) extern "win64" fn oa_variant_init(var: *mut u8) {
     if !var.is_null() {
@@ -469,16 +610,108 @@ pub(super) extern "win64" fn ole_co_revoke_init_spy(_cookie: u64) -> u32 {
 }
 
 pub(super) extern "win64" fn ole_ro_init(init_type: u32) -> u32 {
-    const E_INVALIDARG: u32 = 0x8007_0057;
-    let coinit = match init_type {
-        0 => 0x2, // RO_INIT_SINGLETHREADED -> COINIT_APARTMENTTHREADED
-        1 => 0x0, // RO_INIT_MULTITHREADED -> COINIT_MULTITHREADED
-        _ => return E_INVALIDARG,
-    };
-    ole_co_init_ex(0, coinit)
+    linux_host::win32::ole_tls::ro_initialize(init_type)
 }
 
-/// resolve_ole32_symbol - Resolver builtin `ole32.dll` (16 simbol).
+pub(super) extern "win64" fn ole_string_from_clsid(
+    rclsid: *const GuidLayout,
+    lplpsz: *mut *mut u16,
+) -> u32 {
+    const E_OUTOFMEMORY: u32 = 0x8007_000E;
+    const E_POINTER: u32 = 0x8000_4003;
+    if rclsid.is_null() || lplpsz.is_null() {
+        return E_POINTER;
+    }
+    let buf = ole_co_task_mem_alloc(39 * 2).cast::<u16>();
+    if buf.is_null() {
+        return E_OUTOFMEMORY;
+    }
+    let written = ole_string_from_guid2(rclsid, buf, 39);
+    if written == 0 {
+        ole_co_task_mem_free(buf.cast::<u8>());
+        return E_OUTOFMEMORY;
+    }
+    // SAFETY: `lplpsz` sudah diverifikasi non-null dan writable 8 byte.
+    unsafe { lplpsz.write_unaligned(buf) };
+    S_OK
+}
+
+pub(super) extern "win64" fn ole_create_default_handler(
+    _clsid: *const GuidLayout,
+    _outer: *mut u8,
+    _iid: *const GuidLayout,
+    out: *mut *mut u8,
+) -> u32 {
+    if !out.is_null() {
+        // SAFETY: `out` non-null writable 8 byte.
+        unsafe { out.write(core::ptr::null_mut()) };
+    }
+    E_NOTIMPL
+}
+
+pub(super) extern "win64" fn ole_flush_clipboard() -> u32 {
+    S_OK
+}
+
+pub(super) extern "win64" fn ole_get_clipboard(out: *mut *mut u8) -> u32 {
+    if !out.is_null() {
+        // SAFETY: `out` non-null writable 8 byte.
+        unsafe { out.write(core::ptr::null_mut()) };
+    }
+    E_NOTIMPL
+}
+
+pub(super) extern "win64" fn ole_set_clipboard(_data_obj: *mut u8) -> u32 {
+    S_OK
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(super) struct StgMediumLayout {
+    tymed: u32,
+    pad0: u32,
+    data: u64,
+    punk_for_release: *mut u8,
+}
+
+const _: () = assert!(core::mem::size_of::<StgMediumLayout>() == 24);
+
+pub(super) extern "win64" fn ole_release_stg_medium(medium: *mut StgMediumLayout) {
+    if medium.is_null() {
+        return;
+    }
+    // SAFETY: `medium` non-null menunjuk `STGMEDIUM` 24 byte valid.
+    let m = unsafe { medium.read_unaligned() };
+    if m.punk_for_release.is_null() {
+        if m.tymed == 1 && m.data != 0 {
+            // TYMED_HGLOBAL: bebas melalui ProcessHeap (`GlobalFree`).
+            let ptr = core::ptr::with_exposed_provenance_mut::<u8>(
+                usize::try_from(m.data).unwrap_or(0),
+            );
+            co_free(ptr);
+        }
+    } else {
+        // SAFETY: `pUnkForRelease` adalah pointer COM `IUnknown*` valid (vtable slot 2 = `Release`).
+        unsafe {
+            let vtbl = m.punk_for_release.cast::<*const usize>().read_unaligned();
+            if !vtbl.is_null() {
+                let rel_addr = vtbl.add(2).read_unaligned();
+                if rel_addr != 0 {
+                    let rel_fn: extern "win64" fn(*mut u8) -> u32 =
+                        core::mem::transmute(core::ptr::with_exposed_provenance::<()>(rel_addr));
+                    let _ = rel_fn(m.punk_for_release);
+                }
+            }
+        }
+    }
+    // SAFETY: Reset `tymed = TYMED_NULL` dan `pUnkForRelease = NULL` sesuai Wine `ole32/ole2.c`.
+    unsafe {
+        (*medium).tymed = 0;
+        (*medium).punk_for_release = core::ptr::null_mut();
+    }
+}
+
+/// resolve_ole32_symbol - Resolver builtin `ole32.dll`.
 pub fn resolve_ole32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> {
     let SymbolLookup::Name(name) = lookup else {
         return None;
@@ -487,6 +720,7 @@ pub fn resolve_ole32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> 
         "CoCreateFreeThreadedMarshaler" => (ole_co_create_ftm as *const ()).addr(),
         "CoCreateGuid" => (ole_co_create_guid as *const ()).addr(),
         "CoCreateInstance" => (ole_co_create_instance as *const ()).addr(),
+        "CoGetApartmentType" => (ole_co_get_apartment_type as *const ()).addr(),
         "CoGetContextToken" => (ole_co_get_context_token as *const ()).addr(),
         "CoInitialize" => (ole_co_init as *const ()).addr(),
         "CoInitializeEx" => (ole_co_init_ex as *const ()).addr(),
@@ -496,17 +730,113 @@ pub fn resolve_ole32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> 
         "CoSetProxyBlanket" => (ole_co_set_proxy_blanket as *const ()).addr(),
         "CoTaskMemAlloc" => (ole_co_task_mem_alloc as *const ()).addr(),
         "CoTaskMemFree" => (ole_co_task_mem_free as *const ()).addr(),
+        "CoTaskMemRealloc" => (ole_co_task_mem_realloc as *const ()).addr(),
         "CoUninitialize" => (ole_co_uninit as *const ()).addr(),
+        "IIDFromString" | "CLSIDFromString" => (ole_iid_from_string as *const ()).addr(),
+        "OleCreateDefaultHandler" => (ole_create_default_handler as *const ()).addr(),
+        "OleFlushClipboard" => (ole_flush_clipboard as *const ()).addr(),
+        "OleGetClipboard" => (ole_get_clipboard as *const ()).addr(),
         "OleInitialize" => (ole_co_init as *const ()).addr(),
+        "OleSetClipboard" => (ole_set_clipboard as *const ()).addr(),
         "OleUninitialize" => (ole_co_uninit as *const ()).addr(),
         "PropVariantClear" => (ole_prop_variant_clear as *const ()).addr(),
         "PropVariantCopy" => (ole_prop_variant_copy as *const ()).addr(),
+        "ReleaseStgMedium" => (ole_release_stg_medium as *const ()).addr(),
         "RoInitialize" => (ole_ro_init as *const ()).addr(),
         "RoUninitialize" => (ole_co_uninit as *const ()).addr(),
+        "StringFromCLSID" => (ole_string_from_clsid as *const ()).addr(),
         "StringFromGUID2" => (ole_string_from_guid2 as *const ()).addr(),
+        "RegisterDragDrop" | "RevokeDragDrop" => (ole_ret_s_ok as *const ()).addr(),
+        "CoGetMalloc" | "StgCreateDocfile" => (ole_create_default_handler as *const ()).addr(),
+        "CreateStreamOnHGlobal" => {
+            (super::hglobal_stream::ole_create_stream_on_hglobal as *const ()).addr()
+        }
+        "GetHGlobalFromStream" => {
+            (super::hglobal_stream::ole_get_hglobal_from_stream as *const ()).addr()
+        }
         _ => return None,
     };
     Some(VirtualAddress::new(u64::try_from(addr).ok()?))
+}
+
+pub(super) extern "win64" fn oa_sys_realloc_string(pbstr: *mut *mut u16, psz: *const u16) -> i32 {
+    if pbstr.is_null() {
+        return 0;
+    }
+    let new_bstr = oa_sys_alloc_string(psz);
+    // SAFETY: `pbstr` non-null writable pointer ke BSTR lama.
+    let old = unsafe { pbstr.read_unaligned() };
+    oa_sys_free_string(old);
+    // SAFETY: `pbstr` non-null writable.
+    unsafe { pbstr.write_unaligned(new_bstr) };
+    1
+}
+pub(super) extern "win64" fn oa_sys_realloc_string_len(
+    pbstr: *mut *mut u16,
+    psz: *const u16,
+    len: u32,
+) -> i32 {
+    if pbstr.is_null() {
+        return 0;
+    }
+    let new_bstr = oa_sys_alloc_string_len(psz, len);
+    // SAFETY: `pbstr` non-null writable pointer ke BSTR lama.
+    let old = unsafe { pbstr.read_unaligned() };
+    oa_sys_free_string(old);
+    // SAFETY: `pbstr` non-null writable.
+    unsafe { pbstr.write_unaligned(new_bstr) };
+    1
+}
+pub(super) extern "win64" fn oa_variant_copy(dst: *mut u8, src: *const u8) -> u32 {
+    ole_prop_variant_copy(dst, src)
+}
+pub(super) extern "win64" fn oa_variant_change_type_ex(
+    dst: *mut u8,
+    src: *const u8,
+    _lcid: u32,
+    flags: u16,
+    vt: u16,
+) -> u32 {
+    oa_variant_change_type(dst, src, flags, vt)
+}
+pub(super) extern "win64" fn oa_safearray_get_elemsize(psa: *const SafeArrayLayout) -> u32 {
+    if psa.is_null() {
+        return 0;
+    }
+    // SAFETY: `psa` non-null menunjuk `SafeArrayLayout`.
+    unsafe { (*psa).cb_elements }
+}
+pub(super) extern "win64" fn oa_safearray_lock(psa: *mut SafeArrayLayout) -> u32 {
+    if psa.is_null() {
+        return E_INVALIDARG;
+    }
+    // SAFETY: `psa` non-null writable.
+    unsafe { (*psa).c_locks = (*psa).c_locks.saturating_add(1) };
+    S_OK
+}
+pub(super) extern "win64" fn oa_safearray_unlock(psa: *mut SafeArrayLayout) -> u32 {
+    if psa.is_null() {
+        return E_INVALIDARG;
+    }
+    // SAFETY: `psa` non-null writable.
+    unsafe { (*psa).c_locks = (*psa).c_locks.saturating_sub(1) };
+    S_OK
+}
+pub(super) extern "win64" fn oa_get_error_info(_reserved: u32, out: *mut *mut u8) -> u32 {
+    if !out.is_null() {
+        // SAFETY: `out` non-null writable 8 byte.
+        unsafe { out.write(core::ptr::null_mut()) };
+    }
+    1 // S_FALSE (tidak ada error info aktif)
+}
+pub(super) extern "win64" fn oa_set_error_info(_reserved: u32, _perr: *mut u8) -> u32 {
+    S_OK
+}
+pub(super) extern "win64" fn oa_ret_e_notimpl() -> u32 {
+    E_NOTIMPL
+}
+pub(super) extern "win64" fn oa_ret_zero() -> i32 {
+    0
 }
 
 linux_host::define_traced_stub!(oa_stub_10, "oleaut32.dll", "#10", linux_host::runtime::traced_stub::StubReturnKind::Hresult(E_NOTIMPL));
@@ -519,32 +849,93 @@ linux_host::define_traced_stub!(oa_stub_277, "oleaut32.dll", "#277", linux_host:
 linux_host::define_traced_stub!(oa_stub_314, "oleaut32.dll", "#314", linux_host::runtime::traced_stub::StubReturnKind::Hresult(E_NOTIMPL));
 linux_host::define_traced_stub!(oa_stub_411, "oleaut32.dll", "#411", linux_host::runtime::traced_stub::StubReturnKind::Zero);
 
-/// resolve_oleaut32_symbol - Resolver builtin `oleaut32.dll` (23 ordinal standar Win64).
+/// resolve_oleaut32_symbol - Resolver builtin `oleaut32.dll` (44 simbol ordinal & nama standar Win64).
 pub fn resolve_oleaut32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> {
-    let SymbolLookup::Ordinal(ord) = lookup else {
-        return None;
+    let ord = match lookup {
+        SymbolLookup::Ordinal(o) => o,
+        SymbolLookup::Name(name) => match name {
+            "SysAllocString" => 2,
+            "SysReAllocString" => 3,
+            "SysAllocStringLen" => 4,
+            "SysReAllocStringLen" => 5,
+            "SysFreeString" => 6,
+            "SysStringLen" => 7,
+            "VariantInit" => 8,
+            "VariantClear" => 9,
+            "VariantCopy" => 10,
+            "VariantCopyInd" => 11,
+            "VariantChangeType" => 12,
+            "SafeArrayCreate" => 15,
+            "SafeArrayDestroy" => 16,
+            "SafeArrayGetDim" => 17,
+            "SafeArrayGetElemsize" => 18,
+            "SafeArrayGetUBound" => 19,
+            "SafeArrayGetLBound" => 20,
+            "SafeArrayLock" => 21,
+            "SafeArrayUnlock" => 22,
+            "SafeArrayAccessData" => 23,
+            "SafeArrayUnaccessData" => 24,
+            "SafeArrayGetElement" => 25,
+            "SafeArrayPutElement" => 26,
+            "SafeArrayCopy" => 27,
+            "DispGetIDsOfNames" => 29,
+            "DispInvoke" => 30,
+            "RegisterActiveObject" => 33,
+            "RevokeActiveObject" => 34,
+            "GetActiveObject" => 35,
+            "SafeArrayRedim" => 40,
+            "SafeArrayGetVartype" => 77,
+            "VariantChangeTypeEx" => 147,
+            "SysStringByteLen" => 149,
+            "SysAllocStringByteLen" => 150,
+            "LoadTypeLib" => 161,
+            "LoadRegTypeLib" => 162,
+            "LoadTypeLibEx" => 183,
+            "SystemTimeToVariantTime" => 184,
+            "VariantTimeToSystemTime" => 185,
+            "GetErrorInfo" => 200,
+            "SetErrorInfo" => 201,
+            "CreateErrorInfo" => 202,
+            "VarUI4FromStr" => 277,
+            "VarBstrCmp" => 314,
+            "SafeArrayCreateVector" => 411,
+            _ => return None,
+        },
     };
     let addr = match ord {
         2 => (oa_sys_alloc_string as *const ()).addr(),
+        3 => (oa_sys_realloc_string as *const ()).addr(),
         4 => (oa_sys_alloc_string_len as *const ()).addr(),
+        5 => (oa_sys_realloc_string_len as *const ()).addr(),
         6 => (oa_sys_free_string as *const ()).addr(),
         7 => (oa_sys_string_len as *const ()).addr(),
         8 => (oa_variant_init as *const ()).addr(),
         9 => (oa_variant_clear as *const ()).addr(),
         10 => (oa_stub_10 as *const ()).addr(),
+        11 => (oa_variant_copy as *const ()).addr(),
         12 => (oa_variant_change_type as *const ()).addr(),
         15 => (oa_safearray_create as *const ()).addr(),
         16 => (oa_safearray_destroy as *const ()).addr(),
         17 => (oa_safearray_get_dim as *const ()).addr(),
+        18 => (oa_safearray_get_elemsize as *const ()).addr(),
         19 => (oa_safearray_get_ubound as *const ()).addr(),
         20 => (oa_safearray_get_lbound as *const ()).addr(),
+        21 => (oa_safearray_lock as *const ()).addr(),
+        22 => (oa_safearray_unlock as *const ()).addr(),
         23 => (oa_safearray_access_data as *const ()).addr(),
         24 => (oa_safearray_unaccess_data as *const ()).addr(),
+        25 | 27 | 29 | 30 | 33 | 34 | 35 | 40 | 183 | 202 => (oa_ret_e_notimpl as *const ()).addr(),
         26 => (oa_stub_26 as *const ()).addr(),
         77 => (oa_stub_77 as *const ()).addr(),
+        147 => (oa_variant_change_type_ex as *const ()).addr(),
+        149 => (oa_sys_string_byte_len as *const ()).addr(),
+        150 => (oa_sys_alloc_string_byte_len as *const ()).addr(),
         161 => (oa_stub_161 as *const ()).addr(),
         162 => (oa_stub_162 as *const ()).addr(),
+        184 => (oa_ret_zero as *const ()).addr(),
         185 => (oa_stub_185 as *const ()).addr(),
+        200 => (oa_get_error_info as *const ()).addr(),
+        201 => (oa_set_error_info as *const ()).addr(),
         277 => (oa_stub_277 as *const ()).addr(),
         314 => (oa_stub_314 as *const ()).addr(),
         411 => (oa_stub_411 as *const ()).addr(),

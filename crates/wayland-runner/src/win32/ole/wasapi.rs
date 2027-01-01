@@ -338,6 +338,7 @@ pub(super) struct AudioClientObj {
     pub(super) sink: PipeWireSink,
     pub(super) staging: Mutex<Vec<f32>>,
     pub(super) in_flight: AtomicBool,
+    pub(super) frames_written: AtomicU64,
     pub(super) event_handle: Arc<AtomicU64>,
     pub(super) pacer_running: Arc<AtomicBool>,
     pub(super) pacer_stop: Arc<AtomicBool>,
@@ -779,6 +780,11 @@ pub(super) extern "win64" fn dev_activate(_this: *mut MmDeviceObj, iid: *const G
     }
     // SAFETY: `iid` non-null 16 byte.
     let req = unsafe { *iid };
+    if req == IID_IAUDIO_SESSION_MANAGER || req == IID_IAUDIO_SESSION_MANAGER2 {
+        // SAFETY: `out` writable 8 byte.
+        unsafe { out.write(create_audio_session_manager()) };
+        return S_OK;
+    }
     if req != IID_IAUDIO_CLIENT && req != IID_IAUDIO_CLIENT2 && req != IID_IAUDIO_CLIENT3 {
         return E_NOINTERFACE;
     }
@@ -793,6 +799,7 @@ pub(super) extern "win64" fn dev_activate(_this: *mut MmDeviceObj, iid: *const G
         sink,
         staging: Mutex::new(vec![0.0; cap_samples]),
         in_flight: AtomicBool::new(false),
+        frames_written: AtomicU64::new(0),
         event_handle: Arc::new(AtomicU64::new(0)),
         pacer_running: Arc::new(AtomicBool::new(false)),
         pacer_stop: Arc::new(AtomicBool::new(false)),

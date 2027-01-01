@@ -4,6 +4,11 @@
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
+use super::{
+    DESKTOP_WINDOW_HANDLE, WS_DISABLED, WS_VISIBLE, state_lock, user32_send_message_w,
+    window_screen_origin,
+};
+use windows_runtime::input::window_types::WindowHandle;
 use linux_host::define_traced_stub;
 use linux_host::runtime::traced_stub::StubReturnKind;
 use windows_runtime::input::window_types::RectLayout;
@@ -280,12 +285,47 @@ pub(super) extern "win64" fn u32_get_window_dc(hwnd: u64) -> u64 {
     crate::win32::user32::user32_get_dc(hwnd)
 }
 
-pub(super) extern "win64" fn u32_is_window_enabled(_hwnd: u64) -> i32 {
-    1
+pub(super) extern "win64" fn u32_is_window_enabled(hwnd: u64) -> i32 {
+    let g = state_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(rec) = g.registry.get(WindowHandle(hwnd)) else {
+        return 0;
+    };
+    i32::from((rec.style & WS_DISABLED) == 0)
 }
 
-pub(super) extern "win64" fn u32_enable_window(_hwnd: u64, _enable: i32) -> i32 {
-    0
+pub(super) extern "win64" fn u32_enable_window(hwnd: u64, enable: i32) -> i32 {
+    const WM_ENABLE: u32 = 0x000A;
+    let (was_disabled, changed, parent) = {
+        let mut g = state_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let Some(style) = g.registry.get(WindowHandle(hwnd)).map(|r| r.style) else {
+            return 0;
+        };
+        let was_disabled = (style & WS_DISABLED) != 0;
+        let want_disabled = enable == 0;
+        let parent = g.window_meta.get(&hwnd).map_or(0, |m| m.parent);
+        if was_disabled != want_disabled {
+            let new_style = if want_disabled {
+                style | WS_DISABLED
+            } else {
+                style & !WS_DISABLED
+            };
+            let _ = g
+                .registry
+                .set_window_long(WindowHandle(hwnd), -16, u64::from(new_style));
+            g.mark_needs_paint(hwnd);
+            if parent != 0 {
+                g.mark_needs_paint(parent);
+            }
+            (was_disabled, true, parent)
+        } else {
+            (was_disabled, false, parent)
+        }
+    };
+    let _ = parent;
+    if changed {
+        let _ = user32_send_message_w(hwnd, WM_ENABLE, u64::from(enable != 0), 0);
+    }
+    i32::from(was_disabled)
 }
 
 pub(super) extern "win64" fn u32_get_window_text_length_w(_hwnd: u64) -> i32 {
@@ -407,11 +447,161 @@ define_traced_stub!(u32_5b_stub_058, "user32.dll", "GetMenuItemCount", StubRetur
 define_traced_stub!(u32_5b_stub_059, "user32.dll", "GetMenuItemInfoW", StubReturnKind::Zero);
 define_traced_stub!(u32_5b_stub_060, "user32.dll", "GetMenuState", StubReturnKind::Zero);
 define_traced_stub!(u32_5b_stub_062, "user32.dll", "GetSubMenu", StubReturnKind::Zero);
-define_traced_stub!(u32_5b_stub_064, "user32.dll", "GetSysColorBrush", StubReturnKind::Zero);
+extern "win64" fn u32_get_sys_color_brush(n_index: i32) -> u64 {
+    let h = if (0..=30).contains(&n_index) {
+        0x0010_0100u64.wrapping_add(u64::try_from(n_index).unwrap_or(0))
+    } else {
+        0
+    };
+    linux_host::trace_named_call("user32.dll", "GetSysColorBrush", h);
+    h
+}
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct WindowInfoLayout {
+    cb_size: u32,
+    rc_window: RectLayout,
+    rc_client: RectLayout,
+    dw_style: u32,
+    dw_ex_style: u32,
+    dw_window_status: u32,
+    cx_window_borders: u32,
+    cy_window_borders: u32,
+    atom_window_type: u16,
+    w_creator_version: u16,
+}
+const _: () = assert!(core::mem::size_of::<WindowInfoLayout>() == 60);
+
+fn collect_z_order_top_level(g: &super::User32State) -> Vec<u64> {
+    let mut out = Vec::new();
+    // Urutan Z-order: jendela aktif dulu, lalu subsurface/dialog tampak, lalu jendela Vulkan/utama, lalu top-level lain.
+    let mut push_unique = |h: u64| {
+        if h != 0
+            && !g.child_hwnds.contains(&h)
+            && !g.message_only_hwnds.contains(&h)
+            && g.registry.is_window(WindowHandle(h))
+            && !out.contains(&h)
+        {
+            out.push(h);
+        }
+    };
+    if g.active_hwnd != 0 {
+        push_unique(g.active_hwnd);
+    }
+    for &(h, _) in g.hwnd_owner_tids.iter().rev() {
+        if g.registry
+            .get(WindowHandle(h))
+            .is_some_and(|r| (r.style & WS_VISIBLE) != 0)
+            && !g.vulkan_hwnds.contains(&h)
+        {
+            push_unique(h);
+        }
+    }
+    for &vh in g.vulkan_hwnds.iter().rev() {
+        push_unique(vh);
+    }
+    for &(h, _) in g.hwnd_owner_tids.iter().rev() {
+        push_unique(h);
+    }
+    out
+}
+
+pub(super) extern "win64" fn u32_get_top_window(hwnd_parent: u64) -> u64 {
+    let g = state_lock().lock().unwrap_or_else(|e| e.into_inner());
+    if hwnd_parent == 0 || hwnd_parent == DESKTOP_WINDOW_HANDLE {
+        collect_z_order_top_level(&g).first().copied().unwrap_or(0)
+    } else {
+        g.child_hwnds
+            .iter()
+            .rev()
+            .copied()
+            .find(|&ch| g.window_meta.get(&ch).is_some_and(|m| m.parent == hwnd_parent))
+            .unwrap_or(0)
+    }
+}
+
+pub(super) extern "win64" fn u32_get_window(hwnd: u64, u_cmd: u32) -> u64 {
+    const GW_HWNDFIRST: u32 = 0;
+    const GW_HWNDLAST: u32 = 1;
+    const GW_HWNDNEXT: u32 = 2;
+    const GW_HWNDPREV: u32 = 3;
+    const GW_OWNER: u32 = 4;
+    const GW_CHILD: u32 = 5;
+    let g = state_lock().lock().unwrap_or_else(|e| e.into_inner());
+    if u_cmd == GW_OWNER {
+        return if g.child_hwnds.contains(&hwnd) {
+            0
+        } else {
+            g.window_meta.get(&hwnd).map_or(0, |m| m.parent)
+        };
+    }
+    if u_cmd == GW_CHILD {
+        return g
+            .child_hwnds
+            .iter()
+            .rev()
+            .copied()
+            .find(|&ch| g.window_meta.get(&ch).is_some_and(|m| m.parent == hwnd))
+            .unwrap_or(0);
+    }
+    let list: Vec<u64> = if g.child_hwnds.contains(&hwnd) {
+        let parent = g.window_meta.get(&hwnd).map_or(0, |m| m.parent);
+        g.child_hwnds
+            .iter()
+            .rev()
+            .copied()
+            .filter(|&ch| g.window_meta.get(&ch).is_some_and(|m| m.parent == parent))
+            .collect()
+    } else {
+        collect_z_order_top_level(&g)
+    };
+    let pos = list.iter().position(|&h| h == hwnd);
+    match u_cmd {
+        GW_HWNDFIRST => list.first().copied().unwrap_or(0),
+        GW_HWNDLAST => list.last().copied().unwrap_or(0),
+        GW_HWNDNEXT => pos.and_then(|i| list.get(i + 1).copied()).unwrap_or(0),
+        GW_HWNDPREV => pos
+            .and_then(|i| i.checked_sub(1).and_then(|p| list.get(p).copied()))
+            .unwrap_or(0),
+        _ => 0,
+    }
+}
+
+pub(super) extern "win64" fn u32_get_window_info(hwnd: u64, pwi: *mut u8) -> i32 {
+    if pwi.is_null() {
+        return 0;
+    }
+    let g = state_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(rec) = g.registry.get(WindowHandle(hwnd)) else {
+        return 0;
+    };
+    let (ox, oy) = window_screen_origin(&g, hwnd);
+    let cw = rec.client_rect.right.saturating_sub(rec.client_rect.left);
+    let ch = rec.client_rect.bottom.saturating_sub(rec.client_rect.top);
+    let wi = WindowInfoLayout {
+        cb_size: 60,
+        rc_window: rec.window_rect,
+        rc_client: RectLayout {
+            left: ox,
+            top: oy,
+            right: ox.saturating_add(cw),
+            bottom: oy.saturating_add(ch),
+        },
+        dw_style: rec.style,
+        dw_ex_style: rec.ex_style,
+        dw_window_status: u32::from(g.active_hwnd == hwnd),
+        cx_window_borders: 0,
+        cy_window_borders: 0,
+        atom_window_type: 0,
+        w_creator_version: 0x0600,
+    };
+    // SAFETY: Pemanggil `GetWindowInfo` menjamin `pwi` writable 60 byte (`WINDOWINFO`).
+    unsafe { pwi.cast::<WindowInfoLayout>().write_unaligned(wi) };
+    1
+}
+
 define_traced_stub!(u32_5b_stub_065, "user32.dll", "GetSystemMenu", StubReturnKind::Zero);
-define_traced_stub!(u32_5b_stub_066, "user32.dll", "GetTopWindow", StubReturnKind::Zero);
 define_traced_stub!(u32_5b_stub_067, "user32.dll", "GetUserObjectSecurity", StubReturnKind::Zero);
-define_traced_stub!(u32_5b_stub_068, "user32.dll", "GetWindow", StubReturnKind::Zero);
 define_traced_stub!(u32_5b_stub_070, "user32.dll", "GetWindowRgn", StubReturnKind::Zero);
 define_traced_stub!(u32_5b_stub_074, "user32.dll", "InsertMenuItemW", StubReturnKind::Zero);
 define_traced_stub!(u32_5b_stub_076, "user32.dll", "InvertRect", StubReturnKind::Zero);
@@ -532,11 +722,12 @@ pub fn resolve_user32_ext_symbol(name: &str) -> Option<usize> {
         "GetPropW" => (u32_get_prop_w as *const ()).addr(),
         "GetSubMenu" => (u32_5b_stub_062 as *const ()).addr(),
         "GetSysColor" => (u32_get_sys_color as *const ()).addr(),
-        "GetSysColorBrush" => (u32_5b_stub_064 as *const ()).addr(),
+        "GetSysColorBrush" => (u32_get_sys_color_brush as *const ()).addr(),
         "GetSystemMenu" => (u32_5b_stub_065 as *const ()).addr(),
-        "GetTopWindow" => (u32_5b_stub_066 as *const ()).addr(),
+        "GetTopWindow" => (u32_get_top_window as *const ()).addr(),
         "GetUserObjectSecurity" => (u32_5b_stub_067 as *const ()).addr(),
-        "GetWindow" => (u32_5b_stub_068 as *const ()).addr(),
+        "GetWindow" => (u32_get_window as *const ()).addr(),
+        "GetWindowInfo" => (u32_get_window_info as *const ()).addr(),
         "GetWindowDC" => (u32_get_window_dc as *const ()).addr(),
         "GetWindowRgn" => (u32_5b_stub_070 as *const ()).addr(),
         "GetWindowTextLengthW" => (u32_get_window_text_length_w as *const ()).addr(),

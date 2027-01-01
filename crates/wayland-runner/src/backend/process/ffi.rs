@@ -198,7 +198,21 @@ pub fn pthread_current_stack_bounds() -> Option<(u64, u64)> {
     }
     let low = u64::try_from(stack_addr.addr()).ok()?;
     let size = u64::try_from(stack_size).ok()?;
-    Some((low, low.checked_add(size)?))
+    let raw_high = low.checked_add(size)?;
+    // Pada glibc Linux x86-64, `pthread_attr_getstack` mengembalikan rentang termasuk TCB (`struct pthread`)
+    // dan blok static TLS (`fs - tls_size .. fs + sizeof(pthread)`) di bagian atas mapping!
+    // Jangan pernah mengekspos TCB/TLS glibc ke dalam `TEB.StackBase` (`gs:[0x08]`): batasi <= `rsp` thread.
+    let cur_rsp: u64;
+    // SAFETY: Membaca register `rsp` thread aktif tanpa efek samping.
+    unsafe {
+        core::arch::asm!("mov {}, rsp", out(reg) cur_rsp, options(nomem, nostack, preserves_flags));
+    }
+    let safe_high = if cur_rsp > low && cur_rsp < raw_high {
+        cur_rsp & !0xF
+    } else {
+        raw_high
+    };
+    Some((low, safe_high))
 }
 
 /// pthread_join_raw - Menunggu thread POSIX selesai lewat `pthread_join`.

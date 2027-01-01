@@ -222,11 +222,19 @@ impl ProcessSpawner for PosixProcessSpawner {
     ) -> Result<SpawnedProcessInfo, HostError> {
         let exe_str = core::str::from_utf8(request.executable_host_path)
             .map_err(|_| HostError::IoError("invalid child executable UTF-8"))?;
-        let is_pe_exe = exe_str.to_ascii_lowercase().ends_with(".exe");
+        let exe_lower = exe_str.to_ascii_lowercase();
+        let is_pe_exe = exe_lower.ends_with(".exe");
+        let is_sys_driver = exe_lower.ends_with(".sys");
         let mut _dup_guard = DupFdGuard(Vec::new());
-        let mut command = if is_pe_exe {
-            let spec =
+        let mut command = if is_pe_exe || is_sys_driver {
+            let mut spec =
                 build_pe_child_launch_spec(request.executable_host_path, request.command_line_utf8)?;
+            if is_sys_driver {
+                let svc_arg = format!("--driver-service={}", request.command_line_utf8);
+                if let Some(pos) = spec.args.iter().position(|a| a == "--") {
+                    spec.args.insert(pos, svc_arg);
+                }
+            }
             let mut cmd = std::process::Command::new("/proc/self/exe");
             for arg in &spec.args {
                 cmd.arg(arg);
@@ -349,6 +357,20 @@ unsafe extern "C" fn run_bootstrap_trampoline(arg: *mut c_void) -> u32 {
 }
 
 unsafe extern "C" fn posix_thread_entry(arg: *mut c_void) -> *mut c_void {
+    let fs_base: u64;
+    // SAFETY: `rdfsbase` reads the active thread's FS base register at pthread entry.
+    unsafe {
+        core::arch::asm!("rdfsbase {}", out(reg) fs_base, options(nomem, nostack, preserves_flags));
+    }
+    // SAFETY: `fs_base - 0xe8` is the glibc/runner thread-local context slot initialized before thread entry.
+    let tc = unsafe {
+        core::ptr::with_exposed_provenance::<u64>(usize::try_from(fs_base - 0xe8).unwrap_or(0))
+            .read_unaligned()
+    };
+    if tc == 0 {
+        let tid = linux_host::platform::syscall::sys_gettid();
+        eprintln!("[PTHREAD-TC0] tid={tid} fs=0x{fs_base:x} fs[-0xe8]=0 at entry!");
+    }
     let mut jmp_buf = SigJmpBuf::zeroed();
     let jmp_ptr = core::ptr::from_mut(&mut jmp_buf);
     ACTIVE_EXIT_JMP.with(|slot| slot.set(jmp_ptr));
@@ -514,6 +536,7 @@ mod tests {
             parameter: core::ptr::without_provenance_mut(3),
             callbacks_provider: no_callbacks,
             exit_hook: unused_exit_hook,
+            create_suspended: false,
         }) {
             Ok(pair) => pair,
             Err(err) => panic!("spawn a failed: {err:?}"),
@@ -528,6 +551,7 @@ mod tests {
             parameter: core::ptr::without_provenance_mut(4),
             callbacks_provider: no_callbacks,
             exit_hook: unused_exit_hook,
+            create_suspended: false,
         }) {
             Ok(pair) => pair,
             Err(err) => panic!("spawn b failed: {err:?}"),
@@ -603,6 +627,7 @@ mod tests {
             parameter: core::ptr::null_mut(),
             callbacks_provider: no_callbacks,
             exit_hook: unused_exit_hook,
+            create_suspended: false,
         }) {
             Ok(pair) => pair,
             Err(err) => panic!("spawn failed: {err:?}"),

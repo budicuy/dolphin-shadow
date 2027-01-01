@@ -775,8 +775,9 @@ use super::*;
         assert_eq!(wp.rc_normal_position.top, 20);
         assert_eq!(user32_get_window_placement(0, &mut wp), 0);
 
-        // ShowWindow(SW_SHOW) mengirim WM_SHOWWINDOW(0x18), WM_SIZE(0x05), WM_ACTIVATEAPP(0x1C), WM_ACTIVATE(0x06), WM_SETFOCUS(0x07).
+        // ShowWindow(SW_SHOW) pada jendela tersembunyi mengembalikan 0 (sebelumnya hidden), lalu 1 saat sudah visible.
         SEEN_MSGS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        assert_eq!(user32_show_window(hidden_hwnd, 5), 0);
         assert_eq!(user32_show_window(hidden_hwnd, 5), 1);
         assert_eq!(user32_get_foreground_window(), hidden_hwnd);
         {
@@ -841,4 +842,56 @@ use super::*;
 
         assert_eq!(user32_destroy_window(msg_only_hwnd), 1);
         assert_eq!(user32_destroy_window(hidden_hwnd), 1);
+    }
+
+    #[test]
+    fn user32_def_window_proc_w_destroys_window_on_wm_close_and_sc_close() {
+        let cls_w: [u16; 12] = [
+            b'C' as u16, b'l' as u16, b'o' as u16, b's' as u16, b'e' as u16, b'T' as u16,
+            b'e' as u16, b's' as u16, b't' as u16, b'C' as u16, b'l' as u16, 0,
+        ];
+        let rect = RectLayout {
+            left: 0,
+            top: 0,
+            right: 200,
+            bottom: 120,
+        };
+        let make_hwnd = || {
+            let mut g = state_lock().lock().unwrap_or_else(|e| e.into_inner());
+            let _ = g.registry.register_class(WindowClassRecord {
+                class_name: SmallVec::from_slice(&cls_w[..11]),
+                window_proc: 0,
+                instance: 0,
+                style: 0,
+                cls_extra: 0,
+                wnd_extra: 0,
+            });
+            g.registry
+                .create_window(&cls_w[..11], &[], 0, 0, rect, rect, 0, 0)
+                .map_or(0, |h| h.0)
+        };
+
+        let h1 = make_hwnd();
+        assert_ne!(h1, 0);
+        assert_eq!(user32_is_window(h1), 1);
+        assert_eq!(user32_def_window_proc_w(h1, 0x0010 /* WM_CLOSE */, 0, 0), 0);
+        assert_eq!(user32_is_window(h1), 0, "WM_CLOSE must destroy window");
+
+        let h2 = make_hwnd();
+        assert_ne!(h2, 0);
+        assert_eq!(user32_is_window(h2), 1);
+        assert_eq!(
+            user32_def_window_proc_w(h2, 0x0112 /* WM_SYSCOMMAND */, 0xF060 /* SC_CLOSE */, 0),
+            0
+        );
+        assert_eq!(user32_is_window(h2), 0, "SC_CLOSE must close/destroy window");
+    }
+
+    #[test]
+    fn user32_skips_eager_toplevel_for_popup_tool_layered_and_noactivate() {
+        assert!(!should_skip_eager_toplevel(0x10CF_0000, 0));
+        assert!(should_skip_eager_toplevel(0x9000_0000, 0));
+        assert!(should_skip_eager_toplevel(0x1000_0000, 0x0000_0080));
+        assert!(should_skip_eager_toplevel(0x1000_0000, 0x0008_0000));
+        assert!(should_skip_eager_toplevel(0x1000_0000, 0x0800_0000));
     }
