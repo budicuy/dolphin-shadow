@@ -350,7 +350,7 @@ pub fn probe_vulkan_gpus(selector: &GpuSelector) -> Result<VulkanProbeReport, St
 
     let result = (|| -> Result<VulkanProbeReport, String> {
         let Some((raw_handles, props_list)) =
-            super::bridge::enumerate_raw_physical_devices_with_props(vk, instance)?
+            super::phys_enum::enumerate_raw_physical_devices_with_props(vk, instance)?
         else {
             return Ok(VulkanProbeReport {
                 instance_api_version,

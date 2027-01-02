@@ -4,4 +4,5 @@
 pub mod bridge;
 mod dispatch;
 pub mod gpu_select;
+mod phys_enum;
 pub mod thunks;
