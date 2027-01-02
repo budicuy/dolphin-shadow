@@ -162,7 +162,7 @@ use super::*;
         ) else {
             panic!("openat temp file failed");
         };
-        let _ = crate::platform::syscall::sys_write(fd, b"hello-wave4b-data");
+        let _ = crate::platform::syscall::sys_write(fd, b"hello-ext-io-data");
         let Some(file_handle) = state
             .handles
             .insert(windows_runtime::core::handle_table::HandleEntry::File(windows_runtime::core::nt_types::FileDescriptorRaw(fd.as_raw())))

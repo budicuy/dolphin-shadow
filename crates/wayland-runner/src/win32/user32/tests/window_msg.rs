@@ -415,7 +415,7 @@ use super::*;
         for sym in ["EnumThreadWindows", "SendMessageCallbackW", "wvsprintfA"] {
             assert!(
                 resolve_user32_symbol(SymbolLookup::Name(sym)).is_some(),
-                "missing user32 wave4c symbol: {sym}"
+                "missing user32 sdk/crypto symbol: {sym}"
             );
         }
         let Some(va) = resolve_user32_symbol(SymbolLookup::Name("wvsprintfA")) else {
@@ -595,7 +595,7 @@ use super::*;
         ] {
             assert!(
                 resolve_user32_symbol(SymbolLookup::Name(sym)).is_some(),
-                "missing user32 wave5a symbol: {sym}"
+                "missing user32 compat symbol: {sym}"
             );
         }
         let cursor = user32_load_cursor_w(0, 32512);

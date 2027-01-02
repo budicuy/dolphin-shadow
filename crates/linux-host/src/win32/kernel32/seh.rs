@@ -20,7 +20,7 @@ pub(super) use crate::platform::seh_host::{
 use crate::platform::syscall::sys_exit_group;
 use crate::runtime::thread::ThreadContext;
 
-// --- Wave 1C Handlers: SEH / Unwind x64 Ramping ---
+// --- SEH Handlers: SEH / Unwind x64 Ramping ---
 
 pub(super) extern "win64" fn win64_rtl_lookup_function_entry(
     control_pc: u64,

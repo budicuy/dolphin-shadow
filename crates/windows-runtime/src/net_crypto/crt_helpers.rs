@@ -1,5 +1,5 @@
 // Copyright (c) budicuy by dolphin developer 2026
-//! Helper logika CRT murni `no_std` (ramah Miri) untuk subset `msvcrt.dll` DXVK Wave 2A.
+//! Helper logika CRT murni `no_std` (ramah Miri) untuk subset `msvcrt.dll` DXVK.
 
 /// Flag kategori karakter `_iswctype` Windows (subset standar C locale).
 pub const WCTYPE_UPPER: u16 = 0x0001;

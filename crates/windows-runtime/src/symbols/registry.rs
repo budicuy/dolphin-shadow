@@ -35,7 +35,7 @@ const fn build_os_core_symbols() -> [SymbolEntry; OS_CORE_TOTAL_NAMED] {
     out
 }
 
-/// OS_CORE_SYMBOLS - Daftar statis seluruh 602 simbol bernama M0 + M1 + M2 + Wave 3A.
+/// OS_CORE_SYMBOLS - Daftar statis seluruh 602 simbol bernama lapis dasar hingga os_core.
 pub static OS_CORE_SYMBOLS: [SymbolEntry; OS_CORE_TOTAL_NAMED] =
     build_os_core_symbols();
 
@@ -92,7 +92,7 @@ const fn build_net_media_ordinals() -> [OrdinalSymbolEntry; NET_MEDIA_TOTAL_ORDI
     out
 }
 
-/// NET_MEDIA_SYMBOLS - Daftar statis seluruh 861 simbol bernama M0–M2 + Wave 3A + Wave 3B.
+/// NET_MEDIA_SYMBOLS - Daftar statis seluruh 861 simbol bernama lapis dasar hingga net_media.
 pub static NET_MEDIA_SYMBOLS: [SymbolEntry; NET_MEDIA_TOTAL_NAMED] =
     build_net_media_symbols();
 
@@ -164,7 +164,7 @@ const fn build_input_xinput_ordinals() -> [OrdinalSymbolEntry; INPUT_XINPUT_TOTA
     out
 }
 
-/// INPUT_XINPUT_SYMBOLS - Daftar statis seluruh 888 simbol bernama M0–M2 + Wave 3A/3B/3C.
+/// INPUT_XINPUT_SYMBOLS - Daftar statis seluruh 888 simbol bernama lapis dasar hingga input_xinput.
 pub static INPUT_XINPUT_SYMBOLS: [SymbolEntry; INPUT_XINPUT_TOTAL_NAMED] =
     build_input_xinput_symbols();
 
@@ -213,7 +213,7 @@ const fn build_loader_ext_symbols() -> [SymbolEntry; LOADER_EXT_TOTAL_NAMED] {
     out
 }
 
-/// LOADER_EXT_SYMBOLS - Daftar statis seluruh 890 simbol bernama M0–M3 + Wave 4A.
+/// LOADER_EXT_SYMBOLS - Daftar statis seluruh 890 simbol bernama lapis dasar hingga loader_ext.
 pub static LOADER_EXT_SYMBOLS: [SymbolEntry; LOADER_EXT_TOTAL_NAMED] =
     build_loader_ext_symbols();
 
@@ -261,7 +261,7 @@ const fn build_sdk_crypto_ordinals() -> [OrdinalSymbolEntry; SDK_CRYPTO_TOTAL_OR
     out
 }
 
-/// SDK_CRYPTO_SYMBOLS - Daftar statis seluruh 977 simbol bernama M0–M4 Wave 4C.
+/// SDK_CRYPTO_SYMBOLS - Daftar statis seluruh 977 simbol bernama lapis dasar hingga sdk_crypto.
 pub static SDK_CRYPTO_SYMBOLS: [SymbolEntry; SDK_CRYPTO_TOTAL_NAMED] =
     build_sdk_crypto_symbols();
 
@@ -291,7 +291,7 @@ const fn build_crt_plugins_symbols() -> [SymbolEntry; CRT_PLUGINS_TOTAL_NAMED] {
     out
 }
 
-/// CRT_PLUGINS_SYMBOLS - Daftar statis seluruh 1.249 simbol bernama M0–M5 Wave 5A.
+/// CRT_PLUGINS_SYMBOLS - Daftar statis seluruh 1.249 simbol bernama lapis dasar hingga crt_plugins.
 pub static CRT_PLUGINS_SYMBOLS: [SymbolEntry; CRT_PLUGINS_TOTAL_NAMED] =
     build_crt_plugins_symbols();
 
@@ -339,7 +339,7 @@ const fn build_full_ordinals() -> [OrdinalSymbolEntry; FULL_TOTAL_ORDINALS] {
     out
 }
 
-/// FULL_SYMBOLS - Daftar statis seluruh 1.713 simbol bernama M0–M5 Wave 5B.
+/// FULL_SYMBOLS - Daftar statis seluruh 1.713 simbol bernama lapis dasar hingga browser_gui.
 pub static FULL_SYMBOLS: [SymbolEntry; FULL_TOTAL_NAMED] =
     build_full_symbols();
 
@@ -421,7 +421,7 @@ impl SymbolRegistry {
         }
     }
 
-    /// wave_one_a - Membuat registri berisi seluruh 69 simbol Milestone 0 + Wave 1A.
+    /// crt_core - Membuat registri berisi simbol CRT inti.
     ///
     /// # Returns
     /// `SymbolRegistry` yang merujuk pada `CRT_CORE_SYMBOLS`.
@@ -435,7 +435,7 @@ impl SymbolRegistry {
         }
     }
 
-    /// wave_one_b - Membuat registri berisi seluruh 98 simbol Milestone 0 + Wave 1A + Wave 1B.
+    /// threads_vm - Membuat registri berisi simbol thread & VM.
     ///
     /// # Returns
     /// `SymbolRegistry` yang merujuk pada `THREADS_VM_SYMBOLS`.
@@ -449,7 +449,7 @@ impl SymbolRegistry {
         }
     }
 
-    /// wave_one_c - Membuat registri berisi seluruh 104 simbol Milestone 0 + Wave 1A + 1B + 1C.
+    /// seh_core - Membuat registri berisi simbol SEH inti.
     ///
     /// # Returns
     /// `SymbolRegistry` yang merujuk pada `SEH_CORE_SYMBOLS`.
@@ -463,7 +463,7 @@ impl SymbolRegistry {
         }
     }
 
-    /// wave_two_a - Membuat registri berisi seluruh 195 simbol M0 + Wave 1 + Wave 2A.
+    /// dxvk_prep - Membuat registri persiapan DXVK.
     ///
     /// # Returns
     /// `SymbolRegistry` yang merujuk pada `DXVK_PREP_SYMBOLS`.
@@ -477,7 +477,7 @@ impl SymbolRegistry {
         }
     }
 
-    /// wave_two_b - Membuat registri berisi seluruh 241 simbol M0 + Wave 1 + Wave 2A + Wave 2B.
+    /// graphics_base - Membuat registri grafis dasar.
     ///
     /// # Returns
     /// `SymbolRegistry` yang merujuk pada `GRAPHICS_BASE_SYMBOLS`.
@@ -491,7 +491,7 @@ impl SymbolRegistry {
         }
     }
 
-    /// wave_three_a - Membuat registri seluruh simbol M0–M2 + Wave 3A termasuk entri ordinal.
+    /// os_core - Membuat registri simbol OS inti termasuk ordinal.
     ///
     /// # Returns
     /// `SymbolRegistry` yang merujuk pada `OS_CORE_SYMBOLS` dan `OS_CORE_ORDINALS`.
@@ -505,7 +505,7 @@ impl SymbolRegistry {
         }
     }
 
-    /// wave_three_b - Membuat registri seluruh simbol M0–M2 + Wave 3A + Wave 3B (861 nama + 60 ordinal).
+    /// net_media - Membuat registri seluruh simbol lapis dasar hingga net_media.
     pub fn net_media() -> Self {
         Self {
             entries: &NET_MEDIA_SYMBOLS,
@@ -513,7 +513,7 @@ impl SymbolRegistry {
         }
     }
 
-    /// wave_three_c - Membuat registri seluruh simbol M0–M2 + Wave 3A/3B/3C (888 nama + 78 ordinal).
+    /// input_xinput - Membuat registri seluruh simbol lapis dasar hingga input_xinput.
     pub fn input_xinput() -> Self {
         Self {
             entries: &INPUT_XINPUT_SYMBOLS,
@@ -521,7 +521,7 @@ impl SymbolRegistry {
         }
     }
 
-    /// wave_four_a - Membuat registri seluruh simbol M0–M3 + Wave 4A (890 nama + 78 ordinal).
+    /// loader_ext - Membuat registri seluruh simbol lapis dasar hingga loader_ext.
     pub fn loader_ext() -> Self {
         Self {
             entries: &LOADER_EXT_SYMBOLS,
@@ -529,7 +529,7 @@ impl SymbolRegistry {
         }
     }
 
-    /// wave_four_c - Membuat registri seluruh simbol M0–M4 Wave 4C (977 nama + 90 ordinal).
+    /// sdk_crypto - Membuat registri seluruh simbol lapis dasar hingga sdk_crypto.
     pub fn sdk_crypto() -> Self {
         Self {
             entries: &SDK_CRYPTO_SYMBOLS,
@@ -537,7 +537,7 @@ impl SymbolRegistry {
         }
     }
 
-    /// wave_five_a - Membuat registri seluruh simbol M0–M5 Wave 5A (1.249 nama + 90 ordinal).
+    /// crt_plugins - Membuat registri seluruh simbol lapis dasar hingga crt_plugins.
     ///
     /// # Returns
     /// `SymbolRegistry` yang merujuk pada `CRT_PLUGINS_SYMBOLS` dan `SDK_CRYPTO_ALL_ORDINALS`.

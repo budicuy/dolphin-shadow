@@ -115,7 +115,7 @@ impl Default for RunnerOptions<'_> {
     }
 }
 
-/// inspect_executable - Mem-parse PE32+, mengaudit seluruh impor dengan registri Wave 2A, dan menulis ke `out_fd`.
+/// inspect_executable - Mem-parse PE32+, mengaudit seluruh impor dengan registri simbol DXVK, dan menulis ke `out_fd`.
 ///
 /// # Parameters
 /// - `pe_bytes`: Isi mentah berkas PE32+.

@@ -1,5 +1,5 @@
 // Copyright (c) budicuy by dolphin developer 2026
-//! Integration test lintas 2 proses OS nyata untuk Wave A & Wave B Split-Plane IPC.
+//! Integration test lintas 2 proses OS nyata untuk Split-Plane IPC (Pipe/SHM & NTSync/SCM_RIGHTS).
 
 use std::num::NonZeroUsize;
 use std::os::unix::process::CommandExt;
@@ -198,7 +198,7 @@ fn multiprocess_ipc_child_entrypoint() {
 
     set_active_ipc_root(ipc_root.as_bytes());
 
-    // 1. Wave A: Connect to parent's Named Pipe & exchange ping/pong.
+    // 1. Pipe/SHM: Connect to parent's Named Pipe & exchange ping/pong.
     let mut pipes_dir = format!("{ipc_root}/pipes").into_bytes();
     pipes_dir.push(0);
     let pipe_file = format_pipe_filename(&pipe_name);
@@ -211,7 +211,7 @@ fn multiprocess_ipc_child_entrypoint() {
     assert_eq!(&ping, b"ping");
     write_all_sock(cli_fd, b"pong");
 
-    // 1b. Wave A: Open Named Shared Memory, verify [1,2,3,4], write [9,8,7,6].
+    // 1b. Pipe/SHM: Open Named Shared Memory, verify [1,2,3,4], write [9,8,7,6].
     let mut shm_dir = format!("{ipc_root}/shm").into_bytes();
     shm_dir.push(0);
     let shm_file = format_shm_filename(&shm_name);
@@ -238,7 +238,7 @@ fn multiprocess_ipc_child_entrypoint() {
     let _ = sys_munmap(view, page_len);
     let _ = sys_close(shm_fd);
 
-    // 2. Wave B: Adopt inherited /dev/ntsync fd + exact Win32 HANDLE values via HandleTable::insert_at.
+    // 2. NTSync/SCM_RIGHTS: Adopt inherited /dev/ntsync fd + exact Win32 HANDLE values via HandleTable::insert_at.
     let _ntsync = LinuxNtSyncDevice::from_inherited_fd(FileDescriptor::from_raw(ntsync_fd_raw));
     let specs = parse_inherited_handles(&inherited_raw);
     assert_eq!(specs.len(), 2);
@@ -266,7 +266,7 @@ fn multiprocess_ipc_child_entrypoint() {
     };
     assert!(LinuxNtSyncDevice::set_event_raw(ev_obj).is_ok());
 
-    // 3. Wave B: Peer-to-peer SCM_RIGHTS + SO_PEERCRED verification on <ipc>/proc/<child_pid>.sock.
+    // 3. NTSync/SCM_RIGHTS: Peer-to-peer SCM_RIGHTS + SO_PEERCRED verification on <ipc>/proc/<child_pid>.sock.
     let child_pid = std::process::id();
     let mut proc_dir = format!("{ipc_root}/proc").into_bytes();
     proc_dir.push(0);
@@ -323,7 +323,7 @@ fn multiprocess_ipc_pipe_shm_inherited_ntsync_and_remote_dup_succeed() {
     let pipe_name = format!(r"\\.\pipe\mp-test-{pid}");
     let shm_name = format!(r"Local\mp-shm-{pid}");
 
-    // Wave A setup: Named Pipe + Named SHM.
+    // Pipe/SHM setup: Named Pipe + Named SHM.
     let mut pipes_dir = format!("{ipc_root}/pipes").into_bytes();
     pipes_dir.push(0);
     let pipe_file = format_pipe_filename(&pipe_name);
@@ -355,7 +355,7 @@ fn multiprocess_ipc_pipe_shm_inherited_ntsync_and_remote_dup_succeed() {
         core::ptr::copy_nonoverlapping([1u8, 2, 3, 4].as_ptr(), shm_view.as_ptr(), 4);
     }
 
-    // Wave B setup: Shared /dev/ntsync event + anonymous memfd at exact Win32 HANDLE numbers.
+    // NTSync/SCM_RIGHTS setup: Shared /dev/ntsync event + anonymous memfd at exact Win32 HANDLE numbers.
     let Ok(mut ntsync) = LinuxNtSyncDevice::open() else {
         panic!("expected /dev/ntsync");
     };

@@ -239,7 +239,7 @@ pub(super) extern "win64" fn user32_create_icon_indirect(icon_info: *const u8) -
 /// `1` jika handle dikenal dan `ICONINFO` terisi, `0` jika null atau tak dikenal.
 ///
 /// # Context
-/// Dipanggil dari `user32_wave5b::resolve_user32_ext_symbol`.
+/// Dipanggil dari `user32::stubs::resolve_user32_ext_symbol`.
 pub(crate) extern "win64" fn user32_get_icon_info(hicon: u64, piconinfo: *mut u8) -> i32 {
     use windows_runtime::input::cursor_bitmap::IconInfoLayout;
 

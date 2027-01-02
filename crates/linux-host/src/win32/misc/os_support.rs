@@ -485,7 +485,7 @@ extern "win64" fn os_stub_zero() -> u64 {
     0
 }
 
-/// resolve_version_ext_symbol - Resolver tambahan `version.dll` Wave 3A.
+/// resolve_version_ext_symbol - Resolver tambahan `version.dll`.
 pub fn resolve_version_ext_symbol(name: &str) -> Option<VirtualAddress> {
     let addr = match name {
         "GetFileVersionInfoSizeW" | "GetFileVersionInfoSizeExW" => {
@@ -528,7 +528,7 @@ define_traced_stub!(setup_stub_inst_id_w, "setupapi.dll", "SetupDiGetDeviceInsta
 define_traced_stub!(setup_stub_prop_a, "setupapi.dll", "SetupDiGetDeviceRegistryPropertyA", StubReturnKind::Win32Error(13));
 define_traced_stub!(setup_stub_prop_w, "setupapi.dll", "SetupDiGetDeviceRegistryPropertyW", StubReturnKind::Win32Error(13));
 
-/// resolve_setupapi_ext_symbol - Resolver tambahan `setupapi.dll` Wave 3A.
+/// resolve_setupapi_ext_symbol - Resolver tambahan `setupapi.dll`.
 pub fn resolve_setupapi_ext_symbol(name: &str) -> Option<VirtualAddress> {
     let addr = match name {
         "SetupDiDestroyDeviceInfoList" => (setupapi_destroy_list as *const ()).addr(),

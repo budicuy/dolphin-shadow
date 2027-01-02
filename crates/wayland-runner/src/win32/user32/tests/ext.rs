@@ -110,7 +110,7 @@ use crate::win32::user32::stubs::*;
             .unwrap_or_else(|| panic!("missing RegisterClassExW"));
         let get_va = crate::win32::user32::resolve_user32_symbol(SymbolLookup::Name("GetClassInfoExW"))
             .unwrap_or_else(|| panic!("missing GetClassInfoExW"));
-        let name: Vec<u16> = "WaveCClass\0".encode_utf16().collect();
+        let name: Vec<u16> = "ExtTestClass\0".encode_utf16().collect();
         let wc = crate::win32::user32::WndClassExWLayout {
             cb_size: 80,
             style: 0x0003,
@@ -155,7 +155,7 @@ use crate::win32::user32::stubs::*;
             assert_eq!(out.instance, 0x1_4000_0000);
 
             // Lookup by name (case-insensitive).
-            let name_ci: Vec<u16> = "wavecclass\0".encode_utf16().collect();
+            let name_ci: Vec<u16> = "exttestclass\0".encode_utf16().collect();
             let mut out2 = crate::win32::user32::WndClassExWLayout {
                 cb_size: 80,
                 ..core::mem::zeroed()
@@ -164,7 +164,7 @@ use crate::win32::user32::stubs::*;
             assert_eq!(out2.wnd_proc, 0x1_8427_6CE0);
 
             // Lookup missing class returns 0.
-            let missing: Vec<u16> = "NoSuchWaveCClass\0".encode_utf16().collect();
+            let missing: Vec<u16> = "NoSuchExtTestClass\0".encode_utf16().collect();
             assert_eq!(get_fn(0x1_4000_0000, missing.as_ptr(), &mut out2), 0);
         }
     }

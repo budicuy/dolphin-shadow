@@ -411,7 +411,7 @@ pub(super) fn open_file_mapping_inner(desired_access: u32, name_utf8: Option<&st
 ///
 /// # Parameters
 /// - `desired_access`: Bitmask akses `FILE_MAP_*`.
-/// - `_inherit_handle`: Flag pewarisan (ditangani pada Wave B).
+/// - `_inherit_handle`: Flag pewarisan (pewarisan fd/handle).
 /// - `name`: Nama objek UTF-16 berakhiran NUL.
 ///
 /// # Returns

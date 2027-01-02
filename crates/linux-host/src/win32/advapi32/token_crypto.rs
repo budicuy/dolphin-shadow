@@ -726,16 +726,16 @@ pub(super) extern "win64" fn advapi32_impersonate_named_pipe_client(pipe_handle:
     1
 }
 
-/// resolve_token_crypto_wave5c_symbol - Meresolusi simbol token, impersonasi, & legacy CryptoAPI Wave 5C.
+/// resolve_token_crypto_symbol - Meresolusi simbol token, impersonasi, & legacy CryptoAPI.
 ///
 /// # Parameters
 /// - `name`: Nama ekspor `advapi32.dll`.
 ///
 /// # Returns
-/// `Some(VirtualAddress)` jika cocok dengan salah satu simbol promosi Wave 5C.
+/// `Some(VirtualAddress)` jika cocok dengan salah satu simbol promosi.
 ///
 /// # Context
-/// Dipanggil dari `os_builtins_wave3a::resolve_advapi32_wave3a_symbol`.
+/// Dipanggil dari `advapi32::resolve_advapi32_ext_symbol`.
 pub(crate) fn resolve_token_crypto_symbol(name: &str) -> Option<VirtualAddress> {
     let addr = match name {
         "OpenProcessToken" => (advapi32_open_process_token as *const ()).addr(),

@@ -3,10 +3,10 @@
 
 use super::types::{OrdinalSymbolEntry, SymbolEntry, SymbolId};
 
-/// Jumlah simbol bernama tambahan Wave 4A di luar `INPUT_XINPUT_SYMBOLS`.
+/// Jumlah simbol bernama tambahan loader_ext di luar `INPUT_XINPUT_SYMBOLS`.
 pub const LOADER_EXT_EXTRA_COUNT: usize = 2;
 
-/// LOADER_EXT_EXTRA_SYMBOLS - 2 simbol tambahan Wave 4A untuk audit dan resolusi dinamis.
+/// LOADER_EXT_EXTRA_SYMBOLS - 2 simbol tambahan loader_ext untuk audit dan resolusi dinamis.
 pub static LOADER_EXT_EXTRA_SYMBOLS: [SymbolEntry; LOADER_EXT_EXTRA_COUNT] = [
     SymbolEntry {
         id: SymbolId::SdkCrypto(0),
@@ -20,13 +20,13 @@ pub static LOADER_EXT_EXTRA_SYMBOLS: [SymbolEntry; LOADER_EXT_EXTRA_COUNT] = [
     },
 ];
 
-/// Jumlah simbol bernama tambahan Wave 4C di luar `LOADER_EXT_SYMBOLS`.
+/// Jumlah simbol bernama tambahan sdk_crypto di luar `LOADER_EXT_SYMBOLS`.
 pub const SDK_CRYPTO_EXTRA_COUNT: usize = 87;
 
-/// Jumlah entri simbol ordinal tambahan Wave 4C (`wldap32.dll`).
+/// Jumlah entri simbol ordinal tambahan sdk_crypto (`wldap32.dll`).
 pub const SDK_CRYPTO_ORDINAL_COUNT: usize = 12;
 
-/// SDK_CRYPTO_EXTRA_SYMBOLS - 87 simbol bernama Wave 4C (84 dari 13 DLL target + 3 ETW `advapi32.dll`).
+/// SDK_CRYPTO_EXTRA_SYMBOLS - 87 simbol bernama sdk_crypto (84 dari 13 DLL target + 3 ETW `advapi32.dll`).
 pub static SDK_CRYPTO_EXTRA_SYMBOLS: [SymbolEntry; SDK_CRYPTO_EXTRA_COUNT] = [
     // advapi32.dll (13: 3 Reg + 3 ETW + 7 legacy CryptoAPI traced stubs per Keputusan 2A)
     SymbolEntry { id: SymbolId::SdkCrypto(2), library: "advapi32.dll", name: "CryptEnumProvidersW" },
@@ -128,7 +128,7 @@ pub static SDK_CRYPTO_EXTRA_SYMBOLS: [SymbolEntry; SDK_CRYPTO_EXTRA_COUNT] = [
     SymbolEntry { id: SymbolId::SdkCrypto(88), library: "winhttp.dll", name: "WinHttpCrackUrl" },
 ];
 
-/// SDK_CRYPTO_ORDINALS - 12 simbol ordinal tambahan Wave 4C (`wldap32.dll`).
+/// SDK_CRYPTO_ORDINALS - 12 simbol ordinal tambahan sdk_crypto (`wldap32.dll`).
 pub static SDK_CRYPTO_ORDINALS: [OrdinalSymbolEntry; SDK_CRYPTO_ORDINAL_COUNT] = [
     OrdinalSymbolEntry { id: SymbolId::SdkCryptoOrdinal(0), library: "wldap32.dll", ordinal: 22, canonical_name: "ldap_simple_bind_sA" },
     OrdinalSymbolEntry { id: SymbolId::SdkCryptoOrdinal(1), library: "wldap32.dll", ordinal: 30, canonical_name: "ldap_add_sA" },

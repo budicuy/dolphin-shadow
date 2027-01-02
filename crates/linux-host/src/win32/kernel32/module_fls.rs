@@ -258,7 +258,7 @@ pub(crate) extern "win64" fn win64_get_module_file_name_w(
     len
 }
 
-// --- Wave 1A Handlers: FLS ---
+// --- Core Handlers: FLS ---
 
 /// run_current_thread_fls_destructors - Menjalankan destructor FLS proses-wide untuk thread aktif.
 ///
@@ -379,4 +379,4 @@ pub(super) extern "win64" fn win64_fls_free(index: u32) -> i32 {
     ok
 }
 
-// --- Wave 1A Handlers: Waktu, ANSI & Env ---
+// --- Core Handlers: Waktu, ANSI & Env ---

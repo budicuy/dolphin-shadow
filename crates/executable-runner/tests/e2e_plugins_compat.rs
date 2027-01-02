@@ -18,7 +18,7 @@ fn crypto_iocp_timer_winhttp_and_thin_dlls_pass_e2e() {
     }
     let out = match Command::new(&wayland_bin).arg("run").arg(&test_exe).output() {
         Ok(o) => o,
-        Err(err) => panic!("failed to run wave4c fixture: {err}"),
+        Err(err) => panic!("failed to run sdk_crypto fixture: {err}"),
     };
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -88,7 +88,7 @@ fn inspect_four_login_sdks_and_nine_gameplay_plugins_has_zero_os_missing() {
     }
     assert!(
         os_missing.is_empty(),
-        "unexpected missing OS symbols on Wave 4C 13 target DLLs:\n{}",
+        "unexpected missing OS symbols on 13 target SDK/crypto DLLs:\n{}",
         os_missing.join("\n")
     );
 }
@@ -108,7 +108,7 @@ fn dinput8_ucrt_and_fallback_after_disk_pass_e2e() {
     // Jalur 1: Tanpa `vcruntime140.dll` di disk -> wajib fallback ke builtin host.
     let out_builtin = match Command::new(&wayland_bin).arg("run").arg(&test_exe).output() {
         Ok(o) => o,
-        Err(err) => panic!("failed to run wave5a builtin fixture: {err}"),
+        Err(err) => panic!("failed to run crt_plugins builtin fixture: {err}"),
     };
     let stdout_b = String::from_utf8_lossy(&out_builtin.stdout);
     let stderr_b = String::from_utf8_lossy(&out_builtin.stderr);
@@ -133,7 +133,7 @@ fn dinput8_ucrt_and_fallback_after_disk_pass_e2e() {
     }
 
     // Jalur 2: Dengan `vcruntime140.dll` sintetis di direktori exe -> wajib muat PE disk.
-    let temp_dir = std::env::temp_dir().join(format!("win64_wave5a_fb_{}", std::process::id()));
+    let temp_dir = std::env::temp_dir().join(format!("win64_disk_override_{}", std::process::id()));
     let _ = fs::remove_dir_all(&temp_dir);
     if let Err(err) = fs::create_dir_all(&temp_dir) {
         panic!("failed to create temp dir: {err}");
@@ -152,7 +152,7 @@ fn dinput8_ucrt_and_fallback_after_disk_pass_e2e() {
         Ok(o) => o,
         Err(err) => {
             let _ = fs::remove_dir_all(&temp_dir);
-            panic!("failed to run wave5a disk-override fixture: {err}");
+            panic!("failed to run disk-override fixture: {err}");
         }
     };
     let _ = fs::remove_dir_all(&temp_dir);
@@ -242,7 +242,7 @@ fn inspect_all_35_non_cef_plugins_and_main_exe_has_zero_os_missing() {
     }
     assert!(
         os_missing.is_empty(),
-        "unexpected missing OS symbols on Wave 5A 35 non-CEF plugins + StarRail.exe:\n{}",
+        "unexpected missing OS symbols on 35 non-CEF plugins + StarRail.exe:\n{}",
         os_missing.join("\n")
     );
 }
@@ -259,7 +259,7 @@ fn cef_modules_and_ordinals_pass_e2e() {
     }
     let out = match Command::new(&wayland_bin).arg("run").arg(&test_exe).output() {
         Ok(o) => o,
-        Err(err) => panic!("failed to run wave5b fixture: {err}"),
+        Err(err) => panic!("failed to run browser_gui fixture: {err}"),
     };
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -362,7 +362,7 @@ fn token_crypto_wvsprintf_and_display_enum_pass_e2e() {
     }
     let out = match Command::new(&wayland_bin).arg("run").arg(&test_exe).output() {
         Ok(o) => o,
-        Err(err) => panic!("failed to run wave5c fixture: {err}"),
+        Err(err) => panic!("failed to run token_crypto fixture: {err}"),
     };
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);

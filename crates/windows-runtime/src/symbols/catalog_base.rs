@@ -31,7 +31,7 @@ pub const MINIMAL_SYMBOLS: [SymbolEntry; 24] = [
     SymbolEntry { id: SymbolId::CloseHandle, library: "kernel32.dll", name: "CloseHandle" },
 ];
 
-/// CRT_CORE_SYMBOLS - Daftar statis seluruh 69 simbol Milestone 0 + Wave 1A (`kernel32.dll` + `msvcrt.dll`).
+/// CRT_CORE_SYMBOLS - Daftar statis seluruh 69 simbol crt_core (`kernel32.dll` + `msvcrt.dll`).
 pub const CRT_CORE_SYMBOLS: [SymbolEntry; 69] = [
     SymbolEntry { id: SymbolId::GetStdHandle, library: "kernel32.dll", name: "GetStdHandle" },
     SymbolEntry { id: SymbolId::WriteFile, library: "kernel32.dll", name: "WriteFile" },
@@ -104,7 +104,7 @@ pub const CRT_CORE_SYMBOLS: [SymbolEntry; 69] = [
     SymbolEntry { id: SymbolId::MsvcrtAbort, library: "msvcrt.dll", name: "abort" },
 ];
 
-/// THREADS_VM_SYMBOLS - Daftar statis seluruh 98 simbol Milestone 0 + Wave 1A + Wave 1B.
+/// THREADS_VM_SYMBOLS - Daftar statis seluruh 98 simbol crt_core + threads_vm.
 pub const THREADS_VM_SYMBOLS: [SymbolEntry; 98] = [
     SymbolEntry { id: SymbolId::GetStdHandle, library: "kernel32.dll", name: "GetStdHandle" },
     SymbolEntry { id: SymbolId::WriteFile, library: "kernel32.dll", name: "WriteFile" },
@@ -206,7 +206,7 @@ pub const THREADS_VM_SYMBOLS: [SymbolEntry; 98] = [
     SymbolEntry { id: SymbolId::VirtualQuery, library: "kernel32.dll", name: "VirtualQuery" },
 ];
 
-/// SEH_CORE_SYMBOLS - Daftar statis seluruh 104 simbol Milestone 0 + Wave 1A + Wave 1B + Wave 1C.
+/// SEH_CORE_SYMBOLS - Daftar statis seluruh 104 simbol crt_core + threads_vm + seh_core.
 pub const SEH_CORE_SYMBOLS: [SymbolEntry; 104] = [
     SymbolEntry { id: SymbolId::GetStdHandle, library: "kernel32.dll", name: "GetStdHandle" },
     SymbolEntry { id: SymbolId::WriteFile, library: "kernel32.dll", name: "WriteFile" },

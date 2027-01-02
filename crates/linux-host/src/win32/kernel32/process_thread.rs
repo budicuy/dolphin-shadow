@@ -22,7 +22,7 @@ use crate::platform::syscall::{
 use crate::runtime::module_loader::{DllCallReason, PendingModuleCallback};
 use crate::runtime::thread::{GuestThreadStart, ThreadContext, ThreadControlBlock};
 
-// --- Wave 1B Handlers: Threading & Process ---
+// --- Process Handlers: Threading & Process ---
 
 pub(super) fn snapshot_thread_callbacks(reason: DllCallReason) -> SmallVec<[PendingModuleCallback; 16]> {
     let arr_ptr = if matches!(reason, DllCallReason::ThreadAttach) {

@@ -30,7 +30,7 @@ pub fn resolve_kernel32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddres
 /// handler_address - Mengembalikan `VirtualAddress` handler `extern "win64"` untuk `id`.
 ///
 /// # Parameters
-/// - `id`: Varian `SymbolId` (Milestone 0 + Wave 1A).
+/// - `id`: Varian `SymbolId`.
 ///
 /// # Returns
 /// `VirtualAddress` alamat fungsi handler di binary host.

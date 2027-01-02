@@ -6,10 +6,10 @@ use super::types::{OrdinalSymbolEntry, SymbolEntry, SymbolId};
 /// Jumlah simbol bernama tambahan di luar `CRT_PLUGINS_SYMBOLS`.
 pub const BROWSER_GUI_EXTRA_COUNT: usize = 462;
 
-/// Jumlah entri simbol ordinal tambahan Wave 5B di luar `SDK_CRYPTO_ALL_ORDINALS`.
+/// Jumlah entri simbol ordinal tambahan browser_gui di luar `SDK_CRYPTO_ALL_ORDINALS`.
 pub const BROWSER_GUI_ORDINAL_COUNT: usize = 20;
 
-/// BROWSER_GUI_EXTRA_SYMBOLS - 464 simbol bernama Wave 5B dari audit seluruh 39 plugin HSR + `StarRail.exe` + `ZFGameBrowser.exe`.
+/// BROWSER_GUI_EXTRA_SYMBOLS - 464 simbol bernama browser_gui dari audit seluruh 39 plugin HSR + `StarRail.exe` + `ZFGameBrowser.exe`.
 pub static BROWSER_GUI_EXTRA_SYMBOLS: [SymbolEntry; BROWSER_GUI_EXTRA_COUNT] = [
     // comdlg32.dll (3)
     SymbolEntry { id: SymbolId::BrowserGui(1), library: "comdlg32.dll", name: "GetOpenFileNameW" },
@@ -509,7 +509,7 @@ pub static BROWSER_GUI_EXTRA_SYMBOLS: [SymbolEntry; BROWSER_GUI_EXTRA_COUNT] = [
     SymbolEntry { id: SymbolId::BrowserGui(463), library: "wtsapi32.dll", name: "WTSUnRegisterSessionNotification" },
 ];
 
-/// BROWSER_GUI_ORDINALS - 20 entri simbol ordinal tambahan Wave 5B (`oleaut32`, `shell32`, `shlwapi`, `uxtheme`, `winspool.drv`).
+/// BROWSER_GUI_ORDINALS - 20 entri simbol ordinal tambahan browser_gui (`oleaut32`, `shell32`, `shlwapi`, `uxtheme`, `winspool.drv`).
 pub static BROWSER_GUI_ORDINALS: [OrdinalSymbolEntry; BROWSER_GUI_ORDINAL_COUNT] = [
     // oleaut32.dll (13)
     OrdinalSymbolEntry { id: SymbolId::BrowserGuiOrdinal(0), library: "oleaut32.dll", ordinal: 10, canonical_name: "VariantCopy" },

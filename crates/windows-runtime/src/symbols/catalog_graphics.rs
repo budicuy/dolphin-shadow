@@ -3,7 +3,7 @@
 
 use super::types::{SymbolEntry, SymbolId};
 
-/// DXVK_PREP_SYMBOLS - Daftar statis seluruh 195 simbol Milestone 0 + Wave 1 + Wave 2A.
+/// DXVK_PREP_SYMBOLS - Daftar statis seluruh 195 simbol lapis dasar hingga dxvk_prep.
 pub const DXVK_PREP_SYMBOLS: [SymbolEntry; 195] = [
     SymbolEntry { id: SymbolId::GetStdHandle, library: "kernel32.dll", name: "GetStdHandle" },
     SymbolEntry { id: SymbolId::WriteFile, library: "kernel32.dll", name: "WriteFile" },
@@ -109,7 +109,7 @@ pub const DXVK_PREP_SYMBOLS: [SymbolEntry; 195] = [
     SymbolEntry { id: SymbolId::AddVectoredExceptionHandler, library: "kernel32.dll", name: "AddVectoredExceptionHandler" },
     SymbolEntry { id: SymbolId::RemoveVectoredExceptionHandler, library: "kernel32.dll", name: "RemoveVectoredExceptionHandler" },
     SymbolEntry { id: SymbolId::RaiseException, library: "kernel32.dll", name: "RaiseException" },
-    // Wave 2A: KERNEL32.dll (21)
+    // dxvk_prep: KERNEL32.dll (21)
     SymbolEntry { id: SymbolId::DeleteFileW, library: "kernel32.dll", name: "DeleteFileW" },
     SymbolEntry { id: SymbolId::DeviceIoControl, library: "kernel32.dll", name: "DeviceIoControl" },
     SymbolEntry { id: SymbolId::FormatMessageA, library: "kernel32.dll", name: "FormatMessageA" },
@@ -131,7 +131,7 @@ pub const DXVK_PREP_SYMBOLS: [SymbolEntry; 195] = [
     SymbolEntry { id: SymbolId::TryEnterCriticalSection, library: "kernel32.dll", name: "TryEnterCriticalSection" },
     SymbolEntry { id: SymbolId::WaitForSingleObjectEx, library: "kernel32.dll", name: "WaitForSingleObjectEx" },
     SymbolEntry { id: SymbolId::WideCharToMultiByte, library: "kernel32.dll", name: "WideCharToMultiByte" },
-    // Wave 2A: msvcrt.dll (57)
+    // dxvk_prep: msvcrt.dll (57)
     SymbolEntry { id: SymbolId::MsvcrtLcCodepageFunc, library: "msvcrt.dll", name: "___lc_codepage_func" },
     SymbolEntry { id: SymbolId::MsvcrtMbCurMaxFunc, library: "msvcrt.dll", name: "___mb_cur_max_func" },
     SymbolEntry { id: SymbolId::MsvcrtIobFunc, library: "msvcrt.dll", name: "__iob_func" },
@@ -189,19 +189,19 @@ pub const DXVK_PREP_SYMBOLS: [SymbolEntry; 195] = [
     SymbolEntry { id: SymbolId::MsvcrtWcsftime, library: "msvcrt.dll", name: "wcsftime" },
     SymbolEntry { id: SymbolId::MsvcrtWcslen, library: "msvcrt.dll", name: "wcslen" },
     SymbolEntry { id: SymbolId::MsvcrtWcsxfrm, library: "msvcrt.dll", name: "wcsxfrm" },
-    // Wave 2A: ADVAPI32.dll (6)
+    // dxvk_prep: ADVAPI32.dll (6)
     SymbolEntry { id: SymbolId::AllocateLocallyUniqueId, library: "advapi32.dll", name: "AllocateLocallyUniqueId" },
     SymbolEntry { id: SymbolId::RegCloseKey, library: "advapi32.dll", name: "RegCloseKey" },
     SymbolEntry { id: SymbolId::RegNotifyChangeKeyValue, library: "advapi32.dll", name: "RegNotifyChangeKeyValue" },
     SymbolEntry { id: SymbolId::RegOpenKeyExA, library: "advapi32.dll", name: "RegOpenKeyExA" },
     SymbolEntry { id: SymbolId::RegQueryValueExA, library: "advapi32.dll", name: "RegQueryValueExA" },
     SymbolEntry { id: SymbolId::RegQueryValueExW, library: "advapi32.dll", name: "RegQueryValueExW" },
-    // Wave 2A: SETUPAPI.dll (4)
+    // dxvk_prep: SETUPAPI.dll (4)
     SymbolEntry { id: SymbolId::SetupDiEnumDeviceInterfaces, library: "setupapi.dll", name: "SetupDiEnumDeviceInterfaces" },
     SymbolEntry { id: SymbolId::SetupDiGetClassDevsW, library: "setupapi.dll", name: "SetupDiGetClassDevsW" },
     SymbolEntry { id: SymbolId::SetupDiGetDeviceInterfaceDetailW, library: "setupapi.dll", name: "SetupDiGetDeviceInterfaceDetailW" },
     SymbolEntry { id: SymbolId::SetupDiOpenDevRegKey, library: "setupapi.dll", name: "SetupDiOpenDevRegKey" },
-    // Wave 2A: VERSION.dll (3)
+    // dxvk_prep: VERSION.dll (3)
     SymbolEntry { id: SymbolId::GetFileVersionInfoA, library: "version.dll", name: "GetFileVersionInfoA" },
     SymbolEntry { id: SymbolId::GetFileVersionInfoSizeA, library: "version.dll", name: "GetFileVersionInfoSizeA" },
     SymbolEntry { id: SymbolId::VerQueryValueA, library: "version.dll", name: "VerQueryValueA" },
@@ -277,5 +277,5 @@ const fn build_graphics_base_symbols() -> [SymbolEntry; 241] {
     out
 }
 
-/// GRAPHICS_BASE_SYMBOLS - Daftar statis seluruh 241 simbol Milestone 0 + Wave 1 + Wave 2A + Wave 2B.
+/// GRAPHICS_BASE_SYMBOLS - Daftar statis seluruh 241 simbol lapis dasar hingga graphics_base.
 pub const GRAPHICS_BASE_SYMBOLS: [SymbolEntry; 241] = build_graphics_base_symbols();

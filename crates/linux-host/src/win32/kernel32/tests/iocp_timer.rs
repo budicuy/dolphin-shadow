@@ -8,7 +8,7 @@ use super::*;
 
     fn resolve_fn(name: &str) -> *const () {
         let Some(va) = resolve_kernel32_iocp_symbol(name) else {
-            panic!("missing wave4c kernel32 symbol: {name}");
+            panic!("missing kernel32 iocp/timer symbol: {name}");
         };
         assert_ne!(va.as_u64(), 0);
         core::ptr::with_exposed_provenance::<()>(usize::try_from(va.as_u64()).unwrap_or(0))

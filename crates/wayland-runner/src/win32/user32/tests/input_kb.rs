@@ -514,7 +514,7 @@ use super::*;
             None => panic!("GetKeyboardLayout must resolve"),
         };
         let get_kl: extern "win64" fn(u32) -> u64 =
-            // SAFETY: Alamat berasal dari tabel handler `user32_wave5b` ber-ABI `extern "win64"`.
+            // SAFETY: Alamat berasal dari tabel handler `user32::stubs` ber-ABI `extern "win64"`.
             unsafe { core::mem::transmute(core::ptr::with_exposed_provenance::<()>(hkl_addr)) };
         assert_eq!(get_kl(0), 0x0409_0409);
     }
@@ -618,7 +618,7 @@ use super::*;
             if msg == 0x0081 { 1 } else { 0 }
         }
         MSGS.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        let cls_name: Vec<u16> = "WaveCNcCreateCls\0".encode_utf16().collect();
+        let cls_name: Vec<u16> = "NcCreateTestCls\0".encode_utf16().collect();
         let wc = WndClassExWLayout {
             cb_size: 80,
             style: 0,
@@ -687,7 +687,7 @@ use super::*;
 
     #[test]
     fn user32_message_queues_are_isolated_per_thread() {
-        let cls_name: Vec<u16> = "WaveCPerThreadMsgCls\0".encode_utf16().collect();
+        let cls_name: Vec<u16> = "PerThreadMsgTestCls\0".encode_utf16().collect();
         let wc = WndClassExWLayout {
             cb_size: 80,
             style: 0,
@@ -816,7 +816,7 @@ use super::*;
             const HWND_MESSAGE: u64 = 0xFFFF_FFFF_FFFF_FFFD;
             const WM_TIMER_ID: u32 = 0x0113;
 
-            let class_name: Vec<u16> = "WaveCTimerMsgPumpClass\0".encode_utf16().collect();
+            let class_name: Vec<u16> = "TimerMsgPumpTestCls\0".encode_utf16().collect();
             let wc = WndClassExWLayout {
                 cb_size: 80,
                 style: 0,

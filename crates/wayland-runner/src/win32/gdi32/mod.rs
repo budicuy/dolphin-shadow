@@ -409,7 +409,7 @@ define_traced_stub!(gdi_stub_stretch_dibits, "gdi32.dll", "StretchDIBits", StubR
 define_traced_stub!(gdi_stub_create_font_a, "gdi32.dll", "CreateFontA", StubReturnKind::Zero);
 define_traced_stub!(gdi_stub_text_out_a, "gdi32.dll", "TextOutA", StubReturnKind::Zero);
 
-/// resolve_gdi32_symbol - Resolver modul builtin `gdi32.dll` (33 simbol: 21 Wave 2B + 12 Wave 3B).
+/// resolve_gdi32_symbol - Resolver modul builtin `gdi32.dll` (33 simbol: 21 grafis dasar + 12 perluasan).
 ///
 /// # Parameters
 /// - `lookup`: Lookup nama atau ordinal simbol.

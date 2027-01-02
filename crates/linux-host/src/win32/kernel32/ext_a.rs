@@ -1,5 +1,5 @@
 // Copyright (c) budicuy by dolphin developer 2026
-//! 5 modul builtin baru (`dinput8`, `secur32`, `userenv`, `wininet`, `cfgmgr32`) dan perluasan OS Wave 5A.
+//! 5 modul builtin baru (`dinput8`, `secur32`, `userenv`, `wininet`, `cfgmgr32`) dan perluasan OS.
 
 use super::*;
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -23,7 +23,7 @@ pub(super) const PRODUCT_PROFESSIONAL: u32 = 0x0000_0030;
 
 pub(super) static THREAD_EXECUTION_STATE: AtomicU32 = AtomicU32::new(ES_CONTINUOUS);
 
-// --- Perluasan `kernel32.dll` (+21 simbol Wave 5A) ---
+// --- Perluasan `kernel32.dll` (+21 simbol) ---
 
 pub(super) extern "win64" fn k32_set_thread_execution_state(es_flags: u32) -> u32 {
     if es_flags == 0 {
@@ -272,7 +272,7 @@ pub(super) extern "win64" fn k32_tz_specific_local_time_to_system_time(
     1
 }
 
-/// resolve_kernel32_ext_a_symbol - Resolver 21 simbol tambahan `kernel32.dll` Wave 5A.
+/// resolve_kernel32_ext_a_symbol - Resolver 21 simbol tambahan `kernel32.dll`.
 pub fn resolve_kernel32_ext_a_symbol(name: &str) -> Option<VirtualAddress> {
     let addr = match name {
         "AllocConsole" => (k32_alloc_console as *const ()).addr(),
@@ -311,7 +311,7 @@ pub(super) extern "win64" fn adv_reg_enum_value_a() -> u32 {
     ERROR_NO_MORE_ITEMS
 }
 
-/// resolve_advapi32_compat_symbol - Resolver 2 simbol tambahan `advapi32.dll` Wave 5A.
+/// resolve_advapi32_compat_symbol - Resolver 2 simbol tambahan `advapi32.dll`.
 pub fn resolve_advapi32_compat_symbol(name: &str) -> Option<VirtualAddress> {
     let addr = match name {
         "GetSidSubAuthorityCount" => (adv_stub_get_sid_sub_count as *const ()).addr(),
@@ -325,7 +325,7 @@ define_traced_stub!(bcrypt_stub_decrypt, "bcrypt.dll", "BCryptDecrypt", StubRetu
 define_traced_stub!(bcrypt_stub_export_key, "bcrypt.dll", "BCryptExportKey", StubReturnKind::NtStatus(0xC000_0002));
 define_traced_stub!(bcrypt_stub_import_key, "bcrypt.dll", "BCryptImportKey", StubReturnKind::NtStatus(0xC000_0002));
 
-/// resolve_bcrypt_compat_symbol - Resolver 3 simbol tambahan `bcrypt.dll` Wave 5A.
+/// resolve_bcrypt_compat_symbol - Resolver 3 simbol tambahan `bcrypt.dll`.
 pub fn resolve_bcrypt_compat_symbol(name: &str) -> Option<VirtualAddress> {
     let addr = match name {
         "BCryptDecrypt" => (bcrypt_stub_decrypt as *const ()).addr(),
@@ -349,7 +349,7 @@ define_traced_stub!(c32_decode_obj_ex, "crypt32.dll", "CryptDecodeObjectEx", Stu
 define_traced_stub!(c32_install_oid, "crypt32.dll", "CryptInstallOIDFunctionAddress", StubReturnKind::Zero);
 define_traced_stub!(c32_verify_sig_ex, "crypt32.dll", "CryptVerifyCertificateSignatureEx", StubReturnKind::Zero);
 
-/// resolve_crypt32_compat_symbol - Resolver 13 simbol tambahan `crypt32.dll` Wave 5A.
+/// resolve_crypt32_compat_symbol - Resolver 13 simbol tambahan `crypt32.dll`.
 pub fn resolve_crypt32_compat_symbol(name: &str) -> Option<VirtualAddress> {
     let addr = match name {
         "CertAddStoreToCollection" => (crate::win32::crypt32::crypt32_add_store_to_collection as *const ()).addr(),
@@ -378,7 +378,7 @@ define_traced_stub!(dbg_sym_init, "dbghelp.dll", "SymInitialize", StubReturnKind
 define_traced_stub!(dbg_sym_set_opts, "dbghelp.dll", "SymSetOptions", StubReturnKind::Zero);
 define_traced_stub!(dbg_sym_set_path_w, "dbghelp.dll", "SymSetSearchPathW", StubReturnKind::One);
 
-/// resolve_dbghelp_compat_symbol - Resolver 7 simbol `Sym*` tambahan `dbghelp.dll` Wave 5A.
+/// resolve_dbghelp_compat_symbol - Resolver 7 simbol `Sym*` tambahan `dbghelp.dll`.
 pub fn resolve_dbghelp_compat_symbol(name: &str) -> Option<VirtualAddress> {
     let addr = match name {
         "SymCleanup" => (dbg_sym_cleanup as *const ()).addr(),
@@ -535,7 +535,7 @@ pub fn resolve_shlwapi_compat_symbol(name: &str) -> Option<VirtualAddress> {
     Some(VirtualAddress::new(u64::try_from(addr).ok()?))
 }
 
-/// resolve_ws2_32_compat_symbol - Resolver 3 simbol tambahan `ws2_32.dll` Wave 5A.
+/// resolve_ws2_32_compat_symbol - Resolver 3 simbol tambahan `ws2_32.dll`.
 pub fn resolve_ws2_32_compat_symbol(name: &str) -> Option<VirtualAddress> {
     let addr = match name {
         "WSAGetOverlappedResult" => (crate::win32::ws2_32::ws2_get_overlapped_result as *const ()).addr(),

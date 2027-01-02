@@ -346,16 +346,16 @@ pub(super) extern "win64" fn k32_lstrcpy_a(dst: *mut u8, src: *const u8) -> *mut
     dst
 }
 
-/// resolve_kernel32_iocp_symbol - Meresolusi 45 simbol tambahan `kernel32.dll` Wave 4C.
+/// resolve_kernel32_iocp_symbol - Meresolusi 45 simbol tambahan `kernel32.dll`.
 ///
 /// # Parameters
 /// - `name`: Nama ekspor `kernel32.dll`.
 ///
 /// # Returns
-/// `Some(VirtualAddress)` jika cocok dengan salah satu dari 45 simbol Wave 4C.
+/// `Some(VirtualAddress)` jika cocok dengan salah satu dari 45 simbol.
 ///
 /// # Context
-/// Dipanggil dari fallback `kernel32_wave3a::resolve_kernel32_ext_symbol`.
+/// Dipanggil dari fallback `kernel32::resolve_kernel32_ext_symbol`.
 /// resolve_kernel32_iocp_symbol - Resolver modul perluasan IOCP dan timer.
 pub fn resolve_kernel32_iocp_symbol(name: &str) -> Option<VirtualAddress> {
     let addr = match name {

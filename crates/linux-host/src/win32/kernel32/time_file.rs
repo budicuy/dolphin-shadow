@@ -244,7 +244,7 @@ pub(super) extern "win64" fn win64_multi_byte_to_wide_char(
     needed
 }
 
-// --- Wave 1A Handlers: Filesystem Minimal ---
+// --- Core Handlers: Filesystem Minimal ---
 
 pub(super) fn create_file_common(
     path: &str,

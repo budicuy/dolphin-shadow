@@ -215,7 +215,7 @@ pub(super) extern "win64" fn version_ver_query_value_a(
 /// - `id`: Varian `SymbolId`.
 ///
 /// # Returns
-/// `Some(VirtualAddress)` bila `id` termasuk dalam 13 simbol Wave 2A ketiga DLL tersebut.
+/// `Some(VirtualAddress)` bila `id` termasuk dalam 13 simbol ketiga DLL tersebut.
 ///
 /// # Context
 /// Dipakai oleh `resolve_*_symbol` dan `win64_api::handler_address`.
@@ -503,7 +503,7 @@ pub(super) extern "win64" fn advapi32_get_security_descriptor_sacl(
 /// - `lookup`: Nama atau ordinal simbol yang diminta.
 ///
 /// # Returns
-/// `Some(VirtualAddress)` bila simbol terdaftar pada subset `advapi32.dll` Wave 2A.
+/// `Some(VirtualAddress)` bila simbol terdaftar pada subset `advapi32.dll`.
 ///
 /// # Context
 /// Dipakai oleh `ModuleLoader`.
@@ -533,7 +533,7 @@ pub fn resolve_advapi32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddres
     if acl_addr != 0 {
         return Some(VirtualAddress::new(u64::try_from(acl_addr).ok()?));
     }
-    // Prioritaskan implementasi registry in-memory Wave 3A agar `RegOpenKeyExA`/
+    // Prioritaskan implementasi registry in-memory agar `RegOpenKeyExA`/
     // `RegQueryValueEx*`/`RegCloseKey` melihat kunci yang dibuat via `RegCreateKeyExW`.
     if let Some(addr) = crate::win32::advapi32::resolve_advapi32_ext_symbol(name) {
         return Some(addr);
@@ -552,7 +552,7 @@ pub fn resolve_advapi32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddres
 /// - `lookup`: Nama atau ordinal simbol yang diminta.
 ///
 /// # Returns
-/// `Some(VirtualAddress)` bila simbol terdaftar pada subset `setupapi.dll` Wave 2A.
+/// `Some(VirtualAddress)` bila simbol terdaftar pada subset `setupapi.dll`.
 ///
 /// # Context
 /// Dipakai oleh `ModuleLoader`.
@@ -572,7 +572,7 @@ pub fn resolve_setupapi_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddres
 /// - `lookup`: Nama atau ordinal simbol yang diminta.
 ///
 /// # Returns
-/// `Some(VirtualAddress)` bila simbol terdaftar pada subset `version.dll` Wave 2A.
+/// `Some(VirtualAddress)` bila simbol terdaftar pada subset `version.dll`.
 ///
 /// # Context
 /// Dipakai oleh `ModuleLoader`.

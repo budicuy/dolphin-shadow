@@ -404,7 +404,7 @@ pub(crate) extern "win64" fn win64_close_handle(handle: u64) -> i32 {
     ok
 }
 
-// --- Wave 1A Handlers: Modul & DLL ---
+// --- Core Handlers: Modul & DLL ---
 
 pub(super) fn load_library_by_str(name: &str, api_name: &str) -> u64 {
     let outcome = with_current_thread(|ctx| {
@@ -431,7 +431,7 @@ pub(super) fn load_library_by_str(name: &str, api_name: &str) -> u64 {
 }
 
 
-// --- Wave 1B Handlers: NTSync Lengkap & ANSI ---
+// --- Sync Handlers: NTSync Lengkap & ANSI ---
 
 pub(super) extern "win64" fn win64_create_event_a(
     attrs: *mut u8,
@@ -849,6 +849,6 @@ pub(super) extern "win64" fn win64_wait_for_multiple_objects(
     outcome
 }
 
-// --- Wave 1B Handlers: Primitif Futex (`CriticalSection`, `SRWLock`, `ConditionVariable`) ---
+// --- Sync Handlers: Primitif Futex (`CriticalSection`, `SRWLock`, `ConditionVariable`) ---
 
 pub(crate) use super::sync_locks::*;

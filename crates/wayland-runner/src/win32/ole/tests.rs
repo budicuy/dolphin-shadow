@@ -169,7 +169,7 @@ use portable_executable::SymbolLookup;
         for sym in ["CoRegisterInitializeSpy", "CoRevokeInitializeSpy"] {
             assert!(
                 resolve_ole32_symbol(SymbolLookup::Name(sym)).is_some(),
-                "missing ole32 wave5a symbol: {sym}"
+                "missing ole32 spy symbol: {sym}"
             );
         }
         let mut cookie = 0u64;

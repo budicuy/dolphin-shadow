@@ -3,13 +3,13 @@
 
 use super::types::{OrdinalSymbolEntry, SymbolEntry, SymbolId};
 
-/// Jumlah simbol bernama tambahan Wave 3B di luar `OS_CORE_SYMBOLS`.
+/// Jumlah simbol bernama tambahan net_media di luar `OS_CORE_SYMBOLS`.
 pub const NET_MEDIA_EXTRA_COUNT: usize = 259;
 
-/// Jumlah entri simbol ordinal tambahan Wave 3B (`ws2_32.dll` + `oleaut32.dll`).
+/// Jumlah entri simbol ordinal tambahan net_media (`ws2_32.dll` + `oleaut32.dll`).
 pub const NET_MEDIA_ORDINAL_COUNT: usize = 44;
 
-/// NET_MEDIA_EXTRA_SYMBOLS - 259 simbol bernama Wave 3B.
+/// NET_MEDIA_EXTRA_SYMBOLS - 259 simbol bernama net_media.
 pub static NET_MEDIA_EXTRA_SYMBOLS: [SymbolEntry; 259] = [
     SymbolEntry { id: SymbolId::NetMedia(0), library: "ws2_32.dll", name: "WSAAccept" },
     SymbolEntry { id: SymbolId::NetMedia(1), library: "ws2_32.dll", name: "WSACloseEvent" },
@@ -272,7 +272,7 @@ pub static NET_MEDIA_EXTRA_SYMBOLS: [SymbolEntry; 259] = [
     SymbolEntry { id: SymbolId::NetMedia(258), library: "winhttp.dll", name: "WinHttpWriteData" },
 ];
 
-/// NET_MEDIA_ORDINALS - 44 simbol ordinal Wave 3B (`ws2_32.dll` + `oleaut32.dll`).
+/// NET_MEDIA_ORDINALS - 44 simbol ordinal net_media (`ws2_32.dll` + `oleaut32.dll`).
 pub const NET_MEDIA_ORDINALS: [OrdinalSymbolEntry; 44] = [
     OrdinalSymbolEntry { id: SymbolId::NetMediaOrdinal(0), library: "ws2_32.dll", ordinal: 1, canonical_name: "accept" },
     OrdinalSymbolEntry { id: SymbolId::NetMediaOrdinal(1), library: "ws2_32.dll", ordinal: 10, canonical_name: "ioctlsocket" },

@@ -41,7 +41,7 @@ mod api_tests {
         for sym in ["DescribePixelFormat", "GetPixelFormat", "StretchDIBits"] {
             assert!(
                 resolve_gdi32_symbol(SymbolLookup::Name(sym)).is_some(),
-                "missing gdi32 wave5a symbol: {sym}"
+                "missing gdi32 compat symbol: {sym}"
             );
         }
         assert_eq!(gdi32_get_pixel_format(0), 1);

@@ -3,10 +3,10 @@
 
 use super::types::{OrdinalSymbolEntry, SymbolEntry, SymbolId};
 
-/// Jumlah simbol bernama tambahan Wave 3C di luar `NET_MEDIA_SYMBOLS`.
+/// Jumlah simbol bernama tambahan input_xinput di luar `NET_MEDIA_SYMBOLS`.
 pub const INPUT_XINPUT_EXTRA_COUNT: usize = 27;
 
-/// Jumlah entri simbol ordinal tambahan Wave 3C (`xinput1_4`, `xinput1_3`, `xinput9_1_0`).
+/// Jumlah entri simbol ordinal tambahan input_xinput (`xinput1_4`, `xinput1_3`, `xinput9_1_0`).
 pub const INPUT_XINPUT_ORDINAL_COUNT: usize = 18;
 
 /// INPUT_XINPUT_EXTRA_SYMBOLS - 6 simbol OS tersisa + 21 simbol XInput (3 alias DLL × 7 fungsi).

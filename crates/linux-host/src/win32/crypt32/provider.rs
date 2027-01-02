@@ -1,5 +1,5 @@
 // Copyright (c) budicuy by dolphin developer 2026
-//! Trait `CryptoProvider` (`#![no_std]`) dan state-machine 11 API `bcrypt.dll` Wave 4C.
+//! Trait `CryptoProvider` (`#![no_std]`) dan state-machine 11 API `bcrypt.dll`.
 
 extern crate alloc;
 
@@ -137,7 +137,7 @@ pub fn set_crypto_provider(provider: Option<&'static dyn CryptoProvider>) {
 /// `Some(written)` bila penyedia terpasang dan sukses, atau `None` bila tidak tersedia/gagal.
 ///
 /// # Context
-/// Dipakai oleh `token_crypto_wave5c` agar CryptoAPI legacy memakai backend OpenSSL yang sama.
+/// Dipakai oleh `advapi32::token_crypto` agar CryptoAPI legacy memakai backend OpenSSL yang sama.
 pub(crate) fn compute_hash_oneshot(alg: CryptoAlgorithm, data: &[u8], out: &mut [u8]) -> Option<usize> {
     let provider = (*CRYPTO_PROVIDER.lock())?;
     provider.hash_oneshot(alg, data, out).ok()
@@ -577,16 +577,16 @@ extern "win64" fn bcrypt_destroy_key(h_key: u64) -> u32 {
     STATUS_SUCCESS
 }
 
-/// resolve_bcrypt_ext_symbol - Meresolusi 11 simbol tambahan `bcrypt.dll` Wave 4C.
+/// resolve_bcrypt_ext_symbol - Meresolusi 11 simbol tambahan `bcrypt.dll`.
 ///
 /// # Parameters
 /// - `name`: Nama simbol ekspor `bcrypt.dll`.
 ///
 /// # Returns
-/// `Some(VirtualAddress)` jika cocok dengan salah satu dari 11 simbol BCrypt Wave 4C.
+/// `Some(VirtualAddress)` jika cocok dengan salah satu dari 11 simbol BCrypt.
 ///
 /// # Context
-/// Dipanggil dari `os_builtins_wave3a::resolve_bcrypt_symbol`.
+/// Dipanggil dari `advapi32::resolve_bcrypt_symbol`.
 pub fn resolve_bcrypt_ext_symbol(name: &str) -> Option<VirtualAddress> {
     let addr = match name {
         "BCryptOpenAlgorithmProvider" => (bcrypt_open_algorithm_provider as *const ()).addr(),

@@ -140,7 +140,7 @@ fn win64_runner_inspect_hello_missing_reports_missing_symbol() {
     };
     assert!(output.status.success());
     let stdout = String::from_utf8_lossy(&output.stdout);
-    // Sejak Wave 3A, `KERNEL32.dll!GetVolumeInformationW` sudah tersedia sehingga statusnya `[READY]`.
+    // Saat ini, `KERNEL32.dll!GetVolumeInformationW` sudah tersedia sehingga statusnya `[READY]`.
     assert!(stdout.contains("[READY]"), "stdout: {stdout}");
     assert!(stdout.contains("GetVolumeInformationW"), "stdout: {stdout}");
     assert!(stdout.contains("0 missing"), "stdout: {stdout}");
@@ -153,7 +153,7 @@ fn win64_runner_run_hello_missing_traps_cleanly_with_exit_127() {
         Ok(out) => out,
         Err(err) => panic!("failed to run hello_missing.exe: {err}"),
     };
-    // Sejak Wave 3A mengimplementasikan `GetVolumeInformationW`, fixture ini lulus dengan exit code 0.
+    // Setelah implementasi `GetVolumeInformationW`, fixture ini lulus dengan exit code 0.
     assert_eq!(output.status.code(), Some(0));
 }
 

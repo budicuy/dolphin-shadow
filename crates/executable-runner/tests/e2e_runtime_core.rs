@@ -20,9 +20,9 @@ fn runtime_fixture_path(name: &str) -> PathBuf {
         let script = root.join("build_fixtures.sh");
         let status = match Command::new("bash").arg(&script).status() {
             Ok(st) => st,
-            Err(err) => panic!("failed to run Wave 1A build_fixtures.sh: {err}"),
+            Err(err) => panic!("failed to run build_fixtures.sh: {err}"),
         };
-        assert!(status.success(), "Wave 1A build_fixtures.sh failed: {status}");
+        assert!(status.success(), "build_fixtures.sh failed: {status}");
     });
     root.join("build").join(name)
 }

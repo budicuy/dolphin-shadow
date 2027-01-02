@@ -585,7 +585,7 @@ pub fn handler_address(id: SymbolId) -> Option<VirtualAddress> {
 /// - `lookup`: Nama atau ordinal simbol yang diminta.
 ///
 /// # Returns
-/// `Some(VirtualAddress)` jika tersedia pada subset `msvcrt.dll` Wave 1A.
+/// `Some(VirtualAddress)` jika tersedia pada subset `msvcrt.dll` inti.
 ///
 /// # Context
 /// Dipakai oleh `ModuleLoader` untuk resolusi impor `msvcrt.dll` dan `GetProcAddress`.

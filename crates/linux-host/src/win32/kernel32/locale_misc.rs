@@ -19,7 +19,7 @@ use crate::platform::syscall::{
     sys_clock_gettime_realtime_ns, sys_sched_yield, sys_unlinkat,
 };
 
-// --- Wave 2A Handlers: 20 Simbol KERNEL32.dll Baru untuk DXVK ---
+// --- DXVK Support Handlers: 20 Simbol KERNEL32.dll Baru untuk DXVK ---
 
 /// SystemInfoLayout - Layout ABI `SYSTEM_INFO` Windows x64 (`48` byte fixed-width).
 #[repr(C)]

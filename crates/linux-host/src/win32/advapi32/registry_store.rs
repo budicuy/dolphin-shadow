@@ -1,5 +1,5 @@
 // Copyright (c) budicuy by dolphin developer 2026
-//! Modul builtin OS Wave 3A (`advapi32` +51, `shell32` 6, `shlwapi` 18, `bcrypt` 1,
+//! Modul builtin OS (`advapi32` +51, `shell32` 6, `shlwapi` 18, `bcrypt` 1,
 //! `version` +3, `setupapi` +6, `normaliz` 2, `wldap32` 16 ordinal, `dbghelp`, `powrprof`,
 //! `wlanapi`, `iphlpapi`).
 

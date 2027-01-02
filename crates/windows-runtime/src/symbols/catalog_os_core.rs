@@ -3,13 +3,13 @@
 
 use super::types::{OrdinalSymbolEntry, SymbolEntry, SymbolId};
 
-/// Jumlah simbol bernama tambahan Wave 3A di luar `GRAPHICS_BASE_SYMBOLS`.
+/// Jumlah simbol bernama tambahan os_core di luar `GRAPHICS_BASE_SYMBOLS`.
 pub const OS_CORE_EXTRA_COUNT: usize = 361;
 
-/// Jumlah entri simbol ordinal Wave 3A (`wldap32.dll`).
+/// Jumlah entri simbol ordinal os_core (`wldap32.dll`).
 pub const OS_CORE_ORDINAL_COUNT: usize = 16;
 
-/// OS_CORE_EXTRA_SYMBOLS - 361 simbol bernama Wave 3A untuk audit & resolusi host.
+/// OS_CORE_EXTRA_SYMBOLS - 361 simbol bernama os_core untuk audit & resolusi host.
 pub const OS_CORE_EXTRA_SYMBOLS: [SymbolEntry; 361] = [
     SymbolEntry { id: SymbolId::OsCore(0), library: "kernel32.dll", name: "AreFileApisANSI" },
     SymbolEntry { id: SymbolId::OsCore(1), library: "kernel32.dll", name: "AttachConsole" },
@@ -374,7 +374,7 @@ pub const OS_CORE_EXTRA_SYMBOLS: [SymbolEntry; 361] = [
     SymbolEntry { id: SymbolId::OsCore(360), library: "iphlpapi.dll", name: "SendARP" },
 ];
 
-/// OS_CORE_ORDINALS - 16 simbol ordinal Wave 3A (`wldap32.dll`).
+/// OS_CORE_ORDINALS - 16 simbol ordinal os_core (`wldap32.dll`).
 pub const OS_CORE_ORDINALS: [OrdinalSymbolEntry; 16] = [
     OrdinalSymbolEntry { id: SymbolId::OsCoreOrdinal(0), library: "wldap32.dll", ordinal: 117, canonical_name: "ldap_value_free_len" },
     OrdinalSymbolEntry { id: SymbolId::OsCoreOrdinal(1), library: "wldap32.dll", ordinal: 127, canonical_name: "ldap_first_entry" },

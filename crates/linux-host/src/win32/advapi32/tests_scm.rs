@@ -37,7 +37,7 @@ fn scm_device_api_full_lifecycle_registers_virtual_device_and_handles_devio() {
 
     let scm = advapi32_open_sc_manager_w(core::ptr::null(), core::ptr::null(), 0);
     assert_ne!(scm, 0);
-    let name_w = encode_utf16_nul("Wave4BTestDrv");
+    let name_w = encode_utf16_nul("ScmIpcTestDrv");
     let bin_w = encode_utf16_nul(r"C:\test.sys");
     let svc = advapi32_create_service_w(
         scm,
@@ -123,8 +123,8 @@ fn scm_device_api_full_lifecycle_registers_virtual_device_and_handles_devio() {
     assert_eq!(entry.service_name % 2, 0, "service_name LPWSTR must be 2-byte aligned");
     assert_eq!(entry.display_name % 2, 0, "display_name LPWSTR must be 2-byte aligned");
 
-    // Buka perangkat virtual `\\.\Wave4BTestDrv` lalu kirim DeviceIoControl.
-    let dev_path = encode_utf16_nul(r"\\.\Wave4BTestDrv");
+    // Buka perangkat virtual `\\.\ScmIpcTestDrv` lalu kirim DeviceIoControl.
+    let dev_path = encode_utf16_nul(r"\\.\ScmIpcTestDrv");
     let h_dev = win64_create_file_w(dev_path.as_ptr(), 0, 0, core::ptr::null_mut(), 3, 0, 0);
     assert_ne!(h_dev, Handle::INVALID_HANDLE_VALUE.0);
     let mut bytes_ret = 99u32;

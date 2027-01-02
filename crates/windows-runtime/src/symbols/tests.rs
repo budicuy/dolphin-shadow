@@ -302,7 +302,7 @@ fn symbol_registry_input_xinput_covers_net_media_plus_six_os_and_xinput() {
     ] {
         assert!(
             registry.resolve(dll, name).is_some(),
-            "missing wave 3c OS symbol {dll}!{name}"
+            "missing input/xinput OS symbol {dll}!{name}"
         );
     }
 
@@ -437,7 +437,7 @@ fn symbol_registry_sdk_crypto_resolves_all_977_named_and_90_ordinals_without_dup
     ] {
         assert!(
             registry.resolve(dll, name).is_some(),
-            "missing wave 4c symbol {dll}!{name}"
+            "missing sdk/crypto symbol {dll}!{name}"
         );
     }
     assert!(registry.resolve_ordinal("wldap32.dll", 143).is_some());
@@ -586,7 +586,7 @@ fn symbol_registry_full_resolves_all_1730_named_and_112_ordinals_without_duplica
     ] {
         assert!(
             registry.resolve_ordinal(dll, ord).is_some(),
-            "missing wave 5b ordinal {dll}!#{ord}"
+            "missing browser/gui ordinal {dll}!#{ord}"
         );
     }
 

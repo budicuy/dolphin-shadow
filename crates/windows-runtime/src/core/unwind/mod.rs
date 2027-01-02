@@ -216,7 +216,7 @@ pub enum UnwindOp {
     SaveXmm128Far,
     /// `UWOP_PUSH_MACHFRAME` (10): frame interrupt/exception mesin x64.
     PushMachFrame,
-    /// Opcode yang tidak dikenali pada subset Wave 1C.
+    /// Opcode yang tidak dikenali pada subset unwind x64.
     Unknown(u8),
 }
 

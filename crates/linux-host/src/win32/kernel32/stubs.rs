@@ -1,5 +1,5 @@
 // Copyright (c) budicuy by dolphin developer 2026
-//! Stub terinstrumentasi `define_traced_stub!` untuk sisa simbol dingin `kernel32.dll` Wave 3A.
+//! Stub terinstrumentasi `define_traced_stub!` untuk sisa simbol dingin `kernel32.dll`.
 
 use super::*;
 

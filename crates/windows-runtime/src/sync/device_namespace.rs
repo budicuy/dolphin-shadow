@@ -196,21 +196,21 @@ mod tests {
         assert_eq!(parse_device_path(r"C:\test"), None);
 
         let mut ns = DeviceNamespace::new();
-        let Some(dev_id) = ns.register("Wave4BDev", Some("Wave4BSvc")) else {
+        let Some(dev_id) = ns.register("TestSvcDev", Some("TestDrvSvc")) else {
             panic!("expected device registration");
         };
-        assert_eq!(ns.open("wave4bdev"), Some(dev_id));
+        assert_eq!(ns.open("testsvcdev"), Some(dev_id));
         assert_eq!(ns.open("unknown"), None);
         let Some(view) = ns.get(dev_id) else {
             panic!("expected device view");
         };
-        assert_eq!(view.name, "wave4bdev");
-        assert_eq!(view.owner_service, Some("wave4bsvc"));
+        assert_eq!(view.name, "testsvcdev");
+        assert_eq!(view.owner_service, Some("testdrvsvc"));
         assert_eq!(view.open_refs, 1);
 
         // Unregister saat handle masih terbuka menunda penghapusan sampai `close`.
-        ns.unregister_by_service("WAVE4BSVC");
-        assert_eq!(ns.open("wave4bdev"), None);
+        ns.unregister_by_service("TESTDRVSVC");
+        assert_eq!(ns.open("testsvcdev"), None);
         assert!(ns.get(dev_id).is_some());
         assert!(ns.close(dev_id));
         assert!(!ns.close(dev_id));

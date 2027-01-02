@@ -1,5 +1,5 @@
 // Copyright (c) budicuy by dolphin developer 2026
-//! Manajemen Vectored Exception Handler (VEH) dan struktur exception Win64 untuk Wave 1C.
+//! Manajemen Vectored Exception Handler (VEH) dan struktur exception Win64.
 
 use smallvec::SmallVec;
 

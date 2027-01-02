@@ -25,7 +25,7 @@ fn prefix_parent_and_child_process_fixture_passes_e2e() {
         .output()
     {
         Ok(o) => o,
-        Err(err) => panic!("failed to run wave3a fixture (quiet): {err}"),
+        Err(err) => panic!("failed to run os_core fixture (quiet): {err}"),
     };
     let quiet_stdout = String::from_utf8_lossy(&quiet.stdout);
     let quiet_stderr = String::from_utf8_lossy(&quiet.stderr);
@@ -54,7 +54,7 @@ fn prefix_parent_and_child_process_fixture_passes_e2e() {
         .output()
     {
         Ok(o) => o,
-        Err(err) => panic!("failed to run wave3a fixture (DEBUG_INFO=1): {err}"),
+        Err(err) => panic!("failed to run os_core fixture (DEBUG_INFO=1): {err}"),
     };
     let dbg_stdout = String::from_utf8_lossy(&dbg.stdout);
     let dbg_stderr = String::from_utf8_lossy(&dbg.stderr);
@@ -89,7 +89,7 @@ fn net_wintrust_msgloop_and_wasapi_fixture_passes_e2e() {
         .output()
     {
         Ok(o) => o,
-        Err(err) => panic!("failed to run wave3b fixture: {err}"),
+        Err(err) => panic!("failed to run net_media fixture: {err}"),
     };
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -119,7 +119,7 @@ fn wintrust_disabled_rejects_catalog_stub() {
         .output()
     {
         Ok(o) => o,
-        Err(err) => panic!("failed to run wave3b fixture without stub-wintrust: {err}"),
+        Err(err) => panic!("failed to run net_media fixture without stub-wintrust: {err}"),
     };
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert_eq!(out.status.code(), Some(30), "stdout:\n{stdout}");
@@ -136,7 +136,7 @@ fn xinput_and_pointer_lock_fixture_passes_e2e() {
     }
     let out = match Command::new(&wayland_bin).arg("run").arg(&test_exe).output() {
         Ok(o) => o,
-        Err(err) => panic!("failed to run wave3c fixture: {err}"),
+        Err(err) => panic!("failed to run input_xinput fixture: {err}"),
     };
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -169,9 +169,9 @@ fn vulkan_builtin_overrides_local_disk_dll() {
         panic!("mkdir system32: {err}");
     }
     // Letakkan berkas non-PE dummy bernama `vulkan-1.dll` baik di samping exe maupun system32.
-    let copied_exe = tmp_dir.join("wave3c_xinput_pointer_test.exe");
+    let copied_exe = tmp_dir.join("input_xinput_override_test.exe");
     if let Err(err) = std::fs::copy(&test_exe, &copied_exe) {
-        panic!("copy wave3c exe: {err}");
+        panic!("copy input_xinput exe: {err}");
     }
     let _ = std::fs::write(tmp_dir.join("vulkan-1.dll"), b"NOT_A_VALID_PE_FILE");
     let _ = std::fs::write(sys32.join("vulkan-1.dll"), b"NOT_A_VALID_PE_FILE");
@@ -182,7 +182,7 @@ fn vulkan_builtin_overrides_local_disk_dll() {
         .output()
     {
         Ok(o) => o,
-        Err(err) => panic!("failed to run wave3c override test: {err}"),
+        Err(err) => panic!("failed to run input_xinput override test: {err}"),
     };
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -209,7 +209,7 @@ fn loader_forwarding_and_trace_loader_passes_e2e() {
 
     let quiet = match Command::new(&wayland_bin).arg("run").arg(&test_exe).output() {
         Ok(o) => o,
-        Err(err) => panic!("failed to run wave4a fixture without --trace-loader: {err}"),
+        Err(err) => panic!("failed to run loader_ext fixture without --trace-loader: {err}"),
     };
     let quiet_out = String::from_utf8_lossy(&quiet.stdout);
     let quiet_err = String::from_utf8_lossy(&quiet.stderr);
@@ -233,7 +233,7 @@ fn loader_forwarding_and_trace_loader_passes_e2e() {
         .output()
     {
         Ok(o) => o,
-        Err(err) => panic!("failed to run wave4a fixture with --trace-loader: {err}"),
+        Err(err) => panic!("failed to run loader_ext fixture with --trace-loader: {err}"),
     };
     let traced_out = String::from_utf8_lossy(&traced.stdout);
     let traced_err = String::from_utf8_lossy(&traced.stderr);
@@ -271,7 +271,7 @@ fn seh_scm_and_device_io_passes_e2e() {
         .output()
     {
         Ok(o) => o,
-        Err(err) => panic!("failed to run wave4b fixture (quiet): {err}"),
+        Err(err) => panic!("failed to run scm_ipc fixture (quiet): {err}"),
     };
     let quiet_stdout = String::from_utf8_lossy(&quiet.stdout);
     let quiet_stderr = String::from_utf8_lossy(&quiet.stderr);
@@ -304,7 +304,7 @@ fn seh_scm_and_device_io_passes_e2e() {
         .output()
     {
         Ok(o) => o,
-        Err(err) => panic!("failed to run wave4b fixture (DEBUG_INFO=1): {err}"),
+        Err(err) => panic!("failed to run scm_ipc fixture (DEBUG_INFO=1): {err}"),
     };
     let dbg_stdout = String::from_utf8_lossy(&dbg.stdout);
     let dbg_stderr = String::from_utf8_lossy(&dbg.stderr);

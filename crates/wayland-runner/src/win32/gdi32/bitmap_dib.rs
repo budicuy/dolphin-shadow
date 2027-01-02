@@ -20,7 +20,7 @@ const HEAP_ZERO_MEMORY: u32 = 0x0000_0008;
 /// BitmapSnapshot - Salinan independen piksel bitmap agar pemanggil tidak menahan lock GDI.
 ///
 /// # Context
-/// Dipakai oleh `CursorStore` pada `CreateIconIndirect` (Wave 2 Task 4).
+/// Dipakai oleh `CursorStore` pada `CreateIconIndirect`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BitmapSnapshot {
     /// Lebar bitmap dalam piksel.
@@ -112,7 +112,7 @@ fn insert_entry(entry: BitmapEntry) -> u64 {
 /// `Some(BitmapSnapshot)` bila handle valid dan terdaftar, selain itu `None`.
 ///
 /// # Context
-/// Dipakai oleh `user32_api::user32_create_icon_indirect` (Wave 2 Task 4).
+/// Dipakai oleh `user32_api::user32_create_icon_indirect`.
 pub fn snapshot_bitmap(hbm: u64) -> Option<BitmapSnapshot> {
     if hbm == 0 {
         return None;
@@ -409,7 +409,7 @@ pub fn create_compatible_bitmap(_hdc: u64, width: i32, height: i32) -> u64 {
 /// `Some(bytes_written)` bila `hgdiobj` adalah `HBITMAP`, atau `None` untuk objek GDI lain (mis. font).
 ///
 /// # Context
-/// Dipanggil pertama kali dari `gdi32_wave5b::gdi_get_object_w`.
+/// Dipanggil pertama kali dari `gdi32::stubs::gdi_get_object_w`.
 pub fn get_object_w(hgdiobj: u64, cb_buffer: i32, lpv_object: *mut u8) -> Option<i32> {
     if hgdiobj == 0 {
         return None;
