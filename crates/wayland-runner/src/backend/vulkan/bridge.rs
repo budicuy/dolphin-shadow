@@ -484,7 +484,7 @@ extern "win64" fn vk_create_instance(
             instance_dispatch()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .merge_instance_procs(instance, patch);
+                .replace_instance_procs(instance, patch);
         }
     }
     linux_host::trace_named_call(

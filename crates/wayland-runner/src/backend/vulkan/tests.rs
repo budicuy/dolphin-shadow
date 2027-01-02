@@ -297,11 +297,70 @@ use super::*;
         let evicted_a = tbl.evict_instance(0xA000);
         assert_eq!(evicted_a.destroy_instance, 0x1005);
         assert_eq!(tbl.lookup_by_physical_device(0xB1).get_surface_formats2, 0x2004);
-        // Physical device A kini tidak lagi memetakan ke procs A.
-        assert_ne!(tbl.lookup_by_physical_device(0xA1).get_surface_formats, 0x1003);
+        // Physical device A kini tidak lagi memetakan ke procs A maupun bocor ke procs B.
+        assert_eq!(tbl.lookup_by_physical_device(0xA1).get_surface_formats, 0);
 
-        // Eviksi handle 0 aman (no-op) dan eviksi instance terakhir membersihkan fallback.
+        // Eviksi handle 0 aman (no-op) dan eviksi instance terakhir membersihkan tabel.
         assert_eq!(tbl.evict_instance(0).destroy_instance, 0);
         assert_eq!(tbl.evict_instance(0xB000).destroy_instance, 0x2005);
         assert_eq!(tbl.lookup_by_physical_device(0xB1).get_surface_formats, 0);
+    }
+
+    #[test]
+    fn vulkan_instance_dispatch_never_mixes_or_bleeds_across_instances_on_evict() {
+        let mut tbl = InstanceDispatchTable::default();
+        // Instance A punya surface procs; instance B headless (semua 0); instance C berbeda.
+        tbl.replace_instance_procs(
+            0xA000,
+            InstanceProcs {
+                create_wayland_surface: 0x1001,
+                wayland_present_support: 0x1002,
+                get_surface_formats: 0x1003,
+                get_surface_formats2: 0x1004,
+                destroy_instance: 0x1005,
+            },
+        );
+        tbl.replace_instance_procs(
+            0xB000,
+            InstanceProcs {
+                destroy_instance: 0x2005,
+                ..InstanceProcs::default()
+            },
+        );
+        tbl.replace_instance_procs(
+            0xC000,
+            InstanceProcs {
+                create_wayland_surface: 0x3001,
+                destroy_instance: 0x3005,
+                ..InstanceProcs::default()
+            },
+        );
+        tbl.record_physical_devices(0xA000, &[0xA1]);
+        tbl.record_physical_devices(0xB000, &[0xB1]);
+        tbl.record_physical_devices(0xC000, &[0xC1]);
+
+        // Instance B tidak boleh mewarisi pointer surface milik A atau C.
+        assert_eq!(tbl.lookup_by_instance(0xB000).create_wayland_surface, 0);
+        assert_eq!(tbl.lookup_by_physical_device(0xB1).get_surface_formats, 0);
+        // Instance C tidak boleh mewarisi field `get_surface_formats` dari A.
+        assert_eq!(tbl.lookup_by_instance(0xC000).get_surface_formats, 0);
+        assert_eq!(tbl.lookup_by_instance(0xC000).create_wayland_surface, 0x3001);
+
+        // Eviksi C deterministik memilih B (instance terbaru yang tersisa) untuk lookup global (0).
+        tbl.evict_instance(0xC000);
+        assert_eq!(tbl.lookup_by_physical_device(0xC1).create_wayland_surface, 0);
+        assert_eq!(tbl.lookup_by_instance(0xC000).create_wayland_surface, 0);
+        assert_eq!(tbl.lookup_by_instance(0).destroy_instance, 0x2005);
+        assert_eq!(tbl.lookup_by_instance(0).create_wayland_surface, 0);
+
+        // Daur ulang handle 0xA000 sebagai instance headless baru tidak mewarisi procs lama.
+        tbl.replace_instance_procs(
+            0xA000,
+            InstanceProcs {
+                destroy_instance: 0x4005,
+                ..InstanceProcs::default()
+            },
+        );
+        assert_eq!(tbl.lookup_by_instance(0xA000).create_wayland_surface, 0);
+        assert_eq!(tbl.lookup_by_instance(0xA000).destroy_instance, 0x4005);
     }
