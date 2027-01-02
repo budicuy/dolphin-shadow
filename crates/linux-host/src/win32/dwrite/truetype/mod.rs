@@ -56,6 +56,9 @@ pub enum OutlineSegment {
     Quad { x0: f32, y0: f32, cx: f32, cy: f32, x1: f32, y1: f32 },
 }
 
+/// ContourSegments - Segmen satu kontur glyph inline-first (`<= 32` tanpa heap allocation).
+pub type ContourSegments = smallvec::SmallVec<[OutlineSegment; 32]>;
+
 /// AffineTransform2D - Matriks transformasi 2D sesuai `DWRITE_MATRIX`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AffineTransform2D {

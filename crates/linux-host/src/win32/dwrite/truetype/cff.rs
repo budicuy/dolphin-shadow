@@ -5,7 +5,9 @@ extern crate alloc;
 
 use alloc::vec::Vec;
 
-use super::OutlineSegment;
+use smallvec::SmallVec;
+
+use super::{ContourSegments, OutlineSegment};
 
 const MAX_SUBR_DEPTH: usize = 10;
 const MAX_CHARSTRING_OPS: usize = 4096;
@@ -107,7 +109,7 @@ struct TopDictInfo {
 
 fn parse_top_dict(buf: &[u8]) -> TopDictInfo {
     let mut info = TopDictInfo::default();
-    let mut stack: Vec<i32> = Vec::new();
+    let mut stack: SmallVec<[i32; 64]> = SmallVec::new();
     let mut i = 0usize;
     while i < buf.len() {
         let b = buf[i];
@@ -165,7 +167,7 @@ fn parse_top_dict(buf: &[u8]) -> TopDictInfo {
 }
 
 fn parse_private_subrs_off(buf: &[u8]) -> Option<usize> {
-    let mut stack: Vec<i32> = Vec::new();
+    let mut stack: SmallVec<[i32; 64]> = SmallVec::new();
     let mut i = 0usize;
     let mut subrs_off = None;
     while i < buf.len() {
@@ -222,7 +224,7 @@ fn parse_private_subrs_off(buf: &[u8]) -> Option<usize> {
 struct Type2State<'a> {
     gsubrs: &'a CffIndex<'a>,
     lsubrs: Option<&'a CffIndex<'a>>,
-    stack: Vec<f32>,
+    stack: SmallVec<[f32; 64]>,
     cur_x: f32,
     cur_y: f32,
     start_x: f32,
@@ -231,8 +233,8 @@ struct Type2State<'a> {
     seen_width: bool,
     num_stems: usize,
     ops_remaining: usize,
-    current_contour: Vec<OutlineSegment>,
-    contours: Vec<Vec<OutlineSegment>>,
+    current_contour: ContourSegments,
+    contours: Vec<ContourSegments>,
 }
 
 impl<'a> Type2State<'a> {
@@ -642,7 +644,7 @@ impl<'a> Type2State<'a> {
 }
 
 /// decode_cff_glyph_contours - Mendekode kontur glyph dari tabel OpenType `CFF ` (Type 2 charstring).
-pub(super) fn decode_cff_glyph_contours(cff: &[u8], glyph_id: u16) -> Vec<Vec<OutlineSegment>> {
+pub(super) fn decode_cff_glyph_contours(cff: &[u8], glyph_id: u16) -> Vec<ContourSegments> {
     if cff.len() < 4 || cff[0] != 1 {
         return Vec::new();
     }
@@ -685,7 +687,7 @@ pub(super) fn decode_cff_glyph_contours(cff: &[u8], glyph_id: u16) -> Vec<Vec<Ou
     let mut state = Type2State {
         gsubrs: &gsubrs,
         lsubrs: lsubrs_opt.as_ref(),
-        stack: Vec::with_capacity(32),
+        stack: SmallVec::new(),
         cur_x: 0.0,
         cur_y: 0.0,
         start_x: 0.0,
@@ -694,7 +696,7 @@ pub(super) fn decode_cff_glyph_contours(cff: &[u8], glyph_id: u16) -> Vec<Vec<Ou
         seen_width: false,
         num_stems: 0,
         ops_remaining: MAX_CHARSTRING_OPS,
-        current_contour: Vec::new(),
+        current_contour: ContourSegments::new(),
         contours: Vec::new(),
     };
     let _ = state.run(program, 0);

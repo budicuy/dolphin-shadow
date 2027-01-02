@@ -67,6 +67,31 @@ fn send_event_to_overlay(state: &mut User32State, key: (u64, u64), ev: OverlayIn
     }
 }
 
+pub(super) fn checked_overlay_alpha_offset(
+    width: u32,
+    height: u32,
+    x: i32,
+    y: i32,
+    client_x: i32,
+    client_y: i32,
+    mapped_len: usize,
+) -> Option<usize> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let dx = client_x.checked_sub(x)?;
+    let dy = client_y.checked_sub(y)?;
+    let lx = u32::try_from(dx).ok()?;
+    let ly = u32::try_from(dy).ok()?;
+    if lx >= width || ly >= height {
+        return None;
+    }
+    let row = usize::try_from(ly).ok()?.checked_mul(usize::try_from(width).ok()?)?;
+    let pixel = row.checked_add(usize::try_from(lx).ok()?)?;
+    let off = OVERLAY_HEADER_SIZE.checked_add(pixel.checked_mul(4)?)?.checked_add(3)?;
+    (off < mapped_len).then_some(off)
+}
+
 pub(super) fn hit_test_consumed_overlay(
     state: &User32State,
     owner_hwnd: u64,
@@ -82,23 +107,21 @@ pub(super) fn hit_test_consumed_overlay(
         .collect();
     candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
     for (_, _, c) in candidates {
-        let w = i32::try_from(c.width).unwrap_or(0);
-        let h = i32::try_from(c.height).unwrap_or(0);
-        if w <= 0 || h <= 0 {
+        let Some(off) = checked_overlay_alpha_offset(
+            c.width,
+            c.height,
+            c.x,
+            c.y,
+            client_x,
+            client_y,
+            c.mapped_len.get(),
+        ) else {
             continue;
-        }
-        if client_x < c.x || client_y < c.y || client_x >= c.x + w || client_y >= c.y + h {
-            continue;
-        }
-        let lx = usize::try_from(client_x - c.x).unwrap_or(0);
-        let ly = usize::try_from(client_y - c.y).unwrap_or(0);
-        let off = OVERLAY_HEADER_SIZE + (ly * usize::try_from(w).unwrap_or(0) + lx) * 4 + 3;
-        if off < c.mapped_len.get() {
-            // SAFETY: `off < c.mapped_len` sehingga pembacaan 1 byte berada di dalam pemetaan `PROT_READ`.
-            let alpha = unsafe { c.mapping.as_ptr().add(off).read_volatile() };
-            if alpha > 0 {
-                return Some((c.owner_hwnd, c.child_hwnd));
-            }
+        };
+        // SAFETY: `checked_overlay_alpha_offset` menjamin `off < c.mapped_len` di dalam pemetaan `PROT_READ`.
+        let alpha = unsafe { c.mapping.as_ptr().add(off).read_volatile() };
+        if alpha > 0 {
+            return Some((c.owner_hwnd, c.child_hwnd));
         }
     }
     None
@@ -698,6 +721,43 @@ pub(in crate::win32::user32) fn sync_consumer_overlays(state: &mut User32State) 
             }
             last_surf_by_owner.insert(owner_hwnd, wl_win.surface);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overlay_consumer_checked_pixel_indexing_handles_truncated_buffer() {
+        let mapped_len = OVERLAY_HEADER_SIZE + 10 * 10 * 4;
+        // Happy path: (2, 3) pada overlay 10x10 di origin (100, 50).
+        assert_eq!(
+            checked_overlay_alpha_offset(10, 10, 100, 50, 102, 53, mapped_len),
+            Some(OVERLAY_HEADER_SIZE + (3 * 10 + 2) * 4 + 3)
+        );
+        // Out-of-rect / ukuran nol.
+        assert_eq!(checked_overlay_alpha_offset(0, 10, 0, 0, 0, 0, mapped_len), None);
+        assert_eq!(checked_overlay_alpha_offset(10, 10, 100, 50, 99, 50, mapped_len), None);
+        assert_eq!(checked_overlay_alpha_offset(10, 10, 100, 50, 110, 50, mapped_len), None);
+        // Buffer SHM terpotong (koordinat (9, 9) di dalam rect 10x10 pada origin (100, 50), tapi melewati `mapped_len`).
+        assert_eq!(
+            checked_overlay_alpha_offset(10, 10, 100, 50, 109, 59, OVERLAY_HEADER_SIZE + 16),
+            None
+        );
+        // Koordinat ekstrem / overflow perkalian width * height tidak panic dan mengembalikan None.
+        assert_eq!(
+            checked_overlay_alpha_offset(
+                u32::MAX,
+                u32::MAX,
+                i32::MIN,
+                i32::MIN,
+                i32::MAX,
+                i32::MAX,
+                usize::MAX
+            ),
+            None
+        );
     }
 }
 

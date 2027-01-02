@@ -5,7 +5,12 @@ extern crate alloc;
 
 use alloc::vec::Vec;
 
-use super::{MAX_COMPOSITE_DEPTH, OutlineSegment, SfntFont, read_i16_be, read_u16_be, read_u32_be};
+use smallvec::SmallVec;
+
+use super::{
+    ContourSegments, MAX_COMPOSITE_DEPTH, OutlineSegment, SfntFont, read_i16_be, read_u16_be,
+    read_u32_be,
+};
 
 impl<'a> SfntFont<'a> {
     pub(super) fn glyph_byte_range(&self, glyph_id: u16) -> Option<(usize, usize)> {
@@ -40,7 +45,7 @@ impl<'a> SfntFont<'a> {
     ///
     /// # Returns
     /// Daftar kontur tertutup berisi segmen garis dan kurva Bezier kuadratik.
-    pub fn glyph_contours(&self, glyph_id: u16) -> Vec<Vec<OutlineSegment>> {
+    pub fn glyph_contours(&self, glyph_id: u16) -> Vec<ContourSegments> {
         if self.table_slice(*b"glyf").is_none()
             && let Some(cff) = self.table_slice(*b"CFF ")
         {
@@ -56,7 +61,7 @@ impl<'a> SfntFont<'a> {
         glyph_id: u16,
         depth: u8,
         xform: [f32; 6],
-        out: &mut Vec<Vec<OutlineSegment>>,
+        out: &mut Vec<ContourSegments>,
     ) {
         if depth >= MAX_COMPOSITE_DEPTH {
             return;
@@ -88,7 +93,7 @@ impl<'a> SfntFont<'a> {
         g: &[u8],
         depth: u8,
         parent_xform: [f32; 6],
-        out: &mut Vec<Vec<OutlineSegment>>,
+        out: &mut Vec<ContourSegments>,
     ) {
         let mut pos = 10usize;
         while let (Some(flags), Some(comp_gid)) =
@@ -183,9 +188,9 @@ fn decode_simple_glyph(
     g: &[u8],
     n_contours: usize,
     xform: [f32; 6],
-    out: &mut Vec<Vec<OutlineSegment>>,
+    out: &mut Vec<ContourSegments>,
 ) {
-    let mut end_pts = Vec::with_capacity(n_contours);
+    let mut end_pts: SmallVec<[usize; 16]> = SmallVec::new();
     let mut pos = 10usize;
     for _ in 0..n_contours {
         let Some(ep) = read_u16_be(g, pos) else {
@@ -207,7 +212,7 @@ fn decode_simple_glyph(
     };
     pos = pos.saturating_add(2).saturating_add(usize::from(instr_len));
 
-    let mut flags = Vec::with_capacity(num_pts);
+    let mut flags: SmallVec<[u8; 64]> = SmallVec::new();
     while flags.len() < num_pts {
         let Some(&flag) = g.get(pos) else {
             return;
@@ -226,7 +231,7 @@ fn decode_simple_glyph(
         }
     }
 
-    let mut xs = Vec::with_capacity(num_pts);
+    let mut xs: SmallVec<[i32; 64]> = SmallVec::new();
     let mut cur_x = 0i32;
     for &flag in &flags {
         let dx = if (flag & 0x02) != 0 {
@@ -248,7 +253,7 @@ fn decode_simple_glyph(
         xs.push(cur_x);
     }
 
-    let mut ys = Vec::with_capacity(num_pts);
+    let mut ys: SmallVec<[i32; 64]> = SmallVec::new();
     let mut cur_y = 0i32;
     for &flag in &flags {
         let dy = if (flag & 0x04) != 0 {
@@ -277,7 +282,7 @@ fn decode_simple_glyph(
         }
         let contour_len = end_idx - start_idx + 1;
         if contour_len >= 2 {
-            let mut pts = Vec::with_capacity(contour_len);
+            let mut pts: SmallVec<[(f32, f32, bool); 64]> = SmallVec::new();
             for i in start_idx..=end_idx {
                 let (tx, ty) = apply_design_xform(xs[i] as f32, ys[i] as f32, xform);
                 pts.push((tx, ty, (flags[i] & 0x01) != 0));
@@ -291,10 +296,10 @@ fn decode_simple_glyph(
     }
 }
 
-fn build_contour_segments(pts: &[(f32, f32, bool)]) -> Vec<OutlineSegment> {
+fn build_contour_segments(pts: &[(f32, f32, bool)]) -> ContourSegments {
     let n = pts.len();
     if n < 2 {
-        return Vec::new();
+        return ContourSegments::new();
     }
     let first_on = pts.iter().position(|p| p.2);
     let (start_x, start_y, start_i) = match first_on {
@@ -306,7 +311,7 @@ fn build_contour_segments(pts: &[(f32, f32, bool)]) -> Vec<OutlineSegment> {
         }
     };
 
-    let mut segs = Vec::with_capacity(n);
+    let mut segs = ContourSegments::new();
     let mut cur_x = start_x;
     let mut cur_y = start_y;
     let mut pending_ctrl: Option<(f32, f32)> = None;
@@ -352,5 +357,10 @@ fn build_contour_segments(pts: &[(f32, f32, bool)]) -> Vec<OutlineSegment> {
         }
     }
     segs
+}
+
+#[cfg(test)]
+pub(super) fn build_contour_segments_for_test(pts: &[(f32, f32, bool)]) -> ContourSegments {
+    build_contour_segments(pts)
 }
 

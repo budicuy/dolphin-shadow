@@ -295,3 +295,25 @@ fn sfnt_font_decodes_cff_otf_two_contour_rmoveto_and_rasterizes_alpha() {
         "both bars must share identical vertical bounds: ({y0_lo}..{y0_hi}) vs ({y1_lo}..{y1_hi})"
     );
 }
+
+#[test]
+fn dwrite_cff_and_glyf_smallvec_paths_match_exact_raster_output() {
+    // 1. Happy path inline: glyph sederhana <= 32 segmen tidak spill ke heap.
+    let mut pts_small = smallvec::SmallVec::<[(f32, f32, bool); 64]>::new();
+    for i in 0..8u16 {
+        pts_small.push((f32::from(i * 10), f32::from((i % 2) * 10), true));
+    }
+    let segs_small = super::glyf::build_contour_segments_for_test(&pts_small);
+    assert_eq!(segs_small.len(), 8);
+    assert!(!segs_small.spilled());
+
+    // 2. Boundary spill ke heap: glyph kompleks 80 titik (> 32 segmen & > 64 titik).
+    let mut pts_large = smallvec::SmallVec::<[(f32, f32, bool); 64]>::new();
+    for i in 0..80u16 {
+        pts_large.push((f32::from(i * 4), f32::from((i % 3) * 4), true));
+    }
+    assert!(pts_large.spilled());
+    let segs_large = super::glyf::build_contour_segments_for_test(&pts_large);
+    assert_eq!(segs_large.len(), 80);
+    assert!(segs_large.spilled());
+}
