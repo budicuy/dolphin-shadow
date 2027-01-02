@@ -8,6 +8,7 @@
 static TEST_MMAP_ALLOCATOR: platform::allocator::MmapAllocator =
     platform::allocator::MmapAllocator::new();
 
+pub mod debug;
 pub mod platform;
 pub mod runtime;
 pub mod win32;

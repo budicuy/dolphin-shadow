@@ -5,18 +5,17 @@ use core::alloc::{GlobalAlloc, Layout};
 use core::arch::asm;
 use core::num::NonZeroUsize;
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicUsize, Ordering};
 use windows_runtime::MAX_STATIC_TLS_SLOTS;
 use windows_runtime::core::unwind::X64Context;
 
 use crate::HostError;
+use crate::debug::call_ring::CallRing;
 use crate::platform::allocator::MmapAllocator;
 use crate::platform::syscall::{
-    ARCH_SET_GS, FileDescriptor, MAP_ANONYMOUS, MAP_PRIVATE, PROT_READ, PROT_WRITE,
-    sys_arch_prctl, sys_getpid, sys_gettid, sys_mmap, sys_munmap, sys_write,
+    ARCH_SET_GS, MAP_ANONYMOUS, MAP_PRIVATE, PROT_READ, PROT_WRITE, sys_arch_prctl, sys_getpid,
+    sys_gettid, sys_mmap, sys_munmap,
 };
 use super::teb_peb::*;
-use super::tls_fls::{ring_push_bytes, ring_push_hex_u64};
 
 /// ThreadContext - Kepemilikan memori `TEB`/`PEB`, status `GS`, Static TLS `gs:[0x58]`, TLS, dan FLS.
 pub struct ThreadContext {
@@ -35,8 +34,7 @@ pub struct ThreadContext {
     pub(super) owns_peb: bool,
     pub(super) control_block_ptr: *mut u8,
     pub(super) alt_stack: Option<crate::platform::crash_handler::CrashAltStackGuard>,
-    pub(super) call_ring: [ApiCallRecord; CALL_RING_CAPACITY],
-    pub(super) call_ring_seq: AtomicUsize,
+    pub(super) call_ring: CallRing,
     pub(super) exception_dispatch_stack: [Option<X64Context>; MAX_EXCEPTION_DISPATCH_DEPTH],
     pub(super) exception_dispatch_depth: usize,
 }
@@ -238,8 +236,7 @@ impl ThreadContext {
             owns_peb: true,
             control_block_ptr: core::ptr::null_mut(),
             alt_stack: None,
-            call_ring: [ApiCallRecord::empty(); CALL_RING_CAPACITY],
-            call_ring_seq: AtomicUsize::new(0),
+            call_ring: CallRing::new(),
             exception_dispatch_stack: [None; MAX_EXCEPTION_DISPATCH_DEPTH],
             exception_dispatch_depth: 0,
         })
@@ -340,8 +337,7 @@ impl ThreadContext {
             owns_peb: false,
             control_block_ptr: core::ptr::null_mut(),
             alt_stack: None,
-            call_ring: [ApiCallRecord::empty(); CALL_RING_CAPACITY],
-            call_ring_seq: AtomicUsize::new(0),
+            call_ring: CallRing::new(),
             exception_dispatch_stack: [None; MAX_EXCEPTION_DISPATCH_DEPTH],
             exception_dispatch_depth: 0,
         })
@@ -441,48 +437,8 @@ impl ThreadContext {
     /// - `library`: Nama DLL (dipotong maks 24 byte).
     /// - `name`: Nama simbol (dipotong maks 40 byte).
     /// - `result`: Nilai kembalian mentah 64-bit.
-    ///
-    /// # Context
-    /// Bebas alokasi heap dan bebas lock; pembaruan `call_ring_seq` memakai `Release` setelah slot terisi
-    /// agar pembacaan dari signal handler pada thread yang sama selalu konsisten.
     pub fn record_api_call(&mut self, library: &str, name: &str, result: u64) {
-        if matches!(
-            name,
-            "HeapAlloc"
-                | "HeapFree"
-                | "HeapReAlloc"
-                | "HeapSize"
-                | "RtlAllocateHeap"
-                | "RtlFreeHeap"
-                | "FlsGetValue"
-                | "FlsSetValue"
-                | "TlsGetValue"
-                | "TlsSetValue"
-                | "GetLastError"
-                | "SetLastError"
-                | "EnterCriticalSection"
-                | "LeaveCriticalSection"
-                | "AcquireSRWLockExclusive"
-                | "ReleaseSRWLockExclusive"
-                | "AcquireSRWLockShared"
-                | "ReleaseSRWLockShared"
-        ) {
-            return;
-        }
-        let seq = self.call_ring_seq.load(Ordering::Relaxed);
-        let slot_idx = seq % CALL_RING_CAPACITY;
-        let lib_bytes = library.as_bytes();
-        let lib_len = lib_bytes.len().min(CALL_RING_LIB_MAX);
-        let name_bytes = name.as_bytes();
-        let name_len = name_bytes.len().min(CALL_RING_NAME_MAX);
-        let rec = &mut self.call_ring[slot_idx];
-        rec.lib[..lib_len].copy_from_slice(&lib_bytes[..lib_len]);
-        rec.lib_len = u8::try_from(lib_len).unwrap_or(0);
-        rec.name[..name_len].copy_from_slice(&name_bytes[..name_len]);
-        rec.name_len = u8::try_from(name_len).unwrap_or(0);
-        rec.result = result;
-        self.call_ring_seq
-            .store(seq.wrapping_add(1), Ordering::Release);
+        self.call_ring.record(library, name, result);
     }
 
     /// format_call_ring_into - Memformat riwayat panggilan API terakhir ke buffer stack tanpa alokasi.
@@ -492,46 +448,13 @@ impl ThreadContext {
     ///
     /// # Returns
     /// Jumlah byte valid yang ditulis ke `out` (`0` bila ring masih kosong).
-    ///
-    /// # Context
-    /// 100% async-signal-safe: melewati slot yang berpotensi sedang ditulis saat sinyal datang.
     pub fn format_call_ring_into(&self, out: &mut [u8]) -> usize {
-        let total = self.call_ring_seq.load(Ordering::Acquire);
-        if total == 0 || out.is_empty() {
-            return 0;
-        }
-        // Lewati maksimal 1 slot tertua ketika sudah wrap agar tidak bertabrakan dengan slot `total % 32`
-        // yang mungkin sedang ditimpa tepat saat sinyal crash terjadi pada thread ini.
-        let count = total.min(CALL_RING_CAPACITY - 1);
-        let start = total.wrapping_sub(count);
-        let mut pos = 0usize;
-        ring_push_bytes(out, &mut pos, b"[RING] recent Win32 calls:\n");
-        for offset in 0..count {
-            let idx = start.wrapping_add(offset) % CALL_RING_CAPACITY;
-            let rec = &self.call_ring[idx];
-            let lib_len = usize::from(rec.lib_len).min(CALL_RING_LIB_MAX);
-            let name_len = usize::from(rec.name_len).min(CALL_RING_NAME_MAX);
-            ring_push_bytes(out, &mut pos, b"  ");
-            ring_push_bytes(out, &mut pos, &rec.lib[..lib_len]);
-            ring_push_bytes(out, &mut pos, b"!");
-            ring_push_bytes(out, &mut pos, &rec.name[..name_len]);
-            ring_push_bytes(out, &mut pos, b" -> 0x");
-            ring_push_hex_u64(out, &mut pos, rec.result);
-            ring_push_bytes(out, &mut pos, b"\n");
-        }
-        pos
+        self.call_ring.format_into(out)
     }
 
     /// dump_call_ring_to_stderr - Mencetak ring buffer 32 panggilan terakhir ke `stderr` secara async-signal-safe.
-    ///
-    /// # Context
-    /// Hanya memakai buffer stack 2048 byte dan `sys_write(2, ...)`, aman dari signal handler `[CRASH]`.
     pub fn dump_call_ring_to_stderr(&self) {
-        let mut buf = [0u8; 2048];
-        let written = self.format_call_ring_into(&mut buf);
-        if written > 0 {
-            let _ = sys_write(FileDescriptor::STANDARD_ERROR, &buf[..written]);
-        }
+        self.call_ring.dump_to_stderr();
     }
 
     /// push_exception_dispatch_context - Menyimpan `X64Context` guest saat `RaiseException` masuk frame host.

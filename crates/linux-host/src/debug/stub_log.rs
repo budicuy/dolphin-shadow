@@ -1,5 +1,5 @@
 // Copyright (c) budicuy by dolphin developer 2026
-//! Infrastruktur `TracedStub` fail-loud dengan deduplikasi panggilan pertama per simbol.
+//! Infrastruktur `TracedStub` opt-in dengan deduplikasi panggilan pertama per simbol.
 
 use core::fmt::Write as _;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -72,7 +72,53 @@ impl core::fmt::Write for StubLineBuf {
     }
 }
 
-/// log_traced_stub_once - Mencetak `[STUB] <dll>!<symbol>` ke `stderr` sekali per simbol.
+/// log_traced_stub_once_with_enabled - Inti pencetak `[STUB] <dll>!<symbol>` dengan gate eksplisit untuk jalur produksi dan unit test.
+///
+/// # Parameters
+/// - `debug_enabled`: Apakah `DEBUG_INFO=1` sedang aktif.
+/// - `trace_matches`: Apakah modul `dll` cocok dengan filter `--trace-module` aktif.
+/// - `dll`: Nama modul DLL lowercase.
+/// - `symbol`: Nama simbol atau ordinal (`"#14"`).
+/// - `return_value`: Nilai kembalian heksadesimal untuk diagnostik.
+/// - `seen`: Flag deduplikasi atomik milik simbol bersangkutan.
+///
+/// # Returns
+/// `true` jika ini panggilan pertama yang tercetak, `false` jika debug mati atau sudah pernah dicetak.
+///
+/// # Context
+/// Saat `debug_enabled == false && trace_matches == false`, langsung kembali tanpa memutasi `seen`.
+pub fn log_traced_stub_once_with_enabled(
+    debug_enabled: bool,
+    trace_matches: bool,
+    dll: &str,
+    symbol: &str,
+    return_value: u64,
+    seen: &AtomicBool,
+) -> bool {
+    if !debug_enabled && !trace_matches {
+        return false;
+    }
+    let was_seen = seen.swap(true, Ordering::AcqRel);
+    if was_seen && !trace_matches {
+        return false;
+    }
+    emit_stub_line(dll, symbol, was_seen, return_value);
+    !was_seen
+}
+
+#[cold]
+#[inline(never)]
+fn emit_stub_line(dll: &str, symbol: &str, was_seen: bool, return_value: u64) {
+    let mut buf = StubLineBuf::new();
+    let label = if was_seen { "call" } else { "first call" };
+    let _ = writeln!(
+        buf,
+        "[STUB] {dll}!{symbol} ({label}, returning 0x{return_value:x})"
+    );
+    let _ = sys_write(FileDescriptor::STANDARD_ERROR, &buf.bytes);
+}
+
+/// log_traced_stub_once - Mencetak `[STUB] <dll>!<symbol>` ke `stderr` sekali per simbol bila `DEBUG_INFO=1` atau filter modul aktif.
 ///
 /// # Parameters
 /// - `dll`: Nama modul DLL lowercase.
@@ -81,24 +127,14 @@ impl core::fmt::Write for StubLineBuf {
 /// - `seen`: Flag deduplikasi atomik milik simbol bersangkutan.
 ///
 /// # Returns
-/// `true` jika ini panggilan pertama dan log dicetak, `false` jika sudah pernah dicetak.
+/// `true` jika ini panggilan pertama dan log dicetak, `false` jika debug mati atau sudah pernah dicetak.
 ///
 /// # Context
-/// Bebas lock; menghindari spam log pada loop 60 FPS saat stub dingin tersentuh berulang.
+/// Bebas lock; 0 syscall dan 0 mutasi `seen` saat `DEBUG_INFO` mati.
 pub fn log_traced_stub_once(dll: &str, symbol: &str, return_value: u64, seen: &AtomicBool) -> bool {
-    let was_seen = seen.swap(true, Ordering::AcqRel);
+    let debug_enabled = crate::debug::is_enabled();
     let trace_matches = crate::win32::kernel32::trace_matches_module(dll);
-    if was_seen && !trace_matches {
-        return false;
-    }
-    let mut buf = StubLineBuf::new();
-    let label = if was_seen { "call" } else { "first call" };
-    let _ = writeln!(
-        buf,
-        "[STUB] {dll}!{symbol} ({label}, returning 0x{return_value:x})"
-    );
-    let _ = sys_write(FileDescriptor::STANDARD_ERROR, &buf.bytes);
-    !was_seen
+    log_traced_stub_once_with_enabled(debug_enabled, trace_matches, dll, symbol, return_value, seen)
 }
 
 /// define_traced_stub - Mendefinisikan fungsi `extern "win64"` unik untuk satu stub dingin terinstrumentasi.
@@ -108,8 +144,8 @@ macro_rules! define_traced_stub {
         extern "win64" fn $fn_name() -> u64 {
             static SEEN: core::sync::atomic::AtomicBool =
                 core::sync::atomic::AtomicBool::new(false);
-            let value = $crate::runtime::traced_stub::StubReturnKind::apply_and_value($kind);
-            let _ = $crate::runtime::traced_stub::log_traced_stub_once($dll, $sym, value, &SEEN);
+            let value = $crate::debug::stub_log::StubReturnKind::apply_and_value($kind);
+            let _ = $crate::debug::stub_log::log_traced_stub_once($dll, $sym, value, &SEEN);
             value
         }
     };
@@ -123,21 +159,23 @@ mod tests {
 
     #[test]
     fn traced_stub_first_call_flag_and_return_values_behave_deterministically() {
-        let first = AtomicBool::new(false);
-        assert!(log_traced_stub_once("wldap32.dll", "#14", 0, &first));
-        assert!(first.load(Ordering::Acquire));
-        assert!(!log_traced_stub_once("wldap32.dll", "#14", 0, &first));
+        crate::debug::with_debug_flag_for_test(true, || {
+            let first = AtomicBool::new(false);
+            assert!(log_traced_stub_once("wldap32.dll", "#14", 0, &first));
+            assert!(first.load(Ordering::Acquire));
+            assert!(!log_traced_stub_once("wldap32.dll", "#14", 0, &first));
 
-        define_traced_stub!(probe_zero, "test.dll", "ProbeZero", StubReturnKind::Zero);
-        define_traced_stub!(probe_one, "test.dll", "ProbeOne", StubReturnKind::One);
-        define_traced_stub!(
-            probe_enotimpl,
-            "test.dll",
-            "ProbeENotImpl",
-            StubReturnKind::Hresult(0x8000_4001)
-        );
-        assert_eq!(probe_zero(), 0);
-        assert_eq!(probe_one(), 1);
-        assert_eq!(probe_enotimpl(), 0x8000_4001);
+            define_traced_stub!(probe_zero, "test.dll", "ProbeZero", StubReturnKind::Zero);
+            define_traced_stub!(probe_one, "test.dll", "ProbeOne", StubReturnKind::One);
+            define_traced_stub!(
+                probe_enotimpl,
+                "test.dll",
+                "ProbeENotImpl",
+                StubReturnKind::Hresult(0x8000_4001)
+            );
+            assert_eq!(probe_zero(), 0);
+            assert_eq!(probe_one(), 1);
+            assert_eq!(probe_enotimpl(), 0x8000_4001);
+        });
     }
 }

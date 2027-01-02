@@ -7,7 +7,7 @@ use crate::define_traced_stub;
 use crate::platform::syscall::{
     FileDescriptor, O_CLOEXEC, O_RDONLY, sys_close, sys_getrandom, sys_openat, sys_read,
 };
-use crate::runtime::traced_stub::StubReturnKind;
+use crate::debug::stub_log::StubReturnKind;
 use crate::win32::kernel32::trace_named_call;
 
 pub use crate::win32::handles::{

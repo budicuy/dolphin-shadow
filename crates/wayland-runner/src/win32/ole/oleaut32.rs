@@ -828,15 +828,15 @@ pub(super) extern "win64" fn oa_ret_zero() -> i32 {
     0
 }
 
-linux_host::define_traced_stub!(oa_stub_10, "oleaut32.dll", "#10", linux_host::runtime::traced_stub::StubReturnKind::Hresult(E_NOTIMPL));
-linux_host::define_traced_stub!(oa_stub_26, "oleaut32.dll", "#26", linux_host::runtime::traced_stub::StubReturnKind::Hresult(E_NOTIMPL));
-linux_host::define_traced_stub!(oa_stub_77, "oleaut32.dll", "#77", linux_host::runtime::traced_stub::StubReturnKind::Hresult(E_NOTIMPL));
-linux_host::define_traced_stub!(oa_stub_161, "oleaut32.dll", "#161", linux_host::runtime::traced_stub::StubReturnKind::Hresult(E_NOTIMPL));
-linux_host::define_traced_stub!(oa_stub_162, "oleaut32.dll", "#162", linux_host::runtime::traced_stub::StubReturnKind::Hresult(E_NOTIMPL));
-linux_host::define_traced_stub!(oa_stub_185, "oleaut32.dll", "#185", linux_host::runtime::traced_stub::StubReturnKind::Zero);
-linux_host::define_traced_stub!(oa_stub_277, "oleaut32.dll", "#277", linux_host::runtime::traced_stub::StubReturnKind::Hresult(E_NOTIMPL));
-linux_host::define_traced_stub!(oa_stub_314, "oleaut32.dll", "#314", linux_host::runtime::traced_stub::StubReturnKind::Hresult(E_NOTIMPL));
-linux_host::define_traced_stub!(oa_stub_411, "oleaut32.dll", "#411", linux_host::runtime::traced_stub::StubReturnKind::Zero);
+linux_host::define_traced_stub!(oa_stub_10, "oleaut32.dll", "#10", linux_host::debug::stub_log::StubReturnKind::Hresult(E_NOTIMPL));
+linux_host::define_traced_stub!(oa_stub_26, "oleaut32.dll", "#26", linux_host::debug::stub_log::StubReturnKind::Hresult(E_NOTIMPL));
+linux_host::define_traced_stub!(oa_stub_77, "oleaut32.dll", "#77", linux_host::debug::stub_log::StubReturnKind::Hresult(E_NOTIMPL));
+linux_host::define_traced_stub!(oa_stub_161, "oleaut32.dll", "#161", linux_host::debug::stub_log::StubReturnKind::Hresult(E_NOTIMPL));
+linux_host::define_traced_stub!(oa_stub_162, "oleaut32.dll", "#162", linux_host::debug::stub_log::StubReturnKind::Hresult(E_NOTIMPL));
+linux_host::define_traced_stub!(oa_stub_185, "oleaut32.dll", "#185", linux_host::debug::stub_log::StubReturnKind::Zero);
+linux_host::define_traced_stub!(oa_stub_277, "oleaut32.dll", "#277", linux_host::debug::stub_log::StubReturnKind::Hresult(E_NOTIMPL));
+linux_host::define_traced_stub!(oa_stub_314, "oleaut32.dll", "#314", linux_host::debug::stub_log::StubReturnKind::Hresult(E_NOTIMPL));
+linux_host::define_traced_stub!(oa_stub_411, "oleaut32.dll", "#411", linux_host::debug::stub_log::StubReturnKind::Zero);
 
 /// resolve_oleaut32_symbol - Resolver builtin `oleaut32.dll` (44 simbol ordinal & nama standar Win64).
 pub fn resolve_oleaut32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> {

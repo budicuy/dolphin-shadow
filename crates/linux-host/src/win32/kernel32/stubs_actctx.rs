@@ -4,7 +4,7 @@
 use super::*;
 use super::stubs::*;
 use crate::define_traced_stub;
-use crate::runtime::traced_stub::StubReturnKind;
+use crate::debug::stub_log::StubReturnKind;
 
 pub(super) extern "win64" fn k32_get_thread_description(_thread: u64, desc_out: *mut *mut u16) -> u32 {
     if desc_out.is_null() {

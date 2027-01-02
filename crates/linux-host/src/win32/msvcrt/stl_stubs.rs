@@ -4,7 +4,7 @@
 use portable_executable::{SymbolLookup, VirtualAddress};
 
 use crate::define_traced_stub;
-use crate::runtime::traced_stub::StubReturnKind;
+use crate::debug::stub_log::StubReturnKind;
 
 // --- 118 fallback traced stubs `msvcp140.dll` (`FallbackAfterDisk`) ---
 define_traced_stub!(msvcp140_stub_000, "msvcp140.dll", "??0?$basic_ios@DU?$char_traits@D@std@@@std@@IEAA@XZ", StubReturnKind::Zero);

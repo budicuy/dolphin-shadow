@@ -50,7 +50,7 @@ define_traced_stub!(u32_stub_get_user_obj_w, "user32.dll", "GetUserObjectInforma
 
 
 use linux_host::define_traced_stub;
-use linux_host::runtime::traced_stub::StubReturnKind;
+use linux_host::debug::stub_log::StubReturnKind;
 use smallvec::SmallVec;
 use windows_runtime::input::window_types::{
     MsgLayout, PointLayout, RectLayout,

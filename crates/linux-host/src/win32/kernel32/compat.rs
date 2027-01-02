@@ -6,7 +6,7 @@ use portable_executable::VirtualAddress;
 use crate::platform::syscall::sys_clock_gettime_monotonic_ns;
 use crate::define_traced_stub;
 use crate::win32::msvcrt::msvcrt_abort;
-use crate::runtime::traced_stub::{StubReturnKind, log_traced_stub_once};
+use crate::debug::stub_log::{StubReturnKind, log_traced_stub_once};
 
 pub(super) const CURRENT_PROCESS_PSEUDO_HANDLE: u64 = u64::MAX;
 

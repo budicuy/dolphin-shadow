@@ -160,31 +160,7 @@ pub(super) const TLS_EXPANSION_PAGE_SIZE: usize = 0x5000;
 const _: () = assert!(core::mem::size_of::<TlsExpansionBlock>() <= TLS_EXPANSION_PAGE_SIZE);
 const _: () = assert!(core::mem::offset_of!(TlsExpansionBlock, raw_slots) == 0);
 pub(super) const FLS_SLOT_COUNT: usize = 64;
-pub(super) const CALL_RING_CAPACITY: usize = 32;
-pub(super) const CALL_RING_LIB_MAX: usize = 24;
-pub(super) const CALL_RING_NAME_MAX: usize = 40;
 pub(super) const MAX_EXCEPTION_DISPATCH_DEPTH: usize = 8;
-
-#[derive(Clone, Copy)]
-pub(super) struct ApiCallRecord {
-    pub(super) lib: [u8; CALL_RING_LIB_MAX],
-    pub(super) lib_len: u8,
-    pub(super) name: [u8; CALL_RING_NAME_MAX],
-    pub(super) name_len: u8,
-    pub(super) result: u64,
-}
-
-impl ApiCallRecord {
-    pub(super) const fn empty() -> Self {
-        Self {
-            lib: [0; CALL_RING_LIB_MAX],
-            lib_len: 0,
-            name: [0; CALL_RING_NAME_MAX],
-            name_len: 0,
-            result: 0,
-        }
-    }
-}
 
 /// Callback destructor FLS Win64 (`PFLS_CALLBACK_FUNCTION`).
 pub type FlsCallbackFn = Option<extern "win64" fn(*mut u8)>;

@@ -12,7 +12,7 @@ pub(super) use windows_runtime::core::unicode::utf8_to_utf16le;
 
 pub(super) use crate::runtime::sync_primitives::FutexLock;
 pub(super) use crate::platform::syscall::{FileDescriptor, O_CLOEXEC, O_RDONLY, sys_close, sys_fstat_size, sys_openat, sys_read};
-pub(super) use crate::runtime::traced_stub::StubReturnKind;
+pub(super) use crate::debug::stub_log::StubReturnKind;
 
 /// Handle sintetis modul builtin `crypt32.dll`.
 pub use crate::win32::handles::BUILTIN_CRYPT32_HANDLE;

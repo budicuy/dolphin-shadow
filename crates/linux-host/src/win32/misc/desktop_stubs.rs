@@ -4,7 +4,7 @@
 use portable_executable::{SymbolLookup, VirtualAddress};
 
 use crate::define_traced_stub;
-use crate::runtime::traced_stub::StubReturnKind;
+use crate::debug::stub_log::StubReturnKind;
 
 const S_OK: u32 = 0;
 const E_INVALIDARG: u32 = 0x8007_0057;

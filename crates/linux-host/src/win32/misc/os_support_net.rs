@@ -3,7 +3,7 @@
 
 use super::os_support::SockAddrInLayout;
 use crate::define_traced_stub;
-use crate::runtime::traced_stub::StubReturnKind;
+use crate::debug::stub_log::StubReturnKind;
 use portable_executable::{SymbolLookup, VirtualAddress};
 
 /// IpAdapterUnicastAddressLayout - Layout ABI `IP_ADAPTER_UNICAST_ADDRESS_LH` Win64 (64 byte).

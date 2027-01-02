@@ -646,33 +646,3 @@ impl ThreadContext {
         true
     }
 }
-
-pub(super) fn ring_push_bytes(out: &mut [u8], pos: &mut usize, src: &[u8]) {
-    let avail = out.len().saturating_sub(*pos);
-    let count = avail.min(src.len());
-    if count > 0 {
-        out[*pos..*pos + count].copy_from_slice(&src[..count]);
-        *pos += count;
-    }
-}
-
-pub(super) fn ring_push_hex_u64(out: &mut [u8], pos: &mut usize, mut value: u64) {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut digits = [0u8; 16];
-    let mut len = 0usize;
-    if value == 0 {
-        digits[0] = b'0';
-        len = 1;
-    } else {
-        while value != 0 && len < 16 {
-            let nibble = usize::try_from(value & 0xF).unwrap_or(0);
-            digits[len] = HEX[nibble];
-            len += 1;
-            value >>= 4;
-        }
-    }
-    while len > 0 {
-        len -= 1;
-        ring_push_bytes(out, pos, &digits[len..len + 1]);
-    }
-}

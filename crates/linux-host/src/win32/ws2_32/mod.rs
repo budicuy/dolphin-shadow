@@ -44,7 +44,7 @@ pub(super) use crate::platform::syscall::{
     sys_getpeername, sys_getsockname, sys_getsockopt, sys_ioctl, sys_listen, sys_poll, sys_read,
     sys_recvfrom, sys_sendto, sys_setsockopt, sys_shutdown, sys_socket, sys_write,
 };
-pub(super) use crate::runtime::traced_stub::StubReturnKind;
+pub(super) use crate::debug::stub_log::StubReturnKind;
 pub(super) use crate::win32::kernel32::{win64_close_handle, win64_create_thread, with_active_runtime};
 
 /// Handle sintetis modul builtin `ws2_32.dll`.

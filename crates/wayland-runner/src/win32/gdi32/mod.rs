@@ -16,7 +16,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use linux_host::define_traced_stub;
-use linux_host::runtime::traced_stub::StubReturnKind;
+use linux_host::debug::stub_log::StubReturnKind;
 use portable_executable::{SymbolLookup, VirtualAddress};
 use windows_runtime::symbols::{SymbolId, SymbolRegistry};
 

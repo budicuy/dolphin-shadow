@@ -8,7 +8,7 @@ use portable_executable::VirtualAddress;
 use crate::define_traced_stub;
 use crate::runtime::sync_primitives::SrwLockLayout;
 use crate::win32::misc::ProcessMemoryCountersLayout;
-use crate::runtime::traced_stub::StubReturnKind;
+use crate::debug::stub_log::StubReturnKind;
 
 /// Handle sintetis modul builtin `dinput8.dll`..`cfgmgr32.dll` (diekspor ulang dari `win32::misc`).
 pub use crate::win32::misc::{

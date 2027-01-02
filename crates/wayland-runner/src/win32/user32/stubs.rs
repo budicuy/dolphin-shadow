@@ -10,7 +10,7 @@ use super::{
 };
 use windows_runtime::input::window_types::WindowHandle;
 use linux_host::define_traced_stub;
-use linux_host::runtime::traced_stub::StubReturnKind;
+use linux_host::debug::stub_log::StubReturnKind;
 use windows_runtime::input::window_types::RectLayout;
 
 use crate::win32::user32::{

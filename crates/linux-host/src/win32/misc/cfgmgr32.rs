@@ -4,7 +4,7 @@
 use portable_executable::{SymbolLookup, VirtualAddress};
 
 use crate::define_traced_stub;
-use crate::runtime::traced_stub::StubReturnKind;
+use crate::debug::stub_log::StubReturnKind;
 
 pub use crate::win32::handles::BUILTIN_CFGMGR32_HANDLE;
 

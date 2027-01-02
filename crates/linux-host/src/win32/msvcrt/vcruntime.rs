@@ -3,7 +3,7 @@
 
 use portable_executable::{SymbolLookup, VirtualAddress};
 
-use crate::runtime::traced_stub::log_traced_stub_once;
+use crate::debug::stub_log::log_traced_stub_once;
 use super::*;
 
 // --- 15 handler `vcruntime140.dll` (`FallbackAfterDisk`) ---

@@ -11,4 +11,3 @@ pub mod process_manager;
 pub mod state;
 pub mod sync_primitives;
 pub mod thread;
-pub mod traced_stub;

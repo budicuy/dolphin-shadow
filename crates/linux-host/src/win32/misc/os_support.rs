@@ -540,7 +540,7 @@ extern "win64" fn setup_stub_class_a(
     _flags: u32,
 ) -> u64 {
     static SEEN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-    let _ = crate::runtime::traced_stub::log_traced_stub_once(
+    let _ = crate::debug::stub_log::log_traced_stub_once(
         "setupapi.dll",
         "SetupDiGetClassDevsA",
         u64::MAX,
