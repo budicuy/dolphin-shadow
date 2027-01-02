@@ -67,31 +67,31 @@ use portable_executable::SymbolLookup;
         let mut dev: *mut MmDeviceObj = core::ptr::null_mut();
         // SAFETY: `enumerator` berasal dari `CoCreateInstance` dan `vtbl` statis valid.
         unsafe {
-            assert_eq!(((*(*enumerator).vtbl).get_default_audio_endpoint)(enumerator, 0, 0, &mut dev), S_OK);
+            assert_eq!(((*enumerator).header.vtbl.get_default_audio_endpoint)(enumerator, 0, 0, &mut dev), S_OK);
             let mut client_raw: *mut u8 = core::ptr::null_mut();
-            assert_eq!(((*(*dev).vtbl).activate)(dev, &IID_IAUDIO_CLIENT, 1, core::ptr::null(), &mut client_raw), S_OK);
+            assert_eq!(((*dev).header.vtbl.activate)(dev, &IID_IAUDIO_CLIENT, 1, core::ptr::null(), &mut client_raw), S_OK);
             let client = client_raw.cast::<AudioClientObj>();
             let mut fmt_ptr: *mut u8 = core::ptr::null_mut();
-            assert_eq!(((*(*client).vtbl).get_mix_format)(client, &mut fmt_ptr), S_OK);
+            assert_eq!(((*client).header.vtbl.get_mix_format)(client, &mut fmt_ptr), S_OK);
             assert!(!fmt_ptr.is_null());
             ole_co_task_mem_free(fmt_ptr);
-            assert_eq!(((*(*client).vtbl).initialize)(client, 0, 0, 100_000, 0, core::ptr::null(), core::ptr::null()), S_OK);
+            assert_eq!(((*client).header.vtbl.initialize)(client, 0, 0, 100_000, 0, core::ptr::null(), core::ptr::null()), S_OK);
             let mut buf_frames = 0u32;
-            assert_eq!(((*(*client).vtbl).get_buffer_size)(client, &mut buf_frames), S_OK);
+            assert_eq!(((*client).header.vtbl.get_buffer_size)(client, &mut buf_frames), S_OK);
             assert!(buf_frames >= 2048);
             let mut rc_raw: *mut u8 = core::ptr::null_mut();
-            assert_eq!(((*(*client).vtbl).get_service)(client, &IID_IAUDIO_RENDER_CLIENT, &mut rc_raw), S_OK);
+            assert_eq!(((*client).header.vtbl.get_service)(client, &IID_IAUDIO_RENDER_CLIENT, &mut rc_raw), S_OK);
             let rc = rc_raw.cast::<AudioRenderClientObj>();
             let mut pcm_ptr: *mut u8 = core::ptr::null_mut();
-            assert_eq!(((*(*rc).vtbl).get_buffer)(rc, 256, &mut pcm_ptr), S_OK);
+            assert_eq!(((*rc).header.vtbl.get_buffer)(rc, 256, &mut pcm_ptr), S_OK);
             assert!(!pcm_ptr.is_null());
-            assert_eq!(((*(*rc).vtbl).release_buffer)(rc, 256, 0), S_OK);
-            assert_eq!(((*(*client).vtbl).start)(client), S_OK);
-            assert_eq!(((*(*client).vtbl).stop)(client), S_OK);
-            assert_eq!(((*(*rc).vtbl).release)(rc), 0);
-            assert_eq!(((*(*client).vtbl).release)(client), 0);
-            assert_eq!(((*(*dev).vtbl).release)(dev), 0);
-            assert_eq!(((*(*enumerator).vtbl).release)(enumerator), 0);
+            assert_eq!(((*rc).header.vtbl.release_buffer)(rc, 256, 0), S_OK);
+            assert_eq!(((*client).header.vtbl.start)(client), S_OK);
+            assert_eq!(((*client).header.vtbl.stop)(client), S_OK);
+            assert_eq!(((*rc).header.vtbl.release)(rc), 0);
+            assert_eq!(((*client).header.vtbl.release)(client), 0);
+            assert_eq!(((*dev).header.vtbl.release)(dev), 0);
+            assert_eq!(((*enumerator).header.vtbl.release)(enumerator), 0);
         }
         ole_co_uninit();
     }
@@ -125,27 +125,27 @@ use portable_executable::SymbolLookup;
         let mut dev: *mut MmDeviceObj = core::ptr::null_mut();
         // SAFETY: Vtable COM valid.
         unsafe {
-            assert_eq!(((*(*enumerator).vtbl).get_default_audio_endpoint)(enumerator, 0, 0, &mut dev), S_OK);
+            assert_eq!(((*enumerator).header.vtbl.get_default_audio_endpoint)(enumerator, 0, 0, &mut dev), S_OK);
             let mut bogus: *mut u8 = core::ptr::null_mut();
-            assert_eq!(((*(*dev).vtbl).query_interface)(dev, &IID_IAUDIO_RENDER_CLIENT, &mut bogus), E_NOINTERFACE);
+            assert_eq!(((*dev).header.vtbl.query_interface)(dev, &IID_IAUDIO_RENDER_CLIENT, &mut bogus), E_NOINTERFACE);
             assert!(bogus.is_null());
             let mut client_raw: *mut u8 = core::ptr::null_mut();
-            assert_eq!(((*(*dev).vtbl).activate)(dev, &IID_IAUDIO_CLIENT, 1, core::ptr::null(), &mut client_raw), S_OK);
+            assert_eq!(((*dev).header.vtbl.activate)(dev, &IID_IAUDIO_CLIENT, 1, core::ptr::null(), &mut client_raw), S_OK);
             let client = client_raw.cast::<AudioClientObj>();
             let mut rc_raw: *mut u8 = core::ptr::null_mut();
-            assert_eq!(((*(*client).vtbl).get_service)(client, &IID_IAUDIO_RENDER_CLIENT, &mut rc_raw), S_OK);
+            assert_eq!(((*client).header.vtbl.get_service)(client, &IID_IAUDIO_RENDER_CLIENT, &mut rc_raw), S_OK);
             let rc = rc_raw.cast::<AudioRenderClientObj>();
             let mut p1: *mut u8 = core::ptr::null_mut();
-            assert_eq!(((*(*rc).vtbl).get_buffer)(rc, u32::MAX, &mut p1), AUDCLNT_E_BUFFER_TOO_LARGE);
+            assert_eq!(((*rc).header.vtbl.get_buffer)(rc, u32::MAX, &mut p1), AUDCLNT_E_BUFFER_TOO_LARGE);
             assert!(p1.is_null());
-            assert_eq!(((*(*rc).vtbl).get_buffer)(rc, 64, &mut p1), S_OK);
+            assert_eq!(((*rc).header.vtbl.get_buffer)(rc, 64, &mut p1), S_OK);
             let mut p2: *mut u8 = core::ptr::null_mut();
-            assert_eq!(((*(*rc).vtbl).get_buffer)(rc, 64, &mut p2), AUDCLNT_E_OUTOFORDER);
-            assert_eq!(((*(*rc).vtbl).release_buffer)(rc, 64, 0), S_OK);
-            assert_eq!(((*(*rc).vtbl).release)(rc), 0);
-            assert_eq!(((*(*client).vtbl).release)(client), 0);
-            assert_eq!(((*(*dev).vtbl).release)(dev), 0);
-            assert_eq!(((*(*enumerator).vtbl).release)(enumerator), 0);
+            assert_eq!(((*rc).header.vtbl.get_buffer)(rc, 64, &mut p2), AUDCLNT_E_OUTOFORDER);
+            assert_eq!(((*rc).header.vtbl.release_buffer)(rc, 64, 0), S_OK);
+            assert_eq!(((*rc).header.vtbl.release)(rc), 0);
+            assert_eq!(((*client).header.vtbl.release)(client), 0);
+            assert_eq!(((*dev).header.vtbl.release)(dev), 0);
+            assert_eq!(((*enumerator).header.vtbl.release)(enumerator), 0);
         }
 
         // Ordinal #12 adalah VariantChangeType: konversi vt berbeda mengembalikan E_NOTIMPL.
@@ -365,33 +365,33 @@ use portable_executable::SymbolLookup;
             // 1. EnumAudioEndpoints(eRender=0) -> 1 device; eCapture=1 -> 0 devices.
             let mut coll_raw: *mut u8 = core::ptr::null_mut();
             assert_eq!(
-                ((*(*enumerator).vtbl).enum_audio_endpoints)(enumerator, 0, 1, &mut coll_raw),
+                ((*enumerator).header.vtbl.enum_audio_endpoints)(enumerator, 0, 1, &mut coll_raw),
                 S_OK
             );
             let coll = coll_raw.cast::<MmDeviceCollectionObj>();
             let mut cnt = 99u32;
-            assert_eq!(((*(*coll).vtbl).get_count)(coll, &mut cnt), S_OK);
+            assert_eq!(((*coll).header.vtbl.get_count)(coll, &mut cnt), S_OK);
             assert_eq!(cnt, 1);
             let mut dev: *mut MmDeviceObj = core::ptr::null_mut();
-            assert_eq!(((*(*coll).vtbl).item)(coll, 0, &mut dev), S_OK);
+            assert_eq!(((*coll).header.vtbl.item)(coll, 0, &mut dev), S_OK);
             assert!(!dev.is_null());
             let mut bogus_dev: *mut MmDeviceObj = core::ptr::null_mut();
-            assert_eq!(((*(*coll).vtbl).item)(coll, 1, &mut bogus_dev), E_INVALIDARG);
-            assert_eq!(((*(*coll).vtbl).release)(coll), 0);
+            assert_eq!(((*coll).header.vtbl.item)(coll, 1, &mut bogus_dev), E_INVALIDARG);
+            assert_eq!(((*coll).header.vtbl.release)(coll), 0);
 
             let mut cap_coll_raw: *mut u8 = core::ptr::null_mut();
             assert_eq!(
-                ((*(*enumerator).vtbl).enum_audio_endpoints)(enumerator, 1, 1, &mut cap_coll_raw),
+                ((*enumerator).header.vtbl.enum_audio_endpoints)(enumerator, 1, 1, &mut cap_coll_raw),
                 S_OK
             );
             let cap_coll = cap_coll_raw.cast::<MmDeviceCollectionObj>();
-            assert_eq!(((*(*cap_coll).vtbl).get_count)(cap_coll, &mut cnt), S_OK);
+            assert_eq!(((*cap_coll).header.vtbl.get_count)(cap_coll, &mut cnt), S_OK);
             assert_eq!(cnt, 0);
-            assert_eq!(((*(*cap_coll).vtbl).release)(cap_coll), 0);
+            assert_eq!(((*cap_coll).header.vtbl.release)(cap_coll), 0);
 
             // 2. IMMEndpoint via QueryInterface -> eRender (0) + identitas COM IUnknown/IMMDevice utuh.
             let mut ep_raw: *mut u8 = core::ptr::null_mut();
-            assert_eq!(((*(*dev).vtbl).query_interface)(dev, &IID_IMMENDPOINT, &mut ep_raw), S_OK);
+            assert_eq!(((*dev).header.vtbl.query_interface)(dev, &IID_IMMENDPOINT, &mut ep_raw), S_OK);
             let ep = ep_raw.cast::<MmEndpointObj>();
             let mut flow = 99u32;
             assert_eq!(((*(*ep).vtbl).get_data_flow)(ep, &mut flow), S_OK);
@@ -404,21 +404,21 @@ use portable_executable::SymbolLookup;
             let mut unk_from_ep: *mut u8 = core::ptr::null_mut();
             let mut unk_from_dev: *mut u8 = core::ptr::null_mut();
             assert_eq!(((*(*ep).vtbl).query_interface)(ep, &IID_IUNKNOWN, &mut unk_from_ep), S_OK);
-            assert_eq!(((*(*dev).vtbl).query_interface)(dev, &IID_IUNKNOWN, &mut unk_from_dev), S_OK);
+            assert_eq!(((*dev).header.vtbl.query_interface)(dev, &IID_IUNKNOWN, &mut unk_from_dev), S_OK);
             assert_eq!(unk_from_ep, unk_from_dev);
             assert_eq!(unk_from_ep, dev.cast::<u8>());
-            let _ = ((*(*dev).vtbl).release)(dev);
-            let _ = ((*(*dev).vtbl).release)(dev);
-            let _ = ((*(*dev).vtbl).release)(dev);
+            let _ = ((*dev).header.vtbl.release)(dev);
+            let _ = ((*dev).header.vtbl.release)(dev);
+            let _ = ((*dev).header.vtbl.release)(dev);
             assert_eq!(((*(*ep).vtbl).release)(ep), 1);
 
             // 3. IPropertyStore -> PKEY_Device_FriendlyName (VT_LPWSTR=31) & PKEY_AudioEngine_DeviceFormat (VT_BLOB=65).
             let mut ps_raw: *mut u8 = core::ptr::null_mut();
-            assert_eq!(((*(*dev).vtbl).open_property_store)(dev, 0, &mut ps_raw), S_OK);
+            assert_eq!(((*dev).header.vtbl.open_property_store)(dev, 0, &mut ps_raw), S_OK);
             let ps = ps_raw.cast::<PropertyStoreObj>();
             let mut pv_name = [0u8; 24];
             assert_eq!(
-                ((*(*ps).vtbl).get_value)(ps, &PKEY_DEVICE_FRIENDLY_NAME, pv_name.as_mut_ptr()),
+                ((*ps).header.vtbl.get_value)(ps, &PKEY_DEVICE_FRIENDLY_NAME, pv_name.as_mut_ptr()),
                 S_OK
             );
             assert_eq!(u16::from_le_bytes([pv_name[0], pv_name[1]]), 31);
@@ -426,29 +426,29 @@ use portable_executable::SymbolLookup;
 
             let mut pv_fmt = [0u8; 24];
             assert_eq!(
-                ((*(*ps).vtbl).get_value)(ps, &PKEY_AUDIO_ENGINE_DEVICE_FORMAT, pv_fmt.as_mut_ptr()),
+                ((*ps).header.vtbl.get_value)(ps, &PKEY_AUDIO_ENGINE_DEVICE_FORMAT, pv_fmt.as_mut_ptr()),
                 S_OK
             );
             assert_eq!(u16::from_le_bytes([pv_fmt[0], pv_fmt[1]]), 65);
             assert_eq!(u32::from_le_bytes([pv_fmt[8], pv_fmt[9], pv_fmt[10], pv_fmt[11]]), 40);
             assert_eq!(ole_prop_variant_clear(pv_fmt.as_mut_ptr()), S_OK);
-            assert_eq!(((*(*ps).vtbl).release)(ps), 0);
+            assert_eq!(((*ps).header.vtbl.release)(ps), 0);
 
             // 4. IAudioClient3 via Activate + SetEventHandle + Start/Stop/Release joins pacing thread cleanly.
             let mut client_raw: *mut u8 = core::ptr::null_mut();
             assert_eq!(
-                ((*(*dev).vtbl).activate)(dev, &IID_IAUDIO_CLIENT3, 1, core::ptr::null(), &mut client_raw),
+                ((*dev).header.vtbl.activate)(dev, &IID_IAUDIO_CLIENT3, 1, core::ptr::null(), &mut client_raw),
                 S_OK
             );
             let client = client_raw.cast::<AudioClientObj>();
-            assert_eq!(((*(*client).vtbl).set_event_handle)(client, 0x1234), S_OK);
-            assert_eq!(((*(*client).vtbl).start)(client), S_OK);
+            assert_eq!(((*client).header.vtbl.set_event_handle)(client, 0x1234), S_OK);
+            assert_eq!(((*client).header.vtbl.start)(client), S_OK);
             std::thread::sleep(std::time::Duration::from_millis(25));
-            assert_eq!(((*(*client).vtbl).stop)(client), S_OK);
-            assert_eq!(((*(*client).vtbl).release)(client), 0);
+            assert_eq!(((*client).header.vtbl.stop)(client), S_OK);
+            assert_eq!(((*client).header.vtbl.release)(client), 0);
 
-            assert_eq!(((*(*dev).vtbl).release)(dev), 0);
-            assert_eq!(((*(*enumerator).vtbl).release)(enumerator), 0);
+            assert_eq!(((*dev).header.vtbl.release)(dev), 0);
+            assert_eq!(((*enumerator).header.vtbl.release)(enumerator), 0);
         }
     }
 
@@ -470,12 +470,12 @@ use portable_executable::SymbolLookup;
         unsafe {
             let mut dev: *mut MmDeviceObj = core::ptr::null_mut();
             assert_eq!(
-                ((*(*enumerator).vtbl).get_default_audio_endpoint)(enumerator, 0, 0, &mut dev),
+                ((*enumerator).header.vtbl.get_default_audio_endpoint)(enumerator, 0, 0, &mut dev),
                 S_OK
             );
             let mut client_raw: *mut u8 = core::ptr::null_mut();
             assert_eq!(
-                ((*(*dev).vtbl).activate)(dev, &IID_IAUDIO_CLIENT, 1, core::ptr::null(), &mut client_raw),
+                ((*dev).header.vtbl.activate)(dev, &IID_IAUDIO_CLIENT, 1, core::ptr::null(), &mut client_raw),
                 S_OK
             );
             let client = client_raw.cast::<AudioClientObj>();
@@ -489,7 +489,7 @@ use portable_executable::SymbolLookup;
             fmt16[14..16].copy_from_slice(&32u16.to_le_bytes()); // wBitsPerSample = 32
 
             let mut closest: *mut u8 = core::ptr::null_mut();
-            let hr_sup = ((*(*client).vtbl).is_format_supported)(
+            let hr_sup = ((*client).header.vtbl.is_format_supported)(
                 client,
                 0, // AUDCLNT_SHAREMODE_SHARED
                 fmt16.as_ptr(),
@@ -503,7 +503,7 @@ use portable_executable::SymbolLookup;
             assert_eq!(closest_rate, 48_000);
             ole_co_task_mem_free(closest);
 
-            let hr_init = ((*(*client).vtbl).initialize)(
+            let hr_init = ((*client).header.vtbl.initialize)(
                 client,
                 0,
                 0,
@@ -520,11 +520,11 @@ use portable_executable::SymbolLookup;
             // IAudioClient3::InitializeSharedAudioStream must also reject unsupported 16-ch format.
             let mut client3_raw: *mut u8 = core::ptr::null_mut();
             assert_eq!(
-                ((*(*dev).vtbl).activate)(dev, &IID_IAUDIO_CLIENT3, 1, core::ptr::null(), &mut client3_raw),
+                ((*dev).header.vtbl.activate)(dev, &IID_IAUDIO_CLIENT3, 1, core::ptr::null(), &mut client3_raw),
                 S_OK
             );
             let client3 = client3_raw.cast::<AudioClientObj>();
-            let hr_shared3 = ((*(*client3).vtbl).initialize_shared_audio_stream)(
+            let hr_shared3 = ((*client3).header.vtbl.initialize_shared_audio_stream)(
                 client3,
                 0,
                 480,
@@ -535,11 +535,11 @@ use portable_executable::SymbolLookup;
                 hr_shared3, 0x8889_0008,
                 "IAudioClient3::InitializeSharedAudioStream must reject unsupported 16-ch format"
             );
-            assert_eq!(((*(*client3).vtbl).release)(client3), 0);
+            assert_eq!(((*client3).header.vtbl.release)(client3), 0);
 
-            assert_eq!(((*(*client).vtbl).release)(client), 0);
-            assert_eq!(((*(*dev).vtbl).release)(dev), 0);
-            assert_eq!(((*(*enumerator).vtbl).release)(enumerator), 0);
+            assert_eq!(((*client).header.vtbl.release)(client), 0);
+            assert_eq!(((*dev).header.vtbl.release)(dev), 0);
+            assert_eq!(((*enumerator).header.vtbl.release)(enumerator), 0);
         }
     }
 
@@ -646,4 +646,70 @@ use portable_executable::SymbolLookup;
         let preserved = unsafe { core::slice::from_raw_parts(grown, 32) };
         assert!(preserved.iter().all(|&b| b == 0x5A));
         super::wasapi::co_free(grown);
+    }
+
+    #[test]
+    fn com_drop_cleanups_and_dual_interface_clock2_release_preserve_lifetimes() {
+        let mut enum_raw: *mut u8 = core::ptr::null_mut();
+        assert_eq!(
+            ole_co_create_instance(
+                &CLSID_MMDEVICE_ENUMERATOR,
+                core::ptr::null_mut(),
+                1,
+                &IID_IMMDEVICE_ENUMERATOR,
+                &mut enum_raw,
+            ),
+            S_OK
+        );
+        let enumerator = enum_raw.cast::<MmDeviceEnumeratorObj>();
+        // SAFETY: Vtable COM statis valid.
+        unsafe {
+            let mut dev: *mut MmDeviceObj = core::ptr::null_mut();
+            assert_eq!(
+                ((*enumerator).header.vtbl.get_default_audio_endpoint)(enumerator, 0, 0, &mut dev),
+                S_OK
+            );
+            let mut client_raw: *mut u8 = core::ptr::null_mut();
+            assert_eq!(
+                ((*dev).header.vtbl.activate)(dev, &IID_IAUDIO_CLIENT, 1, core::ptr::null(), &mut client_raw),
+                S_OK
+            );
+            let client = client_raw.cast::<AudioClientObj>();
+            let mut clk_raw: *mut u8 = core::ptr::null_mut();
+            assert_eq!(
+                ((*client).header.vtbl.get_service)(client, &IID_IAUDIO_CLOCK, &mut clk_raw),
+                S_OK
+            );
+            let clk = clk_raw.cast::<AudioClockObj>();
+            let mut clk2_raw: *mut u8 = core::ptr::null_mut();
+            assert_eq!(
+                ((*clk).header.vtbl.query_interface)(clk, &IID_IAUDIO_CLOCK2, &mut clk2_raw),
+                S_OK
+            );
+            assert_eq!(clk2_raw.addr(), clk_raw.addr() + 16);
+            // Lepas referensi client terlebih dulu: AudioClientObj tetap hidup sampai AudioClockObj di-drop.
+            assert_eq!(((*client).header.vtbl.release)(client), 1);
+            let clk2 = clk2_raw.cast::<AudioClock2SubObj>();
+            let mut unk_back: *mut u8 = core::ptr::null_mut();
+            assert_eq!(((*(*clk2).vtbl).query_interface)(clk2, &IID_IUNKNOWN, &mut unk_back), S_OK);
+            assert_eq!(unk_back, clk_raw);
+            assert_eq!(((*clk).header.vtbl.release)(clk), 2);
+            assert_eq!(((*(*clk2).vtbl).release)(clk2), 1);
+            assert_eq!(((*clk).header.vtbl.release)(clk), 0);
+            assert_eq!(((*dev).header.vtbl.release)(dev), 0);
+            assert_eq!(((*enumerator).header.vtbl.release)(enumerator), 0);
+        }
+
+        // HGlobalStream: verifikasi Write + QI + final Release (memicu impl Drop)
+        let mut stm: *mut core::ffi::c_void = core::ptr::null_mut();
+        assert_eq!(hglobal_stream::ole_create_stream_on_hglobal(0, 1, &mut stm), 0);
+        assert!(!stm.is_null());
+        // SAFETY: `stm` adalah `HGlobalStream*` dengan `vtbl` di offset 0.
+        unsafe {
+            let vtbl = stm.cast::<*const hglobal_stream::IStreamVtbl>().read_unaligned();
+            let mut written = 0u32;
+            assert_eq!(((*vtbl).write)(stm, b"hello".as_ptr(), 5, &mut written), 0);
+            assert_eq!(written, 5);
+            assert_eq!(((*vtbl).release)(stm), 0);
+        }
     }

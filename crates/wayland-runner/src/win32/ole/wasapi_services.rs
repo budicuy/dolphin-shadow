@@ -3,6 +3,7 @@
 //! `ISimpleAudioVolume`, `IAudioStreamVolume`/`IChannelAudioVolume`, dan `IAudioSessionManager`/`2`).
 
 use super::*;
+use crate::win32::ole::com_base::{ComHeader, ComObject, com_add_ref, com_release, define_com_iunknown};
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Mutex;
 
@@ -64,37 +65,48 @@ pub(super) const IID_IAUDIO_SESSION_MANAGER2: GuidLayout = GuidLayout {
 // --- IAudioClock / IAudioClock2 ---
 
 #[repr(C)]
-struct AudioClockVtbl {
-    query_interface: extern "win64" fn(*mut AudioClockObj, *const GuidLayout, *mut *mut u8) -> u32,
-    add_ref: extern "win64" fn(*mut AudioClockObj) -> u32,
-    release: extern "win64" fn(*mut AudioClockObj) -> u32,
-    get_frequency: extern "win64" fn(*mut AudioClockObj, *mut u64) -> u32,
-    get_position: extern "win64" fn(*mut AudioClockObj, *mut u64, *mut u64) -> u32,
-    get_characteristics: extern "win64" fn(*mut AudioClockObj, *mut u32) -> u32,
+pub(super) struct AudioClockVtbl {
+    pub(super) query_interface: extern "win64" fn(*mut AudioClockObj, *const GuidLayout, *mut *mut u8) -> u32,
+    pub(super) add_ref: extern "win64" fn(*mut AudioClockObj) -> u32,
+    pub(super) release: extern "win64" fn(*mut AudioClockObj) -> u32,
+    pub(super) get_frequency: extern "win64" fn(*mut AudioClockObj, *mut u64) -> u32,
+    pub(super) get_position: extern "win64" fn(*mut AudioClockObj, *mut u64, *mut u64) -> u32,
+    pub(super) get_characteristics: extern "win64" fn(*mut AudioClockObj, *mut u32) -> u32,
 }
 
 #[repr(C)]
-struct AudioClock2Vtbl {
-    query_interface: extern "win64" fn(*mut AudioClock2SubObj, *const GuidLayout, *mut *mut u8) -> u32,
-    add_ref: extern "win64" fn(*mut AudioClock2SubObj) -> u32,
-    release: extern "win64" fn(*mut AudioClock2SubObj) -> u32,
-    get_device_position: extern "win64" fn(*mut AudioClock2SubObj, *mut u64, *mut u64) -> u32,
+pub(super) struct AudioClock2Vtbl {
+    pub(super) query_interface: extern "win64" fn(*mut AudioClock2SubObj, *const GuidLayout, *mut *mut u8) -> u32,
+    pub(super) add_ref: extern "win64" fn(*mut AudioClock2SubObj) -> u32,
+    pub(super) release: extern "win64" fn(*mut AudioClock2SubObj) -> u32,
+    pub(super) get_device_position: extern "win64" fn(*mut AudioClock2SubObj, *mut u64, *mut u64) -> u32,
 }
 
 #[repr(C)]
-struct AudioClock2SubObj {
-    vtbl: *const AudioClock2Vtbl,
+pub(super) struct AudioClock2SubObj {
+    pub(super) vtbl: *const AudioClock2Vtbl,
 }
 
 #[repr(C)]
-struct AudioClockObj {
-    vtbl: *const AudioClockVtbl,
-    clock2_vtbl: *const AudioClock2Vtbl,
-    refs: AtomicU32,
-    parent: *mut AudioClientObj,
+pub(super) struct AudioClockObj {
+    pub(super) header: ComHeader<AudioClockVtbl>,
+    pub(super) clock2_vtbl: *const AudioClock2Vtbl,
+    pub(super) parent: *mut AudioClientObj,
 }
 
-const _: () = assert!(core::mem::offset_of!(AudioClockObj, clock2_vtbl) == 8);
+impl ComObject for AudioClockObj {
+    fn refcount(&self) -> &AtomicU32 {
+        &self.header.refcount
+    }
+}
+
+impl Drop for AudioClockObj {
+    fn drop(&mut self) {
+        let _ = ac_release(self.parent);
+    }
+}
+
+const _: () = assert!(core::mem::offset_of!(AudioClockObj, clock2_vtbl) == 16);
 
 extern "win64" fn clock_qi(this: *mut AudioClockObj, iid: *const GuidLayout, out: *mut *mut u8) -> u32 {
     if this.is_null() || iid.is_null() || out.is_null() {
@@ -110,7 +122,7 @@ extern "win64" fn clock_qi(this: *mut AudioClockObj, iid: *const GuidLayout, out
     }
     if req == IID_IAUDIO_CLOCK2 {
         let _ = clock_add_ref(this);
-        // SAFETY: `clock2_vtbl` berada pada offset 8 dari `AudioClockObj`.
+        // SAFETY: `clock2_vtbl` berada pada offset 16 dari `AudioClockObj`.
         let sub = unsafe { core::ptr::addr_of_mut!((*this).clock2_vtbl).cast::<u8>() };
         // SAFETY: `out` writable 8 byte.
         unsafe { out.write(sub) };
@@ -122,29 +134,13 @@ extern "win64" fn clock_qi(this: *mut AudioClockObj, iid: *const GuidLayout, out
 }
 
 extern "win64" fn clock_add_ref(this: *mut AudioClockObj) -> u32 {
-    if this.is_null() {
-        return 0;
-    }
-    // SAFETY: `this` berasal dari `Box::into_raw`.
-    unsafe { (*this).refs.fetch_add(1, Ordering::AcqRel) + 1 }
+    // SAFETY: `this` berasal dari `Box::into_raw` (bukan interior pointer).
+    unsafe { com_add_ref(this) }
 }
 
 extern "win64" fn clock_release(this: *mut AudioClockObj) -> u32 {
-    if this.is_null() {
-        return 0;
-    }
-    // SAFETY: `this` berasal dari `Box::into_raw`.
-    let prev = unsafe { (*this).refs.fetch_sub(1, Ordering::AcqRel) };
-    if prev == 1 {
-        // SAFETY: Refcount mencapai 0; lepaskan referensi induk `AudioClientObj`.
-        let parent = unsafe { (*this).parent };
-        let _ = ac_release(parent);
-        // SAFETY: `this` dimiliki eksklusif.
-        unsafe { drop(Box::from_raw(this)) };
-        0
-    } else {
-        prev.saturating_sub(1)
-    }
+    // SAFETY: `this` berasal dari `Box::into_raw` (bukan interior pointer); `Drop` melepas `parent`.
+    unsafe { com_release(this) }
 }
 
 extern "win64" fn clock_get_frequency(_this: *mut AudioClockObj, freq_out: *mut u64) -> u32 {
@@ -191,7 +187,7 @@ extern "win64" fn clock_get_characteristics(_this: *mut AudioClockObj, out: *mut
 }
 
 unsafe fn clock2_to_clock(sub: *mut AudioClock2SubObj) -> *mut AudioClockObj {
-    // SAFETY: `sub` selalu menunjuk field `AudioClockObj.clock2_vtbl` pada offset 8 byte.
+    // SAFETY: `sub` selalu menunjuk field `AudioClockObj.clock2_vtbl` pada offset 16 byte.
     unsafe {
         sub.cast::<u8>()
             .byte_sub(core::mem::offset_of!(AudioClockObj, clock2_vtbl))
@@ -266,9 +262,8 @@ static AUDIO_CLOCK2_VTBL: AudioClock2Vtbl = AudioClock2Vtbl {
 pub(super) fn create_audio_clock(parent: *mut AudioClientObj) -> *mut u8 {
     let _ = ac_add_ref(parent);
     Box::into_raw(Box::new(AudioClockObj {
-        vtbl: &AUDIO_CLOCK_VTBL,
+        header: ComHeader::new(&AUDIO_CLOCK_VTBL),
         clock2_vtbl: &AUDIO_CLOCK2_VTBL,
-        refs: AtomicU32::new(1),
         parent,
     }))
     .cast::<u8>()
@@ -299,10 +294,15 @@ struct AudioSessionControlVtbl {
 }
 
 #[repr(C)]
-struct AudioSessionControlObj {
-    vtbl: *const AudioSessionControlVtbl,
-    refs: AtomicU32,
+pub(super) struct AudioSessionControlObj {
+    header: ComHeader<AudioSessionControlVtbl>,
     grouping: Mutex<GuidLayout>,
+}
+
+impl ComObject for AudioSessionControlObj {
+    fn refcount(&self) -> &AtomicU32 {
+        &self.header.refcount
+    }
 }
 
 fn alloc_co_wide_str(s: &str) -> *mut u16 {
@@ -315,45 +315,13 @@ fn alloc_co_wide_str(s: &str) -> *mut u16 {
     ptr
 }
 
-extern "win64" fn asc_qi(this: *mut AudioSessionControlObj, iid: *const GuidLayout, out: *mut *mut u8) -> u32 {
-    if this.is_null() || iid.is_null() || out.is_null() {
-        return E_POINTER;
-    }
-    // SAFETY: `iid` valid 16 byte.
-    let req = unsafe { *iid };
-    if req != IID_IUNKNOWN && req != IID_IAUDIO_SESSION_CONTROL && req != IID_IAUDIO_SESSION_CONTROL2 {
-        // SAFETY: `out` writable 8 byte.
-        unsafe { out.write(core::ptr::null_mut()) };
-        return E_NOINTERFACE;
-    }
-    let _ = asc_add_ref(this);
-    // SAFETY: `out` writable 8 byte.
-    unsafe { out.write(this.cast::<u8>()) };
-    S_OK
-}
-
-extern "win64" fn asc_add_ref(this: *mut AudioSessionControlObj) -> u32 {
-    if this.is_null() {
-        return 0;
-    }
-    // SAFETY: `this` berasal dari `Box::into_raw`.
-    unsafe { (*this).refs.fetch_add(1, Ordering::AcqRel) + 1 }
-}
-
-extern "win64" fn asc_release(this: *mut AudioSessionControlObj) -> u32 {
-    if this.is_null() {
-        return 0;
-    }
-    // SAFETY: `this` berasal dari `Box::into_raw`.
-    let prev = unsafe { (*this).refs.fetch_sub(1, Ordering::AcqRel) };
-    if prev == 1 {
-        // SAFETY: `this` dimiliki eksklusif.
-        unsafe { drop(Box::from_raw(this)) };
-        0
-    } else {
-        prev.saturating_sub(1)
-    }
-}
+define_com_iunknown!(
+    AudioSessionControlObj,
+    asc_qi,
+    asc_add_ref,
+    asc_release,
+    [IID_IAUDIO_SESSION_CONTROL, IID_IAUDIO_SESSION_CONTROL2]
+);
 
 extern "win64" fn asc_get_state(_this: *mut AudioSessionControlObj, state_out: *mut u32) -> u32 {
     if state_out.is_null() {
@@ -461,8 +429,7 @@ static AUDIO_SESSION_CONTROL_VTBL: AudioSessionControlVtbl = AudioSessionControl
 
 pub(super) fn create_audio_session_control() -> *mut u8 {
     Box::into_raw(Box::new(AudioSessionControlObj {
-        vtbl: &AUDIO_SESSION_CONTROL_VTBL,
-        refs: AtomicU32::new(1),
+        header: ComHeader::new(&AUDIO_SESSION_CONTROL_VTBL),
         grouping: Mutex::new(IID_IUNKNOWN),
     }))
     .cast::<u8>()
@@ -482,52 +449,25 @@ struct SimpleAudioVolumeVtbl {
 }
 
 #[repr(C)]
-struct SimpleAudioVolumeObj {
-    vtbl: *const SimpleAudioVolumeVtbl,
-    refs: AtomicU32,
+pub(super) struct SimpleAudioVolumeObj {
+    header: ComHeader<SimpleAudioVolumeVtbl>,
     volume_bits: AtomicU32,
     muted: AtomicBool,
 }
 
-extern "win64" fn sav_qi(this: *mut SimpleAudioVolumeObj, iid: *const GuidLayout, out: *mut *mut u8) -> u32 {
-    if this.is_null() || iid.is_null() || out.is_null() {
-        return E_POINTER;
+impl ComObject for SimpleAudioVolumeObj {
+    fn refcount(&self) -> &AtomicU32 {
+        &self.header.refcount
     }
-    // SAFETY: `iid` valid 16 byte.
-    let req = unsafe { *iid };
-    if req != IID_IUNKNOWN && req != IID_ISIMPLE_AUDIO_VOLUME {
-        // SAFETY: `out` writable 8 byte.
-        unsafe { out.write(core::ptr::null_mut()) };
-        return E_NOINTERFACE;
-    }
-    let _ = sav_add_ref(this);
-    // SAFETY: `out` writable 8 byte.
-    unsafe { out.write(this.cast::<u8>()) };
-    S_OK
 }
 
-extern "win64" fn sav_add_ref(this: *mut SimpleAudioVolumeObj) -> u32 {
-    if this.is_null() {
-        return 0;
-    }
-    // SAFETY: `this` berasal dari `Box::into_raw`.
-    unsafe { (*this).refs.fetch_add(1, Ordering::AcqRel) + 1 }
-}
-
-extern "win64" fn sav_release(this: *mut SimpleAudioVolumeObj) -> u32 {
-    if this.is_null() {
-        return 0;
-    }
-    // SAFETY: `this` berasal dari `Box::into_raw`.
-    let prev = unsafe { (*this).refs.fetch_sub(1, Ordering::AcqRel) };
-    if prev == 1 {
-        // SAFETY: `this` dimiliki eksklusif.
-        unsafe { drop(Box::from_raw(this)) };
-        0
-    } else {
-        prev.saturating_sub(1)
-    }
-}
+define_com_iunknown!(
+    SimpleAudioVolumeObj,
+    sav_qi,
+    sav_add_ref,
+    sav_release,
+    [IID_ISIMPLE_AUDIO_VOLUME]
+);
 
 extern "win64" fn sav_set_master(this: *mut SimpleAudioVolumeObj, level: f32, _ctx: *const GuidLayout) -> u32 {
     if this.is_null() {
@@ -584,8 +524,7 @@ static SIMPLE_AUDIO_VOLUME_VTBL: SimpleAudioVolumeVtbl = SimpleAudioVolumeVtbl {
 
 pub(super) fn create_simple_audio_volume() -> *mut u8 {
     Box::into_raw(Box::new(SimpleAudioVolumeObj {
-        vtbl: &SIMPLE_AUDIO_VOLUME_VTBL,
-        refs: AtomicU32::new(1),
+        header: ComHeader::new(&SIMPLE_AUDIO_VOLUME_VTBL),
         volume_bits: AtomicU32::new(1.0f32.to_bits()),
         muted: AtomicBool::new(false),
     }))
@@ -607,51 +546,24 @@ struct AudioStreamVolumeVtbl {
 }
 
 #[repr(C)]
-struct AudioStreamVolumeObj {
-    vtbl: *const AudioStreamVolumeVtbl,
-    refs: AtomicU32,
+pub(super) struct AudioStreamVolumeObj {
+    header: ComHeader<AudioStreamVolumeVtbl>,
     vols: Mutex<[f32; 2]>,
 }
 
-extern "win64" fn asv_qi(this: *mut AudioStreamVolumeObj, iid: *const GuidLayout, out: *mut *mut u8) -> u32 {
-    if this.is_null() || iid.is_null() || out.is_null() {
-        return E_POINTER;
+impl ComObject for AudioStreamVolumeObj {
+    fn refcount(&self) -> &AtomicU32 {
+        &self.header.refcount
     }
-    // SAFETY: `iid` valid 16 byte.
-    let req = unsafe { *iid };
-    if req != IID_IUNKNOWN && req != IID_IAUDIO_STREAM_VOLUME && req != IID_ICHANNEL_AUDIO_VOLUME {
-        // SAFETY: `out` writable 8 byte.
-        unsafe { out.write(core::ptr::null_mut()) };
-        return E_NOINTERFACE;
-    }
-    let _ = asv_add_ref(this);
-    // SAFETY: `out` writable 8 byte.
-    unsafe { out.write(this.cast::<u8>()) };
-    S_OK
 }
 
-extern "win64" fn asv_add_ref(this: *mut AudioStreamVolumeObj) -> u32 {
-    if this.is_null() {
-        return 0;
-    }
-    // SAFETY: `this` berasal dari `Box::into_raw`.
-    unsafe { (*this).refs.fetch_add(1, Ordering::AcqRel) + 1 }
-}
-
-extern "win64" fn asv_release(this: *mut AudioStreamVolumeObj) -> u32 {
-    if this.is_null() {
-        return 0;
-    }
-    // SAFETY: `this` berasal dari `Box::into_raw`.
-    let prev = unsafe { (*this).refs.fetch_sub(1, Ordering::AcqRel) };
-    if prev == 1 {
-        // SAFETY: `this` dimiliki eksklusif.
-        unsafe { drop(Box::from_raw(this)) };
-        0
-    } else {
-        prev.saturating_sub(1)
-    }
-}
+define_com_iunknown!(
+    AudioStreamVolumeObj,
+    asv_qi,
+    asv_add_ref,
+    asv_release,
+    [IID_IAUDIO_STREAM_VOLUME, IID_ICHANNEL_AUDIO_VOLUME]
+);
 
 extern "win64" fn asv_get_count(_this: *mut AudioStreamVolumeObj, out: *mut u32) -> u32 {
     if out.is_null() {
@@ -741,8 +653,7 @@ static AUDIO_STREAM_VOLUME_VTBL: AudioStreamVolumeVtbl = AudioStreamVolumeVtbl {
 
 pub(super) fn create_audio_stream_volume() -> *mut u8 {
     Box::into_raw(Box::new(AudioStreamVolumeObj {
-        vtbl: &AUDIO_STREAM_VOLUME_VTBL,
-        refs: AtomicU32::new(1),
+        header: ComHeader::new(&AUDIO_STREAM_VOLUME_VTBL),
         vols: Mutex::new([1.0, 1.0]),
     }))
     .cast::<u8>()
@@ -766,50 +677,23 @@ struct AudioSessionManagerVtbl {
 }
 
 #[repr(C)]
-struct AudioSessionManagerObj {
-    vtbl: *const AudioSessionManagerVtbl,
-    refs: AtomicU32,
+pub(super) struct AudioSessionManagerObj {
+    header: ComHeader<AudioSessionManagerVtbl>,
 }
 
-extern "win64" fn asm_qi(this: *mut AudioSessionManagerObj, iid: *const GuidLayout, out: *mut *mut u8) -> u32 {
-    if this.is_null() || iid.is_null() || out.is_null() {
-        return E_POINTER;
+impl ComObject for AudioSessionManagerObj {
+    fn refcount(&self) -> &AtomicU32 {
+        &self.header.refcount
     }
-    // SAFETY: `iid` valid 16 byte.
-    let req = unsafe { *iid };
-    if req != IID_IUNKNOWN && req != IID_IAUDIO_SESSION_MANAGER && req != IID_IAUDIO_SESSION_MANAGER2 {
-        // SAFETY: `out` writable 8 byte.
-        unsafe { out.write(core::ptr::null_mut()) };
-        return E_NOINTERFACE;
-    }
-    let _ = asm_add_ref(this);
-    // SAFETY: `out` writable 8 byte.
-    unsafe { out.write(this.cast::<u8>()) };
-    S_OK
 }
 
-extern "win64" fn asm_add_ref(this: *mut AudioSessionManagerObj) -> u32 {
-    if this.is_null() {
-        return 0;
-    }
-    // SAFETY: `this` berasal dari `Box::into_raw`.
-    unsafe { (*this).refs.fetch_add(1, Ordering::AcqRel) + 1 }
-}
-
-extern "win64" fn asm_release(this: *mut AudioSessionManagerObj) -> u32 {
-    if this.is_null() {
-        return 0;
-    }
-    // SAFETY: `this` berasal dari `Box::into_raw`.
-    let prev = unsafe { (*this).refs.fetch_sub(1, Ordering::AcqRel) };
-    if prev == 1 {
-        // SAFETY: `this` dimiliki eksklusif.
-        unsafe { drop(Box::from_raw(this)) };
-        0
-    } else {
-        prev.saturating_sub(1)
-    }
-}
+define_com_iunknown!(
+    AudioSessionManagerObj,
+    asm_qi,
+    asm_add_ref,
+    asm_release,
+    [IID_IAUDIO_SESSION_MANAGER, IID_IAUDIO_SESSION_MANAGER2]
+);
 
 extern "win64" fn asm_get_ctrl(
     _this: *mut AudioSessionManagerObj,
@@ -870,8 +754,7 @@ static AUDIO_SESSION_MANAGER_VTBL: AudioSessionManagerVtbl = AudioSessionManager
 
 pub(super) fn create_audio_session_manager() -> *mut u8 {
     Box::into_raw(Box::new(AudioSessionManagerObj {
-        vtbl: &AUDIO_SESSION_MANAGER_VTBL,
-        refs: AtomicU32::new(1),
+        header: ComHeader::new(&AUDIO_SESSION_MANAGER_VTBL),
     }))
     .cast::<u8>()
 }

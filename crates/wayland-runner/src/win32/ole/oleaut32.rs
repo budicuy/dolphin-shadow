@@ -2,7 +2,7 @@
 //! Implementasi `ole32.dll` (`Co*`, `PropVariant*`, `RoInitialize`) dan `oleaut32.dll` (BSTR, Variant, SafeArray, 22 ordinal).
 
 use super::*;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::Ordering;
 
 use portable_executable::{SymbolLookup, VirtualAddress};
 
@@ -199,8 +199,7 @@ pub(super) extern "win64" fn ole_co_create_instance(
             }
         }
         let obj = Box::into_raw(Box::new(MmDeviceEnumeratorObj {
-            vtbl: &MM_DEVICE_ENUM_VTBL,
-            refs: AtomicU32::new(1),
+            header: super::com_base::ComHeader::new(&MM_DEVICE_ENUM_VTBL),
         }));
         // SAFETY: `out` writable 8 byte.
         unsafe { out.write(obj.cast::<u8>()) };

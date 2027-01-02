@@ -2,6 +2,7 @@
 //! Subsistem COM/OLE/WASAPI: `ole32.dll`, `oleaut32.dll`, dan `mmdevapi`.
 
 mod audio_render;
+pub(crate) mod com_base;
 mod hglobal_stream;
 mod oleaut32;
 #[cfg(test)]

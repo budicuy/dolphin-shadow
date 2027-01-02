@@ -2,7 +2,8 @@
 //! Siklus hidup stream `IAudioClient` dan `IAudioRenderClient` berbasis PipeWire.
 
 use super::*;
-use core::sync::atomic::{AtomicU32, Ordering};
+use crate::win32::ole::com_base::{ComHeader, define_com_iunknown};
+use core::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use linux_host::{
@@ -236,8 +237,7 @@ pub(super) extern "win64" fn ac_get_service(this: *mut AudioClientObj, iid: *con
     if req == IID_IAUDIO_RENDER_CLIENT {
         let _ = ac_add_ref(this);
         let rc = Box::into_raw(Box::new(AudioRenderClientObj {
-            vtbl: &AUDIO_RENDER_CLIENT_VTBL,
-            refs: AtomicU32::new(1),
+            header: ComHeader::new(&AUDIO_RENDER_CLIENT_VTBL),
             parent: this,
         }));
         // SAFETY: `out` writable 8 byte.
@@ -294,46 +294,13 @@ pub(super) static AUDIO_CLIENT_VTBL: AudioClientVtbl = AudioClientVtbl {
 };
 
 // AudioRenderClient impl
-pub(super) extern "win64" fn arc_qi(this: *mut AudioRenderClientObj, iid: *const GuidLayout, out: *mut *mut u8) -> u32 {
-    if out.is_null() || iid.is_null() {
-        return E_POINTER;
-    }
-    // SAFETY: `iid` valid 16 byte.
-    let req = unsafe { *iid };
-    if req != IID_IUNKNOWN && req != IID_IAUDIO_RENDER_CLIENT {
-        // SAFETY: `out` writable 8 byte.
-        unsafe { out.write(core::ptr::null_mut()) };
-        return E_NOINTERFACE;
-    }
-    let _ = arc_add_ref(this);
-    // SAFETY: `out` writable 8 byte.
-    unsafe { out.write(this.cast::<u8>()) };
-    S_OK
-}
-pub(super) extern "win64" fn arc_add_ref(this: *mut AudioRenderClientObj) -> u32 {
-    if this.is_null() {
-        return 0;
-    }
-    // SAFETY: `this` valid dari `Box::into_raw`.
-    unsafe { (*this).refs.fetch_add(1, Ordering::AcqRel) + 1 }
-}
-pub(super) extern "win64" fn arc_release(this: *mut AudioRenderClientObj) -> u32 {
-    if this.is_null() {
-        return 0;
-    }
-    // SAFETY: `this` valid dari `Box::into_raw`.
-    let prev = unsafe { (*this).refs.fetch_sub(1, Ordering::AcqRel) };
-    if prev == 1 {
-        // SAFETY: Refcount mencapai 0; lepaskan referensi induk `IAudioClient`.
-        let parent = unsafe { (*this).parent };
-        let _ = ac_release(parent);
-        // SAFETY: `this` dimiliki eksklusif.
-        unsafe { drop(Box::from_raw(this)) };
-        0
-    } else {
-        prev.saturating_sub(1)
-    }
-}
+define_com_iunknown!(
+    AudioRenderClientObj,
+    arc_qi,
+    arc_add_ref,
+    arc_release,
+    [IID_IAUDIO_RENDER_CLIENT]
+);
 pub(super) extern "win64" fn arc_get_buffer(this: *mut AudioRenderClientObj, num_frames: u32, out: *mut *mut u8) -> u32 {
     if this.is_null() || out.is_null() {
         return E_POINTER;

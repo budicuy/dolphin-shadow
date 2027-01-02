@@ -88,6 +88,19 @@ use windows_runtime::input::hid_gamepad::{
         assert_eq!(dev_unacquire(mouse), DI_OK);
         assert_eq!(dev_release(mouse), 0);
 
+        // Review Focus #2: release langsung tanpa Unacquire tetap melepaskan exclusive count via Drop.
+        let mut mouse2_ptr: *mut c_void = core::ptr::null_mut();
+        assert_eq!(
+            di8_create_device(di, GUID_SYSMOUSE.as_ptr(), &mut mouse2_ptr, 0),
+            DI_OK
+        );
+        let mouse2 = mouse2_ptr.cast::<DirectInputDevice8Obj>();
+        assert_eq!(dev_set_cooperative_level(mouse2, 0, DISCL_EXCLUSIVE), DI_OK);
+        assert_eq!(dev_acquire(mouse2), DI_OK);
+        assert_eq!(MOUSE_EXCLUSIVE_COUNT.load(Ordering::Acquire), 1);
+        assert_eq!(dev_release(mouse2), 0);
+        assert_eq!(MOUSE_EXCLUSIVE_COUNT.load(Ordering::Acquire), 0);
+
         let mut kbd_ptr: *mut c_void = core::ptr::null_mut();
         assert_eq!(
             di8_create_device(di, GUID_SYSKEYBOARD.as_ptr(), &mut kbd_ptr, 0),

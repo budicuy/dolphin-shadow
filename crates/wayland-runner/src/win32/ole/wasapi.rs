@@ -2,6 +2,7 @@
 //! `IMMDeviceEnumerator`, `IMMDevice`, dan `IAudioClient` WASAPI.
 
 use super::*;
+use crate::win32::ole::com_base::{ComHeader, ComObject, com_add_ref, com_release, define_com_iunknown};
 use core::alloc::Layout;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::collections::BTreeMap;
@@ -254,8 +255,13 @@ pub(super) struct MmDeviceEnumeratorVtbl {
 
 #[repr(C)]
 pub(super) struct MmDeviceEnumeratorObj {
-    pub(super) vtbl: *const MmDeviceEnumeratorVtbl,
-    pub(super) refs: AtomicU32,
+    pub(super) header: ComHeader<MmDeviceEnumeratorVtbl>,
+}
+
+impl ComObject for MmDeviceEnumeratorObj {
+    fn refcount(&self) -> &AtomicU32 {
+        &self.header.refcount
+    }
 }
 
 #[repr(C)]
@@ -271,12 +277,17 @@ pub(super) struct MmDeviceVtbl {
 
 #[repr(C)]
 pub(super) struct MmDeviceObj {
-    pub(super) vtbl: *const MmDeviceVtbl,
+    pub(super) header: ComHeader<MmDeviceVtbl>,
     pub(super) endpoint_vtbl: *const MmEndpointVtbl,
-    pub(super) refs: AtomicU32,
 }
 
-const _: () = assert!(core::mem::offset_of!(MmDeviceObj, endpoint_vtbl) == 8);
+impl ComObject for MmDeviceObj {
+    fn refcount(&self) -> &AtomicU32 {
+        &self.header.refcount
+    }
+}
+
+const _: () = assert!(core::mem::offset_of!(MmDeviceObj, endpoint_vtbl) == 16);
 
 #[repr(C)]
 pub(super) struct MmDeviceCollectionVtbl {
@@ -289,9 +300,14 @@ pub(super) struct MmDeviceCollectionVtbl {
 
 #[repr(C)]
 pub(super) struct MmDeviceCollectionObj {
-    pub(super) vtbl: *const MmDeviceCollectionVtbl,
-    pub(super) refs: AtomicU32,
+    pub(super) header: ComHeader<MmDeviceCollectionVtbl>,
     pub(super) count: u32,
+}
+
+impl ComObject for MmDeviceCollectionObj {
+    fn refcount(&self) -> &AtomicU32 {
+        &self.header.refcount
+    }
 }
 
 #[repr(C)]
@@ -308,8 +324,13 @@ pub(super) struct PropertyStoreVtbl {
 
 #[repr(C)]
 pub(super) struct PropertyStoreObj {
-    pub(super) vtbl: *const PropertyStoreVtbl,
-    pub(super) refs: AtomicU32,
+    pub(super) header: ComHeader<PropertyStoreVtbl>,
+}
+
+impl ComObject for PropertyStoreObj {
+    fn refcount(&self) -> &AtomicU32 {
+        &self.header.refcount
+    }
 }
 
 #[repr(C)]
@@ -354,8 +375,7 @@ pub(super) struct AudioClientVtbl {
 
 #[repr(C)]
 pub(super) struct AudioClientObj {
-    pub(super) vtbl: *const AudioClientVtbl,
-    pub(super) refs: AtomicU32,
+    pub(super) header: ComHeader<AudioClientVtbl>,
     pub(super) sink: PipeWireSink,
     pub(super) staging: Mutex<Vec<f32>>,
     pub(super) in_flight: AtomicBool,
@@ -364,6 +384,12 @@ pub(super) struct AudioClientObj {
     pub(super) pacer_running: Arc<AtomicBool>,
     pub(super) pacer_stop: Arc<AtomicBool>,
     pub(super) pacer_thread: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl ComObject for AudioClientObj {
+    fn refcount(&self) -> &AtomicU32 {
+        &self.header.refcount
+    }
 }
 
 impl Drop for AudioClientObj {
@@ -391,49 +417,30 @@ pub(super) struct AudioRenderClientVtbl {
 
 #[repr(C)]
 pub(super) struct AudioRenderClientObj {
-    pub(super) vtbl: *const AudioRenderClientVtbl,
-    pub(super) refs: AtomicU32,
+    pub(super) header: ComHeader<AudioRenderClientVtbl>,
     pub(super) parent: *mut AudioClientObj,
 }
 
+impl ComObject for AudioRenderClientObj {
+    fn refcount(&self) -> &AtomicU32 {
+        &self.header.refcount
+    }
+}
+
+impl Drop for AudioRenderClientObj {
+    fn drop(&mut self) {
+        let _ = ac_release(self.parent);
+    }
+}
+
 // Enumerator impl
-pub(super) extern "win64" fn enum_qi(this: *mut MmDeviceEnumeratorObj, iid: *const GuidLayout, out: *mut *mut u8) -> u32 {
-    if out.is_null() || iid.is_null() {
-        return E_POINTER;
-    }
-    // SAFETY: `iid` valid 16 byte.
-    let req = unsafe { *iid };
-    if req != IID_IUNKNOWN && req != IID_IMMDEVICE_ENUMERATOR {
-        // SAFETY: `out` writable 8 byte.
-        unsafe { out.write(core::ptr::null_mut()) };
-        return E_NOINTERFACE;
-    }
-    let _ = enum_add_ref(this);
-    // SAFETY: `out` valid writable 8 byte.
-    unsafe { out.write(this.cast::<u8>()) };
-    S_OK
-}
-pub(super) extern "win64" fn enum_add_ref(this: *mut MmDeviceEnumeratorObj) -> u32 {
-    if this.is_null() {
-        return 0;
-    }
-    // SAFETY: `this` berasal dari `Box::into_raw`.
-    unsafe { (*this).refs.fetch_add(1, Ordering::AcqRel) + 1 }
-}
-pub(super) extern "win64" fn enum_release(this: *mut MmDeviceEnumeratorObj) -> u32 {
-    if this.is_null() {
-        return 0;
-    }
-    // SAFETY: `this` berasal dari `Box::into_raw`.
-    let prev = unsafe { (*this).refs.fetch_sub(1, Ordering::AcqRel) };
-    if prev == 1 {
-        // SAFETY: Refcount mencapai 0 sehingga objek dimiliki eksklusif.
-        unsafe { drop(Box::from_raw(this)) };
-        0
-    } else {
-        prev.saturating_sub(1)
-    }
-}
+define_com_iunknown!(
+    MmDeviceEnumeratorObj,
+    enum_qi,
+    enum_add_ref,
+    enum_release,
+    [IID_IMMDEVICE_ENUMERATOR]
+);
 pub(super) extern "win64" fn enum_endpoints(_this: *mut MmDeviceEnumeratorObj, flow: u32, _mask: u32, out: *mut *mut u8) -> u32 {
     if out.is_null() {
         return E_POINTER;
@@ -441,8 +448,7 @@ pub(super) extern "win64" fn enum_endpoints(_this: *mut MmDeviceEnumeratorObj, f
     // eRender (0) atau eAll (2) mengekspos 1 endpoint PipeWire; eCapture (1) kosong.
     let count = if flow == 1 { 0 } else { 1 };
     let coll = Box::into_raw(Box::new(MmDeviceCollectionObj {
-        vtbl: &MM_DEVICE_COLLECTION_VTBL,
-        refs: AtomicU32::new(1),
+        header: ComHeader::new(&MM_DEVICE_COLLECTION_VTBL),
         count,
     }));
     // SAFETY: `out` writable 8 byte.
@@ -454,9 +460,8 @@ pub(super) extern "win64" fn enum_default_endpoint(_this: *mut MmDeviceEnumerato
         return E_POINTER;
     }
     let dev = Box::into_raw(Box::new(MmDeviceObj {
-        vtbl: &MM_DEVICE_VTBL,
+        header: ComHeader::new(&MM_DEVICE_VTBL),
         endpoint_vtbl: &MM_ENDPOINT_VTBL,
-        refs: AtomicU32::new(1),
     }));
     // SAFETY: `out` writable 8 byte.
     unsafe { out.write(dev) };
@@ -484,43 +489,13 @@ pub(super) static MM_DEVICE_ENUM_VTBL: MmDeviceEnumeratorVtbl = MmDeviceEnumerat
 };
 
 // DeviceCollection impl
-pub(super) extern "win64" fn coll_qi(this: *mut MmDeviceCollectionObj, iid: *const GuidLayout, out: *mut *mut u8) -> u32 {
-    if out.is_null() || iid.is_null() {
-        return E_POINTER;
-    }
-    // SAFETY: `iid` valid 16 byte.
-    let req = unsafe { *iid };
-    if req != IID_IUNKNOWN && req != IID_IMMDEVICE_COLLECTION {
-        // SAFETY: `out` writable 8 byte.
-        unsafe { out.write(core::ptr::null_mut()) };
-        return E_NOINTERFACE;
-    }
-    let _ = coll_add_ref(this);
-    // SAFETY: `out` writable 8 byte.
-    unsafe { out.write(this.cast::<u8>()) };
-    S_OK
-}
-pub(super) extern "win64" fn coll_add_ref(this: *mut MmDeviceCollectionObj) -> u32 {
-    if this.is_null() {
-        return 0;
-    }
-    // SAFETY: `this` berasal dari `Box::into_raw`.
-    unsafe { (*this).refs.fetch_add(1, Ordering::AcqRel) + 1 }
-}
-pub(super) extern "win64" fn coll_release(this: *mut MmDeviceCollectionObj) -> u32 {
-    if this.is_null() {
-        return 0;
-    }
-    // SAFETY: `this` berasal dari `Box::into_raw`.
-    let prev = unsafe { (*this).refs.fetch_sub(1, Ordering::AcqRel) };
-    if prev == 1 {
-        // SAFETY: Refcount mencapai 0.
-        unsafe { drop(Box::from_raw(this)) };
-        0
-    } else {
-        prev.saturating_sub(1)
-    }
-}
+define_com_iunknown!(
+    MmDeviceCollectionObj,
+    coll_qi,
+    coll_add_ref,
+    coll_release,
+    [IID_IMMDEVICE_COLLECTION]
+);
 pub(super) extern "win64" fn coll_get_count(this: *mut MmDeviceCollectionObj, out: *mut u32) -> u32 {
     if this.is_null() || out.is_null() {
         return E_POINTER;
@@ -541,9 +516,8 @@ pub(super) extern "win64" fn coll_item(this: *mut MmDeviceCollectionObj, idx: u3
         return E_INVALIDARG;
     }
     let dev = Box::into_raw(Box::new(MmDeviceObj {
-        vtbl: &MM_DEVICE_VTBL,
+        header: ComHeader::new(&MM_DEVICE_VTBL),
         endpoint_vtbl: &MM_ENDPOINT_VTBL,
-        refs: AtomicU32::new(1),
     }));
     // SAFETY: `out` writable 8 byte.
     unsafe { out.write(dev) };
@@ -574,43 +548,13 @@ pub(super) fn default_wave_format() -> WaveFormatExtensibleLayout {
     }
 }
 
-pub(super) extern "win64" fn ps_qi(this: *mut PropertyStoreObj, iid: *const GuidLayout, out: *mut *mut u8) -> u32 {
-    if out.is_null() || iid.is_null() {
-        return E_POINTER;
-    }
-    // SAFETY: `iid` valid 16 byte.
-    let req = unsafe { *iid };
-    if req != IID_IUNKNOWN && req != IID_IPROPERTY_STORE {
-        // SAFETY: `out` writable 8 byte.
-        unsafe { out.write(core::ptr::null_mut()) };
-        return E_NOINTERFACE;
-    }
-    let _ = ps_add_ref(this);
-    // SAFETY: `out` writable 8 byte.
-    unsafe { out.write(this.cast::<u8>()) };
-    S_OK
-}
-pub(super) extern "win64" fn ps_add_ref(this: *mut PropertyStoreObj) -> u32 {
-    if this.is_null() {
-        return 0;
-    }
-    // SAFETY: `this` valid dari `Box::into_raw`.
-    unsafe { (*this).refs.fetch_add(1, Ordering::AcqRel) + 1 }
-}
-pub(super) extern "win64" fn ps_release(this: *mut PropertyStoreObj) -> u32 {
-    if this.is_null() {
-        return 0;
-    }
-    // SAFETY: `this` valid dari `Box::into_raw`.
-    let prev = unsafe { (*this).refs.fetch_sub(1, Ordering::AcqRel) };
-    if prev == 1 {
-        // SAFETY: Refcount mencapai 0.
-        unsafe { drop(Box::from_raw(this)) };
-        0
-    } else {
-        prev.saturating_sub(1)
-    }
-}
+define_com_iunknown!(
+    PropertyStoreObj,
+    ps_qi,
+    ps_add_ref,
+    ps_release,
+    [IID_IPROPERTY_STORE]
+);
 pub(super) extern "win64" fn ps_get_count(_this: *mut PropertyStoreObj, out: *mut u32) -> u32 {
     if out.is_null() {
         return E_POINTER;
@@ -701,7 +645,7 @@ pub(super) static PROPERTY_STORE_VTBL: PropertyStoreVtbl = PropertyStoreVtbl {
 
 // Endpoint impl (sub-interface tersemat di `MmDeviceObj` untuk identitas COM sejati)
 unsafe fn ep_to_dev(this: *mut MmEndpointObj) -> *mut MmDeviceObj {
-    // SAFETY: `this` selalu menunjuk field `MmDeviceObj.endpoint_vtbl` pada offset 8 byte.
+    // SAFETY: `this` selalu menunjuk field `MmDeviceObj.endpoint_vtbl` pada offset 16 byte.
     unsafe {
         this.cast::<u8>()
             .byte_sub(core::mem::offset_of!(MmDeviceObj, endpoint_vtbl))
@@ -775,25 +719,12 @@ pub(super) extern "win64" fn dev_qi(this: *mut MmDeviceObj, iid: *const GuidLayo
     S_OK
 }
 pub(super) extern "win64" fn dev_add_ref(this: *mut MmDeviceObj) -> u32 {
-    if this.is_null() {
-        return 0;
-    }
-    // SAFETY: `this` berasal dari `Box::into_raw`.
-    unsafe { (*this).refs.fetch_add(1, Ordering::AcqRel) + 1 }
+    // SAFETY: `this` berasal dari `Box::into_raw` (bukan interior pointer).
+    unsafe { com_add_ref(this) }
 }
 pub(super) extern "win64" fn dev_release(this: *mut MmDeviceObj) -> u32 {
-    if this.is_null() {
-        return 0;
-    }
-    // SAFETY: `this` berasal dari `Box::into_raw`.
-    let prev = unsafe { (*this).refs.fetch_sub(1, Ordering::AcqRel) };
-    if prev == 1 {
-        // SAFETY: Refcount mencapai 0.
-        unsafe { drop(Box::from_raw(this)) };
-        0
-    } else {
-        prev.saturating_sub(1)
-    }
+    // SAFETY: `this` berasal dari `Box::into_raw` (bukan interior pointer).
+    unsafe { com_release(this) }
 }
 pub(super) extern "win64" fn dev_activate(_this: *mut MmDeviceObj, iid: *const GuidLayout, _clsctx: u32, _params: *const u8, out: *mut *mut u8) -> u32 {
     if out.is_null() || iid.is_null() {
@@ -815,8 +746,7 @@ pub(super) extern "win64" fn dev_activate(_this: *mut MmDeviceObj, iid: *const G
         .saturating_mul(usize::try_from(CHANNELS).unwrap_or(2));
     debug_log!("[AUDIO] WASAPI backend={:?}", sink.mode());
     let client = Box::into_raw(Box::new(AudioClientObj {
-        vtbl: &AUDIO_CLIENT_VTBL,
-        refs: AtomicU32::new(1),
+        header: ComHeader::new(&AUDIO_CLIENT_VTBL),
         sink,
         staging: Mutex::new(vec![0.0; cap_samples]),
         in_flight: AtomicBool::new(false),
@@ -835,8 +765,7 @@ pub(super) extern "win64" fn dev_open_props(_this: *mut MmDeviceObj, _access: u3
         return E_POINTER;
     }
     let ps = Box::into_raw(Box::new(PropertyStoreObj {
-        vtbl: &PROPERTY_STORE_VTBL,
-        refs: AtomicU32::new(1),
+        header: ComHeader::new(&PROPERTY_STORE_VTBL),
     }));
     // SAFETY: `out` writable 8 byte.
     unsafe { out.write(ps.cast::<u8>()) };
@@ -876,47 +805,13 @@ pub(super) static MM_DEVICE_VTBL: MmDeviceVtbl = MmDeviceVtbl {
 };
 
 // AudioClient impl
-pub(super) extern "win64" fn ac_qi(this: *mut AudioClientObj, iid: *const GuidLayout, out: *mut *mut u8) -> u32 {
-    if out.is_null() || iid.is_null() {
-        return E_POINTER;
-    }
-    // SAFETY: `iid` valid 16 byte.
-    let req = unsafe { *iid };
-    if req != IID_IUNKNOWN
-        && req != IID_IAUDIO_CLIENT
-        && req != IID_IAUDIO_CLIENT2
-        && req != IID_IAUDIO_CLIENT3
-    {
-        // SAFETY: `out` writable 8 byte.
-        unsafe { out.write(core::ptr::null_mut()) };
-        return E_NOINTERFACE;
-    }
-    let _ = ac_add_ref(this);
-    // SAFETY: `out` writable 8 byte.
-    unsafe { out.write(this.cast::<u8>()) };
-    S_OK
-}
-pub(super) extern "win64" fn ac_add_ref(this: *mut AudioClientObj) -> u32 {
-    if this.is_null() {
-        return 0;
-    }
-    // SAFETY: `this` valid dari `Box::into_raw`.
-    unsafe { (*this).refs.fetch_add(1, Ordering::AcqRel) + 1 }
-}
-pub(super) extern "win64" fn ac_release(this: *mut AudioClientObj) -> u32 {
-    if this.is_null() {
-        return 0;
-    }
-    // SAFETY: `this` valid dari `Box::into_raw`.
-    let prev = unsafe { (*this).refs.fetch_sub(1, Ordering::AcqRel) };
-    if prev == 1 {
-        // SAFETY: Refcount mencapai 0.
-        unsafe { drop(Box::from_raw(this)) };
-        0
-    } else {
-        prev.saturating_sub(1)
-    }
-}
+define_com_iunknown!(
+    AudioClientObj,
+    ac_qi,
+    ac_add_ref,
+    ac_release,
+    [IID_IAUDIO_CLIENT, IID_IAUDIO_CLIENT2, IID_IAUDIO_CLIENT3]
+);
 pub(super) extern "win64" fn ac_get_buffer_size(this: *mut AudioClientObj, out: *mut u32) -> u32 {
     if this.is_null() || out.is_null() {
         return E_POINTER;

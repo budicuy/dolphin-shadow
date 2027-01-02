@@ -2,16 +2,17 @@
 //! Implementasi COM `IStream` berbasis `HGLOBAL` (`CreateStreamOnHGlobal`, `GetHGlobalFromStream`).
 
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::AtomicU32;
 use std::sync::Mutex;
 
 use windows_runtime::Handle;
+use windows_runtime::core::com_types::GuidLayout;
+
+use super::com_base::{ComHeader, ComObject, com_add_ref, com_query_interface, com_release};
 
 const S_OK: i32 = i32::from_ne_bytes(windows_runtime::core::com_types::S_OK.to_ne_bytes());
 const E_INVALIDARG: i32 =
     i32::from_ne_bytes(windows_runtime::core::com_types::E_INVALIDARG.to_ne_bytes());
-const E_NOINTERFACE: i32 =
-    i32::from_ne_bytes(windows_runtime::core::com_types::E_NOINTERFACE.to_ne_bytes());
 const E_OUTOFMEMORY: i32 =
     i32::from_ne_bytes(windows_runtime::core::com_types::E_OUTOFMEMORY.to_ne_bytes());
 const E_NOTIMPL: i32 =
@@ -23,32 +24,29 @@ const STREAM_SEEK_SET: u32 = 0;
 const STREAM_SEEK_CUR: u32 = 1;
 const STREAM_SEEK_END: u32 = 2;
 
-const IID_IUNKNOWN: [u8; 16] = [
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46,
-];
-const IID_ISEQUENTIAL_STREAM: [u8; 16] = [
+const IID_ISEQUENTIAL_STREAM: GuidLayout = GuidLayout::from_bytes([
     0x30, 0x3A, 0x73, 0x0C, 0x1C, 0x2A, 0xCE, 0x11, 0xAD, 0xE5, 0x00, 0xAA, 0x00, 0x44, 0x77, 0x3D,
-];
-const IID_ISTREAM: [u8; 16] = [
+]);
+const IID_ISTREAM: GuidLayout = GuidLayout::from_bytes([
     0x0C, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46,
-];
+]);
 
 #[repr(C)]
-struct IStreamVtbl {
-    query_interface: extern "win64" fn(*mut c_void, *const u8, *mut *mut c_void) -> i32,
-    add_ref: extern "win64" fn(*mut c_void) -> u32,
-    release: extern "win64" fn(*mut c_void) -> u32,
-    read: extern "win64" fn(*mut c_void, *mut u8, u32, *mut u32) -> i32,
-    write: extern "win64" fn(*mut c_void, *const u8, u32, *mut u32) -> i32,
-    seek: extern "win64" fn(*mut c_void, i64, u32, *mut u64) -> i32,
-    set_size: extern "win64" fn(*mut c_void, u64) -> i32,
-    copy_to: extern "win64" fn(*mut c_void, *mut c_void, u64, *mut u64, *mut u64) -> i32,
-    commit: extern "win64" fn(*mut c_void, u32) -> i32,
-    revert: extern "win64" fn(*mut c_void) -> i32,
-    lock_region: extern "win64" fn(*mut c_void, u64, u64, u32) -> i32,
-    unlock_region: extern "win64" fn(*mut c_void, u64, u64, u32) -> i32,
-    stat: extern "win64" fn(*mut c_void, *mut u8, u32) -> i32,
-    clone: extern "win64" fn(*mut c_void, *mut *mut c_void) -> i32,
+pub(super) struct IStreamVtbl {
+    pub(super) query_interface: extern "win64" fn(*mut c_void, *const u8, *mut *mut c_void) -> i32,
+    pub(super) add_ref: extern "win64" fn(*mut c_void) -> u32,
+    pub(super) release: extern "win64" fn(*mut c_void) -> u32,
+    pub(super) read: extern "win64" fn(*mut c_void, *mut u8, u32, *mut u32) -> i32,
+    pub(super) write: extern "win64" fn(*mut c_void, *const u8, u32, *mut u32) -> i32,
+    pub(super) seek: extern "win64" fn(*mut c_void, i64, u32, *mut u64) -> i32,
+    pub(super) set_size: extern "win64" fn(*mut c_void, u64) -> i32,
+    pub(super) copy_to: extern "win64" fn(*mut c_void, *mut c_void, u64, *mut u64, *mut u64) -> i32,
+    pub(super) commit: extern "win64" fn(*mut c_void, u32) -> i32,
+    pub(super) revert: extern "win64" fn(*mut c_void) -> i32,
+    pub(super) lock_region: extern "win64" fn(*mut c_void, u64, u64, u32) -> i32,
+    pub(super) unlock_region: extern "win64" fn(*mut c_void, u64, u64, u32) -> i32,
+    pub(super) stat: extern "win64" fn(*mut c_void, *mut u8, u32) -> i32,
+    pub(super) clone: extern "win64" fn(*mut c_void, *mut *mut c_void) -> i32,
 }
 
 struct StreamState {
@@ -60,9 +58,27 @@ struct StreamState {
 
 #[repr(C)]
 struct HGlobalStream {
-    vtbl: *const IStreamVtbl,
-    refs: AtomicU32,
+    header: ComHeader<IStreamVtbl>,
     state: Mutex<StreamState>,
+}
+
+impl ComObject for HGlobalStream {
+    fn refcount(&self) -> &AtomicU32 {
+        &self.header.refcount
+    }
+}
+
+impl Drop for HGlobalStream {
+    fn drop(&mut self) {
+        let st = self.state.get_mut().unwrap_or_else(|e| e.into_inner());
+        if st.delete_on_release && st.hglobal != 0 {
+            let ptr = core::ptr::with_exposed_provenance_mut::<u8>(st.hglobal);
+            // SAFETY: `ptr` berasal dari `GlobalAlloc` / `win64_heap_alloc`.
+            let _ = unsafe {
+                linux_host::win32::kernel32::win64_heap_free(Handle::PROCESS_HEAP_HANDLE.0, 0, ptr)
+            };
+        }
+    }
 }
 
 static ISTREAM_VTBL: IStreamVtbl = IStreamVtbl {
@@ -83,59 +99,30 @@ static ISTREAM_VTBL: IStreamVtbl = IStreamVtbl {
 };
 
 extern "win64" fn stream_qi(this: *mut c_void, riid: *const u8, ppv: *mut *mut c_void) -> i32 {
-    if ppv.is_null() {
-        return STG_E_INVALIDPOINTER;
-    }
-    // SAFETY: `ppv` diverifikasi non-null.
-    unsafe { ppv.write_unaligned(core::ptr::null_mut()) };
-    if this.is_null() || riid.is_null() {
-        return E_INVALIDARG;
-    }
-    let mut guid = [0u8; 16];
-    // SAFETY: `riid` menunjuk 16 byte GUID readable.
-    unsafe { core::ptr::copy_nonoverlapping(riid, guid.as_mut_ptr(), 16) };
-    if guid == IID_IUNKNOWN || guid == IID_ISEQUENTIAL_STREAM || guid == IID_ISTREAM {
-        let _ = stream_add_ref(this);
-        // SAFETY: `ppv` non-null dan writable.
-        unsafe { ppv.write_unaligned(this) };
-        S_OK
+    // SAFETY: `com_query_interface` memvalidasi null untuk `ppv`, `this`, dan `riid`.
+    let hr = unsafe {
+        com_query_interface(
+            this.cast::<HGlobalStream>(),
+            riid.cast::<GuidLayout>(),
+            ppv,
+            &[IID_ISEQUENTIAL_STREAM, IID_ISTREAM],
+        )
+    };
+    if hr == windows_runtime::core::com_types::E_POINTER {
+        STG_E_INVALIDPOINTER
     } else {
-        E_NOINTERFACE
+        i32::from_ne_bytes(hr.to_ne_bytes())
     }
 }
 
 extern "win64" fn stream_add_ref(this: *mut c_void) -> u32 {
-    if this.is_null() {
-        return 0;
-    }
-    // SAFETY: `this` adalah `Box<HGlobalStream>` yang hidup (`refs >= 1`).
-    let obj = unsafe { &*this.cast::<HGlobalStream>() };
-    obj.refs.fetch_add(1, Ordering::Relaxed).saturating_add(1)
+    // SAFETY: `this` adalah `Box<HGlobalStream>` yang hidup atau null.
+    unsafe { com_add_ref(this.cast::<HGlobalStream>()) }
 }
 
 extern "win64" fn stream_release(this: *mut c_void) -> u32 {
-    if this.is_null() {
-        return 0;
-    }
-    // SAFETY: `this` adalah `Box<HGlobalStream>` yang hidup.
-    let prev = unsafe { &*this.cast::<HGlobalStream>() }
-        .refs
-        .fetch_sub(1, Ordering::AcqRel);
-    if prev == 1 {
-        // SAFETY: Reference count mencapai 0 sehingga objek dimiliki eksklusif untuk di-drop.
-        let boxed = unsafe { Box::from_raw(this.cast::<HGlobalStream>()) };
-        let st = boxed.state.into_inner().unwrap_or_else(|e| e.into_inner());
-        if st.delete_on_release && st.hglobal != 0 {
-            let ptr = core::ptr::with_exposed_provenance_mut::<u8>(st.hglobal);
-            // SAFETY: `ptr` berasal dari `GlobalAlloc` / `win64_heap_alloc`.
-            let _ = unsafe {
-                linux_host::win32::kernel32::win64_heap_free(Handle::PROCESS_HEAP_HANDLE.0, 0, ptr)
-            };
-        }
-        0
-    } else {
-        prev.saturating_sub(1)
-    }
+    // SAFETY: `this` adalah `Box<HGlobalStream>` yang hidup atau null; `Drop` membebaskan `hglobal`.
+    unsafe { com_release(this.cast::<HGlobalStream>()) }
 }
 
 extern "win64" fn stream_read(
@@ -332,8 +319,7 @@ extern "win64" fn stream_clone(this: *mut c_void, ppstm: *mut *mut c_void) -> i3
         (st.data.clone(), st.pos)
     };
     let cloned = Box::new(HGlobalStream {
-        vtbl: &ISTREAM_VTBL,
-        refs: AtomicU32::new(1),
+        header: ComHeader::new(&ISTREAM_VTBL),
         state: Mutex::new(StreamState {
             data,
             pos,
@@ -371,8 +357,7 @@ pub(super) extern "win64" fn ole_create_stream_on_hglobal(
         }
     }
     let obj = Box::new(HGlobalStream {
-        vtbl: &ISTREAM_VTBL,
-        refs: AtomicU32::new(1),
+        header: ComHeader::new(&ISTREAM_VTBL),
         state: Mutex::new(StreamState {
             data: initial,
             pos: 0,

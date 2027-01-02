@@ -3,7 +3,7 @@
 
 use super::*;
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::Ordering;
 
 use portable_executable::{SymbolLookup, VirtualAddress};
 use windows_runtime::input::hid_gamepad::{
@@ -15,60 +15,16 @@ use windows_runtime::input::hid_gamepad::{
 use crate::backend::input::evdev::global_evdev_hub;
 use crate::win32::user32::snapshot_dinput_mouse_keyboard;
 
-pub(super) extern "win64" fn dev_query_interface(
-    this: *mut DirectInputDevice8Obj,
-    riid: *const u8,
-    ppv: *mut *mut c_void,
-) -> u32 {
-    if ppv.is_null() {
-        return E_POINTER;
-    }
-    if this.is_null() || riid.is_null() {
-        // SAFETY: `ppv` non-null writable 8 byte.
-        unsafe { ppv.write(core::ptr::null_mut()) };
-        return E_NOINTERFACE;
-    }
-    // SAFETY: `riid` readable 16 byte.
-    let iid = unsafe { riid.cast::<[u8; 16]>().read_unaligned() };
-    if iid == IID_IUNKNOWN
-        || iid == IID_IDIRECTINPUTDEVICE8A
-        || iid == IID_IDIRECTINPUTDEVICE8W
-    {
-        // SAFETY: `this` valid `DirectInputDevice8Obj`.
-        unsafe { (*this).ref_count.fetch_add(1, Ordering::Relaxed) };
-        // SAFETY: `ppv` non-null writable 8 byte.
-        unsafe { ppv.write(this.cast::<c_void>()) };
-        DI_OK
-    } else {
-        // SAFETY: `ppv` non-null writable 8 byte.
-        unsafe { ppv.write(core::ptr::null_mut()) };
-        E_NOINTERFACE
-    }
-}
-
-pub(super) extern "win64" fn dev_add_ref(this: *mut DirectInputDevice8Obj) -> u32 {
-    if this.is_null() {
-        return 0;
-    }
-    // SAFETY: `this` valid `DirectInputDevice8Obj`.
-    unsafe { (*this).ref_count.fetch_add(1, Ordering::Relaxed).saturating_add(1) }
-}
-
-pub(super) extern "win64" fn dev_release(this: *mut DirectInputDevice8Obj) -> u32 {
-    if this.is_null() {
-        return 0;
-    }
-    // SAFETY: `this` dialokasikan dengan `Box::into_raw`.
-    let prev = unsafe { (*this).ref_count.fetch_sub(1, Ordering::AcqRel) };
-    if prev == 1 {
-        // SAFETY: Referensi terakhir dilepas; lepaskan exclusive mouse jika masih aktif.
-        let boxed = unsafe { Box::from_raw(this) };
-        boxed.release_exclusive_if_mouse();
-        drop(boxed);
-        return 0;
-    }
-    prev.saturating_sub(1)
-}
+define_com_iunknown!(
+    raw_ptr DirectInputDevice8Obj,
+    dev_query_interface,
+    dev_add_ref,
+    dev_release,
+    [
+        GuidLayout::from_bytes(IID_IDIRECTINPUTDEVICE8A),
+        GuidLayout::from_bytes(IID_IDIRECTINPUTDEVICE8W),
+    ]
+);
 
 pub(super) extern "win64" fn dev_get_capabilities(
     this: *mut DirectInputDevice8Obj,
@@ -574,8 +530,7 @@ pub(super) extern "win64" fn direct_input8_create(
         return E_NOINTERFACE;
     };
     let obj = Box::into_raw(Box::new(DirectInput8Obj {
-        vtbl: &raw const DI8_VTBL,
-        ref_count: AtomicU32::new(1),
+        header: ComHeader::new(&DI8_VTBL),
         is_wide,
     }));
     // SAFETY: `ppv_out` non-null writable 8 byte.

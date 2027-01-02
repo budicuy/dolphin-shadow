@@ -9,9 +9,11 @@ use windows_runtime::input::hid_gamepad::{
     DIDEVICEINSTANCEA_SIZE, DIDEVICEINSTANCEW_SIZE, DiDeviceInstanceALayout,
     DiDeviceInstanceWLayout, MAX_GAMEPAD_SLOTS,
 };
+use windows_runtime::core::com_types::GuidLayout;
 use windows_runtime::core::nt_types::ModuleHandle;
 
 use crate::backend::input::evdev::global_evdev_hub;
+use crate::win32::ole::com_base::{ComHeader, ComObject, define_com_iunknown};
 use crate::win32::user32::set_directinput_mouse_exclusive;
 
 mod device;
@@ -50,9 +52,6 @@ pub(super) const DIPROP_DEADZONE: usize = 5;
 pub(super) const DIPROP_GUIDANDPATH: usize = 12;
 pub(super) const DIPROP_VIDPID: usize = 24;
 
-pub(super) const IID_IUNKNOWN: [u8; 16] = [
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46,
-];
 pub(super) const IID_IDIRECTINPUT8A: [u8; 16] = [
     0x30, 0x80, 0x79, 0xBF, 0x3A, 0x48, 0xA2, 0x4D, 0xAA, 0x99, 0x5D, 0x64, 0xED, 0x36, 0x97, 0x00,
 ];
@@ -218,9 +217,14 @@ unsafe impl Sync for DirectInputDevice8Vtbl {}
 
 #[repr(C)]
 pub(super) struct DirectInput8Obj {
-    pub(super) vtbl: *const DirectInput8Vtbl,
-    pub(super) ref_count: AtomicU32,
+    pub(super) header: ComHeader<DirectInput8Vtbl>,
     pub(super) is_wide: bool,
+}
+
+impl ComObject for DirectInput8Obj {
+    fn refcount(&self) -> &AtomicU32 {
+        &self.header.refcount
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -248,14 +252,25 @@ impl Default for DeviceProps {
 
 #[repr(C)]
 pub(super) struct DirectInputDevice8Obj {
-    pub(super) vtbl: *const DirectInputDevice8Vtbl,
-    pub(super) ref_count: AtomicU32,
+    pub(super) header: ComHeader<DirectInputDevice8Vtbl>,
     pub(super) is_wide: bool,
     pub(super) kind: DeviceKind,
     pub(super) acquired: AtomicBool,
     pub(super) exclusive: AtomicBool,
     pub(super) exclusive_held: AtomicBool,
     pub(super) props: Mutex<DeviceProps>,
+}
+
+impl ComObject for DirectInputDevice8Obj {
+    fn refcount(&self) -> &AtomicU32 {
+        &self.header.refcount
+    }
+}
+
+impl Drop for DirectInputDevice8Obj {
+    fn drop(&mut self) {
+        self.release_exclusive_if_mouse();
+    }
 }
 
 impl DirectInputDevice8Obj {
@@ -400,8 +415,7 @@ pub(super) fn device_name_for_kind(kind: DeviceKind) -> String {
 
 pub(super) fn allocate_device(kind: DeviceKind, is_wide: bool) -> *mut DirectInputDevice8Obj {
     Box::into_raw(Box::new(DirectInputDevice8Obj {
-        vtbl: &raw const DIDEVICE8_VTBL,
-        ref_count: AtomicU32::new(1),
+        header: ComHeader::new(&DIDEVICE8_VTBL),
         is_wide,
         kind,
         acquired: AtomicBool::new(false),
@@ -413,51 +427,16 @@ pub(super) fn allocate_device(kind: DeviceKind, is_wide: bool) -> *mut DirectInp
 
 // --- IDirectInput8{A,W} COM methods (11 slot) ---
 
-pub(super) extern "win64" fn di8_query_interface(this: *mut DirectInput8Obj, riid: *const u8, ppv: *mut *mut c_void) -> u32 {
-    if ppv.is_null() {
-        return E_POINTER;
-    }
-    if this.is_null() || riid.is_null() {
-        // SAFETY: `ppv` non-null dan writable 8 byte.
-        unsafe { ppv.write(core::ptr::null_mut()) };
-        return E_NOINTERFACE;
-    }
-    // SAFETY: `riid` non-null dan readable 16 byte.
-    let iid = unsafe { riid.cast::<[u8; 16]>().read_unaligned() };
-    if iid == IID_IUNKNOWN || iid == IID_IDIRECTINPUT8A || iid == IID_IDIRECTINPUT8W {
-        // SAFETY: `this` valid `DirectInput8Obj`.
-        unsafe { (*this).ref_count.fetch_add(1, Ordering::Relaxed) };
-        // SAFETY: `ppv` non-null dan writable 8 byte.
-        unsafe { ppv.write(this.cast::<c_void>()) };
-        DI_OK
-    } else {
-        // SAFETY: `ppv` non-null dan writable 8 byte.
-        unsafe { ppv.write(core::ptr::null_mut()) };
-        E_NOINTERFACE
-    }
-}
-
-pub(super) extern "win64" fn di8_add_ref(this: *mut DirectInput8Obj) -> u32 {
-    if this.is_null() {
-        return 0;
-    }
-    // SAFETY: `this` valid `DirectInput8Obj`.
-    unsafe { (*this).ref_count.fetch_add(1, Ordering::Relaxed).saturating_add(1) }
-}
-
-pub(super) extern "win64" fn di8_release(this: *mut DirectInput8Obj) -> u32 {
-    if this.is_null() {
-        return 0;
-    }
-    // SAFETY: `this` dialokasikan dengan `Box::into_raw` oleh `DirectInput8Create`.
-    let prev = unsafe { (*this).ref_count.fetch_sub(1, Ordering::AcqRel) };
-    if prev == 1 {
-        // SAFETY: Referensi terakhir dilepas, aman membebaskan `DirectInput8Obj`.
-        unsafe { drop(Box::from_raw(this)) };
-        return 0;
-    }
-    prev.saturating_sub(1)
-}
+define_com_iunknown!(
+    raw_ptr DirectInput8Obj,
+    di8_query_interface,
+    di8_add_ref,
+    di8_release,
+    [
+        GuidLayout::from_bytes(IID_IDIRECTINPUT8A),
+        GuidLayout::from_bytes(IID_IDIRECTINPUT8W),
+    ]
+);
 
 pub(super) extern "win64" fn di8_create_device(
     this: *mut DirectInput8Obj,
