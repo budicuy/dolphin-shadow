@@ -7,6 +7,7 @@ mod backend;
 mod cli;
 mod doctor;
 mod graphics_sync;
+mod launch_env;
 mod profile;
 mod win32;
 
@@ -17,35 +18,9 @@ use linux_host::{
     FileDescriptor, HostFilesystem, RunnerOptions,
     TraceFilter, inspect_executable_with_registry, load_and_run_executable_with_options,
 };
-use windows_runtime::core::compat_config::{
-    CompatOptions, DriverMode, PrefixMode, parse_driver_mode,
-};
+use windows_runtime::core::compat_config::PrefixMode;
 use windows_runtime::core::path::{DriveLetter, DriveMap};
 use windows_runtime::symbols::SymbolRegistry;
-
-const USAGE: &str = "usage: dolphin-shadow <doctor | inspect <file> | [run] [PROFILE=<id|path>] [PREFIX=<dir>] [GPU=<spec>] [--profile=<id|path>] [--no-profile] [--prefix=<dir>] [--gpu=<spec>] [--drive=<L>=<path>] [--use-steam-shim] [--steam-shim-path=<path>] [--emulate-parent-process=<name>] [--block-first-net-req] [--stub-wintrust] [--compat-builtin-dos-stub] [--driver-mode=safe|host] [--trace-loader] [--trace-symbols | --trace-module=<csv>] [--] <exe> [guest-args...] | --wayland-check>\n";
-
-
-fn resolve_bool_opt(cli: bool, env_key: &str, profile_val: Option<bool>) -> bool {
-    if cli {
-        return true;
-    }
-    if let Ok(v) = std::env::var(env_key) {
-        if v == "1" {
-            return true;
-        }
-        if v == "0" {
-            return false;
-        }
-    }
-    profile_val.unwrap_or(false)
-}
-
-fn push_flag_once(flags: &mut Vec<String>, flag: &str) {
-    if !flags.iter().any(|f| f == flag) {
-        flags.push(flag.to_string());
-    }
-}
 
 fn run_executable(args: &[String]) -> Result<i32, String> {
     let parsed = cli::parse_run_args(args)?;
@@ -53,132 +28,12 @@ fn run_executable(args: &[String]) -> Result<i32, String> {
     let runner_exe_dir = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(std::path::Path::to_path_buf));
-    let active_profile = if parsed.no_profile {
-        None
-    } else {
-        let env_profile = cli::resolve_env_profile_spec(std::env::var("PROFILE"))?;
-        let env_xdg_cfg = std::env::var("XDG_CONFIG_HOME").ok();
-        let env_home = std::env::var("HOME").ok();
-        let cwd = std::env::current_dir().ok();
-        let search_dirs = profile::profile_search_dirs(
-            env_xdg_cfg.as_deref(),
-            env_home.as_deref(),
-            runner_exe_dir.as_deref(),
-            cwd.as_deref(),
-        );
-        if let Some(spec) = parsed.profile_spec.as_deref().or(env_profile.as_deref()) {
-            Some(profile::resolve_explicit_profile(spec, &search_dirs)?)
-        } else {
-            profile::find_matching_profile_by_exe(&parsed.exe_path, &search_dirs)?
-        }
-    };
-
+    let cwd_dir = std::env::current_dir().ok();
+    let active_profile =
+        launch_env::resolve_active_profile(&parsed, runner_exe_dir.as_deref(), cwd_dir.as_deref())?;
+    let mut compat = launch_env::resolve_launch_compat(&parsed, active_profile.as_ref())?;
+    backend::vulkan::gpu_select::set_active_gpu_selector(compat.gpu_selector.clone());
     let drive_specs = parsed.drive_specs;
-    let use_steam_shim = resolve_bool_opt(
-        parsed.use_steam_shim,
-        "WIN64_USE_STEAM_SHIM",
-        active_profile.as_ref().and_then(|p| p.use_steam_shim),
-    );
-    let mut steam_shim_path = parsed.steam_shim_path;
-    if steam_shim_path.is_none()
-        && let Ok(env_shim) = std::env::var("WIN64_STEAM_SHIM_PATH")
-        && !env_shim.is_empty()
-    {
-        steam_shim_path = Some(env_shim);
-    }
-    let parent_proc = parsed
-        .parent_proc
-        .or_else(|| std::env::var("WIN64_PARENT_PROCESS").ok().filter(|s| !s.is_empty()))
-        .or_else(|| {
-            active_profile
-                .as_ref()
-                .and_then(|p| p.emulate_parent_process.clone())
-        });
-    let block_first_net = resolve_bool_opt(
-        parsed.block_first_net,
-        "BLOCK_FIRST_REQ",
-        active_profile.as_ref().and_then(|p| p.block_first_net_req),
-    );
-    let stub_wintrust = resolve_bool_opt(
-        parsed.stub_wintrust,
-        "STUB_WINTRUST",
-        active_profile.as_ref().and_then(|p| p.stub_wintrust),
-    );
-    let compat_builtin_dos_stub = resolve_bool_opt(
-        parsed.compat_builtin_dos_stub,
-        "COMPAT_BUILTIN_DOS_STUB",
-        active_profile
-            .as_ref()
-            .and_then(|p| p.compat_builtin_dos_stub),
-    );
-    let elevated_token = resolve_bool_opt(
-        parsed.elevated_token,
-        "ELEVATED_TOKEN",
-        active_profile.as_ref().and_then(|p| p.elevated_token),
-    );
-    let mut forwarded_flags = parsed.forwarded_flags;
-    let env_gpu = std::env::var("GPU").ok().filter(|s| !s.trim().is_empty());
-    let gpu_raw = parsed.gpu_spec.as_deref().or(env_gpu.as_deref());
-    let gpu_selector = if let Some(spec) = gpu_raw {
-        let sel = windows_runtime::core::gpu_select::parse_gpu_selector(spec)
-            .map_err(|_| format!("invalid GPU={spec}\n{USAGE}"))?;
-        push_flag_once(&mut forwarded_flags, &format!("--gpu={}", spec.trim()));
-        sel
-    } else {
-        windows_runtime::core::gpu_select::GpuSelector::Auto
-    };
-    backend::vulkan::gpu_select::set_active_gpu_selector(gpu_selector);
-    if stub_wintrust {
-        push_flag_once(&mut forwarded_flags, "--stub-wintrust");
-    }
-    if compat_builtin_dos_stub {
-        push_flag_once(&mut forwarded_flags, "--compat-builtin-dos-stub");
-    }
-    if elevated_token {
-        push_flag_once(&mut forwarded_flags, "--elevated-token");
-    }
-    let mut disabled_exes = parsed.disabled_exes;
-    let mut system32_override_dlls = parsed.system32_override_dlls;
-    let mut virtual_files = parsed.virtual_files;
-    if let Some(prof) = active_profile.as_ref() {
-        for item in &prof.disabled_exes {
-            if !disabled_exes.iter().any(|x| x.eq_ignore_ascii_case(item)) {
-                disabled_exes.push(item.clone());
-            }
-            push_flag_once(&mut forwarded_flags, &format!("--disable-exe={item}"));
-        }
-        for item in &prof.system32_override_dlls {
-            if !system32_override_dlls.iter().any(|x| x.eq_ignore_ascii_case(item)) {
-                system32_override_dlls.push(item.clone());
-            }
-            push_flag_once(&mut forwarded_flags, &format!("--system32-override={item}"));
-        }
-        for item in &prof.virtual_files {
-            if !virtual_files.iter().any(|x| x.eq_ignore_ascii_case(item)) {
-                virtual_files.push(item.clone());
-            }
-            push_flag_once(&mut forwarded_flags, &format!("--virtual-file={item}"));
-        }
-    }
-    let driver_mode = if let Some(cli_mode) = parsed.driver_mode {
-        cli_mode
-    } else if let Ok(env_mode) = std::env::var("WIN64_DRIVER_MODE")
-        && !env_mode.is_empty()
-    {
-        let mode = parse_driver_mode(&env_mode)
-            .map_err(|_| format!("invalid WIN64_DRIVER_MODE={env_mode}\n{USAGE}"))?;
-        push_flag_once(&mut forwarded_flags, &format!("--driver-mode={env_mode}"));
-        mode
-    } else if let Some(prof_mode) = active_profile.as_ref().and_then(|p| p.driver_mode) {
-        let mode_str = match prof_mode {
-            DriverMode::Safe => "safe",
-            DriverMode::Host => "host",
-        };
-        push_flag_once(&mut forwarded_flags, &format!("--driver-mode={mode_str}"));
-        prof_mode
-    } else {
-        DriverMode::Safe
-    };
 
     let env_win64_pfx = std::env::var("WIN64_PREFIX").ok();
     let env_wineprefix = std::env::var("WINEPREFIX").ok();
@@ -188,7 +43,7 @@ fn run_executable(args: &[String]) -> Result<i32, String> {
     let profile_id = active_profile
         .as_ref()
         .and_then(|p| p.profile_id.as_deref());
-    let needs_default_thin_prefix = active_profile.is_some() || use_steam_shim;
+    let needs_default_thin_prefix = active_profile.is_some() || compat.use_steam_shim;
     let prefix_override = cli::resolve_prefix_path(
         parsed.prefix_override.as_deref(),
         env_win64_pfx.as_deref(),
@@ -218,7 +73,7 @@ fn run_executable(args: &[String]) -> Result<i32, String> {
     let trace_filter = if trace_symbols {
         TraceFilter::All
     } else if let Some(csv) = trace_module {
-        TraceFilter::parse_modules(&csv).map_err(|_| USAGE.to_string())?
+        TraceFilter::parse_modules(&csv).map_err(|_| cli::USAGE.to_string())?
     } else {
         TraceFilter::Disabled
     };
@@ -247,12 +102,11 @@ fn run_executable(args: &[String]) -> Result<i32, String> {
             unsafe { std::env::set_var("WIN64_ROOT_PID", cur.to_string()) };
             cur
         });
-    let cwd_dir = std::env::current_dir().ok();
-    let (prefix_dir, prefix_mode, drive_map_opt) = if let Some(pfx) = prefix_override {
+    let (prefix_dir, prefix_mode, drive_map_opt, win_cache_dir) = if let Some(pfx) = prefix_override {
         let pfx_abs = std::fs::canonicalize(&pfx)
             .unwrap_or_else(|_| std::path::PathBuf::from(&pfx));
         let pfx_str = pfx_abs.to_string_lossy().to_string();
-        cli::set_canonical_prefix_flag(&mut forwarded_flags, &pfx_str);
+        cli::set_canonical_prefix_flag(&mut compat.forwarded_flags, &pfx_str);
         let mut map = DriveMap::thin_prefix(pfx_str.as_bytes());
         let mut has_d = false;
         for (letter, host_p) in &drive_specs {
@@ -273,7 +127,7 @@ fn run_executable(args: &[String]) -> Result<i32, String> {
                 cli::resolve_auto_drive_d_flag(has_d, &parent_abs, &pfx_str)
             {
                 let _ = map.add_drive(DriveLetter::D, auto_d_root.as_bytes());
-                forwarded_flags.push(flag);
+                compat.forwarded_flags.push(flag);
             }
         }
         let fs_init = HostFilesystem::new_with_drives(map.clone(), PrefixMode::ThinPrefix);
@@ -311,72 +165,23 @@ fn run_executable(args: &[String]) -> Result<i32, String> {
         linux_host::win32::advapi32::configure_registry_backing_file(
             reg_backing.as_bytes(),
         );
-        let win_cache_dir = cli::prepare_dxvk_state_cache_windows_path(&pfx_str);
-        for key in ["DXVK_STATE_CACHE_PATH", "DXVK_SHADER_CACHE_PATH"] {
-            if std::env::var_os(key).is_none() {
-                linux_host::win32::kernel32::set_env_value(
-                    key.as_bytes(),
-                    win_cache_dir.as_bytes(),
-                );
-                // SAFETY: Dieksekusi sebelum thread guest atau Vulkan/Wayland dibuat.
-                unsafe { std::env::set_var(key, &win_cache_dir) };
-            }
-        }
-        // Perbesar batas cache shader disk NVIDIA (default 1 GiB) dan Mesa AMD/Intel (RADV/ANV)
-        // agar game UE4/UE5 tidak mengompilasi ulang shader dan memicu stutter saat gameplay.
-        for (k, v) in [
-            ("__GL_SHADER_DISK_CACHE", "1"),
-            ("__GL_SHADER_DISK_CACHE_SKIP_CLEANUP", "1"),
-            ("__GL_SHADER_DISK_CACHE_SIZE", "10737418240"),
-            ("MESA_SHADER_CACHE_MAX_SIZE", "10G"),
-        ] {
-            if std::env::var_os(k).is_none() {
-                // SAFETY: Dieksekusi sebelum thread guest atau Vulkan/Wayland dibuat.
-                unsafe { std::env::set_var(k, v) };
-            }
-        }
-        (pfx_str, PrefixMode::ThinPrefix, Some(map))
+        let cache_dir = cli::prepare_dxvk_state_cache_windows_path(&pfx_str);
+        (pfx_str, PrefixMode::ThinPrefix, Some(map), Some(cache_dir))
     } else {
-        (exe_parent, PrefixMode::FlatLegacy, None)
+        (exe_parent, PrefixMode::FlatLegacy, None, None)
     };
 
-    let compat_options = CompatOptions {
-        prefix_mode,
-        parent_process_name: parent_proc.map(|s| {
-            let mut buf = smallvec::SmallVec::<[u8; 64]>::new();
-            buf.extend_from_slice(s.as_bytes());
-            buf
-        }),
-        block_first_net_req: block_first_net,
-        stub_wintrust,
-        driver_mode,
-        compat_builtin_dos_stub,
-        elevated_token,
-        disabled_exes: disabled_exes
-            .iter()
-            .map(|s| {
-                let mut b = smallvec::SmallVec::<[u8; 64]>::new();
-                b.extend_from_slice(s.as_bytes());
-                b
-            })
-            .collect(),
-        system32_override_dlls: system32_override_dlls
-            .iter()
-            .map(|s| {
-                let mut b = smallvec::SmallVec::<[u8; 64]>::new();
-                b.extend_from_slice(s.as_bytes());
-                b
-            })
-            .collect(),
-        virtual_files: virtual_files
-            .iter()
-            .map(|s| {
-                let mut b = smallvec::SmallVec::<[u8; 128]>::new();
-                b.extend_from_slice(s.as_bytes());
-                b
-            })
-            .collect(),
-    };
+    let profile_env = active_profile
+        .as_ref()
+        .map(|p| p.env.as_slice())
+        .unwrap_or(&[]);
+    launch_env::apply_launch_env(profile_env, win_cache_dir.as_deref());
+
+    let use_steam_shim = compat.use_steam_shim;
+    let steam_shim_path = compat.steam_shim_path.clone();
+    let block_first_net = compat.block_first_net;
+    let forwarded_flags = compat.forwarded_flags.clone();
+    let compat_options = compat.into_compat_options(prefix_mode);
     let env_ipc = std::env::var("WIN64_IPC_ROOT").ok();
     let env_xdg = std::env::var("XDG_RUNTIME_DIR").ok();
     let pfx_arg = if prefix_mode == PrefixMode::ThinPrefix {
@@ -515,7 +320,7 @@ fn run_cli() -> Result<i32, String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match cli::classify_cli_command(&args)? {
         cli::CliCommand::Help => {
-            print!("{USAGE}");
+            print!("{}", cli::USAGE);
             Ok(0)
         }
         cli::CliCommand::Doctor => Ok(doctor::run_doctor()),
