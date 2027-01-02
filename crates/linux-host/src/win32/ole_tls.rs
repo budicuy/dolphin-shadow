@@ -148,3 +148,61 @@ pub unsafe fn co_get_apartment_type(apt_type_out: *mut i32, apt_qualifier_out: *
     }
     S_OK
 }
+
+#[cfg(test)]
+static OLE_TLS_CLEANUP_COUNT: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+
+/// cleanup_reserved_for_ole - Membebaskan `Box<OleTlsData>` bila thread keluar tanpa `CoUninitialize`.
+///
+/// # Parameters
+/// - `raw`: Nilai `TEB->ReservedForOle` (`0` diabaikan).
+///
+/// # Context
+/// Dipanggil eksklusif dari `ThreadContext::drop` setelah field TEB di-nol-kan.
+pub(crate) fn cleanup_reserved_for_ole(raw: u64) {
+    if raw == 0 {
+        return;
+    }
+    let Ok(addr) = usize::try_from(raw) else {
+        return;
+    };
+    let tls_ptr = core::ptr::with_exposed_provenance_mut::<OleTlsData>(addr);
+    // SAFETY: `raw` berasal dari `Box::into_raw(Box<OleTlsData>)` milik `ThreadContext` ini
+    // dan telah diambil eksklusif saat `Drop`.
+    unsafe { drop(Box::from_raw(tls_ptr)) };
+    #[cfg(test)]
+    OLE_TLS_CLEANUP_COUNT.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ole_tls_thread_context_drop_frees_unclosed_apartment_without_leak() {
+        extern crate std;
+        let before = OLE_TLS_CLEANUP_COUNT.load(core::sync::atomic::Ordering::Acquire);
+        let handle = std::thread::spawn(|| {
+            let Ok(mut ctx) = crate::runtime::thread::ThreadContext::allocate(
+                0x1_4000_0000,
+                0x7FFF_1000,
+                0x7FFF_0000,
+            ) else {
+                panic!("ThreadContext::allocate failed");
+            };
+            let self_ptr = core::ptr::from_mut(&mut ctx);
+            ctx.set_host_context_ptr(self_ptr);
+            assert_eq!(ctx.install_gs(), Ok(()));
+            assert_eq!(co_initialize_ex(0), S_OK);
+            assert_ne!(ctx.get_reserved_for_ole(), 0);
+            // Sengaja tidak memanggil `co_uninitialize()`: `Drop for ThreadContext` wajib membersihkan.
+            drop(ctx);
+        });
+        assert!(handle.join().is_ok());
+        assert!(
+            OLE_TLS_CLEANUP_COUNT.load(core::sync::atomic::Ordering::Acquire) > before,
+            "ThreadContext::drop must free unclosed OleTlsData"
+        );
+    }
+}

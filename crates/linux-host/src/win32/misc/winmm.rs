@@ -50,13 +50,7 @@ struct MmTimerStartArgs {
     dw_user: u64,
 }
 
-extern "win64" fn mm_timer_thread_entry(param: *mut u8) -> u32 {
-    if param.is_null() {
-        return 0;
-    }
-    extern crate alloc;
-    // SAFETY: `param` dibuat lewat `Box::into_raw` pada `winmm_time_set_event`.
-    let args = unsafe { alloc::boxed::Box::from_raw(param.cast::<MmTimerStartArgs>()) };
+fn mm_timer_thread_entry(args: MmTimerStartArgs) -> u32 {
     let delay_ns = u64::from(args.delay_ms.max(1)).saturating_mul(1_000_000);
     let neg_100ns = -i64::try_from(delay_ns / 100).unwrap_or(10_000);
     loop {
@@ -93,8 +87,7 @@ extern "win64" fn winmm_time_set_event(
     let timer_id = NEXT_TIMER_ID.fetch_add(1, Ordering::Relaxed);
     let slot = usize::try_from(timer_id % 64).unwrap_or(0);
     TIMER_CANCEL_FLAGS[slot].store(false, Ordering::Release);
-    extern crate alloc;
-    let payload = alloc::boxed::Box::new(MmTimerStartArgs {
+    let payload = MmTimerStartArgs {
         timer_id,
         slot,
         delay_ms,
@@ -102,22 +95,12 @@ extern "win64" fn winmm_time_set_event(
         fu_event,
         callback: fptc,
         dw_user,
-    });
-    let raw = alloc::boxed::Box::into_raw(payload).cast::<u8>();
-    let h = crate::win32::kernel32::win64_create_thread(
-        core::ptr::null_mut(),
-        0,
-        Some(mm_timer_thread_entry),
-        raw,
-        0,
-        core::ptr::null_mut(),
-    );
-    if h == 0 {
-        // SAFETY: Thread gagal dibuat, kembalikan kepemilikan `Box` untuk mencegah kebocoran.
-        unsafe { drop(alloc::boxed::Box::from_raw(raw.cast::<MmTimerStartArgs>())) };
+    };
+    let Ok(worker) = crate::runtime::thread::spawn_typed_worker(payload, mm_timer_thread_entry)
+    else {
         return 0;
-    }
-    crate::win32::kernel32::close_win32_event_handle(h);
+    };
+    worker.detach();
     timer_id
 }
 

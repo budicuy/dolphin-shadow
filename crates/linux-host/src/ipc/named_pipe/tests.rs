@@ -1,6 +1,7 @@
 // Copyright (c) budicuy by dolphin developer 2026
 //! Unit test Named Pipe AF_UNIX: blocking NTSync, cancel, prequeued peek, dup close, dan OVERLAPPED IOCP.
 
+use crate::win32::kernel32::win64_create_thread;
 use portable_executable::SymbolLookup;
 
 use super::reactor::*;

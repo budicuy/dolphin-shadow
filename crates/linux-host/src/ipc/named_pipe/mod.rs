@@ -15,7 +15,6 @@ pub(crate) use reactor::{cancel_named_pipe_io, k32_cancel_io_ex};
 
 extern crate alloc;
 
-use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -36,7 +35,7 @@ use crate::platform::syscall::{
 use crate::runtime::sync_primitives::FutexLock;
 use crate::win32::kernel32::{
     OverlappedLayout, complete_overlapped_io, complete_overlapped_io_error, set_last_error_code,
-    trace_named_call, win64_create_thread, win64_reset_event, win64_set_event, with_runtime,
+    trace_named_call, win64_reset_event, win64_set_event, with_runtime,
 };
 
 pub(super) const ERROR_INVALID_PARAMETER: u32 = 87;
@@ -303,9 +302,7 @@ pub(super) fn wait_and_accept_connection(pipe: &NamedPipeRecord) -> Result<FileD
     }
 }
 
-pub(super) extern "win64" fn async_accept_worker(raw: *mut u8) -> u32 {
-    // SAFETY: `raw` dibuat lewat `Box::into_raw(Box::new(PendingAccept { ... }))` di `k32_connect_named_pipe`.
-    let pending = unsafe { Box::from_raw(raw.cast::<PendingAccept>()) };
+pub(super) fn async_accept_worker(pending: PendingAccept) -> u32 {
     let ov_ptr = pending.overlapped.0;
     match wait_and_accept_connection(&pending.pipe) {
         Ok(client_fd) => {

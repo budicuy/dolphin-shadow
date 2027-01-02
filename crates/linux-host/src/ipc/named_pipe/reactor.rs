@@ -66,9 +66,7 @@ pub(super) fn finish_completed_pipe_reads(completed: &[CompletedPipeRead]) {
     }
 }
 
-extern "win64" fn pipe_reactor_worker(raw: *mut u8) -> u32 {
-    // SAFETY: `raw` dialokasikan via `Box::into_raw(Box::new(PipeReactorWorkerArgs { ... }))`.
-    let args = unsafe { Box::from_raw(raw.cast::<PipeReactorWorkerArgs>()) };
+fn pipe_reactor_worker(args: PipeReactorWorkerArgs) -> u32 {
     let mut pollfds: Vec<PollFdLayout> = Vec::new();
     let mut ready_fds: SmallVec<[i32; 16]> = SmallVec::new();
     let mut completed: SmallVec<[CompletedPipeRead; 8]> = SmallVec::new();
@@ -203,11 +201,11 @@ pub(super) fn ensure_pipe_reactor_started(owner_device_fd: i32) -> Option<FileDe
     }
     let wake_fd = sys_eventfd2(0, EFD_NONBLOCK | EFD_CLOEXEC).ok()?;
     let stop = Arc::new(AtomicBool::new(false));
-    let worker_args = Box::into_raw(Box::new(PipeReactorWorkerArgs {
+    let worker_args = PipeReactorWorkerArgs {
         owner_device_fd,
         wake_fd,
         stop: Arc::clone(&stop),
-    }));
+    };
     reactors.push(PipeReactorHandle {
         owner_device_fd,
         wake_fd,
@@ -215,24 +213,15 @@ pub(super) fn ensure_pipe_reactor_started(owner_device_fd: i32) -> Option<FileDe
     });
     drop(reactors);
 
-    let th = win64_create_thread(
-        core::ptr::null_mut(),
-        0,
-        Some(pipe_reactor_worker),
-        worker_args.cast::<u8>(),
-        0,
-        core::ptr::null_mut(),
-    );
-    if th == 0 {
+    let Ok(worker) = crate::runtime::thread::spawn_typed_worker(worker_args, pipe_reactor_worker)
+    else {
         PIPE_REACTORS
             .lock()
             .retain(|r| r.wake_fd.as_raw() != wake_fd.as_raw());
-        // SAFETY: Thread gagal dibuat sehingga ownership `worker_args` kembali ke sini.
-        let _ = unsafe { Box::from_raw(worker_args) };
         let _ = sys_close(wake_fd);
         return None;
-    }
-    let _ = crate::win32::kernel32::win64_close_handle(th);
+    };
+    worker.detach();
     Some(wake_fd)
 }
 

@@ -3,7 +3,6 @@
 
 extern crate alloc;
 
-use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -83,12 +82,7 @@ pub(super) struct TpWorkDispatch {
     pub(super) work_id: u64,
 }
 
-pub(super) extern "win64" fn tp_work_worker(raw: *mut u8) -> u32 {
-    if raw.is_null() {
-        return 0;
-    }
-    // SAFETY: `raw` berasal dari `Box::into_raw` pada `k32_submit_threadpool_work`.
-    let job = unsafe { Box::from_raw(raw.cast::<TpWorkDispatch>()) };
+pub(super) fn tp_work_worker(job: TpWorkDispatch) -> u32 {
     let ctx_ptr = core::ptr::with_exposed_provenance_mut::<u8>(job.context_addr);
     let mut inst = TpCallbackInstance::new();
     let pci = inst.as_pci();
@@ -115,12 +109,7 @@ impl Drop for TpTimerDispatch {
     }
 }
 
-pub(super) extern "win64" fn tp_timer_worker(raw: *mut u8) -> u32 {
-    if raw.is_null() {
-        return 0;
-    }
-    // SAFETY: `raw` berasal dari `Box::into_raw` pada `k32_set_threadpool_timer`.
-    let job = unsafe { Box::from_raw(raw.cast::<TpTimerDispatch>()) };
+pub(super) fn tp_timer_worker(job: TpTimerDispatch) -> u32 {
     let outcome = LinuxNtSyncDevice::wait_single_raw(job.device_fd, job.stop_event.0, job.due_ms);
     if !job.shared.cancelled.load(Ordering::Acquire)
         && job.shared.generation.load(Ordering::Acquire) == job.gen_id
@@ -176,12 +165,7 @@ impl Drop for TpWaitDispatch {
     }
 }
 
-pub(super) extern "win64" fn tp_wait_worker(raw: *mut u8) -> u32 {
-    if raw.is_null() {
-        return 0;
-    }
-    // SAFETY: `raw` berasal dari `Box::into_raw` pada `k32_set_threadpool_wait` / `k32_register_wait_for_single_object`.
-    let job = unsafe { Box::from_raw(raw.cast::<TpWaitDispatch>()) };
+pub(super) fn tp_wait_worker(job: TpWaitDispatch) -> u32 {
     let objects = [job.target_obj.0, job.stop_event.0];
     loop {
         if job.shared.cancelled.load(Ordering::Acquire)
@@ -283,24 +267,13 @@ pub(crate) extern "win64" fn k32_submit_threadpool_work(work_id: u64) {
             .map(|r| (r.callback, r.context_addr))
     };
     if let Some((callback, context_addr)) = found {
-        let raw = Box::into_raw(Box::new(TpWorkDispatch {
+        let job = TpWorkDispatch {
             callback,
             context_addr,
             work_id,
-        }));
-        let th = win64_create_thread(
-            core::ptr::null_mut(),
-            0,
-            Some(tp_work_worker),
-            raw.cast::<u8>(),
-            0,
-            core::ptr::null_mut(),
-        );
-        if th == 0 {
-            // SAFETY: Thread gagal dibuat sehingga `raw` tetap dimiliki pemanggil.
-            unsafe { drop(Box::from_raw(raw)) };
-        } else {
-            let _ = win64_close_handle(th);
+        };
+        if let Ok(worker) = crate::runtime::thread::spawn_typed_worker(job, tp_work_worker) {
+            worker.detach();
         }
     }
     trace_named_call("kernel32.dll", "SubmitThreadpoolWork", work_id);
@@ -380,27 +353,16 @@ pub(crate) extern "win64" fn k32_set_threadpool_timer(
     shared.signal_active_stop(Some(Arc::clone(&stop_event)));
     let due_ms = filetime_timeout_to_ms(pft_due_time);
     shared.tracker.begin_worker();
-    let raw = Box::into_raw(Box::new(TpTimerDispatch {
+    let job = TpTimerDispatch {
         shared,
         stop_event,
         device_fd,
         due_ms,
         period_ms: ms_period,
         gen_id: next_gen,
-    }));
-    let th = win64_create_thread(
-        core::ptr::null_mut(),
-        0,
-        Some(tp_timer_worker),
-        raw.cast::<u8>(),
-        0,
-        core::ptr::null_mut(),
-    );
-    if th == 0 {
-        // SAFETY: Thread gagal dibuat sehingga `raw` tetap dimiliki pemanggil (`Drop` mereset tracker).
-        unsafe { drop(Box::from_raw(raw)) };
-    } else {
-        let _ = win64_close_handle(th);
+    };
+    if let Ok(worker) = crate::runtime::thread::spawn_typed_worker(job, tp_timer_worker) {
+        worker.detach();
     }
     trace_named_call("kernel32.dll", "SetThreadpoolTimer", u64::from(due_ms));
 }
@@ -490,7 +452,7 @@ pub(crate) extern "win64" fn k32_set_threadpool_wait(
     shared.signal_active_stop(Some(Arc::clone(&stop_event)));
     let timeout_ms = filetime_timeout_to_ms(pft_timeout);
     shared.tracker.begin_worker();
-    let raw = Box::into_raw(Box::new(TpWaitDispatch {
+    let job = TpWaitDispatch {
         shared,
         stop_event,
         device_fd,
@@ -498,20 +460,9 @@ pub(crate) extern "win64" fn k32_set_threadpool_wait(
         timeout_ms,
         execute_once: true,
         gen_id: next_gen,
-    }));
-    let th = win64_create_thread(
-        core::ptr::null_mut(),
-        0,
-        Some(tp_wait_worker),
-        raw.cast::<u8>(),
-        0,
-        core::ptr::null_mut(),
-    );
-    if th == 0 {
-        // SAFETY: Thread gagal dibuat sehingga `raw` tetap dimiliki pemanggil.
-        unsafe { drop(Box::from_raw(raw)) };
-    } else {
-        let _ = win64_close_handle(th);
+    };
+    if let Ok(worker) = crate::runtime::thread::spawn_typed_worker(job, tp_wait_worker) {
+        worker.detach();
     }
     trace_named_call("kernel32.dll", "SetThreadpoolWait", handle);
 }
@@ -586,7 +537,7 @@ pub(crate) extern "win64" fn k32_register_wait_for_single_object(
     });
     TP_WAITS.lock().push(Arc::clone(&shared));
     shared.tracker.begin_worker();
-    let raw = Box::into_raw(Box::new(TpWaitDispatch {
+    let job = TpWaitDispatch {
         shared: Arc::clone(&shared),
         stop_event,
         device_fd,
@@ -594,23 +545,13 @@ pub(crate) extern "win64" fn k32_register_wait_for_single_object(
         timeout_ms,
         execute_once: (flags & WT_EXECUTEONLYONCE) != 0,
         gen_id: 1,
-    }));
-    let th = win64_create_thread(
-        core::ptr::null_mut(),
-        0,
-        Some(tp_wait_worker),
-        raw.cast::<u8>(),
-        0,
-        core::ptr::null_mut(),
-    );
-    if th == 0 {
-        // SAFETY: Thread gagal dibuat sehingga `raw` tetap dimiliki pemanggil.
-        unsafe { drop(Box::from_raw(raw)) };
+    };
+    let Ok(worker) = crate::runtime::thread::spawn_typed_worker(job, tp_wait_worker) else {
         shared.cancelled.store(true, Ordering::Release);
         TP_WAITS.lock().retain(|r| r.id != id);
         return 0;
-    }
-    let _ = win64_close_handle(th);
+    };
+    worker.detach();
     // SAFETY: `ph_new_wait_object` diverifikasi non-null dan writable 8 byte.
     unsafe { ph_new_wait_object.write(id) };
     trace_named_call("kernel32.dll", "RegisterWaitForSingleObject", id);
@@ -627,12 +568,7 @@ pub(super) struct TimerWorkerArgs {
 // SAFETY: `TimerWorkerArgs` dikirim satu kali secara eksklusif ke thread worker baru.
 unsafe impl Send for TimerWorkerArgs {}
 
-pub(super) extern "win64" fn timer_worker_entry(raw_args: *mut u8) -> u32 {
-    if raw_args.is_null() {
-        return 0;
-    }
-    // SAFETY: `raw_args` berasal dari `Box::into_raw` di `k32_create_timer_queue_timer`.
-    let args = unsafe { Box::from_raw(raw_args.cast::<TimerWorkerArgs>()) };
+pub(super) fn timer_worker_entry(args: TimerWorkerArgs) -> u32 {
     let initial_due = args.shared.due_time_ms.load(Ordering::Acquire);
     let outcome =
         LinuxNtSyncDevice::wait_single_raw(args.device_fd, args.shared.stop_event, initial_due);

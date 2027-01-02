@@ -3,7 +3,6 @@
 
 extern crate alloc;
 
-use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -75,29 +74,19 @@ pub(super) extern "win64" fn k32_create_timer_queue_timer(
 
     TIMER_RECORDS.lock().push(Arc::clone(&shared));
 
-    let args = Box::into_raw(Box::new(TimerWorkerArgs {
+    let args = TimerWorkerArgs {
         callback: cb,
         param: parameter,
         device_fd,
         shared: Arc::clone(&shared),
-    }));
-    let th = win64_create_thread(
-        core::ptr::null_mut(),
-        0,
-        Some(timer_worker_entry),
-        args.cast::<u8>(),
-        0,
-        core::ptr::null_mut(),
-    );
-    if th == 0 {
-        // SAFETY: Thread gagal dijalankan sehingga `args` masih milik pemanggil.
-        unsafe { drop(Box::from_raw(args)) };
+    };
+    let Ok(worker) = crate::runtime::thread::spawn_typed_worker(args, timer_worker_entry) else {
         shared.cancelled.store(true, Ordering::Release);
         TIMER_RECORDS.lock().retain(|rec| rec.id != timer_id);
         trace_named_call("kernel32.dll", "CreateTimerQueueTimer", 0);
         return 0;
-    }
-    let _ = win64_close_handle(th);
+    };
+    worker.detach();
     // SAFETY: `ph_new_timer` telah divalidasi non-null.
     unsafe { *ph_new_timer = timer_id };
     trace_named_call("kernel32.dll", "CreateTimerQueueTimer", 1);
@@ -306,12 +295,7 @@ pub(super) fn signal_waitable_timer_if_alive(timer_handle: u64, timer_id: NtSync
     .unwrap_or(false)
 }
 
-pub(super) extern "win64" fn waitable_timer_worker(raw: *mut u8) -> u32 {
-    if raw.is_null() {
-        return 0;
-    }
-    // SAFETY: `raw` berasal dari `Box::into_raw` pada `k32_set_waitable_timer`.
-    let job = unsafe { Box::from_raw(raw.cast::<WaitableTimerDispatch>()) };
+pub(super) fn waitable_timer_worker(job: WaitableTimerDispatch) -> u32 {
     if !job.already_signaled_due {
         let outcome =
             LinuxNtSyncDevice::wait_single_raw(job.device_fd, job.stop_event.0, job.due_ms);
@@ -430,7 +414,7 @@ pub(crate) extern "win64" fn k32_set_waitable_timer(
                 let mut slot = shared.stop.lock();
                 *slot = Some(Arc::clone(&stop_event));
             }
-            let raw = Box::into_raw(Box::new(WaitableTimerDispatch {
+            let job = WaitableTimerDispatch {
                 shared,
                 stop_event,
                 device_fd,
@@ -438,20 +422,11 @@ pub(crate) extern "win64" fn k32_set_waitable_timer(
                 period_ms: repeat_ms,
                 gen_id: next_gen,
                 already_signaled_due,
-            }));
-            let th = win64_create_thread(
-                core::ptr::null_mut(),
-                0,
-                Some(waitable_timer_worker),
-                raw.cast::<u8>(),
-                0,
-                core::ptr::null_mut(),
-            );
-            if th == 0 {
-                // SAFETY: Thread gagal dibuat sehingga `raw` tetap dimiliki pemanggil.
-                unsafe { drop(Box::from_raw(raw)) };
-            } else {
-                let _ = win64_close_handle(th);
+            };
+            if let Ok(worker) =
+                crate::runtime::thread::spawn_typed_worker(job, waitable_timer_worker)
+            {
+                worker.detach();
             }
         }
     }

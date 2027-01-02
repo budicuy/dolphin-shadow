@@ -874,6 +874,11 @@ impl Drop for ThreadContext {
     fn drop(&mut self) {
         self.disable_sud();
         self.reset_gs();
+        let ole_raw = self.get_reserved_for_ole();
+        if ole_raw != 0 {
+            self.set_reserved_for_ole(0);
+            crate::win32::ole_tls::cleanup_reserved_for_ole(ole_raw);
+        }
         let allocator = MmapAllocator::new();
         for slot in &mut self.static_tls_blocks {
             if let Some(block) = slot.take()

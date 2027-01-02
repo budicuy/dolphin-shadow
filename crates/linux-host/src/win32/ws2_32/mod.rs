@@ -20,7 +20,6 @@ use reactor_io::*;
 
 extern crate alloc;
 
-pub(super) use alloc::boxed::Box;
 pub(super) use alloc::sync::Arc;
 pub(super) use alloc::vec::Vec;
 pub(super) use core::sync::atomic::{AtomicBool, AtomicI32, Ordering};
@@ -45,7 +44,7 @@ pub(super) use crate::platform::syscall::{
     sys_recvfrom, sys_sendto, sys_setsockopt, sys_shutdown, sys_socket, sys_write,
 };
 pub(super) use crate::debug::stub_log::StubReturnKind;
-pub(super) use crate::win32::kernel32::{win64_close_handle, win64_create_thread, with_active_runtime};
+pub(super) use crate::win32::kernel32::with_active_runtime;
 
 /// Handle sintetis modul builtin `ws2_32.dll`.
 pub use crate::win32::handles::BUILTIN_WS2_32_HANDLE;

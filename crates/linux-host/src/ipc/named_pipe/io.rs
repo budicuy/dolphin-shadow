@@ -41,27 +41,18 @@ pub(crate) extern "win64" fn k32_connect_named_pipe(h_pipe: u64, lp_overlapped: 
             (*lp_overlapped).internal_high = 0;
         }
         let _ = LinuxNtSyncDevice::reset_event_raw(pipe.io_done_event);
-        let pending = Box::into_raw(Box::new(PendingAccept {
+        let pending = PendingAccept {
             pipe: Arc::clone(&pipe),
             h_pipe,
             overlapped: SendOverlappedPtr(lp_overlapped),
-        }));
-        let th = win64_create_thread(
-            core::ptr::null_mut(),
-            0,
-            Some(async_accept_worker),
-            pending.cast::<u8>(),
-            0,
-            core::ptr::null_mut(),
-        );
-        if th == 0 {
-            // SAFETY: Thread gagal dibuat, sehingga ownership `pending` kembali ke sini.
-            let _ = unsafe { Box::from_raw(pending) };
+        };
+        let Ok(worker) = crate::runtime::thread::spawn_typed_worker(pending, async_accept_worker)
+        else {
             let _ = LinuxNtSyncDevice::set_event_raw(pipe.io_done_event);
             set_last_error_code(Win32Error::ERROR_NOT_ENOUGH_MEMORY.0);
             return 0;
-        }
-        *pipe.active_accept_thread.lock() = Some(th);
+        };
+        *pipe.active_accept_thread.lock() = Some(worker.into_raw_handle());
         set_last_error_code(ERROR_IO_PENDING);
         let sock_label = core::str::from_utf8(
             pipe.pipe_file_nul

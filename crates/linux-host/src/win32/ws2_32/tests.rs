@@ -1,6 +1,7 @@
 // Copyright (c) budicuy by dolphin developer 2026
 //! Unit test Winsock2 (`ws2_32.dll`).
 
+use crate::win32::kernel32::{win64_close_handle, win64_create_thread};
 use portable_executable::SymbolLookup;
 use windows_runtime::symbols::SymbolRegistry;
 

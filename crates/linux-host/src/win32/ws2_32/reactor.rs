@@ -245,11 +245,6 @@ pub(super) fn ensure_socket_reactor_started(owner_device_fd: i32) {
         return;
     };
     let stop = Arc::new(AtomicBool::new(false));
-    let worker_args = Box::into_raw(Box::new(SocketReactorWorkerArgs {
-        owner_device_fd,
-        wake_fd,
-        stop: Arc::clone(&stop),
-    }));
     {
         let mut reactors = SOCKET_REACTORS.lock();
         if let Some(existing) = reactors
@@ -258,8 +253,6 @@ pub(super) fn ensure_socket_reactor_started(owner_device_fd: i32) {
         {
             let existing_wake = existing.wake_fd;
             drop(reactors);
-            // SAFETY: Thread belum diluncurkan sehingga ownership `worker_args` kembali ke sini.
-            let _ = unsafe { Box::from_raw(worker_args) };
             let _ = sys_close(wake_fd);
             signal_reactor_eventfd(existing_wake);
             return;
@@ -270,28 +263,22 @@ pub(super) fn ensure_socket_reactor_started(owner_device_fd: i32) {
             stop: Arc::clone(&stop),
         });
     }
-    let th = win64_create_thread(
-        core::ptr::null_mut(),
-        0,
-        Some(socket_reactor_worker),
-        worker_args.cast::<u8>(),
-        0,
-        core::ptr::null_mut(),
-    );
-    if th == 0 {
+    let worker_args = SocketReactorWorkerArgs {
+        owner_device_fd,
+        wake_fd,
+        stop,
+    };
+    let Ok(worker) = crate::runtime::thread::spawn_typed_worker(worker_args, socket_reactor_worker)
+    else {
         SOCKET_REACTORS.lock().retain(|r| r.wake_fd.as_raw() != wake_fd.as_raw());
-        // SAFETY: Thread gagal dibuat sehingga ownership `worker_args` kembali ke sini.
-        let _ = unsafe { Box::from_raw(worker_args) };
         let _ = sys_close(wake_fd);
         return;
-    }
-    let _ = win64_close_handle(th);
+    };
+    worker.detach();
     signal_reactor_eventfd(wake_fd);
 }
 
-pub(super) extern "win64" fn socket_reactor_worker(raw: *mut u8) -> u32 {
-    // SAFETY: `raw` berasal dari `Box::into_raw(Box::new(SocketReactorWorkerArgs { ... }))`.
-    let args = unsafe { Box::from_raw(raw.cast::<SocketReactorWorkerArgs>()) };
+pub(super) fn socket_reactor_worker(args: SocketReactorWorkerArgs) -> u32 {
     let mut pollfds: Vec<PollFdLayout> = Vec::new();
     let mut to_signal: SmallVec<[NtSyncObjectId; 8]> = SmallVec::new();
     type CompletedSocketIo = (u64, usize, Option<NtSyncObjectId>, Result<u32, i32>);
