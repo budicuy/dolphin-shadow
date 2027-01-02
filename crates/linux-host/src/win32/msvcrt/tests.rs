@@ -925,4 +925,88 @@ mod crt_plugins_tests {
         assert!(missing.is_null());
         assert!(msvcrt_getenv(core::ptr::null()).is_null());
     }
+
+    #[test]
+    fn ucrt_startup_argv_and_pgmptr_init_once_without_static_mut() {
+        let p_argc = ucrt_startup_math::crt_p_argc();
+        let p_argv = ucrt_startup_math::crt_p_argv();
+        let p_wargv = ucrt_startup_math::crt_p_wargv();
+        let p_pgm = ucrt_startup_math::crt_p_pgmptr();
+        let p_wpgm = ucrt_startup_math::crt_p_wpgmptr();
+        let p_env = ucrt_startup_math::crt_p_environ();
+        let p_wenv = ucrt_startup_math::crt_p_wenviron();
+        let errlist = ucrt_startup_math::crt_sys_errlist();
+        assert!(!p_argc.is_null() && !p_argv.is_null() && !p_wargv.is_null());
+        assert!(!p_pgm.is_null() && !p_wpgm.is_null() && !p_env.is_null() && !p_wenv.is_null());
+        assert!(!errlist.is_null());
+        assert_eq!(p_argv, ucrt_startup_math::crt_p_argv());
+        assert_eq!(p_pgm, ucrt_startup_math::crt_p_pgmptr());
+        assert_eq!(
+            ucrt_startup_math::argv_init_state_for_test(),
+            2,
+            "ensure_argv_initialized must settle in READY state (2)"
+        );
+    }
+
+    #[test]
+    fn ucrt_localtime_isolated_per_thread_without_data_race() {
+        extern crate std;
+        let t1 = std::thread::spawn(|| {
+            let Ok(mut ctx) = crate::runtime::thread::ThreadContext::allocate(
+                0x1_4000_0000,
+                0x7FFF_1000,
+                0x7FFF_0000,
+            ) else {
+                panic!("ThreadContext::allocate failed");
+            };
+            let self_ptr = core::ptr::from_mut(&mut ctx);
+            ctx.set_host_context_ptr(self_ptr);
+            assert_eq!(ctx.install_gs(), Ok(()));
+            let epoch_2020: i64 = 1_577_836_800; // 2020-01-01 00:00:00 UTC -> tm_year = 120
+            let ptr = ucrt_startup_math::crt_gmtime64(&epoch_2020);
+            assert_eq!(ptr, ctx.crt_tm_buf_mut_ptr());
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            // SAFETY: `ptr` menunjuk `ctx.crt_tm_buf` milik thread ini (9 x i32).
+            let tm_year = unsafe { ptr.add(5).read_unaligned() };
+            assert_eq!(tm_year, 120);
+            ptr.addr()
+        });
+        let t2 = std::thread::spawn(|| {
+            let Ok(mut ctx) = crate::runtime::thread::ThreadContext::allocate(
+                0x1_4000_0000,
+                0x7FFF_1000,
+                0x7FFF_0000,
+            ) else {
+                panic!("ThreadContext::allocate failed");
+            };
+            let self_ptr = core::ptr::from_mut(&mut ctx);
+            ctx.set_host_context_ptr(self_ptr);
+            assert_eq!(ctx.install_gs(), Ok(()));
+            let epoch_2026: i64 = 1_767_225_600; // 2026-01-01 00:00:00 UTC -> tm_year = 126
+            let ptr = ucrt_startup_math::crt_gmtime64(&epoch_2026);
+            assert_eq!(ptr, ctx.crt_tm_buf_mut_ptr());
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            // SAFETY: `ptr` menunjuk `ctx.crt_tm_buf` milik thread ini (9 x i32).
+            let tm_year = unsafe { ptr.add(5).read_unaligned() };
+            assert_eq!(tm_year, 126);
+            ptr.addr()
+        });
+        let a1 = t1.join().unwrap_or_else(|_| panic!("t1 panicked"));
+        let a2 = t2.join().unwrap_or_else(|_| panic!("t2 panicked"));
+        assert_ne!(a1, a2, "per-thread struct tm buffers must be distinct");
+    }
+
+    #[test]
+    fn msvcrt_standard_iob_preserves_abi_stride_without_static_mut() {
+        let base = msvcrt_iob_func();
+        assert!(!base.is_null());
+        let stride = core::mem::size_of::<CrtFile>();
+        for idx in 0..3usize {
+            let slot = ucrt::ucrt_acrt_iob_func(u32::try_from(idx).unwrap_or(0));
+            assert_eq!(slot.addr(), base.addr() + idx * stride);
+            assert_eq!(is_standard_iob(slot), Some(idx));
+        }
+        assert!(ucrt::ucrt_acrt_iob_func(3).is_null());
+        assert_eq!(is_standard_iob(core::ptr::null_mut()), None);
+    }
 }

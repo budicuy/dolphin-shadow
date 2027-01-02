@@ -405,7 +405,7 @@ pub(crate) extern "win64" fn msvcrt_abort() -> ! {
 /// # Safety
 /// `stream` tidak boleh null dan tidak boleh digunakan bersamaan dari luar kontrak CRT.
 pub(super) fn is_standard_iob(stream: *mut CrtFile) -> Option<usize> {
-    let base = core::ptr::addr_of!(STANDARD_IOB).addr();
+    let base = STANDARD_IOB.as_ptr().addr();
     let target = stream.addr();
     let stride = core::mem::size_of::<CrtFile>();
     let delta = target.checked_sub(base)?;
@@ -467,7 +467,7 @@ pub(crate) extern "win64" fn msvcrt_mb_cur_max_func() -> i32 {
 }
 
 pub(crate) extern "win64" fn msvcrt_iob_func() -> *mut CrtFile {
-    let ptr = core::ptr::addr_of_mut!(STANDARD_IOB).cast::<CrtFile>();
+    let ptr = STANDARD_IOB.as_ptr();
     trace_named_call(
         "msvcrt.dll",
         "__iob_func",

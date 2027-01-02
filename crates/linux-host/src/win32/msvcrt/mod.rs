@@ -158,7 +158,20 @@ pub(super) fn crt_file_has_flag(stream: *mut CrtFile, flag: u8) -> bool {
     .unwrap_or(false)
 }
 
-static mut STANDARD_IOB: [CrtFile; 3] = [
+#[repr(transparent)]
+pub(super) struct SyncStandardIob(core::cell::UnsafeCell<[CrtFile; 3]>);
+
+// SAFETY: Akses pointer `STANDARD_IOB` mengikuti kontrak ABI CRT (`stdin`/`stdout`/`stderr`
+// dengan alamat serta stride tetap 3 * `size_of::<CrtFile>()`).
+unsafe impl Sync for SyncStandardIob {}
+
+impl SyncStandardIob {
+    pub(super) fn as_ptr(&self) -> *mut CrtFile {
+        self.0.get().cast::<CrtFile>()
+    }
+}
+
+pub(super) static STANDARD_IOB: SyncStandardIob = SyncStandardIob(core::cell::UnsafeCell::new([
     CrtFile {
         fd: FileDescriptor::STANDARD_INPUT,
         open: true,
@@ -189,7 +202,7 @@ static mut STANDARD_IOB: [CrtFile; 3] = [
         buf_cnt: 0,
         reserved: [0; 12],
     },
-];
+]));
 
 const C_WIDE_DOT: [u16; 2] = [b'.' as u16, 0];
 const C_WIDE_EMPTY: [u16; 1] = [0];

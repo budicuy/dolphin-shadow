@@ -1,13 +1,28 @@
 // Copyright (c) budicuy by dolphin developer 2026
 //! Startup MSVC UCRT (`__p__*`, `_get_*_winmain_command_line`, env/argv) serta string/math/heap umum UE4.
 
-use core::sync::atomic::{AtomicI32, AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicI32, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
 use portable_executable::VirtualAddress;
 
 use super::memory_io::{msvcrt_calloc, msvcrt_malloc, msvcrt_realloc};
 use super::ucrt::ucrt_stdio_common_vsprintf;
 use super::ucrt_ext::ext_stdio_common_vswprintf_s;
+use crate::runtime::sync_primitives::FutexLock;
+use crate::runtime::thread::ThreadContext;
 use crate::win32::kernel32::{k32_get_command_line_a, k32_get_command_line_w};
+
+const _: () = assert!(core::mem::size_of::<AtomicPtr<u8>>() == 8);
+const _: () = assert!(core::mem::size_of::<AtomicPtr<*mut u8>>() == 8);
+
+#[repr(transparent)]
+struct SyncConstPtr(*const u8);
+
+// SAFETY: `SyncConstPtr` hanya menyimpan pointer read-only ke literal statis `'static`.
+unsafe impl Sync for SyncConstPtr {}
+
+const ARGV_UNINIT: u32 = 0;
+const ARGV_INITING: u32 = 1;
+const ARGV_READY: u32 = 2;
 
 static CRT_COMMODE: AtomicI32 = AtomicI32::new(0);
 static CRT_FMODE: AtomicI32 = AtomicI32::new(0x4000);
@@ -16,36 +31,86 @@ static CRT_DAYLIGHT: AtomicI32 = AtomicI32::new(0);
 static CRT_DSTBIAS: AtomicI32 = AtomicI32::new(0);
 static CRT_MB_CUR_MAX: AtomicI32 = AtomicI32::new(1);
 static TZ_UTC: &[u8] = b"UTC\0";
-static mut CRT_TZNAME: [*mut u8; 2] = [TZ_UTC.as_ptr().cast_mut(), TZ_UTC.as_ptr().cast_mut()];
-static mut CRT_TM_STATIC: [i32; 9] = [0; 9];
+static CRT_TZNAME: [AtomicPtr<u8>; 2] = [
+    AtomicPtr::new(TZ_UTC.as_ptr().cast_mut()),
+    AtomicPtr::new(TZ_UTC.as_ptr().cast_mut()),
+];
+static FALLBACK_TM: FutexLock<[i32; 9]> = FutexLock::new([0; 9]);
 static CRT_DOSERRNO: AtomicU32 = AtomicU32::new(0);
 static CRT_ARGC: AtomicI32 = AtomicI32::new(1);
 static CRT_NEW_MODE: AtomicI32 = AtomicI32::new(0);
 static CRT_INV_HANDLER: AtomicUsize = AtomicUsize::new(0);
 static CRT_PURE_HANDLER: AtomicUsize = AtomicUsize::new(0);
 
-static mut EMPTY_CHAR_PTRS: [*mut u8; 2] = [core::ptr::null_mut(), core::ptr::null_mut()];
-static mut EMPTY_WCHAR_PTRS: [*mut u16; 2] = [core::ptr::null_mut(), core::ptr::null_mut()];
-static mut CRT_ENVIRON_PTR: *mut *mut u8 = core::ptr::addr_of_mut!(EMPTY_CHAR_PTRS).cast();
-static mut CRT_WENVIRON_PTR: *mut *mut u16 = core::ptr::addr_of_mut!(EMPTY_WCHAR_PTRS).cast();
-static mut CRT_PGMPTR: *mut u8 = core::ptr::null_mut();
-static mut CRT_WPGMPTR: *mut u16 = core::ptr::null_mut();
-static mut CRT_ARGV_ARR: [*mut u8; 64] = [core::ptr::null_mut(); 64];
-static mut CRT_WARGV_ARR: [*mut u16; 64] = [core::ptr::null_mut(); 64];
-static mut CRT_ARGV_PTR: *mut *mut u8 = core::ptr::addr_of_mut!(CRT_ARGV_ARR).cast();
-static mut CRT_WARGV_PTR: *mut *mut u16 = core::ptr::addr_of_mut!(CRT_WARGV_ARR).cast();
-static ARGV_INIT: AtomicU32 = AtomicU32::new(0);
+static EMPTY_CHAR_PTRS: [AtomicPtr<u8>; 2] = [
+    AtomicPtr::new(core::ptr::null_mut()),
+    AtomicPtr::new(core::ptr::null_mut()),
+];
+static EMPTY_WCHAR_PTRS: [AtomicPtr<u16>; 2] = [
+    AtomicPtr::new(core::ptr::null_mut()),
+    AtomicPtr::new(core::ptr::null_mut()),
+];
+static CRT_ENVIRON_PTR: AtomicPtr<*mut u8> = AtomicPtr::new(core::ptr::null_mut());
+static CRT_WENVIRON_PTR: AtomicPtr<*mut u16> = AtomicPtr::new(core::ptr::null_mut());
+static CRT_PGMPTR: AtomicPtr<u8> = AtomicPtr::new(core::ptr::null_mut());
+static CRT_WPGMPTR: AtomicPtr<u16> = AtomicPtr::new(core::ptr::null_mut());
+static CRT_ARGV_ARR: [AtomicPtr<u8>; 64] = [const { AtomicPtr::new(core::ptr::null_mut()) }; 64];
+static CRT_WARGV_ARR: [AtomicPtr<u16>; 64] = [const { AtomicPtr::new(core::ptr::null_mut()) }; 64];
+static CRT_ARGV_PTR: AtomicPtr<*mut u8> = AtomicPtr::new(core::ptr::null_mut());
+static CRT_WARGV_PTR: AtomicPtr<*mut u16> = AtomicPtr::new(core::ptr::null_mut());
+static ARGV_INIT: AtomicU32 = AtomicU32::new(ARGV_UNINIT);
 
 static SYS_ERRLIST_STR: &[u8] = b"No error\0";
-static mut SYS_ERRLIST_ARR: [*const u8; 1] = [SYS_ERRLIST_STR.as_ptr()];
+static SYS_ERRLIST_ARR: [SyncConstPtr; 1] = [SyncConstPtr(SYS_ERRLIST_STR.as_ptr())];
+
+fn ensure_env_ptrs_initialized() {
+    if CRT_ENVIRON_PTR.load(Ordering::Acquire).is_null() {
+        let _ = CRT_ENVIRON_PTR.compare_exchange(
+            core::ptr::null_mut(),
+            EMPTY_CHAR_PTRS.as_ptr().cast::<*mut u8>().cast_mut(),
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
+    if CRT_WENVIRON_PTR.load(Ordering::Acquire).is_null() {
+        let _ = CRT_WENVIRON_PTR.compare_exchange(
+            core::ptr::null_mut(),
+            EMPTY_WCHAR_PTRS.as_ptr().cast::<*mut u16>().cast_mut(),
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
+}
 
 fn ensure_argv_initialized() {
-    if ARGV_INIT.swap(1, Ordering::AcqRel) != 0 {
+    if ARGV_INIT.load(Ordering::Acquire) == ARGV_READY {
         return;
     }
+    if ARGV_INIT
+        .compare_exchange(ARGV_UNINIT, ARGV_INITING, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        while ARGV_INIT.load(Ordering::Acquire) != ARGV_READY {
+            core::hint::spin_loop();
+        }
+        return;
+    }
+    let _ = CRT_ARGV_PTR.compare_exchange(
+        core::ptr::null_mut(),
+        CRT_ARGV_ARR.as_ptr().cast::<*mut u8>().cast_mut(),
+        Ordering::AcqRel,
+        Ordering::Acquire,
+    );
+    let _ = CRT_WARGV_PTR.compare_exchange(
+        core::ptr::null_mut(),
+        CRT_WARGV_ARR.as_ptr().cast::<*mut u16>().cast_mut(),
+        Ordering::AcqRel,
+        Ordering::Acquire,
+    );
     let cmd_a = k32_get_command_line_a();
     let cmd_w = k32_get_command_line_w();
-    // SAFETY: `CRT_ARGV_ARR`/`CRT_WARGV_ARR` diinisialisasi sekali saat startup CRT.
+    // SAFETY: `ARGV_INIT` CAS 3-state menjamin hanya satu thread yang mengisi `CRT_ARGV_ARR` dan
+    // `CRT_WARGV_ARR` sebelum mempublikasikan `ARGV_READY` dengan urutan `Release`.
     unsafe {
         if !cmd_a.is_null() {
             let mut len = 0usize;
@@ -64,7 +129,7 @@ fn ensure_argv_initialized() {
                     if i >= len { break; }
                     let in_q = buf.add(i).read() == b'"';
                     if in_q { i += 1; }
-                    CRT_ARGV_ARR[argc] = buf.add(i);
+                    CRT_ARGV_ARR[argc].store(buf.add(i), Ordering::Release);
                     argc += 1;
                     while i < len {
                         let c = buf.add(i).read();
@@ -76,8 +141,8 @@ fn ensure_argv_initialized() {
                         i += 1;
                     }
                 }
-                CRT_ARGV_ARR[argc] = core::ptr::null_mut();
-                CRT_PGMPTR = CRT_ARGV_ARR[0];
+                CRT_ARGV_ARR[argc].store(core::ptr::null_mut(), Ordering::Release);
+                CRT_PGMPTR.store(CRT_ARGV_ARR[0].load(Ordering::Acquire), Ordering::Release);
                 CRT_ARGC.store(i32::try_from(argc.max(1)).unwrap_or(1), Ordering::Release);
             }
         }
@@ -98,7 +163,7 @@ fn ensure_argv_initialized() {
                     if i >= len { break; }
                     let in_q = buf.add(i).read_unaligned() == u16::from(b'"');
                     if in_q { i += 1; }
-                    CRT_WARGV_ARR[argc] = buf.add(i);
+                    CRT_WARGV_ARR[argc].store(buf.add(i), Ordering::Release);
                     argc += 1;
                     while i < len {
                         let c = buf.add(i).read_unaligned();
@@ -110,14 +175,20 @@ fn ensure_argv_initialized() {
                         i += 1;
                     }
                 }
-                CRT_WARGV_ARR[argc] = core::ptr::null_mut();
-                CRT_WPGMPTR = CRT_WARGV_ARR[0];
+                CRT_WARGV_ARR[argc].store(core::ptr::null_mut(), Ordering::Release);
+                CRT_WPGMPTR.store(CRT_WARGV_ARR[0].load(Ordering::Acquire), Ordering::Release);
                 if argc > 0 {
                     CRT_ARGC.store(i32::try_from(argc).unwrap_or(1), Ordering::Release);
                 }
             }
         }
     }
+    ARGV_INIT.store(ARGV_READY, Ordering::Release);
+}
+
+#[cfg(test)]
+pub(super) fn argv_init_state_for_test() -> u32 {
+    ARGV_INIT.load(Ordering::Acquire)
 }
 
 extern "win64" fn crt_p_commode() -> *mut i32 {
@@ -129,34 +200,36 @@ extern "win64" fn crt_p_fmode() -> *mut i32 {
 extern "win64" fn crt_doserrno() -> *mut u32 {
     core::ptr::addr_of!(CRT_DOSERRNO).cast::<u32>().cast_mut()
 }
-extern "win64" fn crt_sys_errlist() -> *const *const u8 {
-    core::ptr::addr_of!(SYS_ERRLIST_ARR).cast()
+pub(super) extern "win64" fn crt_sys_errlist() -> *const *const u8 {
+    SYS_ERRLIST_ARR.as_ptr().cast()
 }
-extern "win64" fn crt_p_argc() -> *mut i32 {
+pub(super) extern "win64" fn crt_p_argc() -> *mut i32 {
     ensure_argv_initialized();
     core::ptr::addr_of!(CRT_ARGC).cast::<i32>().cast_mut()
 }
-extern "win64" fn crt_p_argv() -> *mut *mut *mut u8 {
+pub(super) extern "win64" fn crt_p_argv() -> *mut *mut *mut u8 {
     ensure_argv_initialized();
-    core::ptr::addr_of_mut!(CRT_ARGV_PTR)
+    CRT_ARGV_PTR.as_ptr()
 }
-extern "win64" fn crt_p_wargv() -> *mut *mut *mut u16 {
+pub(super) extern "win64" fn crt_p_wargv() -> *mut *mut *mut u16 {
     ensure_argv_initialized();
-    core::ptr::addr_of_mut!(CRT_WARGV_PTR)
+    CRT_WARGV_PTR.as_ptr()
 }
-extern "win64" fn crt_p_environ() -> *mut *mut *mut u8 {
-    core::ptr::addr_of_mut!(CRT_ENVIRON_PTR)
+pub(super) extern "win64" fn crt_p_environ() -> *mut *mut *mut u8 {
+    ensure_env_ptrs_initialized();
+    CRT_ENVIRON_PTR.as_ptr()
 }
-extern "win64" fn crt_p_wenviron() -> *mut *mut *mut u16 {
-    core::ptr::addr_of_mut!(CRT_WENVIRON_PTR)
+pub(super) extern "win64" fn crt_p_wenviron() -> *mut *mut *mut u16 {
+    ensure_env_ptrs_initialized();
+    CRT_WENVIRON_PTR.as_ptr()
 }
-extern "win64" fn crt_p_pgmptr() -> *mut *mut u8 {
+pub(super) extern "win64" fn crt_p_pgmptr() -> *mut *mut u8 {
     ensure_argv_initialized();
-    core::ptr::addr_of_mut!(CRT_PGMPTR)
+    CRT_PGMPTR.as_ptr()
 }
-extern "win64" fn crt_p_wpgmptr() -> *mut *mut u16 {
+pub(super) extern "win64" fn crt_p_wpgmptr() -> *mut *mut u16 {
     ensure_argv_initialized();
-    core::ptr::addr_of_mut!(CRT_WPGMPTR)
+    CRT_WPGMPTR.as_ptr()
 }
 extern "win64" fn crt_configure_wide_argv(_mode: i32) -> i32 {
     ensure_argv_initialized();
@@ -164,10 +237,10 @@ extern "win64" fn crt_configure_wide_argv(_mode: i32) -> i32 {
 }
 extern "win64" fn crt_initialize_wide_environment() -> i32 { 0 }
 extern "win64" fn crt_get_initial_narrow_env() -> *mut *mut u8 {
-    core::ptr::addr_of_mut!(EMPTY_CHAR_PTRS).cast()
+    EMPTY_CHAR_PTRS.as_ptr().cast::<*mut u8>().cast_mut()
 }
 extern "win64" fn crt_get_initial_wide_env() -> *mut *mut u16 {
-    core::ptr::addr_of_mut!(EMPTY_WCHAR_PTRS).cast()
+    EMPTY_WCHAR_PTRS.as_ptr().cast::<*mut u16>().cast_mut()
 }
 
 extern "win64" fn crt_get_wide_winmain_cmdline() -> *const u16 {
@@ -558,7 +631,7 @@ extern "win64" fn crt_dstbias() -> *mut i32 {
     core::ptr::addr_of!(CRT_DSTBIAS).cast::<i32>().cast_mut()
 }
 extern "win64" fn crt_tzname() -> *mut *mut u8 {
-    core::ptr::addr_of_mut!(CRT_TZNAME).cast()
+    CRT_TZNAME.as_ptr().cast::<*mut u8>().cast_mut()
 }
 extern "win64" fn crt_tzset() {}
 extern "win64" fn crt_get_timezone(out: *mut i32) -> i32 {
@@ -611,14 +684,14 @@ extern "win64" fn crt_get_pgmptr(out: *mut *mut u8) -> i32 {
     ensure_argv_initialized();
     if out.is_null() { return 22; }
     // SAFETY: Output pointer was null-checked and must be writable per Win32/CRT ABI contract.
-    unsafe { out.write_unaligned(CRT_PGMPTR) };
+    unsafe { out.write_unaligned(CRT_PGMPTR.load(Ordering::Acquire)) };
     0
 }
 extern "win64" fn crt_get_wpgmptr(out: *mut *mut u16) -> i32 {
     ensure_argv_initialized();
     if out.is_null() { return 22; }
     // SAFETY: Output pointer was null-checked and must be writable per Win32/CRT ABI contract.
-    unsafe { out.write_unaligned(CRT_WPGMPTR) };
+    unsafe { out.write_unaligned(CRT_WPGMPTR.load(Ordering::Acquire)) };
     0
 }
 extern "win64" fn crt_get_fmode(out: *mut i32) -> i32 {
@@ -710,16 +783,24 @@ extern "win64" fn crt_gmtime64_s(out_tm: *mut i32, timer: *const i64) -> i32 {
     0
 }
 
-extern "win64" fn crt_gmtime64(timer: *const i64) -> *mut i32 {
+pub(super) extern "win64" fn crt_gmtime64(timer: *const i64) -> *mut i32 {
     if timer.is_null() { return core::ptr::null_mut(); }
     // SAFETY: Input pointer was null-checked and must be readable per Win32/CRT ABI contract.
     let secs = unsafe { timer.read_unaligned() };
     let tm = unix_secs_to_tm(secs);
-    // SAFETY: CRT ABI caller guarantees passed pointer/buffer validity and bounds.
-    unsafe {
-        CRT_TM_STATIC = tm;
-        core::ptr::addr_of_mut!(CRT_TM_STATIC).cast()
+    // SAFETY: `current_thread_context` mengembalikan `None` bila `GS` belum terpasang.
+    if let Some(ctx) = unsafe { ThreadContext::current_thread_context() } {
+        // SAFETY: `ctx` valid selama thread aktif berjalan sehingga `crt_tm_buf` eksklusif.
+        let buf = unsafe { (*ctx).crt_tm_buf_mut_ptr() };
+        for (i, &v) in tm.iter().enumerate() {
+            // SAFETY: `buf` menunjuk `[i32; 9]` milik eksklusif `ThreadContext` thread ini.
+            unsafe { buf.add(i).write_unaligned(v) };
+        }
+        return buf;
     }
+    let mut guard = FALLBACK_TM.lock();
+    *guard = tm;
+    guard.as_mut_ptr()
 }
 
 extern "win64" fn crt_mktime64(tm_ptr: *mut i32) -> i64 {

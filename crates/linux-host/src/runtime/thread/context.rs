@@ -37,6 +37,7 @@ pub struct ThreadContext {
     pub(super) call_ring: CallRing,
     pub(super) exception_dispatch_stack: [Option<X64Context>; MAX_EXCEPTION_DISPATCH_DEPTH],
     pub(super) exception_dispatch_depth: usize,
+    pub(super) crt_tm_buf: [i32; 9],
 }
 
 impl ThreadContext {
@@ -239,6 +240,7 @@ impl ThreadContext {
             call_ring: CallRing::new(),
             exception_dispatch_stack: [None; MAX_EXCEPTION_DISPATCH_DEPTH],
             exception_dispatch_depth: 0,
+            crt_tm_buf: [0; 9],
         })
     }
 
@@ -340,6 +342,7 @@ impl ThreadContext {
             call_ring: CallRing::new(),
             exception_dispatch_stack: [None; MAX_EXCEPTION_DISPATCH_DEPTH],
             exception_dispatch_depth: 0,
+            crt_tm_buf: [0; 9],
         })
     }
 
@@ -858,6 +861,13 @@ impl ThreadContext {
         self.teb_mut().reserved_for_ole = ptr;
     }
 
+    /// crt_tm_buf_mut_ptr - Mengembalikan pointer buffer `struct tm` per-thread untuk `localtime`/`gmtime`.
+    ///
+    /// # Returns
+    /// Pointer `*mut i32` menuju array `[i32; 9]` milik eksklusif `ThreadContext` ini.
+    pub fn crt_tm_buf_mut_ptr(&mut self) -> *mut i32 {
+        self.crt_tm_buf.as_mut_ptr()
+    }
 }
 
 impl Drop for ThreadContext {
