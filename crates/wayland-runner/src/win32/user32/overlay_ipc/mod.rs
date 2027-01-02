@@ -99,18 +99,46 @@ const _: () = assert!(core::mem::size_of::<OverlayInputEvent>() == 48);
 
 impl OverlayInputEvent {
     fn to_bytes(self) -> [u8; 48] {
-        // SAFETY: `OverlayInputEvent` adalah struct POD `#[repr(C)]` 48 byte tanpa padding.
-        unsafe { core::mem::transmute(self) }
+        use windows_runtime::core::bytes::{write_u16_le, write_u32_le, write_u64_le};
+        let mut buf = [0u8; 48];
+        buf[0] = self.kind;
+        buf[1] = self.pressed;
+        buf[2] = self.mods;
+        buf[3] = self.text_len;
+        let _ = write_u32_le(&mut buf, 4, self.key_or_btn);
+        let _ = write_u32_le(&mut buf, 8, self.x.cast_unsigned());
+        let _ = write_u32_le(&mut buf, 12, self.y.cast_unsigned());
+        let _ = write_u16_le(&mut buf, 16, self.v_delta_120.cast_unsigned());
+        let _ = write_u16_le(&mut buf, 18, self.h_delta_120.cast_unsigned());
+        let _ = write_u32_le(&mut buf, 20, self.time_ms);
+        let _ = write_u64_le(&mut buf, 24, self.owner_hwnd);
+        let _ = write_u64_le(&mut buf, 32, self.child_hwnd);
+        buf[40..48].copy_from_slice(&self.text);
+        buf
     }
 
     fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        use windows_runtime::core::bytes::{read_u16_le, read_u32_le, read_u64_le};
         if bytes.len() != 48 {
             return None;
         }
-        let mut buf = [0u8; 48];
-        buf.copy_from_slice(bytes);
-        // SAFETY: Semua pola bit valid untuk field integer/`u8` struct POD `OverlayInputEvent`.
-        Some(unsafe { core::mem::transmute::<[u8; 48], Self>(buf) })
+        let mut text = [0u8; 8];
+        text.copy_from_slice(&bytes[40..48]);
+        Some(Self {
+            kind: bytes[0],
+            pressed: bytes[1],
+            mods: bytes[2],
+            text_len: bytes[3],
+            key_or_btn: read_u32_le(bytes, 4)?,
+            x: read_u32_le(bytes, 8)?.cast_signed(),
+            y: read_u32_le(bytes, 12)?.cast_signed(),
+            v_delta_120: read_u16_le(bytes, 16)?.cast_signed(),
+            h_delta_120: read_u16_le(bytes, 18)?.cast_signed(),
+            time_ms: read_u32_le(bytes, 20)?,
+            owner_hwnd: read_u64_le(bytes, 24)?,
+            child_hwnd: read_u64_le(bytes, 32)?,
+            text,
+        })
     }
 }
 

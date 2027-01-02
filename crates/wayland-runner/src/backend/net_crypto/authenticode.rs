@@ -37,24 +37,17 @@ fn load_auth_api() -> Result<&'static AuthCryptoApi, u32> {
             .or_else(|_| DynamicLibrary::open("libcrypto.so.4"))
             .or_else(|_| DynamicLibrary::open("libcrypto.so"))?;
         let leaked: &'static DynamicLibrary = Box::leak(Box::new(lib));
-        let d2i_p = leaked.symbol("d2i_X509")?;
-        let free_p = leaked.symbol("X509_free")?;
-        let subj_p = leaked.symbol("X509_get_subject_name")?;
-        let iss_p = leaked.symbol("X509_get_issuer_name")?;
-        let cmp_p = leaked.symbol("X509_NAME_cmp")?;
-        let pkey_p = leaked.symbol("X509_get0_pubkey")?;
-        let ver_p = leaked.symbol("X509_verify")?;
         // SAFETY: Seluruh simbol diresolve dari `libcrypto.so` sesuai ABI C OpenSSL 3/4.
         unsafe {
             Ok(AuthCryptoApi {
                 _lib: leaked,
-                d2i_x509: core::mem::transmute::<*mut c_void, D2iX509Fn>(d2i_p.as_ptr()),
-                x509_free: core::mem::transmute::<*mut c_void, X509FreeFn>(free_p.as_ptr()),
-                get_subject_name: core::mem::transmute::<*mut c_void, X509GetNameFn>(subj_p.as_ptr()),
-                get_issuer_name: core::mem::transmute::<*mut c_void, X509GetNameFn>(iss_p.as_ptr()),
-                name_cmp: core::mem::transmute::<*mut c_void, X509NameCmpFn>(cmp_p.as_ptr()),
-                get0_pubkey: core::mem::transmute::<*mut c_void, X509Get0PubkeyFn>(pkey_p.as_ptr()),
-                verify: core::mem::transmute::<*mut c_void, X509VerifyFn>(ver_p.as_ptr()),
+                d2i_x509: leaked.symbol_as("d2i_X509")?,
+                x509_free: leaked.symbol_as("X509_free")?,
+                get_subject_name: leaked.symbol_as("X509_get_subject_name")?,
+                get_issuer_name: leaked.symbol_as("X509_get_issuer_name")?,
+                name_cmp: leaked.symbol_as("X509_NAME_cmp")?,
+                get0_pubkey: leaked.symbol_as("X509_get0_pubkey")?,
+                verify: leaked.symbol_as("X509_verify")?,
             })
         }
     });

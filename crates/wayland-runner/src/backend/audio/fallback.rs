@@ -98,15 +98,9 @@ pub fn try_open_pulse(
     // SAFETY: Seluruh simbol cocok dengan ABI publik `libpulse-simple.so.0`.
     let (pa_new, pa_write, pa_free): (FnPaSimpleNew, FnPaSimpleWrite, FnPaSimpleFree) = unsafe {
         (
-            core::mem::transmute::<*mut c_void, FnPaSimpleNew>(
-                lib.symbol("pa_simple_new").ok()?.as_ptr(),
-            ),
-            core::mem::transmute::<*mut c_void, FnPaSimpleWrite>(
-                lib.symbol("pa_simple_write").ok()?.as_ptr(),
-            ),
-            core::mem::transmute::<*mut c_void, FnPaSimpleFree>(
-                lib.symbol("pa_simple_free").ok()?.as_ptr(),
-            ),
+            lib.symbol_as("pa_simple_new").ok()?,
+            lib.symbol_as("pa_simple_write").ok()?,
+            lib.symbol_as("pa_simple_free").ok()?,
         )
     };
     let spec = PaSampleSpec {
@@ -215,28 +209,15 @@ pub fn try_open_alsa(
         FnSndPcmClose,
     ) = unsafe {
         (
-            core::mem::transmute::<*mut c_void, FnSndPcmOpen>(
-                lib.symbol("snd_pcm_open").ok()?.as_ptr(),
-            ),
-            core::mem::transmute::<*mut c_void, FnSndPcmSetParams>(
-                lib.symbol("snd_pcm_set_params").ok()?.as_ptr(),
-            ),
-            core::mem::transmute::<*mut c_void, FnSndPcmWritei>(
-                lib.symbol("snd_pcm_writei").ok()?.as_ptr(),
-            ),
-            core::mem::transmute::<*mut c_void, FnSndPcmPrepare>(
-                lib.symbol("snd_pcm_prepare").ok()?.as_ptr(),
-            ),
-            core::mem::transmute::<*mut c_void, FnSndPcmClose>(
-                lib.symbol("snd_pcm_close").ok()?.as_ptr(),
-            ),
+            lib.symbol_as("snd_pcm_open").ok()?,
+            lib.symbol_as("snd_pcm_set_params").ok()?,
+            lib.symbol_as("snd_pcm_writei").ok()?,
+            lib.symbol_as("snd_pcm_prepare").ok()?,
+            lib.symbol_as("snd_pcm_close").ok()?,
         )
     };
     // SAFETY: `snd_pcm_resume` bersifat opsional; signature cocok dengan ABI `libasound.so.2`.
-    let pcm_resume: Option<FnSndPcmResume> = lib
-        .symbol("snd_pcm_resume")
-        .ok()
-        .map(|sym| unsafe { core::mem::transmute::<*mut c_void, FnSndPcmResume>(sym.as_ptr()) });
+    let pcm_resume: Option<FnSndPcmResume> = unsafe { lib.symbol_as("snd_pcm_resume").ok() };
 
     let mut pcm: *mut c_void = core::ptr::null_mut();
     // SAFETY: `"default"` static null-terminated dan `pcm` writable pada stack.

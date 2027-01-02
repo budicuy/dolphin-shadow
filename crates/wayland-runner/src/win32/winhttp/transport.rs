@@ -114,40 +114,25 @@ pub(super) fn load_tls_api() -> Result<&'static OpenSslTlsApi, &'static str> {
             .or_else(|_| DynamicLibrary::open("libssl.so.4"))
             .or_else(|_| DynamicLibrary::open("libssl.so"))?;
         let leaked: &'static DynamicLibrary = Box::leak(Box::new(lib));
-        let method_p = leaked.symbol("TLS_client_method")?;
-        let ctx_new_p = leaked.symbol("SSL_CTX_new")?;
-        let ctx_free_p = leaked.symbol("SSL_CTX_free")?;
-        let def_paths_p = leaked.symbol("SSL_CTX_set_default_verify_paths")?;
-        let load_loc_p = leaked.symbol("SSL_CTX_load_verify_locations")?;
-        let set_verify_p = leaked.symbol("SSL_CTX_set_verify")?;
-        let ssl_new_p = leaked.symbol("SSL_new")?;
-        let ssl_free_p = leaked.symbol("SSL_free")?;
-        let ssl_set_fd_p = leaked.symbol("SSL_set_fd")?;
-        let ssl_set1_host_p = leaked.symbol("SSL_set1_host")?;
-        let ssl_ctrl_p = leaked.symbol("SSL_ctrl")?;
-        let ssl_connect_p = leaked.symbol("SSL_connect")?;
-        let ssl_read_p = leaked.symbol("SSL_read")?;
-        let ssl_write_p = leaked.symbol("SSL_write")?;
-        let ssl_shutdown_p = leaked.symbol("SSL_shutdown")?;
         // SAFETY: Seluruh simbol cocok dengan ABI C OpenSSL 3/4.
         unsafe {
             Ok(OpenSslTlsApi {
                 _lib: leaked,
-                tls_client_method: core::mem::transmute::<*mut c_void, TlsClientMethodFn>(method_p.as_ptr()),
-                ctx_new: core::mem::transmute::<*mut c_void, SslCtxNewFn>(ctx_new_p.as_ptr()),
-                ctx_free: core::mem::transmute::<*mut c_void, SslCtxFreeFn>(ctx_free_p.as_ptr()),
-                ctx_set_default_verify_paths: core::mem::transmute::<*mut c_void, SslCtxSetDefaultVerifyPathsFn>(def_paths_p.as_ptr()),
-                ctx_load_verify_locations: core::mem::transmute::<*mut c_void, SslCtxLoadVerifyLocationsFn>(load_loc_p.as_ptr()),
-                ctx_set_verify: core::mem::transmute::<*mut c_void, SslCtxSetVerifyFn>(set_verify_p.as_ptr()),
-                ssl_new: core::mem::transmute::<*mut c_void, SslNewFn>(ssl_new_p.as_ptr()),
-                ssl_free: core::mem::transmute::<*mut c_void, SslFreeFn>(ssl_free_p.as_ptr()),
-                ssl_set_fd: core::mem::transmute::<*mut c_void, SslSetFdFn>(ssl_set_fd_p.as_ptr()),
-                ssl_set1_host: core::mem::transmute::<*mut c_void, SslSet1HostFn>(ssl_set1_host_p.as_ptr()),
-                ssl_ctrl: core::mem::transmute::<*mut c_void, SslCtrlFn>(ssl_ctrl_p.as_ptr()),
-                ssl_connect: core::mem::transmute::<*mut c_void, SslConnectFn>(ssl_connect_p.as_ptr()),
-                ssl_read: core::mem::transmute::<*mut c_void, SslReadFn>(ssl_read_p.as_ptr()),
-                ssl_write: core::mem::transmute::<*mut c_void, SslWriteFn>(ssl_write_p.as_ptr()),
-                ssl_shutdown: core::mem::transmute::<*mut c_void, SslShutdownFn>(ssl_shutdown_p.as_ptr()),
+                tls_client_method: leaked.symbol_as("TLS_client_method")?,
+                ctx_new: leaked.symbol_as("SSL_CTX_new")?,
+                ctx_free: leaked.symbol_as("SSL_CTX_free")?,
+                ctx_set_default_verify_paths: leaked.symbol_as("SSL_CTX_set_default_verify_paths")?,
+                ctx_load_verify_locations: leaked.symbol_as("SSL_CTX_load_verify_locations")?,
+                ctx_set_verify: leaked.symbol_as("SSL_CTX_set_verify")?,
+                ssl_new: leaked.symbol_as("SSL_new")?,
+                ssl_free: leaked.symbol_as("SSL_free")?,
+                ssl_set_fd: leaked.symbol_as("SSL_set_fd")?,
+                ssl_set1_host: leaked.symbol_as("SSL_set1_host")?,
+                ssl_ctrl: leaked.symbol_as("SSL_ctrl")?,
+                ssl_connect: leaked.symbol_as("SSL_connect")?,
+                ssl_read: leaked.symbol_as("SSL_read")?,
+                ssl_write: leaked.symbol_as("SSL_write")?,
+                ssl_shutdown: leaked.symbol_as("SSL_shutdown")?,
             })
         }
     });

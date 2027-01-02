@@ -166,38 +166,24 @@ fn load_pipewire_api() -> Result<&'static PipeWireApi, &'static str> {
     let res = PIPEWIRE_API.get_or_init(|| {
         let lib = DynamicLibrary::open("libpipewire-0.3.so.0")?;
         let leaked: &'static DynamicLibrary = Box::leak(Box::new(lib));
-        let pw_init_p = leaked.symbol("pw_init")?;
-        let loop_new_p = leaked.symbol("pw_thread_loop_new")?;
-        let loop_destroy_p = leaked.symbol("pw_thread_loop_destroy")?;
-        let loop_start_p = leaked.symbol("pw_thread_loop_start")?;
-        let loop_stop_p = leaked.symbol("pw_thread_loop_stop")?;
-        let loop_lock_p = leaked.symbol("pw_thread_loop_lock")?;
-        let loop_unlock_p = leaked.symbol("pw_thread_loop_unlock")?;
-        let loop_get_p = leaked.symbol("pw_thread_loop_get_loop")?;
-        let props_p = leaked.symbol("pw_properties_new_string")?;
-        let st_new_p = leaked.symbol("pw_stream_new_simple")?;
-        let st_destroy_p = leaked.symbol("pw_stream_destroy")?;
-        let st_conn_p = leaked.symbol("pw_stream_connect")?;
-        let st_deq_p = leaked.symbol("pw_stream_dequeue_buffer")?;
-        let st_q_p = leaked.symbol("pw_stream_queue_buffer")?;
         // SAFETY: Seluruh simbol cocok dengan ABI C `libpipewire-0.3.so.0`.
         unsafe {
             Ok(PipeWireApi {
                 _lib: leaked,
-                pw_init: core::mem::transmute::<*mut c_void, PwInitFn>(pw_init_p.as_ptr()),
-                thread_loop_new: core::mem::transmute::<*mut c_void, PwThreadLoopNewFn>(loop_new_p.as_ptr()),
-                thread_loop_destroy: core::mem::transmute::<*mut c_void, PwThreadLoopDestroyFn>(loop_destroy_p.as_ptr()),
-                thread_loop_start: core::mem::transmute::<*mut c_void, PwThreadLoopStartFn>(loop_start_p.as_ptr()),
-                thread_loop_stop: core::mem::transmute::<*mut c_void, PwThreadLoopStopFn>(loop_stop_p.as_ptr()),
-                thread_loop_lock: core::mem::transmute::<*mut c_void, PwThreadLoopLockFn>(loop_lock_p.as_ptr()),
-                thread_loop_unlock: core::mem::transmute::<*mut c_void, PwThreadLoopUnlockFn>(loop_unlock_p.as_ptr()),
-                thread_loop_get_loop: core::mem::transmute::<*mut c_void, PwThreadLoopGetLoopFn>(loop_get_p.as_ptr()),
-                properties_new_string: core::mem::transmute::<*mut c_void, PwPropertiesNewStringFn>(props_p.as_ptr()),
-                stream_new_simple: core::mem::transmute::<*mut c_void, PwStreamNewSimpleFn>(st_new_p.as_ptr()),
-                stream_destroy: core::mem::transmute::<*mut c_void, PwStreamDestroyFn>(st_destroy_p.as_ptr()),
-                stream_connect: core::mem::transmute::<*mut c_void, PwStreamConnectFn>(st_conn_p.as_ptr()),
-                stream_dequeue_buffer: core::mem::transmute::<*mut c_void, PwStreamDequeueBufferFn>(st_deq_p.as_ptr()),
-                stream_queue_buffer: core::mem::transmute::<*mut c_void, PwStreamQueueBufferFn>(st_q_p.as_ptr()),
+                pw_init: leaked.symbol_as("pw_init")?,
+                thread_loop_new: leaked.symbol_as("pw_thread_loop_new")?,
+                thread_loop_destroy: leaked.symbol_as("pw_thread_loop_destroy")?,
+                thread_loop_start: leaked.symbol_as("pw_thread_loop_start")?,
+                thread_loop_stop: leaked.symbol_as("pw_thread_loop_stop")?,
+                thread_loop_lock: leaked.symbol_as("pw_thread_loop_lock")?,
+                thread_loop_unlock: leaked.symbol_as("pw_thread_loop_unlock")?,
+                thread_loop_get_loop: leaked.symbol_as("pw_thread_loop_get_loop")?,
+                properties_new_string: leaked.symbol_as("pw_properties_new_string")?,
+                stream_new_simple: leaked.symbol_as("pw_stream_new_simple")?,
+                stream_destroy: leaked.symbol_as("pw_stream_destroy")?,
+                stream_connect: leaked.symbol_as("pw_stream_connect")?,
+                stream_dequeue_buffer: leaked.symbol_as("pw_stream_dequeue_buffer")?,
+                stream_queue_buffer: leaked.symbol_as("pw_stream_queue_buffer")?,
             })
         }
     });

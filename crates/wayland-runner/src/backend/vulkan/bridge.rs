@@ -213,19 +213,17 @@ impl VulkanLibrary {
         // SAFETY: Seluruh simbol sesuai ABI loader Vulkan 1.x Linux x86-64.
         unsafe {
             let get_instance_proc_addr: SysVkGetInstanceProcAddr =
-                core::mem::transmute(lib.symbol("vkGetInstanceProcAddr")?.as_ptr());
+                lib.symbol_as("vkGetInstanceProcAddr")?;
             let get_device_proc_addr: SysVkGetDeviceProcAddr =
-                core::mem::transmute(lib.symbol("vkGetDeviceProcAddr")?.as_ptr());
+                lib.symbol_as("vkGetDeviceProcAddr")?;
             let enum_instance_exts: SysVkEnumInstanceExts =
-                core::mem::transmute(lib.symbol("vkEnumerateInstanceExtensionProperties")?.as_ptr());
+                lib.symbol_as("vkEnumerateInstanceExtensionProperties")?;
             let enum_instance_layers: SysVkEnumInstanceLayers =
-                core::mem::transmute(lib.symbol("vkEnumerateInstanceLayerProperties")?.as_ptr());
-            let enum_instance_version: Option<SysVkEnumInstanceVersion> = lib
-                .symbol("vkEnumerateInstanceVersion")
-                .ok()
-                .map(|p| core::mem::transmute(p.as_ptr()));
+                lib.symbol_as("vkEnumerateInstanceLayerProperties")?;
+            let enum_instance_version: Option<SysVkEnumInstanceVersion> =
+                lib.symbol_as("vkEnumerateInstanceVersion").ok();
             let create_instance: SysVkCreateInstance =
-                core::mem::transmute(lib.symbol("vkCreateInstance")?.as_ptr());
+                lib.symbol_as("vkCreateInstance")?;
             Ok(Self {
                 _lib: lib,
                 get_instance_proc_addr,

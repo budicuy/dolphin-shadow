@@ -202,34 +202,22 @@ fn load_crypto_api() -> Result<&'static OpenSslCryptoApi, &'static str> {
             .or_else(|_| DynamicLibrary::open("libcrypto.so.4"))
             .or_else(|_| DynamicLibrary::open("libcrypto.so"))?;
         let leaked: &'static DynamicLibrary = Box::leak(Box::new(lib));
-        let d2i_ptr = leaked.symbol("d2i_X509")?;
-        let free_ptr = leaked.symbol("X509_free")?;
-        let store_new_ptr = leaked.symbol("X509_STORE_new")?;
-        let store_free_ptr = leaked.symbol("X509_STORE_free")?;
-        let store_add_ptr = leaked.symbol("X509_STORE_add_cert")?;
-        let ctx_new_ptr = leaked.symbol("X509_STORE_CTX_new")?;
-        let ctx_free_ptr = leaked.symbol("X509_STORE_CTX_free")?;
-        let ctx_init_ptr = leaked.symbol("X509_STORE_CTX_init")?;
-        let verify_ptr = leaked.symbol("X509_verify_cert")?;
-        let sk_new_ptr = leaked.symbol("OPENSSL_sk_new_null")?;
-        let sk_push_ptr = leaked.symbol("OPENSSL_sk_push")?;
-        let sk_free_ptr = leaked.symbol("OPENSSL_sk_free")?;
         // SAFETY: Seluruh pointer simbol diresolve dari `libcrypto.so` dengan signature ABI C OpenSSL 3/4.
         unsafe {
             Ok(OpenSslCryptoApi {
                 _lib: leaked,
-                d2i_x509: core::mem::transmute::<*mut c_void, D2iX509Fn>(d2i_ptr.as_ptr()),
-                x509_free: core::mem::transmute::<*mut c_void, X509FreeFn>(free_ptr.as_ptr()),
-                store_new: core::mem::transmute::<*mut c_void, X509StoreNewFn>(store_new_ptr.as_ptr()),
-                store_free: core::mem::transmute::<*mut c_void, X509StoreFreeFn>(store_free_ptr.as_ptr()),
-                store_add_cert: core::mem::transmute::<*mut c_void, X509StoreAddCertFn>(store_add_ptr.as_ptr()),
-                ctx_new: core::mem::transmute::<*mut c_void, X509StoreCtxNewFn>(ctx_new_ptr.as_ptr()),
-                ctx_free: core::mem::transmute::<*mut c_void, X509StoreCtxFreeFn>(ctx_free_ptr.as_ptr()),
-                ctx_init: core::mem::transmute::<*mut c_void, X509StoreCtxInitFn>(ctx_init_ptr.as_ptr()),
-                verify_cert: core::mem::transmute::<*mut c_void, X509VerifyCertFn>(verify_ptr.as_ptr()),
-                sk_new_null: core::mem::transmute::<*mut c_void, OpenSslSkNewNullFn>(sk_new_ptr.as_ptr()),
-                sk_push: core::mem::transmute::<*mut c_void, OpenSslSkPushFn>(sk_push_ptr.as_ptr()),
-                sk_free: core::mem::transmute::<*mut c_void, OpenSslSkFreeFn>(sk_free_ptr.as_ptr()),
+                d2i_x509: leaked.symbol_as("d2i_X509")?,
+                x509_free: leaked.symbol_as("X509_free")?,
+                store_new: leaked.symbol_as("X509_STORE_new")?,
+                store_free: leaked.symbol_as("X509_STORE_free")?,
+                store_add_cert: leaked.symbol_as("X509_STORE_add_cert")?,
+                ctx_new: leaked.symbol_as("X509_STORE_CTX_new")?,
+                ctx_free: leaked.symbol_as("X509_STORE_CTX_free")?,
+                ctx_init: leaked.symbol_as("X509_STORE_CTX_init")?,
+                verify_cert: leaked.symbol_as("X509_verify_cert")?,
+                sk_new_null: leaked.symbol_as("OPENSSL_sk_new_null")?,
+                sk_push: leaked.symbol_as("OPENSSL_sk_push")?,
+                sk_free: leaked.symbol_as("OPENSSL_sk_free")?,
             })
         }
     });
@@ -433,58 +421,34 @@ fn load_evp_api() -> Result<&'static OpenSslEvpApi, CryptoProviderError> {
             .or_else(|_| DynamicLibrary::open("libcrypto.so.4"))
             .or_else(|_| DynamicLibrary::open("libcrypto.so"))?;
         let leaked: &'static DynamicLibrary = Box::leak(Box::new(lib));
-        let sha256_p = leaked.symbol("EVP_sha256")?;
-        let sha384_p = leaked.symbol("EVP_sha384")?;
-        let sha512_p = leaked.symbol("EVP_sha512")?;
-        let sha1_p = leaked.symbol("EVP_sha1")?;
-        let md5_p = leaked.symbol("EVP_md5")?;
-        let md_new_p = leaked.symbol("EVP_MD_CTX_new")?;
-        let md_free_p = leaked.symbol("EVP_MD_CTX_free")?;
-        let dig_init_p = leaked.symbol("EVP_DigestInit_ex")?;
-        let dig_upd_p = leaked.symbol("EVP_DigestUpdate")?;
-        let dig_fin_p = leaked.symbol("EVP_DigestFinal_ex")?;
-        let hmac_p = leaked.symbol("HMAC")?;
-        let a128c_p = leaked.symbol("EVP_aes_128_cbc")?;
-        let a192c_p = leaked.symbol("EVP_aes_192_cbc")?;
-        let a256c_p = leaked.symbol("EVP_aes_256_cbc")?;
-        let a128g_p = leaked.symbol("EVP_aes_128_gcm")?;
-        let a192g_p = leaked.symbol("EVP_aes_192_gcm")?;
-        let a256g_p = leaked.symbol("EVP_aes_256_gcm")?;
-        let cctx_new_p = leaked.symbol("EVP_CIPHER_CTX_new")?;
-        let cctx_free_p = leaked.symbol("EVP_CIPHER_CTX_free")?;
-        let enc_init_p = leaked.symbol("EVP_EncryptInit_ex")?;
-        let set_pad_p = leaked.symbol("EVP_CIPHER_CTX_set_padding")?;
-        let ctrl_p = leaked.symbol("EVP_CIPHER_CTX_ctrl")?;
-        let enc_upd_p = leaked.symbol("EVP_EncryptUpdate")?;
-        let enc_fin_p = leaked.symbol("EVP_EncryptFinal_ex")?;
         // SAFETY: Seluruh simbol cocok dengan ABI C OpenSSL 3/4 EVP API.
         unsafe {
             Ok(OpenSslEvpApi {
                 _lib: leaked,
-                sha256: core::mem::transmute::<*mut c_void, EvpMdFn>(sha256_p.as_ptr()),
-                sha384: core::mem::transmute::<*mut c_void, EvpMdFn>(sha384_p.as_ptr()),
-                sha512: core::mem::transmute::<*mut c_void, EvpMdFn>(sha512_p.as_ptr()),
-                sha1: core::mem::transmute::<*mut c_void, EvpMdFn>(sha1_p.as_ptr()),
-                md5: core::mem::transmute::<*mut c_void, EvpMdFn>(md5_p.as_ptr()),
-                md_ctx_new: core::mem::transmute::<*mut c_void, EvpMdCtxNewFn>(md_new_p.as_ptr()),
-                md_ctx_free: core::mem::transmute::<*mut c_void, EvpMdCtxFreeFn>(md_free_p.as_ptr()),
-                digest_init_ex: core::mem::transmute::<*mut c_void, EvpDigestInitExFn>(dig_init_p.as_ptr()),
-                digest_update: core::mem::transmute::<*mut c_void, EvpDigestUpdateFn>(dig_upd_p.as_ptr()),
-                digest_final_ex: core::mem::transmute::<*mut c_void, EvpDigestFinalExFn>(dig_fin_p.as_ptr()),
-                hmac: core::mem::transmute::<*mut c_void, HmacFn>(hmac_p.as_ptr()),
-                aes_128_cbc: core::mem::transmute::<*mut c_void, EvpCipherFn>(a128c_p.as_ptr()),
-                aes_192_cbc: core::mem::transmute::<*mut c_void, EvpCipherFn>(a192c_p.as_ptr()),
-                aes_256_cbc: core::mem::transmute::<*mut c_void, EvpCipherFn>(a256c_p.as_ptr()),
-                aes_128_gcm: core::mem::transmute::<*mut c_void, EvpCipherFn>(a128g_p.as_ptr()),
-                aes_192_gcm: core::mem::transmute::<*mut c_void, EvpCipherFn>(a192g_p.as_ptr()),
-                aes_256_gcm: core::mem::transmute::<*mut c_void, EvpCipherFn>(a256g_p.as_ptr()),
-                cipher_ctx_new: core::mem::transmute::<*mut c_void, EvpCipherCtxNewFn>(cctx_new_p.as_ptr()),
-                cipher_ctx_free: core::mem::transmute::<*mut c_void, EvpCipherCtxFreeFn>(cctx_free_p.as_ptr()),
-                encrypt_init_ex: core::mem::transmute::<*mut c_void, EvpEncryptInitExFn>(enc_init_p.as_ptr()),
-                cipher_ctx_set_padding: core::mem::transmute::<*mut c_void, EvpCipherCtxSetPaddingFn>(set_pad_p.as_ptr()),
-                cipher_ctx_ctrl: core::mem::transmute::<*mut c_void, EvpCipherCtxCtrlFn>(ctrl_p.as_ptr()),
-                encrypt_update: core::mem::transmute::<*mut c_void, EvpEncryptUpdateFn>(enc_upd_p.as_ptr()),
-                encrypt_final_ex: core::mem::transmute::<*mut c_void, EvpEncryptFinalExFn>(enc_fin_p.as_ptr()),
+                sha256: leaked.symbol_as("EVP_sha256")?,
+                sha384: leaked.symbol_as("EVP_sha384")?,
+                sha512: leaked.symbol_as("EVP_sha512")?,
+                sha1: leaked.symbol_as("EVP_sha1")?,
+                md5: leaked.symbol_as("EVP_md5")?,
+                md_ctx_new: leaked.symbol_as("EVP_MD_CTX_new")?,
+                md_ctx_free: leaked.symbol_as("EVP_MD_CTX_free")?,
+                digest_init_ex: leaked.symbol_as("EVP_DigestInit_ex")?,
+                digest_update: leaked.symbol_as("EVP_DigestUpdate")?,
+                digest_final_ex: leaked.symbol_as("EVP_DigestFinal_ex")?,
+                hmac: leaked.symbol_as("HMAC")?,
+                aes_128_cbc: leaked.symbol_as("EVP_aes_128_cbc")?,
+                aes_192_cbc: leaked.symbol_as("EVP_aes_192_cbc")?,
+                aes_256_cbc: leaked.symbol_as("EVP_aes_256_cbc")?,
+                aes_128_gcm: leaked.symbol_as("EVP_aes_128_gcm")?,
+                aes_192_gcm: leaked.symbol_as("EVP_aes_192_gcm")?,
+                aes_256_gcm: leaked.symbol_as("EVP_aes_256_gcm")?,
+                cipher_ctx_new: leaked.symbol_as("EVP_CIPHER_CTX_new")?,
+                cipher_ctx_free: leaked.symbol_as("EVP_CIPHER_CTX_free")?,
+                encrypt_init_ex: leaked.symbol_as("EVP_EncryptInit_ex")?,
+                cipher_ctx_set_padding: leaked.symbol_as("EVP_CIPHER_CTX_set_padding")?,
+                cipher_ctx_ctrl: leaked.symbol_as("EVP_CIPHER_CTX_ctrl")?,
+                encrypt_update: leaked.symbol_as("EVP_EncryptUpdate")?,
+                encrypt_final_ex: leaked.symbol_as("EVP_EncryptFinal_ex")?,
             })
         }
     });

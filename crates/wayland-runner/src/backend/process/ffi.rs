@@ -124,6 +124,20 @@ impl DynamicLibrary {
         let raw = unsafe { dlsym(self.handle.as_ptr(), c_name.as_ptr()) };
         NonNull::new(raw).ok_or_else(|| format!("missing symbol {name}"))
     }
+
+    /// symbol_as - Mencari simbol fungsi C dan mengonversinya ke tipe function pointer `F`.
+    ///
+    /// # Safety
+    /// Pemanggil wajib menjamin ABI simbol `name` cocok persis dengan tipe fungsi `F`.
+    pub unsafe fn symbol_as<F: Copy>(&self, name: &str) -> Result<F, String> {
+        const {
+            assert!(core::mem::size_of::<F>() == core::mem::size_of::<*mut c_void>());
+        }
+        let ptr = self.symbol(name)?.as_ptr();
+        // SAFETY: Pemanggil menjamin ABI simbol `name` cocok dengan tipe fungsi `F`, dan
+        // `const` assert di atas menjamin `size_of::<F>() == size_of::<*mut c_void>()`.
+        Ok(unsafe { core::mem::transmute_copy(&ptr) })
+    }
 }
 
 impl Drop for DynamicLibrary {
@@ -284,4 +298,28 @@ pub unsafe extern "C" fn run_with_exit_jmp(
 pub unsafe fn pthread_self_raw() -> PthreadT {
     // SAFETY: `pthread_self` selalu aman dipanggil di thread yang diinisialisasi glibc.
     unsafe { pthread_self() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DynamicLibrary;
+
+    #[test]
+    fn dynamic_library_symbol_as_loads_fn_ptr_and_rejects_missing_or_nul_name() {
+        let Ok(lib) = DynamicLibrary::open("libc.so.6") else {
+            panic!("expected libc.so.6 to open");
+        };
+        // SAFETY: `getpid` adalah simbol C standar ber-ABI `extern "C" fn() -> i32`.
+        let getpid_fn: Result<unsafe extern "C" fn() -> i32, String> = unsafe { lib.symbol_as("getpid") };
+        let Ok(f) = getpid_fn else {
+            panic!("expected getpid symbol");
+        };
+        // SAFETY: `getpid` tidak mengambil argumen dan selalu aman dipanggil.
+        let pid = unsafe { f() };
+        assert!(pid > 0);
+        // SAFETY: Nama invalid/hilang harus mengembalikan Err tanpa UB.
+        assert!(unsafe { lib.symbol_as::<unsafe extern "C" fn()>("__no_such_sym_xyz") }.is_err());
+        // SAFETY: Nama mengandung byte NUL ditolak oleh `CString::new` sebelum `dlsym`.
+        assert!(unsafe { lib.symbol_as::<unsafe extern "C" fn()>("bad\0name") }.is_err());
+    }
 }

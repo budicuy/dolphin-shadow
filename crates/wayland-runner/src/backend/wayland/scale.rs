@@ -255,32 +255,26 @@ impl WaylandLibrary {
         let lib = DynamicLibrary::open("libwayland-client.so.0")?;
         // SAFETY: Setiap simbol dicocokkan langsung dengan ABI `libwayland-client.so.0` x86-64.
         unsafe {
-            let display_connect: WlDisplayConnectFn =
-                core::mem::transmute(lib.symbol("wl_display_connect")?.as_ptr());
+            let display_connect: WlDisplayConnectFn = lib.symbol_as("wl_display_connect")?;
             let display_disconnect: WlDisplayDisconnectFn =
-                core::mem::transmute(lib.symbol("wl_display_disconnect")?.as_ptr());
-            let display_roundtrip: WlDisplayRoundtripFn =
-                core::mem::transmute(lib.symbol("wl_display_roundtrip")?.as_ptr());
+                lib.symbol_as("wl_display_disconnect")?;
+            let display_roundtrip: WlDisplayRoundtripFn = lib.symbol_as("wl_display_roundtrip")?;
             let display_dispatch_pending: WlDisplayDispatchPendingFn =
-                core::mem::transmute(lib.symbol("wl_display_dispatch_pending")?.as_ptr());
+                lib.symbol_as("wl_display_dispatch_pending")?;
             let display_prepare_read: WlDisplayPrepareReadFn =
-                core::mem::transmute(lib.symbol("wl_display_prepare_read")?.as_ptr());
+                lib.symbol_as("wl_display_prepare_read")?;
             let display_read_events: WlDisplayReadEventsFn =
-                core::mem::transmute(lib.symbol("wl_display_read_events")?.as_ptr());
+                lib.symbol_as("wl_display_read_events")?;
             let display_cancel_read: WlDisplayCancelReadFn =
-                core::mem::transmute(lib.symbol("wl_display_cancel_read")?.as_ptr());
-            let display_flush: WlDisplayFlushFn =
-                core::mem::transmute(lib.symbol("wl_display_flush")?.as_ptr());
-            let display_get_fd: WlDisplayGetFdFn =
-                core::mem::transmute(lib.symbol("wl_display_get_fd")?.as_ptr());
+                lib.symbol_as("wl_display_cancel_read")?;
+            let display_flush: WlDisplayFlushFn = lib.symbol_as("wl_display_flush")?;
+            let display_get_fd: WlDisplayGetFdFn = lib.symbol_as("wl_display_get_fd")?;
             let proxy_marshal_array_flags: WlProxyMarshalArrayFlagsFn =
-                core::mem::transmute(lib.symbol("wl_proxy_marshal_array_flags")?.as_ptr());
+                lib.symbol_as("wl_proxy_marshal_array_flags")?;
             let proxy_add_listener: WlProxyAddListenerFn =
-                core::mem::transmute(lib.symbol("wl_proxy_add_listener")?.as_ptr());
-            let proxy_destroy: WlProxyDestroyFn =
-                core::mem::transmute(lib.symbol("wl_proxy_destroy")?.as_ptr());
-            let proxy_get_version: WlProxyGetVersionFn =
-                core::mem::transmute(lib.symbol("wl_proxy_get_version")?.as_ptr());
+                lib.symbol_as("wl_proxy_add_listener")?;
+            let proxy_destroy: WlProxyDestroyFn = lib.symbol_as("wl_proxy_destroy")?;
+            let proxy_get_version: WlProxyGetVersionFn = lib.symbol_as("wl_proxy_get_version")?;
 
             let registry_iface = lib.symbol("wl_registry_interface")?.as_ptr().cast();
             let compositor_iface = lib.symbol("wl_compositor_interface")?.as_ptr().cast();

@@ -123,3 +123,30 @@ use super::*;
         assert!(!evt_path.exists());
         let _ = std::fs::remove_dir_all(&tmp_root);
     }
+
+    #[test]
+    fn overlay_input_event_le_serialization_roundtrips_negative_coords_and_rejects_bad_len() {
+        let ev = OverlayInputEvent {
+            kind: OVL_EVT_AXIS,
+            pressed: 1,
+            mods: MOD_SHIFT | MOD_CTRL,
+            text_len: 3,
+            key_or_btn: 0x1234_5678,
+            x: -320,
+            y: -180,
+            v_delta_120: -120,
+            h_delta_120: 240,
+            time_ms: 0xDEAD_BEEF,
+            owner_hwnd: 0x0010_0001_0002_0003,
+            child_hwnd: 0x0020_0004_0005_0006,
+            text: *b"abc\0\0\0\0\0",
+        };
+        let bytes = ev.to_bytes();
+        assert_eq!(bytes.len(), 48);
+        assert_eq!(&bytes[8..12], &(-320i32).to_le_bytes());
+        assert_eq!(&bytes[12..16], &(-180i32).to_le_bytes());
+        assert_eq!(&bytes[16..18], &(-120i16).to_le_bytes());
+        assert_eq!(OverlayInputEvent::from_bytes(&bytes), Some(ev));
+        assert_eq!(OverlayInputEvent::from_bytes(&bytes[..47]), None);
+        assert_eq!(OverlayInputEvent::from_bytes(&[0u8; 49]), None);
+    }

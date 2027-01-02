@@ -62,15 +62,11 @@ fn png_api() -> Option<&'static LibPngApi> {
         // SAFETY: Signature cocok dengan ABI publik `libpng16` simplified API.
         unsafe {
             let begin_read_file: PngBeginReadFileFn =
-                core::mem::transmute(lib.symbol("png_image_begin_read_from_file").ok()?.as_ptr());
-            let begin_read_mem: Option<PngBeginReadMemFn> = lib
-                .symbol("png_image_begin_read_from_memory")
-                .ok()
-                .map(|p| core::mem::transmute(p.as_ptr()));
-            let finish_read: PngFinishReadFn =
-                core::mem::transmute(lib.symbol("png_image_finish_read").ok()?.as_ptr());
-            let image_free: PngImageFreeFn =
-                core::mem::transmute(lib.symbol("png_image_free").ok()?.as_ptr());
+                lib.symbol_as("png_image_begin_read_from_file").ok()?;
+            let begin_read_mem: Option<PngBeginReadMemFn> =
+                lib.symbol_as("png_image_begin_read_from_memory").ok();
+            let finish_read: PngFinishReadFn = lib.symbol_as("png_image_finish_read").ok()?;
+            let image_free: PngImageFreeFn = lib.symbol_as("png_image_free").ok()?;
             Some(LibPngApi {
                 _lib: lib,
                 begin_read_file,
@@ -388,20 +384,13 @@ pub(super) fn ft_state() -> &'static Mutex<Option<FtRuntime>> {
                 .ok()?;
             // SAFETY: Simbol resmi ABI `libfreetype.so.6`.
             unsafe {
-                let init: FtInitFn =
-                    core::mem::transmute(lib.symbol("FT_Init_FreeType").ok()?.as_ptr());
-                let new_face: FtNewFaceFn =
-                    core::mem::transmute(lib.symbol("FT_New_Face").ok()?.as_ptr());
-                let done_face: Option<FtDoneFaceFn> = lib
-                    .symbol("FT_Done_Face")
-                    .ok()
-                    .map(|s| core::mem::transmute(s.as_ptr()));
+                let init: FtInitFn = lib.symbol_as("FT_Init_FreeType").ok()?;
+                let new_face: FtNewFaceFn = lib.symbol_as("FT_New_Face").ok()?;
+                let done_face: Option<FtDoneFaceFn> = lib.symbol_as("FT_Done_Face").ok();
                 let set_pixel_sizes: FtSetPixelSizesFn =
-                    core::mem::transmute(lib.symbol("FT_Set_Pixel_Sizes").ok()?.as_ptr());
-                let get_char_index: FtGetCharIndexFn =
-                    core::mem::transmute(lib.symbol("FT_Get_Char_Index").ok()?.as_ptr());
-                let load_glyph: FtLoadGlyphFn =
-                    core::mem::transmute(lib.symbol("FT_Load_Glyph").ok()?.as_ptr());
+                    lib.symbol_as("FT_Set_Pixel_Sizes").ok()?;
+                let get_char_index: FtGetCharIndexFn = lib.symbol_as("FT_Get_Char_Index").ok()?;
+                let load_glyph: FtLoadGlyphFn = lib.symbol_as("FT_Load_Glyph").ok()?;
                 let mut ft_lib: *mut c_void = core::ptr::null_mut();
                 if init(&mut ft_lib) != 0 || ft_lib.is_null() {
                     return None;

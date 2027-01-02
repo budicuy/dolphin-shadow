@@ -69,24 +69,19 @@ impl XkbLibrary {
         let lib = DynamicLibrary::open("libxkbcommon.so.0").ok()?;
         // SAFETY: Setiap simbol dicocokkan langsung dengan ABI `/usr/include/xkbcommon/xkbcommon.h`.
         unsafe {
-            let context_new: XkbContextNewFn =
-                core::mem::transmute(lib.symbol("xkb_context_new").ok()?.as_ptr());
-            let context_unref: XkbContextUnrefFn =
-                core::mem::transmute(lib.symbol("xkb_context_unref").ok()?.as_ptr());
+            let context_new: XkbContextNewFn = lib.symbol_as("xkb_context_new").ok()?;
+            let context_unref: XkbContextUnrefFn = lib.symbol_as("xkb_context_unref").ok()?;
             let keymap_new_from_string: XkbKeymapNewFromStringFn =
-                core::mem::transmute(lib.symbol("xkb_keymap_new_from_string").ok()?.as_ptr());
-            let keymap_unref: XkbKeymapUnrefFn =
-                core::mem::transmute(lib.symbol("xkb_keymap_unref").ok()?.as_ptr());
-            let state_new: XkbStateNewFn =
-                core::mem::transmute(lib.symbol("xkb_state_new").ok()?.as_ptr());
-            let state_unref: XkbStateUnrefFn =
-                core::mem::transmute(lib.symbol("xkb_state_unref").ok()?.as_ptr());
+                lib.symbol_as("xkb_keymap_new_from_string").ok()?;
+            let keymap_unref: XkbKeymapUnrefFn = lib.symbol_as("xkb_keymap_unref").ok()?;
+            let state_new: XkbStateNewFn = lib.symbol_as("xkb_state_new").ok()?;
+            let state_unref: XkbStateUnrefFn = lib.symbol_as("xkb_state_unref").ok()?;
             let state_update_mask: XkbStateUpdateMaskFn =
-                core::mem::transmute(lib.symbol("xkb_state_update_mask").ok()?.as_ptr());
+                lib.symbol_as("xkb_state_update_mask").ok()?;
             let state_key_get_utf32: XkbStateKeyGetUtf32Fn =
-                core::mem::transmute(lib.symbol("xkb_state_key_get_utf32").ok()?.as_ptr());
+                lib.symbol_as("xkb_state_key_get_utf32").ok()?;
             let state_mod_name_is_active: XkbStateModNameIsActiveFn =
-                core::mem::transmute(lib.symbol("xkb_state_mod_name_is_active").ok()?.as_ptr());
+                lib.symbol_as("xkb_state_mod_name_is_active").ok()?;
 
             Some(Self {
                 _lib: lib,
