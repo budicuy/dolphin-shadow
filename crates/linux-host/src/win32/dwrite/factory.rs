@@ -78,19 +78,11 @@ pub(super) extern "win64" fn dw_factory_create_custom_collection(
 }
 
 fn read_utf16_path(ptr: *const u16) -> alloc::string::String {
-    if ptr.is_null() {
+    // SAFETY: Membaca string UTF-16 NUL-terminated Win64 dibatasi maksimal 1024 unit.
+    let Some(bytes) = (unsafe { crate::win32::guest_mem::read_wide_utf8(ptr, 1024) }) else {
         return alloc::string::String::new();
-    }
-    let mut units = Vec::new();
-    for i in 0..1024usize {
-        // SAFETY: Membaca string UTF-16 NUL-terminated Win64 dibatasi maksimal 1024 unit.
-        let u = unsafe { *ptr.add(i) };
-        if u == 0 {
-            break;
-        }
-        units.push(u);
-    }
-    alloc::string::String::from_utf16_lossy(&units)
+    };
+    alloc::string::String::from_utf8(bytes.to_vec()).unwrap_or_default()
 }
 
 pub(super) extern "win64" fn dw_factory_create_font_file_reference(

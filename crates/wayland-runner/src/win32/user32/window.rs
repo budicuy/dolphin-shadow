@@ -47,13 +47,11 @@ fn read_ansi_cstr_as_wide(ptr: *const u8, max_len: usize) -> SmallVec<[u16; 64]>
     if ptr.is_null() || ptr.addr() <= 0xFFFF {
         return out;
     }
-    for i in 0..max_len {
-        // SAFETY: Pemanggil menjamin `ptr` C-string null-terminated.
-        let b = unsafe { ptr.add(i).read() };
-        if b == 0 {
-            break;
+    // SAFETY: Pemanggil menjamin `ptr` C-string null-terminated valid.
+    if let Some(bytes) = unsafe { linux_host::win32::guest_mem::read_ansi_bytes(ptr, max_len) } {
+        for &b in bytes {
+            out.push(u16::from(b));
         }
-        out.push(u16::from(b));
     }
     out
 }

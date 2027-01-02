@@ -7,9 +7,8 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use windows_runtime::core::handle_table::HandleEntry;
 use windows_runtime::core::nt_types::Handle;
-use windows_runtime::core::unicode::{utf16le_to_utf8, utf8_to_utf16le};
+use windows_runtime::core::unicode::utf8_to_utf16le;
 
-use crate::runtime::process_manager::UnicodeStringLayout;
 use crate::win32::advapi32::registry_store;
 use crate::win32::ntdll::{STATUS_INVALID_HANDLE, STATUS_OBJECT_NAME_NOT_FOUND, STATUS_SUCCESS, trace_named_call};
 
@@ -34,24 +33,9 @@ struct ObjectAttributes64 {
 const _: () = assert!(core::mem::size_of::<ObjectAttributes64>() == 48);
 
 pub(crate) fn read_unicode_string_utf8(ustr_ptr: u64) -> Option<String> {
-    if ustr_ptr == 0 {
-        return None;
-    }
-    let ptr = core::ptr::with_exposed_provenance::<UnicodeStringLayout>(
-        usize::try_from(ustr_ptr).ok()?,
-    );
+    let ptr = core::ptr::with_exposed_provenance::<u8>(usize::try_from(ustr_ptr).ok()?);
     // SAFETY: Pemanggil `OBJECT_ATTRIBUTES`/`NtQueryValueKey` menjamin pointer `UNICODE_STRING` valid.
-    let ustr = unsafe { ptr.read_unaligned() };
-    if ustr.buffer == 0 || ustr.length == 0 {
-        return Some(String::new());
-    }
-    let words = usize::from(ustr.length) / 2;
-    let buf_ptr = core::ptr::with_exposed_provenance::<u16>(
-        usize::try_from(ustr.buffer).ok()?,
-    );
-    // SAFETY: `ustr.buffer` valid sepanjang `ustr.length` byte.
-    let slice = unsafe { core::slice::from_raw_parts(buf_ptr, words) };
-    let bytes = utf16le_to_utf8(slice);
+    let bytes = unsafe { crate::win32::guest_mem::read_unicode_string_utf8(ptr) }?;
     String::from_utf8(bytes.to_vec()).ok()
 }
 
@@ -478,6 +462,8 @@ pub(crate) extern "win64" fn ntdll_nt_set_value_key_impl(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime::process_manager::UnicodeStringLayout;
+    use windows_runtime::core::unicode::utf16le_to_utf8;
 
     fn make_oa(name_utf16: &[u16], ustr: &mut UnicodeStringLayout, oa: &mut ObjectAttributes64) {
         let len_u16 = u16::try_from(name_utf16.len() * 2).unwrap_or(0);

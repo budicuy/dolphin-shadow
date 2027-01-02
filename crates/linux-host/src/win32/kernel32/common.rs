@@ -80,32 +80,13 @@ pub(crate) use crate::runtime::state::{
     with_active_heap, with_current_thread, with_runtime, writable_fd,
 };
 pub(super) fn read_ansi_c_str<'a>(ptr: *const u8) -> Option<&'a str> {
-    if ptr.is_null() {
-        return None;
-    }
-    let mut len = 0usize;
-    // SAFETY: Pemanggil Win64 menjamin string C berakhir `\0`.
-    while unsafe { ptr.add(len).read() } != 0 {
-        len = len.saturating_add(1);
-    }
-    // SAFETY: Rentang `len` byte valid dan immutable.
-    let bytes = unsafe { core::slice::from_raw_parts(ptr, len) };
-    core::str::from_utf8(bytes).ok()
+    // SAFETY: Pemanggil Win64 menjamin string C berakhir `\0` dalam batas `MAX_GUEST_CSTR_LEN`.
+    unsafe { crate::win32::guest_mem::read_ansi_str(ptr, crate::win32::guest_mem::MAX_GUEST_CSTR_LEN) }
 }
 
-
 pub(crate) fn read_wide_c_str(ptr: *const u16) -> Option<SmallVec<[u8; 256]>> {
-    if ptr.is_null() {
-        return None;
-    }
-    let mut len = 0usize;
-    // SAFETY: Pemanggil Win64 menjamin string UTF-16LE berakhir `0u16`.
-    while unsafe { ptr.add(len).read() } != 0 {
-        len = len.saturating_add(1);
-    }
-    // SAFETY: Rentang `len` code unit valid dan immutable.
-    let units = unsafe { core::slice::from_raw_parts(ptr, len) };
-    Some(utf16le_to_utf8(units))
+    // SAFETY: Pemanggil Win64 menjamin string UTF-16LE berakhir `0u16` dalam batas `MAX_GUEST_CSTR_LEN`.
+    unsafe { crate::win32::guest_mem::read_wide_utf8(ptr, crate::win32::guest_mem::MAX_GUEST_CSTR_LEN) }
 }
 
 pub(super) fn write_all(fd: FileDescriptor, data: &[u8]) -> Result<usize, ()> {

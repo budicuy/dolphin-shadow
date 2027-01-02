@@ -55,19 +55,8 @@ fn registered_messages() -> &'static Mutex<HashMap<Vec<u16>, u32>> {
 }
 
 fn read_wide_vec(ptr: *const u16) -> Option<Vec<u16>> {
-    if ptr.is_null() {
-        return None;
-    }
-    let mut out = Vec::new();
-    for i in 0..256usize {
-        // SAFETY: String UTF-16LE berakhir nol.
-        let u = unsafe { ptr.add(i).read_unaligned() };
-        if u == 0 {
-            break;
-        }
-        out.push(u);
-    }
-    Some(out)
+    // SAFETY: String UTF-16LE berakhir nol sesuai kontrak Win64 (batas 256 unit).
+    unsafe { linux_host::win32::guest_mem::read_wide_units(ptr, 256) }.map(|w| w.to_vec())
 }
 
 pub(super) extern "win64" fn u32_equal_rect(lhs: *const RectLayout, rhs: *const RectLayout) -> i32 {

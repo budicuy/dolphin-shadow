@@ -7,7 +7,6 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use portable_executable::VirtualAddress;
 use smallvec::SmallVec;
 use windows_runtime::core::nt_types::Handle;
-use windows_runtime::core::unicode::{utf8_to_utf16le, utf16le_to_utf8};
 
 use super::*;
 use crate::platform::syscall::{
@@ -298,54 +297,26 @@ pub struct MemoryStatusExLayout {
 const _: () = assert!(core::mem::size_of::<MemoryStatusExLayout>() == 64);
 
 pub(super) fn read_wide_string(ptr: *const u16) -> Option<SmallVec<[u8; 256]>> {
-    if ptr.is_null() {
-        return None;
-    }
-    let mut units = SmallVec::<[u16; 128]>::new();
-    for idx in 0..4096usize {
-        // SAFETY: Pemanggil Win64 menjamin string UTF-16LE null-terminated.
-        let unit = unsafe { ptr.add(idx).read_unaligned() };
-        if unit == 0 {
-            break;
-        }
-        units.push(unit);
-    }
-    let utf8 = utf16le_to_utf8(&units);
-    let mut out = SmallVec::<[u8; 256]>::new();
-    out.extend_from_slice(&utf8);
-    Some(out)
+    // SAFETY: Pemanggil Win64 menjamin string UTF-16LE null-terminated dibatasi 4096 unit.
+    unsafe { crate::win32::guest_mem::read_wide_utf8(ptr, 4096) }
 }
 
 pub(super) fn read_ansi_string(ptr: *const u8) -> Option<SmallVec<[u8; 256]>> {
-    if ptr.is_null() {
-        return None;
-    }
-    let mut out = SmallVec::<[u8; 256]>::new();
-    for idx in 0..4096usize {
-        // SAFETY: Pemanggil Win64 menjamin string C null-terminated.
-        let byte = unsafe { ptr.add(idx).read() };
-        if byte == 0 {
-            break;
-        }
-        out.push(byte);
-    }
-    Some(out)
+    // SAFETY: Pemanggil Win64 menjamin string C null-terminated dibatasi 4096 byte.
+    let slice = unsafe { crate::win32::guest_mem::read_ansi_bytes(ptr, 4096) }?;
+    Some(SmallVec::from_slice(slice))
 }
 
 pub(super) fn write_wide_cstr(dst: *mut u16, cap: u32, text: &str) -> u32 {
     if dst.is_null() || cap == 0 {
         return 0;
     }
-    let wide = utf8_to_utf16le(text);
-    let max_copy = usize::try_from(cap.saturating_sub(1)).unwrap_or(0);
-    let count = wide.len().min(max_copy);
-    for (idx, unit) in wide.iter().take(count).enumerate() {
-        // SAFETY: `idx < count < cap` berada di dalam buffer `dst`.
-        unsafe { dst.add(idx).write_unaligned(*unit) };
-    }
-    // SAFETY: `count < cap`, ruang null terminator terjamin.
-    unsafe { dst.add(count).write_unaligned(0) };
-    u32::try_from(count).unwrap_or(0)
+    let cap_units = usize::try_from(cap).unwrap_or(0);
+    // SAFETY: `dst` non-null dan `cap_units > 0` sesuai kontrak buffer Win32.
+    let written = unsafe {
+        crate::win32::guest_mem::write_wide_from_utf8(dst, cap_units, text.as_bytes())
+    };
+    u32::try_from(written).unwrap_or(0)
 }
 
 pub(super) fn write_ansi_cstr(dst: *mut u8, cap: u32, text: &str) -> u32 {

@@ -9,7 +9,7 @@ pub(crate) use alloc::vec::Vec;
 pub(crate) use core::sync::atomic::{AtomicU64, Ordering};
 pub(crate) use portable_executable::{SymbolLookup, VirtualAddress};
 pub(crate) use smallvec::SmallVec;
-pub(crate) use windows_runtime::core::unicode::{utf8_to_utf16le, utf16le_to_utf8};
+pub(crate) use windows_runtime::core::unicode::utf8_to_utf16le;
 
 pub(crate) use crate::define_traced_stub;
 pub(crate) use crate::runtime::sync_primitives::FutexLock;
@@ -273,54 +273,26 @@ pub fn configure_registry_backing_file(path: &[u8]) {
 }
 
 pub(crate) fn read_wide_bytes(ptr: *const u16) -> Option<SmallVec<[u8; 256]>> {
-    if ptr.is_null() {
-        return None;
-    }
-    let mut units = SmallVec::<[u16; 128]>::new();
-    for i in 0..2048usize {
-        // SAFETY: String UTF-16LE null-terminated.
-        let u = unsafe { ptr.add(i).read_unaligned() };
-        if u == 0 {
-            break;
-        }
-        units.push(u);
-    }
-    let utf8 = utf16le_to_utf8(&units);
-    let mut out = SmallVec::<[u8; 256]>::new();
-    out.extend_from_slice(&utf8);
-    Some(out)
+    // SAFETY: String UTF-16LE null-terminated dari pemanggil Win64 dibatasi 2048 unit.
+    unsafe { crate::win32::guest_mem::read_wide_utf8(ptr, 2048) }
 }
 
 pub(crate) fn read_ansi_bytes(ptr: *const u8) -> Option<SmallVec<[u8; 256]>> {
-    if ptr.is_null() {
-        return None;
-    }
-    let mut out = SmallVec::<[u8; 256]>::new();
-    for i in 0..2048usize {
-        // SAFETY: String C null-terminated.
-        let b = unsafe { ptr.add(i).read() };
-        if b == 0 {
-            break;
-        }
-        out.push(b);
-    }
-    Some(out)
+    // SAFETY: String C null-terminated dari pemanggil Win64 dibatasi 2048 byte.
+    let slice = unsafe { crate::win32::guest_mem::read_ansi_bytes(ptr, 2048) }?;
+    Some(SmallVec::from_slice(slice))
 }
 
 pub(crate) fn write_wide_out(dst: *mut u16, cap: u32, text: &str) -> u32 {
     if dst.is_null() || cap == 0 {
         return 0;
     }
-    let wide = utf8_to_utf16le(text);
-    let max_copy = usize::try_from(cap.saturating_sub(1)).unwrap_or(0);
-    let n = wide.len().min(max_copy);
-    for (i, &u) in wide.iter().take(n).enumerate() {
-        // SAFETY: `i < n < cap`.
-        unsafe { dst.add(i).write_unaligned(u) };
-    }
-    // SAFETY: `n < cap`.
-    unsafe { dst.add(n).write_unaligned(0) };
-    u32::try_from(n).unwrap_or(0)
+    let cap_units = usize::try_from(cap).unwrap_or(0);
+    // SAFETY: `dst` non-null dan `cap_units > 0` sesuai kontrak buffer Win32.
+    let written = unsafe {
+        crate::win32::guest_mem::write_wide_from_utf8(dst, cap_units, text.as_bytes())
+    };
+    u32::try_from(written).unwrap_or(0)
 }
 
 pub(crate) fn write_ansi_out(dst: *mut u8, cap: u32, text: &str) -> u32 {

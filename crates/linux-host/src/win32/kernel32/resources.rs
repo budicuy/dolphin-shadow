@@ -15,32 +15,16 @@ const ERROR_RESOURCE_TYPE_NOT_FOUND: u32 = 1813;
 const ERROR_NOT_FOUND: u32 = 1168;
 
 fn read_utf16_z(ptr: *const u16) -> Option<SmallVec<[u16; 64]>> {
-    if ptr.is_null() {
-        return None;
-    }
-    let mut out = SmallVec::<[u16; 64]>::new();
-    for i in 0..1024usize {
-        // SAFETY: String UTF-16LE null-terminated dari pemanggil Win32.
-        let u = unsafe { ptr.add(i).read_unaligned() };
-        if u == 0 {
-            return Some(out);
-        }
-        out.push(u);
-    }
-    Some(out)
+    // SAFETY: String UTF-16LE null-terminated dari pemanggil Win32 dibatasi 1024 unit.
+    let wide = unsafe { crate::win32::guest_mem::read_wide_units(ptr, 1024) }?;
+    Some(SmallVec::from_slice(&wide))
 }
 
 fn read_ansi_as_utf16(ptr: *const u8) -> Option<SmallVec<[u16; 64]>> {
-    if ptr.is_null() {
-        return None;
-    }
-    let mut out = SmallVec::<[u16; 64]>::new();
-    for i in 0..1024usize {
-        // SAFETY: String C ASCII/ANSI null-terminated dari pemanggil Win32.
-        let b = unsafe { ptr.add(i).read() };
-        if b == 0 {
-            return Some(out);
-        }
+    // SAFETY: String C ASCII/ANSI null-terminated dari pemanggil Win32 dibatasi 1024 byte.
+    let bytes = unsafe { crate::win32::guest_mem::read_ansi_bytes(ptr, 1024) }?;
+    let mut out = SmallVec::<[u16; 64]>::with_capacity(bytes.len());
+    for &b in bytes {
         out.push(u16::from(b));
     }
     Some(out)

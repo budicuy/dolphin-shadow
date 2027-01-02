@@ -268,21 +268,9 @@ const _: () = assert!(core::mem::size_of::<WinHttpCurrentUserIeProxyConfigLayout
 /// # Safety
 /// `ptr` harus null atau menunjuk string UTF-16LE null-terminated valid.
 pub(super) unsafe fn read_utf16_cstr(ptr: *const u16) -> Option<String> {
-    if ptr.is_null() {
-        return None;
-    }
-    let mut units = Vec::new();
-    let mut idx = 0usize;
-    while idx < 8192 {
-        // SAFETY: `ptr` valid hingga terminator null sesuai kontrak ABI Win64.
-        let ch = unsafe { ptr.add(idx).read() };
-        if ch == 0 {
-            break;
-        }
-        units.push(ch);
-        idx = idx.saturating_add(1);
-    }
-    Some(String::from_utf16_lossy(&units))
+    // SAFETY: Meneruskan kontrak keselamatan dari pemanggil ke `guest_mem::read_wide_utf8`.
+    let bytes = unsafe { linux_host::win32::guest_mem::read_wide_utf8(ptr, 8192) }?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// # Safety
@@ -292,15 +280,14 @@ pub(super) unsafe fn read_utf16_len(ptr: *const u16, len: u32) -> String {
         return String::new();
     }
     let count = usize::try_from(len).unwrap_or(0).min(8192);
-    // SAFETY: `ptr` valid sepanjang `count` unit UTF-16LE.
-    let slice = unsafe { core::slice::from_raw_parts(ptr, count) };
-    String::from_utf16_lossy(slice)
+    // SAFETY: Meneruskan kontrak keselamatan dari pemanggil ke `guest_mem::read_wide_slice_utf8`.
+    let bytes = unsafe { linux_host::win32::guest_mem::read_wide_slice_utf8(ptr, count) }
+        .unwrap_or_default();
+    String::from_utf8_lossy(&bytes).into_owned()
 }
 
 pub(super) fn encode_utf16_nul(text: &str) -> Vec<u16> {
-    let mut out: Vec<u16> = text.encode_utf16().collect();
-    out.push(0);
-    out
+    linux_host::win32::guest_mem::encode_utf16_nul(text.as_bytes()).to_vec()
 }
 
 pub(super) fn decode_chunked_body(raw: &[u8]) -> Vec<u8> {

@@ -16,22 +16,10 @@ use super::stubs::{
 use super::window::{user32_get_client_rect, user32_set_window_pos};
 
 fn ansi_to_wide_nul(ptr: *const u8) -> Vec<u16> {
-    if ptr.is_null() {
-        return vec![0u16];
-    }
-    let mut out = Vec::new();
-    let mut i = 0usize;
-    while i < 4096 {
-        // SAFETY: Buffer C-string readable hingga NUL atau batas 4096.
-        let b = unsafe { ptr.add(i).read() };
-        out.push(u16::from(b));
-        if b == 0 {
-            return out;
-        }
-        i += 1;
-    }
-    out.push(0);
-    out
+    // SAFETY: Buffer C-string readable hingga NUL sesuai kontrak Win64.
+    unsafe { linux_host::win32::guest_mem::ansi_to_wide_nul(ptr) }
+        .map(|w| w.to_vec())
+        .unwrap_or_else(|| vec![0u16])
 }
 
 extern "win64" fn u32_adjust_window_rect(rect: *mut RectLayout, style: u32, menu: i32) -> i32 {

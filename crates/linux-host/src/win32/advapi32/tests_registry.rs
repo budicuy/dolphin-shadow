@@ -5,6 +5,7 @@ extern crate alloc;
 
 use super::registry_api::*;
 use super::registry_store::*;
+use windows_runtime::core::unicode::utf16le_to_utf8;
 use crate::win32::crypt32::bcrypt::*;
 use crate::win32::misc::os_support::*;
 use crate::win32::shell::shell32::*;

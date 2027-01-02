@@ -210,16 +210,9 @@ fn read_ansi_c_str(ptr: *const u8) -> Option<alloc::string::String> {
     if ptr.is_null() {
         return None;
     }
-    let mut out = alloc::vec::Vec::new();
-    for i in 0..512usize {
-        // SAFETY: Pemanggil Win64 menjamin string ANSI null-terminated valid.
-        let b = unsafe { ptr.add(i).read_unaligned() };
-        if b == 0 {
-            break;
-        }
-        out.push(b);
-    }
-    alloc::string::String::from_utf8(out).ok()
+    // SAFETY: Pemanggil Win64 menjamin string ANSI null-terminated valid (batas 512).
+    let bytes = unsafe { crate::win32::guest_mem::read_ansi_bytes(ptr, 512) }?;
+    alloc::string::String::from_utf8(bytes.to_vec()).ok()
 }
 
 extern "win64" fn ver_get_file_version_info_size_w(

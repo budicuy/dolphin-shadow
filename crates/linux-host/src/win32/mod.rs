@@ -5,6 +5,7 @@ pub mod advapi32;
 pub mod crypt32;
 pub mod dwrite;
 pub mod export_tables;
+pub mod guest_mem;
 pub mod handles;
 pub mod kernel32;
 pub mod misc;

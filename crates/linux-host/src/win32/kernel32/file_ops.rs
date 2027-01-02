@@ -2,7 +2,7 @@
 //! Operasi berkas tambahan (`MoveFile*`, `ReplaceFileW`, `CopyFileW`, `GetDiskFreeSpace*`, `GetFullPathNameA`).
 
 use smallvec::SmallVec;
-use windows_runtime::core::unicode::{utf8_to_utf16le, utf16le_to_utf8};
+use windows_runtime::core::unicode::utf16le_to_utf8;
 
 use super::*;
 use crate::platform::syscall::{
@@ -11,26 +11,14 @@ use crate::platform::syscall::{
 };
 
 pub(super) fn read_ansi_bytes(ptr: *const u8) -> Option<SmallVec<[u8; 256]>> {
-    if ptr.is_null() {
-        return None;
-    }
-    let mut out = SmallVec::<[u8; 256]>::new();
-    for offset in 0..MAX_ANSI_PATH_BYTES {
-        // SAFETY: Pembacaan berhenti pada byte terminator `\0` atau batas `MAX_ANSI_PATH_BYTES`.
-        let byte = unsafe { *ptr.add(offset) };
-        if byte == 0 {
-            return Some(out);
-        }
-        out.push(byte);
-    }
-    None
+    // SAFETY: Pemanggil Win32 menjamin string ANSI berakhir `\0` dalam batas `MAX_ANSI_PATH_BYTES`.
+    let slice = unsafe { crate::win32::guest_mem::read_ansi_bytes(ptr, MAX_ANSI_PATH_BYTES) }?;
+    Some(SmallVec::from_slice(slice))
 }
 
 pub(super) fn ansi_to_wide_nul(ansi: &[u8]) -> SmallVec<[u16; 128]> {
-    let text = core::str::from_utf8(ansi).unwrap_or("");
-    let mut wide = utf8_to_utf16le(text);
-    wide.push(0);
-    wide
+    let wide = crate::win32::guest_mem::encode_utf16_nul(ansi);
+    SmallVec::from_slice(&wide)
 }
 
 pub(super) fn translate_str_to_host_existing_nul(text: &str) -> SmallVec<[u8; 256]> {
@@ -372,19 +360,9 @@ pub(crate) extern "win64" fn k32_replace_file_a(
 }
 
 fn read_wide_slice(ptr: *const u16) -> Option<SmallVec<[u16; 256]>> {
-    if ptr.is_null() {
-        return None;
-    }
-    let mut out = SmallVec::<[u16; 256]>::new();
-    for offset in 0..32_767usize {
-        // SAFETY: Pemanggil Win32 menjamin `ptr` null-terminated UTF-16LE.
-        let ch = unsafe { ptr.add(offset).read_unaligned() };
-        if ch == 0 {
-            return Some(out);
-        }
-        out.push(ch);
-    }
-    None
+    // SAFETY: Pemanggil Win32 menjamin `ptr` null-terminated UTF-16LE hingga 32.767 unit.
+    let wide = unsafe { crate::win32::guest_mem::read_wide_units(ptr, 32_767) }?;
+    Some(SmallVec::from_slice(&wide))
 }
 
 /// k32_path_cch_combine_ex - Implementasi ABI Win64 untuk `PathCchCombineEx`.

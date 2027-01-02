@@ -10,7 +10,6 @@ use windows_runtime::sync::service_table::{
     SERVICE_KERNEL_DRIVER, ServiceError, ServiceHandle, ServiceManagerHandle,
     ServiceStatusLayout, ServiceStatusProcessLayout,
 };
-use windows_runtime::core::unicode::utf8_to_utf16le;
 
 use crate::platform::syscall::sys_getpid;
 use crate::win32::kernel32::{
@@ -54,9 +53,8 @@ pub(super) fn utf8_or_empty(bytes: Option<&SmallVec<[u8; 256]>>) -> &str {
 }
 
 pub(super) fn encode_utf16_nul(text: &str) -> SmallVec<[u16; 128]> {
-    let mut out = utf8_to_utf16le(text);
-    out.push(0);
-    out
+    let wide = crate::win32::guest_mem::encode_utf16_nul(text.as_bytes());
+    SmallVec::from_slice(&wide)
 }
 
 /// emit_devio_log - Mencatat panggilan `DeviceIoControl` pada perangkat virtual ke `stderr`.

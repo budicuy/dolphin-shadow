@@ -86,19 +86,11 @@ fn graphics_snapshot(graphics: u64) -> Option<(u64, u64, Affine2D)> {
 }
 
 fn read_wide_string(ptr: *const u16) -> String {
-    if ptr.is_null() {
+    // SAFETY: String UTF-16LE null-terminated dari guest Win64 (batas 1024 unit).
+    let Some(bytes) = (unsafe { linux_host::win32::guest_mem::read_wide_utf8(ptr, 1024) }) else {
         return String::new();
-    }
-    let mut out = Vec::new();
-    for i in 0..1024 {
-        // SAFETY: String UTF-16LE null-terminated dari guest Win64.
-        let ch = unsafe { ptr.add(i).read_unaligned() };
-        if ch == 0 {
-            break;
-        }
-        out.push(ch);
-    }
-    String::from_utf16_lossy(&out)
+    };
+    String::from_utf8_lossy(&bytes).into_owned()
 }
 
 extern "win64" fn gdip_startup(token_out: *mut u64, _input: *const u8, _output: *mut u8) -> i32 {

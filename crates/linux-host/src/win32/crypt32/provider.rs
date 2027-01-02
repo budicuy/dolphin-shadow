@@ -13,7 +13,6 @@ use windows_runtime::net_crypto::crypto_types::{
     BCryptAuthCipherModeInfoLayout, BCryptHashHandle, BCryptKeyHandle, CipherChainingMode,
     CryptoAlgorithm, parse_bcrypt_algorithm, parse_bcrypt_chaining_mode,
 };
-use windows_runtime::core::unicode::utf16le_to_utf8;
 
 use crate::runtime::sync_primitives::FutexLock;
 use crate::win32::kernel32::trace_named_call;
@@ -145,40 +144,19 @@ pub(crate) fn compute_hash_oneshot(alg: CryptoAlgorithm, data: &[u8], out: &mut 
 }
 
 fn read_wide_c_str_utf8(ptr: *const u16) -> Option<SmallVec<[u8; 256]>> {
-    if ptr.is_null() {
-        return None;
-    }
-    let mut units = SmallVec::<[u16; 64]>::new();
-    for idx in 0..256usize {
-        // SAFETY: Membaca string UTF-16LE null-terminated hingga batas 256 code unit.
-        let unit = unsafe { ptr.add(idx).read_unaligned() };
-        if unit == 0 {
-            return Some(utf16le_to_utf8(&units));
-        }
-        units.push(unit);
-    }
-    None
+    // SAFETY: Membaca string UTF-16LE null-terminated hingga batas 256 code unit.
+    unsafe { crate::win32::guest_mem::read_wide_utf8(ptr, 256) }
 }
 
 fn read_wide_bytes_utf8(ptr: *const u8, byte_len: u32) -> Option<SmallVec<[u8; 256]>> {
     if ptr.is_null() || byte_len < 2 {
         return None;
     }
-    let n_bytes = usize::try_from(byte_len).ok()?;
-    let n_units = n_bytes / 2;
-    let mut units = SmallVec::<[u16; 64]>::new();
-    for idx in 0..n_units {
-        // SAFETY: `idx * 2 + 1 < n_bytes` di dalam buffer input valid.
-        let lo = unsafe { *ptr.add(idx * 2) };
-        // SAFETY: `idx * 2 + 1 < n_bytes` di dalam buffer input valid.
-        let hi = unsafe { *ptr.add(idx * 2 + 1) };
-        let unit = u16::from_le_bytes([lo, hi]);
-        if unit == 0 {
-            break;
-        }
-        units.push(unit);
-    }
-    Some(utf16le_to_utf8(&units))
+    let n_units = usize::try_from(byte_len).ok()? / 2;
+    // SAFETY: Buffer input readable sepanjang `n_units * 2 <= byte_len` byte.
+    let bytes = unsafe { crate::win32::guest_mem::read_wide_slice_utf8(ptr.cast::<u16>(), n_units) }?;
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    Some(SmallVec::from_slice(&bytes[..end]))
 }
 
 extern "win64" fn bcrypt_open_algorithm_provider(

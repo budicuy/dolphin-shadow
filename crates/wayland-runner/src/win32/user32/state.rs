@@ -373,20 +373,14 @@ pub(super) fn is_atom_ptr(ptr: *const u16) -> Option<u16> {
 }
 
 pub(super) fn read_wide_cstr(ptr: *const u16, max_len: usize) -> SmallVec<[u16; 64]> {
-    let mut out = SmallVec::new();
     if ptr.is_null() || is_atom_ptr(ptr).is_some() {
-        return out;
+        return SmallVec::new();
     }
-    for idx in 0..max_len {
-        // SAFETY: Pemanggil Win64 menjamin string UTF-16LE diakhiri null unit `0`;
-        // `read_unaligned` mencegah UB bila pointer tidak selaras 2 byte.
-        let unit = unsafe { ptr.add(idx).read_unaligned() };
-        if unit == 0 {
-            break;
-        }
-        out.push(unit);
-    }
-    out
+    // SAFETY: Pemanggil Win64 menjamin string UTF-16LE diakhiri null unit `0`.
+    let Some(units) = (unsafe { linux_host::win32::guest_mem::read_wide_units(ptr, max_len) }) else {
+        return SmallVec::new();
+    };
+    SmallVec::from_slice(&units)
 }
 
 pub(super) fn wide_to_utf8_string(units: &[u16]) -> String {

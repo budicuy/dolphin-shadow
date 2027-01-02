@@ -124,22 +124,10 @@ pub const ADVAPI32_SECURITY_ETW_EXPORTS: &[&str] = &[
 ];
 
 fn ansi_to_wide_nul(ptr: *const u8) -> Vec<u16> {
-    if ptr.is_null() {
-        return alloc::vec![0u16];
-    }
-    let mut out = Vec::new();
-    let mut i = 0usize;
-    while i < 4096 {
-        // SAFETY: C-string ANSI readable sampai NUL atau batas 4096.
-        let b = unsafe { ptr.add(i).read() };
-        out.push(u16::from(b));
-        if b == 0 {
-            return out;
-        }
-        i += 1;
-    }
-    out.push(0);
-    out
+    // SAFETY: C-string ANSI readable sampai NUL sesuai kontrak Win64.
+    unsafe { crate::win32::guest_mem::ansi_to_wide_nul(ptr) }
+        .map(|w| w.to_vec())
+        .unwrap_or_else(|| alloc::vec![0u16])
 }
 
 extern "win64" fn adv_reg_create_key_ex_a(

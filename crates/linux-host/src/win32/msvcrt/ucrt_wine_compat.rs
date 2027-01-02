@@ -208,22 +208,10 @@ pub const UCRT_WINE_COMPAT_EXPORTS: &[&str] = &[
 ];
 
 pub(super) fn ansi_to_wide_nul(ptr: *const u8) -> Vec<u16> {
-    if ptr.is_null() {
-        return alloc::vec![0u16];
-    }
-    let mut out = Vec::new();
-    let mut i = 0usize;
-    while i < 4096 {
-        // SAFETY: Buffer ANSI readable hingga NUL atau batas 4096.
-        let b = unsafe { ptr.add(i).read() };
-        out.push(u16::from(b));
-        if b == 0 {
-            return out;
-        }
-        i += 1;
-    }
-    out.push(0);
-    out
+    // SAFETY: Buffer ANSI readable hingga NUL sesuai kontrak Win64.
+    unsafe { crate::win32::guest_mem::ansi_to_wide_nul(ptr) }
+        .map(|w| w.to_vec())
+        .unwrap_or_else(|| alloc::vec![0u16])
 }
 
 pub(super) extern "win64" fn crt_memcpy_s(dst: *mut u8, dst_sz: usize, src: *const u8, count: usize) -> i32 {

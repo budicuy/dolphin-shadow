@@ -178,19 +178,11 @@ pub(super) fn format_message_box_line(title: &str, text: &str) -> String {
 }
 
 pub(super) fn read_ansi_lossy(ptr: *const u8, max_len: usize) -> String {
-    if ptr.is_null() {
+    // SAFETY: Pemanggil Win64 menjamin C-string null-terminated valid.
+    let Some(bytes) = (unsafe { linux_host::win32::guest_mem::read_ansi_bytes(ptr, max_len) }) else {
         return String::new();
-    }
-    let mut bytes = Vec::new();
-    for i in 0..max_len {
-        // SAFETY: Pemanggil Win64 menjamin C-string null-terminated valid.
-        let b = unsafe { ptr.add(i).read() };
-        if b == 0 {
-            break;
-        }
-        bytes.push(b);
-    }
-    String::from_utf8_lossy(&bytes).into_owned()
+    };
+    String::from_utf8_lossy(bytes).into_owned()
 }
 
 pub(super) extern "win64" fn u32_message_box_a(

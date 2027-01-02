@@ -22,7 +22,7 @@ use core::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 use portable_executable::{SymbolLookup, VirtualAddress};
 use windows_runtime::core::module_table::{BuiltinModuleRegistry, BuiltinPriority};
 use windows_runtime::core::nt_types::Handle;
-use windows_runtime::core::unicode::{utf8_to_utf16le, utf16le_to_utf8};
+use windows_runtime::core::unicode::utf8_to_utf16le;
 
 use crate::ipc::driver_ipc::{
     IRP_MJ_CLEANUP, IRP_MJ_CLOSE, IRP_MJ_CREATE, IRP_MJ_DEVICE_CONTROL, bind_driver_socket,
@@ -444,22 +444,8 @@ fn free_mem(ptr: *mut u8) {
 }
 
 fn read_unicode_string(us: *const UnicodeString) -> Option<String> {
-    if us.is_null() {
-        return None;
-    }
-    // SAFETY: Pemanggil menjamin `us` valid readable 16 byte.
-    let val = unsafe { us.read_unaligned() };
-    if val.buffer == 0 || val.length == 0 {
-        return Some(String::new());
-    }
-    let units = usize::from(val.length) / 2;
-    let ptr = core::ptr::with_exposed_provenance::<u16>(usize::try_from(val.buffer).ok()?);
-    let mut wide = Vec::with_capacity(units);
-    for i in 0..units {
-        // SAFETY: `val.buffer` berisi minimal `units` elemen UTF-16LE.
-        wide.push(unsafe { ptr.add(i).read_unaligned() });
-    }
-    let utf8 = utf16le_to_utf8(&wide);
+    // SAFETY: Pemanggil menjamin `us` valid readable 16 byte `UNICODE_STRING`.
+    let utf8 = unsafe { crate::win32::guest_mem::read_unicode_string_utf8(us.cast::<u8>()) }?;
     core::str::from_utf8(&utf8).ok().map(String::from)
 }
 
