@@ -109,12 +109,13 @@ pub(crate) enum ThreadLaunchOutcome {
     FailedPreSpawn,
 }
 
-pub(crate) fn create_thread_checked(
+fn create_thread_inner(
     stack_size: u64,
     start_address: Option<GuestThreadStart>,
     parameter: *mut u8,
     creation_flags: u32,
     thread_id_out: *mut u32,
+    allocate_handle: bool,
 ) -> ThreadLaunchOutcome {
     let Some(start_routine) = start_address else {
         set_current_last_error(Win32Error::ERROR_INVALID_PARAMETER.0);
@@ -122,7 +123,7 @@ pub(crate) fn create_thread_checked(
         return ThreadLaunchOutcome::FailedPreSpawn;
     };
     let setup = with_runtime(|state| {
-        if !state.handles.has_available_slot() {
+        if allocate_handle && !state.handles.has_available_slot() {
             return None;
         }
         let peb_base = state.peb_image_base;
@@ -167,10 +168,12 @@ pub(crate) fn create_thread_checked(
             return ThreadLaunchOutcome::FailedPreSpawn;
         }
     };
-    let handle = with_runtime(|state| {
-        // Tambahkan 1 referensi khusus untuk entri `HandleTable` agar `CloseHandle` seimbang dengan `retain`.
-        // SAFETY: `cb` hidup di bawah referensi registri + child thread.
-        unsafe { cb.as_ref().retain() };
+    let post = with_runtime(|state| {
+        if allocate_handle {
+            // Tambahkan 1 referensi khusus untuk entri `HandleTable` agar `CloseHandle` seimbang dengan `retain`.
+            // SAFETY: `cb` hidup di bawah referensi registri + child thread.
+            unsafe { cb.as_ref().retain() };
+        }
         state.thread_manager.register(cb);
         // SAFETY: `cb` baru diregistrasi dan dicek `!is_exited()` di bawah lock runtime.
         let child_tls_arr = unsafe {
@@ -181,22 +184,73 @@ pub(crate) fn create_thread_checked(
             }
         };
         state.propagate_all_static_tls_to(child_tls_arr);
-        state.handles.insert(HandleEntry::Thread(obj_id))
-    })
-    .flatten();
-    let Some(handle) = handle else {
-        // SAFETY: `HandleTable::insert` gagal sehingga referensi handle yang baru diambil dilepas.
-        unsafe { ThreadControlBlock::release_raw(cb, true) };
-        set_current_last_error(Win32Error::ERROR_NOT_ENOUGH_MEMORY.0);
-        trace_named_call("kernel32.dll", "CreateThread", 0);
-        return ThreadLaunchOutcome::StartedWithoutHandle;
+        if allocate_handle {
+            state.handles.insert(HandleEntry::Thread(obj_id))
+        } else {
+            Some(Handle(0))
+        }
+    });
+    let handle = match post {
+        Some(Some(handle)) => handle,
+        Some(None) => {
+            // SAFETY: `retain()` baru saja dipanggil di dalam `with_runtime`, lalu `HandleTable::insert` gagal.
+            unsafe { ThreadControlBlock::release_raw(cb, true) };
+            set_current_last_error(Win32Error::ERROR_NOT_ENOUGH_MEMORY.0);
+            trace_named_call("kernel32.dll", "CreateThread", 0);
+            return ThreadLaunchOutcome::StartedWithoutHandle;
+        }
+        None => {
+            // Runtime telah teardown sebelum registrasi: jangan panggil `release_raw` tanpa `retain()`
+            // agar child yang sudah berjalan tidak berakhir dengan `ref_count == 1` tanpa reaper.
+            set_current_last_error(Win32Error::ERROR_NOT_ENOUGH_MEMORY.0);
+            trace_named_call("kernel32.dll", "CreateThread", 0);
+            return ThreadLaunchOutcome::StartedWithoutHandle;
+        }
     };
     if !thread_id_out.is_null() {
         // SAFETY: Pemanggil Win64 menjamin `thread_id_out` writable bila non-null.
         unsafe { thread_id_out.write(tid.0) };
     }
     trace_named_call("kernel32.dll", "CreateThread", handle.0);
-    ThreadLaunchOutcome::Started(handle.0)
+    if allocate_handle {
+        ThreadLaunchOutcome::Started(handle.0)
+    } else {
+        ThreadLaunchOutcome::StartedWithoutHandle
+    }
+}
+
+pub(crate) fn create_thread_checked(
+    stack_size: u64,
+    start_address: Option<GuestThreadStart>,
+    parameter: *mut u8,
+    creation_flags: u32,
+    thread_id_out: *mut u32,
+) -> ThreadLaunchOutcome {
+    create_thread_inner(
+        stack_size,
+        start_address,
+        parameter,
+        creation_flags,
+        thread_id_out,
+        true,
+    )
+}
+
+pub(crate) fn create_thread_detached(
+    stack_size: u64,
+    start_address: Option<GuestThreadStart>,
+    parameter: *mut u8,
+    creation_flags: u32,
+    thread_id_out: *mut u32,
+) -> ThreadLaunchOutcome {
+    create_thread_inner(
+        stack_size,
+        start_address,
+        parameter,
+        creation_flags,
+        thread_id_out,
+        false,
+    )
 }
 
 pub(crate) extern "win64" fn win64_create_thread(

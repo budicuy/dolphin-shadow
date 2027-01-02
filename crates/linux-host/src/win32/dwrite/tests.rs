@@ -713,3 +713,40 @@ fn dwrite_module_handle_points_to_valid_minimal_pe64_header() {
     // Import directory (RVA + Size) wajib 0 agar IATPatchFunction keluar bersih.
     assert_eq!(&hdr[e_lfanew + 0x90..e_lfanew + 0x98], &[0u8; 8]);
 }
+
+#[test]
+fn dwrite_static_singleton_uses_nonzero_sentinel_and_release_never_double_frees() {
+    let s = state_ref();
+    assert_ne!(
+        s.factory.ref_count.load(Ordering::Acquire),
+        0,
+        "static COM singletons must not share sentinel 0 with freed refcount"
+    );
+    let f_addr = addr_of_static_obj(&s.factory);
+    assert_eq!(dw_add_ref(f_addr), 1);
+    assert_eq!(dw_release(f_addr), 1);
+
+    // Uji lomba 8 thread pada `com_ref_dec(AtomicU32::new(1))`: tepat 1 thread boleh mendapat `should_free == true`.
+    extern crate std;
+    let shared_rc = std::sync::Arc::new(AtomicU32::new(1));
+    let frees = std::sync::Arc::new(AtomicU32::new(0));
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+    let mut handles = std::vec::Vec::new();
+    for _ in 0..8 {
+        let rc = std::sync::Arc::clone(&shared_rc);
+        let fr = std::sync::Arc::clone(&frees);
+        let br = std::sync::Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            br.wait();
+            let (_rem, should_free) = com_ref_dec(&rc);
+            if should_free {
+                fr.fetch_add(1, Ordering::AcqRel);
+            }
+        }));
+    }
+    for h in handles {
+        assert!(h.join().is_ok());
+    }
+    assert_eq!(frees.load(Ordering::Acquire), 1, "concurrent release must free exactly once");
+    assert_eq!(shared_rc.load(Ordering::Acquire), 0);
+}

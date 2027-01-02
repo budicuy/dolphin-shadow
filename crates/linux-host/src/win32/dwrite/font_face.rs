@@ -34,7 +34,7 @@ pub(super) extern "win64" fn dw_coll_get_family(this: u64, index: u32, pp_family
         if list.is_empty() || list.iter().all(|f| f.bytes.is_empty()) {
             return E_INVALIDARG;
         }
-        if obj.ref_count.load(Ordering::Relaxed) == 0 {
+        if obj.is_static() {
             write_out_u64(pp_family, addr_of_static_obj(&s.family));
             return S_OK;
         }
@@ -98,7 +98,7 @@ pub(super) extern "win64" fn dw_family_get_collection(this: u64, pp_collection: 
     }
     let s = state_ref();
     if let Some(obj) = com_obj_from_addr(this)
-        && obj.ref_count.load(Ordering::Relaxed) != 0
+        && !obj.is_static()
         && let ComPayload::Family(list) = &obj.payload
     {
         let coll = alloc_com_obj(s.vtbls.collection.as_ptr(), ComPayload::Collection(list.clone()));
@@ -130,7 +130,7 @@ pub(super) extern "win64" fn dw_family_get_font(this: u64, index: u32, pp_font: 
         let Some(rec) = list.get(idx) else {
             return E_INVALIDARG;
         };
-        if obj.ref_count.load(Ordering::Relaxed) == 0 && idx == 0 {
+        if obj.is_static() && idx == 0 {
             write_out_u64(pp_font, addr_of_static_obj(&s.font));
             return S_OK;
         }
@@ -185,7 +185,7 @@ pub(super) extern "win64" fn dw_font_get_family(this: u64, pp_family: *mut u64) 
     }
     let s = state_ref();
     if let Some(obj) = com_obj_from_addr(this)
-        && obj.ref_count.load(Ordering::Relaxed) != 0
+        && !obj.is_static()
         && let ComPayload::Font(rec) = &obj.payload
     {
         let fam = alloc_com_obj(s.vtbls.family.as_ptr(), ComPayload::Family(vec![Arc::clone(rec)]));
@@ -256,7 +256,7 @@ pub(super) extern "win64" fn dw_font_create_font_face(this: u64, pp_face: *mut u
     }
     let s = state_ref();
     if let Some(obj) = com_obj_from_addr(this)
-        && obj.ref_count.load(Ordering::Relaxed) != 0
+        && !obj.is_static()
         && let ComPayload::Font(rec) = &obj.payload
     {
         let face = alloc_com_obj(s.vtbls.font_face.as_ptr(), ComPayload::FontFace(Arc::clone(rec)));
@@ -295,7 +295,7 @@ pub(super) extern "win64" fn dw_face_get_files(
     }
     let s = state_ref();
     if let Some(obj) = com_obj_from_addr(this)
-        && obj.ref_count.load(Ordering::Relaxed) != 0
+        && !obj.is_static()
         && let ComPayload::FontFace(rec) = &obj.payload
     {
         let file = alloc_com_obj(

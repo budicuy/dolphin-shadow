@@ -102,52 +102,69 @@ pub(super) extern "win64" fn crypt32_get_cert_chain(
             }
         }
 
-        let elements = elements.into_boxed_slice();
-        let element_ptrs: alloc::boxed::Box<[*const CertChainElementLayout]> = elements
-            .iter()
-            .map(core::ptr::from_ref)
-            .collect::<Vec<_>>()
-            .into_boxed_slice();
+        let elements_len = elements.len();
+        let elements_raw = alloc::boxed::Box::into_raw(elements.into_boxed_slice());
+        let elem_base = elements_raw.cast::<CertChainElementLayout>();
+        let mut element_ptrs_vec = Vec::with_capacity(elements_len);
+        for idx in 0..elements_len {
+            // SAFETY: `idx < elements_len` berada dalam batas slice `elements_raw`.
+            element_ptrs_vec.push(unsafe { elem_base.add(idx).cast_const() });
+        }
+        let element_ptrs_raw = alloc::boxed::Box::into_raw(element_ptrs_vec.into_boxed_slice());
+        let rgp_element_ptr = element_ptrs_raw.cast::<*const CertChainElementLayout>().cast_const();
 
-        let simple = alloc::boxed::Box::new(CertSimpleChainLayout {
+        let simple_raw = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(CertSimpleChainLayout {
             cb_size: u32::try_from(core::mem::size_of::<CertSimpleChainLayout>()).unwrap_or(40),
             dw_error_status: err_status,
             dw_info_status: 0,
-            c_element: u32::try_from(element_ptrs.len()).unwrap_or(1),
-            rgp_element: element_ptrs.as_ptr(),
+            c_element: u32::try_from(elements_len).unwrap_or(1),
+            rgp_element: rgp_element_ptr,
             p_trust_list_info: core::ptr::null(),
             f_has_revocation_freshness_time: 0,
             dw_revocation_freshness_time: 0,
-        });
-        let simple_ptrs = alloc::boxed::Box::new([core::ptr::from_ref(simple.as_ref())]);
-        let rgp_chain_ptr = simple_ptrs.as_ptr();
-
-        let chain_ptr = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(CertChainAlloc {
-            ctx: CertChainContextLayout {
-                cb_size: u32::try_from(core::mem::size_of::<CertChainContextLayout>())
-                    .unwrap_or(56),
-                dw_error_status: err_status,
-                dw_info_status: 0,
-                c_chain: 1,
-                rgp_chain: rgp_chain_ptr,
-                c_lower_quality_chain_context: 0,
-                padding0: 0,
-                rgp_lower_quality_chain_context: core::ptr::null(),
-                f_has_revocation_freshness_time: 0,
-                dw_revocation_freshness_time: 0,
-                dw_create_flags: 0,
-                padding1: 0,
-            },
-            _simple: simple,
-            _simple_ptrs: simple_ptrs,
-            _elements: elements,
-            _element_ptrs: element_ptrs,
-            owned_certs,
         }));
-        if let Some(nn) = core::ptr::NonNull::new(chain_ptr) {
-            CERT_CHAINS.lock().push(ChainContextPtr(nn));
-            // SAFETY: `chain_out` non-null writable 8 byte; `ctx` berada di offset 0 `CertChainAlloc`.
-            unsafe { chain_out.write(u64::try_from(chain_ptr.addr()).unwrap_or(0)) };
+        let simple_ptrs_raw =
+            alloc::boxed::Box::into_raw(alloc::boxed::Box::new([simple_raw.cast_const()]));
+        let rgp_chain_ptr = simple_ptrs_raw.cast::<*const CertSimpleChainLayout>().cast_const();
+
+        if let (Some(simple), Some(simple_ptrs), Some(elements), Some(element_ptrs)) = (
+            core::ptr::NonNull::new(simple_raw),
+            core::ptr::NonNull::new(simple_ptrs_raw),
+            core::ptr::NonNull::new(elements_raw),
+            core::ptr::NonNull::new(element_ptrs_raw),
+        ) {
+            let chain_ptr = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(CertChainAlloc {
+                ctx: CertChainContextLayout {
+                    cb_size: u32::try_from(core::mem::size_of::<CertChainContextLayout>())
+                        .unwrap_or(56),
+                    dw_error_status: err_status,
+                    dw_info_status: 0,
+                    c_chain: 1,
+                    rgp_chain: rgp_chain_ptr,
+                    c_lower_quality_chain_context: 0,
+                    padding0: 0,
+                    rgp_lower_quality_chain_context: core::ptr::null(),
+                    f_has_revocation_freshness_time: 0,
+                    dw_revocation_freshness_time: 0,
+                    dw_create_flags: 0,
+                    padding1: 0,
+                },
+                simple,
+                simple_ptrs,
+                elements,
+                element_ptrs,
+                owned_certs,
+            }));
+            if let Some(nn) = core::ptr::NonNull::new(chain_ptr) {
+                CERT_CHAINS.lock().push(ChainContextPtr(nn));
+                // SAFETY: `chain_out` non-null writable 8 byte; `write_out_u64` unaligned-safe.
+                unsafe {
+                    crate::win32::guest_mem::write_out_u64(
+                        chain_out,
+                        u64::try_from(chain_ptr.expose_provenance()).unwrap_or(0),
+                    );
+                }
+            }
         }
     }
     1
@@ -170,7 +187,7 @@ pub(super) extern "win64" fn crypt32_free_cert_chain(chain_ctx: u64) {
     if let Some(removed) = removed {
         // SAFETY: `removed.0` berasal dari `Box::into_raw` dan dimiliki eksklusif.
         let alloc_box = unsafe { alloc::boxed::Box::from_raw(removed.0.as_ptr()) };
-        for cert_ptr in alloc_box.owned_certs {
+        for &cert_ptr in &alloc_box.owned_certs {
             let _ = crypt32_free_cert_ctx(cert_ptr);
         }
     }

@@ -38,6 +38,8 @@ pub struct ThreadContext {
     pub(super) exception_dispatch_stack: [Option<X64Context>; MAX_EXCEPTION_DISPATCH_DEPTH],
     pub(super) exception_dispatch_depth: usize,
     pub(super) crt_tm_buf: [i32; 9],
+    pub(super) ole_tls_host_ptr: Option<NonNull<u8>>,
+    pub(super) hostent_buf_ptr: Option<NonNull<u8>>,
 }
 
 impl ThreadContext {
@@ -241,6 +243,8 @@ impl ThreadContext {
             exception_dispatch_stack: [None; MAX_EXCEPTION_DISPATCH_DEPTH],
             exception_dispatch_depth: 0,
             crt_tm_buf: [0; 9],
+            ole_tls_host_ptr: None,
+            hostent_buf_ptr: None,
         })
     }
 
@@ -343,6 +347,8 @@ impl ThreadContext {
             exception_dispatch_stack: [None; MAX_EXCEPTION_DISPATCH_DEPTH],
             exception_dispatch_depth: 0,
             crt_tm_buf: [0; 9],
+            ole_tls_host_ptr: None,
+            hostent_buf_ptr: None,
         })
     }
 
@@ -861,6 +867,28 @@ impl ThreadContext {
         self.teb_mut().reserved_for_ole = ptr;
     }
 
+    /// ole_tls_host_ptr - Membaca pointer host-private `OleTlsData` milik thread ini (kebal terhadap mutasi TEB guest).
+    pub(crate) fn ole_tls_host_ptr(&self) -> Option<NonNull<u8>> {
+        self.ole_tls_host_ptr
+    }
+
+    /// set_ole_tls_host_ptr - Menyimpan pointer host-private `OleTlsData` sekaligus menyinkronkan `TEB->ReservedForOle`.
+    pub(crate) fn set_ole_tls_host_ptr(&mut self, ptr: Option<NonNull<u8>>) {
+        self.ole_tls_host_ptr = ptr;
+        let raw = ptr.map_or(0, |p| u64::try_from(p.as_ptr().addr()).unwrap_or(0));
+        self.set_reserved_for_ole(raw);
+    }
+
+    /// hostent_buf_ptr - Membaca pointer host-private `StaticHostEntBuf` milik thread ini.
+    pub(crate) fn hostent_buf_ptr(&self) -> Option<NonNull<u8>> {
+        self.hostent_buf_ptr
+    }
+
+    /// set_hostent_buf_ptr - Menyimpan pointer host-private `StaticHostEntBuf` milik thread ini.
+    pub(crate) fn set_hostent_buf_ptr(&mut self, ptr: Option<NonNull<u8>>) {
+        self.hostent_buf_ptr = ptr;
+    }
+
     /// crt_tm_buf_mut_ptr - Mengembalikan pointer buffer `struct tm` per-thread untuk `localtime`/`gmtime`.
     ///
     /// # Returns
@@ -874,10 +902,12 @@ impl Drop for ThreadContext {
     fn drop(&mut self) {
         self.disable_sud();
         self.reset_gs();
-        let ole_raw = self.get_reserved_for_ole();
-        if ole_raw != 0 {
-            self.set_reserved_for_ole(0);
-            crate::win32::ole_tls::cleanup_reserved_for_ole(ole_raw);
+        self.set_reserved_for_ole(0);
+        if let Some(ole_ptr) = self.ole_tls_host_ptr.take() {
+            crate::win32::ole_tls::cleanup_reserved_for_ole(ole_ptr);
+        }
+        if let Some(hostent_ptr) = self.hostent_buf_ptr.take() {
+            crate::win32::ws2_32::cleanup_thread_hostent(hostent_ptr);
         }
         let allocator = MmapAllocator::new();
         for slot in &mut self.static_tls_blocks {

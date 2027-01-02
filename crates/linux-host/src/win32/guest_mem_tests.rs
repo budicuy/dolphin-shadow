@@ -164,5 +164,15 @@ fn guest_mem_typed_ops_reject_null_overflow_and_preserve_unaligned_values() {
         assert_eq!(back, [0x0102_0304, 0x0506_0708]);
         let huge_cap = (isize::MAX as usize / core::mem::size_of::<u32>()) + 1;
         assert_eq!(copy_to_guest(odd_u32_ptr, huge_cap, &src_vals), 0);
+
+        // Uji penolakan wraparound ruang alamat (`addr + byte_len > usize::MAX`).
+        let wrap_ptr = core::ptr::without_provenance::<u8>(usize::MAX - 4);
+        let wrap_mut = core::ptr::without_provenance_mut::<u8>(usize::MAX - 4);
+        assert_eq!(guest_bytes(wrap_ptr, 16), None);
+        assert!(guest_bytes_mut(wrap_mut, 16).is_none());
+        let src_bytes = [1u8; 16];
+        let mut dst_bytes = [0u8; 16];
+        assert_eq!(copy_to_guest(wrap_mut, 16, &src_bytes), 0);
+        assert!(!copy_from_guest(wrap_ptr, &mut dst_bytes));
     }
 }

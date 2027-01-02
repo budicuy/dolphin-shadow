@@ -6,7 +6,9 @@ extern crate alloc;
 use alloc::boxed::Box;
 use windows_runtime::core::nt_types::Win32Error;
 
-use crate::win32::kernel32::{ThreadLaunchOutcome, create_thread_checked, win64_close_handle};
+use crate::win32::kernel32::{
+    ThreadLaunchOutcome, create_thread_checked, create_thread_detached, win64_close_handle,
+};
 
 struct WorkerEnvelope<T> {
     payload: T,
@@ -48,9 +50,11 @@ extern "win64" fn typed_worker_trampoline<T: Send + 'static>(raw: *mut u8) -> u3
         return 0;
     }
     // SAFETY: `raw` berasal dari `BoxedRawGuard::new` dan kepemilikannya diserahkan eksklusif
-    // saat `spawn_typed_worker_with` menerima handle thread non-nol.
-    let envelope = unsafe { Box::from_raw(raw.cast::<WorkerEnvelope<T>>()) };
-    (envelope.entry)(envelope.payload)
+    // saat thread worker berhasil diluncurkan.
+    // Unboxing dilakukan sebelum `entry(payload)` agar alokasi `Box` langsung bebas meski `entry`
+    // mengakhiri thread via `ExitThread` (`siglongjmp`).
+    let WorkerEnvelope { payload, entry } = unsafe { *Box::from_raw(raw.cast::<WorkerEnvelope<T>>()) };
+    entry(payload)
 }
 
 /// SpawnedWorker - Handle RAII atas thread pekerja guest yang diluncurkan `spawn_typed_worker`.
@@ -61,16 +65,11 @@ pub(crate) struct SpawnedWorker {
 }
 
 impl SpawnedWorker {
-    /// into_raw_handle - Menyerahkan handle Win32 mentah ke pemanggil tanpa menutupnya.
-    pub(crate) fn into_raw_handle(mut self) -> u64 {
+    /// into_raw_handle - Menyerahkan handle Win32 mentah (jika ada) ke pemanggil tanpa menutupnya.
+    pub(crate) fn into_raw_handle(mut self) -> Option<u64> {
         let h = self.handle;
         self.handle = 0;
-        h
-    }
-
-    /// detach - Melepaskan handle thread dengan menutupnya melalui `Drop`.
-    pub(crate) fn detach(self) {
-        drop(self);
+        if h == 0 { None } else { Some(h) }
     }
 }
 
@@ -98,26 +97,16 @@ where
             Ok(SpawnedWorker { handle })
         }
         ThreadLaunchOutcome::StartedWithoutHandle => {
-            // Child thread sudah berjalan dan memiliki `WorkerEnvelope<T>`; cegah double-free.
+            // Child thread sudah berjalan dan memiliki `WorkerEnvelope<T>`; kembalikan `Ok` dengan
+            // handle `0` agar pemanggil tidak membatalkan resource/FD yang sedang dipakai worker.
             guard.disarm();
-            Err(Win32Error::ERROR_NOT_ENOUGH_MEMORY)
+            Ok(SpawnedWorker { handle: 0 })
         }
         ThreadLaunchOutcome::FailedPreSpawn => Err(Win32Error::ERROR_NOT_ENOUGH_MEMORY),
     }
 }
 
-/// spawn_typed_worker - Meluncurkan thread pekerja guest dengan payload bertipe `T` secara RAII.
-///
-/// # Parameters
-/// - `payload`: Data yang dipindahkan secara eksklusif ke thread pekerja baru.
-/// - `entry`: Fungsi titik masuk Rust biasa yang menerima `payload` dan mengembalikan kode keluar `u32`.
-///
-/// # Returns
-/// `Ok(SpawnedWorker)` saat thread berhasil diluncurkan.
-///
-/// # Errors
-/// Mengembalikan `Win32Error::ERROR_NOT_ENOUGH_MEMORY` bila peluncuran gagal (dan `payload`
-/// otomatis di-drop oleh RAII guard tanpa kebocoran).
+/// spawn_typed_worker - Meluncurkan thread pekerja guest dengan payload bertipe `T` dan handle RAII.
 pub(crate) fn spawn_typed_worker<T: Send + 'static>(
     payload: T,
     entry: fn(T) -> u32,
@@ -125,6 +114,17 @@ pub(crate) fn spawn_typed_worker<T: Send + 'static>(
     spawn_typed_worker_with(payload, entry, |trampoline, param| {
         create_thread_checked(0, Some(trampoline), param, 0, core::ptr::null_mut())
     })
+}
+
+/// spawn_typed_worker_detached - Meluncurkan thread pekerja detached tanpa mengalokasikan slot `HandleTable`.
+pub(crate) fn spawn_typed_worker_detached<T: Send + 'static>(
+    payload: T,
+    entry: fn(T) -> u32,
+) -> Result<(), Win32Error> {
+    spawn_typed_worker_with(payload, entry, |trampoline, param| {
+        create_thread_detached(0, Some(trampoline), param, 0, core::ptr::null_mut())
+    })
+    .map(|_| ())
 }
 
 #[cfg(test)]
@@ -170,7 +170,7 @@ mod tests {
         let Ok(worker) = res else {
             panic!("expected Ok(SpawnedWorker)");
         };
-        assert_eq!(worker.into_raw_handle(), 0x42);
+        assert_eq!(worker.into_raw_handle(), Some(0x42));
         assert_eq!(ran.load(Ordering::Acquire), 1);
         assert_eq!(ok_drops.load(Ordering::Acquire), 1);
     }
@@ -184,7 +184,7 @@ mod tests {
             }
         }
         let drops = Arc::new(AtomicUsize::new(0));
-        let err = spawn_typed_worker_with(
+        let res = spawn_typed_worker_with(
             DropCounter(Arc::clone(&drops)),
             |_p| 0,
             |entry, param| {
@@ -193,7 +193,10 @@ mod tests {
                 ThreadLaunchOutcome::StartedWithoutHandle
             },
         );
-        assert_eq!(err.err(), Some(Win32Error::ERROR_NOT_ENOUGH_MEMORY));
+        let Ok(worker) = res else {
+            panic!("StartedWithoutHandle means worker IS already running; must return Ok so callers never rollback/double-close");
+        };
+        assert_eq!(worker.into_raw_handle(), None);
         assert_eq!(
             drops.load(Ordering::Acquire),
             1,

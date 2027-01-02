@@ -385,10 +385,10 @@ pub unsafe fn guest_bytes<'a>(ptr: *const u8, len: usize) -> Option<&'a [u8]> {
     if len == 0 {
         return Some(&[]);
     }
-    if ptr.is_null() || len > isize::MAX as usize {
+    if ptr.is_null() || len > isize::MAX as usize || ptr.addr().checked_add(len).is_none() {
         return None;
     }
-    // SAFETY: `ptr` non-null, `len <= isize::MAX`, dan kontrak caller menjamin keterbacaan selama `'a`.
+    // SAFETY: `ptr` non-null, `len <= isize::MAX`, tidak wrap ruang alamat, dan readable selama `'a`.
     Some(unsafe { core::slice::from_raw_parts(ptr, len) })
 }
 
@@ -410,10 +410,10 @@ pub unsafe fn guest_bytes_mut<'a>(ptr: *mut u8, len: usize) -> Option<&'a mut [u
     if len == 0 {
         return Some(&mut []);
     }
-    if ptr.is_null() || len > isize::MAX as usize {
+    if ptr.is_null() || len > isize::MAX as usize || ptr.addr().checked_add(len).is_none() {
         return None;
     }
-    // SAFETY: `ptr` non-null, `len <= isize::MAX`, dan kontrak caller menjamin akses eksklusif selama `'a`.
+    // SAFETY: `ptr` non-null, `len <= isize::MAX`, tidak wrap ruang alamat, dan eksklusif selama `'a`.
     Some(unsafe { core::slice::from_raw_parts_mut(ptr, len) })
 }
 
@@ -517,10 +517,10 @@ pub unsafe fn copy_to_guest<T: Copy>(dst: *mut T, dst_cap: usize, src: &[T]) -> 
     let Some(byte_len) = count.checked_mul(elem_size) else {
         return 0;
     };
-    if byte_len > isize::MAX as usize {
+    if byte_len > isize::MAX as usize || dst.addr().checked_add(byte_len).is_none() {
         return 0;
     }
-    // SAFETY: `dst` non-null, `byte_len <= isize::MAX`, dan penyalinan dilakukan per byte tanpa syarat alignment.
+    // SAFETY: `dst` non-null, `byte_len <= isize::MAX`, tidak wrap ruang alamat, dan disalin per byte.
     unsafe {
         core::ptr::copy_nonoverlapping(src.as_ptr().cast::<u8>(), dst.cast::<u8>(), byte_len);
     }
@@ -552,10 +552,10 @@ pub unsafe fn copy_from_guest<T: Copy>(src: *const T, dst: &mut [T]) -> bool {
     let Some(byte_len) = dst.len().checked_mul(core::mem::size_of::<T>()) else {
         return false;
     };
-    if byte_len > isize::MAX as usize {
+    if byte_len > isize::MAX as usize || src.addr().checked_add(byte_len).is_none() {
         return false;
     }
-    // SAFETY: `src` non-null, `byte_len <= isize::MAX`, dan penyalinan dilakukan per byte tanpa syarat alignment.
+    // SAFETY: `src` non-null, `byte_len <= isize::MAX`, tidak wrap ruang alamat, dan disalin per byte.
     unsafe {
         core::ptr::copy_nonoverlapping(src.cast::<u8>(), dst.as_mut_ptr().cast::<u8>(), byte_len);
     }

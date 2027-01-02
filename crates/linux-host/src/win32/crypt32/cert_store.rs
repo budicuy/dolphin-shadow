@@ -421,10 +421,12 @@ pub(super) fn store_has_live_contexts(ctxs: &[CertContextPtr], store: u64) -> bo
 /// # Context
 /// Menjaga urutan lock tetap `CERT_CONTEXTS` -> `CERT_STORES` agar bebas deadlock dan race condition.
 pub(super) fn release_cert_ctx_and_gc_store(ctxs: &mut Vec<CertContextPtr>, pos: usize) {
-    // SAFETY: `pos < ctxs.len()` dan `ctxs[pos].0` valid serta dimiliki eksklusif di bawah lock `CERT_CONTEXTS`.
-    let entry = unsafe { ctxs[pos].0.as_mut() };
-    if entry.refs <= 1 {
+    // SAFETY: `pos < ctxs.len()` dan `ctxs[pos].0` valid di bawah lock `CERT_CONTEXTS`.
+    // Hanya meminjam `&CertContextAlloc` + atomik `refs` agar tidak pernah membuat `&mut` saat guest membaca `ctx`.
+    let prev = unsafe { ctxs[pos].0.as_ref().refs.fetch_sub(1, Ordering::AcqRel) };
+    if prev <= 1 {
         let removed = ctxs.swap_remove(pos);
+        core::sync::atomic::fence(Ordering::Acquire);
         // SAFETY: `removed.0` berasal dari `Box::into_raw` dan refcount mencapai 0.
         let owned = unsafe { alloc::boxed::Box::from_raw(removed.0.as_ptr()) };
         let store_h = owned.ctx.h_cert_store;
@@ -434,8 +436,6 @@ pub(super) fn release_cert_ctx_and_gc_store(ctxs: &mut Vec<CertContextPtr>, pos:
                 .lock()
                 .retain(|s| !(s.handle == store_h && s.closed));
         }
-    } else {
-        entry.refs -= 1;
     }
 }
 
@@ -527,7 +527,7 @@ pub(super) extern "win64" fn crypt32_close_store(store: u64, _flags: u32) -> i32
 pub(super) fn alloc_cert_context_from_arc(store: u64, cert_arc: Arc<[u8]>, index: usize) -> *const CertContextLayout {
     let der_ptr = cert_arc.as_ptr();
     let der_len = u32::try_from(cert_arc.len()).unwrap_or(0);
-    let mut cert_info = alloc::boxed::Box::new(CertInfoLayout {
+    let cert_info_raw = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(CertInfoLayout {
         dw_version: 2, // CERT_V3
         padding0: 0,
         serial_number: [0u8; 16],
@@ -540,8 +540,11 @@ pub(super) fn alloc_cert_context_from_arc(store: u64, cert_arc: Arc<[u8]>, index
         c_extension: 0,
         padding1: 0,
         rg_extension: core::ptr::null(),
-    });
-    let cert_info_ptr: *mut u8 = core::ptr::from_mut(cert_info.as_mut()).cast::<u8>();
+    }));
+    let Some(cert_info_nn) = core::ptr::NonNull::new(cert_info_raw) else {
+        return core::ptr::null();
+    };
+    let cert_info_ptr: *mut u8 = cert_info_nn.as_ptr().cast::<u8>();
     let raw = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(CertContextAlloc {
         ctx: CertContextLayout {
             dw_cert_encoding_type: 1, // X509_ASN_ENCODING
@@ -552,10 +555,10 @@ pub(super) fn alloc_cert_context_from_arc(store: u64, cert_arc: Arc<[u8]>, index
             p_cert_info: cert_info_ptr,
             h_cert_store: store,
         },
-        _cert_info: cert_info,
+        cert_info: cert_info_nn,
         _der_owner: cert_arc,
         index,
-        refs: 1,
+        refs: core::sync::atomic::AtomicU32::new(1),
     }));
     let Some(nn) = core::ptr::NonNull::new(raw) else {
         return core::ptr::null();
@@ -649,10 +652,17 @@ const _: () = assert!(core::mem::offset_of!(CertInfoLayout, rg_extension) == 0xC
 
 pub(super) struct CertContextAlloc {
     pub(super) ctx: CertContextLayout,
-    pub(super) _cert_info: alloc::boxed::Box<CertInfoLayout>,
+    pub(super) cert_info: core::ptr::NonNull<CertInfoLayout>,
     pub(super) _der_owner: Arc<[u8]>,
     pub(super) index: usize,
-    pub(super) refs: u32,
+    pub(super) refs: core::sync::atomic::AtomicU32,
+}
+
+impl Drop for CertContextAlloc {
+    fn drop(&mut self) {
+        // SAFETY: `self.cert_info` dialokasikan via `Box::into_raw` dan dibebaskan tepat sekali di `Drop`.
+        unsafe { drop(alloc::boxed::Box::from_raw(self.cert_info.as_ptr())) };
+    }
 }
 
 // SAFETY: Akses `CertContextAlloc` selalu diserialisasi oleh `CERT_CONTEXTS` (`FutexLock`),
@@ -724,11 +734,24 @@ const _: () = assert!(core::mem::offset_of!(CertChainContextLayout, rgp_chain) =
 #[repr(C)]
 pub(super) struct CertChainAlloc {
     pub(super) ctx: CertChainContextLayout,
-    pub(super) _simple: alloc::boxed::Box<CertSimpleChainLayout>,
-    pub(super) _simple_ptrs: alloc::boxed::Box<[*const CertSimpleChainLayout; 1]>,
-    pub(super) _elements: alloc::boxed::Box<[CertChainElementLayout]>,
-    pub(super) _element_ptrs: alloc::boxed::Box<[*const CertChainElementLayout]>,
+    pub(super) simple: core::ptr::NonNull<CertSimpleChainLayout>,
+    pub(super) simple_ptrs: core::ptr::NonNull<[*const CertSimpleChainLayout; 1]>,
+    pub(super) elements: core::ptr::NonNull<[CertChainElementLayout]>,
+    pub(super) element_ptrs: core::ptr::NonNull<[*const CertChainElementLayout]>,
     pub(super) owned_certs: Vec<*const CertContextLayout>,
+}
+
+impl Drop for CertChainAlloc {
+    fn drop(&mut self) {
+        // SAFETY: Seluruh sub-alokasi berasal dari `Box::into_raw` dengan kepemilikan eksklusif;
+        // dibebaskan berurutan dari pemilik pointer terluar ke terdalam.
+        unsafe {
+            drop(alloc::boxed::Box::from_raw(self.simple_ptrs.as_ptr()));
+            drop(alloc::boxed::Box::from_raw(self.simple.as_ptr()));
+            drop(alloc::boxed::Box::from_raw(self.element_ptrs.as_ptr()));
+            drop(alloc::boxed::Box::from_raw(self.elements.as_ptr()));
+        }
+    }
 }
 
 // SAFETY: `CertChainAlloc` dimiliki eksklusif oleh `CERT_CHAINS` (`FutexLock`) dan dibebaskan via `Box::from_raw`.
@@ -780,12 +803,12 @@ pub(super) extern "win64" fn crypt32_dup_cert_ctx(ctx: *const CertContextLayout)
     if ctx.is_null() {
         return core::ptr::null();
     }
-    let mut ctxs = CERT_CONTEXTS.lock();
-    for slot in ctxs.iter_mut() {
-        // SAFETY: `slot.0` valid selama tersimpan di `CERT_CONTEXTS`.
-        let entry = unsafe { slot.0.as_mut() };
+    let ctxs = CERT_CONTEXTS.lock();
+    for slot in ctxs.iter() {
+        // SAFETY: `slot.0` valid selama tersimpan di `CERT_CONTEXTS`; hanya `&CertContextAlloc` yang dipinjam.
+        let entry = unsafe { slot.0.as_ref() };
         if core::ptr::addr_eq(&entry.ctx, ctx) {
-            entry.refs = entry.refs.saturating_add(1);
+            let _ = entry.refs.fetch_add(1, Ordering::Relaxed);
             return ctx;
         }
     }

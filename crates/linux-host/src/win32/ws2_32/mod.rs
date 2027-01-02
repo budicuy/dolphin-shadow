@@ -3,6 +3,7 @@
 
 mod abi;
 mod dns;
+pub(crate) use dns::cleanup_thread_hostent;
 mod events;
 pub(crate) mod mswsock;
 mod reactor;

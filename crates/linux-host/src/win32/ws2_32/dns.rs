@@ -547,22 +547,52 @@ impl StaticHostEntBuf {
     }
 }
 
-// SAFETY: Setiap entri `Box<StaticHostEntBuf>` di `HOSTENT_BY_TID` memiliki alamat heap stabil
-// dan hanya dibaca/dimodifikasi secara eksklusif oleh thread pemilik TID-nya sendiri.
-unsafe impl Send for StaticHostEntBuf {}
+struct HostEntRawPtr(core::ptr::NonNull<StaticHostEntBuf>);
 
-static HOSTENT_BY_TID: FutexLock<Vec<(u32, alloc::boxed::Box<StaticHostEntBuf>)>> =
-    FutexLock::new(Vec::new());
+// SAFETY: Setiap entri `NonNull<StaticHostEntBuf>` dari `Box::into_raw` memiliki alamat heap stabil
+// dan hanya dibaca/dimodifikasi secara eksklusif oleh thread pemilik TID-nya sendiri.
+unsafe impl Send for HostEntRawPtr {}
+
+static HOSTENT_FALLBACK_BY_TID: FutexLock<Vec<(u32, HostEntRawPtr)>> = FutexLock::new(Vec::new());
+
+/// cleanup_thread_hostent - Membebaskan `StaticHostEntBuf` milik `ThreadContext` saat thread berakhir.
+///
+/// # Parameters
+/// - `ptr`: Pointer host-private yang dialokasikan lewat `Box::into_raw(Box<StaticHostEntBuf>)`.
+///
+/// # Context
+/// Dipanggil eksklusif dari `ThreadContext::drop` sehingga tidak ada leak per-thread.
+pub(crate) fn cleanup_thread_hostent(ptr: core::ptr::NonNull<u8>) {
+    // SAFETY: `ptr` dialokasikan via `Box::into_raw(Box<StaticHostEntBuf>)` dan dimiliki tunggal oleh thread ini.
+    unsafe { drop(alloc::boxed::Box::from_raw(ptr.cast::<StaticHostEntBuf>().as_ptr())) };
+}
 
 fn current_thread_hostent_ptr() -> *mut StaticHostEntBuf {
-    let tid = crate::platform::syscall::sys_gettid();
-    let mut table = HOSTENT_BY_TID.lock();
-    if let Some((_, boxed)) = table.iter_mut().find(|(entry_tid, _)| *entry_tid == tid) {
-        return core::ptr::from_mut(boxed.as_mut());
+    // Jalur utama: simpan di `ThreadContext` aktif agar otomatis dibebaskan saat thread keluar.
+    // SAFETY: `current_thread_context` mengembalikan `None` bila `GS` belum terpasang.
+    if let Some(ctx_ptr) = unsafe { crate::runtime::thread::ThreadContext::current_thread_context() } {
+        // SAFETY: `ctx_ptr` eksklusif milik thread aktif.
+        if let Some(existing) = unsafe { (*ctx_ptr).hostent_buf_ptr() } {
+            return existing.cast::<StaticHostEntBuf>().as_ptr();
+        }
+        let raw = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(StaticHostEntBuf::new_zeroed()));
+        if let Some(nn) = core::ptr::NonNull::new(raw.cast::<u8>()) {
+            // SAFETY: `ctx_ptr` eksklusif milik thread aktif.
+            unsafe { (*ctx_ptr).set_hostent_buf_ptr(Some(nn)) };
+        }
+        return raw;
     }
-    let mut boxed = alloc::boxed::Box::new(StaticHostEntBuf::new_zeroed());
-    let ptr = core::ptr::from_mut(boxed.as_mut());
-    table.push((tid, boxed));
-    ptr
+    // Jalur fallback (unit test tanpa `GS`): simpan `NonNull` hasil `Box::into_raw` agar pencarian
+    // tidak pernah membentuk `&mut Box` lintas thread (bebas Stacked Borrows aliasing UB).
+    let tid = crate::platform::syscall::sys_gettid();
+    let mut table = HOSTENT_FALLBACK_BY_TID.lock();
+    if let Some((_, entry)) = table.iter().find(|(entry_tid, _)| *entry_tid == tid) {
+        return entry.0.as_ptr();
+    }
+    let raw = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(StaticHostEntBuf::new_zeroed()));
+    if let Some(nn) = core::ptr::NonNull::new(raw) {
+        table.push((tid, HostEntRawPtr(nn)));
+    }
+    raw
 }
 

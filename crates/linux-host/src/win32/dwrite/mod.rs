@@ -461,6 +461,14 @@ pub(super) fn state_ref() -> &'static DWriteState {
     unsafe { &*ptr }
 }
 
+pub(super) const STATIC_REF_COUNT: u32 = u32::MAX;
+
+impl ComObj {
+    pub(super) fn is_static(&self) -> bool {
+        self.ref_count.load(Ordering::Relaxed) == STATIC_REF_COUNT
+    }
+}
+
 pub(super) fn com_obj_from_addr(addr: u64) -> Option<&'static ComObj> {
     let raw = usize::try_from(addr).ok()?;
     if raw == 0 {
@@ -474,11 +482,11 @@ pub(super) fn com_obj_from_addr(addr: u64) -> Option<&'static ComObj> {
 pub(super) fn alloc_com_obj(vtbl: *const usize, payload: ComPayload) -> u64 {
     let boxed = Box::new(ComObj { vtbl, ref_count: AtomicU32::new(1), payload });
     let ptr = Box::into_raw(boxed);
-    u64::try_from(ptr.addr()).unwrap_or(0)
+    u64::try_from(ptr.expose_provenance()).unwrap_or(0)
 }
 
 pub(super) fn addr_of_static_obj(obj: &ComObj) -> u64 {
-    u64::try_from(core::ptr::from_ref(obj).addr()).unwrap_or(0)
+    u64::try_from(core::ptr::from_ref(obj).expose_provenance()).unwrap_or(0)
 }
 
 pub(super) fn matches_iid(iid_ptr: *const u8, expected: &[u8; 16]) -> bool {
@@ -540,34 +548,61 @@ pub(super) fn font_record_from_obj(this: u64) -> Arc<FontRecord> {
     Arc::clone(&state_ref().system_font)
 }
 
+pub(super) fn com_ref_dec(ref_count: &AtomicU32) -> (u32, bool) {
+    loop {
+        let cur = ref_count.load(Ordering::Acquire);
+        if cur == STATIC_REF_COUNT {
+            return (1, false);
+        }
+        if cur == 0 {
+            return (0, false);
+        }
+        if ref_count
+            .compare_exchange_weak(cur, cur - 1, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            return (cur - 1, cur == 1);
+        }
+    }
+}
+
 extern "win64" fn dw_add_ref(this: u64) -> u32 {
     let Some(obj) = com_obj_from_addr(this) else {
         return 1;
     };
-    let cur = obj.ref_count.load(Ordering::Relaxed);
-    if cur == 0 {
-        return 1;
+    loop {
+        let cur = obj.ref_count.load(Ordering::Relaxed);
+        if cur == STATIC_REF_COUNT {
+            return 1;
+        }
+        if cur == 0 {
+            return 0;
+        }
+        let next = cur.saturating_add(1).min(STATIC_REF_COUNT - 1);
+        if obj
+            .ref_count
+            .compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        {
+            return next;
+        }
     }
-    obj.ref_count.fetch_add(1, Ordering::Relaxed).saturating_add(1)
 }
 
 extern "win64" fn dw_release(this: u64) -> u32 {
     let Some(obj) = com_obj_from_addr(this) else {
         return 1;
     };
-    let cur = obj.ref_count.load(Ordering::Relaxed);
-    if cur == 0 {
-        return 1;
-    }
-    let prev = obj.ref_count.fetch_sub(1, Ordering::AcqRel);
-    if prev <= 1 {
+    let (remaining, should_free) = com_ref_dec(&obj.ref_count);
+    if should_free {
+        core::sync::atomic::fence(Ordering::Acquire);
         let ptr =
             core::ptr::with_exposed_provenance_mut::<ComObj>(usize::try_from(this).unwrap_or(0));
-        // SAFETY: `ref_count` turun dari 1 ke 0 pada objek yang dialokasi via `Box::into_raw`.
+        // SAFETY: Tepat satu thread menurunkan `ref_count` dari `1` ke `0` lewat CAS;
+        // provenance telah di-expose di `alloc_com_obj`.
         unsafe { drop(Box::from_raw(ptr)) };
-        return 0;
     }
-    prev.saturating_sub(1)
+    remaining
 }
 
 extern "win64" fn dw_not_impl() -> u32 {
@@ -814,32 +849,32 @@ fn init_dwrite_state() -> (u64, u64) {
             system_font: Arc::clone(&sys_font),
             factory: ComObj {
                 vtbl: vtbls.factory.as_ptr(),
-                ref_count: AtomicU32::new(0),
+                ref_count: AtomicU32::new(STATIC_REF_COUNT),
                 payload: ComPayload::Factory,
             },
             collection: ComObj {
                 vtbl: vtbls.collection.as_ptr(),
-                ref_count: AtomicU32::new(0),
+                ref_count: AtomicU32::new(STATIC_REF_COUNT),
                 payload: ComPayload::Collection(vec![Arc::clone(&sys_font)]),
             },
             family: ComObj {
                 vtbl: vtbls.family.as_ptr(),
-                ref_count: AtomicU32::new(0),
+                ref_count: AtomicU32::new(STATIC_REF_COUNT),
                 payload: ComPayload::Family(vec![Arc::clone(&sys_font)]),
             },
             font: ComObj {
                 vtbl: vtbls.font.as_ptr(),
-                ref_count: AtomicU32::new(0),
+                ref_count: AtomicU32::new(STATIC_REF_COUNT),
                 payload: ComPayload::Font(Arc::clone(&sys_font)),
             },
             font_face: ComObj {
                 vtbl: vtbls.font_face.as_ptr(),
-                ref_count: AtomicU32::new(0),
+                ref_count: AtomicU32::new(STATIC_REF_COUNT),
                 payload: ComPayload::FontFace(Arc::clone(&sys_font)),
             },
             font_file: ComObj {
                 vtbl: vtbls.font_file.as_ptr(),
-                ref_count: AtomicU32::new(0),
+                ref_count: AtomicU32::new(STATIC_REF_COUNT),
                 payload: ComPayload::FontFile {
                     font: Arc::clone(&sys_font),
                     custom_key: None,
@@ -848,27 +883,27 @@ fn init_dwrite_state() -> (u64, u64) {
             },
             loader: ComObj {
                 vtbl: vtbls.loader.as_ptr(),
-                ref_count: AtomicU32::new(0),
+                ref_count: AtomicU32::new(STATIC_REF_COUNT),
                 payload: ComPayload::LocalLoader,
             },
             stream: ComObj {
                 vtbl: vtbls.stream.as_ptr(),
-                ref_count: AtomicU32::new(0),
+                ref_count: AtomicU32::new(STATIC_REF_COUNT),
                 payload: ComPayload::Stream(Arc::clone(&sys_font)),
             },
             family_names: ComObj {
                 vtbl: vtbls.strings.as_ptr(),
-                ref_count: AtomicU32::new(0),
+                ref_count: AtomicU32::new(STATIC_REF_COUNT),
                 payload: ComPayload::Strings(0),
             },
             face_names: ComObj {
                 vtbl: vtbls.strings.as_ptr(),
-                ref_count: AtomicU32::new(0),
+                ref_count: AtomicU32::new(STATIC_REF_COUNT),
                 payload: ComPayload::Strings(1),
             },
             default_params: ComObj {
                 vtbl: vtbls.rendering_params.as_ptr(),
-                ref_count: AtomicU32::new(0),
+                ref_count: AtomicU32::new(STATIC_REF_COUNT),
                 payload: ComPayload::RenderingParams(RenderingParamsData {
                     gamma: 1.8,
                     enhanced_contrast: 0.5,
@@ -879,7 +914,7 @@ fn init_dwrite_state() -> (u64, u64) {
             },
         }));
         STATE_PTR.store(
-            u64::try_from(core::ptr::from_ref(state).addr()).unwrap_or(0),
+            u64::try_from(core::ptr::from_ref(state).expose_provenance()).unwrap_or(0),
             Ordering::Release,
         );
         INIT_DONE.store(true, Ordering::Release);

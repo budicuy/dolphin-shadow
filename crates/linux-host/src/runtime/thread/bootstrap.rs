@@ -166,7 +166,7 @@ pub unsafe fn run_child_bootstrap_and_return(
     arg: *mut u8,
     stack_limit: u64,
     stack_base: u64,
-    ready_tid: Option<&AtomicU32>,
+    mut ready_tid: Option<alloc::sync::Arc<AtomicU32>>,
 ) -> BootstrapExit {
     let allocator = MmapAllocator::new();
     let Some(bootstrap_ptr) = NonNull::new(arg.cast::<ChildBootstrap>()) else {
@@ -207,7 +207,7 @@ pub unsafe fn run_child_bootstrap_and_return(
                 bootstrap.control_block.as_ref().mark_exited(1);
                 bootstrap.control_block.as_ref().done_event()
             };
-            if let Some(slot) = ready_tid {
+            if let Some(slot) = ready_tid.take() {
                 slot.store(tid, Ordering::Release);
             }
             let _ = crate::win32::kernel32::with_active_runtime(|_| {
@@ -232,14 +232,17 @@ pub unsafe fn run_child_bootstrap_and_return(
             .set_stack_range(resolved_limit, resolved_base);
         bootstrap.control_block.as_ref().set_teb_base(ctx.teb().self_pointer);
     }
-    if let Some(slot) = ready_tid {
+    if let Some(slot) = ready_tid.take() {
         slot.store(tid, Ordering::Release);
     }
     // SAFETY: `control_block` hidup sampai thread keluar dan menahan thread jika `CREATE_SUSPENDED`.
     unsafe { bootstrap.control_block.as_ref().wait_while_initial_suspended() };
 
-    let attach_callbacks = (bootstrap.callbacks_provider)(DllCallReason::ThreadAttach);
-    execute_pending_callbacks(&attach_callbacks);
+    // Drop `attach_callbacks` sebelum `start_routine` agar `ExitThread` (`siglongjmp`) tidak membocorkan heap.
+    {
+        let attach_callbacks = (bootstrap.callbacks_provider)(DllCallReason::ThreadAttach);
+        execute_pending_callbacks(&attach_callbacks);
+    }
 
     BootstrapExit::Returned((bootstrap.start_routine)(bootstrap.parameter))
 }

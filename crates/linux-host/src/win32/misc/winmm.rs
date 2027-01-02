@@ -96,11 +96,10 @@ extern "win64" fn winmm_time_set_event(
         callback: fptc,
         dw_user,
     };
-    let Ok(worker) = crate::runtime::thread::spawn_typed_worker(payload, mm_timer_thread_entry)
-    else {
+    if crate::runtime::thread::spawn_typed_worker_detached(payload, mm_timer_thread_entry).is_err()
+    {
         return 0;
-    };
-    worker.detach();
+    }
     timer_id
 }
 

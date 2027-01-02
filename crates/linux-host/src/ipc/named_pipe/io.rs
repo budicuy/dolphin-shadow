@@ -52,7 +52,7 @@ pub(crate) extern "win64" fn k32_connect_named_pipe(h_pipe: u64, lp_overlapped: 
             set_last_error_code(Win32Error::ERROR_NOT_ENOUGH_MEMORY.0);
             return 0;
         };
-        *pipe.active_accept_thread.lock() = Some(worker.into_raw_handle());
+        *pipe.active_accept_thread.lock() = worker.into_raw_handle();
         set_last_error_code(ERROR_IO_PENDING);
         let sock_label = core::str::from_utf8(
             pipe.pipe_file_nul

@@ -489,10 +489,16 @@ fn child_thread_bootstrap_populates_stack_range_and_teb_base() {
         Ok(p) => p,
         Err(err) => panic!("expected bootstrap: {err:?}"),
     };
-    let ready = AtomicU32::new(0);
+    extern crate alloc;
+    let ready = alloc::sync::Arc::new(AtomicU32::new(0));
     // SAFETY: `arg` valid dari `prepare_child_bootstrap`; dijalankan sekali dan dibersihkan.
     let (res, tcb_limit, tcb_base, tcb_teb_base) = unsafe {
-        let res = run_child_bootstrap_and_return(arg.as_ptr(), 0, 0, Some(&ready));
+        let res = run_child_bootstrap_and_return(
+            arg.as_ptr(),
+            0,
+            0,
+            Some(alloc::sync::Arc::clone(&ready)),
+        );
         let (lim, base) = cb.as_ref().stack_range();
         let teb_b = cb.as_ref().teb_base();
         if let Some(ctx_ptr) = ThreadContext::current_thread_context() {

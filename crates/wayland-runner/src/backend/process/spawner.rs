@@ -336,17 +336,16 @@ unsafe extern "C" fn posix_join_callback(handle: *mut u8) {
 }
 
 unsafe extern "C" fn run_bootstrap_trampoline(arg: *mut c_void) -> u32 {
-    // SAFETY: `arg` menunjuk `Box<LaunchEnvelope>` yang diambil alih tunggal di sini.
-    let envelope = unsafe { Box::from_raw(arg.cast::<LaunchEnvelope>()) };
+    // SAFETY: `arg` menunjuk `Box<LaunchEnvelope>` yang diambil alih tunggal di sini;
+    // unbox sebelum masuk `run_child_bootstrap_and_return` agar `Box` bebas sebelum `siglongjmp`.
+    let LaunchEnvelope {
+        bootstrap_ptr,
+        ready_tid,
+    } = unsafe { *Box::from_raw(arg.cast::<LaunchEnvelope>()) };
     let (stack_limit, stack_base) = pthread_current_stack_bounds().unwrap_or((0, 0));
     // SAFETY: `bootstrap_ptr` berasal dari `prepare_child_bootstrap` dan hanya dijalankan sekali.
     match unsafe {
-        run_child_bootstrap_and_return(
-            envelope.bootstrap_ptr,
-            stack_limit,
-            stack_base,
-            Some(&envelope.ready_tid),
-        )
+        run_child_bootstrap_and_return(bootstrap_ptr, stack_limit, stack_base, Some(ready_tid))
     } {
         BootstrapExit::Returned(code) => {
             let _ = finalize_thread_exit_without_os_exit(code);

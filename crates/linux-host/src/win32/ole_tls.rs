@@ -4,6 +4,7 @@
 extern crate alloc;
 
 use alloc::boxed::Box;
+use core::ptr::NonNull;
 
 pub use windows_runtime::core::com_types::{CO_E_NOTINITIALIZED, E_INVALIDARG, S_FALSE, S_OK};
 /// `RPC_E_CHANGED_MODE`.
@@ -44,12 +45,9 @@ pub fn co_initialize_ex(coinit: u32) -> u32 {
         return S_OK;
     };
     // SAFETY: `ctx_ptr` valid selama thread aktif dan eksklusif untuk thread ini.
-    let existing = unsafe { (*ctx_ptr).get_reserved_for_ole() };
-    if existing != 0 {
-        let tls_ptr = core::ptr::with_exposed_provenance_mut::<OleTlsData>(
-            usize::try_from(existing).unwrap_or(0),
-        );
-        // SAFETY: `tls_ptr` berasal dari `Box::into_raw(Box<OleTlsData>)` milik thread ini.
+    if let Some(existing) = unsafe { (*ctx_ptr).ole_tls_host_ptr() } {
+        let tls_ptr = existing.cast::<OleTlsData>().as_ptr();
+        // SAFETY: `tls_ptr` berasal dari `Box::into_raw(Box<OleTlsData>)` host-private milik thread ini.
         unsafe {
             let is_sta = ((*tls_ptr).flags & OLETLS_APARTMENTTHREADED) != 0;
             if is_sta != want_sta {
@@ -74,9 +72,11 @@ pub fn co_initialize_ex(coinit: u32) -> u32 {
         ole_inits: 0,
         _rest: [0u8; 0x160 - 0x28],
     });
-    let raw = u64::try_from(Box::into_raw(tls).expose_provenance()).unwrap_or(0);
-    // SAFETY: `ctx_ptr` valid dan eksklusif milik thread ini.
-    unsafe { (*ctx_ptr).set_reserved_for_ole(raw) };
+    let raw_ptr = Box::into_raw(tls);
+    if let Some(nn) = NonNull::new(raw_ptr.cast::<u8>()) {
+        // SAFETY: `ctx_ptr` valid dan eksklusif milik thread ini.
+        unsafe { (*ctx_ptr).set_ole_tls_host_ptr(Some(nn)) };
+    }
     S_OK
 }
 
@@ -86,20 +86,17 @@ pub fn co_uninitialize() {
         return;
     };
     // SAFETY: `ctx_ptr` valid selama thread aktif.
-    let existing = unsafe { (*ctx_ptr).get_reserved_for_ole() };
-    if existing == 0 {
+    let Some(existing) = (unsafe { (*ctx_ptr).ole_tls_host_ptr() }) else {
         return;
-    }
-    let tls_ptr = core::ptr::with_exposed_provenance_mut::<OleTlsData>(
-        usize::try_from(existing).unwrap_or(0),
-    );
-    // SAFETY: `tls_ptr` berasal dari `Box::into_raw(Box<OleTlsData>)` milik thread ini.
+    };
+    let tls_ptr = existing.cast::<OleTlsData>().as_ptr();
+    // SAFETY: `tls_ptr` berasal dari `Box::into_raw(Box<OleTlsData>)` host-private milik thread ini.
     unsafe {
         if (*tls_ptr).inits > 1 {
             (*tls_ptr).inits -= 1;
             return;
         }
-        (*ctx_ptr).set_reserved_for_ole(0);
+        (*ctx_ptr).set_ole_tls_host_ptr(None);
         drop(Box::from_raw(tls_ptr));
     }
 }
@@ -122,13 +119,10 @@ pub unsafe fn co_get_apartment_type(apt_type_out: *mut i32, apt_qualifier_out: *
         return CO_E_NOTINITIALIZED;
     };
     // SAFETY: `ctx_ptr` valid selama thread aktif.
-    let existing = unsafe { (*ctx_ptr).get_reserved_for_ole() };
-    if existing == 0 {
+    let Some(existing) = (unsafe { (*ctx_ptr).ole_tls_host_ptr() }) else {
         return CO_E_NOTINITIALIZED;
-    }
-    let tls_ptr = core::ptr::with_exposed_provenance::<OleTlsData>(
-        usize::try_from(existing).unwrap_or(0),
-    );
+    };
+    let tls_ptr = existing.cast::<OleTlsData>().as_ptr();
     // SAFETY: `tls_ptr` valid milik thread ini.
     let flags = unsafe { (*tls_ptr).flags };
     if !apt_qualifier_out.is_null() {
@@ -156,19 +150,13 @@ static OLE_TLS_CLEANUP_COUNT: core::sync::atomic::AtomicUsize =
 /// cleanup_reserved_for_ole - Membebaskan `Box<OleTlsData>` bila thread keluar tanpa `CoUninitialize`.
 ///
 /// # Parameters
-/// - `raw`: Nilai `TEB->ReservedForOle` (`0` diabaikan).
+/// - `ptr`: Pointer host-private `NonNull<u8>` milik `ThreadContext`.
 ///
 /// # Context
-/// Dipanggil eksklusif dari `ThreadContext::drop` setelah field TEB di-nol-kan.
-pub(crate) fn cleanup_reserved_for_ole(raw: u64) {
-    if raw == 0 {
-        return;
-    }
-    let Ok(addr) = usize::try_from(raw) else {
-        return;
-    };
-    let tls_ptr = core::ptr::with_exposed_provenance_mut::<OleTlsData>(addr);
-    // SAFETY: `raw` berasal dari `Box::into_raw(Box<OleTlsData>)` milik `ThreadContext` ini
+/// Dipanggil eksklusif dari `ThreadContext::drop` setelah field host-private diambil via `.take()`.
+pub(crate) fn cleanup_reserved_for_ole(ptr: NonNull<u8>) {
+    let tls_ptr = ptr.cast::<OleTlsData>().as_ptr();
+    // SAFETY: `ptr` berasal dari `Box::into_raw(Box<OleTlsData>)` milik `ThreadContext` ini
     // dan telah diambil eksklusif saat `Drop`.
     unsafe { drop(Box::from_raw(tls_ptr)) };
     #[cfg(test)]
@@ -203,6 +191,35 @@ mod tests {
         assert!(
             OLE_TLS_CLEANUP_COUNT.load(core::sync::atomic::Ordering::Acquire) > before,
             "ThreadContext::drop must free unclosed OleTlsData"
+        );
+    }
+
+    #[test]
+    fn ole_tls_drop_ignores_guest_tampered_teb_reserved_for_ole() {
+        extern crate std;
+        let before = OLE_TLS_CLEANUP_COUNT.load(core::sync::atomic::Ordering::Acquire);
+        let handle = std::thread::spawn(|| {
+            let Ok(mut ctx) = crate::runtime::thread::ThreadContext::allocate(
+                0x1_4000_0000,
+                0x7FFF_1000,
+                0x7FFF_0000,
+            ) else {
+                panic!("ThreadContext::allocate failed");
+            };
+            let self_ptr = core::ptr::from_mut(&mut ctx);
+            ctx.set_host_context_ptr(self_ptr);
+            assert_eq!(ctx.install_gs(), Ok(()));
+            assert_eq!(co_initialize_ex(0), S_OK);
+            assert_ne!(ctx.get_reserved_for_ole(), 0);
+            // Simulasi guest menimpa TEB->ReservedForOle: host tetap harus membersihkan pointer miliknya sendiri.
+            ctx.set_reserved_for_ole(0);
+            drop(ctx);
+        });
+        assert!(handle.join().is_ok());
+        assert_eq!(
+            OLE_TLS_CLEANUP_COUNT.load(core::sync::atomic::Ordering::Acquire),
+            before + 1,
+            "ThreadContext::drop must free host-tracked OleTlsData even if guest overwrites TEB"
         );
     }
 }

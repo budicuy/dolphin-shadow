@@ -22,7 +22,7 @@ pub use bootstrap::{
     run_child_bootstrap_and_return, spawn_guest_thread,
 };
 pub use context::ThreadContext;
-pub(crate) use worker::spawn_typed_worker;
+pub(crate) use worker::{spawn_typed_worker, spawn_typed_worker_detached};
 pub(crate) use teb_peb::read_fs_gs_bases_cached;
 pub use ldr_list::{LdrDataTableEntry64, LdrListManager};
 pub use manager::{

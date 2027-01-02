@@ -268,13 +268,13 @@ pub(super) fn ensure_socket_reactor_started(owner_device_fd: i32) {
         wake_fd,
         stop,
     };
-    let Ok(worker) = crate::runtime::thread::spawn_typed_worker(worker_args, socket_reactor_worker)
-    else {
+    if crate::runtime::thread::spawn_typed_worker_detached(worker_args, socket_reactor_worker)
+        .is_err()
+    {
         SOCKET_REACTORS.lock().retain(|r| r.wake_fd.as_raw() != wake_fd.as_raw());
         let _ = sys_close(wake_fd);
         return;
-    };
-    worker.detach();
+    }
     signal_reactor_eventfd(wake_fd);
 }
 

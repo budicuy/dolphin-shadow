@@ -272,9 +272,7 @@ pub(crate) extern "win64" fn k32_submit_threadpool_work(work_id: u64) {
             context_addr,
             work_id,
         };
-        if let Ok(worker) = crate::runtime::thread::spawn_typed_worker(job, tp_work_worker) {
-            worker.detach();
-        }
+        let _ = crate::runtime::thread::spawn_typed_worker_detached(job, tp_work_worker);
     }
     trace_named_call("kernel32.dll", "SubmitThreadpoolWork", work_id);
 }
@@ -361,9 +359,7 @@ pub(crate) extern "win64" fn k32_set_threadpool_timer(
         period_ms: ms_period,
         gen_id: next_gen,
     };
-    if let Ok(worker) = crate::runtime::thread::spawn_typed_worker(job, tp_timer_worker) {
-        worker.detach();
-    }
+    let _ = crate::runtime::thread::spawn_typed_worker_detached(job, tp_timer_worker);
     trace_named_call("kernel32.dll", "SetThreadpoolTimer", u64::from(due_ms));
 }
 
@@ -461,9 +457,7 @@ pub(crate) extern "win64" fn k32_set_threadpool_wait(
         execute_once: true,
         gen_id: next_gen,
     };
-    if let Ok(worker) = crate::runtime::thread::spawn_typed_worker(job, tp_wait_worker) {
-        worker.detach();
-    }
+    let _ = crate::runtime::thread::spawn_typed_worker_detached(job, tp_wait_worker);
     trace_named_call("kernel32.dll", "SetThreadpoolWait", handle);
 }
 
@@ -546,12 +540,11 @@ pub(crate) extern "win64" fn k32_register_wait_for_single_object(
         execute_once: (flags & WT_EXECUTEONLYONCE) != 0,
         gen_id: 1,
     };
-    let Ok(worker) = crate::runtime::thread::spawn_typed_worker(job, tp_wait_worker) else {
+    if crate::runtime::thread::spawn_typed_worker_detached(job, tp_wait_worker).is_err() {
         shared.cancelled.store(true, Ordering::Release);
         TP_WAITS.lock().retain(|r| r.id != id);
         return 0;
-    };
-    worker.detach();
+    }
     // SAFETY: `ph_new_wait_object` diverifikasi non-null dan writable 8 byte.
     unsafe { ph_new_wait_object.write(id) };
     trace_named_call("kernel32.dll", "RegisterWaitForSingleObject", id);

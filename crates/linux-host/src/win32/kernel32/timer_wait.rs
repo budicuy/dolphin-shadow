@@ -80,13 +80,12 @@ pub(super) extern "win64" fn k32_create_timer_queue_timer(
         device_fd,
         shared: Arc::clone(&shared),
     };
-    let Ok(worker) = crate::runtime::thread::spawn_typed_worker(args, timer_worker_entry) else {
+    if crate::runtime::thread::spawn_typed_worker_detached(args, timer_worker_entry).is_err() {
         shared.cancelled.store(true, Ordering::Release);
         TIMER_RECORDS.lock().retain(|rec| rec.id != timer_id);
         trace_named_call("kernel32.dll", "CreateTimerQueueTimer", 0);
         return 0;
-    };
-    worker.detach();
+    }
     // SAFETY: `ph_new_timer` telah divalidasi non-null.
     unsafe { *ph_new_timer = timer_id };
     trace_named_call("kernel32.dll", "CreateTimerQueueTimer", 1);
@@ -423,11 +422,7 @@ pub(crate) extern "win64" fn k32_set_waitable_timer(
                 gen_id: next_gen,
                 already_signaled_due,
             };
-            if let Ok(worker) =
-                crate::runtime::thread::spawn_typed_worker(job, waitable_timer_worker)
-            {
-                worker.detach();
-            }
+            let _ = crate::runtime::thread::spawn_typed_worker_detached(job, waitable_timer_worker);
         }
     }
 

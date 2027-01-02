@@ -213,15 +213,15 @@ pub(super) fn ensure_pipe_reactor_started(owner_device_fd: i32) -> Option<FileDe
     });
     drop(reactors);
 
-    let Ok(worker) = crate::runtime::thread::spawn_typed_worker(worker_args, pipe_reactor_worker)
-    else {
+    if crate::runtime::thread::spawn_typed_worker_detached(worker_args, pipe_reactor_worker)
+        .is_err()
+    {
         PIPE_REACTORS
             .lock()
             .retain(|r| r.wake_fd.as_raw() != wake_fd.as_raw());
         let _ = sys_close(wake_fd);
         return None;
-    };
-    worker.detach();
+    }
     Some(wake_fd)
 }
 
