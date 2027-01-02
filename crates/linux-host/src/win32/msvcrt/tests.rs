@@ -1010,4 +1010,17 @@ mod crt_plugins_tests {
         assert!(ucrt::ucrt_acrt_iob_func(3).is_null());
         assert_eq!(is_standard_iob(core::ptr::null_mut()), None);
     }
+
+    #[test]
+    fn ucrt_gmtime64_fallback_without_gs_uses_stable_unsafecell_buffer() {
+        let e1: i64 = 1_577_836_800; // 2020-01-01 UTC -> tm_year = 120
+        let e2: i64 = 1_767_225_600; // 2026-01-01 UTC -> tm_year = 126
+        let p1 = ucrt_startup_math::crt_gmtime64(&e1);
+        assert!(!p1.is_null());
+        let p2 = ucrt_startup_math::crt_gmtime64(&e2);
+        assert_eq!(p1, p2, "fallback static tm buffer address must stay stable");
+        // SAFETY: `p1` menunjuk `FALLBACK_TM` (`UnsafeCell<[i32; 9]>`), tidak diinvalidasi lock berikutnya.
+        let tm_year = unsafe { p1.add(5).read_unaligned() };
+        assert_eq!(tm_year, 126);
+    }
 }

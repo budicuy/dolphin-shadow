@@ -779,13 +779,18 @@ pub(super) extern "win64" fn user32_release_dc(_hwnd: u64, hdc: u64) -> i32 {
     if hdc == 0 {
         return 0;
     }
-    {
+    let removed = {
         let mut g = state_lock().lock().unwrap_or_else(|e| e.into_inner());
         if let Some(pos) = g.dc_windows.iter().rposition(|&(h, _)| h == hdc) {
             let _ = g.dc_windows.swap_remove(pos);
+            true
+        } else {
+            false
         }
+    };
+    if removed {
+        crate::win32::gdi32::delete_dc_clip(hdc);
     }
-    crate::win32::gdi32::delete_dc_clip(hdc);
     1
 }
 pub(crate) fn release_dc_internal(hwnd: u64, hdc: u64) -> i32 {

@@ -102,18 +102,24 @@ pub(super) extern "C" fn guest_thread_exit_hook(exit_code: u32) -> ! {
     win64_exit_process(exit_code);
 }
 
-pub(crate) extern "win64" fn win64_create_thread(
-    _attrs: *mut u8,
+/// ThreadLaunchOutcome - Membedakan kegagalan sebelum spawn dari kegagalan insert handle pasca-spawn.
+pub(crate) enum ThreadLaunchOutcome {
+    Started(u64),
+    StartedWithoutHandle,
+    FailedPreSpawn,
+}
+
+pub(crate) fn create_thread_checked(
     stack_size: u64,
     start_address: Option<GuestThreadStart>,
     parameter: *mut u8,
     creation_flags: u32,
     thread_id_out: *mut u32,
-) -> u64 {
+) -> ThreadLaunchOutcome {
     let Some(start_routine) = start_address else {
         set_current_last_error(Win32Error::ERROR_INVALID_PARAMETER.0);
         trace_named_call("kernel32.dll", "CreateThread", 0);
-        return 0;
+        return ThreadLaunchOutcome::FailedPreSpawn;
     };
     let setup = with_runtime(|state| {
         if !state.handles.has_available_slot() {
@@ -135,7 +141,7 @@ pub(crate) extern "win64" fn win64_create_thread(
     let Some((peb_base, tls_templates, obj_id, done_event, spawner)) = setup else {
         set_current_last_error(Win32Error::ERROR_NOT_ENOUGH_MEMORY.0);
         trace_named_call("kernel32.dll", "CreateThread", 0);
-        return 0;
+        return ThreadLaunchOutcome::FailedPreSpawn;
     };
 
     const CREATE_SUSPENDED: u32 = 0x0000_0004;
@@ -158,7 +164,7 @@ pub(crate) extern "win64" fn win64_create_thread(
             let _ = with_runtime(|state| state.ntsync.close_object(done_event));
             set_current_last_error(Win32Error::ERROR_NOT_ENOUGH_MEMORY.0);
             trace_named_call("kernel32.dll", "CreateThread", 0);
-            return 0;
+            return ThreadLaunchOutcome::FailedPreSpawn;
         }
     };
     let handle = with_runtime(|state| {
@@ -183,14 +189,34 @@ pub(crate) extern "win64" fn win64_create_thread(
         unsafe { ThreadControlBlock::release_raw(cb, true) };
         set_current_last_error(Win32Error::ERROR_NOT_ENOUGH_MEMORY.0);
         trace_named_call("kernel32.dll", "CreateThread", 0);
-        return 0;
+        return ThreadLaunchOutcome::StartedWithoutHandle;
     };
     if !thread_id_out.is_null() {
         // SAFETY: Pemanggil Win64 menjamin `thread_id_out` writable bila non-null.
         unsafe { thread_id_out.write(tid.0) };
     }
     trace_named_call("kernel32.dll", "CreateThread", handle.0);
-    handle.0
+    ThreadLaunchOutcome::Started(handle.0)
+}
+
+pub(crate) extern "win64" fn win64_create_thread(
+    _attrs: *mut u8,
+    stack_size: u64,
+    start_address: Option<GuestThreadStart>,
+    parameter: *mut u8,
+    creation_flags: u32,
+    thread_id_out: *mut u32,
+) -> u64 {
+    match create_thread_checked(
+        stack_size,
+        start_address,
+        parameter,
+        creation_flags,
+        thread_id_out,
+    ) {
+        ThreadLaunchOutcome::Started(h) => h,
+        ThreadLaunchOutcome::StartedWithoutHandle | ThreadLaunchOutcome::FailedPreSpawn => 0,
+    }
 }
 
 pub(crate) extern "win64" fn win64_exit_thread(exit_code: u32) -> ! {

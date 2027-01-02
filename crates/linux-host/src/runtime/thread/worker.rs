@@ -6,7 +6,7 @@ extern crate alloc;
 use alloc::boxed::Box;
 use windows_runtime::core::nt_types::Win32Error;
 
-use crate::win32::kernel32::{win64_close_handle, win64_create_thread};
+use crate::win32::kernel32::{ThreadLaunchOutcome, create_thread_checked, win64_close_handle};
 
 struct WorkerEnvelope<T> {
     payload: T,
@@ -89,15 +89,21 @@ fn spawn_typed_worker_with<T: Send + 'static, F>(
     launcher: F,
 ) -> Result<SpawnedWorker, Win32Error>
 where
-    F: FnOnce(extern "win64" fn(*mut u8) -> u32, *mut u8) -> u64,
+    F: FnOnce(extern "win64" fn(*mut u8) -> u32, *mut u8) -> ThreadLaunchOutcome,
 {
     let mut guard = BoxedRawGuard::new(WorkerEnvelope { payload, entry });
-    let handle = launcher(typed_worker_trampoline::<T>, guard.as_ptr());
-    if handle == 0 {
-        return Err(Win32Error::ERROR_NOT_ENOUGH_MEMORY);
+    match launcher(typed_worker_trampoline::<T>, guard.as_ptr()) {
+        ThreadLaunchOutcome::Started(handle) => {
+            guard.disarm();
+            Ok(SpawnedWorker { handle })
+        }
+        ThreadLaunchOutcome::StartedWithoutHandle => {
+            // Child thread sudah berjalan dan memiliki `WorkerEnvelope<T>`; cegah double-free.
+            guard.disarm();
+            Err(Win32Error::ERROR_NOT_ENOUGH_MEMORY)
+        }
+        ThreadLaunchOutcome::FailedPreSpawn => Err(Win32Error::ERROR_NOT_ENOUGH_MEMORY),
     }
-    guard.disarm();
-    Ok(SpawnedWorker { handle })
 }
 
 /// spawn_typed_worker - Meluncurkan thread pekerja guest dengan payload bertipe `T` secara RAII.
@@ -117,14 +123,7 @@ pub(crate) fn spawn_typed_worker<T: Send + 'static>(
     entry: fn(T) -> u32,
 ) -> Result<SpawnedWorker, Win32Error> {
     spawn_typed_worker_with(payload, entry, |trampoline, param| {
-        win64_create_thread(
-            core::ptr::null_mut(),
-            0,
-            Some(trampoline),
-            param,
-            0,
-            core::ptr::null_mut(),
-        )
+        create_thread_checked(0, Some(trampoline), param, 0, core::ptr::null_mut())
     })
 }
 
@@ -148,7 +147,7 @@ mod tests {
         let err = spawn_typed_worker_with(
             DropCounter(Arc::clone(&fail_drops)),
             |_p| 0,
-            |_entry, _param| 0,
+            |_entry, _param| ThreadLaunchOutcome::FailedPreSpawn,
         );
         assert_eq!(err.err(), Some(Win32Error::ERROR_NOT_ENOUGH_MEMORY));
         assert_eq!(fail_drops.load(Ordering::Acquire), 1);
@@ -165,7 +164,7 @@ mod tests {
             },
             |entry, param| {
                 assert_eq!(entry(param), 7);
-                0x42
+                ThreadLaunchOutcome::Started(0x42)
             },
         );
         let Ok(worker) = res else {
@@ -174,5 +173,31 @@ mod tests {
         assert_eq!(worker.into_raw_handle(), 0x42);
         assert_eq!(ran.load(Ordering::Acquire), 1);
         assert_eq!(ok_drops.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn spawn_typed_worker_disarms_guard_on_post_spawn_handle_failure() {
+        struct DropCounter(Arc<AtomicUsize>);
+        impl Drop for DropCounter {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+        let drops = Arc::new(AtomicUsize::new(0));
+        let err = spawn_typed_worker_with(
+            DropCounter(Arc::clone(&drops)),
+            |_p| 0,
+            |entry, param| {
+                // Simulasi child thread sudah mulai dan mengonsumsi payload, lalu `HandleTable::insert` gagal.
+                let _ = entry(param);
+                ThreadLaunchOutcome::StartedWithoutHandle
+            },
+        );
+        assert_eq!(err.err(), Some(Win32Error::ERROR_NOT_ENOUGH_MEMORY));
+        assert_eq!(
+            drops.load(Ordering::Acquire),
+            1,
+            "post-spawn handle failure must not double-drop payload"
+        );
     }
 }

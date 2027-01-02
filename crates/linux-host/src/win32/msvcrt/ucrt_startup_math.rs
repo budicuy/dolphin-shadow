@@ -36,7 +36,15 @@ static CRT_TZNAME: [AtomicPtr<u8>; 2] = [
     AtomicPtr::new(TZ_UTC.as_ptr().cast_mut()),
     AtomicPtr::new(TZ_UTC.as_ptr().cast_mut()),
 ];
-static FALLBACK_TM: FutexLock<[i32; 9]> = FutexLock::new([0; 9]);
+#[repr(transparent)]
+struct SyncTmCell(core::cell::UnsafeCell<[i32; 9]>);
+
+// SAFETY: Penulisan diserialisasi oleh `FALLBACK_TM_LOCK`; jalur fallback ini hanya aktif
+// saat `GS`/`ThreadContext` belum terpasang (konteks single-threaded CRT static buffer).
+unsafe impl Sync for SyncTmCell {}
+
+static FALLBACK_TM_LOCK: FutexLock<()> = FutexLock::new(());
+static FALLBACK_TM: SyncTmCell = SyncTmCell(core::cell::UnsafeCell::new([0; 9]));
 static CRT_DOSERRNO: AtomicU32 = AtomicU32::new(0);
 static CRT_ARGC: AtomicI32 = AtomicI32::new(1);
 static CRT_NEW_MODE: AtomicI32 = AtomicI32::new(0);
@@ -795,9 +803,12 @@ pub(super) extern "win64" fn crt_gmtime64(timer: *const i64) -> *mut i32 {
         unsafe { guest_mem::copy_to_guest(buf, 9, &tm) };
         return buf;
     }
-    let mut guard = FALLBACK_TM.lock();
-    *guard = tm;
-    guard.as_mut_ptr()
+    let _guard = FALLBACK_TM_LOCK.lock();
+    let ptr = FALLBACK_TM.0.get().cast::<i32>();
+    // SAFETY: `FALLBACK_TM_LOCK` menserialisasi penulisan ke `UnsafeCell<[i32; 9]>` tanpa
+    // membentuk `&mut [i32; 9]` yang ter-invalidasi saat guard dilepas.
+    unsafe { guest_mem::copy_to_guest(ptr, 9, &tm) };
+    ptr
 }
 
 extern "win64" fn crt_mktime64(tm_ptr: *mut i32) -> i64 {

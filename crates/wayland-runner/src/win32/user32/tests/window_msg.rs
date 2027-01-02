@@ -963,3 +963,41 @@ use super::*;
         assert!(!crate::win32::gdi32::dc_clip_contains_for_test(hdc_oldest));
         assert_eq!(window::user32_destroy_window(hwnd_b), 1);
     }
+
+    #[test]
+    fn user32_release_dc_and_destroy_window_preserve_memory_dc_clip() {
+        let mem_dc: u64 = 0x0040_0001; // Basis `gdi32::NEXT_DC` untuk `CreateCompatibleDC`.
+        let cls_w: Vec<u16> = "MemDcSafeWin\0".encode_utf16().collect();
+        let wc = WndClassExWLayout {
+            cb_size: 80,
+            style: 0,
+            wnd_proc: 0,
+            cls_extra: 0,
+            wnd_extra: 0,
+            instance: 0x2000,
+            icon: 0,
+            cursor: 0,
+            background: 0,
+            menu_name: core::ptr::null(),
+            class_name: cls_w.as_ptr(),
+            icon_sm: 0,
+        };
+        assert_ne!(user32_register_class_ex_w(&wc), 0);
+        let hwnd = user32_create_window_ex_w(
+            0, cls_w.as_ptr(), core::ptr::null(), 0, 0, 0, 120, 80, 0, 0, 0x2000, core::ptr::null_mut(),
+        );
+        assert_ne!(hwnd, 0);
+
+        crate::win32::gdi32::insert_dc_clip_for_test(mem_dc);
+        let win_dc = message_pump::user32_get_dc(hwnd);
+        assert_ne!(win_dc, mem_dc, "window DC handle range must not collide with gdi32::NEXT_DC");
+        assert_eq!(message_pump::user32_release_dc(hwnd, mem_dc), 1);
+        assert!(
+            crate::win32::gdi32::dc_clip_contains_for_test(mem_dc),
+            "ReleaseDC on an untracked memory DC must not wipe its clip region"
+        );
+        assert_eq!(message_pump::user32_release_dc(hwnd, win_dc), 1);
+        assert_eq!(window::user32_destroy_window(hwnd), 1);
+        assert!(crate::win32::gdi32::dc_clip_contains_for_test(mem_dc));
+        crate::win32::gdi32::delete_dc_clip(mem_dc);
+    }
