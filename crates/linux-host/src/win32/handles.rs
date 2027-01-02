@@ -81,22 +81,14 @@ pub const BUILTIN_USERENV_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0
 pub const BUILTIN_WININET_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0026);
 /// Slot `0x27`: `vcruntime140.dll`.
 pub const BUILTIN_VCRUNTIME140_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0027);
-/// Slot `0x28`: `msvcp140.dll`.
-pub const BUILTIN_MSVCP140_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0028);
-/// Slot `0x29`: `concrt140.dll`.
-pub const BUILTIN_CONCRT140_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0029);
 /// Slot `0x2A`: `cfgmgr32.dll`.
 pub const BUILTIN_CFGMGR32_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_002A);
-/// Slot `0x2B`: `comctl32.dll`.
-pub const BUILTIN_COMCTL32_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_002B);
 /// Slot `0x2C`: `comdlg32.dll`.
 pub const BUILTIN_COMDLG32_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_002C);
 /// Slot `0x2D`: `credui.dll`.
 pub const BUILTIN_CREDUI_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_002D);
 /// Slot `0x2E`: `cryptui.dll`.
 pub const BUILTIN_CRYPTUI_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_002E);
-/// Slot `0x2F`: `d3d9.dll`.
-pub const BUILTIN_D3D9_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_002F);
 /// Slot `0x30`: `dhcpcsvc.dll`.
 pub const BUILTIN_DHCPCSVC_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0030);
 /// Slot `0x31`: `dwmapi.dll`.
@@ -165,8 +157,6 @@ pub const BUILTIN_RASAPI32_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_
 pub const BUILTIN_TBS_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_004F);
 /// Slot `0x50`: `avicap32.dll`.
 pub const BUILTIN_AVICAP32_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0050);
-/// Slot `0x51`: `msftedit.dll`.
-pub const BUILTIN_MSFTEDIT_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0051);
 /// Slot `0x52`: `ntoskrnl.exe` (host driver mode pengguna).
 pub const BUILTIN_NTOSKRNL_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0052);
 /// Slot `0x53`: `fltmgr.sys` (host driver mode pengguna).
@@ -184,8 +174,8 @@ pub const BUILTIN_MFREADWRITE_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_00
 /// Slot `0x59`: `tdh.dll`.
 pub const BUILTIN_TDH_HANDLE: ModuleHandle = ModuleHandle(0xFFFF_0000_0000_0059);
 
-/// Seluruh 89 slot `BUILTIN_*_HANDLE` sintetis (`0x01..=0x59`) untuk verifikasi keunikan.
-pub const ALL_BUILTIN_HANDLES: [(&str, ModuleHandle); 89] = [
+/// Seluruh 84 slot `BUILTIN_*_HANDLE` sintetis (rentang `0x01..=0x59`, sparse) untuk verifikasi keunikan.
+pub const ALL_BUILTIN_HANDLES: [(&str, ModuleHandle); 84] = [
     ("kernel32.dll", BUILTIN_KERNEL32_HANDLE),
     ("msvcrt.dll", BUILTIN_MSVCRT_HANDLE),
     ("advapi32.dll", BUILTIN_ADVAPI32_HANDLE),
@@ -225,14 +215,10 @@ pub const ALL_BUILTIN_HANDLES: [(&str, ModuleHandle); 89] = [
     ("userenv.dll", BUILTIN_USERENV_HANDLE),
     ("wininet.dll", BUILTIN_WININET_HANDLE),
     ("vcruntime140.dll", BUILTIN_VCRUNTIME140_HANDLE),
-    ("msvcp140.dll", BUILTIN_MSVCP140_HANDLE),
-    ("concrt140.dll", BUILTIN_CONCRT140_HANDLE),
     ("cfgmgr32.dll", BUILTIN_CFGMGR32_HANDLE),
-    ("comctl32.dll", BUILTIN_COMCTL32_HANDLE),
     ("comdlg32.dll", BUILTIN_COMDLG32_HANDLE),
     ("credui.dll", BUILTIN_CREDUI_HANDLE),
     ("cryptui.dll", BUILTIN_CRYPTUI_HANDLE),
-    ("d3d9.dll", BUILTIN_D3D9_HANDLE),
     ("dhcpcsvc.dll", BUILTIN_DHCPCSVC_HANDLE),
     ("dwmapi.dll", BUILTIN_DWMAPI_HANDLE),
     ("dwrite.dll", BUILTIN_DWRITE_HANDLE),
@@ -266,7 +252,6 @@ pub const ALL_BUILTIN_HANDLES: [(&str, ModuleHandle); 89] = [
     ("rasapi32.dll", BUILTIN_RASAPI32_HANDLE),
     ("tbs.dll", BUILTIN_TBS_HANDLE),
     ("avicap32.dll", BUILTIN_AVICAP32_HANDLE),
-    ("msftedit.dll", BUILTIN_MSFTEDIT_HANDLE),
     ("ntoskrnl.exe", BUILTIN_NTOSKRNL_HANDLE),
     ("fltmgr.sys", BUILTIN_FLTMGR_HANDLE),
     ("hal.dll", BUILTIN_HAL_HANDLE),
@@ -308,7 +293,6 @@ const fn build_minimal_pe64_stub() -> AlignedPeStub {
     AlignedPeStub(b)
 }
 
-const BUILTIN_SLOT_BASE: u64 = 0xFFFF_0000_0000_0001;
 const BUILTIN_SLOT_COUNT: usize = ALL_BUILTIN_HANDLES.len();
 
 const fn build_all_pe64_stubs() -> [AlignedPeStub; BUILTIN_SLOT_COUNT] {
@@ -317,23 +301,17 @@ const fn build_all_pe64_stubs() -> [AlignedPeStub; BUILTIN_SLOT_COUNT] {
 
 static BUILTIN_PE_STUBS: [AlignedPeStub; BUILTIN_SLOT_COUNT] = build_all_pe64_stubs();
 
-/// pe64_module_handle_for - Memetakan slot `BUILTIN_*_HANDLE` (`0x01..=0x40`) ke halaman PE64 minimal valid.
+/// pe64_module_handle_for - Memetakan slot `BUILTIN_*_HANDLE` aktif ke halaman PE64 minimal valid.
 ///
 /// # Parameters
 /// - `slot`: Handle slot sintetis atau alamat handle modul nyata (mis. `dwrite_module_handle()`).
 ///
 /// # Returns
-/// Alamat halaman header PE64 4 KiB unik bila `slot` berada di `0x01..=0x40`, selain itu `slot` apa adanya.
+/// Alamat halaman header PE64 4 KiB unik bila `slot` terdaftar di `ALL_BUILTIN_HANDLES`, selain itu `slot` apa adanya.
 pub fn pe64_module_handle_for(slot: ModuleHandle) -> ModuleHandle {
-    let Some(offset) = slot.0.checked_sub(BUILTIN_SLOT_BASE) else {
+    let Some(idx) = ALL_BUILTIN_HANDLES.iter().position(|&(_, h)| h == slot) else {
         return slot;
     };
-    let Ok(idx) = usize::try_from(offset) else {
-        return slot;
-    };
-    if idx >= BUILTIN_SLOT_COUNT {
-        return slot;
-    }
     let addr = core::ptr::addr_of!(BUILTIN_PE_STUBS[idx].0).addr();
     ModuleHandle(u64::try_from(addr).unwrap_or(slot.0))
 }
@@ -365,8 +343,8 @@ mod tests {
     #[test]
     fn builtin_handles_are_unique_contiguous_and_nonzero() {
         let count = ALL_BUILTIN_HANDLES.len();
-        assert_eq!(count, 89);
-        let mut seen = [0u64; 89];
+        assert_eq!(count, 84);
+        let mut seen = [0u64; 84];
         for (idx, &(name, handle)) in ALL_BUILTIN_HANDLES.iter().enumerate() {
             let raw = handle.0;
             assert!(
@@ -386,7 +364,7 @@ mod tests {
 
     #[test]
     fn all_builtin_module_handles_point_to_distinct_minimal_pe64_headers() {
-        let mut seen = [0u64; 89];
+        let mut seen = [0u64; 84];
         for (idx, &(name, slot)) in ALL_BUILTIN_HANDLES.iter().enumerate() {
             let mapped = pe64_module_handle_for(slot);
             assert_ne!(mapped.0, slot.0, "slot {name} must map to PE64 stub");
@@ -422,6 +400,21 @@ mod tests {
                     0
                 );
             }
+        }
+        // Slot tinggi 0x57..=0x59 wajib tetap terpetakan meski 5 slot tengah dipangkas.
+        for slot in [
+            BUILTIN_D3DCOMPILER47_HANDLE,
+            BUILTIN_MFREADWRITE_HANDLE,
+            BUILTIN_TDH_HANDLE,
+        ] {
+            assert_ne!(pe64_module_handle_for(slot), slot);
+        }
+        // Slot terhapus (0x28 msvcp140.dll, 0x2F d3d9.dll) tidak lagi dipetakan.
+        for removed in [
+            ModuleHandle(0xFFFF_0000_0000_0028),
+            ModuleHandle(0xFFFF_0000_0000_002F),
+        ] {
+            assert_eq!(pe64_module_handle_for(removed), removed);
         }
         // Handle di luar rentang slot (mis. `dwrite_module_handle()`) tidak diubah.
         let custom = ModuleHandle(0x1234_5000);

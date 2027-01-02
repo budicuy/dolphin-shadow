@@ -78,21 +78,14 @@ pub fn register_core_builtins(builtins: &mut BuiltinModuleRegistry) {
     register_pe64(builtins, "mfreadwrite.dll", handles::BUILTIN_MFREADWRITE_HANDLE, misc::resolve_mfreadwrite_symbol);
     register_pe64_with_priority(builtins, "vcruntime140.dll", handles::BUILTIN_VCRUNTIME140_HANDLE, msvcrt::resolve_vcruntime140_symbol, BuiltinPriority::FallbackAfterDisk);
     register_pe64_with_priority(builtins, "vcruntime140_1.dll", handles::BUILTIN_VCRUNTIME140_HANDLE, msvcrt::resolve_vcruntime140_symbol, BuiltinPriority::FallbackAfterDisk);
-    register_pe64_with_priority(builtins, "msvcp140.dll", handles::BUILTIN_MSVCP140_HANDLE, msvcrt::resolve_msvcp140_symbol, BuiltinPriority::FallbackAfterDisk);
-    register_pe64_with_priority(builtins, "msvcp140_1.dll", handles::BUILTIN_MSVCP140_HANDLE, msvcrt::resolve_msvcp140_symbol, BuiltinPriority::FallbackAfterDisk);
-    register_pe64_with_priority(builtins, "msvcp140_2.dll", handles::BUILTIN_MSVCP140_HANDLE, msvcrt::resolve_msvcp140_symbol, BuiltinPriority::FallbackAfterDisk);
-    register_pe64_with_priority(builtins, "concrt140.dll", handles::BUILTIN_CONCRT140_HANDLE, msvcrt::resolve_concrt140_symbol, BuiltinPriority::FallbackAfterDisk);
-    register_pe64(builtins, "dinput8.dll", handles::BUILTIN_DINPUT8_HANDLE, misc::resolve_dinput8_symbol);
     register_pe64(builtins, "secur32.dll", handles::BUILTIN_SECUR32_HANDLE, misc::resolve_secur32_symbol);
     register_pe64(builtins, "security.dll", handles::BUILTIN_SECURITY_HANDLE, misc::resolve_secur32_symbol);
     register_pe64(builtins, "userenv.dll", handles::BUILTIN_USERENV_HANDLE, misc::resolve_userenv_symbol);
     register_pe64(builtins, "wininet.dll", handles::BUILTIN_WININET_HANDLE, misc::resolve_wininet_symbol);
     register_pe64(builtins, "cfgmgr32.dll", handles::BUILTIN_CFGMGR32_HANDLE, misc::resolve_cfgmgr32_symbol);
-    register_pe64_with_priority(builtins, "comctl32.dll", handles::BUILTIN_COMCTL32_HANDLE, misc::resolve_comctl32_symbol, BuiltinPriority::FallbackAfterDisk);
     register_pe64(builtins, "comdlg32.dll", handles::BUILTIN_COMDLG32_HANDLE, misc::resolve_comdlg32_symbol);
     register_pe64(builtins, "credui.dll", handles::BUILTIN_CREDUI_HANDLE, misc::resolve_credui_symbol);
     register_pe64(builtins, "cryptui.dll", handles::BUILTIN_CRYPTUI_HANDLE, misc::resolve_cryptui_symbol);
-    register_pe64_with_priority(builtins, "d3d9.dll", handles::BUILTIN_D3D9_HANDLE, misc::resolve_d3d9_symbol, BuiltinPriority::FallbackAfterDisk);
     register_pe64_with_priority(builtins, "d3dcompiler_47.dll", handles::BUILTIN_D3DCOMPILER47_HANDLE, resolve_d3dcompiler47_symbol, BuiltinPriority::FallbackAfterDisk);
     register_pe64(builtins, "dhcpcsvc.dll", handles::BUILTIN_DHCPCSVC_HANDLE, misc::resolve_dhcpcsvc_symbol);
     register_pe64(builtins, "dwmapi.dll", handles::BUILTIN_DWMAPI_HANDLE, misc::resolve_dwmapi_symbol);
@@ -124,7 +117,6 @@ pub fn register_core_builtins(builtins: &mut BuiltinModuleRegistry) {
     register_pe64(builtins, "tbs.dll", handles::BUILTIN_TBS_HANDLE, misc::aux_dlls::resolve_tbs_symbol);
     register_pe64(builtins, "tdh.dll", handles::BUILTIN_TDH_HANDLE, misc::aux_dlls::resolve_tdh_symbol);
     register_pe64(builtins, "avicap32.dll", handles::BUILTIN_AVICAP32_HANDLE, misc::aux_dlls::resolve_avicap32_symbol);
-    register_pe64_with_priority(builtins, "msftedit.dll", handles::BUILTIN_MSFTEDIT_HANDLE, misc::aux_dlls::resolve_empty_stub_symbol, BuiltinPriority::FallbackAfterDisk);
 }
 
 extern "win64" fn d3dcompiler_e_notimpl() -> i32 {

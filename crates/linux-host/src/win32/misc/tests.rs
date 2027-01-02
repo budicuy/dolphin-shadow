@@ -9,15 +9,11 @@ mod desktop_stubs_tests {
     
     
     #[test]
-    fn desktop_stubs_resolves_all_82_named_and_2_ordinals_with_safe_out_params() {
+    fn desktop_stubs_resolves_all_80_named_and_2_ordinals_with_safe_out_params() {
         let mut enabled = 1i32;
         assert_eq!(dwm_is_composition_enabled(&mut enabled), 0);
         assert_eq!(enabled, 0);
         assert_eq!(dwm_is_composition_enabled(core::ptr::null_mut()), 0x8007_0057);
-        assert_eq!(comctl32_init_common_controls_ex(core::ptr::null()), 1);
-        let mut d3d9_out = 0xDEAD_BEEFu64;
-        assert_eq!(d3d9_direct3d_create9_ex(32, &mut d3d9_out), 0x8000_4002);
-        assert_eq!(d3d9_out, 0);
         let mut dw_out = 0xDEAD_BEEFu64;
         assert_eq!(
             crate::win32::dwrite::dwrite_create_factory_impl(0, core::ptr::null(), &mut dw_out),
@@ -68,11 +64,9 @@ mod desktop_stubs_tests {
         let mut named_count = 0usize;
         for entry in reg.entries() {
             let va = match entry.library {
-                "comctl32.dll" => resolve_comctl32_symbol(SymbolLookup::Name(entry.name)),
                 "comdlg32.dll" => resolve_comdlg32_symbol(SymbolLookup::Name(entry.name)),
                 "credui.dll" => resolve_credui_symbol(SymbolLookup::Name(entry.name)),
                 "cryptui.dll" => resolve_cryptui_symbol(SymbolLookup::Name(entry.name)),
-                "d3d9.dll" => resolve_d3d9_symbol(SymbolLookup::Name(entry.name)),
                 "dhcpcsvc.dll" => resolve_dhcpcsvc_symbol(SymbolLookup::Name(entry.name)),
                 "dwmapi.dll" => resolve_dwmapi_symbol(SymbolLookup::Name(entry.name)),
                 "dwrite.dll" => resolve_dwrite_symbol(SymbolLookup::Name(entry.name)),
@@ -96,7 +90,7 @@ mod desktop_stubs_tests {
             assert_ne!(addr.as_u64(), 0);
             named_count += 1;
         }
-        assert_eq!(named_count, 82);
+        assert_eq!(named_count, 80);
         assert!(resolve_uxtheme_symbol(SymbolLookup::Ordinal(47)).is_some());
         assert!(resolve_winspool_symbol(SymbolLookup::Ordinal(203)).is_some());
     
@@ -209,16 +203,30 @@ mod thin_core_tests {
     }
 
     #[test]
-    fn d3d9_builtin_uses_fallback_after_disk_priority() {
+    fn core_builtins_omit_pruned_sidecar_and_shadow_dinput8_registrations() {
         let mut builtins = windows_runtime::core::module_table::BuiltinModuleRegistry::new();
         crate::win32::register_core_builtins(&mut builtins);
-        let Some(entry) = builtins.find("d3d9.dll") else {
-            panic!("d3d9.dll must be registered in core builtins");
-        };
-        assert_eq!(
-            entry.priority,
-            windows_runtime::core::module_table::BuiltinPriority::FallbackAfterDisk
-        );
+        for pruned in [
+            "msvcp140.dll",
+            "msvcp140_1.dll",
+            "msvcp140_2.dll",
+            "concrt140.dll",
+            "comctl32.dll",
+            "d3d9.dll",
+            "msftedit.dll",
+            "dinput8.dll",
+        ] {
+            assert!(
+                builtins.find(pruned).is_none(),
+                "pruned module must not be registered: {pruned}"
+            );
+        }
+        for kept in ["vcruntime140.dll", "vcruntime140_1.dll", "d3dcompiler_47.dll"] {
+            assert!(
+                builtins.find(kept).is_some(),
+                "kept module must remain registered: {kept}"
+            );
+        }
     }
     
 }

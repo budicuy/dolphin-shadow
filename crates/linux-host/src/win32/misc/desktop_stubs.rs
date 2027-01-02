@@ -9,22 +9,17 @@ use crate::debug::stub_log::StubReturnKind;
 const S_OK: u32 = 0;
 const E_INVALIDARG: u32 = 0x8007_0057;
 pub(super) const E_NOTIMPL: u32 = 0x8000_4001;
-const E_NOINTERFACE: u32 = 0x8000_4002;
 const NTE_NOT_SUPPORTED: u32 = 0x8009_0029;
 const ERROR_CALL_NOT_IMPLEMENTED: u32 = 120;
 const ERROR_CANCELLED: u64 = 1223;
 const JET_ERR_FEATURE_NOT_AVAILABLE: u64 = u32::from_ne_bytes((-1003i32).to_ne_bytes()) as u64;
 
-/// Handle sintetis modul builtin `comctl32.dll`.
-pub use crate::win32::handles::BUILTIN_COMCTL32_HANDLE;
 /// Handle sintetis modul builtin `comdlg32.dll`.
 pub use crate::win32::handles::BUILTIN_COMDLG32_HANDLE;
 /// Handle sintetis modul builtin `credui.dll`.
 pub use crate::win32::handles::BUILTIN_CREDUI_HANDLE;
 /// Handle sintetis modul builtin `cryptui.dll`.
 pub use crate::win32::handles::BUILTIN_CRYPTUI_HANDLE;
-/// Handle sintetis modul builtin `d3d9.dll`.
-pub use crate::win32::handles::BUILTIN_D3D9_HANDLE;
 /// Handle sintetis modul builtin `dhcpcsvc.dll`.
 pub use crate::win32::handles::BUILTIN_DHCPCSVC_HANDLE;
 /// Handle sintetis modul builtin `dwmapi.dll`.
@@ -57,10 +52,6 @@ pub use crate::win32::handles::BUILTIN_WINSPOOL_HANDLE;
 /// Handle sintetis modul builtin `wtsapi32.dll`.
 pub use crate::win32::handles::BUILTIN_WTSAPI32_HANDLE;
 
-pub(super) extern "win64" fn comctl32_init_common_controls_ex(_icce: *const u8) -> i32 {
-    1
-}
-
 pub(super) extern "win64" fn dwm_is_composition_enabled(pf_enabled: *mut i32) -> u32 {
     if pf_enabled.is_null() {
         return E_INVALIDARG;
@@ -68,14 +59,6 @@ pub(super) extern "win64" fn dwm_is_composition_enabled(pf_enabled: *mut i32) ->
     // SAFETY: Pemanggil `DwmIsCompositionEnabled` menjamin `pf_enabled` writable 4 byte.
     unsafe { pf_enabled.write(0) };
     S_OK
-}
-
-pub(super) extern "win64" fn d3d9_direct3d_create9_ex(_sdk_version: u32, pp_d3d9: *mut u64) -> u32 {
-    if !pp_d3d9.is_null() {
-        // SAFETY: `pp_d3d9` non-null dan writable 8 byte.
-        unsafe { pp_d3d9.write(0) };
-    }
-    E_NOINTERFACE
 }
 
 
@@ -154,26 +137,6 @@ pub(super) extern "win64" fn winspool_open_printer_w(
     0
 }
 
-// --- `comctl32.dll` (1 bernama, 0 ordinal) ---
-
-/// resolve_comctl32_symbol - Resolver modul builtin `comctl32.dll`.
-///
-/// # Parameters
-/// - `lookup`: Nama atau ordinal simbol yang diminta.
-///
-/// # Returns
-/// `Some(VirtualAddress)` jika simbol didukung oleh modul builtin ini.
-///
-/// # Context
-/// Dipanggil oleh `ModuleLoader` untuk impor statis maupun `GetProcAddress`.
-pub fn resolve_comctl32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> {
-    let addr = match lookup {
-        SymbolLookup::Name("InitCommonControlsEx") => (comctl32_init_common_controls_ex as *const ()).addr(),
-        _ => return None,
-    };
-    Some(VirtualAddress::new(u64::try_from(addr).ok()?))
-}
-
 // --- `comdlg32.dll` (3 bernama, 0 ordinal) ---
 define_traced_stub!(thin5b_comdlg32_000, "comdlg32.dll", "GetOpenFileNameW", StubReturnKind::Zero);
 define_traced_stub!(thin5b_comdlg32_001, "comdlg32.dll", "GetSaveFileNameW", StubReturnKind::Zero);
@@ -238,26 +201,6 @@ pub fn resolve_cryptui_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress
     let addr = match lookup {
         SymbolLookup::Name("CryptUIDlgCertMgr") => (thin5b_cryptui_004 as *const ()).addr(),
         SymbolLookup::Name("CryptUIDlgViewCertificateW") => (thin5b_cryptui_005 as *const ()).addr(),
-        _ => return None,
-    };
-    Some(VirtualAddress::new(u64::try_from(addr).ok()?))
-}
-
-// --- `d3d9.dll` (1 bernama, 0 ordinal) ---
-
-/// resolve_d3d9_symbol - Resolver modul builtin `d3d9.dll`.
-///
-/// # Parameters
-/// - `lookup`: Nama atau ordinal simbol yang diminta.
-///
-/// # Returns
-/// `Some(VirtualAddress)` jika simbol didukung oleh modul builtin ini.
-///
-/// # Context
-/// Dipanggil oleh `ModuleLoader` untuk impor statis maupun `GetProcAddress`.
-pub fn resolve_d3d9_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> {
-    let addr = match lookup {
-        SymbolLookup::Name("Direct3DCreate9Ex") => (d3d9_direct3d_create9_ex as *const ()).addr(),
         _ => return None,
     };
     Some(VirtualAddress::new(u64::try_from(addr).ok()?))

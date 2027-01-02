@@ -1,12 +1,11 @@
 // Copyright (c) budicuy by dolphin developer 2026
-//! Keluarga CRT Microsoft: `msvcrt.dll` (termasuk UCRT), `vcruntime140.dll`, `msvcp140.dll`, dan `concrt140.dll`.
+//! Keluarga CRT Microsoft: `msvcrt.dll` (termasuk UCRT) dan `vcruntime140.dll`.
 
 mod convert_locale;
 mod ctype_mb;
 mod memory_io;
 mod setjmp_math_ext;
 mod stdio_str_ext;
-mod stl_stubs;
 mod string_math;
 #[cfg(test)]
 mod tests;
@@ -21,12 +20,8 @@ pub(crate) mod ucrt_wine_compat;
 mod ucrt_wine_math;
 mod vcruntime;
 
-pub use crate::win32::handles::{
-    BUILTIN_CONCRT140_HANDLE, BUILTIN_MSVCP140_HANDLE, BUILTIN_MSVCRT_HANDLE,
-    BUILTIN_VCRUNTIME140_HANDLE,
-};
+pub use crate::win32::handles::{BUILTIN_MSVCRT_HANDLE, BUILTIN_VCRUNTIME140_HANDLE};
 pub(crate) use memory_io::*;
-pub use stl_stubs::{resolve_concrt140_symbol, resolve_msvcp140_symbol};
 pub(crate) use string_math::*;
 pub use vcruntime::resolve_vcruntime140_symbol;
 pub(crate) use vcruntime::vcr_c_specific_handler;

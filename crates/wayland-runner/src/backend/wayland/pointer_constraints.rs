@@ -746,9 +746,6 @@ impl WaylandConnection {
     }
 }
 
-/// pump_display_step - Protokol baca Wayland multi-thread (`prepare_read` -> `flush` -> `poll` -> `read_events`/`cancel_read` -> `dispatch_pending`).
-///
-/// Mengembalikan `true` bila koneksi masih sehat, atau `false` bila terjadi error/disconnect.
 /// DisplayPumpOps - Kumpulan callback protokol baca Wayland multi-thread untuk `pump_display_step`.
 pub(super) struct DisplayPumpOps<P, D, F, G, O, R, C> {
     pub(super) prepare_read: P,
@@ -760,6 +757,9 @@ pub(super) struct DisplayPumpOps<P, D, F, G, O, R, C> {
     pub(super) cancel_read: C,
 }
 
+/// pump_display_step - Protokol baca Wayland multi-thread (`prepare_read` -> `flush` -> `poll` -> `read_events`/`cancel_read` -> `dispatch_pending`).
+///
+/// Mengembalikan `true` bila koneksi masih sehat, atau `false` bila terjadi error/disconnect.
 pub(super) fn pump_display_step<P, D, F, G, O, R, C>(
     mut ops: DisplayPumpOps<P, D, F, G, O, R, C>,
     timeout_ms: c_int,

@@ -180,10 +180,6 @@ fn allocate_virtual_memory_core(
                         .commit(aligned_base, aligned_size, prot_enum);
                     STATUS_SUCCESS
                 } else {
-                    // Izinkan commit pada region terpetakan anonim eksternal di dalam arena guest bila bukan overlap reserve.
-                    if !is_in_guest_arena(aligned_base, len_usize) {
-                        return STATUS_CONFLICTING_ADDRESSES;
-                    }
                     STATUS_CONFLICTING_ADDRESSES
                 }
             });

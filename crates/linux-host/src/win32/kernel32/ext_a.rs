@@ -10,12 +10,12 @@ use crate::runtime::sync_primitives::SrwLockLayout;
 use crate::win32::misc::ProcessMemoryCountersLayout;
 use crate::debug::stub_log::StubReturnKind;
 
-/// Handle sintetis modul builtin `dinput8.dll`..`cfgmgr32.dll` (diekspor ulang dari `win32::misc`).
+/// Handle sintetis modul builtin `secur32.dll`..`cfgmgr32.dll` (diekspor ulang dari `win32::misc`).
+pub use crate::win32::handles::BUILTIN_DINPUT8_HANDLE;
 pub use crate::win32::misc::{
-    BUILTIN_CFGMGR32_HANDLE, BUILTIN_DINPUT8_HANDLE, BUILTIN_SECUR32_HANDLE,
-    BUILTIN_SECURITY_HANDLE, BUILTIN_USERENV_HANDLE, BUILTIN_WININET_HANDLE,
-    resolve_cfgmgr32_symbol, resolve_dinput8_symbol, resolve_secur32_symbol,
-    resolve_userenv_symbol, resolve_wininet_symbol,
+    BUILTIN_CFGMGR32_HANDLE, BUILTIN_SECUR32_HANDLE, BUILTIN_SECURITY_HANDLE,
+    BUILTIN_USERENV_HANDLE, BUILTIN_WININET_HANDLE, resolve_cfgmgr32_symbol,
+    resolve_secur32_symbol, resolve_userenv_symbol, resolve_wininet_symbol,
 };
 
 pub(super) const ES_CONTINUOUS: u32 = 0x8000_0000;
@@ -554,19 +554,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn os_ext_a_dinput8_execution_state_strcmp_w_and_all_79_os_symbols_resolve() {
-        let mut out_ptr = 0xDEAD_BEEFu64;
-        let di_va = resolve_dinput8_symbol(SymbolLookup::Name("DirectInput8Create"))
-            .unwrap_or_else(|| panic!("missing DirectInput8Create"));
-        // SAFETY: Alamat berasal dari resolver `dinput8.dll` ber-ABI `extern "win64"`.
-        let di_create: extern "win64" fn(u64, u32, *const u8, *mut u64, u64) -> u32 = unsafe {
-            core::mem::transmute(core::ptr::with_exposed_provenance::<()>(
-                usize::try_from(di_va.as_u64()).unwrap_or(0),
-            ))
-        };
-        assert_eq!(di_create(0, 0x0800, core::ptr::null(), &mut out_ptr, 0), 0x8000_4002);
-        assert_eq!(out_ptr, 0);
-
+    fn os_ext_a_execution_state_strcmp_w_and_all_79_os_symbols_resolve() {
         // Reset dan uji SetThreadExecutionState.
         let _ = k32_set_thread_execution_state(0x8000_0000);
         assert_eq!(k32_set_thread_execution_state(0x8000_0003), 0x8000_0000);
@@ -626,7 +614,6 @@ mod tests {
         let mut resolved = 0usize;
         for entry in reg.entries() {
             let va = match entry.library {
-                "dinput8.dll" => resolve_dinput8_symbol(SymbolLookup::Name(entry.name)),
                 "secur32.dll" => resolve_secur32_symbol(SymbolLookup::Name(entry.name)),
                 "userenv.dll" => resolve_userenv_symbol(SymbolLookup::Name(entry.name)),
                 "wininet.dll" => resolve_wininet_symbol(SymbolLookup::Name(entry.name)),
@@ -645,7 +632,7 @@ mod tests {
                 resolved += 1;
             }
         }
-        assert_eq!(resolved, 80);
+        assert_eq!(resolved, 79);
     }
 
     #[test]

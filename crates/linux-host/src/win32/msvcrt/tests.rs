@@ -198,12 +198,10 @@ mod crt_plugins_tests {
     }
     
     #[test]
-    fn crt_ext_resolves_all_ucrt_vcruntime_msvcp_concrt_and_executes_math_onexit() {
+    fn crt_ext_resolves_all_ucrt_and_vcruntime_and_executes_math_onexit() {
         let reg = SymbolRegistry::crt_plugins();
         let mut ucrt_count = 0usize;
         let mut vcr_count = 0usize;
-        let mut msvcp_count = 0usize;
-        let mut concrt_count = 0usize;
         for entry in reg.entries() {
             match entry.library {
                 "msvcrt.dll" => {
@@ -219,27 +217,11 @@ mod crt_plugins_tests {
                     assert_ne!(addr.as_u64(), 0);
                     vcr_count += 1;
                 }
-                "msvcp140.dll" => {
-                    let Some(addr) = resolve_msvcp140_symbol(SymbolLookup::Name(entry.name)) else {
-                        panic!("missing msvcp140 symbol {}", entry.name);
-                    };
-                    assert_ne!(addr.as_u64(), 0);
-                    msvcp_count += 1;
-                }
-                "concrt140.dll" => {
-                    let Some(addr) = resolve_concrt140_symbol(SymbolLookup::Name(entry.name)) else {
-                        panic!("missing concrt140 symbol {}", entry.name);
-                    };
-                    assert_ne!(addr.as_u64(), 0);
-                    concrt_count += 1;
-                }
                 _ => {}
             }
         }
         assert_eq!(ucrt_count, 37);
         assert_eq!(vcr_count, 15);
-        assert_eq!(msvcp_count, 118);
-        assert_eq!(concrt_count, 6);
     
         assert_eq!(ucrt_atoi(c"  -42abc".as_ptr().cast::<u8>()), -42);
         assert_eq!(ucrt_atoi(core::ptr::null()), 0);

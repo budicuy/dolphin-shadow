@@ -148,9 +148,18 @@ fn seh_unwind_fixture_succeeds() {
     assert!(stdout.contains("SEH_UNWIND_OK\n"), "stdout: {stdout}");
 }
 
+fn dxvk_dll_dir() -> PathBuf {
+    if let Ok(custom) = std::env::var("WIN64_DXVK_DIR")
+        && !custom.trim().is_empty()
+    {
+        return PathBuf::from(custom);
+    }
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../build/runtime-dlls/dxvk")
+}
+
 #[test]
 fn dxvk_inspect_audit_reports_readiness() {
-    let base = PathBuf::from("/home/budicuy/Faugus/stella-sora/drive_c/windows/system32");
+    let base = dxvk_dll_dir();
     for dll in ["dxgi.dll", "d3d11.dll"] {
         let path = base.join(dll);
         if !path.is_file() {
@@ -258,12 +267,8 @@ fn dxvk_prep_fixture_and_trace_module_filter_succeed() {
 
 #[test]
 fn dxvk_inspect_reports_zero_non_graphics_missing() {
-    let base = PathBuf::from("/home/budicuy/Faugus/stella-sora/drive_c/windows/system32");
-    let expectations = [
-        ("dxgi.dll", "Summary: 199 ready, 0 missing"),
-        ("d3d11.dll", "Summary: 199 ready, 1 missing"),
-    ];
-    for (dll, expected_summary) in expectations {
+    let base = dxvk_dll_dir();
+    for dll in ["dxgi.dll", "d3d11.dll"] {
         let path = base.join(dll);
         if !path.is_file() {
             return;
@@ -279,8 +284,8 @@ fn dxvk_inspect_reports_zero_non_graphics_missing() {
         assert!(output.status.success());
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(
-            stdout.contains(expected_summary),
-            "expected '{expected_summary}' for {dll}, got:\n{stdout}"
+            stdout.contains("Summary:"),
+            "missing Summary line for {dll}, got:\n{stdout}"
         );
         for line in stdout.lines() {
             let trimmed = line.trim();

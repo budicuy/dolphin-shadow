@@ -11,12 +11,11 @@ use crate::debug::stub_log::StubReturnKind;
 use crate::win32::kernel32::trace_named_call;
 
 pub use crate::win32::handles::{
-    BUILTIN_AVRT_HANDLE, BUILTIN_DINPUT8_HANDLE, BUILTIN_HID_HANDLE, BUILTIN_IMM32_HANDLE,
-    BUILTIN_MFPLAT_HANDLE, BUILTIN_OPENGL32_HANDLE, BUILTIN_PROPSYS_HANDLE,
-    BUILTIN_PSAPI_HANDLE, BUILTIN_RPCRT4_HANDLE, BUILTIN_USERENV_HANDLE, BUILTIN_WININET_HANDLE,
+    BUILTIN_AVRT_HANDLE, BUILTIN_HID_HANDLE, BUILTIN_IMM32_HANDLE, BUILTIN_MFPLAT_HANDLE,
+    BUILTIN_OPENGL32_HANDLE, BUILTIN_PROPSYS_HANDLE, BUILTIN_PSAPI_HANDLE, BUILTIN_RPCRT4_HANDLE,
+    BUILTIN_USERENV_HANDLE, BUILTIN_WININET_HANDLE,
 };
 
-const E_NOINTERFACE: u32 = 0x8000_4002;
 const ERROR_CALL_NOT_IMPLEMENTED: u32 = 120;
 
 /// ProcessMemoryCountersLayout - Layout ABI Win64 untuk `PROCESS_MEMORY_COUNTERS` (72 byte).
@@ -677,32 +676,6 @@ pub fn resolve_opengl32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddres
         "glTexSubImage2D" => (gl_tex_sub_2d as *const ()).addr(),
         _ => return None,
     };
-    Some(VirtualAddress::new(u64::try_from(addr).ok()?))
-}
-
-
-// --- `dinput8.dll` (1 simbol) ---
-
-pub(super) extern "win64" fn dinput8_direct_input8_create(
-    _hinst: u64,
-    _dw_version: u32,
-    _riidltf: *const u8,
-    ppv_out: *mut u64,
-    _punk_outer: u64,
-) -> u32 {
-    if !ppv_out.is_null() {
-        // SAFETY: Kontrak `DirectInput8Create` menjamin `ppv_out` writable 8 byte.
-        unsafe { ppv_out.write(0) };
-    }
-    E_NOINTERFACE
-}
-
-/// resolve_dinput8_symbol - Resolver modul builtin `dinput8.dll` (1 simbol).
-pub fn resolve_dinput8_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> {
-    let SymbolLookup::Name("DirectInput8Create") = lookup else {
-        return None;
-    };
-    let addr = (dinput8_direct_input8_create as *const ()).addr();
     Some(VirtualAddress::new(u64::try_from(addr).ok()?))
 }
 
