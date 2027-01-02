@@ -16,7 +16,8 @@ fn prefix_parent_and_child_process_fixture_passes_e2e() {
     let _ = std::fs::remove_dir_all(&pfx_dir);
     let _ = std::fs::create_dir_all(&pfx_dir);
 
-    let out = match Command::new(&wayland_bin)
+    let quiet = match Command::new(&wayland_bin)
+        .env_remove("DEBUG_INFO")
         .arg("run")
         .arg(format!("--prefix={}", pfx_dir.display()))
         .arg("--emulate-parent-process=steam.exe")
@@ -24,23 +25,53 @@ fn prefix_parent_and_child_process_fixture_passes_e2e() {
         .output()
     {
         Ok(o) => o,
-        Err(err) => panic!("failed to run wave3a fixture: {err}"),
+        Err(err) => panic!("failed to run wave3a fixture (quiet): {err}"),
     };
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let stderr = String::from_utf8_lossy(&out.stderr);
+    let quiet_stdout = String::from_utf8_lossy(&quiet.stdout);
+    let quiet_stderr = String::from_utf8_lossy(&quiet.stderr);
     assert_eq!(
-        out.status.code(),
+        quiet.status.code(),
         Some(0),
-        "stdout:\n{stdout}\nstderr:\n{stderr}"
+        "stdout:\n{quiet_stdout}\nstderr:\n{quiet_stderr}"
     );
-    assert!(stdout.contains("PASS: wave3a-complete"), "stdout:\n{stdout}");
-    assert_eq!(
-        stderr.matches("[STUB] wldap32.dll!#14").count(),
-        1,
-        "expected deduplicated first-call stub log, stderr:\n{stderr}"
+    assert!(
+        quiet_stdout.contains("PASS: wave3a-complete"),
+        "stdout:\n{quiet_stdout}"
+    );
+    assert!(
+        !quiet_stderr.contains("[STUB]"),
+        "expected 0 [STUB] lines without DEBUG_INFO=1, stderr:\n{quiet_stderr}"
     );
     assert!(pfx_dir.join("drive_c/windows/Fonts").is_dir());
     assert!(pfx_dir.join("drive_c/dxvk_cache").is_dir());
+
+    let dbg = match Command::new(&wayland_bin)
+        .env("DEBUG_INFO", "1")
+        .arg("run")
+        .arg(format!("--prefix={}", pfx_dir.display()))
+        .arg("--emulate-parent-process=steam.exe")
+        .arg(&test_exe)
+        .output()
+    {
+        Ok(o) => o,
+        Err(err) => panic!("failed to run wave3a fixture (DEBUG_INFO=1): {err}"),
+    };
+    let dbg_stdout = String::from_utf8_lossy(&dbg.stdout);
+    let dbg_stderr = String::from_utf8_lossy(&dbg.stderr);
+    assert_eq!(
+        dbg.status.code(),
+        Some(0),
+        "stdout:\n{dbg_stdout}\nstderr:\n{dbg_stderr}"
+    );
+    assert!(
+        dbg_stdout.contains("PASS: wave3a-complete"),
+        "stdout:\n{dbg_stdout}"
+    );
+    assert_eq!(
+        dbg_stderr.matches("[STUB] wldap32.dll!#14").count(),
+        1,
+        "expected deduplicated first-call stub log with DEBUG_INFO=1, stderr:\n{dbg_stderr}"
+    );
     let _ = std::fs::remove_dir_all(&pfx_dir);
 }
 
@@ -233,31 +264,71 @@ fn seh_scm_and_device_io_passes_e2e() {
     if !wayland_bin.is_file() || !test_exe.is_file() {
         return;
     }
-    let out = match Command::new(&wayland_bin)
+    let quiet = match Command::new(&wayland_bin)
+        .env_remove("DEBUG_INFO")
         .args(["run", "--driver-mode=safe"])
         .arg(&test_exe)
         .output()
     {
         Ok(o) => o,
-        Err(err) => panic!("failed to run wave4b fixture: {err}"),
+        Err(err) => panic!("failed to run wave4b fixture (quiet): {err}"),
     };
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let stderr = String::from_utf8_lossy(&out.stderr);
+    let quiet_stdout = String::from_utf8_lossy(&quiet.stdout);
+    let quiet_stderr = String::from_utf8_lossy(&quiet.stderr);
     assert_eq!(
-        out.status.code(),
+        quiet.status.code(),
         Some(0),
-        "stdout:\n{stdout}\nstderr:\n{stderr}"
-    );
-    assert!(stdout.contains("SEH_CAUGHT=1"), "stdout:\n{stdout}");
-    assert!(stdout.contains("UNWIND_CLEANUP=1"), "stdout:\n{stdout}");
-    assert!(stdout.contains("PASS: wave4b-complete"), "stdout:\n{stdout}");
-    assert!(
-        stderr.contains("[SCM]") && stderr.contains("Wave4BProbe"),
-        "expected [SCM] trace for Wave4BProbe, got:\n{stderr}"
+        "stdout:\n{quiet_stdout}\nstderr:\n{quiet_stderr}"
     );
     assert!(
-        stderr.contains("[DEVIO]") && stderr.to_ascii_lowercase().contains("wave4bprobe"),
-        "expected [DEVIO] trace for wave4bprobe, got:\n{stderr}"
+        quiet_stdout.contains("SEH_CAUGHT=1"),
+        "stdout:\n{quiet_stdout}"
+    );
+    assert!(
+        quiet_stdout.contains("UNWIND_CLEANUP=1"),
+        "stdout:\n{quiet_stdout}"
+    );
+    assert!(
+        quiet_stdout.contains("PASS: wave4b-complete"),
+        "stdout:\n{quiet_stdout}"
+    );
+    assert!(
+        !quiet_stderr.contains("[SCM]") && !quiet_stderr.contains("[DEVIO]"),
+        "expected 0 [SCM]/[DEVIO] lines without DEBUG_INFO=1, got:\n{quiet_stderr}"
+    );
+
+    let dbg = match Command::new(&wayland_bin)
+        .env("DEBUG_INFO", "1")
+        .args(["run", "--driver-mode=safe"])
+        .arg(&test_exe)
+        .output()
+    {
+        Ok(o) => o,
+        Err(err) => panic!("failed to run wave4b fixture (DEBUG_INFO=1): {err}"),
+    };
+    let dbg_stdout = String::from_utf8_lossy(&dbg.stdout);
+    let dbg_stderr = String::from_utf8_lossy(&dbg.stderr);
+    assert_eq!(
+        dbg.status.code(),
+        Some(0),
+        "stdout:\n{dbg_stdout}\nstderr:\n{dbg_stderr}"
+    );
+    assert!(dbg_stdout.contains("SEH_CAUGHT=1"), "stdout:\n{dbg_stdout}");
+    assert!(
+        dbg_stdout.contains("UNWIND_CLEANUP=1"),
+        "stdout:\n{dbg_stdout}"
+    );
+    assert!(
+        dbg_stdout.contains("PASS: wave4b-complete"),
+        "stdout:\n{dbg_stdout}"
+    );
+    assert!(
+        dbg_stderr.contains("[SCM]") && dbg_stderr.contains("Wave4BProbe"),
+        "expected [SCM] trace for Wave4BProbe with DEBUG_INFO=1, got:\n{dbg_stderr}"
+    );
+    assert!(
+        dbg_stderr.contains("[DEVIO]") && dbg_stderr.to_ascii_lowercase().contains("wave4bprobe"),
+        "expected [DEVIO] trace for wave4bprobe with DEBUG_INFO=1, got:\n{dbg_stderr}"
     );
 }
 
