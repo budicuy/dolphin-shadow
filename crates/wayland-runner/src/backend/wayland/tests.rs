@@ -2,7 +2,7 @@
 //! Unit test klien Wayland, skala fraksional, kursor LRU, dan constraint pointer.
 
 use super::*;
-use super::pointer_constraints::{DisplayPumpOps, pump_display_step};
+use super::display_pump::{DisplayPumpOps, pump_display_step};
 use crate::backend::input::xkb::{XkbKeyText, XkbKeymapState};
 use crate::backend::wayland::protocol::{
     WL_MARSHAL_FLAG_DESTROY, WL_SURFACE_COMMIT, WP_CURSOR_SHAPE_DEFAULT, WlArray,

@@ -4,6 +4,7 @@
 mod clipboard;
 mod connection;
 mod cursor_cache;
+mod display_pump;
 mod globals;
 mod input_listeners;
 mod pointer_constraints;
