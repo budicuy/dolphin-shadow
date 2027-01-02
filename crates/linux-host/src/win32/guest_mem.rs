@@ -367,6 +367,201 @@ pub unsafe fn write_out_u64(ptr: *mut u64, val: u64) {
     }
 }
 
+/// guest_bytes - Membangun slice byte `&[u8]` guest secara bounded dan null-safe.
+///
+/// # Parameters
+/// - `ptr`: Pointer byte guest (boleh null bila `len == 0`).
+/// - `len`: Panjang buffer dalam byte (harus `<= isize::MAX`).
+///
+/// # Returns
+/// `Some(&[])` bila `len == 0`, `Some(&[u8])` bila valid, atau `None` bila `ptr` null atau `len > isize::MAX`.
+///
+/// # Safety
+/// Bila `len > 0`, `ptr` wajib menunjuk alokasi readable sepanjang `len` byte yang tidak dimutasi selama `'a`.
+///
+/// # Context
+/// Peminjaman zero-copy hanya disediakan untuk `u8` (`align == 1`) agar bebas UB pointer tak ter-align.
+pub unsafe fn guest_bytes<'a>(ptr: *const u8, len: usize) -> Option<&'a [u8]> {
+    if len == 0 {
+        return Some(&[]);
+    }
+    if ptr.is_null() || len > isize::MAX as usize {
+        return None;
+    }
+    // SAFETY: `ptr` non-null, `len <= isize::MAX`, dan kontrak caller menjamin keterbacaan selama `'a`.
+    Some(unsafe { core::slice::from_raw_parts(ptr, len) })
+}
+
+/// guest_bytes_mut - Membangun slice byte `&mut [u8]` guest secara bounded dan null-safe.
+///
+/// # Parameters
+/// - `ptr`: Pointer byte guest (boleh null bila `len == 0`).
+/// - `len`: Panjang buffer dalam byte (harus `<= isize::MAX`).
+///
+/// # Returns
+/// `Some(&mut [])` bila `len == 0`, `Some(&mut [u8])` bila valid, atau `None` bila `ptr` null atau `len > isize::MAX`.
+///
+/// # Safety
+/// Bila `len > 0`, `ptr` wajib menunjuk alokasi writable eksklusif sepanjang `len` byte selama `'a`.
+///
+/// # Context
+/// Peminjaman zero-copy hanya disediakan untuk `u8` (`align == 1`) agar bebas UB pointer tak ter-align.
+pub unsafe fn guest_bytes_mut<'a>(ptr: *mut u8, len: usize) -> Option<&'a mut [u8]> {
+    if len == 0 {
+        return Some(&mut []);
+    }
+    if ptr.is_null() || len > isize::MAX as usize {
+        return None;
+    }
+    // SAFETY: `ptr` non-null, `len <= isize::MAX`, dan kontrak caller menjamin akses eksklusif selama `'a`.
+    Some(unsafe { core::slice::from_raw_parts_mut(ptr, len) })
+}
+
+/// read_opt - Membaca nilai `T: Copy` dari pointer guest secara null-safe dan unaligned-safe.
+///
+/// # Parameters
+/// - `ptr`: Pointer sumber guest (boleh null dan boleh unaligned).
+///
+/// # Returns
+/// `Some(T)` bila `ptr` non-null, selain itu `None`.
+///
+/// # Safety
+/// Bila non-null, `ptr` wajib readable sepanjang `size_of::<T>()` byte terinisialisasi.
+///
+/// # Context
+/// Menggunakan `read_unaligned` agar aman pada struktur/scalar Win64 ber-offset ganjil.
+pub unsafe fn read_opt<T: Copy>(ptr: *const T) -> Option<T> {
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: `ptr` non-null dan readable sepanjang `size_of::<T>()` sesuai kontrak caller.
+    Some(unsafe { ptr.read_unaligned() })
+}
+
+/// write_opt - Menulis nilai `T` ke pointer guest secara null-safe dan unaligned-safe.
+///
+/// # Parameters
+/// - `ptr`: Pointer tujuan guest (boleh null dan boleh unaligned).
+/// - `value`: Nilai yang ditulis.
+///
+/// # Returns
+/// `true` bila berhasil ditulis, `false` bila `ptr` null.
+///
+/// # Safety
+/// Bila non-null, `ptr` wajib writable sepanjang `size_of::<T>()` byte.
+///
+/// # Context
+/// Menggunakan `write_unaligned` agar aman pada struktur/scalar Win64 ber-offset ganjil.
+pub unsafe fn write_opt<T>(ptr: *mut T, value: T) -> bool {
+    if ptr.is_null() {
+        return false;
+    }
+    // SAFETY: `ptr` non-null dan writable sepanjang `size_of::<T>()` sesuai kontrak caller.
+    unsafe { ptr.write_unaligned(value) };
+    true
+}
+
+/// zero_opt - Meng-nol-kan `size_of::<T>()` byte di pointer guest secara null-safe dan unaligned-safe.
+///
+/// # Parameters
+/// - `ptr`: Pointer tujuan guest (boleh null dan boleh unaligned).
+///
+/// # Returns
+/// `true` bila berhasil di-nol-kan, `false` bila `ptr` null.
+///
+/// # Safety
+/// Bila non-null, `ptr` wajib writable sepanjang `size_of::<T>()` byte.
+///
+/// # Context
+/// Menulis di level byte (`write_bytes`) sehingga bebas UB alignment.
+pub unsafe fn zero_opt<T>(ptr: *mut T) -> bool {
+    if ptr.is_null() {
+        return false;
+    }
+    // SAFETY: `ptr` non-null dan writable sepanjang `size_of::<T>()` byte.
+    unsafe { core::ptr::write_bytes(ptr.cast::<u8>(), 0, core::mem::size_of::<T>()) };
+    true
+}
+
+/// copy_to_guest - Menyalin elemen dari slice `src` ke buffer guest secara unaligned-safe dan overflow-checked.
+///
+/// # Parameters
+/// - `dst`: Pointer tujuan guest (boleh null dan boleh unaligned).
+/// - `dst_cap`: Kapasitas buffer tujuan dalam jumlah elemen `T`.
+/// - `src`: Slice sumber host.
+///
+/// # Returns
+/// Jumlah elemen `T` yang disalin (`0` bila `dst` null, `dst_cap == 0`, `src` kosong, atau overflow).
+///
+/// # Safety
+/// Bila `dst` non-null dan hasil `> 0`, `dst` wajib writable sepanjang `count * size_of::<T>()` byte
+/// dan tidak bertumpuk dengan `src`.
+///
+/// # Context
+/// Menyalin di level byte sehingga aman untuk pointer Win64 unaligned.
+pub unsafe fn copy_to_guest<T: Copy>(dst: *mut T, dst_cap: usize, src: &[T]) -> usize {
+    if dst.is_null() {
+        return 0;
+    }
+    let elem_size = core::mem::size_of::<T>();
+    if dst_cap
+        .checked_mul(elem_size)
+        .is_none_or(|b| b > isize::MAX as usize)
+    {
+        return 0;
+    }
+    let count = src.len().min(dst_cap);
+    if count == 0 {
+        return 0;
+    }
+    let Some(byte_len) = count.checked_mul(elem_size) else {
+        return 0;
+    };
+    if byte_len > isize::MAX as usize {
+        return 0;
+    }
+    // SAFETY: `dst` non-null, `byte_len <= isize::MAX`, dan penyalinan dilakukan per byte tanpa syarat alignment.
+    unsafe {
+        core::ptr::copy_nonoverlapping(src.as_ptr().cast::<u8>(), dst.cast::<u8>(), byte_len);
+    }
+    count
+}
+
+/// copy_from_guest - Menyalin elemen dari buffer guest ke slice `dst` secara unaligned-safe dan overflow-checked.
+///
+/// # Parameters
+/// - `src`: Pointer sumber guest (boleh null bila `dst.is_empty()`).
+/// - `dst`: Slice tujuan host.
+///
+/// # Returns
+/// `true` bila `dst` kosong atau penyalinan berhasil; `false` bila `src` null atau overflow kapasitas.
+///
+/// # Safety
+/// Bila `!dst.is_empty()` dan `src` non-null, `src` wajib readable sepanjang `dst.len() * size_of::<T>()` byte
+/// dan tidak bertumpuk dengan `dst`.
+///
+/// # Context
+/// Menyalin di level byte sehingga aman untuk pointer Win64 unaligned.
+pub unsafe fn copy_from_guest<T: Copy>(src: *const T, dst: &mut [T]) -> bool {
+    if dst.is_empty() {
+        return true;
+    }
+    if src.is_null() {
+        return false;
+    }
+    let Some(byte_len) = dst.len().checked_mul(core::mem::size_of::<T>()) else {
+        return false;
+    };
+    if byte_len > isize::MAX as usize {
+        return false;
+    }
+    // SAFETY: `src` non-null, `byte_len <= isize::MAX`, dan penyalinan dilakukan per byte tanpa syarat alignment.
+    unsafe {
+        core::ptr::copy_nonoverlapping(src.cast::<u8>(), dst.as_mut_ptr().cast::<u8>(), byte_len);
+    }
+    true
+}
+
 /// fn_addr_to_va - Mengonversi alamat fungsi host `usize` non-nol menjadi `VirtualAddress`.
 ///
 /// # Parameters
@@ -499,6 +694,56 @@ mod tests {
             );
             assert_eq!(read_wide_utf8_nul(wide_unterm.as_ptr(), 4), None);
             assert_eq!(read_wide_utf8_nul(wide_ok.as_ptr(), 3).as_deref(), Some(&b"OK"[..]));
+        }
+    }
+
+    #[test]
+    fn guest_mem_typed_ops_reject_null_overflow_and_preserve_unaligned_values() {
+        #[repr(C)]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        struct Pair {
+            a: u32,
+            b: u64,
+        }
+
+        // SAFETY: Seluruh pointer berasal dari buffer lokal valid atau null eksplisit.
+        unsafe {
+            assert_eq!(guest_bytes(core::ptr::null(), 0), Some(&[][..]));
+            assert_eq!(guest_bytes(core::ptr::null(), 1), None);
+            assert_eq!(
+                guest_bytes_mut(core::ptr::null_mut(), 0).as_deref(),
+                Some(&[][..])
+            );
+            assert!(guest_bytes_mut(core::ptr::null_mut(), 1).is_none());
+            let mut raw = [0u8; 40];
+            assert_eq!(guest_bytes(raw.as_ptr(), (isize::MAX as usize) + 1), None);
+            assert!(guest_bytes_mut(raw.as_mut_ptr(), (isize::MAX as usize) + 1).is_none());
+            assert_eq!(guest_bytes(raw.as_ptr(), 4).map(<[u8]>::len), Some(4));
+
+            assert_eq!(read_opt::<u64>(core::ptr::null()), None);
+            assert!(!write_opt::<u64>(core::ptr::null_mut(), 1));
+            assert!(!zero_opt::<Pair>(core::ptr::null_mut()));
+            let odd_pair_ptr = raw.as_mut_ptr().add(1).cast::<Pair>();
+            let sample = Pair {
+                a: 0x1122_3344,
+                b: 0x5566_7788_99AA_BBCC,
+            };
+            assert!(write_opt(odd_pair_ptr, sample));
+            assert_eq!(read_opt(odd_pair_ptr), Some(sample));
+            assert!(zero_opt(odd_pair_ptr));
+            assert_eq!(read_opt(odd_pair_ptr), Some(Pair { a: 0, b: 0 }));
+
+            let src_vals = [0x0102_0304u32, 0x0506_0708u32, 0x090A_0B0Cu32];
+            let odd_u32_ptr = raw.as_mut_ptr().add(3).cast::<u32>();
+            assert_eq!(copy_to_guest(core::ptr::null_mut(), 3, &src_vals), 0);
+            assert_eq!(copy_to_guest(odd_u32_ptr, 2, &src_vals), 2);
+            let mut back = [0u32; 2];
+            assert!(!copy_from_guest(core::ptr::null(), &mut back));
+            assert!(copy_from_guest(core::ptr::null::<u32>(), &mut []));
+            assert!(copy_from_guest(odd_u32_ptr, &mut back));
+            assert_eq!(back, [0x0102_0304, 0x0506_0708]);
+            let huge_cap = (isize::MAX as usize / core::mem::size_of::<u32>()) + 1;
+            assert_eq!(copy_to_guest(odd_u32_ptr, huge_cap, &src_vals), 0);
         }
     }
 }
