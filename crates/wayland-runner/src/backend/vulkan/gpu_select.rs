@@ -293,11 +293,43 @@ pub fn probe_vulkan_gpus(selector: &GpuSelector) -> Result<VulkanProbeReport, St
         let _ = unsafe { enum_ver(&mut instance_api_version) };
     }
 
+    let (imaj, imin, _ipatch) = vulkan_api_major_minor_patch(instance_api_version);
+    let requested_api = if (imaj, imin) >= (1, 2) {
+        (1 << 22) | (2 << 12)
+    } else {
+        1 << 22
+    };
+    #[repr(C)]
+    struct VkApplicationInfo {
+        s_type: u32,
+        _pad: u32,
+        p_next: *const u8,
+        p_application_name: *const core::ffi::c_char,
+        application_version: u32,
+        _pad2: u32,
+        p_engine_name: *const core::ffi::c_char,
+        engine_version: u32,
+        api_version: u32,
+    }
+    const _: () = assert!(core::mem::size_of::<VkApplicationInfo>() == 48);
+    const _: () = assert!(core::mem::offset_of!(VkApplicationInfo, api_version) == 44);
+    let app_info = VkApplicationInfo {
+        s_type: 0, // VK_STRUCTURE_TYPE_APPLICATION_INFO
+        _pad: 0,
+        p_next: core::ptr::null(),
+        p_application_name: c"vulkan-probe".as_ptr(),
+        application_version: 0,
+        _pad2: 0,
+        p_engine_name: c"vulkan-probe".as_ptr(),
+        engine_version: 0,
+        api_version: requested_api,
+    };
+
     let create_info = super::bridge::VkInstanceCreateInfo {
         s_type: 1, // VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO
         p_next: core::ptr::null(),
         flags: 0,
-        p_application_info: core::ptr::null(),
+        p_application_info: core::ptr::from_ref(&app_info).cast::<u8>(),
         enabled_layer_count: 0,
         pp_enabled_layer_names: core::ptr::null(),
         enabled_extension_count: 0,
@@ -556,5 +588,23 @@ mod tests {
         ]));
         assert!(!super::has_graphics_pipeline_library(&[b"VK_KHR_swapchain"]));
         assert!(!super::has_graphics_pipeline_library(&[]));
+    }
+
+    #[test]
+    fn vulkan_gpu_probe_reports_driver_id_for_vulkan_1_2_plus_devices() {
+        let Ok(report) = probe_vulkan_gpus(&GpuSelector::Auto) else {
+            return;
+        };
+        for gpu in &report.gpus {
+            let (maj, min, _) =
+                windows_runtime::core::gpu_select::vulkan_api_major_minor_patch(gpu.api_version);
+            if (maj, min) >= (1, 2) {
+                assert!(
+                    gpu.driver_id.is_some(),
+                    "expected driver_id for Vulkan {maj}.{min} GPU {}",
+                    gpu.name
+                );
+            }
+        }
     }
 }
