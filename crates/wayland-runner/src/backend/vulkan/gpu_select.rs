@@ -5,12 +5,23 @@ use smallvec::SmallVec;
 use std::sync::{Mutex, OnceLock};
 
 use windows_runtime::core::gpu_select::{
-    GpuDescriptor, GpuDeviceType, GpuSelector, GpuVendor, select_and_order_gpus,
+    GpuDescriptor, GpuDeviceType, GpuDriverId, GpuSelector, GpuVendor, select_and_order_gpus,
+    vulkan_api_major_minor_patch,
 };
 
 use super::bridge::{
-    VK_ERROR_INITIALIZATION_FAILED, VK_INCOMPLETE, VK_SUCCESS, VulkanLibrary, lock_loader,
+    VK_ERROR_INITIALIZATION_FAILED, VK_INCOMPLETE, VK_SUCCESS, VkExtensionProperties,
+    VulkanLibrary, lock_loader, vk_instance_proc,
 };
+
+const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2: u32 = 1_000_059_001;
+const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES: u32 = 1_000_196_000;
+const VK_EXT_GPL_NAME: &[u8] = b"VK_EXT_graphics_pipeline_library";
+
+fn c_buf_to_string(buf: &[u8; 256]) -> String {
+    let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    String::from_utf8_lossy(&buf[..len]).into_owned()
+}
 
 /// VkPhysicalDevicePropertiesHeader - Layout ABI `VkPhysicalDeviceProperties` Vulkan 1.x (824 byte, align 8).
 #[repr(C, align(8))]
@@ -54,13 +65,54 @@ impl VkPhysicalDevicePropertiesHeader {
 
     /// name_str - Membaca `device_name` hingga null terminator sebagai `String`.
     pub fn name_str(&self) -> String {
-        let len = self
-            .device_name
-            .iter()
-            .position(|&b| b == 0)
-            .unwrap_or(self.device_name.len());
-        String::from_utf8_lossy(&self.device_name[..len]).into_owned()
+        c_buf_to_string(&self.device_name)
     }
+}
+
+/// VkPhysicalDeviceProperties2 - Layout ABI `VkPhysicalDeviceProperties2` (840 byte, align 8).
+#[repr(C, align(8))]
+pub struct VkPhysicalDeviceProperties2 {
+    /// Tipe struktur (`1_000_059_001`).
+    pub s_type: u32,
+    /// Padding eksplisit agar `p_next` berada pada offset 8.
+    pub _pad: u32,
+    /// Pointer rantai ekstensi `pNext`.
+    pub p_next: *mut u8,
+    /// Properti fisik Vulkan 1.0.
+    pub properties: VkPhysicalDevicePropertiesHeader,
+}
+
+const _: () = assert!(core::mem::size_of::<VkPhysicalDeviceProperties2>() == 840);
+const _: () = assert!(core::mem::align_of::<VkPhysicalDeviceProperties2>() == 8);
+const _: () = assert!(core::mem::offset_of!(VkPhysicalDeviceProperties2, properties) == 16);
+
+/// VkPhysicalDeviceDriverProperties - Layout ABI `VkPhysicalDeviceDriverProperties` (536 byte, align 8).
+#[repr(C, align(8))]
+pub struct VkPhysicalDeviceDriverProperties {
+    /// Tipe struktur (`1_000_196_000`).
+    pub s_type: u32,
+    /// Padding eksplisit agar `p_next` berada pada offset 8.
+    pub _pad: u32,
+    /// Pointer rantai ekstensi `pNext`.
+    pub p_next: *mut u8,
+    /// ID driver ICD (`VkDriverId`).
+    pub driver_id: u32,
+    /// Nama driver null-terminated.
+    pub driver_name: [u8; 256],
+    /// Info versi driver null-terminated.
+    pub driver_info: [u8; 256],
+    /// Versi conformance (`major`, `minor`, `subminor`, `patch`).
+    pub conformance_version: [u8; 4],
+}
+
+const _: () = assert!(core::mem::size_of::<VkPhysicalDeviceDriverProperties>() == 536);
+const _: () = assert!(core::mem::align_of::<VkPhysicalDeviceDriverProperties>() == 8);
+const _: () = assert!(core::mem::offset_of!(VkPhysicalDeviceDriverProperties, driver_id) == 16);
+const _: () = assert!(core::mem::offset_of!(VkPhysicalDeviceDriverProperties, driver_name) == 20);
+
+/// has_graphics_pipeline_library - Mengecek keberadaan ekstensi `VK_EXT_graphics_pipeline_library`.
+pub(crate) fn has_graphics_pipeline_library(ext_names: &[&[u8]]) -> bool {
+    ext_names.contains(&VK_EXT_GPL_NAME)
 }
 
 /// VulkanGpuInfo - Ringkasan satu GPU Vulkan hasil probe.
@@ -70,12 +122,18 @@ pub struct VulkanGpuInfo {
     pub index: usize,
     /// Vendor PCI GPU.
     pub vendor: GpuVendor,
+    /// Klasifikasi driver ICD Vulkan 1.2 (`None` bila Vulkan < 1.2 atau tidak dilaporkan).
+    pub driver_id: Option<GpuDriverId>,
+    /// Nama driver mentah dari `VkPhysicalDeviceDriverProperties`.
+    pub driver_name: String,
     /// Tipe perangkat Vulkan.
     pub device_type: GpuDeviceType,
     /// Versi Vulkan API terenkode.
     pub api_version: u32,
     /// Nama perangkat yang dilaporkan driver.
     pub name: String,
+    /// `true` bila ekstensi `VK_EXT_graphics_pipeline_library` tersedia.
+    pub has_gpl: bool,
     /// `true` untuk GPU utama yang akan dipilih sesuai `GpuSelector`.
     pub selected: bool,
 }
@@ -252,6 +310,12 @@ pub fn probe_vulkan_gpus(selector: &GpuSelector) -> Result<VulkanProbeReport, St
         return Err(format!("vkCreateInstance failed (rc={rc_inst})"));
     }
 
+    type SysVkGetPhysicalDeviceProps2 =
+        unsafe extern "C" fn(u64, *mut VkPhysicalDeviceProperties2);
+    type SysVkEnumDeviceExts =
+        unsafe extern "C" fn(u64, *const core::ffi::c_char, *mut u32, *mut VkExtensionProperties) -> i32;
+    type SysVkDestroyInstance = unsafe extern "C" fn(u64, *const u8);
+
     let result = (|| -> Result<VulkanProbeReport, String> {
         let Some((raw_handles, props_list)) =
             super::bridge::enumerate_raw_physical_devices_with_props(vk, instance)?
@@ -261,6 +325,24 @@ pub fn probe_vulkan_gpus(selector: &GpuSelector) -> Result<VulkanProbeReport, St
                 gpus: Vec::new(),
             });
         };
+        let props2_fn =
+            // SAFETY: `instance` valid dan non-zero; signature `vkGetPhysicalDeviceProperties2` sesuai ABI C.
+            unsafe {
+                vk_instance_proc::<SysVkGetPhysicalDeviceProps2>(
+                    vk,
+                    instance,
+                    c"vkGetPhysicalDeviceProperties2",
+                )
+            };
+        let enum_dev_exts_fn =
+            // SAFETY: `instance` valid dan non-zero; signature `vkEnumerateDeviceExtensionProperties` sesuai ABI C.
+            unsafe {
+                vk_instance_proc::<SysVkEnumDeviceExts>(
+                    vk,
+                    instance,
+                    c"vkEnumerateDeviceExtensionProperties",
+                )
+            };
         let descriptors: Vec<GpuDescriptor> =
             props_list.iter().map(descriptor_from_props).collect();
         let (ordered, _fell_back) = resolve_ordered_gpu_indices(&descriptors, selector);
@@ -268,12 +350,64 @@ pub fn probe_vulkan_gpus(selector: &GpuSelector) -> Result<VulkanProbeReport, St
 
         let mut gpus = Vec::with_capacity(raw_handles.len());
         for (idx, props) in props_list.iter().enumerate() {
+            let phys = raw_handles[idx];
+            let (maj, min, _patch) = vulkan_api_major_minor_patch(props.api_version);
+            let mut driver_id = None;
+            let mut driver_name = String::new();
+            if (maj, min) >= (1, 2)
+                && let Some(get_props2) = props2_fn
+            {
+                let mut driver_props = VkPhysicalDeviceDriverProperties {
+                    s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES,
+                    _pad: 0,
+                    p_next: core::ptr::null_mut(),
+                    driver_id: 0,
+                    driver_name: [0u8; 256],
+                    driver_info: [0u8; 256],
+                    conformance_version: [0u8; 4],
+                };
+                let mut props2 = VkPhysicalDeviceProperties2 {
+                    s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+                    _pad: 0,
+                    p_next: (&mut driver_props as *mut VkPhysicalDeviceDriverProperties).cast::<u8>(),
+                    properties: VkPhysicalDevicePropertiesHeader::zeroed(),
+                };
+                // SAFETY: `phys` valid dari `enumerate_raw_physical_devices_with_props`, rantai `p_next` valid selama panggilan.
+                unsafe { get_props2(phys, &mut props2) };
+                if driver_props.driver_id != 0 {
+                    driver_id = Some(GpuDriverId::from_vk_driver_id(driver_props.driver_id));
+                }
+                driver_name = c_buf_to_string(&driver_props.driver_name);
+            }
+
+            let mut has_gpl = false;
+            if let Some(enum_exts) = enum_dev_exts_fn {
+                let mut ext_count: u32 = 0;
+                // SAFETY: Query jumlah ekstensi perangkat dengan buffer output null.
+                let rc0 = unsafe { enum_exts(phys, core::ptr::null(), &mut ext_count, core::ptr::null_mut()) };
+                if rc0 == VK_SUCCESS && ext_count > 0 {
+                    let len = usize::try_from(ext_count).unwrap_or(0);
+                    let mut exts = vec![VkExtensionProperties::zeroed(); len];
+                    let mut fetched = ext_count;
+                    // SAFETY: `exts` berukuran tepat `ext_count` elemen.
+                    let rc1 = unsafe { enum_exts(phys, core::ptr::null(), &mut fetched, exts.as_mut_ptr()) };
+                    if rc1 == VK_SUCCESS || rc1 == VK_INCOMPLETE {
+                        exts.truncate(usize::try_from(fetched).unwrap_or(len));
+                        let names: Vec<&[u8]> = exts.iter().map(VkExtensionProperties::name_bytes).collect();
+                        has_gpl = has_graphics_pipeline_library(&names);
+                    }
+                }
+            }
+
             gpus.push(VulkanGpuInfo {
                 index: idx,
                 vendor: GpuVendor::from_pci_id(props.vendor_id),
+                driver_id,
+                driver_name,
                 device_type: GpuDeviceType::from_vk_type(props.device_type),
                 api_version: props.api_version,
                 name: props.name_str(),
+                has_gpl,
                 selected: primary_idx == Some(idx),
             });
         }
@@ -283,14 +417,12 @@ pub fn probe_vulkan_gpus(selector: &GpuSelector) -> Result<VulkanProbeReport, St
         })
     })();
 
-    // SAFETY: `instance` valid dibuat di atas dan wajib dihancurkan sebelum kembali.
-    unsafe {
-        let destroy_ptr = (vk.get_instance_proc_addr)(instance, c"vkDestroyInstance".as_ptr());
-        if !destroy_ptr.is_null() {
-            let destroy_fn: unsafe extern "C" fn(u64, *const u8) =
-                core::mem::transmute(destroy_ptr);
-            destroy_fn(instance, core::ptr::null());
-        }
+    if let Some(destroy_fn) =
+        // SAFETY: `instance` valid dibuat di atas dan wajib dihancurkan sebelum kembali.
+        unsafe { vk_instance_proc::<SysVkDestroyInstance>(vk, instance, c"vkDestroyInstance") }
+    {
+        // SAFETY: `instance` dihancurkan tepat satu kali setelah seluruh query selesai.
+        unsafe { destroy_fn(instance, core::ptr::null()) };
     }
 
     result
@@ -394,5 +526,35 @@ mod tests {
             core::mem::align_of::<super::VkPhysicalDevicePropertiesHeader>(),
             8
         );
+    }
+
+    #[test]
+    fn vulkan_gpu_select_abi_driver_props_and_gpl_extension_detection() {
+        assert_eq!(
+            core::mem::size_of::<super::VkPhysicalDeviceProperties2>(),
+            840
+        );
+        assert_eq!(
+            core::mem::offset_of!(super::VkPhysicalDeviceProperties2, properties),
+            16
+        );
+        assert_eq!(
+            core::mem::size_of::<super::VkPhysicalDeviceDriverProperties>(),
+            536
+        );
+        assert_eq!(
+            core::mem::offset_of!(super::VkPhysicalDeviceDriverProperties, driver_id),
+            16
+        );
+        assert_eq!(
+            core::mem::offset_of!(super::VkPhysicalDeviceDriverProperties, driver_name),
+            20
+        );
+        assert!(super::has_graphics_pipeline_library(&[
+            b"VK_KHR_swapchain",
+            b"VK_EXT_graphics_pipeline_library",
+        ]));
+        assert!(!super::has_graphics_pipeline_library(&[b"VK_KHR_swapchain"]));
+        assert!(!super::has_graphics_pipeline_library(&[]));
     }
 }

@@ -3,7 +3,9 @@
 
 use std::path::Path;
 
-use linux_host::platform::hw_info::{logical_cpu_count, query_memory_info};
+use linux_host::platform::hw_info::{
+    host_fsgsbase_enabled, logical_cpu_count, query_memory_info,
+};
 use linux_host::platform::syscall::{
     Errno, FileDescriptor, O_CLOEXEC, O_RDWR, PR_SYS_DISPATCH_OFF, sys_close, sys_openat,
     sys_prctl_syscall_user_dispatch,
@@ -14,12 +16,16 @@ use windows_runtime::core::distro_info::{
 use windows_runtime::core::gpu_select::{
     GpuDeviceType, GpuSelector, parse_gpu_selector, vulkan_api_major_minor_patch,
 };
+use windows_runtime::core::hw_topology::{CpuIsaProfile, evaluate_x86_64_v3_flags};
 
 use crate::backend::audio::pipewire::{AudioBackendMode, PipeWireSink};
 use crate::backend::process::ffi::DynamicLibrary;
-use crate::backend::vulkan::gpu_select::probe_vulkan_gpus;
+use crate::backend::vulkan::gpu_select::{VulkanGpuInfo, probe_vulkan_gpus};
 use crate::backend::wayland::WaylandConnection;
-use crate::graphics_sync::{GraphicsSource, resolve_component_source};
+use crate::graphics_sync::{
+    DXVK_ALL_DLLS, GraphicsSource, VKD3D_REQUIRED_DLLS, WINE_RUNTIME_ALL_DLLS,
+    resolve_component_source,
+};
 
 const CA_BUNDLE_CANDIDATES: &[&str] = &[
     "/etc/ssl/certs/ca-certificates.crt",
@@ -232,6 +238,84 @@ fn check_cpu_ram() -> DoctorCheck {
     }
 }
 
+/// format_cpu_isa_check - Menyusun hasil pemeriksaan baseline CPU `x86-64-v3` dan status `FSGSBASE`.
+pub(crate) fn format_cpu_isa_check(
+    isa: &CpuIsaProfile,
+    fsgsbase: bool,
+    family: DistroFamily,
+) -> DoctorCheck {
+    let fsgs_label = if fsgsbase { "yes" } else { "no" };
+    if isa.x86_64_v3 {
+        DoctorCheck {
+            name: "cpu-isa",
+            severity: CheckSeverity::Ok,
+            detail: format!("x86-64-v3 ok, fsgsbase={fsgs_label}"),
+            hint: None,
+        }
+    } else {
+        let missing = isa.missing_v3_flags.join(", ");
+        DoctorCheck {
+            name: "cpu-isa",
+            severity: CheckSeverity::Fail,
+            detail: format!("missing x86-64-v3 flags: {missing} (fsgsbase={fsgs_label})"),
+            hint: Some(distro_hint(family, DoctorHintTopic::CpuIsaV3)),
+        }
+    }
+}
+
+fn check_cpu_isa(family: DistroFamily) -> DoctorCheck {
+    let cpuinfo = std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
+    let isa = evaluate_x86_64_v3_flags(&cpuinfo);
+    format_cpu_isa_check(&isa, host_fsgsbase_enabled(), family)
+}
+
+/// evaluate_vulkan_gpu_lines - Memformat baris detail GPU Vulkan (ICD driver + GPL) dan menilai tingkat peringatan.
+pub(crate) fn evaluate_vulkan_gpu_lines(
+    gpus: &[VulkanGpuInfo],
+    family: DistroFamily,
+) -> (CheckSeverity, Option<&'static str>, Vec<String>) {
+    let mut lines = Vec::with_capacity(gpus.len());
+    let mut warn_v13 = false;
+    let mut warn_gpl = false;
+    for gpu in gpus {
+        let (maj, min, patch) = vulkan_api_major_minor_patch(gpu.api_version);
+        let mark = if gpu.selected { " [selected]" } else { "" };
+        let driver_tag = match gpu.driver_id {
+            Some(id) => format!("{}/{}", gpu.vendor.label(), id.label()),
+            None => gpu.vendor.label().to_string(),
+        };
+        let gpl_label = if gpu.has_gpl { "yes" } else { "no" };
+        lines.push(format!(
+            "gpu[{}] [{}] [{driver_tag}] {} (Vulkan {maj}.{min}.{patch}, gpl={gpl_label}){mark}",
+            gpu.index,
+            gpu.device_type.tag(),
+            gpu.name
+        ));
+        if gpu.selected {
+            if gpu.device_type == GpuDeviceType::Cpu || (maj, min) < (1, 3) {
+                warn_v13 = true;
+            } else if !gpu.has_gpl {
+                warn_gpl = true;
+            }
+        }
+    }
+    if warn_v13 {
+        (
+            CheckSeverity::Warn,
+            Some(distro_hint(family, DoctorHintTopic::VulkanVersion13)),
+            lines,
+        )
+    } else if warn_gpl {
+        (
+            CheckSeverity::Warn,
+            Some(distro_hint(family, DoctorHintTopic::VulkanGpl)),
+            lines,
+        )
+    } else {
+        (CheckSeverity::Ok, None, lines)
+    }
+}
+
 fn check_vulkan(family: DistroFamily) -> (DoctorCheck, Vec<String>) {
     let env_gpu = std::env::var("GPU").ok().filter(|s| !s.trim().is_empty());
     let selector = env_gpu
@@ -265,27 +349,7 @@ fn check_vulkan(family: DistroFamily) -> (DoctorCheck, Vec<String>) {
     }
 
     let (imaj, imin, ipatch) = vulkan_api_major_minor_patch(report.instance_api_version);
-    let mut lines = Vec::with_capacity(report.gpus.len());
-    let mut warn_v13 = false;
-    for gpu in &report.gpus {
-        let (maj, min, patch) = vulkan_api_major_minor_patch(gpu.api_version);
-        let mark = if gpu.selected { " [selected]" } else { "" };
-        lines.push(format!(
-            "gpu[{}] [{}] {} (Vulkan {maj}.{min}.{patch}){mark}",
-            gpu.index,
-            gpu.device_type.tag(),
-            gpu.name
-        ));
-        if gpu.selected && (gpu.device_type == GpuDeviceType::Cpu || (maj, min) < (1, 3)) {
-            warn_v13 = true;
-        }
-    }
-    let severity = if warn_v13 {
-        CheckSeverity::Warn
-    } else {
-        CheckSeverity::Ok
-    };
-    let hint = warn_v13.then(|| distro_hint(family, DoctorHintTopic::VulkanVersion13));
+    let (severity, hint, lines) = evaluate_vulkan_gpu_lines(&report.gpus, family);
     (
         DoctorCheck {
             name: "vulkan",
@@ -369,8 +433,17 @@ fn count_fonts_bounded(dir: &Path, depth: u32, max_count: usize, count: &mut usi
 
 fn check_fonts(family: DistroFamily) -> DoctorCheck {
     let mut count = 0usize;
-    for root in ["/usr/share/fonts", "/usr/local/share/fonts"] {
+    for root in [
+        "/usr/share/fonts",
+        "/usr/local/share/fonts",
+        "/run/current-system/sw/share/X11/fonts",
+    ] {
         count_fonts_bounded(Path::new(root), 4, 500, &mut count);
+    }
+    if let Ok(home) = std::env::var("HOME")
+        && !home.trim().is_empty()
+    {
+        count_fonts_bounded(&Path::new(&home).join(".local/share/fonts"), 4, 500, &mut count);
     }
     if count > 0 {
         let suffix = if count >= 500 { "+" } else { "" };
@@ -426,9 +499,9 @@ fn check_graphics_dlls(family: DistroFamily) -> DoctorCheck {
         exe_dir.as_deref(),
         cwd.as_deref(),
     );
-    let dxvk_ok = source_has_dlls(&dxvk_src, &["d3d11.dll", "dxgi.dll"]);
-    let vkd3d_ok = source_has_dlls(&vkd3d_src, &["d3d12.dll", "d3d12core.dll"]);
-    let wine_rt_ok = source_has_dlls(&wine_rt_src, &["vcruntime140.dll", "msvcp140.dll"]);
+    let dxvk_ok = source_has_dlls(&dxvk_src, DXVK_ALL_DLLS);
+    let vkd3d_ok = source_has_dlls(&vkd3d_src, VKD3D_REQUIRED_DLLS);
+    let wine_rt_ok = source_has_dlls(&wine_rt_src, WINE_RUNTIME_ALL_DLLS);
     if dxvk_ok && vkd3d_ok && wine_rt_ok {
         DoctorCheck {
             name: "graphics-dlls",
@@ -480,7 +553,7 @@ fn check_gamepad(family: DistroFamily) -> DoctorCheck {
     }
 }
 
-/// run_doctor - Menjalankan seluruh 10 pemeriksaan lingkungan non-destruktif dan mencetak laporan.
+/// run_doctor - Menjalankan seluruh 11 pemeriksaan lingkungan non-destruktif dan mencetak laporan.
 ///
 /// # Returns
 /// `0` bila tidak ada kegagalan kritis (`[FAIL]`), atau `1` bila terdapat minimal satu `[FAIL]`.
@@ -489,6 +562,7 @@ pub(crate) fn run_doctor() -> i32 {
     let kernel = detect_kernel_release();
     let (vulkan_check, gpu_lines) = check_vulkan(distro.family);
     let checks = vec![
+        check_cpu_isa(distro.family),
         check_ntsync(distro.family),
         check_syscall_ud(distro.family),
         check_wayland(distro.family),
@@ -594,5 +668,91 @@ mod tests {
         assert!(report.contains("hint: export WAYLAND_DISPLAY"));
         assert!(report.contains("gpu[0] [dGPU] Test GPU"));
         assert!(report.contains("Summary: 1 ok, 1 warn, 1 fail"));
+    }
+
+    #[test]
+    fn doctor_reports_cpu_v3_hwcap_fsgsbase_icd_driver_gpl_and_wine_runtime_bundle() {
+        use windows_runtime::core::gpu_select::{GpuDeviceType, GpuDriverId, GpuVendor};
+        use windows_runtime::core::hw_topology::evaluate_x86_64_v3_flags;
+
+        use super::{
+            GraphicsSource, VulkanGpuInfo, evaluate_vulkan_gpu_lines, format_cpu_isa_check,
+            source_has_dlls,
+        };
+
+        let ok_isa = evaluate_x86_64_v3_flags(
+            "cx16 lahf_lm pni popcnt sse4_1 sse4_2 ssse3 avx avx2 bmi1 bmi2 f16c fma movbe xsave abm",
+        );
+        let chk_ok = format_cpu_isa_check(&ok_isa, false, DistroFamily::Arch);
+        assert_eq!(chk_ok.name, "cpu-isa");
+        assert_eq!(chk_ok.severity, CheckSeverity::Ok);
+        assert!(chk_ok.detail.contains("x86-64-v3 ok"));
+        assert!(chk_ok.detail.contains("fsgsbase=no"));
+
+        let bad_isa = evaluate_x86_64_v3_flags("sse2 pni");
+        let chk_fail = format_cpu_isa_check(&bad_isa, false, DistroFamily::Arch);
+        assert_eq!(chk_fail.severity, CheckSeverity::Fail);
+        assert!(chk_fail.hint.is_some());
+
+        // GPU RADV 1.3 dengan GPL -> Ok; GPU ANV 1.3 tanpa GPL -> Warn (hint GPL); llvmpipe -> Warn (hint Vulkan 1.3).
+        let radv = VulkanGpuInfo {
+            index: 0,
+            vendor: GpuVendor::Amd,
+            driver_id: Some(GpuDriverId::MesaRadv),
+            driver_name: "radv".to_string(),
+            device_type: GpuDeviceType::Discrete,
+            api_version: (1 << 22) | (3 << 12) | 290,
+            name: "AMD Radeon RX 7800 XT".to_string(),
+            has_gpl: true,
+            selected: true,
+        };
+        let (sev_radv, hint_radv, lines_radv) =
+            evaluate_vulkan_gpu_lines(&[radv], DistroFamily::Arch);
+        assert_eq!(sev_radv, CheckSeverity::Ok);
+        assert!(hint_radv.is_none());
+        assert!(lines_radv[0].contains("amd/radv") && lines_radv[0].contains("gpl=yes"));
+
+        let anv_no_gpl = VulkanGpuInfo {
+            index: 0,
+            vendor: GpuVendor::Intel,
+            driver_id: Some(GpuDriverId::IntelOpenSourceMesa),
+            driver_name: "anv".to_string(),
+            device_type: GpuDeviceType::Integrated,
+            api_version: (1 << 22) | (3 << 12) | 275,
+            name: "Intel Arc Graphics".to_string(),
+            has_gpl: false,
+            selected: true,
+        };
+        let (sev_anv, hint_anv, lines_anv) =
+            evaluate_vulkan_gpu_lines(&[anv_no_gpl], DistroFamily::Fedora);
+        assert_eq!(sev_anv, CheckSeverity::Warn);
+        assert!(hint_anv.is_some_and(|h| h.contains("VK_EXT_graphics_pipeline_library")));
+        assert!(lines_anv[0].contains("intel/anv") && lines_anv[0].contains("gpl=no"));
+
+        let sw = VulkanGpuInfo {
+            index: 0,
+            vendor: GpuVendor::Other(0x10005),
+            driver_id: Some(GpuDriverId::MesaLlvmpipe),
+            driver_name: "llvmpipe".to_string(),
+            device_type: GpuDeviceType::Cpu,
+            api_version: (1 << 22) | (3 << 12),
+            name: "llvmpipe".to_string(),
+            has_gpl: true,
+            selected: true,
+        };
+        let (sev_sw, _, _) = evaluate_vulkan_gpu_lines(&[sw], DistroFamily::Debian);
+        assert_eq!(sev_sw, CheckSeverity::Warn);
+
+        // Bundle wine-runtime yang hanya berisi 2 DLL lama wajib gagal cek penuh 10 DLL.
+        let tmp = std::env::temp_dir().join(format!("doctor_wine_rt_check_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let _ = std::fs::create_dir_all(&tmp);
+        let _ = std::fs::write(tmp.join("vcruntime140.dll"), b"mz");
+        let _ = std::fs::write(tmp.join("msvcp140.dll"), b"mz");
+        assert!(!source_has_dlls(
+            &GraphicsSource::Explicit(tmp.clone()),
+            crate::graphics_sync::WINE_RUNTIME_ALL_DLLS
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

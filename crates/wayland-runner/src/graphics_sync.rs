@@ -5,10 +5,10 @@ use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 const DXVK_REQUIRED_DLLS: &[&str] = &["d3d11.dll", "dxgi.dll"];
-const DXVK_ALL_DLLS: &[&str] = &["d3d11.dll", "dxgi.dll", "d3d10core.dll", "d3d9.dll"];
-const VKD3D_REQUIRED_DLLS: &[&str] = &["d3d12.dll", "d3d12core.dll"];
+pub(crate) const DXVK_ALL_DLLS: &[&str] = &["d3d11.dll", "dxgi.dll", "d3d10core.dll", "d3d9.dll"];
+pub(crate) const VKD3D_REQUIRED_DLLS: &[&str] = &["d3d12.dll", "d3d12core.dll"];
 const WINE_RUNTIME_REQUIRED_DLLS: &[&str] = &["vcruntime140.dll", "msvcp140.dll"];
-const WINE_RUNTIME_ALL_DLLS: &[&str] = &[
+pub(crate) const WINE_RUNTIME_ALL_DLLS: &[&str] = &[
     "vcruntime140.dll",
     "vcruntime140_1.dll",
     "msvcp140.dll",
@@ -507,5 +507,20 @@ mod tests {
         );
         assert_eq!(rep, Ok(SyncReport::default()));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn graphics_sync_dll_lists_match_bundled_sidecar_catalog() {
+        let mut combined: Vec<&str> = Vec::new();
+        combined.extend_from_slice(DXVK_ALL_DLLS);
+        combined.extend_from_slice(VKD3D_REQUIRED_DLLS);
+        combined.extend_from_slice(WINE_RUNTIME_ALL_DLLS);
+        assert_eq!(
+            combined.len(),
+            windows_runtime::symbols::BUNDLED_SIDECAR_DLLS.len()
+        );
+        for dll in windows_runtime::symbols::BUNDLED_SIDECAR_DLLS {
+            assert!(combined.contains(dll), "missing bundled sidecar DLL: {dll}");
+        }
     }
 }

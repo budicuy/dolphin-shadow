@@ -435,6 +435,13 @@ pub(super) fn ft_state() -> &'static Mutex<Option<FtRuntime>> {
                     "/usr/share/fonts/liberation-sans/LiberationSans-Bold.ttf",
                     "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc",
                     "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Bold.ttc",
+                    // NixOS
+                    "/run/current-system/sw/share/X11/fonts/NotoSans-Regular.ttf",
+                    "/run/current-system/sw/share/X11/fonts/NotoSans-Bold.ttf",
+                    "/run/current-system/sw/share/X11/fonts/DejaVuSans.ttf",
+                    "/run/current-system/sw/share/X11/fonts/DejaVuSans-Bold.ttf",
+                    "/run/current-system/sw/share/X11/fonts/LiberationSans-Regular.ttf",
+                    "/run/current-system/sw/share/X11/fonts/LiberationSans-Bold.ttf",
                 ] {
                     rt.try_load_font_path(fallback, false);
                 }

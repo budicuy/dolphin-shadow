@@ -50,6 +50,8 @@ impl DistroFamily {
 /// DoctorHintTopic - Topik pemeriksaan yang dapat memiliki saran perbaikan per distro.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DoctorHintTopic {
+    /// CPU host tidak memenuhi baseline modern `x86-64-v3`.
+    CpuIsaV3,
     /// Perangkat `/dev/ntsync` tidak tersedia atau tidak bisa diakses.
     NtSync,
     /// Kernel tidak mendukung `PR_SET_SYSCALL_USER_DISPATCH`.
@@ -60,6 +62,8 @@ pub enum DoctorHintTopic {
     VulkanLoader,
     /// GPU terpilih belum mendukung Vulkan 1.3 atau menggunakan rasterizer CPU.
     VulkanVersion13,
+    /// Driver Vulkan belum mengekspos `VK_EXT_graphics_pipeline_library`.
+    VulkanGpl,
     /// Tidak ada backend audio aktif (jatuh ke `SilentTimer`).
     Audio,
     /// Pustaka `libssl.so.3` atau bundle CA sistem tidak lengkap.
@@ -210,6 +214,9 @@ pub fn parse_os_release(content: &str, is_ostree_booted: bool) -> DistroInfo {
 #[must_use]
 pub fn distro_hint(family: DistroFamily, topic: DoctorHintTopic) -> &'static str {
     match topic {
+        DoctorHintTopic::CpuIsaV3 => {
+            "Requires a modern x86-64-v3 CPU (Intel Haswell/Gen-4+ or AMD Zen/Excavator+ with AVX2, FMA, BMI1/2, F16C, MOVBE, ABM/LZCNT)."
+        }
         DoctorHintTopic::NtSync => match family {
             DistroFamily::Arch => {
                 "Requires kernel >= 6.14 with CONFIG_NTSYNC: run 'sudo modprobe ntsync' or install linux-cachyos/linux-zen."
@@ -270,6 +277,9 @@ pub fn distro_hint(family: DistroFamily, topic: DoctorHintTopic) -> &'static str
         },
         DoctorHintTopic::VulkanVersion13 => {
             "DXVK v3.2.1 and vkd3d-proton v3.2 require Vulkan 1.3 hardware drivers. Update Mesa/NVIDIA drivers or pick a discrete GPU via GPU=dgpu."
+        }
+        DoctorHintTopic::VulkanGpl => {
+            "Driver lacks VK_EXT_graphics_pipeline_library; shader compilation may stutter. Update to NVIDIA 550+ or Mesa RADV/ANV 24+."
         }
         DoctorHintTopic::Audio => match family {
             DistroFamily::Arch => {
@@ -398,11 +408,13 @@ mod tests {
             DistroFamily::Unknown,
         ];
         let topics = [
+            DoctorHintTopic::CpuIsaV3,
             DoctorHintTopic::NtSync,
             DoctorHintTopic::SyscallUserDispatch,
             DoctorHintTopic::Wayland,
             DoctorHintTopic::VulkanLoader,
             DoctorHintTopic::VulkanVersion13,
+            DoctorHintTopic::VulkanGpl,
             DoctorHintTopic::Audio,
             DoctorHintTopic::OpenSsl,
             DoctorHintTopic::Fonts,
