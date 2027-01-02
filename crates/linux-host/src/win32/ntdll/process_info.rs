@@ -9,6 +9,7 @@ use windows_runtime::core::unicode::utf8_to_utf16le;
 use crate::platform::syscall::sys_getpid;
 use crate::runtime::process_manager::UnicodeStringLayout;
 use crate::runtime::thread::{active_peb_addr, active_peb_image_path_utf16};
+use crate::win32::guest_mem;
 use crate::win32::ntdll::{STATUS_SUCCESS, trace_named_call};
 
 const STATUS_ACCESS_DENIED: u32 = 0xC000_0022;
@@ -18,10 +19,8 @@ const STATUS_INVALID_PARAMETER: u32 = 0xC000_000D;
 const STATUS_PORT_NOT_SET: u32 = 0xC000_0353;
 
 unsafe fn write_ret_len(ret_len: *mut u32, val: u32) {
-    if !ret_len.is_null() {
-        // SAFETY: Pemanggil menjamin `ret_len` writable 4 byte bila non-null.
-        unsafe { ret_len.write_unaligned(val) };
-    }
+    // SAFETY: Pemanggil menjamin `ret_len` writable 4 byte bila non-null.
+    unsafe { guest_mem::write_out_u32(ret_len, val) };
 }
 
 fn is_self_process_handle(handle: u64) -> bool {
@@ -132,19 +131,18 @@ fn write_unicode_image_name(
     // SAFETY: `info_buf` writable sepanjang `info_len >= total`.
     unsafe {
         let dst_str = info_buf.add(hdr_bytes).cast::<u16>();
-        for (i, &w) in words.iter().enumerate() {
-            dst_str.add(i).write_unaligned(w);
-        }
-        dst_str.add(words.len()).write_unaligned(0);
+        let written = guest_mem::copy_to_guest(dst_str, words.len(), &words);
+        guest_mem::write_opt(dst_str.add(written), 0u16);
         let len_u16 = u16::try_from(str_bytes).unwrap_or(u16::MAX);
-        info_buf
-            .cast::<UnicodeStringLayout>()
-            .write_unaligned(UnicodeStringLayout {
+        guest_mem::write_opt(
+            info_buf.cast::<UnicodeStringLayout>(),
+            UnicodeStringLayout {
                 length: len_u16,
                 maximum_length: len_u16.saturating_add(2),
                 padding0: 0,
                 buffer: u64::try_from(dst_str.addr()).unwrap_or(0),
-            });
+            },
+        );
     }
     STATUS_SUCCESS
 }
@@ -182,13 +180,13 @@ pub(crate) extern "win64" fn ntdll_nt_query_information_process_impl(
                 };
                 // SAFETY: `info_buf` writable minimal 48 byte.
                 unsafe {
-                    core::ptr::write_bytes(info_buf, 0, 48);
-                    info_buf.add(0x00).cast::<u32>().write_unaligned(259); // ExitStatus = STILL_ACTIVE
-                    info_buf.add(0x08).cast::<u64>().write_unaligned(peb); // PebBaseAddress
-                    info_buf.add(0x10).cast::<u64>().write_unaligned(0xFF); // AffinityMask
-                    info_buf.add(0x18).cast::<i32>().write_unaligned(8); // BasePriority
-                    info_buf.add(0x20).cast::<u64>().write_unaligned(u64::from(target_pid)); // UniqueProcessId
-                    info_buf.add(0x28).cast::<u64>().write_unaligned(u64::from(target_ppid)); // InheritedFromUniqueProcessId
+                    guest_mem::zero_opt(info_buf.cast::<[u8; 48]>());
+                    guest_mem::write_opt(info_buf.add(0x00).cast::<u32>(), 259u32); // ExitStatus = STILL_ACTIVE
+                    guest_mem::write_opt(info_buf.add(0x08).cast::<u64>(), peb); // PebBaseAddress
+                    guest_mem::write_opt(info_buf.add(0x10).cast::<u64>(), 0xFFu64); // AffinityMask
+                    guest_mem::write_opt(info_buf.add(0x18).cast::<i32>(), 8i32); // BasePriority
+                    guest_mem::write_opt(info_buf.add(0x20).cast::<u64>(), u64::from(target_pid)); // UniqueProcessId
+                    guest_mem::write_opt(info_buf.add(0x28).cast::<u64>(), u64::from(target_ppid)); // InheritedFromUniqueProcessId
                 }
                 STATUS_SUCCESS
             }
@@ -214,7 +212,7 @@ pub(crate) extern "win64" fn ntdll_nt_query_information_process_impl(
                 STATUS_INFO_LENGTH_MISMATCH
             } else {
                 // SAFETY: `info_buf` non-null dan `info_len >= 8`.
-                unsafe { info_buf.cast::<u64>().write_unaligned(0) };
+                unsafe { guest_mem::write_opt(info_buf.cast::<u64>(), 0u64) };
                 STATUS_SUCCESS
             }
         }
@@ -226,7 +224,7 @@ pub(crate) extern "win64" fn ntdll_nt_query_information_process_impl(
                 STATUS_INFO_LENGTH_MISMATCH
             } else {
                 // SAFETY: `info_buf` non-null dan `info_len >= 4`.
-                unsafe { info_buf.cast::<u32>().write_unaligned(0) };
+                unsafe { guest_mem::write_opt(info_buf.cast::<u32>(), 0u32) };
                 STATUS_SUCCESS
             }
         }
@@ -238,7 +236,7 @@ pub(crate) extern "win64" fn ntdll_nt_query_information_process_impl(
                 STATUS_INFO_LENGTH_MISMATCH
             } else {
                 // SAFETY: `info_buf` non-null dan `info_len >= 4`.
-                unsafe { info_buf.cast::<u32>().write_unaligned(1) };
+                unsafe { guest_mem::write_opt(info_buf.cast::<u32>(), 1u32) };
                 STATUS_SUCCESS
             }
         }
@@ -259,7 +257,7 @@ pub(crate) extern "win64" fn ntdll_nt_query_information_process_impl(
                 // SAFETY: `info_buf` non-null dan `info_len == 8`; `ret_len` ditulis SETELAH `info_buf`
                 // sesuai `wine-cachyos/dlls/ntdll/unix/process.c:1431,1675` (penting saat `ret_len == info_buf`).
                 unsafe {
-                    info_buf.cast::<u64>().write_unaligned(0);
+                    guest_mem::write_opt(info_buf.cast::<u64>(), 0u64);
                     write_ret_len(ret_len, 8);
                 }
                 STATUS_PORT_NOT_SET
@@ -273,7 +271,7 @@ pub(crate) extern "win64" fn ntdll_nt_query_information_process_impl(
                 STATUS_INFO_LENGTH_MISMATCH
             } else {
                 // SAFETY: `info_buf` non-null dan `info_len >= 4`.
-                unsafe { info_buf.cast::<u32>().write_unaligned(1) };
+                unsafe { guest_mem::write_opt(info_buf.cast::<u32>(), 1u32) };
                 STATUS_SUCCESS
             }
         }
@@ -285,7 +283,7 @@ pub(crate) extern "win64" fn ntdll_nt_query_information_process_impl(
                 STATUS_INFO_LENGTH_MISMATCH
             } else {
                 // SAFETY: `info_buf` non-null dan `info_len >= 4`.
-                unsafe { info_buf.cast::<u32>().write_unaligned(0x0D) };
+                unsafe { guest_mem::write_opt(info_buf.cast::<u32>(), 0x0Du32) };
                 STATUS_SUCCESS
             }
         }
@@ -297,7 +295,7 @@ pub(crate) extern "win64" fn ntdll_nt_query_information_process_impl(
                 STATUS_INFO_LENGTH_MISMATCH
             } else {
                 // SAFETY: `info_buf` non-null dan `info_len >= 4`.
-                unsafe { info_buf.cast::<u32>().write_unaligned(0x5A3C_91E7) };
+                unsafe { guest_mem::write_opt(info_buf.cast::<u32>(), 0x5A3C_91E7u32) };
                 STATUS_SUCCESS
             }
         }
@@ -337,20 +335,18 @@ pub(crate) extern "win64" fn ntdll_nt_read_virtual_memory(
         return STATUS_INVALID_PARAMETER;
     }
     if len == 0 {
-        if !number_of_bytes_read.is_null() {
-            // SAFETY: `number_of_bytes_read` non-null writable 8 byte.
-            unsafe { number_of_bytes_read.write_unaligned(0) };
-        }
+        // SAFETY: `number_of_bytes_read` dicek null oleh `guest_mem::write_out_u64`.
+        unsafe { guest_mem::write_out_u64(number_of_bytes_read, 0) };
         return STATUS_SUCCESS;
     }
     // SAFETY: Pemanggil menjamin `buffer` writable sepanjang `len` byte.
-    let dst_slice = unsafe { core::slice::from_raw_parts_mut(buffer, len) };
+    let Some(dst_slice) = (unsafe { guest_mem::guest_bytes_mut(buffer, len) }) else {
+        return STATUS_INVALID_PARAMETER;
+    };
     match crate::platform::syscall::sys_process_vm_readv_self(src_addr, dst_slice) {
         Ok(got) => {
-            if !number_of_bytes_read.is_null() {
-                // SAFETY: `number_of_bytes_read` non-null writable 8 byte.
-                unsafe { number_of_bytes_read.write_unaligned(u64::try_from(got).unwrap_or(0)) };
-            }
+            // SAFETY: `number_of_bytes_read` dicek null oleh `guest_mem::write_out_u64`.
+            unsafe { guest_mem::write_out_u64(number_of_bytes_read, u64::try_from(got).unwrap_or(0)) };
             if got == len {
                 STATUS_SUCCESS
             } else {
@@ -358,10 +354,8 @@ pub(crate) extern "win64" fn ntdll_nt_read_virtual_memory(
             }
         }
         Err(_) => {
-            if !number_of_bytes_read.is_null() {
-                // SAFETY: `number_of_bytes_read` non-null writable 8 byte.
-                unsafe { number_of_bytes_read.write_unaligned(0) };
-            }
+            // SAFETY: `number_of_bytes_read` dicek null oleh `guest_mem::write_out_u64`.
+            unsafe { guest_mem::write_out_u64(number_of_bytes_read, 0) };
             STATUS_PARTIAL_COPY
         }
     }
@@ -391,20 +385,18 @@ pub(crate) extern "win64" fn ntdll_nt_write_virtual_memory(
         return STATUS_INVALID_PARAMETER;
     }
     if len == 0 {
-        if !number_of_bytes_written.is_null() {
-            // SAFETY: `number_of_bytes_written` non-null writable 8 byte.
-            unsafe { number_of_bytes_written.write_unaligned(0) };
-        }
+        // SAFETY: `number_of_bytes_written` dicek null oleh `guest_mem::write_out_u64`.
+        unsafe { guest_mem::write_out_u64(number_of_bytes_written, 0) };
         return STATUS_SUCCESS;
     }
     // SAFETY: Pemanggil menjamin `buffer` readable sepanjang `len` byte.
-    let src_slice = unsafe { core::slice::from_raw_parts(buffer, len) };
+    let Some(src_slice) = (unsafe { guest_mem::guest_bytes(buffer, len) }) else {
+        return STATUS_INVALID_PARAMETER;
+    };
     match crate::platform::syscall::sys_process_vm_writev_self(dst_addr, src_slice) {
         Ok(put) => {
-            if !number_of_bytes_written.is_null() {
-                // SAFETY: `number_of_bytes_written` non-null writable 8 byte.
-                unsafe { number_of_bytes_written.write_unaligned(u64::try_from(put).unwrap_or(0)) };
-            }
+            // SAFETY: `number_of_bytes_written` dicek null oleh `guest_mem::write_out_u64`.
+            unsafe { guest_mem::write_out_u64(number_of_bytes_written, u64::try_from(put).unwrap_or(0)) };
             if put == len {
                 STATUS_SUCCESS
             } else {
@@ -412,10 +404,8 @@ pub(crate) extern "win64" fn ntdll_nt_write_virtual_memory(
             }
         }
         Err(_) => {
-            if !number_of_bytes_written.is_null() {
-                // SAFETY: `number_of_bytes_written` non-null writable 8 byte.
-                unsafe { number_of_bytes_written.write_unaligned(0) };
-            }
+            // SAFETY: `number_of_bytes_written` dicek null oleh `guest_mem::write_out_u64`.
+            unsafe { guest_mem::write_out_u64(number_of_bytes_written, 0) };
             STATUS_PARTIAL_COPY
         }
     }
@@ -439,37 +429,26 @@ pub(crate) extern "win64" fn ntdll_nt_raise_hard_error_impl(
                 continue;
             }
             // SAFETY: `params` valid sebanyak `num_params` pointer `UNICODE_STRING`.
-            let ustr_addr = unsafe { params.add(i).read_unaligned() };
+            let Some(ustr_addr) = (unsafe { guest_mem::read_opt(params.add(i)) }) else {
+                continue;
+            };
             if ustr_addr == 0 {
                 continue;
             }
-            let uptr = core::ptr::with_exposed_provenance::<UnicodeStringLayout>(
+            let uptr = core::ptr::with_exposed_provenance::<u8>(
                 usize::try_from(ustr_addr).unwrap_or(0),
             );
             // SAFETY: Parameter bertanda bit `unicode_mask` menunjuk `UNICODE_STRING`.
-            let ustr = unsafe { uptr.read_unaligned() };
-            if ustr.buffer != 0 && ustr.length >= 2 {
-                let words = usize::from(ustr.length) / 2;
-                let wptr = core::ptr::with_exposed_provenance::<u16>(
-                    usize::try_from(ustr.buffer).unwrap_or(0),
-                );
-                // SAFETY: `ustr.buffer` valid sepanjang `ustr.length` byte.
-                let slice = unsafe { core::slice::from_raw_parts(wptr, words) };
-                for &w in slice {
-                    if let Ok(b) = u8::try_from(w) {
-                        msg.push(b);
-                    }
-                }
+            if let Some(decoded) = unsafe { guest_mem::read_unicode_string_utf8(uptr) } {
+                msg.extend_from_slice(&decoded);
                 msg.push(b' ');
             }
         }
         msg.push(b'\n');
         crate::debug::emit_bytes(&msg);
     }
-    if !response_out.is_null() {
-        // SAFETY: `response_out` non-null writable 4 byte.
-        unsafe { response_out.write_unaligned(0) };
-    }
+    // SAFETY: `response_out` dicek null oleh `guest_mem::write_out_u32`.
+    unsafe { guest_mem::write_out_u32(response_out, 0) };
     trace_named_call("ntdll.dll", "NtRaiseHardError", 0);
     STATUS_SUCCESS
 }

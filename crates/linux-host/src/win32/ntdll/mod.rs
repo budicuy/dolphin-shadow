@@ -17,6 +17,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use portable_executable::{SymbolLookup, VirtualAddress};
 
 use crate::runtime::sync_primitives::FutexLock;
+use crate::win32::guest_mem;
 pub(crate) use crate::win32::kernel32::trace_named_call;
 
 /// Handle sintetis modul builtin `advapi32.dll`.
@@ -93,7 +94,7 @@ pub(crate) extern "win64" fn ntdll_rtl_init_unicode_string(
     if !src.is_null() {
         while len_units < 32766 {
             // SAFETY: Pemanggil menjamin `src` adalah string UTF-16LE null-terminated.
-            let unit = unsafe { src.add(len_units).read_unaligned() };
+            let unit = unsafe { guest_mem::read_opt(src.add(len_units)) }.unwrap_or(0);
             if unit == 0 {
                 break;
             }
@@ -108,12 +109,15 @@ pub(crate) extern "win64" fn ntdll_rtl_init_unicode_string(
     };
     // SAFETY: `dest` non-null dan writable 16 byte.
     unsafe {
-        dest.write(crate::runtime::process_manager::UnicodeStringLayout {
-            length: byte_len,
-            maximum_length: max_len,
-            padding0: 0,
-            buffer: u64::try_from(src.addr()).unwrap_or(0),
-        });
+        guest_mem::write_opt(
+            dest,
+            crate::runtime::process_manager::UnicodeStringLayout {
+                length: byte_len,
+                maximum_length: max_len,
+                padding0: 0,
+                buffer: u64::try_from(src.addr()).unwrap_or(0),
+            },
+        );
     }
     trace_named_call("ntdll.dll", "RtlInitUnicodeString", u64::from(byte_len));
 }
@@ -127,10 +131,8 @@ pub(crate) extern "win64" fn ntdll_rtl_pc_to_file_header(pc: u64, base_out: *mut
             .unwrap_or(0)
     })
     .unwrap_or(0);
-    if !base_out.is_null() {
-        // SAFETY: `base_out` non-null dan writable 8 byte.
-        unsafe { base_out.write(base) };
-    }
+    // SAFETY: `base_out` dicek null oleh `guest_mem::write_out_u64`.
+    unsafe { guest_mem::write_out_u64(base_out, base) };
     trace_named_call("ntdll.dll", "RtlPcToFileHeader", base);
     base
 }
@@ -149,36 +151,25 @@ pub(crate) extern "win64" fn ntdll_nt_query_information_thread(
     }
     if info_class == 17 {
         if info_buf.is_null() || info_len != 1 {
-            if !ret_len.is_null() {
-                // SAFETY: `ret_len` non-null user-mode pointer writable 4 byte.
-                unsafe { ret_len.write_unaligned(1) };
-            }
+            // SAFETY: `ret_len` dicek null oleh `guest_mem::write_out_u32`.
+            unsafe { guest_mem::write_out_u32(ret_len, 1) };
             let status = 0xC000_0004u32; // STATUS_INFO_LENGTH_MISMATCH
             trace_named_call("ntdll.dll", "NtQueryInformationThread", u64::from(status));
             return status;
         }
-        if !ret_len.is_null() {
-            // SAFETY: `ret_len` non-null user-mode pointer writable 4 byte.
-            unsafe { ret_len.write_unaligned(1) };
-        }
-        if false {
-            let status = 0xC000_0004u32; // STATUS_INFO_LENGTH_MISMATCH
-            trace_named_call("ntdll.dll", "NtQueryInformationThread", u64::from(status));
-            return status;
-        }
+        // SAFETY: `ret_len` dicek null oleh `guest_mem::write_out_u32`.
+        unsafe { guest_mem::write_out_u32(ret_len, 1) };
         let Some(hidden) = with_thread_cb(thread_handle, |cb| u8::from(cb.is_dbg_hidden())) else {
             return STATUS_INVALID_HANDLE;
         };
         // SAFETY: `info_buf` non-null dan `info_len == 1`.
-        unsafe { info_buf.write(hidden) };
+        unsafe { guest_mem::write_opt(info_buf, hidden) };
         trace_named_call("ntdll.dll", "NtQueryInformationThread", 0);
         return 0;
     }
     if info_class == 0 {
-        if !ret_len.is_null() {
-            // SAFETY: `ret_len` non-null writable 4 byte.
-            unsafe { ret_len.write_unaligned(48) };
-        }
+        // SAFETY: `ret_len` dicek null oleh `guest_mem::write_out_u32`.
+        unsafe { guest_mem::write_out_u32(ret_len, 48) };
         if info_buf.is_null() || info_len < 48 {
             return 0xC000_0004u32;
         }
@@ -200,23 +191,21 @@ pub(crate) extern "win64" fn ntdll_nt_query_information_thread(
         };
         // SAFETY: `info_buf` writable 48 byte.
         unsafe {
-            core::ptr::write_bytes(info_buf, 0, 48);
-            info_buf.add(0x00).cast::<u32>().write_unaligned(exit_st);
-            info_buf.add(0x08).cast::<u64>().write_unaligned(teb);
-            info_buf
-                .add(0x10)
-                .cast::<u64>()
-                .write_unaligned(u64::from(crate::platform::syscall::sys_getpid()));
-            info_buf.add(0x18).cast::<u64>().write_unaligned(u64::from(tid));
+            guest_mem::zero_opt(info_buf.cast::<[u8; 48]>());
+            guest_mem::write_opt(info_buf.add(0x00).cast::<u32>(), exit_st);
+            guest_mem::write_opt(info_buf.add(0x08).cast::<u64>(), teb);
+            guest_mem::write_opt(
+                info_buf.add(0x10).cast::<u64>(),
+                u64::from(crate::platform::syscall::sys_getpid()),
+            );
+            guest_mem::write_opt(info_buf.add(0x18).cast::<u64>(), u64::from(tid));
         }
         trace_named_call("ntdll.dll", "NtQueryInformationThread", 0);
         return 0;
     }
     if info_class == 9 {
-        if !ret_len.is_null() {
-            // SAFETY: `ret_len` non-null writable 4 byte.
-            unsafe { ret_len.write_unaligned(8) };
-        }
+        // SAFETY: `ret_len` dicek null oleh `guest_mem::write_out_u32`.
+        unsafe { guest_mem::write_out_u32(ret_len, 8) };
         if info_buf.is_null() || info_len < 8 {
             return 0xC000_0004u32;
         }
@@ -224,7 +213,7 @@ pub(crate) extern "win64" fn ntdll_nt_query_information_thread(
             return STATUS_INVALID_HANDLE;
         };
         // SAFETY: `info_buf` non-null dan `info_len >= 8`.
-        unsafe { info_buf.cast::<u64>().write_unaligned(start) };
+        unsafe { guest_mem::write_opt(info_buf.cast::<u64>(), start) };
         trace_named_call("ntdll.dll", "NtQueryInformationThread", 0);
         return 0;
     }
@@ -235,10 +224,8 @@ pub(crate) extern "win64" fn ntdll_nt_query_information_thread(
         _ => None,
     };
     if let Some(req) = needed {
-        if !ret_len.is_null() {
-            // SAFETY: `ret_len` non-null writable 4 byte.
-            unsafe { ret_len.write_unaligned(req) };
-        }
+        // SAFETY: `ret_len` dicek null oleh `guest_mem::write_out_u32`.
+        unsafe { guest_mem::write_out_u32(ret_len, req) };
         if info_buf.is_null() || info_len < req {
             let status = 0xC000_0004u32;
             trace_named_call("ntdll.dll", "NtQueryInformationThread", u64::from(status));
@@ -249,10 +236,8 @@ pub(crate) extern "win64" fn ntdll_nt_query_information_thread(
         trace_named_call("ntdll.dll", "NtQueryInformationThread", 0);
         return 0;
     }
-    if !ret_len.is_null() {
-        // SAFETY: `ret_len` non-null writable 4 byte.
-        unsafe { ret_len.write_unaligned(0) };
-    }
+    // SAFETY: `ret_len` dicek null oleh `guest_mem::write_out_u32`.
+    unsafe { guest_mem::write_out_u32(ret_len, 0) };
     let status = 0xC000_0003u32;
     crate::debug_emit!("[NTQIT] unsupported class={info_class} len={info_len}\n");
     trace_named_call("ntdll.dll", "NtQueryInformationThread", u64::from(status));
@@ -285,11 +270,11 @@ pub(crate) extern "win64" fn ntdll_rtl_get_version(ver_info: *mut u8) -> u32 {
     }
     // SAFETY: `RTL_OSVERSIONINFOW` minimal 276 byte; field versi berada di offset 4..20.
     unsafe {
-        ver_info.add(4).cast::<u32>().write_unaligned(10);
-        ver_info.add(8).cast::<u32>().write_unaligned(0);
-        ver_info.add(12).cast::<u32>().write_unaligned(19045);
-        ver_info.add(16).cast::<u32>().write_unaligned(2);
-        ver_info.add(20).cast::<u16>().write_unaligned(0);
+        guest_mem::write_opt(ver_info.add(4).cast::<u32>(), 10u32);
+        guest_mem::write_opt(ver_info.add(8).cast::<u32>(), 0u32);
+        guest_mem::write_opt(ver_info.add(12).cast::<u32>(), 19045u32);
+        guest_mem::write_opt(ver_info.add(16).cast::<u32>(), 2u32);
+        guest_mem::write_opt(ver_info.add(20).cast::<u16>(), 0u16);
     }
     trace_named_call("ntdll.dll", "RtlGetVersion", 0);
     0
@@ -300,17 +285,11 @@ pub(crate) extern "win64" fn ntdll_rtl_get_nt_version_numbers(
     minor_out: *mut u32,
     build_out: *mut u32,
 ) {
-    // SAFETY: Setiap pointer output diperiksa non-null sebelum ditulis.
+    // SAFETY: Setiap pointer output diperiksa non-null oleh `guest_mem::write_out_u32`.
     unsafe {
-        if !major_out.is_null() {
-            major_out.write_unaligned(10);
-        }
-        if !minor_out.is_null() {
-            minor_out.write_unaligned(0);
-        }
-        if !build_out.is_null() {
-            build_out.write_unaligned(0xF000_0000 | 19045);
-        }
+        guest_mem::write_out_u32(major_out, 10);
+        guest_mem::write_out_u32(minor_out, 0);
+        guest_mem::write_out_u32(build_out, 0xF000_0000 | 19045);
     }
     trace_named_call("ntdll.dll", "RtlGetNtVersionNumbers", 0);
 }
@@ -337,14 +316,13 @@ pub(crate) extern "win64" fn ntdll_nt_delay_execution(
     _alertable: u8,
     delay_interval: *const i64,
 ) -> u32 {
-    if !delay_interval.is_null() {
-        // SAFETY: `delay_interval` non-null menunjuk `LARGE_INTEGER` 8 byte.
-        let interval = unsafe { delay_interval.read_unaligned() };
-        if interval < 0 {
-            let rel_ns = interval.unsigned_abs().saturating_mul(100);
-            if rel_ns > 0 {
-                let _ = crate::platform::syscall::sys_nanosleep(rel_ns);
-            }
+    // SAFETY: `delay_interval` dicek null oleh `guest_mem::read_opt`.
+    if let Some(interval) = unsafe { guest_mem::read_opt(delay_interval) }
+        && interval < 0
+    {
+        let rel_ns = interval.unsigned_abs().saturating_mul(100);
+        if rel_ns > 0 {
+            let _ = crate::platform::syscall::sys_nanosleep(rel_ns);
         }
     }
     trace_named_call("ntdll.dll", "NtDelayExecution", 0);
@@ -362,7 +340,7 @@ pub(crate) extern "win64" fn ntdll_ldr_register_dll_notification(
     }
     let cookie = NEXT_LDR_COOKIE.fetch_add(1, Ordering::Relaxed);
     // SAFETY: `cookie_out` diverifikasi non-null dan writable 8 byte.
-    unsafe { cookie_out.write_unaligned(cookie) };
+    unsafe { guest_mem::write_out_u64(cookie_out, cookie) };
     trace_named_call("ntdll.dll", "LdrRegisterDllNotification", cookie);
     0
 }
@@ -395,10 +373,8 @@ pub(crate) extern "win64" fn ntdll_rtl_capture_stack_back_trace(
     _back_trace: *mut u64,
     back_trace_hash: *mut u32,
 ) -> u16 {
-    if !back_trace_hash.is_null() {
-        // SAFETY: Pemanggil Win64 menjamin `back_trace_hash` writable 4 byte bila non-null.
-        unsafe { back_trace_hash.write(0) };
-    }
+    // SAFETY: `back_trace_hash` dicek null oleh `guest_mem::write_out_u32`.
+    unsafe { guest_mem::write_out_u32(back_trace_hash, 0) };
     trace_named_call("ntdll.dll", "RtlCaptureStackBackTrace", 0);
     0
 }
@@ -524,17 +500,15 @@ pub(crate) extern "win64" fn ntdll_nt_query_section(
     const STATUS_INVALID_INFO_CLASS: u32 = 0xC000_0003;
     const SEC_COMMIT: u32 = 0x0800_0000;
     if info_class != 0 {
-        if !return_len.is_null() {
-            // SAFETY: Pemanggil Win64 menjamin `return_len` writable bila non-null.
-            unsafe { return_len.write(0) };
-        }
+        // SAFETY: `return_len` dicek null oleh `guest_mem::write_opt`.
+        unsafe { guest_mem::write_opt(return_len, 0usize) };
         trace_named_call("ntdll.dll", "NtQuerySection", u64::from(STATUS_INVALID_INFO_CLASS));
         return STATUS_INVALID_INFO_CLASS;
     }
     if info_out.is_null() || info_len < core::mem::size_of::<SectionBasicInformationLayout>() {
-        if !return_len.is_null() {
-            // SAFETY: Pemanggil Win64 menjamin `return_len` writable bila non-null.
-            unsafe { return_len.write(core::mem::size_of::<SectionBasicInformationLayout>()) };
+        // SAFETY: `return_len` dicek null oleh `guest_mem::write_opt`.
+        unsafe {
+            guest_mem::write_opt(return_len, core::mem::size_of::<SectionBasicInformationLayout>());
         }
         trace_named_call("ntdll.dll", "NtQuerySection", u64::from(STATUS_INFO_LENGTH_MISMATCH));
         return STATUS_INFO_LENGTH_MISMATCH;
@@ -558,13 +532,8 @@ pub(crate) extern "win64" fn ntdll_nt_query_section(
     };
     // SAFETY: `info_out` non-null dan `info_len >= 24`.
     unsafe {
-        info_out
-            .cast::<SectionBasicInformationLayout>()
-            .write_unaligned(basic);
-    }
-    if !return_len.is_null() {
-        // SAFETY: Pemanggil Win64 menjamin `return_len` writable bila non-null.
-        unsafe { return_len.write(core::mem::size_of::<SectionBasicInformationLayout>()) };
+        guest_mem::write_opt(info_out.cast::<SectionBasicInformationLayout>(), basic);
+        guest_mem::write_opt(return_len, core::mem::size_of::<SectionBasicInformationLayout>());
     }
     trace_named_call("ntdll.dll", "NtQuerySection", u64::from(STATUS_SUCCESS));
     STATUS_SUCCESS
@@ -682,10 +651,8 @@ pub(crate) extern "win64" fn ntdll_nt_query_object(
         };
         let needed = hdr.saturating_add(str_bytes).saturating_add(2);
         let needed_u32 = u32::try_from(needed).unwrap_or(u32::MAX);
-        if !return_len.is_null() {
-            // SAFETY: `return_len` writable 4 byte.
-            unsafe { return_len.write_unaligned(needed_u32) };
-        }
+        // SAFETY: `return_len` dicek null oleh `guest_mem::write_out_u32`.
+        unsafe { guest_mem::write_out_u32(return_len, needed_u32) };
         if info_out.is_null() || usize::try_from(info_len).unwrap_or(0) < needed {
             return STATUS_INFO_LENGTH_MISMATCH;
         }
@@ -693,19 +660,18 @@ pub(crate) extern "win64" fn ntdll_nt_query_object(
         unsafe {
             core::ptr::write_bytes(info_out, 0, hdr);
             let dst = info_out.add(hdr).cast::<u16>();
-            for (i, &w) in wide.iter().enumerate() {
-                dst.add(i).write_unaligned(w);
-            }
-            dst.add(wide.len()).write_unaligned(0);
+            let written = guest_mem::copy_to_guest(dst, wide.len(), &wide);
+            guest_mem::write_opt(dst.add(written), 0u16);
             let len_u16 = u16::try_from(str_bytes).unwrap_or(u16::MAX);
-            info_out
-                .cast::<crate::runtime::process_manager::UnicodeStringLayout>()
-                .write_unaligned(crate::runtime::process_manager::UnicodeStringLayout {
+            guest_mem::write_opt(
+                info_out.cast::<crate::runtime::process_manager::UnicodeStringLayout>(),
+                crate::runtime::process_manager::UnicodeStringLayout {
                     length: len_u16,
                     maximum_length: len_u16.saturating_add(2),
                     padding0: 0,
                     buffer: u64::try_from(dst.addr()).unwrap_or(0),
-                });
+                },
+            );
         }
         trace_named_call("ntdll.dll", "NtQueryObject", u64::from(STATUS_SUCCESS));
         return STATUS_SUCCESS;
@@ -717,10 +683,8 @@ pub(crate) extern "win64" fn ntdll_nt_query_object(
     }
     let needed =
         u32::try_from(core::mem::size_of::<PublicObjectBasicInformationLayout>()).unwrap_or(56);
-    if !return_len.is_null() {
-        // SAFETY: Pemanggil Win64 menjamin `return_len` writable 4 byte bila non-null.
-        unsafe { return_len.write(needed) };
-    }
+    // SAFETY: `return_len` dicek null oleh `guest_mem::write_out_u32`.
+    unsafe { guest_mem::write_out_u32(return_len, needed) };
     if info_out.is_null() || info_len < needed {
         trace_named_call("ntdll.dll", "NtQueryObject", u64::from(STATUS_INFO_LENGTH_MISMATCH));
         return STATUS_INFO_LENGTH_MISMATCH;
@@ -762,9 +726,7 @@ pub(crate) extern "win64" fn ntdll_nt_query_object(
     };
     // SAFETY: `info_out` non-null dan `info_len >= 56` byte telah diverifikasi.
     unsafe {
-        info_out
-            .cast::<PublicObjectBasicInformationLayout>()
-            .write_unaligned(basic);
+        guest_mem::write_opt(info_out.cast::<PublicObjectBasicInformationLayout>(), basic);
     }
     trace_named_call("ntdll.dll", "NtQueryObject", u64::from(STATUS_SUCCESS));
     STATUS_SUCCESS
@@ -782,10 +744,8 @@ pub(crate) extern "win64" fn ntdll_nt_close(handle: u64) -> u32 {
 
 pub(crate) extern "win64" fn ntdll_rtl_format_current_user_key_path(path_out: *mut u8) -> u32 {
     const STATUS_NOT_IMPLEMENTED: u32 = 0xC000_0002;
-    if !path_out.is_null() {
-        // SAFETY: `UNICODE_STRING` Windows x64 berukuran 16 byte dan writable bila non-null.
-        unsafe { core::ptr::write_bytes(path_out, 0, 16) };
-    }
+    // SAFETY: `UNICODE_STRING` Windows x64 berukuran 16 byte dan dicek null oleh `zero_opt`.
+    unsafe { guest_mem::zero_opt(path_out.cast::<[u8; 16]>()) };
     trace_named_call(
         "ntdll.dll",
         "RtlFormatCurrentUserKeyPath",
@@ -795,10 +755,8 @@ pub(crate) extern "win64" fn ntdll_rtl_format_current_user_key_path(path_out: *m
 }
 
 pub(crate) extern "win64" fn ntdll_rtl_free_unicode_string(unicode_string: *mut u8) {
-    if !unicode_string.is_null() {
-        // SAFETY: Nol-kan `Length` + `MaximumLength` (4 byte) tanpa memanggil allocator asing.
-        unsafe { core::ptr::write_bytes(unicode_string, 0, 4) };
-    }
+    // SAFETY: Nol-kan `Length` + `MaximumLength` (4 byte) tanpa memanggil allocator asing.
+    unsafe { guest_mem::zero_opt(unicode_string.cast::<u32>()) };
     trace_named_call("ntdll.dll", "RtlFreeUnicodeString", 0);
 }
 

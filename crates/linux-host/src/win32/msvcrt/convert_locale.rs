@@ -14,6 +14,7 @@ use windows_runtime::net_crypto::crt_helpers::{
 
 use super::ucrt::trunc_f64;
 use super::*;
+use crate::win32::guest_mem;
 
 const CRT_ERANGE: i32 = 34;
 const CRT_EILSEQ: i32 = 42;
@@ -76,7 +77,7 @@ fn read_wide_ascii_prefix(ptr: *const u16) -> Option<(SmallVec<[u8; 128]>, usize
     let mut i = 0usize;
     while i < 1024 {
         // SAFETY: Pemanggil Win64 menjamin `ptr` null-terminated UTF-16LE.
-        let ch = unsafe { ptr.add(i).read_unaligned() };
+        let ch = unsafe { guest_mem::read_opt(ptr.add(i)) }.unwrap_or(0);
         if ch == 0 {
             break;
         }
@@ -93,14 +94,14 @@ fn read_wide_ascii_prefix(ptr: *const u16) -> Option<(SmallVec<[u8; 128]>, usize
 unsafe fn write_endptr_u8(endptr: *mut *const u8, start: *const u8, consumed: usize) {
     if !endptr.is_null() {
         // SAFETY: Pemanggil menjamin `endptr` writable 8 byte dan `consumed <= len(start)`.
-        unsafe { endptr.write(start.add(consumed)) };
+        unsafe { guest_mem::write_opt(endptr, start.add(consumed)) };
     }
 }
 
 unsafe fn write_endptr_u16(endptr: *mut *const u16, start: *const u16, consumed: usize) {
     if !endptr.is_null() {
         // SAFETY: Pemanggil menjamin `endptr` writable 8 byte dan `consumed <= len(start)`.
-        unsafe { endptr.write(start.add(consumed)) };
+        unsafe { guest_mem::write_opt(endptr, start.add(consumed)) };
     }
 }
 
@@ -316,7 +317,7 @@ pub(crate) extern "win64" fn ucrt_mbrtowc(
         return u64::MAX.wrapping_sub(1);
     }
     // SAFETY: `s` non-null dan `n >= 1`, baca byte pertama dahulu tanpa membentuk slice 4-byte.
-    let b0 = unsafe { s.read() };
+    let b0 = unsafe { guest_mem::read_opt(s) }.unwrap_or(0);
     let expected_len: usize = if b0 < 0x80 {
         1
     } else if (0xC2..=0xDF).contains(&b0) {
@@ -335,16 +336,14 @@ pub(crate) extern "win64" fn ucrt_mbrtowc(
     let mut got = 1usize;
     while got < expected_len && got < max_read {
         // SAFETY: `got < max_read <= n` dan byte sebelumnya valid (bukan terminator `\0`).
-        local[got] = unsafe { s.add(got).read() };
+        local[got] = unsafe { guest_mem::read_opt(s.add(got)) }.unwrap_or(0);
         got += 1;
     }
     match decode_utf8_step(&local[..got]) {
         Utf8Step::Char(cp, used) => {
-            if !pwc.is_null() {
-                let unit = u16::try_from(cp).unwrap_or(0xFFFD);
-                // SAFETY: `pwc` non-null writable 2 byte.
-                unsafe { pwc.write_unaligned(unit) };
-            }
+            let unit = u16::try_from(cp).unwrap_or(0xFFFD);
+            // SAFETY: `pwc` dicek null oleh `guest_mem::write_opt` dan writable 2 byte.
+            unsafe { guest_mem::write_opt(pwc, unit) };
             if cp == 0 {
                 0
             } else {
@@ -386,7 +385,7 @@ pub(crate) extern "win64" fn ucrt_mbsrtowcs(
         return u64::MAX;
     }
     // SAFETY: `src_ptr` non-null dan readable 8 byte.
-    let mut cur = unsafe { src_ptr.read() };
+    let mut cur = unsafe { guest_mem::read_opt(src_ptr) }.unwrap_or(core::ptr::null());
     if cur.is_null() {
         return 0;
     }
@@ -394,13 +393,13 @@ pub(crate) extern "win64" fn ucrt_mbsrtowcs(
     let mut count = 0usize;
     while count < limit {
         // SAFETY: `cur` menunjuk string multibyte null-terminated.
-        let b0 = unsafe { cur.read() };
+        let b0 = unsafe { guest_mem::read_opt(cur) }.unwrap_or(0);
         if b0 == 0 {
             if !dst.is_null() {
                 // SAFETY: `count < limit` menjamin slot null-terminator valid.
                 unsafe {
-                    dst.add(count).write_unaligned(0);
-                    src_ptr.write(core::ptr::null());
+                    guest_mem::write_opt(dst.add(count), 0u16);
+                    guest_mem::write_opt(src_ptr, core::ptr::null());
                 }
             }
             return u64::try_from(count).unwrap_or(0);
@@ -410,14 +409,14 @@ pub(crate) extern "win64" fn ucrt_mbsrtowcs(
         if used == u64::MAX || used == u64::MAX.wrapping_sub(1) {
             if !dst.is_null() {
                 // SAFETY: Memperbarui `*src_ptr` ke byte rusak sesuai kontrak `mbsrtowcs`.
-                unsafe { src_ptr.write(cur) };
+                unsafe { guest_mem::write_opt(src_ptr, cur) };
             }
             set_crt_errno(CRT_EILSEQ);
             return u64::MAX;
         }
         if !dst.is_null() {
             // SAFETY: `count < limit`.
-            unsafe { dst.add(count).write_unaligned(unit) };
+            unsafe { guest_mem::write_opt(dst.add(count), unit) };
         }
         // SAFETY: `used` berada dalam `1..=4`.
         cur = unsafe { cur.add(usize::try_from(used).unwrap_or(1)) };
@@ -425,7 +424,7 @@ pub(crate) extern "win64" fn ucrt_mbsrtowcs(
     }
     if !dst.is_null() {
         // SAFETY: Memperbarui `*src_ptr` ke posisi berhenti.
-        unsafe { src_ptr.write(cur) };
+        unsafe { guest_mem::write_opt(src_ptr, cur) };
     }
     u64::try_from(count).unwrap_or(0)
 }
@@ -439,7 +438,7 @@ pub(crate) extern "win64" fn ucrt_wcrtomb(s: *mut u8, wc: u16, _ps: *mut u64) ->
         return u64::MAX;
     };
     // SAFETY: Pemanggil menjamin `s` writable minimal `MB_CUR_MAX` (4) byte.
-    unsafe { core::ptr::copy_nonoverlapping(buf.as_ptr(), s, len) };
+    unsafe { guest_mem::copy_to_guest(s, len, &buf[..len]) };
     u64::try_from(len).unwrap_or(0)
 }
 
@@ -451,17 +450,13 @@ pub(crate) extern "win64" fn ucrt_wcrtomb_s(
     ps: *mut u64,
 ) -> i32 {
     if dst.is_null() {
-        if !retval.is_null() {
-            // SAFETY: `retval` non-null writable 8 byte.
-            unsafe { retval.write(1) };
-        }
+        // SAFETY: `retval` dicek null oleh `guest_mem::write_opt`.
+        unsafe { guest_mem::write_opt(retval, 1u64) };
         return 0;
     }
     let Some((buf, len)) = encode_utf8_scalar(u32::from(wc)) else {
-        if !retval.is_null() {
-            // SAFETY: `retval` non-null writable 8 byte.
-            unsafe { retval.write(u64::MAX) };
-        }
+        // SAFETY: `retval` dicek null oleh `guest_mem::write_opt`.
+        unsafe { guest_mem::write_opt(retval, u64::MAX) };
         set_crt_errno(CRT_EILSEQ);
         return CRT_EILSEQ;
     };
@@ -471,11 +466,9 @@ pub(crate) extern "win64" fn ucrt_wcrtomb_s(
     }
     let _ = ps;
     // SAFETY: `size_in_bytes >= len`.
-    unsafe { core::ptr::copy_nonoverlapping(buf.as_ptr(), dst, len) };
-    if !retval.is_null() {
-        // SAFETY: `retval` non-null writable 8 byte.
-        unsafe { retval.write(u64::try_from(len).unwrap_or(0)) };
-    }
+    unsafe { guest_mem::copy_to_guest(dst, len, &buf[..len]) };
+    // SAFETY: `retval` dicek null oleh `guest_mem::write_opt`.
+    unsafe { guest_mem::write_opt(retval, u64::try_from(len).unwrap_or(0)) };
     0
 }
 

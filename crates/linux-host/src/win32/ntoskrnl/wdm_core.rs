@@ -2,6 +2,7 @@
 //! Implementasi inti WDM (`Rtl*String`, `IoCreateDevice*`, `KeEvent`, `KeGuardedMutex`, `PsCreateSystemThread`, `KeWait*`).
 
 use super::*;
+use crate::win32::guest_mem;
 
 // --- Core WDM runtime implementations ---
 
@@ -20,7 +21,7 @@ pub(super) extern "win64" fn ntos_rtl_init_ansi_string(dest: *mut AnsiString, sr
     if !src.is_null() {
         while len < 65534 {
             // SAFETY: Pemanggil menjamin `src` C-string NUL-terminated.
-            if unsafe { src.add(len).read() } == 0 {
+            if unsafe { guest_mem::read_opt(src.add(len)) }.unwrap_or(0) == 0 {
                 break;
             }
             len += 1;
@@ -30,12 +31,15 @@ pub(super) extern "win64" fn ntos_rtl_init_ansi_string(dest: *mut AnsiString, sr
     let max_len = if src.is_null() { 0 } else { blen.saturating_add(1) };
     // SAFETY: `dest` non-null writable 16 byte.
     unsafe {
-        dest.write_unaligned(AnsiString {
-            length: blen,
-            maximum_length: max_len,
-            _pad: 0,
-            buffer: u64::try_from(src.addr()).unwrap_or(0),
-        });
+        guest_mem::write_opt(
+            dest,
+            AnsiString {
+                length: blen,
+                maximum_length: max_len,
+                _pad: 0,
+                buffer: u64::try_from(src.addr()).unwrap_or(0),
+            },
+        );
     }
 }
 
@@ -60,20 +64,25 @@ pub(super) extern "win64" fn ntos_rtl_unicode_string_to_ansi_string(
         }
         if n > 0 {
             // SAFETY: `buf` baru dialokasi `n + 1` byte.
-            unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), buf, n) };
+            unsafe { guest_mem::copy_to_guest(buf, n, &bytes[..n]) };
         }
         // SAFETY: `dest` non-null writable.
         unsafe {
-            dest.write_unaligned(AnsiString {
-                length: blen,
-                maximum_length: blen.saturating_add(1),
-                _pad: 0,
-                buffer: u64::try_from(buf.addr()).unwrap_or(0),
-            });
+            guest_mem::write_opt(
+                dest,
+                AnsiString {
+                    length: blen,
+                    maximum_length: blen.saturating_add(1),
+                    _pad: 0,
+                    buffer: u64::try_from(buf.addr()).unwrap_or(0),
+                },
+            );
         }
     } else {
         // SAFETY: `dest` non-null readable/writable.
-        let mut cur = unsafe { dest.read_unaligned() };
+        let Some(mut cur) = (unsafe { guest_mem::read_opt(dest) }) else {
+            return STATUS_INVALID_PARAMETER;
+        };
         if cur.buffer == 0 || usize::from(cur.maximum_length) <= n {
             return 0x8000_0005; // STATUS_BUFFER_OVERFLOW
         }
@@ -82,14 +91,12 @@ pub(super) extern "win64" fn ntos_rtl_unicode_string_to_ansi_string(
         );
         // SAFETY: `cur.maximum_length > n`.
         unsafe {
-            if n > 0 {
-                core::ptr::copy_nonoverlapping(bytes.as_ptr(), dst_ptr, n);
-            }
-            dst_ptr.add(n).write(0);
+            let written = guest_mem::copy_to_guest(dst_ptr, n, &bytes[..n]);
+            guest_mem::write_opt(dst_ptr.add(written), 0u8);
         }
         cur.length = blen;
         // SAFETY: `dest` non-null writable.
-        unsafe { dest.write_unaligned(cur) };
+        unsafe { guest_mem::write_opt(dest, cur) };
     }
     STATUS_SUCCESS
 }
@@ -103,13 +110,15 @@ pub(super) extern "win64" fn ntos_rtl_ansi_string_to_unicode_string(
         return STATUS_INVALID_PARAMETER;
     }
     // SAFETY: `src` non-null readable.
-    let s = unsafe { src.read_unaligned() };
+    let Some(s) = (unsafe { guest_mem::read_opt(src) }) else {
+        return STATUS_INVALID_PARAMETER;
+    };
     let text_bytes = if s.buffer == 0 || s.length == 0 {
         &[][..]
     } else {
         let ptr = core::ptr::with_exposed_provenance::<u8>(usize::try_from(s.buffer).unwrap_or(0));
         // SAFETY: `s.buffer` valid sepanjang `s.length`.
-        unsafe { core::slice::from_raw_parts(ptr, usize::from(s.length)) }
+        unsafe { guest_mem::guest_bytes(ptr, usize::from(s.length)) }.unwrap_or(&[])
     };
     let text = core::str::from_utf8(text_bytes).unwrap_or("");
     let wide = utf8_to_utf16le(text);
@@ -122,20 +131,25 @@ pub(super) extern "win64" fn ntos_rtl_ansi_string_to_unicode_string(
         }
         if units > 0 {
             // SAFETY: `buf` baru dialokasi `(units + 1) * 2` byte.
-            unsafe { core::ptr::copy_nonoverlapping(wide.as_ptr(), buf, units) };
+            unsafe { guest_mem::copy_to_guest(buf, units, &wide[..units]) };
         }
         // SAFETY: `dest` non-null writable.
         unsafe {
-            dest.write_unaligned(UnicodeString {
-                length: byte_len,
-                maximum_length: byte_len.saturating_add(2),
-                _pad: 0,
-                buffer: u64::try_from(buf.addr()).unwrap_or(0),
-            });
+            guest_mem::write_opt(
+                dest,
+                UnicodeString {
+                    length: byte_len,
+                    maximum_length: byte_len.saturating_add(2),
+                    _pad: 0,
+                    buffer: u64::try_from(buf.addr()).unwrap_or(0),
+                },
+            );
         }
     } else {
         // SAFETY: `dest` non-null readable/writable.
-        let mut cur = unsafe { dest.read_unaligned() };
+        let Some(mut cur) = (unsafe { guest_mem::read_opt(dest) }) else {
+            return STATUS_INVALID_PARAMETER;
+        };
         if cur.buffer == 0 || cur.maximum_length < byte_len.saturating_add(2) {
             return 0x8000_0005;
         }
@@ -144,24 +158,21 @@ pub(super) extern "win64" fn ntos_rtl_ansi_string_to_unicode_string(
         );
         // SAFETY: `cur.maximum_length >= byte_len + 2`.
         unsafe {
-            if units > 0 {
-                core::ptr::copy_nonoverlapping(wide.as_ptr(), dst, units);
-            }
-            dst.add(units).write(0);
+            let written = guest_mem::copy_to_guest(dst, units, &wide[..units]);
+            guest_mem::write_opt(dst.add(written), 0u16);
         }
         cur.length = byte_len;
         // SAFETY: `dest` non-null writable.
-        unsafe { dest.write_unaligned(cur) };
+        unsafe { guest_mem::write_opt(dest, cur) };
     }
     STATUS_SUCCESS
 }
 
 pub(super) extern "win64" fn ntos_rtl_free_ansi_string(s: *mut AnsiString) {
-    if s.is_null() {
+    // SAFETY: `s` dicek null oleh `guest_mem::read_opt`.
+    let Some(val) = (unsafe { guest_mem::read_opt(s) }) else {
         return;
-    }
-    // SAFETY: `s` non-null readable/writable.
-    let val = unsafe { s.read_unaligned() };
+    };
     if val.buffer != 0 {
         let ptr = core::ptr::with_exposed_provenance_mut::<u8>(
             usize::try_from(val.buffer).unwrap_or(0),
@@ -169,15 +180,14 @@ pub(super) extern "win64" fn ntos_rtl_free_ansi_string(s: *mut AnsiString) {
         free_mem(ptr);
     }
     // SAFETY: `s` non-null writable.
-    unsafe { s.write_unaligned(AnsiString::default()) };
+    unsafe { guest_mem::write_opt(s, AnsiString::default()) };
 }
 
 pub(super) extern "win64" fn ntos_rtl_free_unicode_string(s: *mut UnicodeString) {
-    if s.is_null() {
+    // SAFETY: `s` dicek null oleh `guest_mem::read_opt`.
+    let Some(val) = (unsafe { guest_mem::read_opt(s) }) else {
         return;
-    }
-    // SAFETY: `s` non-null readable/writable.
-    let val = unsafe { s.read_unaligned() };
+    };
     if val.buffer != 0 {
         let ptr = core::ptr::with_exposed_provenance_mut::<u8>(
             usize::try_from(val.buffer).unwrap_or(0),
@@ -185,7 +195,7 @@ pub(super) extern "win64" fn ntos_rtl_free_unicode_string(s: *mut UnicodeString)
         free_mem(ptr);
     }
     // SAFETY: `s` non-null writable.
-    unsafe { s.write_unaligned(UnicodeString::default()) };
+    unsafe { guest_mem::write_opt(s, UnicodeString::default()) };
 }
 
 pub(super) extern "win64" fn ntos_mm_get_system_routine_address(name: *const UnicodeString) -> u64 {
@@ -233,17 +243,20 @@ pub(super) extern "win64" fn ntos_io_create_device(
     // SAFETY: `driver` dan `dev` non-null writable.
     unsafe {
         let prev_dev = (*driver).device_object;
-        dev.write(DeviceObject {
-            driver_object: u64::try_from(driver.addr()).unwrap_or(0),
-            next_device: prev_dev,
-            characteristics: device_chars,
-            device_extension: ext_addr,
-            device_type,
-            stack_size: 1,
-            ..DeviceObject::default()
-        });
+        guest_mem::write_opt(
+            dev,
+            DeviceObject {
+                driver_object: u64::try_from(driver.addr()).unwrap_or(0),
+                next_device: prev_dev,
+                characteristics: device_chars,
+                device_extension: ext_addr,
+                device_type,
+                stack_size: 1,
+                ..DeviceObject::default()
+            },
+        );
         (*driver).device_object = u64::try_from(dev.addr()).unwrap_or(0);
-        device_object_out.write(dev);
+        guest_mem::write_opt(device_object_out, dev);
     }
     let name_str = read_unicode_string(device_name).unwrap_or_default();
     let norm = strip_device_prefix_lower(&name_str);
@@ -408,16 +421,19 @@ pub(super) extern "win64" fn ntos_ke_initialize_event(event: *mut KEvent, ev_typ
     ));
     // SAFETY: `event` non-null writable `KEvent`.
     unsafe {
-        event.write_unaligned(KEvent {
-            header: types::DispatcherHeader {
-                r#type: u8::try_from(ev_type & 0xFF).unwrap_or(0),
-                absolute: 0,
-                size: 6,
-                inserted: 0,
-                signal_state: i32::from(state != 0),
-                wait_list_head: types::ListEntry { flink: 0, blink: 0 },
+        guest_mem::write_opt(
+            event,
+            KEvent {
+                header: types::DispatcherHeader {
+                    r#type: u8::try_from(ev_type & 0xFF).unwrap_or(0),
+                    absolute: 0,
+                    size: 6,
+                    inserted: 0,
+                    signal_state: i32::from(state != 0),
+                    wait_list_head: types::ListEntry { flink: 0, blink: 0 },
+                },
             },
-        });
+        );
     }
 }
 
@@ -441,29 +457,30 @@ pub(super) extern "win64" fn ntos_io_create_notification_event(
     if handle == 0 {
         return core::ptr::null_mut();
     }
-    if !event_handle_out.is_null() {
-        // SAFETY: `event_handle_out` non-null writable 8 byte.
-        unsafe { event_handle_out.write_unaligned(handle) };
-    }
+    // SAFETY: `event_handle_out` dicek null oleh `guest_mem::write_out_u64`.
+    unsafe { guest_mem::write_out_u64(event_handle_out, handle) };
     let kev = alloc_zeroed(core::mem::size_of::<KEvent>()).cast::<KEvent>();
     if kev.is_null() {
         return core::ptr::null_mut();
     }
     // SAFETY: `kev` baru dialokasi `size_of::<KEvent>()`.
     unsafe {
-        kev.write(KEvent {
-            header: types::DispatcherHeader {
-                r#type: 0, // NotificationEvent
-                absolute: 0,
-                size: 6,
-                inserted: 0,
-                signal_state: 1,
-                wait_list_head: types::ListEntry {
-                    flink: 0x4B45_5654, // tag penanda KEvent dengan handle Win32 di blink
-                    blink: handle,
+        guest_mem::write_opt(
+            kev,
+            KEvent {
+                header: types::DispatcherHeader {
+                    r#type: 0, // NotificationEvent
+                    absolute: 0,
+                    size: 6,
+                    inserted: 0,
+                    signal_state: 1,
+                    wait_list_head: types::ListEntry {
+                        flink: 0x4B45_5654, // tag penanda KEvent dengan handle Win32 di blink
+                        blink: handle,
+                    },
                 },
             },
-        });
+        );
     }
     log_drv(format_args!(
         "[DRV] IoCreateNotificationEvent(\"{name_str}\") -> kev=0x{:x} h=0x{handle:x}\n",
@@ -513,16 +530,19 @@ pub(super) extern "win64" fn ntos_ke_initialize_guarded_mutex(mutex: *mut KGuard
     }
     // SAFETY: `mutex` non-null writable 56 byte.
     unsafe {
-        mutex.write_unaligned(KGuardedMutex {
-            count: 1, // unlocked (FM_LOCK_BIT)
-            _pad0: 0,
-            owner: 0,
-            contention: 0,
-            _pad1: 0,
-            event: KEvent::default(),
-            old_irql: 0,
-            _pad2: 0,
-        });
+        guest_mem::write_opt(
+            mutex,
+            KGuardedMutex {
+                count: 1, // unlocked (FM_LOCK_BIT)
+                _pad0: 0,
+                owner: 0,
+                contention: 0,
+                _pad1: 0,
+                event: KEvent::default(),
+                old_irql: 0,
+                _pad2: 0,
+            },
+        );
     }
 }
 
@@ -589,12 +609,8 @@ pub(super) extern "win64" fn ntos_ke_delay_execution_thread(
     interval: *const i64,
 ) -> u32 {
     if TRACE_DELAY_COUNT.fetch_add(1, Ordering::Relaxed) < 3 {
-        let iv = if interval.is_null() {
-            0
-        } else {
-            // SAFETY: `interval` non-null readable 8 byte.
-            unsafe { interval.read_unaligned() }
-        };
+        // SAFETY: `interval` dicek null oleh `guest_mem::read_opt`.
+        let iv = unsafe { guest_mem::read_opt(interval) }.unwrap_or(0);
         log_drv(format_args!(
             "[DRV-TRACE] KeDelayExecutionThread(tid={}, iv={iv})\n",
             sys_gettid()
@@ -623,10 +639,8 @@ pub(super) extern "win64" fn ntos_ps_create_system_thread(
     if h == 0 {
         return STATUS_UNSUCCESSFUL;
     }
-    if !thread_handle_out.is_null() {
-        // SAFETY: `thread_handle_out` non-null writable 8 byte.
-        unsafe { thread_handle_out.write_unaligned(h) };
-    }
+    // SAFETY: `thread_handle_out` dicek null oleh `guest_mem::write_out_u64`.
+    unsafe { guest_mem::write_out_u64(thread_handle_out, h) };
     log_drv(format_args!("[DRV] PsCreateSystemThread() -> h=0x{h:x}\n"));
     STATUS_SUCCESS
 }
@@ -661,12 +675,15 @@ pub(super) extern "win64" fn ntos_ob_reference_object_by_handle(
     }
     // SAFETY: `raw` baru dialokasi `size_of::<KernelObjWrapper>()`.
     unsafe {
-        raw.cast::<KernelObjWrapper>().write(KernelObjWrapper {
-            magic: KERNEL_OBJ_MAGIC,
-            win32_handle: handle,
-            ref_count: AtomicU32::new(1),
-        });
-        object_out.write_unaligned(raw);
+        guest_mem::write_opt(
+            raw.cast::<KernelObjWrapper>(),
+            KernelObjWrapper {
+                magic: KERNEL_OBJ_MAGIC,
+                win32_handle: handle,
+                ref_count: AtomicU32::new(1),
+            },
+        );
+        guest_mem::write_opt(object_out, raw);
     }
     STATUS_SUCCESS
 }
@@ -711,7 +728,7 @@ pub(super) extern "win64" fn ntos_ke_wait_for_single_object(
         u32::MAX
     } else {
         // SAFETY: `timeout` non-null readable 8 byte.
-        let v = unsafe { timeout.read_unaligned() };
+        let v = unsafe { guest_mem::read_opt(timeout) }.unwrap_or(0);
         if v == 0 {
             0
         } else if v < 0 {
@@ -722,7 +739,7 @@ pub(super) extern "win64" fn ntos_ke_wait_for_single_object(
     };
     // Cek apakah wrapper handle (`ObReferenceObjectByHandle`)
     // SAFETY: Membaca header awal `object` yang non-null.
-    let first_qword = unsafe { object.cast::<u64>().read_unaligned() };
+    let first_qword = unsafe { guest_mem::read_opt(object.cast::<u64>()) }.unwrap_or(0);
     if first_qword == KERNEL_OBJ_MAGIC {
         // SAFETY: Terverifikasi `KernelObjWrapper`.
         let h = unsafe { (*object.cast::<KernelObjWrapper>()).win32_handle };
@@ -808,14 +825,14 @@ pub(super) extern "win64" fn ntos_ke_wait_for_multiple_objects(
     let n = usize::try_from(count).unwrap_or(0).min(64);
     if n == 1 {
         // SAFETY: `objects` non-null readable 1 pointer.
-        let obj = unsafe { objects.read_unaligned() };
+        let obj = unsafe { guest_mem::read_opt(objects) }.unwrap_or(core::ptr::null_mut());
         return ntos_ke_wait_for_single_object(obj, wait_reason, wait_mode, alertable, timeout);
     }
     if wait_type == 0 {
         // WaitAll
         for i in 0..n {
             // SAFETY: `objects` berisi `n` pointer.
-            let obj = unsafe { objects.add(i).read_unaligned() };
+            let obj = unsafe { guest_mem::read_opt(objects.add(i)) }.unwrap_or(core::ptr::null_mut());
             let st = ntos_ke_wait_for_single_object(obj, wait_reason, wait_mode, alertable, timeout);
             if st != STATUS_SUCCESS {
                 return st;
@@ -825,7 +842,7 @@ pub(super) extern "win64" fn ntos_ke_wait_for_multiple_objects(
     }
     // WaitAny: cek objek pertama yang siap atau tunggu objek ke-0.
     // SAFETY: `objects` berisi `n >= 2` pointer.
-    let first = unsafe { objects.read_unaligned() };
+    let first = unsafe { guest_mem::read_opt(objects) }.unwrap_or(core::ptr::null_mut());
     ntos_ke_wait_for_single_object(first, wait_reason, wait_mode, alertable, timeout)
 }
 

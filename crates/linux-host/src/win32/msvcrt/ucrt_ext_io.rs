@@ -3,6 +3,27 @@
 
 use super::*;
 use super::ucrt_ext::*;
+use crate::win32::guest_mem;
+
+unsafe fn read_w_at(ptr: *const u16, idx: usize) -> u16 {
+    // SAFETY: Caller menjamin `ptr.add(idx)` berada di dalam string UTF-16 valid.
+    unsafe { guest_mem::read_opt(ptr.add(idx)) }.unwrap_or(0)
+}
+
+unsafe fn read_b_at(ptr: *const u8, idx: usize) -> u8 {
+    // SAFETY: Caller menjamin `ptr.add(idx)` berada di dalam string byte valid.
+    unsafe { guest_mem::read_opt(ptr.add(idx)) }.unwrap_or(0)
+}
+
+unsafe fn write_w_at(ptr: *mut u16, idx: usize, val: u16) {
+    // SAFETY: Caller menjamin `ptr.add(idx)` writable.
+    unsafe { guest_mem::write_opt(ptr.add(idx), val) };
+}
+
+unsafe fn write_b_at(ptr: *mut u8, idx: usize, val: u8) {
+    // SAFETY: Caller menjamin `ptr.add(idx)` writable.
+    unsafe { guest_mem::write_opt(ptr.add(idx), val) };
+}
 
 pub(crate) extern "win64" fn ext_stdio_common_vswprintf_s(
     options: u64,
@@ -25,14 +46,14 @@ pub(crate) extern "win64" fn ext_stdio_common_vswprintf_s(
             return 0;
         }
         // SAFETY: `arg_list` adalah Win64 `va_list` (array slot 8-byte).
-        let v = unsafe { arg_list.add(*idx).read_unaligned() };
+        let v = unsafe { guest_mem::read_opt(arg_list.add(*idx)) }.unwrap_or(0);
         *idx += 1;
         v
     };
 
     loop {
         // SAFETY: `format` pointer UTF-16 NUL-terminated.
-        let ch = unsafe { format.add(fi).read_unaligned() };
+        let ch = unsafe { read_w_at(format, fi) };
         if ch == 0 {
             break;
         }
@@ -41,8 +62,8 @@ pub(crate) extern "win64" fn ext_stdio_common_vswprintf_s(
             out.push(ch);
             continue;
         }
-        // SAFETY: Input pointer was null-checked and must be readable per Win32/CRT ABI contract.
-        let next = unsafe { format.add(fi).read_unaligned() };
+        // SAFETY: `format` belum mencapai NUL sehingga `fi` readable.
+        let next = unsafe { read_w_at(format, fi) };
         if next == u16::from(b'%') {
             out.push(next);
             fi += 1;
@@ -54,8 +75,8 @@ pub(crate) extern "win64" fn ext_stdio_common_vswprintf_s(
         let mut zero_pad = false;
         let mut alt_form = false;
         loop {
-            // SAFETY: Input pointer was null-checked and must be readable per Win32/CRT ABI contract.
-            let fc = unsafe { format.add(fi).read_unaligned() };
+            // SAFETY: `format` belum mencapai NUL sehingga `fi` readable.
+            let fc = unsafe { read_w_at(format, fi) };
             match fc {
                 0x2D => left_align = true,  // '-'
                 0x2B => plus_sign = true,   // '+'
@@ -67,8 +88,8 @@ pub(crate) extern "win64" fn ext_stdio_common_vswprintf_s(
             fi += 1;
         }
         let mut width = 0usize;
-        // SAFETY: Input pointer was null-checked and must be readable per Win32/CRT ABI contract.
-        let wc = unsafe { format.add(fi).read_unaligned() };
+        // SAFETY: `format` belum mencapai NUL sehingga `fi` readable.
+        let wc = unsafe { read_w_at(format, fi) };
         if wc == u16::from(b'*') {
             fi += 1;
             let wv = next_arg(&mut ai) as i32;
@@ -80,8 +101,8 @@ pub(crate) extern "win64" fn ext_stdio_common_vswprintf_s(
             }
         } else {
             while let Some(d) = {
-                // SAFETY: Input pointer was null-checked and must be readable per Win32/CRT ABI contract.
-                let dch = unsafe { format.add(fi).read_unaligned() };
+                // SAFETY: `format` belum mencapai NUL sehingga `fi` readable.
+                let dch = unsafe { read_w_at(format, fi) };
                 if (0x30..=0x39).contains(&dch) { Some(usize::from(dch - 0x30)) } else { None }
             } {
                 width = width.saturating_mul(10).saturating_add(d);
@@ -89,11 +110,11 @@ pub(crate) extern "win64" fn ext_stdio_common_vswprintf_s(
             }
         }
         let mut precision: Option<usize> = None;
-        // SAFETY: Input pointer was null-checked and must be readable per Win32/CRT ABI contract.
-        if unsafe { format.add(fi).read_unaligned() } == u16::from(b'.') {
+        // SAFETY: `format` belum mencapai NUL sehingga `fi` readable.
+        if unsafe { read_w_at(format, fi) } == u16::from(b'.') {
             fi += 1;
-            // SAFETY: Input pointer was null-checked and must be readable per Win32/CRT ABI contract.
-            if unsafe { format.add(fi).read_unaligned() } == u16::from(b'*') {
+            // SAFETY: `format` belum mencapai NUL sehingga `fi` readable.
+            if unsafe { read_w_at(format, fi) } == u16::from(b'*') {
                 fi += 1;
                 let pv = next_arg(&mut ai) as i32;
                 if pv >= 0 {
@@ -102,8 +123,8 @@ pub(crate) extern "win64" fn ext_stdio_common_vswprintf_s(
             } else {
                 let mut pv = 0usize;
                 while let Some(d) = {
-                    // SAFETY: Input pointer was null-checked and must be readable per Win32/CRT ABI contract.
-                    let dch = unsafe { format.add(fi).read_unaligned() };
+                    // SAFETY: `format` belum mencapai NUL sehingga `fi` readable.
+                    let dch = unsafe { read_w_at(format, fi) };
                     if (0x30..=0x39).contains(&dch) { Some(usize::from(dch - 0x30)) } else { None }
                 } {
                     pv = pv.saturating_mul(10).saturating_add(d);
@@ -116,20 +137,20 @@ pub(crate) extern "win64" fn ext_stdio_common_vswprintf_s(
         let mut is_64 = false;
         let mut is_narrow_override = false;
         let mut is_wide_override = false;
-        // SAFETY: Input pointer was null-checked and must be readable per Win32/CRT ABI contract.
-        let lm = unsafe { format.add(fi).read_unaligned() };
+        // SAFETY: `format` belum mencapai NUL sehingga `fi` readable.
+        let lm = unsafe { read_w_at(format, fi) };
         match lm {
             0x68 => { // 'h'
                 is_narrow_override = true;
                 fi += 1;
-                // SAFETY: Input pointer was null-checked and must be readable per Win32/CRT ABI contract.
-                if unsafe { format.add(fi).read_unaligned() } == 0x68 { fi += 1; }
+                // SAFETY: `format` belum mencapai NUL sehingga `fi` readable.
+                if unsafe { read_w_at(format, fi) } == 0x68 { fi += 1; }
             }
             0x6C => { // 'l'
                 is_wide_override = true;
                 fi += 1;
-                // SAFETY: Input pointer was null-checked and must be readable per Win32/CRT ABI contract.
-                if unsafe { format.add(fi).read_unaligned() } == 0x6C {
+                // SAFETY: `format` belum mencapai NUL sehingga `fi` readable.
+                if unsafe { read_w_at(format, fi) } == 0x6C {
                     is_64 = true;
                     fi += 1;
                 }
@@ -140,10 +161,10 @@ pub(crate) extern "win64" fn ext_stdio_common_vswprintf_s(
             }
             0x49 => { // 'I' / 'I64' / 'I32'
                 fi += 1;
-                // SAFETY: Input pointer was null-checked and must be readable per Win32/CRT ABI contract.
-                let c1 = unsafe { format.add(fi).read_unaligned() };
-                // SAFETY: Input pointer was null-checked and must be readable per Win32/CRT ABI contract.
-                let c2 = unsafe { format.add(fi + 1).read_unaligned() };
+                // SAFETY: `format` belum mencapai NUL sehingga `fi` readable.
+                let c1 = unsafe { read_w_at(format, fi) };
+                // SAFETY: `format` belum mencapai NUL sehingga `fi + 1` readable bila `c1 != 0`.
+                let c2 = if c1 == 0 { 0 } else { unsafe { read_w_at(format, fi + 1) } };
                 if c1 == u16::from(b'6') && c2 == u16::from(b'4') {
                     is_64 = true;
                     fi += 2;
@@ -159,8 +180,8 @@ pub(crate) extern "win64" fn ext_stdio_common_vswprintf_s(
             }
             _ => {}
         }
-        // SAFETY: Input pointer was null-checked and must be readable per Win32/CRT ABI contract.
-        let spec = unsafe { format.add(fi).read_unaligned() };
+        // SAFETY: `format` belum mencapai NUL sehingga `fi` readable.
+        let spec = unsafe { read_w_at(format, fi) };
         if spec == 0 {
             break;
         }
@@ -181,14 +202,14 @@ pub(crate) extern "win64" fn ext_stdio_common_vswprintf_s(
                         if left_align { for _ in slen..width { out.push(0x20); } }
                     } else {
                         let mut slen = 0usize;
-                        // SAFETY: Pointer was validated non-null and readable for the accessed element.
-                        while slen < max_len && unsafe { sptr.add(slen).read() } != 0 {
+                        // SAFETY: `sptr` non-null readable hingga terminator NUL atau `max_len`.
+                        while slen < max_len && unsafe { read_b_at(sptr, slen) } != 0 {
                             slen += 1;
                         }
                         if !left_align { for _ in slen..width { out.push(0x20); } }
                         for i in 0..slen {
-                            // SAFETY: Pointer was validated non-null and readable for the accessed element.
-                            out.push(u16::from(unsafe { sptr.add(i).read() }));
+                            // SAFETY: `i < slen`, dalam batas string `sptr`.
+                            out.push(u16::from(unsafe { read_b_at(sptr, i) }));
                         }
                         if left_align { for _ in slen..width { out.push(0x20); } }
                     }
@@ -203,14 +224,14 @@ pub(crate) extern "win64" fn ext_stdio_common_vswprintf_s(
                         if left_align { for _ in slen..width { out.push(0x20); } }
                     } else {
                         let mut slen = 0usize;
-                        // SAFETY: Input pointer was null-checked and must be readable per Win32/CRT ABI contract.
-                        while slen < max_len && unsafe { wptr.add(slen).read_unaligned() } != 0 {
+                        // SAFETY: `wptr` non-null readable hingga terminator NUL atau `max_len`.
+                        while slen < max_len && unsafe { read_w_at(wptr, slen) } != 0 {
                             slen += 1;
                         }
                         if !left_align { for _ in slen..width { out.push(0x20); } }
                         for i in 0..slen {
-                            // SAFETY: Input pointer was null-checked and must be readable per Win32/CRT ABI contract.
-                            out.push(unsafe { wptr.add(i).read_unaligned() });
+                            // SAFETY: `i < slen`, dalam batas string `wptr`.
+                            out.push(unsafe { read_w_at(wptr, i) });
                         }
                         if left_align { for _ in slen..width { out.push(0x20); } }
                     }
@@ -308,8 +329,8 @@ extern "win64" fn ext_strncnt(s: *const u8, count: usize) -> usize {
     }
     let mut i = 0usize;
     while i < count {
-        // SAFETY: membaca hingga `count` byte atau NUL.
-        if unsafe { s.add(i).read() } == 0 {
+        // SAFETY: Membaca hingga `count` byte atau terminator NUL.
+        if unsafe { read_b_at(s, i) } == 0 {
             break;
         }
         i += 1;
@@ -348,13 +369,10 @@ extern "win64" fn ext_dclass(x: f64) -> i16 {
 }
 
 extern "win64" fn ext_dupenv_s(buf_out: *mut *mut u8, len_out: *mut usize, _name: *const u8) -> i32 {
-    if !buf_out.is_null() {
-        // SAFETY: `buf_out` non-null writable.
-        unsafe { buf_out.write(core::ptr::null_mut()) };
-    }
-    if !len_out.is_null() {
-        // SAFETY: `len_out` non-null writable.
-        unsafe { len_out.write(0) };
+    // SAFETY: `buf_out` dan `len_out` dicek null oleh `guest_mem::write_opt`.
+    unsafe {
+        guest_mem::write_opt(buf_out, core::ptr::null_mut());
+        guest_mem::write_opt(len_out, 0usize);
     }
     0
 }
@@ -370,8 +388,8 @@ extern "win64" fn ext_wfsopen(path: *const u16, mode: *const u16, _shflag: i32) 
     let mut pbuf = [0u8; 512];
     let mut plen = 0usize;
     while plen + 1 < pbuf.len() {
-        // SAFETY: Pointer offset stays within the validated guest buffer/instruction/string bounds.
-        let c = unsafe { path.add(plen).read_unaligned() };
+        // SAFETY: `path` non-null UTF-16 NUL-terminated.
+        let c = unsafe { read_w_at(path, plen) };
         if c == 0 { break; }
         pbuf[plen] = u8::try_from(c).unwrap_or(b'?');
         plen += 1;
@@ -380,8 +398,8 @@ extern "win64" fn ext_wfsopen(path: *const u16, mode: *const u16, _shflag: i32) 
     let mut mbuf = [0u8; 32];
     let mut mlen = 0usize;
     while mlen + 1 < mbuf.len() {
-        // SAFETY: Input pointer was null-checked and must be readable per Win32/CRT ABI contract.
-        let c = unsafe { mode.add(mlen).read_unaligned() };
+        // SAFETY: `mode` non-null UTF-16 NUL-terminated.
+        let c = unsafe { read_w_at(mode, mlen) };
         if c == 0 { break; }
         mbuf[mlen] = u8::try_from(c).unwrap_or(b'?');
         mlen += 1;
@@ -395,15 +413,21 @@ extern "win64" fn ext_wcsdup(s: *const u16) -> *mut u16 {
         return core::ptr::null_mut();
     }
     let mut len = 0usize;
-    // SAFETY: Input pointer was null-checked and must be readable per Win32/CRT ABI contract.
-    while unsafe { s.add(len).read_unaligned() } != 0 {
+    // SAFETY: `s` non-null UTF-16 NUL-terminated.
+    while unsafe { read_w_at(s, len) } != 0 {
         len += 1;
     }
-    let bytes = (len + 1).saturating_mul(2);
+    let count = len + 1;
+    let Some(bytes) = count.checked_mul(2) else {
+        return core::ptr::null_mut();
+    };
     let dst = msvcrt_malloc(u64::try_from(bytes).unwrap_or(0)).cast::<u16>();
     if !dst.is_null() {
-        // SAFETY: CRT ABI caller guarantees passed pointer/buffer validity and bounds.
-        unsafe { core::ptr::copy_nonoverlapping(s, dst, len + 1) };
+        // SAFETY: `s` readable sepanjang `bytes` byte.
+        if let Some(src_bytes) = unsafe { guest_mem::guest_bytes(s.cast::<u8>(), bytes) } {
+            // SAFETY: `dst` baru dialokasikan unik sepanjang `bytes` byte.
+            unsafe { guest_mem::copy_to_guest(dst.cast::<u8>(), bytes, src_bytes) };
+        }
     }
     dst
 }
@@ -419,8 +443,8 @@ extern "win64" fn ext_wgetcwd(buf: *mut u16, maxlen: i32) -> *mut u16 {
         return core::ptr::null_mut();
     }
     for (i, &b) in cwd.iter().enumerate() {
-        // SAFETY: Output pointer was null-checked and must be writable per Win32/CRT ABI contract.
-        unsafe { buf.add(i).write_unaligned(u16::from(b)) };
+        // SAFETY: `i < cwd.len() <= cap` pada buffer writable.
+        unsafe { write_w_at(buf, i, u16::from(b)) };
     }
     buf
 }
@@ -454,10 +478,8 @@ extern "win64" fn ext_copysign(x: f64, y: f64) -> f64 {
 
 extern "win64" fn ext_frexp(x: f64, exp_out: *mut i32) -> f64 {
     if x == 0.0 || x.is_nan() || x.is_infinite() {
-        if !exp_out.is_null() {
-            // SAFETY: Pointer was validated non-null and writable for the accessed element.
-            unsafe { exp_out.write(0) };
-        }
+        // SAFETY: `exp_out` dicek null oleh `guest_mem::write_opt`.
+        unsafe { guest_mem::write_opt(exp_out, 0i32) };
         return x;
     }
     let bits = x.to_bits();
@@ -468,17 +490,13 @@ extern "win64" fn ext_frexp(x: f64, exp_out: *mut i32) -> f64 {
         let scaled = x * f64::from_bits(0x4350_0000_0000_0000); // 2^54
         let sb = scaled.to_bits();
         let e = i32::try_from((sb >> 52) & 0x7FF).unwrap_or(0) - 1022 - 54;
-        if !exp_out.is_null() {
-            // SAFETY: Pointer was validated non-null and writable for the accessed element.
-            unsafe { exp_out.write(e) };
-        }
+        // SAFETY: `exp_out` dicek null oleh `guest_mem::write_opt`.
+        unsafe { guest_mem::write_opt(exp_out, e) };
         return f64::from_bits(sign | (0x3FEu64 << 52) | (sb & ((1u64 << 52) - 1)));
     }
     let e = biased - 1022;
-    if !exp_out.is_null() {
-        // SAFETY: Pointer was validated non-null and writable for the accessed element.
-        unsafe { exp_out.write(e) };
-    }
+    // SAFETY: `exp_out` dicek null oleh `guest_mem::write_opt`.
+    unsafe { guest_mem::write_opt(exp_out, e) };
     f64::from_bits(sign | (0x3FEu64 << 52) | mant)
 }
 
@@ -550,16 +568,16 @@ extern "win64" fn ext_strcpy_s(dst: *mut u8, dst_sz: usize, src: *const u8) -> i
         return 22;
     }
     for i in 0..dst_sz {
-        // SAFETY: Pointer was validated non-null and readable for the accessed element.
-        let b = unsafe { src.add(i).read() };
-        // SAFETY: Pointer was validated non-null and writable for the accessed element.
-        unsafe { dst.add(i).write(b) };
+        // SAFETY: `src` readable hingga terminator NUL dan `i < dst_sz`.
+        let b = unsafe { read_b_at(src, i) };
+        // SAFETY: `i < dst_sz` pada `dst` writable.
+        unsafe { write_b_at(dst, i, b) };
         if b == 0 {
             return 0;
         }
     }
-    // SAFETY: Pointer was validated non-null and writable for the accessed element.
-    unsafe { dst.write(0) };
+    // SAFETY: `dst` non-null writable pada indeks 0.
+    unsafe { write_b_at(dst, 0, 0) };
     34
 }
 
@@ -568,27 +586,27 @@ extern "win64" fn ext_strncpy_s(dst: *mut u8, dst_sz: usize, src: *const u8, cou
         return 22;
     }
     if src.is_null() {
-        // SAFETY: Pointer was validated non-null and writable for the accessed element.
-        unsafe { dst.write(0) };
+        // SAFETY: `dst` non-null writable pada indeks 0.
+        unsafe { write_b_at(dst, 0, 0) };
         return if count == 0 { 0 } else { 22 };
     }
     let truncate = count == usize::MAX;
     let limit = if truncate { dst_sz - 1 } else { count.min(dst_sz - 1) };
     let mut i = 0usize;
     while i < limit {
-        // SAFETY: Pointer was validated non-null and readable for the accessed element.
-        let b = unsafe { src.add(i).read() };
-        // SAFETY: Pointer was validated non-null and writable for the accessed element.
-        unsafe { dst.add(i).write(b) };
+        // SAFETY: `src` readable hingga terminator NUL dan `i < limit`.
+        let b = unsafe { read_b_at(src, i) };
+        // SAFETY: `i < limit < dst_sz` pada `dst` writable.
+        unsafe { write_b_at(dst, i, b) };
         if b == 0 {
             return 0;
         }
         i += 1;
     }
-    // SAFETY: Pointer was validated non-null and writable for the accessed element.
-    unsafe { dst.add(i).write(0) };
-    // SAFETY: Pointer was validated non-null and readable for the accessed element.
-    if !truncate && count >= dst_sz && unsafe { src.add(i).read() } != 0 {
+    // SAFETY: `i < dst_sz` pada `dst` writable.
+    unsafe { write_b_at(dst, i, 0) };
+    // SAFETY: `src` belum mencapai terminator NUL saat loop selesai karena `i == limit`.
+    if !truncate && count >= dst_sz && unsafe { read_b_at(src, i) } != 0 {
         return 34;
     }
     0
@@ -599,16 +617,16 @@ extern "win64" fn ext_wcscpy_s(dst: *mut u16, dst_sz: usize, src: *const u16) ->
         return 22;
     }
     for i in 0..dst_sz {
-        // SAFETY: Input pointer was null-checked and must be readable per Win32/CRT ABI contract.
-        let c = unsafe { src.add(i).read_unaligned() };
-        // SAFETY: Output pointer was null-checked and must be writable per Win32/CRT ABI contract.
-        unsafe { dst.add(i).write_unaligned(c) };
+        // SAFETY: `src` readable hingga terminator NUL dan `i < dst_sz`.
+        let c = unsafe { read_w_at(src, i) };
+        // SAFETY: `i < dst_sz` pada `dst` writable.
+        unsafe { write_w_at(dst, i, c) };
         if c == 0 {
             return 0;
         }
     }
-    // SAFETY: Output pointer was null-checked and must be writable per Win32/CRT ABI contract.
-    unsafe { dst.write_unaligned(0) };
+    // SAFETY: `dst` non-null writable pada indeks 0.
+    unsafe { write_w_at(dst, 0, 0) };
     34
 }
 
@@ -617,25 +635,25 @@ extern "win64" fn ext_wcsncpy_s(dst: *mut u16, dst_sz: usize, src: *const u16, c
         return 22;
     }
     if src.is_null() {
-        // SAFETY: Output pointer was null-checked and must be writable per Win32/CRT ABI contract.
-        unsafe { dst.write_unaligned(0) };
+        // SAFETY: `dst` non-null writable pada indeks 0.
+        unsafe { write_w_at(dst, 0, 0) };
         return if count == 0 { 0 } else { 22 };
     }
     let truncate = count == usize::MAX;
     let limit = if truncate { dst_sz - 1 } else { count.min(dst_sz - 1) };
     let mut i = 0usize;
     while i < limit {
-        // SAFETY: Input pointer was null-checked and must be readable per Win32/CRT ABI contract.
-        let c = unsafe { src.add(i).read_unaligned() };
-        // SAFETY: Output pointer was null-checked and must be writable per Win32/CRT ABI contract.
-        unsafe { dst.add(i).write_unaligned(c) };
+        // SAFETY: `src` readable hingga terminator NUL dan `i < limit`.
+        let c = unsafe { read_w_at(src, i) };
+        // SAFETY: `i < limit < dst_sz` pada `dst` writable.
+        unsafe { write_w_at(dst, i, c) };
         if c == 0 {
             return 0;
         }
         i += 1;
     }
-    // SAFETY: Output pointer was null-checked and must be writable per Win32/CRT ABI contract.
-    unsafe { dst.add(i).write_unaligned(0) };
+    // SAFETY: `i < dst_sz` pada `dst` writable.
+    unsafe { write_w_at(dst, i, 0) };
     0
 }
 
@@ -644,10 +662,10 @@ extern "win64" fn ext_wcsncmp(a: *const u16, b: *const u16, count: usize) -> i32
         return 0;
     }
     for i in 0..count {
-        // SAFETY: Input pointer was null-checked and must be readable per Win32/CRT ABI contract.
-        let ca = unsafe { a.add(i).read_unaligned() };
-        // SAFETY: Pointer offset stays within the validated guest buffer/instruction/string bounds.
-        let cb = unsafe { b.add(i).read_unaligned() };
+        // SAFETY: `a` dan `b` non-null readable hingga `count` atau terminator NUL.
+        let ca = unsafe { read_w_at(a, i) };
+        // SAFETY: `a` dan `b` non-null readable hingga `count` atau terminator NUL.
+        let cb = unsafe { read_w_at(b, i) };
         if ca != cb {
             return i32::from(ca) - i32::from(cb);
         }
@@ -664,16 +682,16 @@ pub(super) extern "win64" fn ext_strcspn(s: *const u8, reject: *const u8) -> usi
     }
     let mut i = 0usize;
     loop {
-        // SAFETY: Pointer was validated non-null and readable for the accessed element.
-        let c = unsafe { s.add(i).read() };
+        // SAFETY: `s` non-null C-string NUL-terminated.
+        let c = unsafe { read_b_at(s, i) };
         if c == 0 {
             return i;
         }
         if !reject.is_null() {
             let mut j = 0usize;
             loop {
-                // SAFETY: Pointer was validated non-null and readable for the accessed element.
-                let r = unsafe { reject.add(j).read() };
+                // SAFETY: `reject` non-null C-string NUL-terminated.
+                let r = unsafe { read_b_at(reject, j) };
                 if r == 0 {
                     break;
                 }
