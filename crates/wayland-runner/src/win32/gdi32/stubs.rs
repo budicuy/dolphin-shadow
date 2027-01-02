@@ -5,7 +5,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
-use linux_host::define_traced_stub;
+use linux_host::define_stub_resolver;
 use linux_host::debug::stub_log::StubReturnKind;
 
 const LOGFONTW_SIZE: usize = 92;
@@ -744,203 +744,112 @@ extern "win64" fn gdi_get_clip_box(hdc: u64, lprect: *mut i32) -> i32 {
     2 // SIMPLEREGION
 }
 
-define_traced_stub!(gdi_5b_stub_000, "gdi32.dll", "AddFontMemResourceEx", StubReturnKind::Zero);
-define_traced_stub!(gdi_5b_stub_001, "gdi32.dll", "BeginPath", StubReturnKind::Zero);
-define_traced_stub!(gdi_5b_stub_002, "gdi32.dll", "BitBlt", StubReturnKind::Zero);
-define_traced_stub!(gdi_5b_stub_003, "gdi32.dll", "CancelDC", StubReturnKind::Zero);
-define_traced_stub!(gdi_5b_stub_004, "gdi32.dll", "CloseEnhMetaFile", StubReturnKind::Zero);
-define_traced_stub!(gdi_5b_stub_005, "gdi32.dll", "CloseFigure", StubReturnKind::Zero);
-define_traced_stub!(gdi_5b_stub_006, "gdi32.dll", "CombineRgn", StubReturnKind::Zero);
-define_traced_stub!(gdi_5b_stub_009, "gdi32.dll", "CreateEnhMetaFileW", StubReturnKind::Zero);
-define_traced_stub!(gdi_5b_stub_012, "gdi32.dll", "CreateFontW", StubReturnKind::Zero);
-define_traced_stub!(gdi_5b_stub_014, "gdi32.dll", "CreatePolygonRgn", StubReturnKind::Zero);
-define_traced_stub!(gdi_5b_stub_018, "gdi32.dll", "DeleteEnhMetaFile", StubReturnKind::Zero);
-define_traced_stub!(gdi_5b_stub_019, "gdi32.dll", "EndDoc", StubReturnKind::Zero);
-define_traced_stub!(gdi_5b_stub_020, "gdi32.dll", "EndPage", StubReturnKind::Zero);
-define_traced_stub!(gdi_5b_stub_021, "gdi32.dll", "EndPath", StubReturnKind::Zero);
-define_traced_stub!(gdi_5b_stub_022, "gdi32.dll", "EnumEnhMetaFile", StubReturnKind::Zero);
-define_traced_stub!(gdi_5b_stub_023, "gdi32.dll", "EnumFontFamiliesExA", StubReturnKind::Zero);
-define_traced_stub!(gdi_5b_stub_024, "gdi32.dll", "EnumFontFamiliesExW", StubReturnKind::Zero);
-define_traced_stub!(gdi_5b_stub_025, "gdi32.dll", "EqualRgn", StubReturnKind::Zero);
-define_traced_stub!(gdi_5b_stub_026, "gdi32.dll", "ExtCreatePen", StubReturnKind::Zero);
-define_traced_stub!(gdi_5b_stub_027, "gdi32.dll", "ExtEscape", StubReturnKind::Zero);
-define_traced_stub!(gdi_5b_stub_028, "gdi32.dll", "ExtTextOutW", StubReturnKind::Zero);
-define_traced_stub!(gdi_5b_stub_029, "gdi32.dll", "FillPath", StubReturnKind::Zero);
-define_traced_stub!(gdi_5b_stub_030, "gdi32.dll", "GdiAlphaBlend", StubReturnKind::Zero);
-define_traced_stub!(gdi_5b_stub_031, "gdi32.dll", "GdiComment", StubReturnKind::Zero);
-define_traced_stub!(gdi_5b_stub_032, "gdi32.dll", "GdiFlush", StubReturnKind::Zero);
-define_traced_stub!(gdi_5b_stub_033, "gdi32.dll", "GetBkColor", StubReturnKind::Zero);
-define_traced_stub!(gdi_5b_stub_034, "gdi32.dll", "GetCharABCWidthsW", StubReturnKind::Zero);
-define_traced_stub!(gdi_5b_stub_035, "gdi32.dll", "GetCharWidthW", StubReturnKind::Zero);
-define_traced_stub!(gdi_5b_stub_036, "gdi32.dll", "GetClipBox", StubReturnKind::Zero);
-define_traced_stub!(gdi_5b_stub_037, "gdi32.dll", "GetClipRgn", StubReturnKind::Zero);
-define_traced_stub!(gdi_5b_stub_038, "gdi32.dll", "GetCurrentObject", StubReturnKind::Zero);
-define_traced_stub!(gdi_5b_stub_040, "gdi32.dll", "GetEnhMetaFileBits", StubReturnKind::Zero);
-define_traced_stub!(gdi_5b_stub_041, "gdi32.dll", "GetEnhMetaFileHeader", StubReturnKind::Zero);
-define_traced_stub!(gdi_5b_stub_042, "gdi32.dll", "GetFontData", StubReturnKind::Zero);
-define_traced_stub!(gdi_5b_stub_043, "gdi32.dll", "GetFontUnicodeRanges", StubReturnKind::Zero);
-define_traced_stub!(gdi_5b_stub_044, "gdi32.dll", "GetGlyphIndicesW", StubReturnKind::Zero);
-define_traced_stub!(gdi_5b_stub_045, "gdi32.dll", "GetGlyphOutlineW", StubReturnKind::Zero);
-define_traced_stub!(gdi_5b_stub_046, "gdi32.dll", "GetICMProfileW", StubReturnKind::Zero);
-define_traced_stub!(gdi_5b_stub_047, "gdi32.dll", "GetObjectType", StubReturnKind::Zero);
-define_traced_stub!(gdi_5b_stub_049, "gdi32.dll", "GetOutlineTextMetricsW", StubReturnKind::Zero);
-define_traced_stub!(gdi_5b_stub_050, "gdi32.dll", "GetRegionData", StubReturnKind::Zero);
-define_traced_stub!(gdi_5b_stub_051, "gdi32.dll", "GetRgnBox", StubReturnKind::Zero);
-define_traced_stub!(gdi_5b_stub_053, "gdi32.dll", "GetTextExtentPointI", StubReturnKind::Zero);
-define_traced_stub!(gdi_5b_stub_054, "gdi32.dll", "GetTextFaceA", StubReturnKind::Zero);
-define_traced_stub!(gdi_5b_stub_055, "gdi32.dll", "GetTextFaceW", StubReturnKind::Zero);
-define_traced_stub!(gdi_5b_stub_057, "gdi32.dll", "GetWorldTransform", StubReturnKind::Zero);
-define_traced_stub!(gdi_5b_stub_058, "gdi32.dll", "IntersectClipRect", StubReturnKind::Zero);
-define_traced_stub!(gdi_5b_stub_059, "gdi32.dll", "LineTo", StubReturnKind::Zero);
-define_traced_stub!(gdi_5b_stub_060, "gdi32.dll", "ModifyWorldTransform", StubReturnKind::Zero);
-define_traced_stub!(gdi_5b_stub_061, "gdi32.dll", "MoveToEx", StubReturnKind::Zero);
-define_traced_stub!(gdi_5b_stub_062, "gdi32.dll", "PlayEnhMetaFile", StubReturnKind::Zero);
-define_traced_stub!(gdi_5b_stub_063, "gdi32.dll", "PlayEnhMetaFileRecord", StubReturnKind::Zero);
-define_traced_stub!(gdi_5b_stub_064, "gdi32.dll", "PolyBezierTo", StubReturnKind::Zero);
-define_traced_stub!(gdi_5b_stub_065, "gdi32.dll", "PtInRegion", StubReturnKind::Zero);
-define_traced_stub!(gdi_5b_stub_066, "gdi32.dll", "RemoveFontMemResourceEx", StubReturnKind::Zero);
-define_traced_stub!(gdi_5b_stub_067, "gdi32.dll", "RestoreDC", StubReturnKind::Zero);
-define_traced_stub!(gdi_5b_stub_068, "gdi32.dll", "SaveDC", StubReturnKind::Zero);
-define_traced_stub!(gdi_5b_stub_069, "gdi32.dll", "SelectClipPath", StubReturnKind::Zero);
-define_traced_stub!(gdi_5b_stub_070, "gdi32.dll", "SelectClipRgn", StubReturnKind::Zero);
-define_traced_stub!(gdi_5b_stub_071, "gdi32.dll", "SetAbortProc", StubReturnKind::Zero);
-define_traced_stub!(gdi_5b_stub_072, "gdi32.dll", "SetArcDirection", StubReturnKind::Zero);
-define_traced_stub!(gdi_5b_stub_073, "gdi32.dll", "SetBkColor", StubReturnKind::Zero);
-define_traced_stub!(gdi_5b_stub_074, "gdi32.dll", "SetBkMode", StubReturnKind::Zero);
-define_traced_stub!(gdi_5b_stub_075, "gdi32.dll", "SetBrushOrgEx", StubReturnKind::Zero);
-define_traced_stub!(gdi_5b_stub_076, "gdi32.dll", "SetDCBrushColor", StubReturnKind::Zero);
-define_traced_stub!(gdi_5b_stub_077, "gdi32.dll", "SetDCPenColor", StubReturnKind::Zero);
-define_traced_stub!(gdi_5b_stub_079, "gdi32.dll", "SetDIBitsToDevice", StubReturnKind::Zero);
-define_traced_stub!(gdi_5b_stub_080, "gdi32.dll", "SetEnhMetaFileBits", StubReturnKind::Zero);
-define_traced_stub!(gdi_5b_stub_081, "gdi32.dll", "SetGraphicsMode", StubReturnKind::Zero);
-define_traced_stub!(gdi_5b_stub_082, "gdi32.dll", "SetMiterLimit", StubReturnKind::Zero);
-define_traced_stub!(gdi_5b_stub_083, "gdi32.dll", "SetPolyFillMode", StubReturnKind::Zero);
-define_traced_stub!(gdi_5b_stub_084, "gdi32.dll", "SetROP2", StubReturnKind::Zero);
-define_traced_stub!(gdi_5b_stub_085, "gdi32.dll", "SetRectRgn", StubReturnKind::Zero);
-define_traced_stub!(gdi_5b_stub_086, "gdi32.dll", "SetStretchBltMode", StubReturnKind::Zero);
-define_traced_stub!(gdi_5b_stub_087, "gdi32.dll", "SetWorldTransform", StubReturnKind::Zero);
-define_traced_stub!(gdi_5b_stub_088, "gdi32.dll", "StartDocW", StubReturnKind::Zero);
-define_traced_stub!(gdi_5b_stub_089, "gdi32.dll", "StartPage", StubReturnKind::Zero);
-define_traced_stub!(gdi_5b_stub_090, "gdi32.dll", "StretchBlt", StubReturnKind::Zero);
-define_traced_stub!(gdi_5b_stub_091, "gdi32.dll", "StrokeAndFillPath", StubReturnKind::Zero);
-define_traced_stub!(gdi_5b_stub_092, "gdi32.dll", "StrokePath", StubReturnKind::Zero);
-define_traced_stub!(gdi_5b_stub_093, "gdi32.dll", "WidenPath", StubReturnKind::Zero);
-
-/// resolve_gdi32_ext_symbol - Resolver 94 simbol tambahan `gdi32.dll` tambahan.
-///
-/// # Parameters
-/// - `name`: Nama ekspor `gdi32.dll`.
-///
-/// # Returns
-/// `Some(usize)` alamat handler bila simbol termasuk tambahan.
-///
-/// # Context
-/// Dipanggil sebagai fallback dari `gdi32_api::resolve_gdi32_symbol`.
-pub fn resolve_gdi32_ext_symbol(name: &str) -> Option<usize> {
-    let raw = match name {
-        "AddFontMemResourceEx" => (gdi_5b_stub_000 as *const ()).addr(),
-        "BeginPath" => (gdi_5b_stub_001 as *const ()).addr(),
-        "BitBlt" => (gdi_bit_blt as *const ()).addr(),
-        "CancelDC" => (gdi_5b_stub_003 as *const ()).addr(),
-        "CloseEnhMetaFile" => (gdi_5b_stub_004 as *const ()).addr(),
-        "CloseFigure" => (gdi_5b_stub_005 as *const ()).addr(),
-        "CombineRgn" => (gdi_combine_rgn as *const ()).addr(),
-        "CreateCompatibleBitmap" => (gdi_create_compatible_bitmap as *const ()).addr(),
-        "CreateDCW" => (gdi_create_dc_w as *const ()).addr(),
-        "CreateEnhMetaFileW" => (gdi_5b_stub_009 as *const ()).addr(),
-        "CreateFontIndirectA" => (gdi_create_font_indirect_a as *const ()).addr(),
-        "CreateFontIndirectW" => (gdi_create_font_indirect_w as *const ()).addr(),
-        "CreateFontW" => (gdi_create_font_w as *const ()).addr(),
-        "CreatePatternBrush" | "CreateBrushIndirect" | "CreatePenIndirect" | "CreateHatchBrush" => {
-            (gdi_create_obj_handle as *const ()).addr()
+define_stub_resolver! {
+    /// resolve_gdi32_ext_symbol - Resolver simbol tambahan `gdi32.dll`.
+    pub fn resolve_gdi32_ext_symbol(name: &str) -> usize for "gdi32.dll" {
+        custom {
+            "BitBlt" => gdi_bit_blt,
+            "CombineRgn" => gdi_combine_rgn,
+            "CreateCompatibleBitmap" => gdi_create_compatible_bitmap,
+            "CreateDCW" => gdi_create_dc_w,
+            "CreateFontIndirectA" => gdi_create_font_indirect_a,
+            "CreateFontIndirectW" => gdi_create_font_indirect_w,
+            "CreateFontW" => gdi_create_font_w,
+            "CreatePatternBrush" | "CreateBrushIndirect" | "CreatePenIndirect" | "CreateHatchBrush" => gdi_create_obj_handle,
+            "CreatePen" => gdi_create_pen,
+            "CreateRectRgn" => gdi_create_rect_rgn,
+            "CreateRectRgnIndirect" => gdi_create_rect_rgn_indirect,
+            "CreateSolidBrush" => gdi_create_solid_brush,
+            "EqualRgn" => gdi_equal_rgn,
+            "ExtTextOutW" => gdi_ext_text_out_w,
+            "GdiAlphaBlend" => gdi_alpha_blend,
+            "GetBkColor" => gdi_get_bk_color,
+            "GetClipBox" => gdi_get_clip_box,
+            "GetClipRgn" => gdi_get_clip_rgn,
+            "ExtSelectClipRgn" => gdi_ext_select_clip_rgn,
+            "ExcludeClipRect" => gdi_exclude_clip_rect,
+            "GetDIBits" => gdi_get_dibits,
+            "GetObjectW" => gdi_get_object_w,
+            "GetRgnBox" => gdi_get_rgn_box,
+            "GetStockObject" => gdi_get_stock_object,
+            "GetTextMetricsW" => gdi_get_text_metrics_w,
+            "IntersectClipRect" => gdi_intersect_clip_rect,
+            "LineTo" => gdi_line_to,
+            "MoveToEx" => gdi_move_to_ex,
+            "OffsetRgn" => gdi_offset_rgn,
+            "PtInRegion" => gdi_pt_in_region,
+            "RectInRegion" => gdi_rect_in_region,
+            "SelectClipRgn" => gdi_select_clip_rgn,
+            "SetBkColor" => gdi_set_bk_color,
+            "SetBkMode" => gdi_set_bk_mode,
+            "SetDCBrushColor" => gdi_set_dc_brush_color,
+            "SetDIBits" => gdi_set_dibits,
+            "SetRectRgn" => gdi_set_rect_rgn,
+            "StretchBlt" => gdi_stretch_blt,
         }
-        "CreatePen" => (gdi_create_pen as *const ()).addr(),
-        "CreatePolygonRgn" => (gdi_5b_stub_014 as *const ()).addr(),
-        "CreateRectRgn" => (gdi_create_rect_rgn as *const ()).addr(),
-        "CreateRectRgnIndirect" => (gdi_create_rect_rgn_indirect as *const ()).addr(),
-        "CreateSolidBrush" => (gdi_create_solid_brush as *const ()).addr(),
-        "DeleteEnhMetaFile" => (gdi_5b_stub_018 as *const ()).addr(),
-        "EndDoc" => (gdi_5b_stub_019 as *const ()).addr(),
-        "EndPage" => (gdi_5b_stub_020 as *const ()).addr(),
-        "EndPath" => (gdi_5b_stub_021 as *const ()).addr(),
-        "EnumEnhMetaFile" => (gdi_5b_stub_022 as *const ()).addr(),
-        "EnumFontFamiliesExA" => (gdi_5b_stub_023 as *const ()).addr(),
-        "EnumFontFamiliesExW" => (gdi_5b_stub_024 as *const ()).addr(),
-        "EqualRgn" => (gdi_equal_rgn as *const ()).addr(),
-        "ExtCreatePen" => (gdi_5b_stub_026 as *const ()).addr(),
-        "ExtEscape" => (gdi_5b_stub_027 as *const ()).addr(),
-        "ExtTextOutW" => (gdi_ext_text_out_w as *const ()).addr(),
-        "FillPath" => (gdi_5b_stub_029 as *const ()).addr(),
-        "GdiAlphaBlend" => (gdi_alpha_blend as *const ()).addr(),
-        "GdiComment" => (gdi_5b_stub_031 as *const ()).addr(),
-        "GdiFlush" => (gdi_5b_stub_032 as *const ()).addr(),
-        "GetBkColor" => (gdi_get_bk_color as *const ()).addr(),
-        "GetCharABCWidthsW" => (gdi_5b_stub_034 as *const ()).addr(),
-        "GetCharWidthW" => (gdi_5b_stub_035 as *const ()).addr(),
-        "GetClipBox" => (gdi_get_clip_box as *const ()).addr(),
-        "GetClipRgn" => (gdi_get_clip_rgn as *const ()).addr(),
-        "ExtSelectClipRgn" => (gdi_ext_select_clip_rgn as *const ()).addr(),
-        "ExcludeClipRect" => (gdi_exclude_clip_rect as *const ()).addr(),
-        "GetCurrentObject" => (gdi_5b_stub_038 as *const ()).addr(),
-        "GetDIBits" => (gdi_get_dibits as *const ()).addr(),
-        "GetEnhMetaFileBits" => (gdi_5b_stub_040 as *const ()).addr(),
-        "GetEnhMetaFileHeader" => (gdi_5b_stub_041 as *const ()).addr(),
-        "GetFontData" => (gdi_5b_stub_042 as *const ()).addr(),
-        "GetFontUnicodeRanges" => (gdi_5b_stub_043 as *const ()).addr(),
-        "GetGlyphIndicesW" => (gdi_5b_stub_044 as *const ()).addr(),
-        "GetGlyphOutlineW" => (gdi_5b_stub_045 as *const ()).addr(),
-        "GetICMProfileW" => (gdi_5b_stub_046 as *const ()).addr(),
-        "GetObjectType" => (gdi_5b_stub_047 as *const ()).addr(),
-        "GetObjectW" => (gdi_get_object_w as *const ()).addr(),
-        "GetOutlineTextMetricsW" => (gdi_5b_stub_049 as *const ()).addr(),
-        "GetRegionData" => (gdi_5b_stub_050 as *const ()).addr(),
-        "GetRgnBox" => (gdi_get_rgn_box as *const ()).addr(),
-        "GetStockObject" => (gdi_get_stock_object as *const ()).addr(),
-        "GetTextExtentPointI" => (gdi_5b_stub_053 as *const ()).addr(),
-        "GetTextFaceA" => (gdi_5b_stub_054 as *const ()).addr(),
-        "GetTextFaceW" => (gdi_5b_stub_055 as *const ()).addr(),
-        "GetTextMetricsW" => (gdi_get_text_metrics_w as *const ()).addr(),
-        "GetWorldTransform" => (gdi_5b_stub_057 as *const ()).addr(),
-        "IntersectClipRect" => (gdi_intersect_clip_rect as *const ()).addr(),
-        "LineTo" => (gdi_line_to as *const ()).addr(),
-        "ModifyWorldTransform" => (gdi_5b_stub_060 as *const ()).addr(),
-        "MoveToEx" => (gdi_move_to_ex as *const ()).addr(),
-        "OffsetRgn" => (gdi_offset_rgn as *const ()).addr(),
-        "PlayEnhMetaFile" => (gdi_5b_stub_062 as *const ()).addr(),
-        "PlayEnhMetaFileRecord" => (gdi_5b_stub_063 as *const ()).addr(),
-        "PolyBezierTo" => (gdi_5b_stub_064 as *const ()).addr(),
-        "PtInRegion" => (gdi_pt_in_region as *const ()).addr(),
-        "RectInRegion" => (gdi_rect_in_region as *const ()).addr(),
-        "RemoveFontMemResourceEx" => (gdi_5b_stub_066 as *const ()).addr(),
-        "RestoreDC" => (gdi_5b_stub_067 as *const ()).addr(),
-        "SaveDC" => (gdi_5b_stub_068 as *const ()).addr(),
-        "SelectClipPath" => (gdi_5b_stub_069 as *const ()).addr(),
-        "SelectClipRgn" => (gdi_select_clip_rgn as *const ()).addr(),
-        "SetAbortProc" => (gdi_5b_stub_071 as *const ()).addr(),
-        "SetArcDirection" => (gdi_5b_stub_072 as *const ()).addr(),
-        "SetBkColor" => (gdi_set_bk_color as *const ()).addr(),
-        "SetBkMode" => (gdi_set_bk_mode as *const ()).addr(),
-        "SetBrushOrgEx" => (gdi_5b_stub_075 as *const ()).addr(),
-        "SetDCBrushColor" => (gdi_set_dc_brush_color as *const ()).addr(),
-        "SetDCPenColor" => (gdi_5b_stub_077 as *const ()).addr(),
-        "SetDIBits" => (gdi_set_dibits as *const ()).addr(),
-        "SetDIBitsToDevice" => (gdi_5b_stub_079 as *const ()).addr(),
-        "SetEnhMetaFileBits" => (gdi_5b_stub_080 as *const ()).addr(),
-        "SetGraphicsMode" => (gdi_5b_stub_081 as *const ()).addr(),
-        "SetMiterLimit" => (gdi_5b_stub_082 as *const ()).addr(),
-        "SetPolyFillMode" => (gdi_5b_stub_083 as *const ()).addr(),
-        "SetROP2" => (gdi_5b_stub_084 as *const ()).addr(),
-        "SetRectRgn" => (gdi_set_rect_rgn as *const ()).addr(),
-        "SetStretchBltMode" => (gdi_5b_stub_086 as *const ()).addr(),
-        "SetWorldTransform" => (gdi_5b_stub_087 as *const ()).addr(),
-        "StartDocW" => (gdi_5b_stub_088 as *const ()).addr(),
-        "StartPage" => (gdi_5b_stub_089 as *const ()).addr(),
-        "StretchBlt" => (gdi_stretch_blt as *const ()).addr(),
-        "StrokeAndFillPath" => (gdi_5b_stub_091 as *const ()).addr(),
-        "StrokePath" => (gdi_5b_stub_092 as *const ()).addr(),
-        "WidenPath" => (gdi_5b_stub_093 as *const ()).addr(),
-        _ => return None,
-    };
-    Some(raw)
+        traced {
+            "AddFontMemResourceEx" => gdi_5b_stub_000 => StubReturnKind::Zero,
+            "BeginPath" => gdi_5b_stub_001 => StubReturnKind::Zero,
+            "CancelDC" => gdi_5b_stub_003 => StubReturnKind::Zero,
+            "CloseEnhMetaFile" => gdi_5b_stub_004 => StubReturnKind::Zero,
+            "CloseFigure" => gdi_5b_stub_005 => StubReturnKind::Zero,
+            "CreateEnhMetaFileW" => gdi_5b_stub_009 => StubReturnKind::Zero,
+            "CreatePolygonRgn" => gdi_5b_stub_014 => StubReturnKind::Zero,
+            "DeleteEnhMetaFile" => gdi_5b_stub_018 => StubReturnKind::Zero,
+            "EndDoc" => gdi_5b_stub_019 => StubReturnKind::Zero,
+            "EndPage" => gdi_5b_stub_020 => StubReturnKind::Zero,
+            "EndPath" => gdi_5b_stub_021 => StubReturnKind::Zero,
+            "EnumEnhMetaFile" => gdi_5b_stub_022 => StubReturnKind::Zero,
+            "EnumFontFamiliesExA" => gdi_5b_stub_023 => StubReturnKind::Zero,
+            "EnumFontFamiliesExW" => gdi_5b_stub_024 => StubReturnKind::Zero,
+            "ExtCreatePen" => gdi_5b_stub_026 => StubReturnKind::Zero,
+            "ExtEscape" => gdi_5b_stub_027 => StubReturnKind::Zero,
+            "FillPath" => gdi_5b_stub_029 => StubReturnKind::Zero,
+            "GdiComment" => gdi_5b_stub_031 => StubReturnKind::Zero,
+            "GdiFlush" => gdi_5b_stub_032 => StubReturnKind::Zero,
+            "GetCharABCWidthsW" => gdi_5b_stub_034 => StubReturnKind::Zero,
+            "GetCharWidthW" => gdi_5b_stub_035 => StubReturnKind::Zero,
+            "GetCurrentObject" => gdi_5b_stub_038 => StubReturnKind::Zero,
+            "GetEnhMetaFileBits" => gdi_5b_stub_040 => StubReturnKind::Zero,
+            "GetEnhMetaFileHeader" => gdi_5b_stub_041 => StubReturnKind::Zero,
+            "GetFontData" => gdi_5b_stub_042 => StubReturnKind::Zero,
+            "GetFontUnicodeRanges" => gdi_5b_stub_043 => StubReturnKind::Zero,
+            "GetGlyphIndicesW" => gdi_5b_stub_044 => StubReturnKind::Zero,
+            "GetGlyphOutlineW" => gdi_5b_stub_045 => StubReturnKind::Zero,
+            "GetICMProfileW" => gdi_5b_stub_046 => StubReturnKind::Zero,
+            "GetObjectType" => gdi_5b_stub_047 => StubReturnKind::Zero,
+            "GetOutlineTextMetricsW" => gdi_5b_stub_049 => StubReturnKind::Zero,
+            "GetRegionData" => gdi_5b_stub_050 => StubReturnKind::Zero,
+            "GetTextExtentPointI" => gdi_5b_stub_053 => StubReturnKind::Zero,
+            "GetTextFaceA" => gdi_5b_stub_054 => StubReturnKind::Zero,
+            "GetTextFaceW" => gdi_5b_stub_055 => StubReturnKind::Zero,
+            "GetWorldTransform" => gdi_5b_stub_057 => StubReturnKind::Zero,
+            "ModifyWorldTransform" => gdi_5b_stub_060 => StubReturnKind::Zero,
+            "PlayEnhMetaFile" => gdi_5b_stub_062 => StubReturnKind::Zero,
+            "PlayEnhMetaFileRecord" => gdi_5b_stub_063 => StubReturnKind::Zero,
+            "PolyBezierTo" => gdi_5b_stub_064 => StubReturnKind::Zero,
+            "RemoveFontMemResourceEx" => gdi_5b_stub_066 => StubReturnKind::Zero,
+            "RestoreDC" => gdi_5b_stub_067 => StubReturnKind::Zero,
+            "SaveDC" => gdi_5b_stub_068 => StubReturnKind::Zero,
+            "SelectClipPath" => gdi_5b_stub_069 => StubReturnKind::Zero,
+            "SetAbortProc" => gdi_5b_stub_071 => StubReturnKind::Zero,
+            "SetArcDirection" => gdi_5b_stub_072 => StubReturnKind::Zero,
+            "SetBrushOrgEx" => gdi_5b_stub_075 => StubReturnKind::Zero,
+            "SetDCPenColor" => gdi_5b_stub_077 => StubReturnKind::Zero,
+            "SetDIBitsToDevice" => gdi_5b_stub_079 => StubReturnKind::Zero,
+            "SetEnhMetaFileBits" => gdi_5b_stub_080 => StubReturnKind::Zero,
+            "SetGraphicsMode" => gdi_5b_stub_081 => StubReturnKind::Zero,
+            "SetMiterLimit" => gdi_5b_stub_082 => StubReturnKind::Zero,
+            "SetPolyFillMode" => gdi_5b_stub_083 => StubReturnKind::Zero,
+            "SetROP2" => gdi_5b_stub_084 => StubReturnKind::Zero,
+            "SetStretchBltMode" => gdi_5b_stub_086 => StubReturnKind::Zero,
+            "SetWorldTransform" => gdi_5b_stub_087 => StubReturnKind::Zero,
+            "StartDocW" => gdi_5b_stub_088 => StubReturnKind::Zero,
+            "StartPage" => gdi_5b_stub_089 => StubReturnKind::Zero,
+            "StrokeAndFillPath" => gdi_5b_stub_091 => StubReturnKind::Zero,
+            "StrokePath" => gdi_5b_stub_092 => StubReturnKind::Zero,
+            "WidenPath" => gdi_5b_stub_093 => StubReturnKind::Zero,
+        }
+    }
 }
 

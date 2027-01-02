@@ -3,7 +3,7 @@
 
 use super::*;
 use super::stubs::*;
-use crate::define_traced_stub;
+use crate::define_stub_resolver;
 use crate::debug::stub_log::StubReturnKind;
 
 pub(super) extern "win64" fn k32_get_thread_description(_thread: u64, desc_out: *mut *mut u16) -> u32 {
@@ -115,22 +115,6 @@ extern "win64" fn k32_find_act_ctx_section_string_w(
     0
 }
 
-define_traced_stub!(stub_attach_console, "kernel32.dll", "AttachConsole", StubReturnKind::Win32Error(120));
-define_traced_stub!(stub_close_threadpool, "kernel32.dll", "CloseThreadpool", StubReturnKind::Zero);
-define_traced_stub!(stub_close_threadpool_cleanup_group, "kernel32.dll", "CloseThreadpoolCleanupGroup", StubReturnKind::Zero);
-define_traced_stub!(stub_close_threadpool_cleanup_group_members, "kernel32.dll", "CloseThreadpoolCleanupGroupMembers", StubReturnKind::Zero);
-define_traced_stub!(stub_close_threadpool_io, "kernel32.dll", "CloseThreadpoolIo", StubReturnKind::Zero);
-define_traced_stub!(stub_convert_fiber_to_thread, "kernel32.dll", "ConvertFiberToThread", StubReturnKind::Win32Error(120));
-define_traced_stub!(stub_convert_thread_to_fiber, "kernel32.dll", "ConvertThreadToFiber", StubReturnKind::Win32Error(120));
-define_traced_stub!(stub_create_fiber, "kernel32.dll", "CreateFiber", StubReturnKind::Win32Error(120));
-define_traced_stub!(stub_create_threadpool_io, "kernel32.dll", "CreateThreadpoolIo", StubReturnKind::Win32Error(120));
-define_traced_stub!(stub_create_waitable_timer_a, "kernel32.dll", "CreateWaitableTimerA", StubReturnKind::Win32Error(120));
-define_traced_stub!(stub_debug_break, "kernel32.dll", "DebugBreak", StubReturnKind::Win32Error(120));
-define_traced_stub!(stub_delete_fiber, "kernel32.dll", "DeleteFiber", StubReturnKind::Win32Error(120));
-define_traced_stub!(stub_enum_resource_names_w, "kernel32.dll", "EnumResourceNamesW", StubReturnKind::Win32Error(120));
-define_traced_stub!(stub_enum_system_firmware_tables, "kernel32.dll", "EnumSystemFirmwareTables", StubReturnKind::Win32Error(120));
-define_traced_stub!(stub_enum_system_locales_w, "kernel32.dll", "EnumSystemLocalesW", StubReturnKind::Win32Error(120));
-define_traced_stub!(stub_flush_console_input_buffer, "kernel32.dll", "FlushConsoleInputBuffer", StubReturnKind::Win32Error(120));
 extern "win64" fn k32_format_message_w(
     _flags: u32,
     _source: *const u8,
@@ -143,10 +127,6 @@ extern "win64" fn k32_format_message_w(
     super::set_current_last_error(120);
     0
 }
-define_traced_stub!(stub_get_console_screen_buffer_info, "kernel32.dll", "GetConsoleScreenBufferInfo", StubReturnKind::Win32Error(120));
-define_traced_stub!(stub_get_date_format_w, "kernel32.dll", "GetDateFormatW", StubReturnKind::Win32Error(120));
-define_traced_stub!(stub_get_final_path_name_by_handle_a, "kernel32.dll", "GetFinalPathNameByHandleA", StubReturnKind::Win32Error(120));
-define_traced_stub!(stub_get_final_path_name_by_handle_w, "kernel32.dll", "GetFinalPathNameByHandleW", StubReturnKind::Win32Error(120));
 extern "win64" fn k32_get_locale_info_w(
     _lcid: u32,
     lc_type: u32,
@@ -198,7 +178,6 @@ extern "win64" fn k32_get_logical_processor_information(
     super::set_current_last_error(0);
     1
 }
-define_traced_stub!(stub_get_system_firmware_table, "kernel32.dll", "GetSystemFirmwareTable", StubReturnKind::Win32Error(120));
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct SystemPowerStatusLayout {
@@ -230,9 +209,6 @@ extern "win64" fn k32_get_system_power_status(out: *mut SystemPowerStatusLayout)
     super::set_current_last_error(0);
     1
 }
-define_traced_stub!(stub_get_system_times, "kernel32.dll", "GetSystemTimes", StubReturnKind::Win32Error(120));
-define_traced_stub!(stub_get_time_format_w, "kernel32.dll", "GetTimeFormatW", StubReturnKind::Win32Error(120));
-define_traced_stub!(stub_heap_query_information, "kernel32.dll", "HeapQueryInformation", StubReturnKind::Win32Error(120));
 pub(crate) extern "win64" fn k32_enum_process_modules(
     _process: u64,
     lph_module: *mut u64,
@@ -276,10 +252,6 @@ pub(crate) extern "win64" fn k32_enum_process_modules_ex(
 ) -> i32 {
     k32_enum_process_modules(process, lph_module, cb, lpcb_needed)
 }
-define_traced_stub!(stub_k32_get_mapped_file_name_w, "kernel32.dll", "K32GetMappedFileNameW", StubReturnKind::Win32Error(120));
-define_traced_stub!(stub_k32_get_process_image_file_name_w, "kernel32.dll", "K32GetProcessImageFileNameW", StubReturnKind::Win32Error(120));
-define_traced_stub!(stub_k32_query_working_set, "kernel32.dll", "K32QueryWorkingSet", StubReturnKind::Win32Error(120));
-define_traced_stub!(stub_module32_next_w, "kernel32.dll", "Module32NextW", StubReturnKind::Win32Error(120));
 extern "win64" fn k32_open_event_w(
     _desired_access: u32,
     inherit_handle: i32,
@@ -337,7 +309,6 @@ extern "win64" fn k32_open_event_a(
     wide.push(0);
     k32_open_event_w(desired_access, inherit_handle, wide.as_ptr())
 }
-define_traced_stub!(stub_open_file_by_id, "kernel32.dll", "OpenFileById", StubReturnKind::Win32Error(120));
 extern "win64" fn k32_query_dos_device_w(
     device_name: *const u16,
     target_path: *mut u16,
@@ -393,11 +364,6 @@ extern "win64" fn k32_query_dos_device_w(
     super::set_current_last_error(0);
     u32::try_from(pos).unwrap_or(0)
 }
-define_traced_stub!(stub_queue_user_a_p_c, "kernel32.dll", "QueueUserAPC", StubReturnKind::Win32Error(120));
-define_traced_stub!(stub_read_console_a, "kernel32.dll", "ReadConsoleA", StubReturnKind::Win32Error(120));
-define_traced_stub!(stub_read_console_input_a, "kernel32.dll", "ReadConsoleInputA", StubReturnKind::Win32Error(120));
-define_traced_stub!(stub_read_console_input_w, "kernel32.dll", "ReadConsoleInputW", StubReturnKind::Win32Error(120));
-define_traced_stub!(stub_read_console_w, "kernel32.dll", "ReadConsoleW", StubReturnKind::Win32Error(120));
 extern "win64" fn k32_read_process_memory(
     h_process: u64,
     base_address: u64,
@@ -422,10 +388,6 @@ extern "win64" fn k32_read_process_memory(
         0
     }
 }
-define_traced_stub!(stub_rtl_add_function_table, "kernel32.dll", "RtlAddFunctionTable", StubReturnKind::Win32Error(120));
-define_traced_stub!(stub_rtl_capture_stack_back_trace, "kernel32.dll", "RtlCaptureStackBackTrace", StubReturnKind::Win32Error(120));
-define_traced_stub!(stub_rtl_unwind, "kernel32.dll", "RtlUnwind", StubReturnKind::Win32Error(120));
-define_traced_stub!(stub_set_console_text_attribute, "kernel32.dll", "SetConsoleTextAttribute", StubReturnKind::Win32Error(120));
 
 extern "win64" fn k32_dos_date_time_to_file_time(
     fat_date: u16,
@@ -460,22 +422,9 @@ extern "win64" fn k32_dos_date_time_to_file_time(
     unsafe { ft_out.write_unaligned(u64::try_from(ticks.max(0)).unwrap_or(0)) };
     1
 }
-define_traced_stub!(stub_is_thread_a_fiber, "kernel32.dll", "IsThreadAFiber", StubReturnKind::Zero);
-define_traced_stub!(stub_read_file_ex, "kernel32.dll", "ReadFileEx", StubReturnKind::Zero);
-define_traced_stub!(stub_enum_ui_languages_w, "kernel32.dll", "EnumUILanguagesW", StubReturnKind::Zero);
 extern "win64" fn stub_get_system_default_lang_id() -> u16 {
     0x0409
 }
-define_traced_stub!(stub_set_file_attributes_a, "kernel32.dll", "SetFileAttributesA", StubReturnKind::Zero);
-define_traced_stub!(stub_virtual_unlock, "kernel32.dll", "VirtualUnlock", StubReturnKind::Zero);
-define_traced_stub!(stub_setup_comm, "kernel32.dll", "SetupComm", StubReturnKind::Zero);
-define_traced_stub!(stub_get_comm_timeouts, "kernel32.dll", "GetCommTimeouts", StubReturnKind::Zero);
-define_traced_stub!(stub_set_comm_mask, "kernel32.dll", "SetCommMask", StubReturnKind::Zero);
-define_traced_stub!(stub_query_dos_device_a, "kernel32.dll", "QueryDosDeviceA", StubReturnKind::Zero);
-define_traced_stub!(stub_module32_first, "kernel32.dll", "Module32First", StubReturnKind::Zero);
-define_traced_stub!(stub_module32_next, "kernel32.dll", "Module32Next", StubReturnKind::Zero);
-define_traced_stub!(stub_wow64_revert_fs_redir, "kernel32.dll", "Wow64RevertWow64FsRedirection", StubReturnKind::Zero);
-define_traced_stub!(stub_get_firmware_env_var_a, "kernel32.dll", "GetFirmwareEnvironmentVariableA", StubReturnKind::Zero);
 extern "win64" fn k32_get_volume_information_a(
     root: *const u8,
     vol_name: *mut u8,
@@ -541,9 +490,6 @@ extern "win64" fn k32_get_volume_information_a(
     }
     ok
 }
-define_traced_stub!(stub_get_cp_info_ex_w, "kernel32.dll", "GetCPInfoExW", StubReturnKind::Zero);
-define_traced_stub!(stub_set_file_information_by_handle, "kernel32.dll", "SetFileInformationByHandle", StubReturnKind::Win32Error(120));
-define_traced_stub!(stub_set_thread_context, "kernel32.dll", "SetThreadContext", StubReturnKind::Win32Error(120));
 extern "win64" fn k32_set_thread_stack_guarantee(stack_size_in_bytes: *mut u32) -> i32 {
     if stack_size_in_bytes.is_null() {
         set_current_last_error(87);
@@ -556,175 +502,164 @@ extern "win64" fn k32_set_thread_stack_guarantee(stack_size_in_bytes: *mut u32) 
     }
     1
 }
-define_traced_stub!(stub_set_threadpool_thread_maximum, "kernel32.dll", "SetThreadpoolThreadMaximum", StubReturnKind::Zero);
-define_traced_stub!(stub_start_threadpool_io, "kernel32.dll", "StartThreadpoolIo", StubReturnKind::Win32Error(120));
-define_traced_stub!(stub_switch_to_fiber, "kernel32.dll", "SwitchToFiber", StubReturnKind::Win32Error(120));
-
-define_traced_stub!(stub_terminate_thread, "kernel32.dll", "TerminateThread", StubReturnKind::Win32Error(120));
-define_traced_stub!(stub_thread32_next, "kernel32.dll", "Thread32Next", StubReturnKind::Win32Error(120));
-define_traced_stub!(stub_virtual_protect_ex, "kernel32.dll", "VirtualProtectEx", StubReturnKind::Win32Error(120));
-define_traced_stub!(stub_wow64_disable_wow64_fs_redirection, "kernel32.dll", "Wow64DisableWow64FsRedirection", StubReturnKind::Win32Error(120));
-define_traced_stub!(stub_wow64_enable_wow64_fs_redirection, "kernel32.dll", "Wow64EnableWow64FsRedirection", StubReturnKind::One);
-
-/// resolve_kernel32_stub - Mengembalikan alamat stub terinstrumentasi untuk simbol dingin `kernel32.dll`.
-pub fn resolve_kernel32_stub(name: &str) -> Option<VirtualAddress> {
-    let addr = match name {
-        "ActivateActCtx" => (k32_activate_act_ctx as *const ()).addr(),
-        "AddRefActCtx" | "ReleaseActCtx" => (k32_add_ref_or_release_act_ctx as *const ()).addr(),
-        "CreateActCtxA" | "CreateActCtxW" => (k32_create_act_ctx as *const ()).addr(),
-        "DeactivateActCtx" => (k32_deactivate_act_ctx as *const ()).addr(),
-        "FindActCtxSectionStringW" => (k32_find_act_ctx_section_string_w as *const ()).addr(),
-        "GetCurrentActCtx" => (k32_get_current_act_ctx as *const ()).addr(),
-        "QueryActCtxW" => (k32_query_act_ctx_w as *const ()).addr(),
-        "AttachConsole" => (stub_attach_console as *const ()).addr(),
-        "CancelIo" => (k32_cancel_io as *const ()).addr(),
-        "CloseThreadpool" => (stub_close_threadpool as *const ()).addr(),
-        "CloseThreadpoolCleanupGroup" => (stub_close_threadpool_cleanup_group as *const ()).addr(),
-        "CloseThreadpoolCleanupGroupMembers" => (stub_close_threadpool_cleanup_group_members as *const ()).addr(),
-        "CloseThreadpoolIo" => (stub_close_threadpool_io as *const ()).addr(),
-        "CloseThreadpoolTimer" => (crate::win32::kernel32::k32_close_threadpool_timer as *const ()).addr(),
-        "CloseThreadpoolWait" => (crate::win32::kernel32::k32_close_threadpool_wait as *const ()).addr(),
-        "CloseThreadpoolWork" => (crate::win32::kernel32::k32_close_threadpool_work as *const ()).addr(),
-        "ConvertFiberToThread" => (stub_convert_fiber_to_thread as *const ()).addr(),
-        "ConvertThreadToFiber" => (stub_convert_thread_to_fiber as *const ()).addr(),
-        "CopyFileW" => (crate::win32::kernel32::k32_copy_file_w as *const ()).addr(),
-        "CreateFiber" => (stub_create_fiber as *const ()).addr(),
-        "CreateThreadpool" => (k32_create_threadpool as *const ()).addr(),
-        "CreateThreadpoolCleanupGroup" => (k32_create_threadpool_cleanup_group as *const ()).addr(),
-        "CreateThreadpoolIo" => (stub_create_threadpool_io as *const ()).addr(),
-        "CreateThreadpoolTimer" => (crate::win32::kernel32::k32_create_threadpool_timer as *const ()).addr(),
-        "CreateThreadpoolWait" => (crate::win32::kernel32::k32_create_threadpool_wait as *const ()).addr(),
-        "CreateThreadpoolWork" => (crate::win32::kernel32::k32_create_threadpool_work as *const ()).addr(),
-        "CreateWaitableTimerA" => (stub_create_waitable_timer_a as *const ()).addr(),
-        "DebugBreak" => (stub_debug_break as *const ()).addr(),
-        "DeleteFiber" => (stub_delete_fiber as *const ()).addr(),
-        "EnumResourceNamesW" => (stub_enum_resource_names_w as *const ()).addr(),
-        "EnumSystemFirmwareTables" => (stub_enum_system_firmware_tables as *const ()).addr(),
-        "EnumSystemLocalesW" => (stub_enum_system_locales_w as *const ()).addr(),
-        "FileTimeToLocalFileTime" => (k32_file_time_to_local_file_time as *const ()).addr(),
-        "FileTimeToSystemTime" => (k32_file_time_to_system_time as *const ()).addr(),
-        "FindResourceA" => (super::k32_find_resource_a as *const ()).addr(),
-        "FindResourceExA" => (super::k32_find_resource_ex_a as *const ()).addr(),
-        "FindResourceExW" => (super::resources::k32_find_resource_ex_w as *const ()).addr(),
-        "FindResourceW" => (super::resources::k32_find_resource_w as *const ()).addr(),
-        "CancelSynchronousIo" => (super::k32_cancel_synchronous_io as *const ()).addr(),
-        "GetCurrentThreadStackLimits" => (super::k32_get_current_thread_stack_limits as *const ()).addr(),
-        "K32EnumDeviceDrivers" => (super::k32_enum_device_drivers as *const ()).addr(),
-        "K32GetDeviceDriverBaseNameW" => (super::k32_get_device_driver_base_name_w as *const ()).addr(),
-        "wine_get_unix_file_name" => (super::resources::k32_wine_get_unix_file_name as *const ()).addr(),
-        "wine_get_dos_file_name" => (super::resources::k32_wine_get_dos_file_name as *const ()).addr(),
-        "ReadDirectoryChangesW" => (super::resources::k32_read_directory_changes_w as *const ()).addr(),
-        "GetSystemWow64DirectoryW" => (super::resources::k32_get_system_wow64_directory_w as *const ()).addr(),
-        "GetSystemWindowsDirectoryW" => (super::resources::k32_get_system_windows_directory_w as *const ()).addr(),
-        "IsBadCodePtr" => (super::resources::k32_is_bad_code_ptr as *const ()).addr(),
-        "GlobalAddAtomW" => (super::resources::k32_global_add_atom_w as *const ()).addr(),
-        "GlobalFindAtomW" => (super::resources::k32_global_find_atom_w as *const ()).addr(),
-        "CreateJobObjectA" => (super::resources::k32_create_job_object_a as *const ()).addr(),
-        "FlsGetValue2" => (super::win64_fls_get_value as *const ()).addr(),
-        "FlushConsoleInputBuffer" => (stub_flush_console_input_buffer as *const ()).addr(),
-        "FormatMessageW" => (k32_format_message_w as *const ()).addr(),
-        "GetConsoleScreenBufferInfo" => (stub_get_console_screen_buffer_info as *const ()).addr(),
-        "GetDateFormatW" => (stub_get_date_format_w as *const ()).addr(),
-        "GetDynamicTimeZoneInformation" => (k32_get_dynamic_time_zone_information as *const ()).addr(),
-        "GetFileInformationByHandle" => (k32_get_file_information_by_handle as *const ()).addr(),
-        "GetFinalPathNameByHandleA" => (stub_get_final_path_name_by_handle_a as *const ()).addr(),
-        "GetFinalPathNameByHandleW" => (stub_get_final_path_name_by_handle_w as *const ()).addr(),
-        "GetLocaleInfoW" => (k32_get_locale_info_w as *const ()).addr(),
-        "GetLogicalProcessorInformation" => (k32_get_logical_processor_information as *const ()).addr(),
-        "GetLogicalProcessorInformationEx" => (k32_get_logical_processor_information_ex as *const ()).addr(),
-        "GetOverlappedResult" => (k32_get_overlapped_result as *const ()).addr(),
-        "GetProcessInformation" => (k32_get_process_information as *const ()).addr(),
-        "GetSystemFirmwareTable" => (stub_get_system_firmware_table as *const ()).addr(),
-        "GetSystemPowerStatus" => (k32_get_system_power_status as *const ()).addr(),
-        "GetSystemTimePreciseAsFileTime" => (super::win64_get_system_time_as_file_time as *const ()).addr(),
-        "GetSystemTimes" => (stub_get_system_times as *const ()).addr(),
-        "GetTempPath2W" => (super::win64_get_temp_path_w as *const ()).addr(),
-        "GetThreadContext" => (crate::runtime::thread::suspend::k32_get_thread_context as *const ()).addr(),
-        "GetThreadDescription" => (k32_get_thread_description as *const ()).addr(),
-        "GetThreadInformation" => (k32_get_thread_information as *const ()).addr(),
-        "GetTimeFormatW" => (stub_get_time_format_w as *const ()).addr(),
-        "GlobalMemoryStatus" => (k32_global_memory_status as *const ()).addr(),
-        "HeapQueryInformation" => (stub_heap_query_information as *const ()).addr(),
-        "K32EnumProcessModules" => (k32_enum_process_modules as *const ()).addr(),
-        "K32EnumProcessModulesEx" => (k32_enum_process_modules_ex as *const ()).addr(),
-        "K32GetMappedFileNameW" => (stub_k32_get_mapped_file_name_w as *const ()).addr(),
-        "K32GetProcessImageFileNameW" => (stub_k32_get_process_image_file_name_w as *const ()).addr(),
-        "K32QueryWorkingSet" => (stub_k32_query_working_set as *const ()).addr(),
-        "LoadResource" => (super::k32_load_resource as *const ()).addr(),
-        "LockResource" => (super::k32_lock_resource as *const ()).addr(),
-        "Module32NextW" => (stub_module32_next_w as *const ()).addr(),
-        "MoveFileExW" => (crate::win32::kernel32::k32_move_file_ex_w as *const ()).addr(),
-        "MoveFileW" => (crate::win32::kernel32::k32_move_file_w as *const ()).addr(),
-        "OpenEventA" => (k32_open_event_a as *const ()).addr(),
-        "OpenEventW" => (k32_open_event_w as *const ()).addr(),
-        "OpenFileById" => (stub_open_file_by_id as *const ()).addr(),
-        "OpenFileMappingW" => (super::k32_open_file_mapping_w as *const ()).addr(),
-        "OpenThread" => (super::win64_open_thread as *const ()).addr(),
-        "PeekNamedPipe" => (crate::ipc::named_pipe::k32_peek_named_pipe as *const ()).addr(),
-        "QueryDosDeviceW" => (k32_query_dos_device_w as *const ()).addr(),
-        "QueueUserAPC" => (stub_queue_user_a_p_c as *const ()).addr(),
-        "ReadConsoleA" => (stub_read_console_a as *const ()).addr(),
-        "ReadConsoleInputA" => (stub_read_console_input_a as *const ()).addr(),
-        "ReadConsoleInputW" => (stub_read_console_input_w as *const ()).addr(),
-        "ReadConsoleW" => (stub_read_console_w as *const ()).addr(),
-        "ReadProcessMemory" => (k32_read_process_memory as *const ()).addr(),
-        "RegisterWaitForSingleObject" => (crate::win32::kernel32::k32_register_wait_for_single_object as *const ()).addr(),
-        "PathCchCombineEx" => (crate::win32::kernel32::k32_path_cch_combine_ex as *const ()).addr(),
-        "PathCchRemoveFileSpec" => (crate::win32::kernel32::k32_path_cch_remove_file_spec as *const ()).addr(),
-        "ReplaceFileA" => (crate::win32::kernel32::k32_replace_file_a as *const ()).addr(),
-        "ReplaceFileW" => (crate::win32::kernel32::k32_replace_file_w as *const ()).addr(),
-        "RtlAddFunctionTable" => (stub_rtl_add_function_table as *const ()).addr(),
-        "RtlCaptureStackBackTrace" => (stub_rtl_capture_stack_back_trace as *const ()).addr(),
-        "RtlRestoreContext" => (super::win64_rtl_restore_context as *const ()).addr(),
-        "RtlUnwind" => (stub_rtl_unwind as *const ()).addr(),
-        "SetConsoleTextAttribute" => (stub_set_console_text_attribute as *const ()).addr(),
-        "SetFileInformationByHandle" => (stub_set_file_information_by_handle as *const ()).addr(),
-        "DosDateTimeToFileTime" => (k32_dos_date_time_to_file_time as *const ()).addr(),
-        "OpenMutexW" => (super::sync::win64_open_mutex_w as *const ()).addr(),
-        "IsThreadAFiber" => (stub_is_thread_a_fiber as *const ()).addr(),
-        "ReadFileEx" => (stub_read_file_ex as *const ()).addr(),
-        "EnumUILanguagesW" => (stub_enum_ui_languages_w as *const ()).addr(),
-        "GetSystemDefaultLangID" => (stub_get_system_default_lang_id as *const ()).addr(),
-        "SetFileAttributesA" => (stub_set_file_attributes_a as *const ()).addr(),
-        "OpenSemaphoreW" => (super::sync::win64_open_semaphore_w as *const ()).addr(),
-        "VirtualUnlock" => (stub_virtual_unlock as *const ()).addr(),
-        "SetupComm" => (stub_setup_comm as *const ()).addr(),
-        "GetCommTimeouts" => (stub_get_comm_timeouts as *const ()).addr(),
-        "SetCommMask" => (stub_set_comm_mask as *const ()).addr(),
-        "QueryDosDeviceA" => (stub_query_dos_device_a as *const ()).addr(),
-        "Module32First" => (stub_module32_first as *const ()).addr(),
-        "Module32Next" => (stub_module32_next as *const ()).addr(),
-        "Wow64RevertWow64FsRedirection" => (stub_wow64_revert_fs_redir as *const ()).addr(),
-        "GetFirmwareEnvironmentVariableA" => (stub_get_firmware_env_var_a as *const ()).addr(),
-        "GetVolumeInformationA" => (k32_get_volume_information_a as *const ()).addr(),
-        "GetCPInfoExW" => (stub_get_cp_info_ex_w as *const ()).addr(),
-
-        "SetProcessInformation" => (k32_set_process_information as *const ()).addr(),
-        "SetThreadContext" => (stub_set_thread_context as *const ()).addr(),
-        "SetThreadDescription" => (k32_set_thread_description as *const ()).addr(),
-        "SetThreadInformation" => (k32_set_thread_information as *const ()).addr(),
-        "SetThreadStackGuarantee" => (k32_set_thread_stack_guarantee as *const ()).addr(),
-        "SetThreadpoolThreadMaximum" => (stub_set_threadpool_thread_maximum as *const ()).addr(),
-        "SetThreadpoolThreadMinimum" => (k32_set_threadpool_thread_minimum as *const ()).addr(),
-        "SetThreadpoolTimer" => (crate::win32::kernel32::k32_set_threadpool_timer as *const ()).addr(),
-        "SetThreadpoolWait" => (crate::win32::kernel32::k32_set_threadpool_wait as *const ()).addr(),
-        "SetWaitableTimer" => (crate::win32::kernel32::k32_set_waitable_timer as *const ()).addr(),
-        "SizeofResource" => (super::k32_sizeof_resource as *const ()).addr(),
-        "StartThreadpoolIo" => (stub_start_threadpool_io as *const ()).addr(),
-        "SubmitThreadpoolWork" => (crate::win32::kernel32::k32_submit_threadpool_work as *const ()).addr(),
-        "SuspendThread" => (crate::runtime::thread::suspend::k32_suspend_thread as *const ()).addr(),
-        "SwitchToFiber" => (stub_switch_to_fiber as *const ()).addr(),
-        "SystemTimeToFileTime" => (k32_system_time_to_file_time as *const ()).addr(),
-        "SystemTimeToTzSpecificLocalTime" => {
-            (k32_system_time_to_tz_specific_local_time as *const ()).addr()
+define_stub_resolver! {
+    /// resolve_kernel32_stub - Mengembalikan alamat stub terinstrumentasi untuk simbol dingin `kernel32.dll`.
+    pub fn resolve_kernel32_stub(name: &str) -> VirtualAddress for "kernel32.dll" {
+        custom {
+            "ActivateActCtx" => k32_activate_act_ctx,
+            "AddRefActCtx" | "ReleaseActCtx" => k32_add_ref_or_release_act_ctx,
+            "CreateActCtxA" | "CreateActCtxW" => k32_create_act_ctx,
+            "DeactivateActCtx" => k32_deactivate_act_ctx,
+            "FindActCtxSectionStringW" => k32_find_act_ctx_section_string_w,
+            "GetCurrentActCtx" => k32_get_current_act_ctx,
+            "QueryActCtxW" => k32_query_act_ctx_w,
+            "CancelIo" => k32_cancel_io,
+            "CloseThreadpoolTimer" => crate::win32::kernel32::k32_close_threadpool_timer,
+            "CloseThreadpoolWait" => crate::win32::kernel32::k32_close_threadpool_wait,
+            "CloseThreadpoolWork" => crate::win32::kernel32::k32_close_threadpool_work,
+            "CopyFileW" => crate::win32::kernel32::k32_copy_file_w,
+            "CreateThreadpool" => k32_create_threadpool,
+            "CreateThreadpoolCleanupGroup" => k32_create_threadpool_cleanup_group,
+            "CreateThreadpoolTimer" => crate::win32::kernel32::k32_create_threadpool_timer,
+            "CreateThreadpoolWait" => crate::win32::kernel32::k32_create_threadpool_wait,
+            "CreateThreadpoolWork" => crate::win32::kernel32::k32_create_threadpool_work,
+            "FileTimeToLocalFileTime" => k32_file_time_to_local_file_time,
+            "FileTimeToSystemTime" => k32_file_time_to_system_time,
+            "FindResourceA" => super::k32_find_resource_a,
+            "FindResourceExA" => super::k32_find_resource_ex_a,
+            "FindResourceExW" => super::resources::k32_find_resource_ex_w,
+            "FindResourceW" => super::resources::k32_find_resource_w,
+            "CancelSynchronousIo" => super::k32_cancel_synchronous_io,
+            "GetCurrentThreadStackLimits" => super::k32_get_current_thread_stack_limits,
+            "K32EnumDeviceDrivers" => super::k32_enum_device_drivers,
+            "K32GetDeviceDriverBaseNameW" => super::k32_get_device_driver_base_name_w,
+            "wine_get_unix_file_name" => super::resources::k32_wine_get_unix_file_name,
+            "wine_get_dos_file_name" => super::resources::k32_wine_get_dos_file_name,
+            "ReadDirectoryChangesW" => super::resources::k32_read_directory_changes_w,
+            "GetSystemWow64DirectoryW" => super::resources::k32_get_system_wow64_directory_w,
+            "GetSystemWindowsDirectoryW" => super::resources::k32_get_system_windows_directory_w,
+            "IsBadCodePtr" => super::resources::k32_is_bad_code_ptr,
+            "GlobalAddAtomW" => super::resources::k32_global_add_atom_w,
+            "GlobalFindAtomW" => super::resources::k32_global_find_atom_w,
+            "CreateJobObjectA" => super::resources::k32_create_job_object_a,
+            "FlsGetValue2" => super::win64_fls_get_value,
+            "FormatMessageW" => k32_format_message_w,
+            "GetDynamicTimeZoneInformation" => k32_get_dynamic_time_zone_information,
+            "GetFileInformationByHandle" => k32_get_file_information_by_handle,
+            "GetLocaleInfoW" => k32_get_locale_info_w,
+            "GetLogicalProcessorInformation" => k32_get_logical_processor_information,
+            "GetLogicalProcessorInformationEx" => k32_get_logical_processor_information_ex,
+            "GetOverlappedResult" => k32_get_overlapped_result,
+            "GetProcessInformation" => k32_get_process_information,
+            "GetSystemPowerStatus" => k32_get_system_power_status,
+            "GetSystemTimePreciseAsFileTime" => super::win64_get_system_time_as_file_time,
+            "GetTempPath2W" => super::win64_get_temp_path_w,
+            "GetThreadContext" => crate::runtime::thread::suspend::k32_get_thread_context,
+            "GetThreadDescription" => k32_get_thread_description,
+            "GetThreadInformation" => k32_get_thread_information,
+            "GlobalMemoryStatus" => k32_global_memory_status,
+            "K32EnumProcessModules" => k32_enum_process_modules,
+            "K32EnumProcessModulesEx" => k32_enum_process_modules_ex,
+            "LoadResource" => super::k32_load_resource,
+            "LockResource" => super::k32_lock_resource,
+            "MoveFileExW" => crate::win32::kernel32::k32_move_file_ex_w,
+            "MoveFileW" => crate::win32::kernel32::k32_move_file_w,
+            "OpenEventA" => k32_open_event_a,
+            "OpenEventW" => k32_open_event_w,
+            "OpenFileMappingW" => super::k32_open_file_mapping_w,
+            "OpenThread" => super::win64_open_thread,
+            "PeekNamedPipe" => crate::ipc::named_pipe::k32_peek_named_pipe,
+            "QueryDosDeviceW" => k32_query_dos_device_w,
+            "ReadProcessMemory" => k32_read_process_memory,
+            "RegisterWaitForSingleObject" => crate::win32::kernel32::k32_register_wait_for_single_object,
+            "PathCchCombineEx" => crate::win32::kernel32::k32_path_cch_combine_ex,
+            "PathCchRemoveFileSpec" => crate::win32::kernel32::k32_path_cch_remove_file_spec,
+            "ReplaceFileA" => crate::win32::kernel32::k32_replace_file_a,
+            "ReplaceFileW" => crate::win32::kernel32::k32_replace_file_w,
+            "RtlRestoreContext" => super::win64_rtl_restore_context,
+            "DosDateTimeToFileTime" => k32_dos_date_time_to_file_time,
+            "OpenMutexW" => super::sync::win64_open_mutex_w,
+            "GetSystemDefaultLangID" => stub_get_system_default_lang_id,
+            "OpenSemaphoreW" => super::sync::win64_open_semaphore_w,
+            "GetVolumeInformationA" => k32_get_volume_information_a,
+            "SetProcessInformation" => k32_set_process_information,
+            "SetThreadDescription" => k32_set_thread_description,
+            "SetThreadInformation" => k32_set_thread_information,
+            "SetThreadStackGuarantee" => k32_set_thread_stack_guarantee,
+            "SetThreadpoolThreadMinimum" => k32_set_threadpool_thread_minimum,
+            "SetThreadpoolTimer" => crate::win32::kernel32::k32_set_threadpool_timer,
+            "SetThreadpoolWait" => crate::win32::kernel32::k32_set_threadpool_wait,
+            "SetWaitableTimer" => crate::win32::kernel32::k32_set_waitable_timer,
+            "SizeofResource" => super::k32_sizeof_resource,
+            "SubmitThreadpoolWork" => crate::win32::kernel32::k32_submit_threadpool_work,
+            "SuspendThread" => crate::runtime::thread::suspend::k32_suspend_thread,
+            "SystemTimeToFileTime" => k32_system_time_to_file_time,
+            "SystemTimeToTzSpecificLocalTime" => k32_system_time_to_tz_specific_local_time,
+            "VirtualQueryEx" => super::memory::win64_virtual_query_ex,
         }
-        "TerminateThread" => (stub_terminate_thread as *const ()).addr(),
-        "Thread32Next" => (stub_thread32_next as *const ()).addr(),
-        "VirtualProtectEx" => (stub_virtual_protect_ex as *const ()).addr(),
-        "VirtualQueryEx" => (super::memory::win64_virtual_query_ex as *const ()).addr(),
-        "Wow64DisableWow64FsRedirection" => (stub_wow64_disable_wow64_fs_redirection as *const ()).addr(),
-        "Wow64EnableWow64FsRedirection" => (stub_wow64_enable_wow64_fs_redirection as *const ()).addr(),
-        _ => return None,
-    };
-    Some(VirtualAddress::new(u64::try_from(addr).ok()?))
+        traced {
+            "AttachConsole" => stub_attach_console => StubReturnKind::Win32Error(120),
+            "CloseThreadpool" => stub_close_threadpool => StubReturnKind::Zero,
+            "CloseThreadpoolCleanupGroup" => stub_close_threadpool_cleanup_group => StubReturnKind::Zero,
+            "CloseThreadpoolCleanupGroupMembers" => stub_close_threadpool_cleanup_group_members => StubReturnKind::Zero,
+            "CloseThreadpoolIo" => stub_close_threadpool_io => StubReturnKind::Zero,
+            "ConvertFiberToThread" => stub_convert_fiber_to_thread => StubReturnKind::Win32Error(120),
+            "ConvertThreadToFiber" => stub_convert_thread_to_fiber => StubReturnKind::Win32Error(120),
+            "CreateFiber" => stub_create_fiber => StubReturnKind::Win32Error(120),
+            "CreateThreadpoolIo" => stub_create_threadpool_io => StubReturnKind::Win32Error(120),
+            "CreateWaitableTimerA" => stub_create_waitable_timer_a => StubReturnKind::Win32Error(120),
+            "DebugBreak" => stub_debug_break => StubReturnKind::Win32Error(120),
+            "DeleteFiber" => stub_delete_fiber => StubReturnKind::Win32Error(120),
+            "EnumResourceNamesW" => stub_enum_resource_names_w => StubReturnKind::Win32Error(120),
+            "EnumSystemFirmwareTables" => stub_enum_system_firmware_tables => StubReturnKind::Win32Error(120),
+            "EnumSystemLocalesW" => stub_enum_system_locales_w => StubReturnKind::Win32Error(120),
+            "FlushConsoleInputBuffer" => stub_flush_console_input_buffer => StubReturnKind::Win32Error(120),
+            "GetConsoleScreenBufferInfo" => stub_get_console_screen_buffer_info => StubReturnKind::Win32Error(120),
+            "GetDateFormatW" => stub_get_date_format_w => StubReturnKind::Win32Error(120),
+            "GetFinalPathNameByHandleA" => stub_get_final_path_name_by_handle_a => StubReturnKind::Win32Error(120),
+            "GetFinalPathNameByHandleW" => stub_get_final_path_name_by_handle_w => StubReturnKind::Win32Error(120),
+            "GetSystemFirmwareTable" => stub_get_system_firmware_table => StubReturnKind::Win32Error(120),
+            "GetSystemTimes" => stub_get_system_times => StubReturnKind::Win32Error(120),
+            "GetTimeFormatW" => stub_get_time_format_w => StubReturnKind::Win32Error(120),
+            "HeapQueryInformation" => stub_heap_query_information => StubReturnKind::Win32Error(120),
+            "K32GetMappedFileNameW" => stub_k32_get_mapped_file_name_w => StubReturnKind::Win32Error(120),
+            "K32GetProcessImageFileNameW" => stub_k32_get_process_image_file_name_w => StubReturnKind::Win32Error(120),
+            "K32QueryWorkingSet" => stub_k32_query_working_set => StubReturnKind::Win32Error(120),
+            "Module32NextW" => stub_module32_next_w => StubReturnKind::Win32Error(120),
+            "OpenFileById" => stub_open_file_by_id => StubReturnKind::Win32Error(120),
+            "QueueUserAPC" => stub_queue_user_a_p_c => StubReturnKind::Win32Error(120),
+            "ReadConsoleA" => stub_read_console_a => StubReturnKind::Win32Error(120),
+            "ReadConsoleInputA" => stub_read_console_input_a => StubReturnKind::Win32Error(120),
+            "ReadConsoleInputW" => stub_read_console_input_w => StubReturnKind::Win32Error(120),
+            "ReadConsoleW" => stub_read_console_w => StubReturnKind::Win32Error(120),
+            "RtlAddFunctionTable" => stub_rtl_add_function_table => StubReturnKind::Win32Error(120),
+            "RtlCaptureStackBackTrace" => stub_rtl_capture_stack_back_trace => StubReturnKind::Win32Error(120),
+            "RtlUnwind" => stub_rtl_unwind => StubReturnKind::Win32Error(120),
+            "SetConsoleTextAttribute" => stub_set_console_text_attribute => StubReturnKind::Win32Error(120),
+            "SetFileInformationByHandle" => stub_set_file_information_by_handle => StubReturnKind::Win32Error(120),
+            "IsThreadAFiber" => stub_is_thread_a_fiber => StubReturnKind::Zero,
+            "ReadFileEx" => stub_read_file_ex => StubReturnKind::Zero,
+            "EnumUILanguagesW" => stub_enum_ui_languages_w => StubReturnKind::Zero,
+            "SetFileAttributesA" => stub_set_file_attributes_a => StubReturnKind::Zero,
+            "VirtualUnlock" => stub_virtual_unlock => StubReturnKind::Zero,
+            "SetupComm" => stub_setup_comm => StubReturnKind::Zero,
+            "GetCommTimeouts" => stub_get_comm_timeouts => StubReturnKind::Zero,
+            "SetCommMask" => stub_set_comm_mask => StubReturnKind::Zero,
+            "QueryDosDeviceA" => stub_query_dos_device_a => StubReturnKind::Zero,
+            "Module32First" => stub_module32_first => StubReturnKind::Zero,
+            "Module32Next" => stub_module32_next => StubReturnKind::Zero,
+            "Wow64RevertWow64FsRedirection" => stub_wow64_revert_fs_redir => StubReturnKind::Zero,
+            "GetFirmwareEnvironmentVariableA" => stub_get_firmware_env_var_a => StubReturnKind::Zero,
+            "GetCPInfoExW" => stub_get_cp_info_ex_w => StubReturnKind::Zero,
+            "SetThreadContext" => stub_set_thread_context => StubReturnKind::Win32Error(120),
+            "SetThreadpoolThreadMaximum" => stub_set_threadpool_thread_maximum => StubReturnKind::Zero,
+            "StartThreadpoolIo" => stub_start_threadpool_io => StubReturnKind::Win32Error(120),
+            "SwitchToFiber" => stub_switch_to_fiber => StubReturnKind::Win32Error(120),
+            "TerminateThread" => stub_terminate_thread => StubReturnKind::Win32Error(120),
+            "Thread32Next" => stub_thread32_next => StubReturnKind::Win32Error(120),
+            "VirtualProtectEx" => stub_virtual_protect_ex => StubReturnKind::Win32Error(120),
+            "Wow64DisableWow64FsRedirection" => stub_wow64_disable_wow64_fs_redirection => StubReturnKind::Win32Error(120),
+            "Wow64EnableWow64FsRedirection" => stub_wow64_enable_wow64_fs_redirection => StubReturnKind::One,
+        }
+    }
 }

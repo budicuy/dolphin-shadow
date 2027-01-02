@@ -9,7 +9,7 @@ use super::{
     window_screen_origin,
 };
 use windows_runtime::input::window_types::WindowHandle;
-use linux_host::define_traced_stub;
+use linux_host::define_stub_resolver;
 use linux_host::debug::stub_log::StubReturnKind;
 use windows_runtime::input::window_types::RectLayout;
 
@@ -388,54 +388,6 @@ pub(super) extern "win64" fn u32_get_ancestor(hwnd: u64, _flags: u32) -> u64 {
     hwnd
 }
 
-define_traced_stub!(u32_5b_stub_000, "user32.dll", "BeginPaint", StubReturnKind::Zero);
-define_traced_stub!(u32_5b_stub_001, "user32.dll", "BringWindowToTop", StubReturnKind::Zero);
-define_traced_stub!(u32_5b_stub_004, "user32.dll", "CharToOemBuffW", StubReturnKind::Zero);
-define_traced_stub!(u32_5b_stub_006, "user32.dll", "CloseDesktop", StubReturnKind::Zero);
-define_traced_stub!(u32_5b_stub_007, "user32.dll", "CloseTouchInputHandle", StubReturnKind::Zero);
-define_traced_stub!(u32_5b_stub_008, "user32.dll", "CloseWindowStation", StubReturnKind::Zero);
-define_traced_stub!(u32_5b_stub_009, "user32.dll", "CreateCaret", StubReturnKind::Zero);
-define_traced_stub!(u32_5b_stub_010, "user32.dll", "CreateDesktopW", StubReturnKind::Zero);
-define_traced_stub!(u32_5b_stub_011, "user32.dll", "CreateDialogParamW", StubReturnKind::Zero);
-define_traced_stub!(u32_5b_stub_012, "user32.dll", "CreatePopupMenu", StubReturnKind::Zero);
-define_traced_stub!(u32_5b_stub_013, "user32.dll", "CreateWindowStationW", StubReturnKind::Zero);
-define_traced_stub!(u32_5b_stub_014, "user32.dll", "DdeClientTransaction", StubReturnKind::Zero);
-define_traced_stub!(u32_5b_stub_015, "user32.dll", "DdeConnect", StubReturnKind::Zero);
-define_traced_stub!(u32_5b_stub_016, "user32.dll", "DdeCreateStringHandleW", StubReturnKind::Zero);
-define_traced_stub!(u32_5b_stub_017, "user32.dll", "DdeDisconnect", StubReturnKind::Zero);
-define_traced_stub!(u32_5b_stub_018, "user32.dll", "DdeFreeStringHandle", StubReturnKind::Zero);
-define_traced_stub!(u32_5b_stub_019, "user32.dll", "DdeGetLastError", StubReturnKind::Zero);
-define_traced_stub!(u32_5b_stub_020, "user32.dll", "DdeInitializeW", StubReturnKind::Zero);
-define_traced_stub!(u32_5b_stub_021, "user32.dll", "DdeUninitialize", StubReturnKind::Zero);
-define_traced_stub!(u32_5b_stub_022, "user32.dll", "DefRawInputProc", StubReturnKind::Zero);
-define_traced_stub!(u32_5b_stub_023, "user32.dll", "DestroyCaret", StubReturnKind::Zero);
-define_traced_stub!(u32_5b_stub_024, "user32.dll", "DestroyMenu", StubReturnKind::Zero);
-define_traced_stub!(u32_5b_stub_025, "user32.dll", "DrawEdge", StubReturnKind::Zero);
-define_traced_stub!(u32_5b_stub_026, "user32.dll", "DrawFocusRect", StubReturnKind::Zero);
-define_traced_stub!(u32_5b_stub_027, "user32.dll", "DrawFrameControl", StubReturnKind::Zero);
-define_traced_stub!(u32_5b_stub_028, "user32.dll", "DrawIconEx", StubReturnKind::Zero);
-define_traced_stub!(u32_5b_stub_029, "user32.dll", "DrawTextExW", StubReturnKind::Zero);
-define_traced_stub!(u32_5b_stub_030, "user32.dll", "EnableMenuItem", StubReturnKind::Zero);
-define_traced_stub!(u32_5b_stub_032, "user32.dll", "EndMenu", StubReturnKind::Zero);
-define_traced_stub!(u32_5b_stub_033, "user32.dll", "EndPaint", StubReturnKind::Zero);
-define_traced_stub!(u32_5b_stub_037, "user32.dll", "ExitWindowsEx", StubReturnKind::Zero);
-define_traced_stub!(u32_5b_stub_038, "user32.dll", "FillRect", StubReturnKind::Zero);
-define_traced_stub!(u32_5b_stub_039, "user32.dll", "FindWindowExW", StubReturnKind::Zero);
-define_traced_stub!(u32_5b_stub_040, "user32.dll", "FindWindowW", StubReturnKind::Zero);
-define_traced_stub!(u32_5b_stub_041, "user32.dll", "FlashWindowEx", StubReturnKind::Zero);
-define_traced_stub!(u32_5b_stub_042, "user32.dll", "FrameRect", StubReturnKind::Zero);
-define_traced_stub!(u32_5b_stub_046, "user32.dll", "GetClassLongPtrW", StubReturnKind::Zero);
-define_traced_stub!(u32_5b_stub_048, "user32.dll", "GetCursorInfo", StubReturnKind::Zero);
-define_traced_stub!(u32_5b_stub_049, "user32.dll", "GetDlgItem", StubReturnKind::Zero);
-define_traced_stub!(u32_5b_stub_050, "user32.dll", "GetDlgItemTextW", StubReturnKind::Zero);
-define_traced_stub!(u32_5b_stub_051, "user32.dll", "GetGuiResources", StubReturnKind::Zero);
-define_traced_stub!(u32_5b_stub_054, "user32.dll", "GetKeyboardLayoutList", StubReturnKind::Zero);
-define_traced_stub!(u32_5b_stub_056, "user32.dll", "GetLayeredWindowAttributes", StubReturnKind::Zero);
-define_traced_stub!(u32_5b_stub_057, "user32.dll", "GetMenuInfo", StubReturnKind::Zero);
-define_traced_stub!(u32_5b_stub_058, "user32.dll", "GetMenuItemCount", StubReturnKind::Zero);
-define_traced_stub!(u32_5b_stub_059, "user32.dll", "GetMenuItemInfoW", StubReturnKind::Zero);
-define_traced_stub!(u32_5b_stub_060, "user32.dll", "GetMenuState", StubReturnKind::Zero);
-define_traced_stub!(u32_5b_stub_062, "user32.dll", "GetSubMenu", StubReturnKind::Zero);
 extern "win64" fn u32_get_sys_color_brush(n_index: i32) -> u64 {
     let h = if (0..=30).contains(&n_index) {
         0x0010_0100u64.wrapping_add(u64::try_from(n_index).unwrap_or(0))
@@ -589,49 +541,6 @@ pub(super) extern "win64" fn u32_get_window_info(hwnd: u64, pwi: *mut u8) -> i32
     1
 }
 
-define_traced_stub!(u32_5b_stub_065, "user32.dll", "GetSystemMenu", StubReturnKind::Zero);
-define_traced_stub!(u32_5b_stub_067, "user32.dll", "GetUserObjectSecurity", StubReturnKind::Zero);
-define_traced_stub!(u32_5b_stub_070, "user32.dll", "GetWindowRgn", StubReturnKind::Zero);
-define_traced_stub!(u32_5b_stub_074, "user32.dll", "InsertMenuItemW", StubReturnKind::Zero);
-define_traced_stub!(u32_5b_stub_076, "user32.dll", "InvertRect", StubReturnKind::Zero);
-define_traced_stub!(u32_5b_stub_078, "user32.dll", "IsDialogMessageW", StubReturnKind::Zero);
-define_traced_stub!(u32_5b_stub_082, "user32.dll", "LoadStringW", StubReturnKind::Zero);
-define_traced_stub!(u32_5b_stub_085, "user32.dll", "MapWindowPoints", StubReturnKind::Zero);
-define_traced_stub!(u32_5b_stub_086, "user32.dll", "MessageBeep", StubReturnKind::Zero);
-define_traced_stub!(u32_5b_stub_087, "user32.dll", "NotifyWinEvent", StubReturnKind::Zero);
-define_traced_stub!(u32_5b_stub_088, "user32.dll", "OemToCharA", StubReturnKind::Zero);
-define_traced_stub!(u32_5b_stub_089, "user32.dll", "OemToCharBuffA", StubReturnKind::Zero);
-define_traced_stub!(u32_5b_stub_090, "user32.dll", "OpenInputDesktop", StubReturnKind::Zero);
-define_traced_stub!(u32_5b_stub_092, "user32.dll", "PrintWindow", StubReturnKind::Zero);
-define_traced_stub!(u32_5b_stub_093, "user32.dll", "RedrawWindow", StubReturnKind::Zero);
-define_traced_stub!(u32_5b_stub_095, "user32.dll", "RegisterHotKey", StubReturnKind::Zero);
-define_traced_stub!(u32_5b_stub_096, "user32.dll", "RegisterTouchWindow", StubReturnKind::Zero);
-define_traced_stub!(u32_5b_stub_099, "user32.dll", "SetCaretPos", StubReturnKind::Zero);
-define_traced_stub!(u32_5b_stub_101, "user32.dll", "SetMenuDefaultItem", StubReturnKind::Zero);
-define_traced_stub!(u32_5b_stub_102, "user32.dll", "SetMenuInfo", StubReturnKind::Zero);
-define_traced_stub!(u32_5b_stub_103, "user32.dll", "SetMenuItemInfoW", StubReturnKind::Zero);
-define_traced_stub!(u32_5b_stub_104, "user32.dll", "SetParent", StubReturnKind::Zero);
-define_traced_stub!(u32_5b_stub_105, "user32.dll", "SetProcessWindowStation", StubReturnKind::Zero);
-define_traced_stub!(u32_5b_stub_108, "user32.dll", "SetThreadDesktop", StubReturnKind::Zero);
-define_traced_stub!(u32_5b_stub_109, "user32.dll", "SetWinEventHook", StubReturnKind::Zero);
-define_traced_stub!(u32_5b_stub_110, "user32.dll", "SetWindowPlacement", StubReturnKind::Zero);
-define_traced_stub!(u32_5b_stub_111, "user32.dll", "SetWindowRgn", StubReturnKind::Zero);
-define_traced_stub!(u32_5b_stub_113, "user32.dll", "TrackPopupMenu", StubReturnKind::Zero);
-define_traced_stub!(u32_5b_stub_114, "user32.dll", "UnhookWinEvent", StubReturnKind::Zero);
-define_traced_stub!(u32_5b_stub_115, "user32.dll", "UnregisterHotKey", StubReturnKind::Zero);
-define_traced_stub!(u32_5b_stub_116, "user32.dll", "UpdateLayeredWindow", StubReturnKind::Zero);
-define_traced_stub!(u32_5b_stub_117, "user32.dll", "WindowFromPoint", StubReturnKind::Zero);
-
-/// resolve_user32_ext_symbol - Resolver 118 simbol tambahan `user32.dll` tambahan.
-///
-/// # Parameters
-/// - `name`: Nama ekspor `user32.dll`.
-///
-/// # Returns
-/// `Some(usize)` alamat handler bila simbol termasuk tambahan.
-///
-/// # Context
-/// Dipanggil sebagai fallback dari `user32_api::resolve_user32_symbol`.
 pub(super) extern "win64" fn u32_set_process_dpi_awareness_context(value: isize) -> i32 {
     if (-5..=-1).contains(&value) { 1 } else { 0 }
 }
@@ -642,133 +551,134 @@ pub(super) extern "win64" fn u32_set_process_dpi_awareness_internal(value: u32) 
     if value <= 2 { 0 } else { E_INVALIDARG }
 }
 
-pub fn resolve_user32_ext_symbol(name: &str) -> Option<usize> {
-    let raw = match name {
-        "BeginPaint" => (u32_5b_stub_000 as *const ()).addr(),
-        "BringWindowToTop" => (u32_5b_stub_001 as *const ()).addr(),
-        "CharLowerW" => (u32_char_lower_w as *const ()).addr(),
-        "CharNextW" => (u32_char_next_w as *const ()).addr(),
-        "CharToOemBuffW" => (u32_5b_stub_004 as *const ()).addr(),
-        "CharUpperW" => (u32_char_upper_w as *const ()).addr(),
-        "CloseDesktop" => (u32_5b_stub_006 as *const ()).addr(),
-        "CloseTouchInputHandle" => (u32_5b_stub_007 as *const ()).addr(),
-        "CloseWindowStation" => (u32_5b_stub_008 as *const ()).addr(),
-        "CreateCaret" => (u32_5b_stub_009 as *const ()).addr(),
-        "CreateDesktopW" => (u32_5b_stub_010 as *const ()).addr(),
-        "CreateDialogParamW" => (u32_5b_stub_011 as *const ()).addr(),
-        "CreatePopupMenu" => (u32_5b_stub_012 as *const ()).addr(),
-        "CreateWindowStationW" => (u32_5b_stub_013 as *const ()).addr(),
-        "DdeClientTransaction" => (u32_5b_stub_014 as *const ()).addr(),
-        "DdeConnect" => (u32_5b_stub_015 as *const ()).addr(),
-        "DdeCreateStringHandleW" => (u32_5b_stub_016 as *const ()).addr(),
-        "DdeDisconnect" => (u32_5b_stub_017 as *const ()).addr(),
-        "DdeFreeStringHandle" => (u32_5b_stub_018 as *const ()).addr(),
-        "DdeGetLastError" => (u32_5b_stub_019 as *const ()).addr(),
-        "DdeInitializeW" => (u32_5b_stub_020 as *const ()).addr(),
-        "DdeUninitialize" => (u32_5b_stub_021 as *const ()).addr(),
-        "DefRawInputProc" => (u32_5b_stub_022 as *const ()).addr(),
-        "DestroyCaret" => (u32_5b_stub_023 as *const ()).addr(),
-        "DestroyMenu" => (u32_5b_stub_024 as *const ()).addr(),
-        "DrawEdge" => (u32_5b_stub_025 as *const ()).addr(),
-        "DrawFocusRect" => (u32_5b_stub_026 as *const ()).addr(),
-        "DrawFrameControl" => (u32_5b_stub_027 as *const ()).addr(),
-        "DrawIconEx" => (u32_5b_stub_028 as *const ()).addr(),
-        "DrawTextExW" => (u32_5b_stub_029 as *const ()).addr(),
-        "EnableMenuItem" => (u32_5b_stub_030 as *const ()).addr(),
-        "EnableWindow" => (u32_enable_window as *const ()).addr(),
-        "SetProcessDpiAwarenessContext" => (u32_set_process_dpi_awareness_context as *const ()).addr(),
-        "SetProcessDpiAwarenessInternal" => (u32_set_process_dpi_awareness_internal as *const ()).addr(),
-        "EndMenu" => (u32_5b_stub_032 as *const ()).addr(),
-        "EndPaint" => (u32_5b_stub_033 as *const ()).addr(),
-        "EnumDisplayDevicesW" => (user32_enum_display_devices_w as *const ()).addr(),
-        "EnumDisplaySettingsExW" => (u32_enum_display_settings_ex_w as *const ()).addr(),
-        "EqualRect" => (u32_equal_rect as *const ()).addr(),
-        "ExitWindowsEx" => (u32_5b_stub_037 as *const ()).addr(),
-        "FillRect" => (u32_5b_stub_038 as *const ()).addr(),
-        "FindWindowExW" => (u32_5b_stub_039 as *const ()).addr(),
-        "FindWindowW" => (u32_5b_stub_040 as *const ()).addr(),
-        "FlashWindowEx" => (u32_5b_stub_041 as *const ()).addr(),
-        "FrameRect" => (u32_5b_stub_042 as *const ()).addr(),
-        "GetAncestor" => (u32_get_ancestor as *const ()).addr(),
-        "GetCapture" => (crate::win32::user32::user32_get_capture as *const ()).addr(),
-        "GetClassInfoExW" => (crate::win32::user32::user32_get_class_info_ex_w as *const ()).addr(),
-        "GetClassLongPtrW" => (u32_5b_stub_046 as *const ()).addr(),
-        "GetClipboardSequenceNumber" => {
-            (crate::win32::user32::user32_get_clipboard_sequence_number as *const ()).addr()
+define_stub_resolver! {
+    /// resolve_user32_ext_symbol - Resolver simbol tambahan `user32.dll`.
+    pub fn resolve_user32_ext_symbol(name: &str) -> usize for "user32.dll" {
+        custom {
+            "CharLowerW" => u32_char_lower_w,
+            "CharNextW" => u32_char_next_w,
+            "CharUpperW" => u32_char_upper_w,
+            "EnableWindow" => u32_enable_window,
+            "SetProcessDpiAwarenessContext" => u32_set_process_dpi_awareness_context,
+            "SetProcessDpiAwarenessInternal" => u32_set_process_dpi_awareness_internal,
+            "EnumDisplayDevicesW" => user32_enum_display_devices_w,
+            "EnumDisplaySettingsExW" => u32_enum_display_settings_ex_w,
+            "EqualRect" => u32_equal_rect,
+            "GetAncestor" => u32_get_ancestor,
+            "GetCapture" => crate::win32::user32::user32_get_capture,
+            "GetClassInfoExW" => crate::win32::user32::user32_get_class_info_ex_w,
+            "GetClipboardSequenceNumber" => crate::win32::user32::user32_get_clipboard_sequence_number,
+            "GetIconInfo" => crate::win32::user32::user32_get_icon_info,
+            "GetKeyboardLayout" => u32_get_keyboard_layout,
+            "GetKeyboardState" => u32_get_keyboard_state,
+            "GetPropW" => u32_get_prop_w,
+            "GetSysColor" => u32_get_sys_color,
+            "GetSysColorBrush" => u32_get_sys_color_brush,
+            "GetTopWindow" => u32_get_top_window,
+            "GetWindow" => u32_get_window,
+            "GetWindowInfo" => u32_get_window_info,
+            "GetWindowDC" => u32_get_window_dc,
+            "GetWindowTextLengthW" => u32_get_window_text_length_w,
+            "GetWindowTextW" => u32_get_window_text_w,
+            "InflateRect" => u32_inflate_rect,
+            "IntersectRect" => u32_intersect_rect,
+            "IsChild" => u32_is_child,
+            "IsRectEmpty" => u32_is_rect_empty,
+            "IsWindowEnabled" => u32_is_window_enabled,
+            "IsZoomed" => u32_is_zoomed,
+            "MapVirtualKeyExW" => u32_map_virtual_key_ex_w,
+            "MapVirtualKeyW" => u32_map_virtual_key_w,
+            "PostThreadMessageW" => u32_post_thread_message_w,
+            "RegisterClipboardFormatW" => u32_register_clipboard_format_w,
+            "RegisterWindowMessageW" => u32_register_window_message_w,
+            "RemovePropW" => u32_remove_prop_w,
+            "SetKeyboardState" => u32_set_keyboard_state,
+            "SetPropW" => u32_set_prop_w,
+            "SetRectEmpty" => u32_set_rect_empty,
+            "ToUnicodeEx" => u32_to_unicode_ex,
         }
-        "GetCursorInfo" => (u32_5b_stub_048 as *const ()).addr(),
-        "GetDlgItem" => (u32_5b_stub_049 as *const ()).addr(),
-        "GetDlgItemTextW" => (u32_5b_stub_050 as *const ()).addr(),
-        "GetGuiResources" => (u32_5b_stub_051 as *const ()).addr(),
-        "GetIconInfo" => (crate::win32::user32::user32_get_icon_info as *const ()).addr(),
-        "GetKeyboardLayout" => (u32_get_keyboard_layout as *const ()).addr(),
-        "GetKeyboardLayoutList" => (u32_5b_stub_054 as *const ()).addr(),
-        "GetKeyboardState" => (u32_get_keyboard_state as *const ()).addr(),
-        "GetLayeredWindowAttributes" => (u32_5b_stub_056 as *const ()).addr(),
-        "GetMenuInfo" => (u32_5b_stub_057 as *const ()).addr(),
-        "GetMenuItemCount" => (u32_5b_stub_058 as *const ()).addr(),
-        "GetMenuItemInfoW" => (u32_5b_stub_059 as *const ()).addr(),
-        "GetMenuState" => (u32_5b_stub_060 as *const ()).addr(),
-        "GetPropW" => (u32_get_prop_w as *const ()).addr(),
-        "GetSubMenu" => (u32_5b_stub_062 as *const ()).addr(),
-        "GetSysColor" => (u32_get_sys_color as *const ()).addr(),
-        "GetSysColorBrush" => (u32_get_sys_color_brush as *const ()).addr(),
-        "GetSystemMenu" => (u32_5b_stub_065 as *const ()).addr(),
-        "GetTopWindow" => (u32_get_top_window as *const ()).addr(),
-        "GetUserObjectSecurity" => (u32_5b_stub_067 as *const ()).addr(),
-        "GetWindow" => (u32_get_window as *const ()).addr(),
-        "GetWindowInfo" => (u32_get_window_info as *const ()).addr(),
-        "GetWindowDC" => (u32_get_window_dc as *const ()).addr(),
-        "GetWindowRgn" => (u32_5b_stub_070 as *const ()).addr(),
-        "GetWindowTextLengthW" => (u32_get_window_text_length_w as *const ()).addr(),
-        "GetWindowTextW" => (u32_get_window_text_w as *const ()).addr(),
-        "InflateRect" => (u32_inflate_rect as *const ()).addr(),
-        "InsertMenuItemW" => (u32_5b_stub_074 as *const ()).addr(),
-        "IntersectRect" => (u32_intersect_rect as *const ()).addr(),
-        "InvertRect" => (u32_5b_stub_076 as *const ()).addr(),
-        "IsChild" => (u32_is_child as *const ()).addr(),
-        "IsDialogMessageW" => (u32_5b_stub_078 as *const ()).addr(),
-        "IsRectEmpty" => (u32_is_rect_empty as *const ()).addr(),
-        "IsWindowEnabled" => (u32_is_window_enabled as *const ()).addr(),
-        "IsZoomed" => (u32_is_zoomed as *const ()).addr(),
-        "LoadStringW" => (u32_5b_stub_082 as *const ()).addr(),
-        "MapVirtualKeyExW" => (u32_map_virtual_key_ex_w as *const ()).addr(),
-        "MapVirtualKeyW" => (u32_map_virtual_key_w as *const ()).addr(),
-        "MapWindowPoints" => (u32_5b_stub_085 as *const ()).addr(),
-        "MessageBeep" => (u32_5b_stub_086 as *const ()).addr(),
-        "NotifyWinEvent" => (u32_5b_stub_087 as *const ()).addr(),
-        "OemToCharA" => (u32_5b_stub_088 as *const ()).addr(),
-        "OemToCharBuffA" => (u32_5b_stub_089 as *const ()).addr(),
-        "OpenInputDesktop" => (u32_5b_stub_090 as *const ()).addr(),
-        "PostThreadMessageW" => (u32_post_thread_message_w as *const ()).addr(),
-        "PrintWindow" => (u32_5b_stub_092 as *const ()).addr(),
-        "RedrawWindow" => (u32_5b_stub_093 as *const ()).addr(),
-        "RegisterClipboardFormatW" => (u32_register_clipboard_format_w as *const ()).addr(),
-        "RegisterHotKey" => (u32_5b_stub_095 as *const ()).addr(),
-        "RegisterTouchWindow" => (u32_5b_stub_096 as *const ()).addr(),
-        "RegisterWindowMessageW" => (u32_register_window_message_w as *const ()).addr(),
-        "RemovePropW" => (u32_remove_prop_w as *const ()).addr(),
-        "SetCaretPos" => (u32_5b_stub_099 as *const ()).addr(),
-        "SetKeyboardState" => (u32_set_keyboard_state as *const ()).addr(),
-        "SetMenuDefaultItem" => (u32_5b_stub_101 as *const ()).addr(),
-        "SetMenuInfo" => (u32_5b_stub_102 as *const ()).addr(),
-        "SetMenuItemInfoW" => (u32_5b_stub_103 as *const ()).addr(),
-        "SetParent" => (u32_5b_stub_104 as *const ()).addr(),
-        "SetProcessWindowStation" => (u32_5b_stub_105 as *const ()).addr(),
-        "SetPropW" => (u32_set_prop_w as *const ()).addr(),
-        "SetRectEmpty" => (u32_set_rect_empty as *const ()).addr(),
-        "SetThreadDesktop" => (u32_5b_stub_108 as *const ()).addr(),
-        "SetWinEventHook" => (u32_5b_stub_109 as *const ()).addr(),
-        "SetWindowPlacement" => (u32_5b_stub_110 as *const ()).addr(),
-        "SetWindowRgn" => (u32_5b_stub_111 as *const ()).addr(),
-        "ToUnicodeEx" => (u32_to_unicode_ex as *const ()).addr(),
-        "TrackPopupMenu" => (u32_5b_stub_113 as *const ()).addr(),
-        "UnhookWinEvent" => (u32_5b_stub_114 as *const ()).addr(),
-        "UnregisterHotKey" => (u32_5b_stub_115 as *const ()).addr(),
-        "UpdateLayeredWindow" => (u32_5b_stub_116 as *const ()).addr(),
-        "WindowFromPoint" => (u32_5b_stub_117 as *const ()).addr(),
-        _ => return None,
-    };
-    Some(raw)
+        traced {
+            "BeginPaint" => u32_5b_stub_000 => StubReturnKind::Zero,
+            "BringWindowToTop" => u32_5b_stub_001 => StubReturnKind::Zero,
+            "CharToOemBuffW" => u32_5b_stub_004 => StubReturnKind::Zero,
+            "CloseDesktop" => u32_5b_stub_006 => StubReturnKind::Zero,
+            "CloseTouchInputHandle" => u32_5b_stub_007 => StubReturnKind::Zero,
+            "CloseWindowStation" => u32_5b_stub_008 => StubReturnKind::Zero,
+            "CreateCaret" => u32_5b_stub_009 => StubReturnKind::Zero,
+            "CreateDesktopW" => u32_5b_stub_010 => StubReturnKind::Zero,
+            "CreateDialogParamW" => u32_5b_stub_011 => StubReturnKind::Zero,
+            "CreatePopupMenu" => u32_5b_stub_012 => StubReturnKind::Zero,
+            "CreateWindowStationW" => u32_5b_stub_013 => StubReturnKind::Zero,
+            "DdeClientTransaction" => u32_5b_stub_014 => StubReturnKind::Zero,
+            "DdeConnect" => u32_5b_stub_015 => StubReturnKind::Zero,
+            "DdeCreateStringHandleW" => u32_5b_stub_016 => StubReturnKind::Zero,
+            "DdeDisconnect" => u32_5b_stub_017 => StubReturnKind::Zero,
+            "DdeFreeStringHandle" => u32_5b_stub_018 => StubReturnKind::Zero,
+            "DdeGetLastError" => u32_5b_stub_019 => StubReturnKind::Zero,
+            "DdeInitializeW" => u32_5b_stub_020 => StubReturnKind::Zero,
+            "DdeUninitialize" => u32_5b_stub_021 => StubReturnKind::Zero,
+            "DefRawInputProc" => u32_5b_stub_022 => StubReturnKind::Zero,
+            "DestroyCaret" => u32_5b_stub_023 => StubReturnKind::Zero,
+            "DestroyMenu" => u32_5b_stub_024 => StubReturnKind::Zero,
+            "DrawEdge" => u32_5b_stub_025 => StubReturnKind::Zero,
+            "DrawFocusRect" => u32_5b_stub_026 => StubReturnKind::Zero,
+            "DrawFrameControl" => u32_5b_stub_027 => StubReturnKind::Zero,
+            "DrawIconEx" => u32_5b_stub_028 => StubReturnKind::Zero,
+            "DrawTextExW" => u32_5b_stub_029 => StubReturnKind::Zero,
+            "EnableMenuItem" => u32_5b_stub_030 => StubReturnKind::Zero,
+            "EndMenu" => u32_5b_stub_032 => StubReturnKind::Zero,
+            "EndPaint" => u32_5b_stub_033 => StubReturnKind::Zero,
+            "ExitWindowsEx" => u32_5b_stub_037 => StubReturnKind::Zero,
+            "FillRect" => u32_5b_stub_038 => StubReturnKind::Zero,
+            "FindWindowExW" => u32_5b_stub_039 => StubReturnKind::Zero,
+            "FindWindowW" => u32_5b_stub_040 => StubReturnKind::Zero,
+            "FlashWindowEx" => u32_5b_stub_041 => StubReturnKind::Zero,
+            "FrameRect" => u32_5b_stub_042 => StubReturnKind::Zero,
+            "GetClassLongPtrW" => u32_5b_stub_046 => StubReturnKind::Zero,
+            "GetCursorInfo" => u32_5b_stub_048 => StubReturnKind::Zero,
+            "GetDlgItem" => u32_5b_stub_049 => StubReturnKind::Zero,
+            "GetDlgItemTextW" => u32_5b_stub_050 => StubReturnKind::Zero,
+            "GetGuiResources" => u32_5b_stub_051 => StubReturnKind::Zero,
+            "GetKeyboardLayoutList" => u32_5b_stub_054 => StubReturnKind::Zero,
+            "GetLayeredWindowAttributes" => u32_5b_stub_056 => StubReturnKind::Zero,
+            "GetMenuInfo" => u32_5b_stub_057 => StubReturnKind::Zero,
+            "GetMenuItemCount" => u32_5b_stub_058 => StubReturnKind::Zero,
+            "GetMenuItemInfoW" => u32_5b_stub_059 => StubReturnKind::Zero,
+            "GetMenuState" => u32_5b_stub_060 => StubReturnKind::Zero,
+            "GetSubMenu" => u32_5b_stub_062 => StubReturnKind::Zero,
+            "GetSystemMenu" => u32_5b_stub_065 => StubReturnKind::Zero,
+            "GetUserObjectSecurity" => u32_5b_stub_067 => StubReturnKind::Zero,
+            "GetWindowRgn" => u32_5b_stub_070 => StubReturnKind::Zero,
+            "InsertMenuItemW" => u32_5b_stub_074 => StubReturnKind::Zero,
+            "InvertRect" => u32_5b_stub_076 => StubReturnKind::Zero,
+            "IsDialogMessageW" => u32_5b_stub_078 => StubReturnKind::Zero,
+            "LoadStringW" => u32_5b_stub_082 => StubReturnKind::Zero,
+            "MapWindowPoints" => u32_5b_stub_085 => StubReturnKind::Zero,
+            "MessageBeep" => u32_5b_stub_086 => StubReturnKind::Zero,
+            "NotifyWinEvent" => u32_5b_stub_087 => StubReturnKind::Zero,
+            "OemToCharA" => u32_5b_stub_088 => StubReturnKind::Zero,
+            "OemToCharBuffA" => u32_5b_stub_089 => StubReturnKind::Zero,
+            "OpenInputDesktop" => u32_5b_stub_090 => StubReturnKind::Zero,
+            "PrintWindow" => u32_5b_stub_092 => StubReturnKind::Zero,
+            "RedrawWindow" => u32_5b_stub_093 => StubReturnKind::Zero,
+            "RegisterHotKey" => u32_5b_stub_095 => StubReturnKind::Zero,
+            "RegisterTouchWindow" => u32_5b_stub_096 => StubReturnKind::Zero,
+            "SetCaretPos" => u32_5b_stub_099 => StubReturnKind::Zero,
+            "SetMenuDefaultItem" => u32_5b_stub_101 => StubReturnKind::Zero,
+            "SetMenuInfo" => u32_5b_stub_102 => StubReturnKind::Zero,
+            "SetMenuItemInfoW" => u32_5b_stub_103 => StubReturnKind::Zero,
+            "SetParent" => u32_5b_stub_104 => StubReturnKind::Zero,
+            "SetProcessWindowStation" => u32_5b_stub_105 => StubReturnKind::Zero,
+            "SetThreadDesktop" => u32_5b_stub_108 => StubReturnKind::Zero,
+            "SetWinEventHook" => u32_5b_stub_109 => StubReturnKind::Zero,
+            "SetWindowPlacement" => u32_5b_stub_110 => StubReturnKind::Zero,
+            "SetWindowRgn" => u32_5b_stub_111 => StubReturnKind::Zero,
+            "TrackPopupMenu" => u32_5b_stub_113 => StubReturnKind::Zero,
+            "UnhookWinEvent" => u32_5b_stub_114 => StubReturnKind::Zero,
+            "UnregisterHotKey" => u32_5b_stub_115 => StubReturnKind::Zero,
+            "UpdateLayeredWindow" => u32_5b_stub_116 => StubReturnKind::Zero,
+            "WindowFromPoint" => u32_5b_stub_117 => StubReturnKind::Zero,
+        }
+    }
 }
 

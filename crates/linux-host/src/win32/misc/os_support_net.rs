@@ -2,9 +2,8 @@
 //! Implementasi `iphlpapi.dll` dan `wldap32.dll` (adapter jaringan & DNS host).
 
 use super::os_support::SockAddrInLayout;
-use crate::define_traced_stub;
+use crate::define_stub_resolver;
 use crate::debug::stub_log::StubReturnKind;
-use portable_executable::{SymbolLookup, VirtualAddress};
 
 /// IpAdapterUnicastAddressLayout - Layout ABI `IP_ADAPTER_UNICAST_ADDRESS_LH` Win64 (64 byte).
 #[repr(C)]
@@ -220,145 +219,80 @@ extern "win64" fn iphlpapi_get_adapters_addresses(
     0 // ERROR_SUCCESS
 }
 
-define_traced_stub!(iphlp_stub_info, "iphlpapi.dll", "GetAdaptersInfo", StubReturnKind::Win32Error(232));
-define_traced_stub!(iphlp_stub_tcp, "iphlpapi.dll", "GetExtendedTcpTable", StubReturnKind::Win32Error(120));
-define_traced_stub!(iphlp_stub_udp, "iphlpapi.dll", "GetExtendedUdpTable", StubReturnKind::Win32Error(120));
-define_traced_stub!(iphlp_stub_if_entry, "iphlpapi.dll", "GetIfEntry", StubReturnKind::Win32Error(120));
-define_traced_stub!(iphlp_stub_if_tbl, "iphlpapi.dll", "GetIfTable", StubReturnKind::Win32Error(232));
-define_traced_stub!(iphlp_stub_iface_info, "iphlpapi.dll", "GetInterfaceInfo", StubReturnKind::Win32Error(232));
-define_traced_stub!(iphlp_stub_ip_addr, "iphlpapi.dll", "GetIpAddrTable", StubReturnKind::Win32Error(232));
-define_traced_stub!(iphlp_stub_ip_fwd, "iphlpapi.dll", "GetIpForwardTable", StubReturnKind::Win32Error(232));
-define_traced_stub!(iphlp_stub_net_params, "iphlpapi.dll", "GetNetworkParams", StubReturnKind::Win32Error(232));
-define_traced_stub!(iphlp_stub_icmp_close, "iphlpapi.dll", "IcmpCloseHandle", StubReturnKind::One);
-define_traced_stub!(iphlp_stub_icmp_create, "iphlpapi.dll", "IcmpCreateFile", StubReturnKind::Zero);
-define_traced_stub!(iphlp_stub_icmp_send, "iphlpapi.dll", "IcmpSendEcho", StubReturnKind::Zero);
-define_traced_stub!(iphlp_stub_send_arp, "iphlpapi.dll", "SendARP", StubReturnKind::Win32Error(120));
-
-/// resolve_iphlpapi_symbol - Resolver modul builtin `iphlpapi.dll`.
-pub fn resolve_iphlpapi_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> {
-    let SymbolLookup::Name(name) = lookup else {
-        return None;
-    };
-    let addr = match name {
-        "GetAdaptersAddresses" => (iphlpapi_get_adapters_addresses as *const ()).addr(),
-        "GetAdaptersInfo" => (iphlp_stub_info as *const ()).addr(),
-        "GetExtendedTcpTable" => (iphlp_stub_tcp as *const ()).addr(),
-        "GetExtendedUdpTable" => (iphlp_stub_udp as *const ()).addr(),
-        "GetIfEntry" => (iphlp_stub_if_entry as *const ()).addr(),
-        "GetIfTable" => (iphlp_stub_if_tbl as *const ()).addr(),
-        "GetInterfaceInfo" => (iphlp_stub_iface_info as *const ()).addr(),
-        "GetIpAddrTable" => (iphlp_stub_ip_addr as *const ()).addr(),
-        "GetIpForwardTable" => (iphlp_stub_ip_fwd as *const ()).addr(),
-        "GetNetworkParams" => (iphlp_stub_net_params as *const ()).addr(),
-        "IcmpCloseHandle" => (iphlp_stub_icmp_close as *const ()).addr(),
-        "IcmpCreateFile" => (iphlp_stub_icmp_create as *const ()).addr(),
-        "IcmpSendEcho" | "IcmpSendEcho2" => (iphlp_stub_icmp_send as *const ()).addr(),
-        "SendARP" => (iphlp_stub_send_arp as *const ()).addr(),
-        _ => return resolve_iphlpapi_ext_symbol(name),
-    };
-    Some(VirtualAddress::new(u64::try_from(addr).ok()?))
+define_stub_resolver! {
+    /// resolve_iphlpapi_symbol - Resolver modul builtin `iphlpapi.dll`.
+    pub fn resolve_iphlpapi_symbol(lookup: SymbolLookup) for "iphlpapi.dll" {
+        custom {
+            "GetAdaptersAddresses" => iphlpapi_get_adapters_addresses,
+            "IcmpSendEcho2" => iphlp_stub_icmp_send,
+        }
+        traced {
+            "GetAdaptersInfo" => iphlp_stub_info => StubReturnKind::Win32Error(232),
+            "GetExtendedTcpTable" => iphlp_stub_tcp => StubReturnKind::Win32Error(120),
+            "GetExtendedUdpTable" => iphlp_stub_udp => StubReturnKind::Win32Error(120),
+            "GetIfEntry" => iphlp_stub_if_entry => StubReturnKind::Win32Error(120),
+            "GetIfTable" => iphlp_stub_if_tbl => StubReturnKind::Win32Error(232),
+            "GetInterfaceInfo" => iphlp_stub_iface_info => StubReturnKind::Win32Error(232),
+            "GetIpAddrTable" => iphlp_stub_ip_addr => StubReturnKind::Win32Error(232),
+            "GetIpForwardTable" => iphlp_stub_ip_fwd => StubReturnKind::Win32Error(232),
+            "GetNetworkParams" => iphlp_stub_net_params => StubReturnKind::Win32Error(232),
+            "IcmpCloseHandle" => iphlp_stub_icmp_close => StubReturnKind::One,
+            "IcmpCreateFile" => iphlp_stub_icmp_create => StubReturnKind::Zero,
+            "IcmpSendEcho" => iphlp_stub_icmp_send => StubReturnKind::Zero,
+            "SendARP" => iphlp_stub_send_arp => StubReturnKind::Win32Error(120),
+        }
+        fallback { resolve_iphlpapi_ext_symbol }
+    }
 }
 
-define_traced_stub!(ldap_ord_14, "wldap32.dll", "#14", StubReturnKind::Zero);
-define_traced_stub!(ldap_ord_26, "wldap32.dll", "#26", StubReturnKind::Zero);
-define_traced_stub!(ldap_ord_27, "wldap32.dll", "#27", StubReturnKind::Zero);
-define_traced_stub!(ldap_ord_41, "wldap32.dll", "#41", StubReturnKind::Zero);
-define_traced_stub!(ldap_ord_46, "wldap32.dll", "#46", StubReturnKind::Zero);
-define_traced_stub!(ldap_ord_79, "wldap32.dll", "#79", StubReturnKind::Zero);
-define_traced_stub!(ldap_ord_117, "wldap32.dll", "#117", StubReturnKind::Zero);
-define_traced_stub!(ldap_ord_127, "wldap32.dll", "#127", StubReturnKind::Zero);
-define_traced_stub!(ldap_ord_133, "wldap32.dll", "#133", StubReturnKind::Zero);
-define_traced_stub!(ldap_ord_142, "wldap32.dll", "#142", StubReturnKind::Zero);
-define_traced_stub!(ldap_ord_145, "wldap32.dll", "#145", StubReturnKind::Zero);
-define_traced_stub!(ldap_ord_147, "wldap32.dll", "#147", StubReturnKind::Zero);
-define_traced_stub!(ldap_ord_167, "wldap32.dll", "#167", StubReturnKind::Zero);
-define_traced_stub!(ldap_ord_208, "wldap32.dll", "#208", StubReturnKind::Zero);
-define_traced_stub!(ldap_ord_216, "wldap32.dll", "#216", StubReturnKind::Zero);
-define_traced_stub!(ldap_ord_22, "wldap32.dll", "#22", StubReturnKind::Zero);
-define_traced_stub!(ldap_ord_30, "wldap32.dll", "#30", StubReturnKind::Zero);
-define_traced_stub!(ldap_ord_32, "wldap32.dll", "#32", StubReturnKind::Zero);
-define_traced_stub!(ldap_ord_33, "wldap32.dll", "#33", StubReturnKind::Zero);
-define_traced_stub!(ldap_ord_35, "wldap32.dll", "#35", StubReturnKind::Zero);
-define_traced_stub!(ldap_ord_45, "wldap32.dll", "#45", StubReturnKind::Zero);
-define_traced_stub!(ldap_ord_50, "wldap32.dll", "#50", StubReturnKind::Zero);
-define_traced_stub!(ldap_ord_60, "wldap32.dll", "#60", StubReturnKind::Zero);
-define_traced_stub!(ldap_ord_143, "wldap32.dll", "#143", StubReturnKind::Zero);
-define_traced_stub!(ldap_ord_200, "wldap32.dll", "#200", StubReturnKind::Zero);
-define_traced_stub!(ldap_ord_211, "wldap32.dll", "#211", StubReturnKind::Zero);
-define_traced_stub!(ldap_ord_217, "wldap32.dll", "#217", StubReturnKind::Zero);
-define_traced_stub!(ldap_ord_219, "wldap32.dll", "#219", StubReturnKind::Zero);
-define_traced_stub!(ldap_ord_301, "wldap32.dll", "#301", StubReturnKind::Zero);
-
-/// resolve_wldap32_symbol - Resolver modul builtin `wldap32.dll` (28 ordinal terinstrumentasi).
-pub fn resolve_wldap32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> {
-    let SymbolLookup::Ordinal(ord) = lookup else {
-        return None;
-    };
-    let addr = match ord {
-        14 => (ldap_ord_14 as *const ()).addr(),
-        22 => (ldap_ord_22 as *const ()).addr(),
-        26 => (ldap_ord_26 as *const ()).addr(),
-        27 => (ldap_ord_27 as *const ()).addr(),
-        30 => (ldap_ord_30 as *const ()).addr(),
-        32 => (ldap_ord_32 as *const ()).addr(),
-        33 => (ldap_ord_33 as *const ()).addr(),
-        35 => (ldap_ord_35 as *const ()).addr(),
-        41 => (ldap_ord_41 as *const ()).addr(),
-        45 => (ldap_ord_45 as *const ()).addr(),
-        46 => (ldap_ord_46 as *const ()).addr(),
-        50 => (ldap_ord_50 as *const ()).addr(),
-        60 => (ldap_ord_60 as *const ()).addr(),
-        79 => (ldap_ord_79 as *const ()).addr(),
-        117 => (ldap_ord_117 as *const ()).addr(),
-        127 => (ldap_ord_127 as *const ()).addr(),
-        133 => (ldap_ord_133 as *const ()).addr(),
-        142 => (ldap_ord_142 as *const ()).addr(),
-        143 => (ldap_ord_143 as *const ()).addr(),
-        145 => (ldap_ord_145 as *const ()).addr(),
-        147 => (ldap_ord_147 as *const ()).addr(),
-        167 => (ldap_ord_167 as *const ()).addr(),
-        200 => (ldap_ord_200 as *const ()).addr(),
-        208 => (ldap_ord_208 as *const ()).addr(),
-        211 => (ldap_ord_211 as *const ()).addr(),
-        216 => (ldap_ord_216 as *const ()).addr(),
-        217 => (ldap_ord_217 as *const ()).addr(),
-        219 => (ldap_ord_219 as *const ()).addr(),
-        301 => (ldap_ord_301 as *const ()).addr(),
-        _ => return None,
-    };
-    Some(VirtualAddress::new(u64::try_from(addr).ok()?))
+define_stub_resolver! {
+    /// resolve_wldap32_symbol - Resolver modul builtin `wldap32.dll` (29 ordinal terinstrumentasi).
+    pub fn resolve_wldap32_symbol(lookup: SymbolLookup) for "wldap32.dll" {
+        ordinal {
+            14 => ldap_ord_14 => StubReturnKind::Zero,
+            22 => ldap_ord_22 => StubReturnKind::Zero,
+            26 => ldap_ord_26 => StubReturnKind::Zero,
+            27 => ldap_ord_27 => StubReturnKind::Zero,
+            30 => ldap_ord_30 => StubReturnKind::Zero,
+            32 => ldap_ord_32 => StubReturnKind::Zero,
+            33 => ldap_ord_33 => StubReturnKind::Zero,
+            35 => ldap_ord_35 => StubReturnKind::Zero,
+            41 => ldap_ord_41 => StubReturnKind::Zero,
+            45 => ldap_ord_45 => StubReturnKind::Zero,
+            46 => ldap_ord_46 => StubReturnKind::Zero,
+            50 => ldap_ord_50 => StubReturnKind::Zero,
+            60 => ldap_ord_60 => StubReturnKind::Zero,
+            79 => ldap_ord_79 => StubReturnKind::Zero,
+            117 => ldap_ord_117 => StubReturnKind::Zero,
+            127 => ldap_ord_127 => StubReturnKind::Zero,
+            133 => ldap_ord_133 => StubReturnKind::Zero,
+            142 => ldap_ord_142 => StubReturnKind::Zero,
+            143 => ldap_ord_143 => StubReturnKind::Zero,
+            145 => ldap_ord_145 => StubReturnKind::Zero,
+            147 => ldap_ord_147 => StubReturnKind::Zero,
+            167 => ldap_ord_167 => StubReturnKind::Zero,
+            200 => ldap_ord_200 => StubReturnKind::Zero,
+            208 => ldap_ord_208 => StubReturnKind::Zero,
+            211 => ldap_ord_211 => StubReturnKind::Zero,
+            216 => ldap_ord_216 => StubReturnKind::Zero,
+            217 => ldap_ord_217 => StubReturnKind::Zero,
+            219 => ldap_ord_219 => StubReturnKind::Zero,
+            301 => ldap_ord_301 => StubReturnKind::Zero,
+        }
+    }
 }
 
-
-
-// --- `iphlpapi.dll` (+6 bernama, +0 ordinal) ---
-define_traced_stub!(iphlpapi_ext_110, "iphlpapi.dll", "CancelIPChangeNotify", StubReturnKind::Hresult(120u32));
-define_traced_stub!(iphlpapi_ext_111, "iphlpapi.dll", "FreeMibTable", StubReturnKind::Hresult(120u32));
-define_traced_stub!(iphlpapi_ext_112, "iphlpapi.dll", "GetIfTable2", StubReturnKind::Hresult(120u32));
-define_traced_stub!(iphlpapi_ext_113, "iphlpapi.dll", "IpReleaseAddress", StubReturnKind::Hresult(120u32));
-define_traced_stub!(iphlpapi_ext_114, "iphlpapi.dll", "IpRenewAddress", StubReturnKind::Hresult(120u32));
-define_traced_stub!(iphlpapi_ext_115, "iphlpapi.dll", "NotifyAddrChange", StubReturnKind::Hresult(120u32));
-
-/// resolve_iphlpapi_ext_symbol - Resolver perluasan `iphlpapi.dll` tambahan.
-///
-/// # Parameters
-/// - `name`: Nama ekspor simbol.
-///
-/// # Returns
-/// `Some(VirtualAddress)` jika cocok dengan perluasan tambahan.
-///
-/// # Context
-/// Dipanggil dari fallback resolver `iphlpapi.dll`.
-pub fn resolve_iphlpapi_ext_symbol(name: &str) -> Option<VirtualAddress> {
-    let addr = match name {
-        "CancelIPChangeNotify" => (iphlpapi_ext_110 as *const ()).addr(),
-        "FreeMibTable" => (iphlpapi_ext_111 as *const ()).addr(),
-        "GetIfTable2" => (iphlpapi_ext_112 as *const ()).addr(),
-        "IpReleaseAddress" => (iphlpapi_ext_113 as *const ()).addr(),
-        "IpRenewAddress" => (iphlpapi_ext_114 as *const ()).addr(),
-        "NotifyAddrChange" => (iphlpapi_ext_115 as *const ()).addr(),
-        _ => return None,
-    };
-    Some(VirtualAddress::new(u64::try_from(addr).ok()?))
+define_stub_resolver! {
+    /// resolve_iphlpapi_ext_symbol - Resolver perluasan `iphlpapi.dll` tambahan.
+    pub fn resolve_iphlpapi_ext_symbol(name: &str) -> VirtualAddress for "iphlpapi.dll" {
+        traced {
+            "CancelIPChangeNotify" => iphlpapi_ext_110 => StubReturnKind::Hresult(120u32),
+            "FreeMibTable" => iphlpapi_ext_111 => StubReturnKind::Hresult(120u32),
+            "GetIfTable2" => iphlpapi_ext_112 => StubReturnKind::Hresult(120u32),
+            "IpReleaseAddress" => iphlpapi_ext_113 => StubReturnKind::Hresult(120u32),
+            "IpRenewAddress" => iphlpapi_ext_114 => StubReturnKind::Hresult(120u32),
+            "NotifyAddrChange" => iphlpapi_ext_115 => StubReturnKind::Hresult(120u32),
+        }
+    }
 }
 

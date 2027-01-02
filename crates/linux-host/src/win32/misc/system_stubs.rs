@@ -1,9 +1,7 @@
 // Copyright (c) budicuy by dolphin developer 2026
 //! Stub pendukung sistem: `avrt`, `psapi`, `rpcrt4`, `propsys`, `mfplat`, `hid`, `imm32`, `opengl32`, `dinput8` fallback, `userenv`, `wininet`.
 
-use portable_executable::{SymbolLookup, VirtualAddress};
-
-use crate::define_traced_stub;
+use crate::define_stub_resolver;
 use crate::platform::syscall::{
     FileDescriptor, O_CLOEXEC, O_RDONLY, sys_close, sys_getrandom, sys_openat, sys_read,
 };
@@ -105,29 +103,26 @@ extern "win64" fn avrt_thread_ordering_stub() -> i32 {
     0
 }
 
-/// resolve_avrt_symbol - Resolver modul builtin `avrt.dll` (14 simbol lengkap sesuai Wine `avrt.spec`).
-pub fn resolve_avrt_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> {
-    let SymbolLookup::Name(name) = lookup else {
-        return None;
-    };
-    let addr = match name {
-        "AvSetMmThreadCharacteristicsA" => (avrt_set_mm_a as *const ()).addr(),
-        "AvSetMmThreadCharacteristicsW" => (avrt_set_mm_w as *const ()).addr(),
-        "AvSetMmMaxThreadCharacteristicsA" => (avrt_set_mm_max_a as *const ()).addr(),
-        "AvSetMmMaxThreadCharacteristicsW" => (avrt_set_mm_max_w as *const ()).addr(),
-        "AvRevertMmThreadCharacteristics" => (avrt_revert_mm as *const ()).addr(),
-        "AvSetMmThreadPriority" => (avrt_set_mm_priority as *const ()).addr(),
-        "AvQuerySystemResponsiveness" => (avrt_query_system_responsiveness as *const ()).addr(),
-        "AvRtCreateThreadOrderingGroup"
-        | "AvRtCreateThreadOrderingGroupExA"
-        | "AvRtCreateThreadOrderingGroupExW"
-        | "AvRtDeleteThreadOrderingGroup"
-        | "AvRtJoinThreadOrderingGroup"
-        | "AvRtLeaveThreadOrderingGroup"
-        | "AvRtWaitOnThreadOrderingGroup" => (avrt_thread_ordering_stub as *const ()).addr(),
-        _ => return None,
-    };
-    Some(VirtualAddress::new(u64::try_from(addr).ok()?))
+define_stub_resolver! {
+    /// resolve_avrt_symbol - Resolver modul builtin `avrt.dll` (14 simbol lengkap sesuai Wine `avrt.spec`).
+    pub fn resolve_avrt_symbol(lookup: SymbolLookup) for "avrt.dll" {
+        custom {
+            "AvSetMmThreadCharacteristicsA" => avrt_set_mm_a,
+            "AvSetMmThreadCharacteristicsW" => avrt_set_mm_w,
+            "AvSetMmMaxThreadCharacteristicsA" => avrt_set_mm_max_a,
+            "AvSetMmMaxThreadCharacteristicsW" => avrt_set_mm_max_w,
+            "AvRevertMmThreadCharacteristics" => avrt_revert_mm,
+            "AvSetMmThreadPriority" => avrt_set_mm_priority,
+            "AvQuerySystemResponsiveness" => avrt_query_system_responsiveness,
+            "AvRtCreateThreadOrderingGroup"
+            | "AvRtCreateThreadOrderingGroupExA"
+            | "AvRtCreateThreadOrderingGroupExW"
+            | "AvRtDeleteThreadOrderingGroup"
+            | "AvRtJoinThreadOrderingGroup"
+            | "AvRtLeaveThreadOrderingGroup"
+            | "AvRtWaitOnThreadOrderingGroup" => avrt_thread_ordering_stub,
+        }
+    }
 }
 
 fn read_self_statm_bytes() -> (u64, u64) {
@@ -210,47 +205,25 @@ extern "win64" fn psapi_get_process_image_file_name_a(
     ret
 }
 
-/// resolve_psapi_symbol - Resolver modul builtin `psapi.dll` (forwarding standar ke `kernel32!K32*`).
-pub fn resolve_psapi_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> {
-    let SymbolLookup::Name(name) = lookup else {
-        return None;
-    };
-    let addr = match name {
-        "GetProcessMemoryInfo" => (psapi_get_process_memory_info as *const ()).addr(),
-        "GetModuleFileNameExA" => {
-            (crate::win32::kernel32::k32_k32_get_module_file_name_ex_a as *const ()).addr()
+define_stub_resolver! {
+    /// resolve_psapi_symbol - Resolver modul builtin `psapi.dll` (forwarding standar ke `kernel32!K32*`).
+    pub fn resolve_psapi_symbol(lookup: SymbolLookup) for "psapi.dll" {
+        custom {
+            "GetProcessMemoryInfo" => psapi_get_process_memory_info,
+            "GetModuleFileNameExA" => crate::win32::kernel32::k32_k32_get_module_file_name_ex_a,
+            "GetModuleFileNameExW" => crate::win32::kernel32::k32_k32_get_module_file_name_ex_w,
+            "GetProcessImageFileNameA" => psapi_get_process_image_file_name_a,
+            "GetProcessImageFileNameW" => psapi_get_process_image_file_name_w,
+            "EnumProcessModules" => crate::win32::kernel32::stubs::k32_enum_process_modules,
+            "EnumProcessModulesEx" => crate::win32::kernel32::stubs::k32_enum_process_modules_ex,
+            "GetModuleInformation" => crate::win32::kernel32::k32_get_module_information,
+            "GetMappedFileNameW" | "InitializeProcessForWsWatch" | "GetDeviceDriverBaseNameA" => sys_stub_zero,
+            "EnumDeviceDrivers" => crate::win32::kernel32::k32_enum_device_drivers,
+            "GetDeviceDriverBaseNameW" => crate::win32::kernel32::k32_get_device_driver_base_name_w,
+            "GetModuleBaseNameA" => crate::win32::kernel32::compat_ext::k32_get_module_base_name_a,
+            "GetModuleBaseNameW" => crate::win32::kernel32::compat_ext::k32_get_module_base_name_w,
         }
-        "GetModuleFileNameExW" => {
-            (crate::win32::kernel32::k32_k32_get_module_file_name_ex_w as *const ()).addr()
-        }
-        "GetProcessImageFileNameA" => (psapi_get_process_image_file_name_a as *const ()).addr(),
-        "GetProcessImageFileNameW" => (psapi_get_process_image_file_name_w as *const ()).addr(),
-        "EnumProcessModules" => {
-            (crate::win32::kernel32::stubs::k32_enum_process_modules as *const ()).addr()
-        }
-        "EnumProcessModulesEx" => {
-            (crate::win32::kernel32::stubs::k32_enum_process_modules_ex as *const ()).addr()
-        }
-        "GetModuleInformation" => {
-            (crate::win32::kernel32::k32_get_module_information as *const ()).addr()
-        }
-        "GetMappedFileNameW" | "InitializeProcessForWsWatch" => (sys_stub_zero as *const ()).addr(),
-        "EnumDeviceDrivers" => {
-            (crate::win32::kernel32::k32_enum_device_drivers as *const ()).addr()
-        }
-        "GetDeviceDriverBaseNameW" => {
-            (crate::win32::kernel32::k32_get_device_driver_base_name_w as *const ()).addr()
-        }
-        "GetDeviceDriverBaseNameA" => (sys_stub_zero as *const ()).addr(),
-        "GetModuleBaseNameA" => {
-            (crate::win32::kernel32::compat_ext::k32_get_module_base_name_a as *const ()).addr()
-        }
-        "GetModuleBaseNameW" => {
-            (crate::win32::kernel32::compat_ext::k32_get_module_base_name_w as *const ()).addr()
-        }
-        _ => return None,
-    };
-    Some(VirtualAddress::new(u64::try_from(addr).ok()?))
+    }
 }
 
 extern "win64" fn rpcrt4_uuid_create(uuid_out: *mut [u8; 16]) -> i32 {
@@ -384,29 +357,19 @@ extern "win64" fn rpcrt4_uuid_from_string_a(_s: *const u8, uuid_out: *mut [u8; 1
     0
 }
 
-/// resolve_rpcrt4_symbol - Resolver modul builtin `rpcrt4.dll`.
-pub fn resolve_rpcrt4_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> {
-    let SymbolLookup::Name(name) = lookup else {
-        return None;
-    };
-    let addr = match name {
-        "UuidCreate" | "UuidCreateSequential" => (rpcrt4_uuid_create as *const ()).addr(),
-        "UuidToStringA" => (rpcrt4_uuid_to_string_a as *const ()).addr(),
-        "UuidToStringW" => (rpcrt4_uuid_to_string_w as *const ()).addr(),
-        "RpcStringFreeA" => (rpcrt4_rpc_string_free_a as *const ()).addr(),
-        "RpcStringFreeW" => (rpcrt4_rpc_string_free_w as *const ()).addr(),
-        "UuidFromStringA" => (rpcrt4_uuid_from_string_a as *const ()).addr(),
-        _ => return None,
-    };
-    Some(VirtualAddress::new(u64::try_from(addr).ok()?))
+define_stub_resolver! {
+    /// resolve_rpcrt4_symbol - Resolver modul builtin `rpcrt4.dll`.
+    pub fn resolve_rpcrt4_symbol(lookup: SymbolLookup) for "rpcrt4.dll" {
+        custom {
+            "UuidCreate" | "UuidCreateSequential" => rpcrt4_uuid_create,
+            "UuidToStringA" => rpcrt4_uuid_to_string_a,
+            "UuidToStringW" => rpcrt4_uuid_to_string_w,
+            "RpcStringFreeA" => rpcrt4_rpc_string_free_a,
+            "RpcStringFreeW" => rpcrt4_rpc_string_free_w,
+            "UuidFromStringA" => rpcrt4_uuid_from_string_a,
+        }
+    }
 }
-
-define_traced_stub!(
-    propsys_propvar_to_str_alloc,
-    "propsys.dll",
-    "PropVariantToStringAlloc",
-    StubReturnKind::Hresult(0x8000_4001)
-);
 
 fn propvar_read_i64(pv: *const u8) -> Option<i64> {
     if pv.is_null() {
@@ -516,167 +479,107 @@ extern "win64" fn propsys_propvar_to_uint32(pv: *const u8, out: *mut u32) -> u32
     }
 }
 
-/// resolve_propsys_symbol - Resolver modul builtin `propsys.dll`.
-pub fn resolve_propsys_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> {
-    let SymbolLookup::Name(name) = lookup else {
-        return None;
-    };
-    let addr = match name {
-        "PropVariantToStringAlloc" => (propsys_propvar_to_str_alloc as *const ()).addr(),
-        "PropVariantToInt64" => (propsys_propvar_to_int64 as *const ()).addr(),
-        "PropVariantToUInt64" => (propsys_propvar_to_uint64 as *const ()).addr(),
-        "PropVariantToInt32" => (propsys_propvar_to_int32 as *const ()).addr(),
-        "PropVariantToUInt32" => (propsys_propvar_to_uint32 as *const ()).addr(),
-        _ => return resolve_propsys_ext_symbol(name),
-    };
-    Some(VirtualAddress::new(u64::try_from(addr).ok()?))
-}
-
-define_traced_stub!(mf_aligned_buf, "mfplat.dll", "MFCreateAlignedMemoryBuffer", StubReturnKind::Hresult(0x8000_4001));
-define_traced_stub!(mf_create_attributes, "mfplat.dll", "MFCreateAttributes", StubReturnKind::Hresult(0x8000_4001));
-define_traced_stub!(mf_media_type, "mfplat.dll", "MFCreateMediaType", StubReturnKind::Hresult(0x8000_4001));
-define_traced_stub!(mf_mem_buf, "mfplat.dll", "MFCreateMemoryBuffer", StubReturnKind::Hresult(0x8000_4001));
-define_traced_stub!(mf_sample, "mfplat.dll", "MFCreateSample", StubReturnKind::Hresult(0x8000_4001));
-define_traced_stub!(mf_shutdown, "mfplat.dll", "MFShutdown", StubReturnKind::Zero);
-define_traced_stub!(mf_startup, "mfplat.dll", "MFStartup", StubReturnKind::Zero);
-
-/// resolve_mfplat_symbol - Resolver modul builtin `mfplat.dll` (7 simbol).
-pub fn resolve_mfplat_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> {
-    let SymbolLookup::Name(name) = lookup else {
-        return None;
-    };
-    let addr = match name {
-        "MFCreateAlignedMemoryBuffer" => (mf_aligned_buf as *const ()).addr(),
-        "MFCreateAttributes" => (mf_create_attributes as *const ()).addr(),
-        "MFCreateMediaType" => (mf_media_type as *const ()).addr(),
-        "MFCreateMemoryBuffer" => (mf_mem_buf as *const ()).addr(),
-        "MFCreateSample" => (mf_sample as *const ()).addr(),
-        "MFShutdown" => (mf_shutdown as *const ()).addr(),
-        "MFStartup" => (mf_startup as *const ()).addr(),
-        _ => return None,
-    };
-    Some(VirtualAddress::new(u64::try_from(addr).ok()?))
-}
-
-define_traced_stub!(mfrw_from_url, "mfreadwrite.dll", "MFCreateSourceReaderFromURL", StubReturnKind::Hresult(0x8000_4001));
-define_traced_stub!(mfrw_from_stream, "mfreadwrite.dll", "MFCreateSourceReaderFromByteStream", StubReturnKind::Hresult(0x8000_4001));
-define_traced_stub!(mfrw_from_source, "mfreadwrite.dll", "MFCreateSourceReaderFromMediaSource", StubReturnKind::Hresult(0x8000_4001));
-
-/// resolve_mfreadwrite_symbol - Resolver modul builtin `mfreadwrite.dll`.
-pub fn resolve_mfreadwrite_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> {
-    let SymbolLookup::Name(name) = lookup else {
-        return None;
-    };
-    let addr = match name {
-        "MFCreateSourceReaderFromURL" => (mfrw_from_url as *const ()).addr(),
-        "MFCreateSourceReaderFromByteStream" => (mfrw_from_stream as *const ()).addr(),
-        "MFCreateSourceReaderFromMediaSource" => (mfrw_from_source as *const ()).addr(),
-        _ => return None,
-    };
-    Some(VirtualAddress::new(u64::try_from(addr).ok()?))
-}
-
-
-define_traced_stub!(hid_free_pd, "hid.dll", "HidD_FreePreparsedData", StubReturnKind::One);
-define_traced_stub!(hid_get_attr, "hid.dll", "HidD_GetAttributes", StubReturnKind::Zero);
-define_traced_stub!(hid_get_guid, "hid.dll", "HidD_GetHidGuid", StubReturnKind::Zero);
-define_traced_stub!(hid_get_mfg, "hid.dll", "HidD_GetManufacturerString", StubReturnKind::Zero);
-define_traced_stub!(hid_get_pd, "hid.dll", "HidD_GetPreparsedData", StubReturnKind::Zero);
-define_traced_stub!(hid_get_prod, "hid.dll", "HidD_GetProductString", StubReturnKind::Zero);
-define_traced_stub!(hid_get_ser, "hid.dll", "HidD_GetSerialNumberString", StubReturnKind::Zero);
-define_traced_stub!(hid_btn_caps, "hid.dll", "HidP_GetButtonCaps", StubReturnKind::NtStatus(0xC011_0001));
-define_traced_stub!(hid_caps, "hid.dll", "HidP_GetCaps", StubReturnKind::NtStatus(0xC011_0001));
-define_traced_stub!(hid_data, "hid.dll", "HidP_GetData", StubReturnKind::NtStatus(0xC011_0001));
-define_traced_stub!(hid_val_caps, "hid.dll", "HidP_GetValueCaps", StubReturnKind::NtStatus(0xC011_0001));
-define_traced_stub!(hid_max_data, "hid.dll", "HidP_MaxDataListLength", StubReturnKind::Zero);
-define_traced_stub!(hid_set_val, "hid.dll", "HidP_SetUsageValue", StubReturnKind::NtStatus(0xC011_0001));
-define_traced_stub!(hid_set_usg, "hid.dll", "HidP_SetUsages", StubReturnKind::NtStatus(0xC011_0001));
-
-/// resolve_hid_symbol - Resolver modul builtin `hid.dll` (14 simbol).
-pub fn resolve_hid_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> {
-    let SymbolLookup::Name(name) = lookup else {
-        return None;
-    };
-    let addr = match name {
-        "HidD_FreePreparsedData" => (hid_free_pd as *const ()).addr(),
-        "HidD_GetAttributes" => (hid_get_attr as *const ()).addr(),
-        "HidD_GetHidGuid" => (hid_get_guid as *const ()).addr(),
-        "HidD_GetManufacturerString" => (hid_get_mfg as *const ()).addr(),
-        "HidD_GetPreparsedData" => (hid_get_pd as *const ()).addr(),
-        "HidD_GetProductString" => (hid_get_prod as *const ()).addr(),
-        "HidD_GetSerialNumberString" => (hid_get_ser as *const ()).addr(),
-        "HidP_GetButtonCaps" => (hid_btn_caps as *const ()).addr(),
-        "HidP_GetCaps" => (hid_caps as *const ()).addr(),
-        "HidP_GetData" => (hid_data as *const ()).addr(),
-        "HidP_GetValueCaps" => (hid_val_caps as *const ()).addr(),
-        "HidP_MaxDataListLength" => (hid_max_data as *const ()).addr(),
-        "HidP_SetUsageValue" => (hid_set_val as *const ()).addr(),
-        "HidP_SetUsages" => (hid_set_usg as *const ()).addr(),
-        _ => return resolve_hid_ext_symbol(name),
-    };
-    Some(VirtualAddress::new(u64::try_from(addr).ok()?))
-}
-
-define_traced_stub!(imm_assoc, "imm32.dll", "ImmAssociateContext", StubReturnKind::Zero);
-define_traced_stub!(imm_assoc_ex, "imm32.dll", "ImmAssociateContextEx", StubReturnKind::Zero);
-define_traced_stub!(imm_get_comp, "imm32.dll", "ImmGetCompositionStringW", StubReturnKind::Zero);
-define_traced_stub!(imm_get_ctx, "imm32.dll", "ImmGetContext", StubReturnKind::Zero);
-define_traced_stub!(imm_get_conv, "imm32.dll", "ImmGetConversionStatus", StubReturnKind::Zero);
-define_traced_stub!(imm_notify, "imm32.dll", "ImmNotifyIME", StubReturnKind::Zero);
-define_traced_stub!(imm_release, "imm32.dll", "ImmReleaseContext", StubReturnKind::One);
-define_traced_stub!(imm_set_comp, "imm32.dll", "ImmSetCompositionStringW", StubReturnKind::Zero);
-
-/// resolve_imm32_symbol - Resolver modul builtin `imm32.dll` (8 simbol).
-pub fn resolve_imm32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> {
-    let SymbolLookup::Name(name) = lookup else {
-        return None;
-    };
-    let addr = match name {
-        "ImmAssociateContext" => (imm_assoc as *const ()).addr(),
-        "ImmAssociateContextEx" => (imm_assoc_ex as *const ()).addr(),
-        "ImmGetCompositionStringW" => (imm_get_comp as *const ()).addr(),
-        "ImmGetContext" => (imm_get_ctx as *const ()).addr(),
-        "ImmGetConversionStatus" => (imm_get_conv as *const ()).addr(),
-        "ImmNotifyIME" => (imm_notify as *const ()).addr(),
-        "ImmReleaseContext" => (imm_release as *const ()).addr(),
-        "ImmSetCompositionStringW" => (imm_set_comp as *const ()).addr(),
-        "ImmCreateContext" | "ImmGetProperty" | "ImmSetCompositionFontW" | "ImmGetDescriptionW" => {
-            (sys_stub_zero as *const ()).addr()
+define_stub_resolver! {
+    /// resolve_propsys_symbol - Resolver modul builtin `propsys.dll`.
+    pub fn resolve_propsys_symbol(lookup: SymbolLookup) for "propsys.dll" {
+        custom {
+            "PropVariantToInt64" => propsys_propvar_to_int64,
+            "PropVariantToUInt64" => propsys_propvar_to_uint64,
+            "PropVariantToInt32" => propsys_propvar_to_int32,
+            "PropVariantToUInt32" => propsys_propvar_to_uint32,
         }
-        "ImmDestroyContext" => (imm_release as *const ()).addr(),
-        _ => return resolve_imm32_ext_symbol(name),
-    };
-    Some(VirtualAddress::new(u64::try_from(addr).ok()?))
+        traced {
+            "PropVariantToStringAlloc" => propsys_propvar_to_str_alloc => StubReturnKind::Hresult(0x8000_4001),
+        }
+        fallback { resolve_propsys_ext_symbol }
+    }
 }
 
-define_traced_stub!(wgl_create, "opengl32.dll", "wglCreateContext", StubReturnKind::Zero);
-define_traced_stub!(wgl_delete, "opengl32.dll", "wglDeleteContext", StubReturnKind::Zero);
-define_traced_stub!(wgl_cur_ctx, "opengl32.dll", "wglGetCurrentContext", StubReturnKind::Zero);
-define_traced_stub!(wgl_cur_dc, "opengl32.dll", "wglGetCurrentDC", StubReturnKind::Zero);
-define_traced_stub!(wgl_proc, "opengl32.dll", "wglGetProcAddress", StubReturnKind::Zero);
-define_traced_stub!(wgl_make_cur, "opengl32.dll", "wglMakeCurrent", StubReturnKind::Zero);
-define_traced_stub!(gl_bind_tex, "opengl32.dll", "glBindTexture", StubReturnKind::Zero);
-define_traced_stub!(gl_get_int, "opengl32.dll", "glGetIntegerv", StubReturnKind::Zero);
-define_traced_stub!(gl_tex_sub_2d, "opengl32.dll", "glTexSubImage2D", StubReturnKind::Zero);
+define_stub_resolver! {
+    /// resolve_mfplat_symbol - Resolver modul builtin `mfplat.dll` (7 simbol).
+    pub fn resolve_mfplat_symbol(lookup: SymbolLookup) for "mfplat.dll" {
+        traced {
+            "MFCreateAlignedMemoryBuffer" => mf_aligned_buf => StubReturnKind::Hresult(0x8000_4001),
+            "MFCreateAttributes" => mf_create_attributes => StubReturnKind::Hresult(0x8000_4001),
+            "MFCreateMediaType" => mf_media_type => StubReturnKind::Hresult(0x8000_4001),
+            "MFCreateMemoryBuffer" => mf_mem_buf => StubReturnKind::Hresult(0x8000_4001),
+            "MFCreateSample" => mf_sample => StubReturnKind::Hresult(0x8000_4001),
+            "MFShutdown" => mf_shutdown => StubReturnKind::Zero,
+            "MFStartup" => mf_startup => StubReturnKind::Zero,
+        }
+    }
+}
 
-/// resolve_opengl32_symbol - Resolver modul builtin `opengl32.dll` (9 simbol).
-pub fn resolve_opengl32_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> {
-    let SymbolLookup::Name(name) = lookup else {
-        return None;
-    };
-    let addr = match name {
-        "wglCreateContext" => (wgl_create as *const ()).addr(),
-        "wglDeleteContext" => (wgl_delete as *const ()).addr(),
-        "wglGetCurrentContext" => (wgl_cur_ctx as *const ()).addr(),
-        "wglGetCurrentDC" => (wgl_cur_dc as *const ()).addr(),
-        "wglGetProcAddress" => (wgl_proc as *const ()).addr(),
-        "wglMakeCurrent" => (wgl_make_cur as *const ()).addr(),
-        "glBindTexture" => (gl_bind_tex as *const ()).addr(),
-        "glGetIntegerv" => (gl_get_int as *const ()).addr(),
-        "glTexSubImage2D" => (gl_tex_sub_2d as *const ()).addr(),
-        _ => return None,
-    };
-    Some(VirtualAddress::new(u64::try_from(addr).ok()?))
+define_stub_resolver! {
+    /// resolve_mfreadwrite_symbol - Resolver modul builtin `mfreadwrite.dll`.
+    pub fn resolve_mfreadwrite_symbol(lookup: SymbolLookup) for "mfreadwrite.dll" {
+        traced {
+            "MFCreateSourceReaderFromURL" => mfrw_from_url => StubReturnKind::Hresult(0x8000_4001),
+            "MFCreateSourceReaderFromByteStream" => mfrw_from_stream => StubReturnKind::Hresult(0x8000_4001),
+            "MFCreateSourceReaderFromMediaSource" => mfrw_from_source => StubReturnKind::Hresult(0x8000_4001),
+        }
+    }
+}
+
+define_stub_resolver! {
+    /// resolve_hid_symbol - Resolver modul builtin `hid.dll` (14 simbol).
+    pub fn resolve_hid_symbol(lookup: SymbolLookup) for "hid.dll" {
+        traced {
+            "HidD_FreePreparsedData" => hid_free_pd => StubReturnKind::One,
+            "HidD_GetAttributes" => hid_get_attr => StubReturnKind::Zero,
+            "HidD_GetHidGuid" => hid_get_guid => StubReturnKind::Zero,
+            "HidD_GetManufacturerString" => hid_get_mfg => StubReturnKind::Zero,
+            "HidD_GetPreparsedData" => hid_get_pd => StubReturnKind::Zero,
+            "HidD_GetProductString" => hid_get_prod => StubReturnKind::Zero,
+            "HidD_GetSerialNumberString" => hid_get_ser => StubReturnKind::Zero,
+            "HidP_GetButtonCaps" => hid_btn_caps => StubReturnKind::NtStatus(0xC011_0001),
+            "HidP_GetCaps" => hid_caps => StubReturnKind::NtStatus(0xC011_0001),
+            "HidP_GetData" => hid_data => StubReturnKind::NtStatus(0xC011_0001),
+            "HidP_GetValueCaps" => hid_val_caps => StubReturnKind::NtStatus(0xC011_0001),
+            "HidP_MaxDataListLength" => hid_max_data => StubReturnKind::Zero,
+            "HidP_SetUsageValue" => hid_set_val => StubReturnKind::NtStatus(0xC011_0001),
+            "HidP_SetUsages" => hid_set_usg => StubReturnKind::NtStatus(0xC011_0001),
+        }
+        fallback { resolve_hid_ext_symbol }
+    }
+}
+
+define_stub_resolver! {
+    /// resolve_imm32_symbol - Resolver modul builtin `imm32.dll` (8 simbol).
+    pub fn resolve_imm32_symbol(lookup: SymbolLookup) for "imm32.dll" {
+        custom {
+            "ImmCreateContext" | "ImmGetProperty" | "ImmSetCompositionFontW" | "ImmGetDescriptionW" => sys_stub_zero,
+            "ImmDestroyContext" => imm_release,
+        }
+        traced {
+            "ImmAssociateContext" => imm_assoc => StubReturnKind::Zero,
+            "ImmAssociateContextEx" => imm_assoc_ex => StubReturnKind::Zero,
+            "ImmGetCompositionStringW" => imm_get_comp => StubReturnKind::Zero,
+            "ImmGetContext" => imm_get_ctx => StubReturnKind::Zero,
+            "ImmGetConversionStatus" => imm_get_conv => StubReturnKind::Zero,
+            "ImmNotifyIME" => imm_notify => StubReturnKind::Zero,
+            "ImmReleaseContext" => imm_release => StubReturnKind::One,
+            "ImmSetCompositionStringW" => imm_set_comp => StubReturnKind::Zero,
+        }
+        fallback { resolve_imm32_ext_symbol }
+    }
+}
+
+define_stub_resolver! {
+    /// resolve_opengl32_symbol - Resolver modul builtin `opengl32.dll` (9 simbol).
+    pub fn resolve_opengl32_symbol(lookup: SymbolLookup) for "opengl32.dll" {
+        traced {
+            "wglCreateContext" => wgl_create => StubReturnKind::Zero,
+            "wglDeleteContext" => wgl_delete => StubReturnKind::Zero,
+            "wglGetCurrentContext" => wgl_cur_ctx => StubReturnKind::Zero,
+            "wglGetCurrentDC" => wgl_cur_dc => StubReturnKind::Zero,
+            "wglGetProcAddress" => wgl_proc => StubReturnKind::Zero,
+            "wglMakeCurrent" => wgl_make_cur => StubReturnKind::Zero,
+            "glBindTexture" => gl_bind_tex => StubReturnKind::Zero,
+            "glGetIntegerv" => gl_get_int => StubReturnKind::Zero,
+            "glTexSubImage2D" => gl_tex_sub_2d => StubReturnKind::Zero,
+        }
+    }
 }
 
 
@@ -707,63 +610,38 @@ pub(super) extern "win64" fn userenv_get_user_profile_directory_w(
     1
 }
 
-/// resolve_userenv_symbol - Resolver modul builtin `userenv.dll` (1 simbol).
-pub fn resolve_userenv_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> {
-    let SymbolLookup::Name(name) = lookup else {
-        return None;
-    };
-    if name == "GetUserProfileDirectoryW" {
-        let addr = (userenv_get_user_profile_directory_w as *const ()).addr();
-        return Some(VirtualAddress::new(u64::try_from(addr).ok()?));
+define_stub_resolver! {
+    /// resolve_userenv_symbol - Resolver modul builtin `userenv.dll` (1 simbol).
+    pub fn resolve_userenv_symbol(lookup: SymbolLookup) for "userenv.dll" {
+        custom {
+            "GetUserProfileDirectoryW" => userenv_get_user_profile_directory_w,
+        }
+        fallback { resolve_userenv_ext_symbol }
     }
-    resolve_userenv_ext_symbol(name)
 }
 
 // --- `wininet.dll` (11 traced stubs) ---
-
-define_traced_stub!(inet_add_hdr, "wininet.dll", "HttpAddRequestHeadersA", StubReturnKind::Zero);
-define_traced_stub!(inet_end_req, "wininet.dll", "HttpEndRequestA", StubReturnKind::Zero);
-define_traced_stub!(inet_open_req, "wininet.dll", "HttpOpenRequestA", StubReturnKind::Win32Error(ERROR_CALL_NOT_IMPLEMENTED));
-define_traced_stub!(inet_query_info, "wininet.dll", "HttpQueryInfoA", StubReturnKind::Zero);
-define_traced_stub!(inet_send_req_ex, "wininet.dll", "HttpSendRequestExA", StubReturnKind::Zero);
-define_traced_stub!(inet_close_h, "wininet.dll", "InternetCloseHandle", StubReturnKind::One);
-define_traced_stub!(inet_connect_a, "wininet.dll", "InternetConnectA", StubReturnKind::Win32Error(ERROR_CALL_NOT_IMPLEMENTED));
-define_traced_stub!(inet_open_a, "wininet.dll", "InternetOpenA", StubReturnKind::Win32Error(ERROR_CALL_NOT_IMPLEMENTED));
-define_traced_stub!(inet_read_file, "wininet.dll", "InternetReadFile", StubReturnKind::Zero);
-define_traced_stub!(inet_set_opt, "wininet.dll", "InternetSetOptionA", StubReturnKind::One);
-define_traced_stub!(inet_write_file, "wininet.dll", "InternetWriteFile", StubReturnKind::Zero);
-
-/// resolve_wininet_symbol - Resolver modul builtin `wininet.dll` (11 traced stubs).
-pub fn resolve_wininet_symbol(lookup: SymbolLookup<'_>) -> Option<VirtualAddress> {
-    let SymbolLookup::Name(name) = lookup else {
-        return None;
-    };
-    let addr = match name {
-        "HttpAddRequestHeadersA" => (inet_add_hdr as *const ()).addr(),
-        "HttpEndRequestA" => (inet_end_req as *const ()).addr(),
-        "HttpOpenRequestA" => (inet_open_req as *const ()).addr(),
-        "HttpQueryInfoA" => (inet_query_info as *const ()).addr(),
-        "HttpSendRequestExA" => (inet_send_req_ex as *const ()).addr(),
-        "InternetCloseHandle" => (inet_close_h as *const ()).addr(),
-        "InternetConnectA" => (inet_connect_a as *const ()).addr(),
-        "InternetOpenA" => (inet_open_a as *const ()).addr(),
-        "InternetReadFile" => (inet_read_file as *const ()).addr(),
-        "InternetSetOptionA" => (inet_set_opt as *const ()).addr(),
-        "InternetWriteFile" => (inet_write_file as *const ()).addr(),
-        _ => return resolve_wininet_ext_symbol(name),
-    };
-    Some(VirtualAddress::new(u64::try_from(addr).ok()?))
+define_stub_resolver! {
+    /// resolve_wininet_symbol - Resolver modul builtin `wininet.dll` (11 traced stubs).
+    pub fn resolve_wininet_symbol(lookup: SymbolLookup) for "wininet.dll" {
+        traced {
+            "HttpAddRequestHeadersA" => inet_add_hdr => StubReturnKind::Zero,
+            "HttpEndRequestA" => inet_end_req => StubReturnKind::Zero,
+            "HttpOpenRequestA" => inet_open_req => StubReturnKind::Win32Error(ERROR_CALL_NOT_IMPLEMENTED),
+            "HttpQueryInfoA" => inet_query_info => StubReturnKind::Zero,
+            "HttpSendRequestExA" => inet_send_req_ex => StubReturnKind::Zero,
+            "InternetCloseHandle" => inet_close_h => StubReturnKind::One,
+            "InternetConnectA" => inet_connect_a => StubReturnKind::Win32Error(ERROR_CALL_NOT_IMPLEMENTED),
+            "InternetOpenA" => inet_open_a => StubReturnKind::Win32Error(ERROR_CALL_NOT_IMPLEMENTED),
+            "InternetReadFile" => inet_read_file => StubReturnKind::Zero,
+            "InternetSetOptionA" => inet_set_opt => StubReturnKind::One,
+            "InternetWriteFile" => inet_write_file => StubReturnKind::Zero,
+        }
+        fallback { resolve_wininet_ext_symbol }
+    }
 }
 
-
-
 // --- `userenv.dll` (+6 bernama, +0 ordinal) ---
-define_traced_stub!(userenv_ext_116, "userenv.dll", "CreateEnvironmentBlock", StubReturnKind::Zero);
-define_traced_stub!(userenv_ext_117, "userenv.dll", "DestroyEnvironmentBlock", StubReturnKind::Zero);
-define_traced_stub!(userenv_ext_118, "userenv.dll", "EnterCriticalPolicySection", StubReturnKind::Zero);
-define_traced_stub!(userenv_ext_119, "userenv.dll", "LeaveCriticalPolicySection", StubReturnKind::Zero);
-define_traced_stub!(userenv_ext_120, "userenv.dll", "RegisterGPNotification", StubReturnKind::Zero);
-define_traced_stub!(userenv_ext_121, "userenv.dll", "UnregisterGPNotification", StubReturnKind::Zero);
 extern "win64" fn userenv_e_notimpl() -> u32 {
     0x8000_4001 // E_NOTIMPL
 }
@@ -776,133 +654,70 @@ extern "win64" fn userenv_get_profile_type(out: *mut u32) -> i32 {
     1
 }
 
-/// resolve_userenv_ext_symbol - Resolver perluasan `userenv.dll` tambahan.
-///
-/// # Parameters
-/// - `name`: Nama ekspor simbol.
-///
-/// # Returns
-/// `Some(VirtualAddress)` jika cocok dengan perluasan tambahan.
-///
-/// # Context
-/// Dipanggil dari fallback resolver `userenv.dll`.
-pub fn resolve_userenv_ext_symbol(name: &str) -> Option<VirtualAddress> {
-    let addr = match name {
-        "CreateEnvironmentBlock" => (userenv_ext_116 as *const ()).addr(),
-        "DestroyEnvironmentBlock" => (userenv_ext_117 as *const ()).addr(),
-        "EnterCriticalPolicySection" => (userenv_ext_118 as *const ()).addr(),
-        "LeaveCriticalPolicySection" => (userenv_ext_119 as *const ()).addr(),
-        "RegisterGPNotification" => (userenv_ext_120 as *const ()).addr(),
-        "UnregisterGPNotification" => (userenv_ext_121 as *const ()).addr(),
-        "CreateAppContainerProfile"
-        | "DeriveAppContainerSidFromAppContainerName" => (userenv_e_notimpl as *const ()).addr(),
-        "GetProfileType" => (userenv_get_profile_type as *const ()).addr(),
-        _ => return None,
-    };
-    Some(VirtualAddress::new(u64::try_from(addr).ok()?))
+define_stub_resolver! {
+    /// resolve_userenv_ext_symbol - Resolver perluasan `userenv.dll` tambahan.
+    pub fn resolve_userenv_ext_symbol(name: &str) -> VirtualAddress for "userenv.dll" {
+        custom {
+            "CreateAppContainerProfile"
+            | "DeriveAppContainerSidFromAppContainerName" => userenv_e_notimpl,
+            "GetProfileType" => userenv_get_profile_type,
+        }
+        traced {
+            "CreateEnvironmentBlock" => userenv_ext_116 => StubReturnKind::Zero,
+            "DestroyEnvironmentBlock" => userenv_ext_117 => StubReturnKind::Zero,
+            "EnterCriticalPolicySection" => userenv_ext_118 => StubReturnKind::Zero,
+            "LeaveCriticalPolicySection" => userenv_ext_119 => StubReturnKind::Zero,
+            "RegisterGPNotification" => userenv_ext_120 => StubReturnKind::Zero,
+            "UnregisterGPNotification" => userenv_ext_121 => StubReturnKind::Zero,
+        }
+    }
 }
-
 
 // --- `imm32.dll` (+4 bernama, +0 ordinal) ---
-define_traced_stub!(imm32_ext_122, "imm32.dll", "ImmGetIMEFileNameW", StubReturnKind::Zero);
-define_traced_stub!(imm32_ext_123, "imm32.dll", "ImmSetCandidateWindow", StubReturnKind::Zero);
-define_traced_stub!(imm32_ext_124, "imm32.dll", "ImmSetCompositionWindow", StubReturnKind::Zero);
-define_traced_stub!(imm32_ext_125, "imm32.dll", "ImmSetOpenStatus", StubReturnKind::Zero);
-
-/// resolve_imm32_ext_symbol - Resolver perluasan `imm32.dll` tambahan.
-///
-/// # Parameters
-/// - `name`: Nama ekspor simbol.
-///
-/// # Returns
-/// `Some(VirtualAddress)` jika cocok dengan perluasan tambahan.
-///
-/// # Context
-/// Dipanggil dari fallback resolver `imm32.dll`.
-pub fn resolve_imm32_ext_symbol(name: &str) -> Option<VirtualAddress> {
-    let addr = match name {
-        "ImmGetIMEFileNameW" => (imm32_ext_122 as *const ()).addr(),
-        "ImmSetCandidateWindow" => (imm32_ext_123 as *const ()).addr(),
-        "ImmSetCompositionWindow" => (imm32_ext_124 as *const ()).addr(),
-        "ImmSetOpenStatus" => (imm32_ext_125 as *const ()).addr(),
-        _ => return None,
-    };
-    Some(VirtualAddress::new(u64::try_from(addr).ok()?))
+define_stub_resolver! {
+    /// resolve_imm32_ext_symbol - Resolver perluasan `imm32.dll` tambahan.
+    pub fn resolve_imm32_ext_symbol(name: &str) -> VirtualAddress for "imm32.dll" {
+        traced {
+            "ImmGetIMEFileNameW" => imm32_ext_122 => StubReturnKind::Zero,
+            "ImmSetCandidateWindow" => imm32_ext_123 => StubReturnKind::Zero,
+            "ImmSetCompositionWindow" => imm32_ext_124 => StubReturnKind::Zero,
+            "ImmSetOpenStatus" => imm32_ext_125 => StubReturnKind::Zero,
+        }
+    }
 }
-
 
 // --- `propsys.dll` (+4 bernama, +0 ordinal) ---
-define_traced_stub!(propsys_ext_126, "propsys.dll", "InitPropVariantFromCLSID", StubReturnKind::Hresult(0x8000_4001u32));
-define_traced_stub!(propsys_ext_127, "propsys.dll", "PSCreateMemoryPropertyStore", StubReturnKind::Hresult(0x8000_4001u32));
-define_traced_stub!(propsys_ext_128, "propsys.dll", "PSGetPropertyKeyFromName", StubReturnKind::Hresult(0x8000_4001u32));
-define_traced_stub!(propsys_ext_129, "propsys.dll", "VariantCompare", StubReturnKind::Hresult(0x8000_4001u32));
-
-/// resolve_propsys_ext_symbol - Resolver perluasan `propsys.dll` tambahan.
-///
-/// # Parameters
-/// - `name`: Nama ekspor simbol.
-///
-/// # Returns
-/// `Some(VirtualAddress)` jika cocok dengan perluasan tambahan.
-///
-/// # Context
-/// Dipanggil dari fallback resolver `propsys.dll`.
-pub fn resolve_propsys_ext_symbol(name: &str) -> Option<VirtualAddress> {
-    let addr = match name {
-        "InitPropVariantFromCLSID" => (propsys_ext_126 as *const ()).addr(),
-        "PSCreateMemoryPropertyStore" => (propsys_ext_127 as *const ()).addr(),
-        "PSGetPropertyKeyFromName" => (propsys_ext_128 as *const ()).addr(),
-        "VariantCompare" => (propsys_ext_129 as *const ()).addr(),
-        _ => return None,
-    };
-    Some(VirtualAddress::new(u64::try_from(addr).ok()?))
+define_stub_resolver! {
+    /// resolve_propsys_ext_symbol - Resolver perluasan `propsys.dll` tambahan.
+    pub fn resolve_propsys_ext_symbol(name: &str) -> VirtualAddress for "propsys.dll" {
+        traced {
+            "InitPropVariantFromCLSID" => propsys_ext_126 => StubReturnKind::Hresult(0x8000_4001u32),
+            "PSCreateMemoryPropertyStore" => propsys_ext_127 => StubReturnKind::Hresult(0x8000_4001u32),
+            "PSGetPropertyKeyFromName" => propsys_ext_128 => StubReturnKind::Hresult(0x8000_4001u32),
+            "VariantCompare" => propsys_ext_129 => StubReturnKind::Hresult(0x8000_4001u32),
+        }
+    }
 }
-
 
 // --- `hid.dll` (+3 bernama, +0 ordinal) ---
-define_traced_stub!(hid_ext_133, "hid.dll", "HidP_GetScaledUsageValue", StubReturnKind::NtStatus(0xC011_0001u32));
-define_traced_stub!(hid_ext_134, "hid.dll", "HidP_GetUsageValue", StubReturnKind::NtStatus(0xC011_0001u32));
-define_traced_stub!(hid_ext_135, "hid.dll", "HidP_GetUsagesEx", StubReturnKind::NtStatus(0xC011_0001u32));
-
-/// resolve_hid_ext_symbol - Resolver perluasan `hid.dll` tambahan.
-///
-/// # Parameters
-/// - `name`: Nama ekspor simbol.
-///
-/// # Returns
-/// `Some(VirtualAddress)` jika cocok dengan perluasan tambahan.
-///
-/// # Context
-/// Dipanggil dari fallback resolver `hid.dll`.
-pub fn resolve_hid_ext_symbol(name: &str) -> Option<VirtualAddress> {
-    let addr = match name {
-        "HidP_GetScaledUsageValue" => (hid_ext_133 as *const ()).addr(),
-        "HidP_GetUsageValue" => (hid_ext_134 as *const ()).addr(),
-        "HidP_GetUsagesEx" => (hid_ext_135 as *const ()).addr(),
-        _ => return None,
-    };
-    Some(VirtualAddress::new(u64::try_from(addr).ok()?))
+define_stub_resolver! {
+    /// resolve_hid_ext_symbol - Resolver perluasan `hid.dll` tambahan.
+    pub fn resolve_hid_ext_symbol(name: &str) -> VirtualAddress for "hid.dll" {
+        traced {
+            "HidP_GetScaledUsageValue" => hid_ext_133 => StubReturnKind::NtStatus(0xC011_0001u32),
+            "HidP_GetUsageValue" => hid_ext_134 => StubReturnKind::NtStatus(0xC011_0001u32),
+            "HidP_GetUsagesEx" => hid_ext_135 => StubReturnKind::NtStatus(0xC011_0001u32),
+        }
+    }
 }
 
-
 // --- `wininet.dll` (+1 bernama, +0 ordinal) ---
-define_traced_stub!(wininet_ext_137, "wininet.dll", "GetUrlCacheEntryInfoExW", StubReturnKind::Zero);
-
-/// resolve_wininet_ext_symbol - Resolver perluasan `wininet.dll` tambahan.
-///
-/// # Parameters
-/// - `name`: Nama ekspor simbol.
-///
-/// # Returns
-/// `Some(VirtualAddress)` jika cocok dengan perluasan tambahan.
-///
-/// # Context
-/// Dipanggil dari fallback resolver `wininet.dll`.
-pub fn resolve_wininet_ext_symbol(name: &str) -> Option<VirtualAddress> {
-    let addr = match name {
-        "GetUrlCacheEntryInfoExW" => (wininet_ext_137 as *const ()).addr(),
-        _ => return None,
-    };
-    Some(VirtualAddress::new(u64::try_from(addr).ok()?))
+define_stub_resolver! {
+    /// resolve_wininet_ext_symbol - Resolver perluasan `wininet.dll` tambahan.
+    pub fn resolve_wininet_ext_symbol(name: &str) -> VirtualAddress for "wininet.dll" {
+        traced {
+            "GetUrlCacheEntryInfoExW" => wininet_ext_137 => StubReturnKind::Zero,
+        }
+    }
 }
 
