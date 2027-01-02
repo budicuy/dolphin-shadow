@@ -363,17 +363,12 @@ pub(super) extern "win64" fn async_accept_worker(raw: *mut u8) -> u32 {
 }
 
 pub(super) fn log_pipe_event(action: &str, name: &str, is_message_mode: bool, result: &str) {
-    if !crate::win32::kernel32::is_loader_trace_enabled() {
+    if !crate::debug::is_enabled() {
         return;
     }
     let pid = crate::platform::syscall::sys_getpid();
     let mode = if is_message_mode { "msg" } else { "byte" };
-    let mut buf = alloc::string::String::with_capacity(name.len().saturating_add(80));
-    let _ = core::fmt::Write::write_fmt(
-        &mut buf,
-        format_args!("[PIPE pid={pid}] {action} name=\"{name}\" mode={mode} res={result}\n"),
-    );
-    let _ = crate::platform::syscall::sys_write(FileDescriptor::STANDARD_ERROR, buf.as_bytes());
+    crate::debug_emit!("[PIPE pid={pid}] {action} name=\"{name}\" mode={mode} res={result}\n");
 }
 
 pub(super) fn create_named_pipe_inner(

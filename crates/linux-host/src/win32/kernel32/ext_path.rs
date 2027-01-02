@@ -51,14 +51,20 @@ pub(crate) extern "win64" fn k32_open_process(_access: u32, inherit: i32, pid: u
 }
 
 pub(super) extern "win64" fn k32_output_debug_string_a(msg: *const u8) {
+    if !crate::debug::is_enabled() {
+        return;
+    }
     if let Some(bytes) = read_ansi_string(msg) {
-        let _ = crate::platform::syscall::sys_write(FileDescriptor::STANDARD_ERROR, &bytes);
+        crate::debug::emit_bytes(&bytes);
     }
 }
 
 pub(super) extern "win64" fn k32_output_debug_string_w(msg: *const u16) {
+    if !crate::debug::is_enabled() {
+        return;
+    }
     if let Some(bytes) = read_wide_string(msg) {
-        let _ = crate::platform::syscall::sys_write(FileDescriptor::STANDARD_ERROR, &bytes);
+        crate::debug::emit_bytes(&bytes);
     }
 }
 

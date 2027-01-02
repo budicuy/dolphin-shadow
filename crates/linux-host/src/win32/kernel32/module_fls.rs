@@ -15,17 +15,7 @@ pub(crate) extern "win64" fn win64_load_library_a(name_ptr: *const u8) -> u64 {
         return 0;
     };
     let res = load_library_by_str(name, "LoadLibraryA");
-    if is_loader_trace_enabled() {
-        let mut msg = smallvec::SmallVec::<[u8; 96]>::new();
-        let _ = core::fmt::Write::write_fmt(
-            &mut StackFmtBuf(&mut msg),
-            format_args!("[LLA] \"{name}\" -> 0x{res:x}\n"),
-        );
-        let _ = crate::platform::syscall::sys_write(
-            crate::platform::syscall::FileDescriptor::STANDARD_ERROR,
-            msg.as_slice(),
-        );
-    }
+    crate::debug_emit!("[LLA] \"{name}\" -> 0x{res:x}\n");
     res
 }
 
@@ -37,17 +27,7 @@ pub(crate) extern "win64" fn win64_load_library_w(name_ptr: *const u16) -> u64 {
         return 0;
     };
     let res = load_library_by_str(name, "LoadLibraryW");
-    if is_loader_trace_enabled() {
-        let mut msg = smallvec::SmallVec::<[u8; 96]>::new();
-        let _ = core::fmt::Write::write_fmt(
-            &mut StackFmtBuf(&mut msg),
-            format_args!("[LLW] \"{name}\" -> 0x{res:x}\n"),
-        );
-        let _ = crate::platform::syscall::sys_write(
-            crate::platform::syscall::FileDescriptor::STANDARD_ERROR,
-            msg.as_slice(),
-        );
-    }
+    crate::debug_emit!("[LLW] \"{name}\" -> 0x{res:x}\n");
     res
 }
 
@@ -227,17 +207,7 @@ pub extern "win64" fn win64_get_proc_address(module: u64, proc_name_or_ord: *con
     .flatten();
     match target {
         Some(va) => {
-            if is_loader_trace_enabled() && (module == 0x2000b0000 || module == 0x207810000 || module == 0x207820000) {
-                let mut msg = smallvec::SmallVec::<[u8; 96]>::new();
-                let _ = core::fmt::Write::write_fmt(
-                    &mut StackFmtBuf(&mut msg),
-                    format_args!("[GPA] mod=0x{module:x} {:?} -> 0x{:x}\n", lookup, va.as_u64()),
-                );
-                let _ = crate::platform::syscall::sys_write(
-                    crate::platform::syscall::FileDescriptor::STANDARD_ERROR,
-                    msg.as_slice(),
-                );
-            }
+            crate::debug_emit!("[GPA] mod=0x{module:x} {lookup:?} -> 0x{:x}\n", va.as_u64());
             trace_named_call("kernel32.dll", "GetProcAddress", va.as_u64());
             va.as_u64()
         }

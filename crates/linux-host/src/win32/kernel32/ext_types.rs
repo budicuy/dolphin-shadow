@@ -814,31 +814,14 @@ pub(super) extern "win64" fn k32_terminate_process(process: u64, exit_code: u32)
         return 0;
     };
     if tpid == self_pid {
-        if super::is_loader_trace_enabled() {
-            let mut msg = SmallVec::<[u8; 96]>::new();
-            let _ = core::fmt::Write::write_fmt(
-                &mut super::StackFmtBuf(&mut msg),
-                format_args!("[EXIT pid={self_pid}] TerminateProcess(0x{exit_code:x})\n"),
-            );
-            let _ = crate::platform::syscall::sys_write(
-                crate::platform::syscall::FileDescriptor::STANDARD_ERROR,
-                &msg,
-            );
-        }
+        crate::debug_emit!("[EXIT pid={self_pid}] TerminateProcess(0x{exit_code:x})\n");
         crate::runtime::job_object::terminate_kill_on_close_jobs_on_exit();
         crate::ipc::namespace::run_exit_cleanup_hook();
         sys_exit_group(i32::from_ne_bytes(exit_code.to_ne_bytes()));
     }
-    if super::is_loader_trace_enabled() {
-        let mut msg = SmallVec::<[u8; 96]>::new();
-        let _ = core::fmt::Write::write_fmt(
-            &mut super::StackFmtBuf(&mut msg),
-            format_args!(
-                "[PROC pid={self_pid}] TerminateProcess(target_pid={tpid}, code=0x{exit_code:x})\n"
-            ),
-        );
-        let _ = crate::platform::syscall::sys_write(crate::platform::syscall::FileDescriptor::STANDARD_ERROR, &msg);
-    }
+    crate::debug_emit!(
+        "[PROC pid={self_pid}] TerminateProcess(target_pid={tpid}, code=0x{exit_code:x})\n"
+    );
     let ok = i32::from(
         i32::try_from(tpid)
             .ok()

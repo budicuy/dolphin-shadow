@@ -178,17 +178,12 @@ pub fn create_shared_event(
             (*page).initialized.store(1, Ordering::Release);
         }
     }
-    if crate::win32::kernel32::is_loader_trace_enabled() {
+    if crate::debug::is_enabled() {
         let pid = crate::platform::syscall::sys_getpid();
-        let mut msg = SmallVec::<[u8; 96]>::new();
-        let _ = core::fmt::Write::write_fmt(
-            &mut crate::win32::kernel32::StackFmtBuf(&mut msg),
-            format_args!(
-                "[SYNC pid={pid}] CreateEventW(\"{name}\", manual={manual_reset}, init={initial_state}, existed={})\n",
-                !created
-            ),
+        crate::debug_emit!(
+            "[SYNC pid={pid}] CreateEventW(\"{name}\", manual={manual_reset}, init={initial_state}, existed={})\n",
+            !created
         );
-        let _ = crate::platform::syscall::sys_write(FileDescriptor::STANDARD_ERROR, msg.as_slice());
     }
     Some((register_mapping(addr, SyncKind::Event), !created))
 }
@@ -244,17 +239,12 @@ pub fn create_shared_mutex(name: &str, initial_owner: bool) -> Option<(u64, bool
             (*page).initialized.store(1, Ordering::Release);
         }
     }
-    if crate::win32::kernel32::is_loader_trace_enabled() {
+    if crate::debug::is_enabled() {
         let pid = crate::platform::syscall::sys_getpid();
-        let mut msg = SmallVec::<[u8; 96]>::new();
-        let _ = core::fmt::Write::write_fmt(
-            &mut crate::win32::kernel32::StackFmtBuf(&mut msg),
-            format_args!(
-                "[SYNC pid={pid}] CreateMutexW(\"{name}\", init_owner={initial_owner}, existed={})\n",
-                !created
-            ),
+        crate::debug_emit!(
+            "[SYNC pid={pid}] CreateMutexW(\"{name}\", init_owner={initial_owner}, existed={})\n",
+            !created
         );
-        let _ = crate::platform::syscall::sys_write(FileDescriptor::STANDARD_ERROR, msg.as_slice());
     }
     Some((register_mapping(addr, SyncKind::Mutex), !created))
 }
@@ -262,25 +252,15 @@ pub fn create_shared_mutex(name: &str, initial_owner: bool) -> Option<(u64, bool
 /// open_shared_mutex - Membuka mutex bernama lintas-proses yang sudah ada.
 pub fn open_shared_mutex(name: &str) -> Option<u64> {
     let Some((addr, _)) = open_or_create_shared_page(b"mtx_", name, false) else {
-        if crate::win32::kernel32::is_loader_trace_enabled() {
+        if crate::debug::is_enabled() {
             let pid = crate::platform::syscall::sys_getpid();
-            let mut msg = SmallVec::<[u8; 96]>::new();
-            let _ = core::fmt::Write::write_fmt(
-                &mut crate::win32::kernel32::StackFmtBuf(&mut msg),
-                format_args!("[SYNC pid={pid}] OpenMutexW(\"{name}\") -> MISS\n"),
-            );
-            let _ = crate::platform::syscall::sys_write(FileDescriptor::STANDARD_ERROR, msg.as_slice());
+            crate::debug_emit!("[SYNC pid={pid}] OpenMutexW(\"{name}\") -> MISS\n");
         }
         return None;
     };
-    if crate::win32::kernel32::is_loader_trace_enabled() {
+    if crate::debug::is_enabled() {
         let pid = crate::platform::syscall::sys_getpid();
-        let mut msg = SmallVec::<[u8; 96]>::new();
-        let _ = core::fmt::Write::write_fmt(
-            &mut crate::win32::kernel32::StackFmtBuf(&mut msg),
-            format_args!("[SYNC pid={pid}] OpenMutexW(\"{name}\") -> OK\n"),
-        );
-        let _ = crate::platform::syscall::sys_write(FileDescriptor::STANDARD_ERROR, msg.as_slice());
+        crate::debug_emit!("[SYNC pid={pid}] OpenMutexW(\"{name}\") -> OK\n");
     }
     Some(register_mapping(addr, SyncKind::Mutex))
 }
@@ -453,17 +433,12 @@ pub fn create_shared_semaphore(
     } else {
         wait_semaphore_initialized(page);
     }
-    if crate::win32::kernel32::is_loader_trace_enabled() {
+    if crate::debug::is_enabled() {
         let pid = crate::platform::syscall::sys_getpid();
-        let mut msg = SmallVec::<[u8; 96]>::new();
-        let _ = core::fmt::Write::write_fmt(
-            &mut crate::win32::kernel32::StackFmtBuf(&mut msg),
-            format_args!(
-                "[SYNC pid={pid}] CreateSemaphoreW(\"{name}\", init={initial_count}, max={max_count}, existed={})\n",
-                !created
-            ),
+        crate::debug_emit!(
+            "[SYNC pid={pid}] CreateSemaphoreW(\"{name}\", init={initial_count}, max={max_count}, existed={})\n",
+            !created
         );
-        let _ = crate::platform::syscall::sys_write(FileDescriptor::STANDARD_ERROR, msg.as_slice());
     }
     Some((register_mapping(addr, SyncKind::Semaphore), !created))
 }

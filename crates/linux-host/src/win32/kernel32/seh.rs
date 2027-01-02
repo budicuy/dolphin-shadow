@@ -17,9 +17,7 @@ pub(super) use crate::platform::seh_host::{
     EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_MAXIMUM_PARAMETERS, ExceptionPointers, ExceptionRecord,
     VectoredExceptionHandlerFn, VectoredHandlerOrder, dispatch_vectored_handlers,
 };
-use crate::platform::syscall::{
-    FileDescriptor, sys_exit_group, sys_write,
-};
+use crate::platform::syscall::sys_exit_group;
 use crate::runtime::thread::ThreadContext;
 
 // --- Wave 1C Handlers: SEH / Unwind x64 Ramping ---
@@ -858,7 +856,7 @@ pub(super) extern "win64" fn raise_exception_impl(
             "[UNHANDLED pid={pid}] exception 0x{exception_code:08X} at {loc_str} (rip=0x{caller_rip:X})\n"
         ),
     );
-    let _ = sys_write(FileDescriptor::STANDARD_ERROR, msg.as_bytes());
+    crate::debug::emit_fatal_bytes(msg.as_bytes());
     // SAFETY: Membaca `ThreadContext` thread aktif hanya untuk dump diagnostik sebelum `exit_group`.
     if let Some(ctx_ptr) = unsafe { ThreadContext::current_thread_context() } {
         // SAFETY: Eksklusif pada thread yang sedang keluar karena exception tak tertangani.

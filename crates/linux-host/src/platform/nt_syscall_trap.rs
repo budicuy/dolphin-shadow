@@ -6,10 +6,9 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use crate::HostError;
 use crate::debug::crash::signal_restorer;
 use crate::platform::syscall::{
-    Errno, FileDescriptor, PR_SYS_DISPATCH_OFF, PR_SYS_DISPATCH_ON, SA_ONSTACK,
-    SA_RESTORER, SA_SIGINFO, SYSCALL_DISPATCH_FILTER_ALLOW, SYSCALL_DISPATCH_FILTER_BLOCK,
-    SigAction, sys_prctl_syscall_user_dispatch, sys_rt_sigaction, sys_seccomp_set_filter,
-    sys_write,
+    Errno, PR_SYS_DISPATCH_OFF, PR_SYS_DISPATCH_ON, SA_ONSTACK, SA_RESTORER, SA_SIGINFO,
+    SYSCALL_DISPATCH_FILTER_ALLOW, SYSCALL_DISPATCH_FILTER_BLOCK, SigAction,
+    sys_prctl_syscall_user_dispatch, sys_rt_sigaction, sys_seccomp_set_filter,
 };
 const SA_NODEFER: u64 = 0x4000_0000;
 use crate::runtime::guest_va::GUEST_VA_MIN;
@@ -146,6 +145,9 @@ fn push_hex_u64(out: &mut [u8], pos: &mut usize, val: u64) {
 }
 
 fn log_unhandled_ssn(ssn: u32, rip: u64) {
+    if !crate::debug::is_enabled() {
+        return;
+    }
     let mut buf = [0u8; 96];
     let mut pos = 0usize;
     push_bytes(&mut buf, &mut pos, b"[NT-SYSCALL-MISS] ssn=0x");
@@ -153,7 +155,7 @@ fn log_unhandled_ssn(ssn: u32, rip: u64) {
     push_bytes(&mut buf, &mut pos, b" rip=0x");
     push_hex_u64(&mut buf, &mut pos, rip);
     push_bytes(&mut buf, &mut pos, b"\n");
-    let _ = sys_write(FileDescriptor::STANDARD_ERROR, &buf[..pos]);
+    crate::debug::emit_bytes(&buf[..pos]);
 }
 
 /// dispatch_windows_nt_ssn - Menyalurkan nomor layanan NT Win10 22H2 ke implementasi `ntdll` host.

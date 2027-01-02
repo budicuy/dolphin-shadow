@@ -221,14 +221,9 @@ pub(crate) extern "win64" fn win64_set_event(handle: u64) -> i32 {
             }
         }
         Some(HandleEntry::SharedEvent(id)) => {
-            if is_loader_trace_enabled() {
+            if crate::debug::is_enabled() {
                 let pid = crate::platform::syscall::sys_getpid();
-                let mut msg = SmallVec::<[u8; 96]>::new();
-                let _ = core::fmt::Write::write_fmt(
-                    &mut StackFmtBuf(&mut msg),
-                    format_args!("[SYNC pid={pid}] SetEvent(h=0x{handle:x})\n"),
-                );
-                let _ = crate::platform::syscall::sys_write(FileDescriptor::STANDARD_ERROR, msg.as_slice());
+                crate::debug_emit!("[SYNC pid={pid}] SetEvent(h=0x{handle:x})\n");
             }
             if crate::ipc::shared_sync::set_shared_event(id) {
                 1
@@ -287,14 +282,11 @@ pub extern "win64" fn win64_wait_for_single_object(handle: u64, timeout_ms: u32)
     let kind = with_runtime(|state| state.handles.get(Handle(handle))).flatten();
     if let Some(HandleEntry::SharedEvent(id)) = kind {
         let outcome = crate::ipc::shared_sync::wait_shared_event(id, timeout_ms);
-        if is_loader_trace_enabled() {
+        if crate::debug::is_enabled() {
             let pid = crate::platform::syscall::sys_getpid();
-            let mut msg = SmallVec::<[u8; 96]>::new();
-            let _ = core::fmt::Write::write_fmt(
-                &mut StackFmtBuf(&mut msg),
-                format_args!("[SYNC pid={pid}] WaitEvent(h=0x{handle:x}, timeout={timeout_ms}) -> 0x{outcome:x}\n"),
+            crate::debug_emit!(
+                "[SYNC pid={pid}] WaitEvent(h=0x{handle:x}, timeout={timeout_ms}) -> 0x{outcome:x}\n"
             );
-            let _ = crate::platform::syscall::sys_write(FileDescriptor::STANDARD_ERROR, msg.as_slice());
         }
         crate::runtime::state::trace_hot_call("kernel32.dll", "WaitForSingleObject", u64::from(outcome));
         return outcome;

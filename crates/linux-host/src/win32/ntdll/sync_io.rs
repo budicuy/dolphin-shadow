@@ -35,25 +35,9 @@ pub(crate) extern "win64" fn ntdll_wine_get_host_version(
 
 /// ntdll_wine_dbg_output - Sink output diagnostik kompatibilitas Wine (`__wine_dbg_output`).
 ///
-/// Menulis ke `stderr` bila `DXVK_LOG_LEVEL` atau `DS_WINE_DBG` diset agar log DXVK/vkd3d
-/// terlihat langsung tanpa membebani jalur rilis normal.
+/// Menulis ke `stderr` hanya apabila `DEBUG_INFO=1` aktif.
 pub(crate) extern "win64" fn ntdll_wine_dbg_output(msg: *const u8) -> i32 {
-    use core::sync::atomic::{AtomicU8, Ordering};
-    static ENABLED: AtomicU8 = AtomicU8::new(0);
-    if msg.is_null() {
-        return 0;
-    }
-    let mode = match ENABLED.load(Ordering::Relaxed) {
-        0 => {
-            let on = crate::win32::kernel32::lookup_env_value(b"DXVK_LOG_LEVEL").is_some()
-                || crate::win32::kernel32::lookup_env_value(b"DS_WINE_DBG").is_some();
-            let v = if on { 2 } else { 1 };
-            ENABLED.store(v, Ordering::Relaxed);
-            v
-        }
-        v => v,
-    };
-    if mode != 2 {
+    if !crate::debug::is_enabled() || msg.is_null() {
         return 0;
     }
     let mut len = 0usize;
@@ -66,10 +50,7 @@ pub(crate) extern "win64" fn ntdll_wine_dbg_output(msg: *const u8) -> i32 {
     }
     // SAFETY: Rentang `[msg, msg + len)` valid selama panggilan.
     let bytes = unsafe { core::slice::from_raw_parts(msg, len) };
-    let _ = crate::platform::syscall::sys_write(
-        crate::platform::syscall::FileDescriptor::STANDARD_ERROR,
-        bytes,
-    );
+    crate::debug::emit_bytes(bytes);
     i32::try_from(len).unwrap_or(i32::MAX)
 }
 
@@ -258,4 +239,19 @@ pub(crate) fn resolve_ntdll_rtl_forward(name: &str) -> Option<portable_executabl
     crate::win32::kernel32::resolve_kernel32_symbol(portable_executable::SymbolLookup::Name(
         k32_name,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn debug_wine_dbg_output_gates_strictly_on_debug_info_flag() {
+        crate::debug::with_debug_flag_for_test(false, || {
+            assert_eq!(ntdll_wine_dbg_output(c"hello\n".as_ptr().cast()), 0);
+        });
+        crate::debug::with_debug_flag_for_test(true, || {
+            assert_eq!(ntdll_wine_dbg_output(c"hello\n".as_ptr().cast()), 6);
+        });
+    }
 }

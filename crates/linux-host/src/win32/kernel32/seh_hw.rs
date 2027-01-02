@@ -59,46 +59,22 @@ pub(crate) fn try_dispatch_hardware_exception(
 
     let handlers = with_runtime(|state| state.vectored_handlers.snapshot()).unwrap_or_default();
     let veh_res = dispatch_vectored_handlers(&handlers, core::ptr::from_mut(&mut pointers));
-    if super::is_loader_trace_enabled() {
-        let mut msg = smallvec::SmallVec::<[u8; 96]>::new();
+    if crate::debug::is_enabled() {
         let h0 = handlers.first().map(|f| (*f as *const ()).addr()).unwrap_or(0);
-        let _ = core::fmt::Write::write_fmt(
-            &mut super::StackFmtBuf(&mut msg),
-            format_args!(
-                "[EXC] code=0x{exception_code:x} rip=0x{fault_rip:x} addr=0x{info1:x} nveh={} h0=0x{h0:x} veh={veh_res}\n",
-                handlers.len()
-            ),
-        );
-        let _ = crate::platform::syscall::sys_write(
-            crate::platform::syscall::FileDescriptor::STANDARD_ERROR,
-            msg.as_slice(),
+        crate::debug_emit!(
+            "[EXC] code=0x{exception_code:x} rip=0x{fault_rip:x} addr=0x{info1:x} nveh={} h0=0x{h0:x} veh={veh_res}\n",
+            handlers.len()
         );
         if !context_ptr.is_null() {
             // SAFETY: `context_ptr` adalah pointer `X64Context` yang disediakan dispatcher sinyal/exception host.
             let ctx = unsafe { &*context_ptr };
-            let mut rbuf = smallvec::SmallVec::<[u8; 96]>::new();
-            let _ = core::fmt::Write::write_fmt(
-                &mut super::StackFmtBuf(&mut rbuf),
-                format_args!(
-                    "[EXC-R] rax=0x{:x} rcx=0x{:x} rdx=0x{:x} rbx=0x{:x}\n",
-                    ctx.rax, ctx.rcx, ctx.rdx, ctx.rbx
-                ),
+            crate::debug_emit!(
+                "[EXC-R] rax=0x{:x} rcx=0x{:x} rdx=0x{:x} rbx=0x{:x}\n",
+                ctx.rax, ctx.rcx, ctx.rdx, ctx.rbx
             );
-            let _ = crate::platform::syscall::sys_write(
-                crate::platform::syscall::FileDescriptor::STANDARD_ERROR,
-                rbuf.as_slice(),
-            );
-            rbuf.clear();
-            let _ = core::fmt::Write::write_fmt(
-                &mut super::StackFmtBuf(&mut rbuf),
-                format_args!(
-                    "[EXC-R2] rsi=0x{:x} rdi=0x{:x} r8=0x{:x} r9=0x{:x} rsp=0x{:x}\n",
-                    ctx.rsi, ctx.rdi, ctx.r8, ctx.r9, ctx.rsp
-                ),
-            );
-            let _ = crate::platform::syscall::sys_write(
-                crate::platform::syscall::FileDescriptor::STANDARD_ERROR,
-                rbuf.as_slice(),
+            crate::debug_emit!(
+                "[EXC-R2] rsi=0x{:x} rdi=0x{:x} r8=0x{:x} r9=0x{:x} rsp=0x{:x}\n",
+                ctx.rsi, ctx.rdi, ctx.r8, ctx.r9, ctx.rsp
             );
         }
     }

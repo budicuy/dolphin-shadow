@@ -255,17 +255,7 @@ pub(crate) extern "win64" fn ntdll_nt_query_information_thread(
         unsafe { ret_len.write_unaligned(0) };
     }
     let status = 0xC000_0003u32;
-    if crate::win32::kernel32::is_loader_trace_enabled() {
-        let mut line = SmallVec::<[u8; 96]>::new();
-        let _ = core::fmt::Write::write_fmt(
-            &mut crate::win32::kernel32::StackFmtBuf(&mut line),
-            format_args!("[NTQIT] unsupported class={info_class} len={info_len}\n"),
-        );
-        let _ = crate::platform::syscall::sys_write(
-            crate::platform::syscall::FileDescriptor::from_raw(2),
-            &line,
-        );
-    }
+    crate::debug_emit!("[NTQIT] unsupported class={info_class} len={info_len}\n");
     trace_named_call("ntdll.dll", "NtQueryInformationThread", u64::from(status));
     status
 }

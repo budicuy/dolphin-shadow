@@ -955,3 +955,13 @@ use super::*;
         assert_eq!(k32_unmap_view_of_file(big), 1);
         assert_eq!(super::win64_close_handle(h_map), 1);
     }
+
+    #[test]
+    fn debug_output_debug_string_is_noop_when_disabled() {
+        crate::debug::with_debug_flag_for_test(false, || {
+            let bogus_a = core::ptr::with_exposed_provenance::<u8>(0x1000);
+            let bogus_w = core::ptr::with_exposed_provenance::<u16>(0x1000);
+            super::super::ext_path::k32_output_debug_string_a(bogus_a);
+            super::super::ext_path::k32_output_debug_string_w(bogus_w);
+        });
+    }

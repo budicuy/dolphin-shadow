@@ -276,14 +276,8 @@ pub(super) fn create_file_mapping_inner(
         }
     };
     if file_handle != u64::MAX && file_handle != 0 {
-        let mut msg = StackWriter::new();
-        let _ = core::fmt::Write::write_fmt(
-            &mut msg,
-            format_args!("[MAP] CreateFileMapping(fh=0x{file_handle:x}, sz={effective_size}) -> 0x{h:x}\n"),
-        );
-        let _ = crate::platform::syscall::sys_write(
-            crate::platform::syscall::FileDescriptor::STANDARD_ERROR,
-            msg.as_bytes(),
+        crate::debug_emit!(
+            "[MAP] CreateFileMapping(fh=0x{file_handle:x}, sz={effective_size}) -> 0x{h:x}\n"
         );
     }
     h

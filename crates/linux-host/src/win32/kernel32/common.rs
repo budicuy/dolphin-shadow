@@ -282,12 +282,9 @@ pub(super) extern "C" fn handle_missing_symbol(missing_index: u32, caller_rip: u
     .unwrap_or(false);
 
     if written {
-        let _ = sys_write(FileDescriptor::STANDARD_ERROR, writer.as_bytes());
+        crate::debug::emit_fatal_bytes(writer.as_bytes());
     } else {
-        let _ = sys_write(
-            FileDescriptor::STANDARD_ERROR,
-            b"[MISSING] unknown!unknown\n",
-        );
+        crate::debug::emit_fatal_bytes(b"[MISSING] unknown!unknown\n");
     }
     sys_exit_group(EXIT_CODE_MISSING_SYMBOL);
 }
@@ -498,10 +495,6 @@ impl core::fmt::Write for StackFmtBuf<'_> {
         self.0.extend_from_slice(s.as_bytes());
         Ok(())
     }
-}
-
-pub(crate) fn is_loader_trace_enabled() -> bool {
-    crate::debug::trace::loader_trace_enabled()
 }
 
 pub(crate) extern "win64" fn win64_exit_process(exit_code: u32) -> ! {

@@ -218,32 +218,34 @@ pub(crate) extern "win64" fn ucrt_assert(
     file: *const u16,
     line: u32,
 ) {
-    let mut out = SmallVec::<[u8; 256]>::new();
-    out.extend_from_slice(b"[CRT ASSERT] ");
-    if let Some(f) = read_wide_c_str(file) {
-        out.extend_from_slice(&f);
-    }
-    let mut num = [0u8; 16];
-    let mut val = line;
-    let mut pos = num.len();
-    if val == 0 {
-        pos -= 1;
-        num[pos] = b'0';
-    } else {
-        while val > 0 && pos > 0 {
-            pos -= 1;
-            num[pos] = b'0' + u8::try_from(val % 10).unwrap_or(0);
-            val /= 10;
+    if crate::debug::is_enabled() {
+        let mut out = SmallVec::<[u8; 256]>::new();
+        out.extend_from_slice(b"[CRT ASSERT] ");
+        if let Some(f) = read_wide_c_str(file) {
+            out.extend_from_slice(&f);
         }
+        let mut num = [0u8; 16];
+        let mut val = line;
+        let mut pos = num.len();
+        if val == 0 {
+            pos -= 1;
+            num[pos] = b'0';
+        } else {
+            while val > 0 && pos > 0 {
+                pos -= 1;
+                num[pos] = b'0' + u8::try_from(val % 10).unwrap_or(0);
+                val /= 10;
+            }
+        }
+        out.push(b':');
+        out.extend_from_slice(&num[pos..]);
+        if let Some(msg) = read_wide_c_str(message) {
+            out.extend_from_slice(b": ");
+            out.extend_from_slice(&msg);
+        }
+        out.push(b'\n');
+        crate::debug::emit_bytes(&out);
     }
-    out.push(b':');
-    out.extend_from_slice(&num[pos..]);
-    if let Some(msg) = read_wide_c_str(message) {
-        out.extend_from_slice(b": ");
-        out.extend_from_slice(&msg);
-    }
-    out.push(b'\n');
-    let _ = sys_write(FileDescriptor::STANDARD_ERROR, &out);
     trace_named_call("msvcrt.dll", "_assert", u64::from(line));
 }
 

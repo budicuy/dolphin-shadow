@@ -92,27 +92,19 @@ pub(super) fn truncate_utf8_boundary(s: &str, max_bytes: usize) -> &str {
 }
 
 pub(super) fn log_proc_spawn_trace(inherit: bool, child_pid: Option<u32>, cmd: &str, err_code: u32) {
-    if !super::is_loader_trace_enabled() {
+    if !crate::debug::is_enabled() {
         return;
     }
     let pid = crate::platform::syscall::sys_getpid();
     let short_cmd = truncate_utf8_boundary(cmd, 256);
-    let mut buf = alloc::string::String::with_capacity(short_cmd.len().saturating_add(96));
-    let _ = match child_pid {
-        Some(cpid) => core::fmt::Write::write_fmt(
-            &mut buf,
-            format_args!(
-                "[PROC pid={pid}] CreateProcessW(inherit={inherit}, child_pid={cpid}, cmd=\"{short_cmd}\")\n"
-            ),
+    match child_pid {
+        Some(cpid) => crate::debug_emit!(
+            "[PROC pid={pid}] CreateProcessW(inherit={inherit}, child_pid={cpid}, cmd=\"{short_cmd}\")\n"
         ),
-        None => core::fmt::Write::write_fmt(
-            &mut buf,
-            format_args!(
-                "[PROC pid={pid}] CreateProcessW(inherit={inherit}, FAILED err={err_code}, cmd=\"{short_cmd}\")\n"
-            ),
+        None => crate::debug_emit!(
+            "[PROC pid={pid}] CreateProcessW(inherit={inherit}, FAILED err={err_code}, cmd=\"{short_cmd}\")\n"
         ),
-    };
-    let _ = crate::platform::syscall::sys_write(crate::platform::syscall::FileDescriptor::STANDARD_ERROR, buf.as_bytes());
+    }
 }
 
 pub(crate) extern "win64" fn k32_create_process_w(

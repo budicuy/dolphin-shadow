@@ -789,18 +789,13 @@ pub fn load_and_run_executable_with_options(
             } else {
                 0
             };
-            let mut msg = crate::win32::kernel32::StackWriter::new();
-            let _ = core::fmt::Write::write_fmt(
-                &mut msg,
-                format_args!(
-                    "[DRV] DriverEntry(\"{svc_name}\") -> 0x{status:08X} sec=0x{drv_ldr_section:x} dev=0x{:x} dflags=0x{dev_flags:x} mj0=0x{:x} mj2=0x{:x} mj14=0x{:x}\n",
-                    drv_obj.device_object,
-                    drv_obj.major_function[0],
-                    drv_obj.major_function[2],
-                    drv_obj.major_function[14]
-                ),
+            crate::debug_emit!(
+                "[DRV] DriverEntry(\"{svc_name}\") -> 0x{status:08X} sec=0x{drv_ldr_section:x} dev=0x{:x} dflags=0x{dev_flags:x} mj0=0x{:x} mj2=0x{:x} mj14=0x{:x}\n",
+                drv_obj.device_object,
+                drv_obj.major_function[0],
+                drv_obj.major_function[2],
+                drv_obj.major_function[14]
             );
-            let _ = sys_write(FileDescriptor::STANDARD_ERROR, msg.as_bytes());
             if status == 0 {
                 crate::ipc::driver_ipc::signal_driver_ready(svc_name);
                 let watch = (args.driver_watch_pid != 0).then_some(args.driver_watch_pid);

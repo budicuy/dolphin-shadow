@@ -273,17 +273,7 @@ extern "win64" fn ver_get_file_version_info_size_a(
     let sz = extract_pe_rt_version_bytes(&name)
         .and_then(|v| u32::try_from(v.len()).ok())
         .unwrap_or(0);
-    {
-        let mut msg = crate::win32::kernel32::StackWriter::new();
-        let _ = core::fmt::Write::write_fmt(
-            &mut msg,
-            format_args!("[VER] GetFileVersionInfoSizeA(\"{name}\") -> {sz}\n"),
-        );
-        let _ = crate::platform::syscall::sys_write(
-            crate::platform::syscall::FileDescriptor::STANDARD_ERROR,
-            msg.as_bytes(),
-        );
-    }
+    crate::debug_emit!("[VER] GetFileVersionInfoSizeA(\"{name}\") -> {sz}\n");
     if sz == 0 {
         crate::win32::kernel32::set_last_error_code_inner(1813);
     } else {

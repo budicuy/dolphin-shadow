@@ -316,15 +316,10 @@ pub(super) fn create_file_common(
             }
             None => Handle::INVALID_HANDLE_VALUE.0,
         };
-        if super::is_loader_trace_enabled() {
-            let mut msg = smallvec::SmallVec::<[u8; 96]>::new();
-            let _ = core::fmt::Write::write_fmt(
-                &mut super::StackFmtBuf(&mut msg),
-                format_args!("[DEV pid={}] open(\"{dev_name}\") -> 0x{raw:x}\n", crate::platform::syscall::sys_getpid()),
-            );
-            let _ = crate::platform::syscall::sys_write(
-                crate::platform::syscall::FileDescriptor::STANDARD_ERROR,
-                msg.as_slice(),
+        if crate::debug::is_enabled() {
+            crate::debug_emit!(
+                "[DEV pid={}] open(\"{dev_name}\") -> 0x{raw:x}\n",
+                crate::platform::syscall::sys_getpid()
             );
         }
         trace_named_call("kernel32.dll", api_name, raw);
@@ -388,16 +383,14 @@ pub(super) extern "win64" fn win64_create_file_a(
         flags,
         "CreateFileA",
     );
-    if path.to_ascii_lowercase().contains("ntdll")
-        || path.to_ascii_lowercase().contains("ace-base")
-        || path.to_ascii_lowercase().contains("kernel32")
+    if crate::debug::is_enabled()
+        && (path.to_ascii_lowercase().contains("ntdll")
+            || path.to_ascii_lowercase().contains("ace-base")
+            || path.to_ascii_lowercase().contains("kernel32"))
     {
-        let mut msg = StackWriter::new();
-        let _ = core::fmt::Write::write_fmt(
-            &mut msg,
-            format_args!("[CF-A] CreateFileA(\"{path}\", acc=0x{desired_access:x}) -> 0x{h:x}\n"),
+        crate::debug_emit!(
+            "[CF-A] CreateFileA(\"{path}\", acc=0x{desired_access:x}) -> 0x{h:x}\n"
         );
-        let _ = crate::platform::syscall::sys_write(FileDescriptor::STANDARD_ERROR, msg.as_bytes());
     }
     h
 }

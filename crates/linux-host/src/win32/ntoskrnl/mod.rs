@@ -427,7 +427,9 @@ static MM_USER_PROBE_ADDRESS: u64 = 0x0000_7FFF_FFFF_0000;
 static KE_NUMBER_PROCESSORS: i8 = 8;
 static HAL_DISPATCH_TABLE: [u64; 32] = [4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 
-fn log_drv(_args: core::fmt::Arguments<'_>) {}
+fn log_drv(args: core::fmt::Arguments<'_>) {
+    crate::debug::emit_fmt(args);
+}
 
 fn alloc_zeroed(size: usize) -> *mut u8 {
     let sz = u64::try_from(size.max(1)).unwrap_or(1);

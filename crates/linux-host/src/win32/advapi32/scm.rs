@@ -12,7 +12,7 @@ use windows_runtime::sync::service_table::{
 };
 use windows_runtime::core::unicode::utf8_to_utf16le;
 
-use crate::platform::syscall::{FileDescriptor, sys_getpid, sys_write};
+use crate::platform::syscall::sys_getpid;
 use crate::win32::kernel32::{
     StackWriter, read_wide_c_str, set_last_error_code_inner, trace_named_call, with_runtime,
 };
@@ -37,9 +37,7 @@ const _: () = assert!(
 );
 
 pub(super) fn emit_scm_log(line: &StackWriter) {
-    if crate::win32::kernel32::is_loader_trace_enabled() {
-        let _ = sys_write(FileDescriptor::STANDARD_ERROR, line.as_bytes());
-    }
+    crate::debug::emit_bytes(line.as_bytes());
 }
 
 pub(super) fn read_opt_wide(ptr: *const u16) -> Option<SmallVec<[u8; 256]>> {
@@ -136,7 +134,10 @@ pub(crate) fn handle_virtual_device_ioctl(
     };
     let file_key = (u64::from(sys_getpid()) << 32) | (device_handle & 0xFFFF_FFFF);
     static DUMPED_RING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-    if ioctl_code == 0x0022_1C24 && !DUMPED_RING.swap(true, core::sync::atomic::Ordering::AcqRel) {
+    if crate::debug::is_enabled()
+        && ioctl_code == 0x0022_1C24
+        && !DUMPED_RING.swap(true, core::sync::atomic::Ordering::AcqRel)
+    {
         let _ = crate::win32::kernel32::with_current_thread(|ctx| ctx.dump_call_ring_to_stderr());
     }
     if let Some((ntstatus, info)) = crate::ipc::driver_ipc::send_driver_irp(

@@ -49,11 +49,8 @@ extern "win64" fn k32_create_act_ctx(_p_act_ctx: *const u8) -> u64 {
 
 extern "win64" fn k32_activate_act_ctx(_h_act_ctx: u64, lp_cookie: *mut u64) -> i32 {
     static ONCE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-    if !ONCE.swap(true, core::sync::atomic::Ordering::AcqRel) {
-        let _ = crate::platform::syscall::sys_write(
-            crate::platform::syscall::FileDescriptor::from_raw(2),
-            b"[ACTCTX] ActivateActCtx called!\n",
-        );
+    if crate::debug::is_enabled() && !ONCE.swap(true, core::sync::atomic::Ordering::AcqRel) {
+        crate::debug::emit_bytes(b"[ACTCTX] ActivateActCtx called!\n");
     }
     if !lp_cookie.is_null() {
         // SAFETY: `lp_cookie` diverifikasi non-null writable 8 byte.

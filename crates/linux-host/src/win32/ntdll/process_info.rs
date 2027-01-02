@@ -6,7 +6,7 @@ use windows_runtime::core::handle_table::HandleEntry;
 use windows_runtime::core::nt_types::Handle;
 use windows_runtime::core::unicode::utf8_to_utf16le;
 
-use crate::platform::syscall::{FileDescriptor, sys_getpid, sys_write};
+use crate::platform::syscall::sys_getpid;
 use crate::runtime::process_manager::UnicodeStringLayout;
 use crate::runtime::thread::{active_peb_addr, active_peb_image_path_utf16};
 use crate::win32::ntdll::{STATUS_SUCCESS, trace_named_call};
@@ -430,7 +430,7 @@ pub(crate) extern "win64" fn ntdll_nt_raise_hard_error_impl(
     _response_option: u32,
     response_out: *mut u32,
 ) -> u32 {
-    if !params.is_null() {
+    if crate::debug::is_enabled() && !params.is_null() {
         let mut msg = SmallVec::<[u8; 256]>::new();
         msg.extend_from_slice(b"[HARDERR] ");
         let count = usize::try_from(num_params.min(4)).unwrap_or(0);
@@ -464,7 +464,7 @@ pub(crate) extern "win64" fn ntdll_nt_raise_hard_error_impl(
             }
         }
         msg.push(b'\n');
-        let _ = sys_write(FileDescriptor::STANDARD_ERROR, &msg);
+        crate::debug::emit_bytes(&msg);
     }
     if !response_out.is_null() {
         // SAFETY: `response_out` non-null writable 4 byte.

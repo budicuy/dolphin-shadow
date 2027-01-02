@@ -137,32 +137,9 @@ pub(crate) extern "win64" fn k32_find_resource_w(
 ) -> u64 {
     let ret = k32_find_resource_ex_w(module, res_type, res_name, 0);
     if res_type.addr() == 5 {
-        let mut buf = [0u8; 128];
-        let mut p = 0usize;
-        let push = |dst: &mut [u8], pos: &mut usize, s: &[u8]| {
-            let c = s.len().min(dst.len().saturating_sub(*pos));
-            dst[*pos..*pos + c].copy_from_slice(&s[..c]);
-            *pos += c;
-        };
-        let push_hex = |dst: &mut [u8], pos: &mut usize, mut v: u64| {
-            let mut h = [0u8; 16];
-            let mut d = 0usize;
-            if v == 0 { h[0] = b'0'; d = 1; } else {
-                while v > 0 { h[d] = b"0123456789abcdef"[(v & 0xF) as usize]; v >>= 4; d += 1; }
-                h[..d].reverse();
-            }
-            push(dst, pos, &h[..d]);
-        };
-        push(&mut buf, &mut p, b"[RES-DLG] FindResourceW mod=0x");
-        push_hex(&mut buf, &mut p, module);
-        push(&mut buf, &mut p, b" id=0x");
-        push_hex(&mut buf, &mut p, u64::try_from(res_name.addr()).unwrap_or(0));
-        push(&mut buf, &mut p, b" -> 0x");
-        push_hex(&mut buf, &mut p, ret);
-        push(&mut buf, &mut p, b"\n");
-        let _ = crate::platform::syscall::sys_write(
-            crate::platform::syscall::FileDescriptor::from_raw(2),
-            &buf[..p],
+        crate::debug_emit!(
+            "[RES-DLG] FindResourceW mod=0x{module:x} id=0x{:x} -> 0x{ret:x}\n",
+            u64::try_from(res_name.addr()).unwrap_or(0)
         );
     }
     trace_named_call("kernel32.dll", "FindResourceW", ret);
