@@ -9,10 +9,13 @@ use std::sync::{Mutex, OnceLock};
 use portable_executable::{SymbolLookup, VirtualAddress};
 
 use crate::backend::process::ffi::DynamicLibrary;
+use crate::backend::vulkan::dispatch::{InstanceProcs, instance_dispatch};
+#[cfg(test)]
+use crate::backend::vulkan::dispatch::InstanceDispatchTable;
+use crate::backend::vulkan::thunks as vulkan_thunks;
 use crate::win32::user32::{
     active_wayland_display_ptr, lookup_wayland_window_ptrs, pump_wayland_events,
 };
-use crate::backend::vulkan::thunks as vulkan_thunks;
 
 /// Handle sintetis modul builtin `vulkan-1.dll`.
 pub use linux_host::win32::handles::BUILTIN_VULKAN1_HANDLE;
@@ -153,6 +156,29 @@ type SysVkCreateWaylandSurface =
     unsafe extern "C" fn(u64, *const VkWaylandSurfaceCreateInfoKhr, *const u8, *mut u64) -> i32;
 type SysVkWaylandPresentationSupport = unsafe extern "C" fn(u64, u32, *mut u8) -> u32;
 type SysVkQueuePresent = unsafe extern "C" fn(u64, *const u8) -> i32;
+type SysVkDestroyInstance = unsafe extern "C" fn(u64, *const u8);
+
+/// vk_instance_proc - Mengambil dan men-transmute fungsi SysV instance dari loader Vulkan.
+///
+/// # Safety
+/// Pemanggil harus memastikan `F` adalah function pointer C ABI yang sesuai dengan simbol `name`,
+/// serta `instance` adalah handle `VkInstance` valid atau `0` untuk fungsi global.
+pub(super) unsafe fn vk_instance_proc<F: Copy>(
+    vk: &VulkanLibrary,
+    instance: u64,
+    name: &CStr,
+) -> Option<F> {
+    const {
+        assert!(core::mem::size_of::<F>() == core::mem::size_of::<*mut c_void>());
+    }
+    // SAFETY: Kontrak keselamatan `instance` dan `name` dijamin oleh pemanggil.
+    let raw = unsafe { (vk.get_instance_proc_addr)(instance, name.as_ptr()) };
+    if raw.is_null() {
+        return None;
+    }
+    // SAFETY: Ukuran `F` telah diverifikasi sama dengan `*mut c_void` saat kompilasi.
+    Some(unsafe { core::mem::transmute_copy(&raw) })
+}
 
 pub(super) struct VulkanLibrary {
     _lib: DynamicLibrary,
@@ -175,12 +201,8 @@ unsafe impl Sync for VulkanLibrary {}
 
 static VULKAN_LIB: OnceLock<Result<&'static VulkanLibrary, String>> = OnceLock::new();
 static VULKAN_LOADER_LOCK: Mutex<()> = Mutex::new(());
-static RAW_CREATE_WAYLAND_SURFACE: AtomicUsize = AtomicUsize::new(0);
-static RAW_WAYLAND_PRESENT_SUPPORT: AtomicUsize = AtomicUsize::new(0);
 static RAW_INST_QUEUE_PRESENT: AtomicUsize = AtomicUsize::new(0);
 static RAW_DEV_QUEUE_PRESENT: AtomicUsize = AtomicUsize::new(0);
-static RAW_GET_SURFACE_FORMATS: AtomicUsize = AtomicUsize::new(0);
-static RAW_GET_SURFACE_FORMATS2: AtomicUsize = AtomicUsize::new(0);
 
 const VK_FORMAT_R8G8B8A8_UNORM: u32 = 37;
 const VK_FORMAT_R8G8B8A8_SRGB: u32 = 43;
@@ -429,19 +451,40 @@ extern "win64" fn vk_create_instance(
         // SAFETY: `instance_out` sudah diisi handle instance valid.
         let instance = unsafe { instance_out.read() };
         if instance != 0 {
-            // SAFETY: Simpan alamat SysV asli untuk wrapper Wayland surface.
-            unsafe {
-                let c_surf = (vk.get_instance_proc_addr)(
-                    instance,
-                    c"vkCreateWaylandSurfaceKHR".as_ptr(),
-                );
-                RAW_CREATE_WAYLAND_SURFACE.store(c_surf.addr(), Ordering::Release);
-                let c_pres = (vk.get_instance_proc_addr)(
-                    instance,
-                    c"vkGetPhysicalDeviceWaylandPresentationSupportKHR".as_ptr(),
-                );
-                RAW_WAYLAND_PRESENT_SUPPORT.store(c_pres.addr(), Ordering::Release);
-            }
+            // SAFETY: Simpan alamat SysV asli per-`VkInstance` ke tabel dispatch.
+            let patch = unsafe {
+                InstanceProcs {
+                    create_wayland_surface: (vk.get_instance_proc_addr)(
+                        instance,
+                        c"vkCreateWaylandSurfaceKHR".as_ptr(),
+                    )
+                    .addr(),
+                    wayland_present_support: (vk.get_instance_proc_addr)(
+                        instance,
+                        c"vkGetPhysicalDeviceWaylandPresentationSupportKHR".as_ptr(),
+                    )
+                    .addr(),
+                    get_surface_formats: (vk.get_instance_proc_addr)(
+                        instance,
+                        c"vkGetPhysicalDeviceSurfaceFormatsKHR".as_ptr(),
+                    )
+                    .addr(),
+                    get_surface_formats2: (vk.get_instance_proc_addr)(
+                        instance,
+                        c"vkGetPhysicalDeviceSurfaceFormats2KHR".as_ptr(),
+                    )
+                    .addr(),
+                    destroy_instance: (vk.get_instance_proc_addr)(
+                        instance,
+                        c"vkDestroyInstance".as_ptr(),
+                    )
+                    .addr(),
+                }
+            };
+            instance_dispatch()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .merge_instance_procs(instance, patch);
         }
     }
     linux_host::trace_named_call(
@@ -450,6 +493,36 @@ extern "win64" fn vk_create_instance(
         u64::from(u32::from_ne_bytes(rc.to_ne_bytes())),
     );
     rc
+}
+
+extern "win64" fn vk_destroy_instance(instance: u64, allocator_ptr: *const u8) {
+    if instance == 0 {
+        return;
+    }
+    // Eviksi dan lepas lock sebelum memanggil host `vkDestroyInstance` agar tidak terjadi deadlock/re-entrancy.
+    let evicted = instance_dispatch()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .evict_instance(instance);
+    let raw_fn = evicted.destroy_instance;
+    if raw_fn == 0
+        && let Ok(vk) = VulkanLibrary::get()
+        && let Some(destroy_fn) =
+            // SAFETY: `instance` valid dan non-zero dari pemanggil Win64; signature `vkDestroyInstance` sesuai ABI C.
+            unsafe { vk_instance_proc::<SysVkDestroyInstance>(vk, instance, c"vkDestroyInstance") }
+    {
+        // SAFETY: `instance` dan `allocator_ptr` diteruskan langsung sesuai kontrak Vulkan.
+        unsafe { destroy_fn(instance, allocator_ptr) };
+        linux_host::trace_named_call("vulkan-1.dll", "vkDestroyInstance", 0);
+        return;
+    }
+    if raw_fn != 0 {
+        // SAFETY: `raw_fn` adalah `vkDestroyInstance` SysV AMD64 dari loader Vulkan.
+        let destroy_fn: SysVkDestroyInstance = unsafe { core::mem::transmute(raw_fn) };
+        // SAFETY: `instance` dan `allocator_ptr` diteruskan langsung sesuai kontrak Vulkan.
+        unsafe { destroy_fn(instance, allocator_ptr) };
+    }
+    linux_host::trace_named_call("vulkan-1.dll", "vkDestroyInstance", 0);
 }
 
 extern "win64" fn vk_create_win32_surface_khr(
@@ -471,7 +544,11 @@ extern "win64" fn vk_create_win32_surface_khr(
         );
         return VK_ERROR_SURFACE_LOST_KHR;
     };
-    let mut raw_fn = RAW_CREATE_WAYLAND_SURFACE.load(Ordering::Acquire);
+    let mut raw_fn = instance_dispatch()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .lookup_by_instance(instance)
+        .create_wayland_surface;
     if raw_fn == 0
         && instance != 0
         && let Ok(vk) = VulkanLibrary::get()
@@ -482,7 +559,16 @@ extern "win64" fn vk_create_win32_surface_khr(
         };
         if !p.is_null() {
             raw_fn = p.addr();
-            RAW_CREATE_WAYLAND_SURFACE.store(raw_fn, Ordering::Release);
+            instance_dispatch()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .merge_instance_procs(
+                    instance,
+                    InstanceProcs {
+                        create_wayland_surface: raw_fn,
+                        ..InstanceProcs::default()
+                    },
+                );
         }
     }
     if raw_fn == 0 {
@@ -525,7 +611,11 @@ extern "win64" fn vk_get_physical_device_win32_presentation_support_khr(
     let Some(wl_display) = active_wayland_display_ptr() else {
         return 0;
     };
-    let raw_fn = RAW_WAYLAND_PRESENT_SUPPORT.load(Ordering::Acquire);
+    let raw_fn = instance_dispatch()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .lookup_by_physical_device(physical_device)
+        .wayland_present_support;
     if raw_fn == 0 {
         return 0;
     }
@@ -608,13 +698,18 @@ pub(super) fn enumerate_raw_physical_devices_with_props(
 ) -> Result<Option<RawPhysicalDeviceList>, String> {
     // SAFETY: Query pointer `vkEnumeratePhysicalDevices` & `vkGetPhysicalDeviceProperties` dari `libvulkan.so.1`.
     let (enum_fn, props_fn) = unsafe {
-        let ep = (vk.get_instance_proc_addr)(instance, c"vkEnumeratePhysicalDevices".as_ptr());
-        let pp = (vk.get_instance_proc_addr)(instance, c"vkGetPhysicalDeviceProperties".as_ptr());
-        if ep.is_null() || pp.is_null() {
+        let Some(enum_fn) =
+            vk_instance_proc::<SysVkEnumPhysicalDevices>(vk, instance, c"vkEnumeratePhysicalDevices")
+        else {
             return Err("missing vkEnumeratePhysicalDevices or vkGetPhysicalDeviceProperties".to_string());
-        }
-        let enum_fn: SysVkEnumPhysicalDevices = core::mem::transmute(ep);
-        let props_fn: SysVkGetPhysicalDeviceProps = core::mem::transmute(pp);
+        };
+        let Some(props_fn) = vk_instance_proc::<SysVkGetPhysicalDeviceProps>(
+            vk,
+            instance,
+            c"vkGetPhysicalDeviceProperties",
+        ) else {
+            return Err("missing vkEnumeratePhysicalDevices or vkGetPhysicalDeviceProperties".to_string());
+        };
         (enum_fn, props_fn)
     };
 
@@ -666,6 +761,10 @@ extern "win64" fn vk_enumerate_physical_devices(
         unsafe { count_out.write(0) };
         return VK_SUCCESS;
     };
+    instance_dispatch()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .record_physical_devices(instance, &raw_handles);
     let descriptors: Vec<_> = props_list
         .iter()
         .map(super::gpu_select::descriptor_from_props)
@@ -700,6 +799,7 @@ fn override_proc_addr(name: &str) -> Option<usize> {
         "vkEnumerateInstanceVersion" => (vk_enumerate_instance_version as *const ()).addr(),
         "vkEnumeratePhysicalDevices" => (vk_enumerate_physical_devices as *const ()).addr(),
         "vkCreateInstance" => (vk_create_instance as *const ()).addr(),
+        "vkDestroyInstance" => (vk_destroy_instance as *const ()).addr(),
         "vkCreateWin32SurfaceKHR" => (vk_create_win32_surface_khr as *const ()).addr(),
         "vkGetPhysicalDeviceWin32PresentationSupportKHR" => {
             (vk_get_physical_device_win32_presentation_support_khr as *const ()).addr()
@@ -746,7 +846,16 @@ extern "win64" fn vk_get_instance_proc_addr(instance: u64, name_ptr: *const u8) 
         if raw.is_null() {
             return 0;
         }
-        RAW_GET_SURFACE_FORMATS.store(raw.addr(), Ordering::Release);
+        instance_dispatch()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .merge_instance_procs(
+                instance,
+                InstanceProcs {
+                    get_surface_formats: raw.addr(),
+                    ..InstanceProcs::default()
+                },
+            );
         return (vk_get_physical_device_surface_formats_khr as *const ()).addr();
     }
     if name == "vkGetPhysicalDeviceSurfaceFormats2KHR" {
@@ -755,7 +864,16 @@ extern "win64" fn vk_get_instance_proc_addr(instance: u64, name_ptr: *const u8) 
         if raw.is_null() {
             return 0;
         }
-        RAW_GET_SURFACE_FORMATS2.store(raw.addr(), Ordering::Release);
+        instance_dispatch()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .merge_instance_procs(
+                instance,
+                InstanceProcs {
+                    get_surface_formats2: raw.addr(),
+                    ..InstanceProcs::default()
+                },
+            );
         return (vk_get_physical_device_surface_formats2_khr as *const ()).addr();
     }
     // SAFETY: Query pointer SysV asli dari `libvulkan.so.1`; JANGAN pernah dikembalikan mentah!

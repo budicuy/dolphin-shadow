@@ -232,3 +232,76 @@ use super::*;
             );
         }
     }
+
+    #[test]
+    fn vulkan_surface_formats_filters_only_when_dxvk_hud_enabled() {
+        assert!(!should_filter_sdr_for_hud_env(None));
+        assert!(!should_filter_sdr_for_hud_env(Some("")));
+        assert!(!should_filter_sdr_for_hud_env(Some("   ")));
+        assert!(!should_filter_sdr_for_hud_env(Some("0")));
+        assert!(should_filter_sdr_for_hud_env(Some("1")));
+        assert!(should_filter_sdr_for_hud_env(Some("fps,memory,compiler")));
+
+        let base = vec![
+            VkSurfaceFormatKhr {
+                format: 64, // VK_FORMAT_A2B10G10R10_UNORM_PACK32
+                color_space: VK_COLOR_SPACE_SRGB_NONLINEAR_KHR,
+            },
+            VkSurfaceFormatKhr {
+                format: VK_FORMAT_B8G8R8A8_UNORM,
+                color_space: VK_COLOR_SPACE_SRGB_NONLINEAR_KHR,
+            },
+            VkSurfaceFormatKhr {
+                format: 64,
+                color_space: 1_000_104_002, // VK_COLOR_SPACE_HDR10_ST2084_EXT
+            },
+        ];
+        let mut off = base.clone();
+        filter_sdr_formats_if_needed(&mut off, false);
+        assert_eq!(off.len(), 3, "10-bit SDR must remain untouched when DXVK_HUD is off");
+
+        let mut on = base;
+        filter_sdr_formats_if_needed(&mut on, true);
+        assert_eq!(on.len(), 2);
+        assert_eq!(on[0].format, VK_FORMAT_B8G8R8A8_UNORM);
+        assert_eq!(on[1].color_space, 1_000_104_002);
+    }
+
+    #[test]
+    fn vulkan_instance_dispatch_isolates_multiple_instances_and_evicts_on_destroy() {
+        let mut tbl = InstanceDispatchTable::default();
+        let procs_a = InstanceProcs {
+            create_wayland_surface: 0x1001,
+            wayland_present_support: 0x1002,
+            get_surface_formats: 0x1003,
+            get_surface_formats2: 0x1004,
+            destroy_instance: 0x1005,
+        };
+        let procs_b = InstanceProcs {
+            create_wayland_surface: 0x2001,
+            wayland_present_support: 0x2002,
+            get_surface_formats: 0x2003,
+            get_surface_formats2: 0x2004,
+            destroy_instance: 0x2005,
+        };
+        tbl.merge_instance_procs(0xA000, procs_a);
+        tbl.merge_instance_procs(0xB000, procs_b);
+        tbl.record_physical_devices(0xA000, &[0xA1, 0xA2]);
+        tbl.record_physical_devices(0xB000, &[0xB1]);
+
+        assert_eq!(tbl.lookup_by_physical_device(0xA1).get_surface_formats, 0x1003);
+        assert_eq!(tbl.lookup_by_physical_device(0xB1).get_surface_formats, 0x2003);
+        assert_eq!(tbl.lookup_by_instance(0xA000).create_wayland_surface, 0x1001);
+
+        // Eviksi instance A: tidak mengganggu B, dan `destroy_instance` A dikembalikan.
+        let evicted_a = tbl.evict_instance(0xA000);
+        assert_eq!(evicted_a.destroy_instance, 0x1005);
+        assert_eq!(tbl.lookup_by_physical_device(0xB1).get_surface_formats2, 0x2004);
+        // Physical device A kini tidak lagi memetakan ke procs A.
+        assert_ne!(tbl.lookup_by_physical_device(0xA1).get_surface_formats, 0x1003);
+
+        // Eviksi handle 0 aman (no-op) dan eviksi instance terakhir membersihkan fallback.
+        assert_eq!(tbl.evict_instance(0).destroy_instance, 0);
+        assert_eq!(tbl.evict_instance(0xB000).destroy_instance, 0x2005);
+        assert_eq!(tbl.lookup_by_physical_device(0xB1).get_surface_formats, 0);
+    }

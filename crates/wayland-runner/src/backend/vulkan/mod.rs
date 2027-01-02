@@ -2,5 +2,6 @@
 //! Jembatan Vulkan (`vulkan-1.dll`) dan tabel trampoline Win64 -> SysV.
 
 pub mod bridge;
+mod dispatch;
 pub mod gpu_select;
 pub mod thunks;

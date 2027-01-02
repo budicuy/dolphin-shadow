@@ -32,6 +32,20 @@ fn is_preferred_sdr_format(sf: VkSurfaceFormatKhr) -> bool {
         )
 }
 
+/// should_filter_sdr_for_hud_env - Menentukan apakah filter format SDR 10-bit aktif dari nilai `DXVK_HUD`.
+pub(super) fn should_filter_sdr_for_hud_env(val: Option<&str>) -> bool {
+    let Some(raw) = val else {
+        return false;
+    };
+    let trimmed = raw.trim();
+    !trimmed.is_empty() && trimmed != "0"
+}
+
+fn dxvk_hud_filter_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| should_filter_sdr_for_hud_env(std::env::var("DXVK_HUD").ok().as_deref()))
+}
+
 /// filter_sdr_a2b10g10r10 - Membatasi `SRGB_NONLINEAR` ke format 8-bit standar bila tersedia.
 ///
 /// Pada Wayland/NVIDIA + DXVK 3.2.1, swapchain SDR >8-bit (`A2B10G10R10_UNORM_PACK32` dan
@@ -44,6 +58,13 @@ pub(super) fn filter_sdr_a2b10g10r10(formats: &mut Vec<VkSurfaceFormatKhr>) {
     }
 }
 
+/// filter_sdr_formats_if_needed - Menerapkan filter SDR 8-bit hanya bila `enabled` bernilai `true`.
+pub(super) fn filter_sdr_formats_if_needed(formats: &mut Vec<VkSurfaceFormatKhr>, enabled: bool) {
+    if enabled {
+        filter_sdr_a2b10g10r10(formats);
+    }
+}
+
 fn filter_sdr_a2b10g10r10_v2(formats: &mut Vec<VkSurfaceFormat2Khr>) {
     if formats.iter().any(|sf| {
         sf.surface_format.color_space == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR
@@ -53,13 +74,24 @@ fn filter_sdr_a2b10g10r10_v2(formats: &mut Vec<VkSurfaceFormat2Khr>) {
     }
 }
 
+/// filter_sdr_formats2_if_needed - Menerapkan filter SDR 8-bit versi `VkSurfaceFormat2KHR` hanya bila `enabled`.
+pub(super) fn filter_sdr_formats2_if_needed(formats: &mut Vec<VkSurfaceFormat2Khr>, enabled: bool) {
+    if enabled {
+        filter_sdr_a2b10g10r10_v2(formats);
+    }
+}
+
 pub(super) extern "win64" fn vk_get_physical_device_surface_formats_khr(
     physical_device: u64,
     surface: u64,
     count_out: *mut u32,
     formats_out: *mut VkSurfaceFormatKhr,
 ) -> i32 {
-    let raw_fn = RAW_GET_SURFACE_FORMATS.load(Ordering::Acquire);
+    let raw_fn = instance_dispatch()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .lookup_by_physical_device(physical_device)
+        .get_surface_formats;
     if raw_fn == 0 || count_out.is_null() {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
@@ -87,7 +119,7 @@ pub(super) extern "win64" fn vk_get_physical_device_surface_formats_khr(
         }
         formats.truncate(usize::try_from(fetched).unwrap_or(formats.len()));
     }
-    filter_sdr_a2b10g10r10(&mut formats);
+    filter_sdr_formats_if_needed(&mut formats, dxvk_hud_filter_enabled());
     let total = u32::try_from(formats.len()).unwrap_or(0);
     if formats_out.is_null() {
         // SAFETY: `count_out` sudah diverifikasi non-null.
@@ -117,7 +149,11 @@ pub(super) extern "win64" fn vk_get_physical_device_surface_formats2_khr(
     count_out: *mut u32,
     formats_out: *mut VkSurfaceFormat2Khr,
 ) -> i32 {
-    let raw_fn = RAW_GET_SURFACE_FORMATS2.load(Ordering::Acquire);
+    let raw_fn = instance_dispatch()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .lookup_by_physical_device(physical_device)
+        .get_surface_formats2;
     if raw_fn == 0 || count_out.is_null() {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
@@ -159,7 +195,7 @@ pub(super) extern "win64" fn vk_get_physical_device_surface_formats2_khr(
         }
         formats.truncate(usize::try_from(fetched).unwrap_or(formats.len()));
     }
-    filter_sdr_a2b10g10r10_v2(&mut formats);
+    filter_sdr_formats2_if_needed(&mut formats, dxvk_hud_filter_enabled());
     let total = u32::try_from(formats.len()).unwrap_or(0);
     if formats_out.is_null() {
         // SAFETY: `count_out` sudah diverifikasi non-null.
