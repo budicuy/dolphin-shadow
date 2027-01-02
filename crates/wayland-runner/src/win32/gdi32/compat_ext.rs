@@ -80,12 +80,16 @@ extern "win64" fn gdi_script_string_analyse(
     if pssa.is_null() {
         return 0x8007_0057;
     }
-    let len = usize::try_from(c_string.max(0)).unwrap_or(0);
+    let len = usize::try_from(c_string.max(0)).unwrap_or(0).min(4096);
     let chars = if p_string.is_null() || len == 0 {
         Vec::new()
     } else {
-        // SAFETY: `p_string` readable sepanjang `len` unit UTF-16LE.
-        unsafe { core::slice::from_raw_parts(p_string, len) }.to_vec()
+        let mut out = Vec::with_capacity(len);
+        for idx in 0..len {
+            // SAFETY: `p_string` readable sepanjang `len` unit UTF-16LE (bisa unaligned).
+            out.push(unsafe { p_string.add(idx).read_unaligned() });
+        }
+        out
     };
     let mut sz = SizeLayout {
         cx: i32::try_from(len.saturating_mul(8)).unwrap_or(0),

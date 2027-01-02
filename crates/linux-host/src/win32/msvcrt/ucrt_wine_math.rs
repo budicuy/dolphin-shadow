@@ -167,21 +167,12 @@ extern "win64" fn crt_wstat64i32(path: *const u16, out: *mut u8) -> i32 {
     if path.is_null() || out.is_null() {
         return -1;
     }
-    let mut len = 0usize;
-    while len < 4096 {
-        // SAFETY: `path` UTF-16LE NUL-terminated.
-        if unsafe { path.add(len).read_unaligned() } == 0 {
-            break;
-        }
-        len += 1;
-    }
-    // SAFETY: `len` berada dalam `path`.
-    let units = unsafe { core::slice::from_raw_parts(path, len) };
-    let mut text = String::with_capacity(len);
-    for ch in core::char::decode_utf16(units.iter().copied()) {
-        text.push(ch.unwrap_or('\u{FFFD}'));
-    }
-    let info = with_active_runtime(|s| s.module_loader.filesystem().stat_entry(&text).ok()).flatten();
+    // SAFETY: `path` adalah string UTF-16LE NUL-terminated (bisa unaligned).
+    let Some(utf8_bytes) = (unsafe { crate::win32::guest_mem::read_wide_utf8(path, 4096) }) else {
+        return -1;
+    };
+    let text = core::str::from_utf8(&utf8_bytes).unwrap_or("");
+    let info = with_active_runtime(|s| s.module_loader.filesystem().stat_entry(text).ok()).flatten();
     let Some(meta) = info else {
         return -1;
     };

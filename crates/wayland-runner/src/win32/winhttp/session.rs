@@ -300,21 +300,19 @@ pub(super) extern "win64" fn wh_crack_url(
         set_last_error_code(ERROR_WINHTTP_INVALID_URL);
         return 0;
     }
-    let count = if url_len == 0 {
-        let mut n = 0usize;
-        while n < 4096 {
-            // SAFETY: Membaca UTF-16LE null-terminated hingga batas 4096 code unit.
-            if unsafe { url_ptr.add(n).read_unaligned() } == 0 {
-                break;
-            }
-            n += 1;
-        }
-        n
+    let units_buf: smallvec::SmallVec<[u16; 256]> = if url_len == 0 {
+        // SAFETY: `url_ptr` valid UTF-16LE null-terminated hingga batas 4096 unit (bisa unaligned).
+        unsafe { linux_host::win32::guest_mem::read_wide_units(url_ptr, 4096) }.unwrap_or_default()
     } else {
-        usize::try_from(url_len).unwrap_or(0)
+        let count = usize::try_from(url_len).unwrap_or(0).min(4096);
+        let mut buf = smallvec::SmallVec::<[u16; 256]>::with_capacity(count);
+        for idx in 0..count {
+            // SAFETY: `url_ptr` valid sepanjang `count` code unit UTF-16LE (bisa unaligned).
+            buf.push(unsafe { url_ptr.add(idx).read_unaligned() });
+        }
+        buf
     };
-    // SAFETY: `url_ptr` valid sepanjang `count` code unit UTF-16LE.
-    let units = unsafe { core::slice::from_raw_parts(url_ptr, count) };
+    let units = units_buf.as_slice();
     let text = String::from_utf16_lossy(units);
     let Some(scheme_sep) = text.find("://") else {
         set_last_error_code(ERROR_WINHTTP_INVALID_URL);

@@ -659,9 +659,10 @@ pub(super) extern "win64" fn user32_draw_text_w(
         String::from_utf16_lossy(&u)
     } else {
         let len = usize::try_from(cch_text).unwrap_or(0).min(4096);
-        // SAFETY: `lpch_text` non-null readable `cch_text` unit UTF-16LE.
-        let slice = unsafe { core::slice::from_raw_parts(lpch_text, len) };
-        String::from_utf16_lossy(slice)
+        // SAFETY: `lpch_text` non-null readable `cch_text` unit UTF-16LE (bisa unaligned).
+        let utf8 = unsafe { linux_host::win32::guest_mem::read_wide_slice_utf8(lpch_text, len) }
+            .unwrap_or_default();
+        String::from_utf8_lossy(&utf8).into_owned()
     };
     // SAFETY: `lprc` non-null readable/writable 16 byte (`RECT`).
     let mut r = unsafe { lprc.read_unaligned() };

@@ -206,9 +206,9 @@ extern "win64" fn u32_draw_text_a(
     let w = if cch < 0 {
         ansi_to_wide_nul(text)
     } else {
-        let len = usize::try_from(cch).unwrap_or(0);
-        // SAFETY: `text` readable sepanjang `len`.
-        let s = unsafe { core::slice::from_raw_parts(text, len) };
+        let len = usize::try_from(cch).unwrap_or(0).min(4096);
+        // SAFETY: `text` readable sepanjang `len` byte.
+        let s = unsafe { linux_host::win32::guest_mem::guest_bytes(text, len) }.unwrap_or(&[]);
         let mut v: Vec<u16> = s.iter().map(|&b| u16::from(b)).collect();
         v.push(0);
         v

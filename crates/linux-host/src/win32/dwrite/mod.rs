@@ -498,12 +498,8 @@ pub(super) fn matches_iid(iid_ptr: *const u8, expected: &[u8; 16]) -> bool {
 }
 
 pub(super) fn write_out_u64(out: *mut u64, val: u64) -> bool {
-    if out.is_null() {
-        return false;
-    }
-    // SAFETY: `out` sudah dipastikan non-null dan writable 8 byte oleh kontrak Win64.
-    unsafe { out.write(val) };
-    true
+    // SAFETY: `out` diverifikasi non-null dan ditulis `write_unaligned` oleh `guest_mem::write_opt`.
+    unsafe { crate::win32::guest_mem::write_opt(out, val) }
 }
 
 pub(super) fn com_external_add_ref(obj: u64) {

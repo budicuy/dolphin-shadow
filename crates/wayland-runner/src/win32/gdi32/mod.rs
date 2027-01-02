@@ -190,8 +190,9 @@ extern "win64" fn gdi32_delete_object(obj: u64) -> i32 {
     bitmap_dib::delete_object(obj).unwrap_or(1)
 }
 
-/// delete_dc_clip - Menghapus state clipping DC saat `ReleaseDC`, eviksi DC, atau `DestroyWindow`.
+/// delete_dc_clip - Menghapus state clipping dan atribut canvas DC saat `ReleaseDC`, eviksi DC, atau `DestroyWindow`.
 pub(crate) fn delete_dc_clip(hdc: u64) {
+    canvas::delete_dc_state(hdc);
     stubs::delete_dc_clip(hdc);
 }
 
@@ -279,9 +280,10 @@ extern "win64" fn gdi32_text_out_w(hdc: u64, x: i32, y: i32, s: *const u16, c: i
         return 1;
     }
     let len = usize::try_from(c).unwrap_or(0).min(4096);
-    // SAFETY: Pemanggil menjamin `s` readable sebanyak `c` unit UTF-16LE.
-    let slice = unsafe { core::slice::from_raw_parts(s, len) };
-    let text = String::from_utf16_lossy(slice);
+    // SAFETY: Pemanggil menjamin `s` readable sebanyak `c` unit UTF-16LE (bisa unaligned).
+    let utf8 = unsafe { linux_host::win32::guest_mem::read_wide_slice_utf8(s, len) }
+        .unwrap_or_default();
+    let text = String::from_utf8_lossy(&utf8);
     canvas::gdi_ext_text_out_w_impl(hdc, x, y, 0, None, &text)
 }
 extern "win64" fn gdi32_get_text_extent_point32_a(
@@ -298,7 +300,7 @@ extern "win64" fn gdi32_get_text_extent_point32_a(
     } else {
         let len = usize::try_from(c).unwrap_or(0).min(4096);
         // SAFETY: Pemanggil menjamin `s` readable sebanyak `c` byte ANSI.
-        let slice = unsafe { core::slice::from_raw_parts(s, len) };
+        let slice = unsafe { linux_host::win32::guest_mem::guest_bytes(s, len) }.unwrap_or(&[]);
         String::from_utf8_lossy(slice).into_owned()
     };
     let (w, h) = canvas::gdi_get_text_extent_w_impl(hdc, &text);
@@ -323,9 +325,10 @@ pub(super) extern "win64" fn gdi32_get_text_extent_point32_w(
         String::new()
     } else {
         let len = usize::try_from(c).unwrap_or(0).min(4096);
-        // SAFETY: Pemanggil menjamin `s` readable sebanyak `c` unit UTF-16LE.
-        let slice = unsafe { core::slice::from_raw_parts(s, len) };
-        String::from_utf16_lossy(slice)
+        // SAFETY: Pemanggil menjamin `s` readable sebanyak `c` unit UTF-16LE (bisa unaligned).
+        let utf8 = unsafe { linux_host::win32::guest_mem::read_wide_slice_utf8(s, len) }
+            .unwrap_or_default();
+        String::from_utf8_lossy(&utf8).into_owned()
     };
     let (w, h) = canvas::gdi_get_text_extent_w_impl(hdc, &text);
     // SAFETY: `sz_out` non-null writable `SIZE` (2 x i32).

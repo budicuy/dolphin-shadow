@@ -10,10 +10,14 @@ pub(super) extern "win64" fn ws2_wsa_poll(fds: *mut WsaPollFdLayout, count: u32,
         return 0;
     }
     let n = usize::try_from(count).unwrap_or(0);
-    // SAFETY: Pemanggil Win64 menjamin `fds` valid sepanjang `n` elemen `WSAPOLLFD` 16-byte.
-    let win_slice = unsafe { core::slice::from_raw_parts_mut(fds, n) };
+    let mut win_items = SmallVec::<[WsaPollFdLayout; 32]>::with_capacity(n);
     let mut linux_fds = SmallVec::<[PollFdLayout; 32]>::with_capacity(n);
-    for w in win_slice.iter() {
+    for idx in 0..n {
+        // SAFETY: Pemanggil Win64 menjamin `fds` readable sepanjang `n` elemen `WSAPOLLFD` (bisa unaligned).
+        let Some(w) = (unsafe { crate::win32::guest_mem::read_opt(fds.add(idx)) }) else {
+            ws2_set_last_error(WSAEINVAL);
+            return SOCKET_ERROR;
+        };
         let fd = i32::try_from(w.fd).unwrap_or(-1);
         let mut ev = 0i16;
         if (w.events & (WIN_POLLRDNORM | WIN_POLLRDBAND)) != 0 {
@@ -22,6 +26,7 @@ pub(super) extern "win64" fn ws2_wsa_poll(fds: *mut WsaPollFdLayout, count: u32,
         if (w.events & WIN_POLLWRNORM) != 0 {
             ev |= POLLOUT;
         }
+        win_items.push(w);
         linux_fds.push(PollFdLayout {
             fd,
             events: ev,
@@ -30,7 +35,7 @@ pub(super) extern "win64" fn ws2_wsa_poll(fds: *mut WsaPollFdLayout, count: u32,
     }
     match sys_poll(&mut linux_fds, timeout_ms) {
         Ok(ready) => {
-            for (win_item, lin_item) in win_slice.iter_mut().zip(linux_fds.iter()) {
+            for (idx, (win_item, lin_item)) in win_items.iter_mut().zip(linux_fds.iter()).enumerate() {
                 let mut rev = 0i16;
                 if (lin_item.revents & POLLIN) != 0 {
                     rev |= WIN_POLLRDNORM;
@@ -48,6 +53,8 @@ pub(super) extern "win64" fn ws2_wsa_poll(fds: *mut WsaPollFdLayout, count: u32,
                     rev |= WIN_POLLNVAL;
                 }
                 win_item.revents = rev;
+                // SAFETY: `idx < n` dan `fds` writable sepanjang `n` elemen `WSAPOLLFD` (bisa unaligned).
+                unsafe { crate::win32::guest_mem::write_opt(fds.add(idx), *win_item) };
             }
             i32::try_from(ready).unwrap_or(0)
         }

@@ -112,6 +112,15 @@ fn insert_entry(entry: BitmapEntry) -> u64 {
 /// `Some(BitmapSnapshot)` bila handle valid dan terdaftar, selain itu `None`.
 ///
 /// # Context
+/// is_bitmap_handle - Memeriksa keberadaan `HBITMAP` secara O(1) tanpa menyalin buffer piksel.
+pub fn is_bitmap_handle(hbm: u64) -> bool {
+    if hbm == 0 {
+        return false;
+    }
+    let g = bitmap_table().lock().unwrap_or_else(|e| e.into_inner());
+    g.contains_key(&hbm)
+}
+
 /// Dipakai oleh `user32_api::user32_create_icon_indirect`.
 pub fn snapshot_bitmap(hbm: u64) -> Option<BitmapSnapshot> {
     if hbm == 0 {

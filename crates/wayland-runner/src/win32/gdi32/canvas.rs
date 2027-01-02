@@ -157,6 +157,12 @@ pub fn delete_dc_state(hdc: u64) {
     g.dcs.remove(&hdc);
 }
 
+#[cfg(test)]
+pub fn dc_state_contains_for_test(hdc: u64) -> bool {
+    let g = canvas_state().lock().unwrap_or_else(|e| e.into_inner());
+    g.dcs.contains_key(&hdc)
+}
+
 pub fn drop_window_surface(hwnd: u64) {
     let mut g = canvas_state().lock().unwrap_or_else(|e| e.into_inner());
     g.surfaces.remove(&hwnd);
@@ -166,7 +172,7 @@ pub fn select_object(hdc: u64, obj: u64) -> u64 {
     if hdc == 0 || obj == 0 {
         return obj;
     }
-    let is_bitmap = super::bitmap_dib::snapshot_bitmap(obj).is_some();
+    let is_bitmap = super::bitmap_dib::is_bitmap_handle(obj);
     let mut g = canvas_state().lock().unwrap_or_else(|e| e.into_inner());
     if is_bitmap {
         let dc = g.dcs.entry(hdc).or_default();

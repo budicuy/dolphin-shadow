@@ -183,12 +183,18 @@ fn premul_bgra_into(dst: &mut Vec<u8>, src: &[u8]) {
 }
 
 const PREMUL_SCRATCH_CAP_BYTES: usize = 4 * 1024 * 1024;
+const PREMUL_SCRATCH_HARD_CAP_BYTES: usize = 16 * 1024 * 1024;
 const PREMUL_SCRATCH_TARGET_BYTES: usize = 1024 * 1024;
 
 /// shrink_scratch_if_oversized - Menyusutkan buffer scratch premul setelah frame raksasa selesai.
 pub(super) fn shrink_scratch_if_oversized(buf: &mut Vec<u8>) {
-    if buf.capacity() > PREMUL_SCRATCH_CAP_BYTES && buf.len() < PREMUL_SCRATCH_TARGET_BYTES {
-        buf.shrink_to(PREMUL_SCRATCH_TARGET_BYTES);
+    if buf.capacity() > PREMUL_SCRATCH_HARD_CAP_BYTES {
+        buf.clear();
+        buf.shrink_to(PREMUL_SCRATCH_CAP_BYTES);
+    } else if buf.capacity() > PREMUL_SCRATCH_CAP_BYTES
+        && (buf.len() < PREMUL_SCRATCH_TARGET_BYTES || buf.len().saturating_mul(4) < buf.capacity())
+    {
+        buf.shrink_to(buf.len().max(PREMUL_SCRATCH_TARGET_BYTES));
     }
 }
 
@@ -286,6 +292,47 @@ pub fn gdi_bit_blt_impl(
         maybe_present_dc(dst_dc);
         return 1;
     }
+    let (src_attr, _, _, _) = dc_snapshot(src_dc);
+    let (dst_attr, _, _, _) = dc_snapshot(dst_dc);
+    if src_attr.selected_bitmap != 0 && dst_attr.selected_bitmap == 0 {
+        // Jalur zero-copy bitmap -> permukaan jendela (urutan lock: `bitmap_table` -> `canvas_state`).
+        let blitted = super::bitmap_dib::with_bitmap_pixels_ref(
+            src_attr.selected_bitmap,
+            |sw, sh, top_down, bpp, stride, pixels| {
+                if bpp != 32 {
+                    return false;
+                }
+                let sw_i = i32::try_from(sw).unwrap_or(0);
+                let sh_i = i32::try_from(sh).unwrap_or(0);
+                let _ = with_dc_target(dst_dc, |target, _| {
+                    target.blit_bgra_scaled(
+                        dx,
+                        dy,
+                        w,
+                        h,
+                        super::canvas::BlitSource {
+                            pixels,
+                            width: sw_i,
+                            height: sh_i,
+                            top_down,
+                            stride,
+                        },
+                        sx - src_attr.origin_x,
+                        sy - src_attr.origin_y,
+                        w,
+                        h,
+                        true,
+                    );
+                });
+                true
+            },
+        )
+        .unwrap_or(false);
+        if blitted {
+            maybe_present_dc(dst_dc);
+            return 1;
+        }
+    }
     if let Some((sw, sh, top_down, stride, sox, soy, pixels)) = read_dc_snapshot_bgra(src_dc) {
         let _ = with_dc_target(dst_dc, |target, _| {
             target.blit_bgra_scaled(
@@ -321,6 +368,46 @@ pub fn gdi_stretch_blt_impl(
 ) -> i32 {
     if dw <= 0 || dh <= 0 || sw <= 0 || sh <= 0 {
         return 1;
+    }
+    let (src_attr, _, _, _) = dc_snapshot(src_dc);
+    let (dst_attr, _, _, _) = dc_snapshot(dst_dc);
+    if src_attr.selected_bitmap != 0 && dst_attr.selected_bitmap == 0 {
+        let blitted = super::bitmap_dib::with_bitmap_pixels_ref(
+            src_attr.selected_bitmap,
+            |img_w, img_h, top_down, bpp, stride, pixels| {
+                if bpp != 32 {
+                    return false;
+                }
+                let iw = i32::try_from(img_w).unwrap_or(0);
+                let ih = i32::try_from(img_h).unwrap_or(0);
+                let _ = with_dc_target(dst_dc, |target, _| {
+                    target.blit_bgra_scaled(
+                        dx,
+                        dy,
+                        dw,
+                        dh,
+                        super::canvas::BlitSource {
+                            pixels,
+                            width: iw,
+                            height: ih,
+                            top_down,
+                            stride,
+                        },
+                        sx - src_attr.origin_x,
+                        sy - src_attr.origin_y,
+                        sw,
+                        sh,
+                        !alpha_blend,
+                    );
+                });
+                true
+            },
+        )
+        .unwrap_or(false);
+        if blitted {
+            maybe_present_dc(dst_dc);
+            return 1;
+        }
     }
     if let Some((img_w, img_h, top_down, stride, sox, soy, pixels)) = read_dc_snapshot_bgra(src_dc) {
         let _ = with_dc_target(dst_dc, |target, _| {

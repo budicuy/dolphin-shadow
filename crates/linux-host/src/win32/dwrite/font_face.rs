@@ -334,8 +334,10 @@ pub(super) extern "win64" fn dw_face_get_design_glyph_metrics(
     let sfnt = font.sfnt();
     let count = usize::try_from(glyph_count).unwrap_or(0);
     for i in 0..count {
-        // SAFETY: Caller menjamin `glyph_indices` readable sepanjang `glyph_count`.
-        let gid = unsafe { *glyph_indices.add(i) };
+        // SAFETY: Caller menjamin `glyph_indices` readable sepanjang `glyph_count` (bisa unaligned).
+        let Some(gid) = (unsafe { guest_mem::read_opt(glyph_indices.add(i)) }) else {
+            break;
+        };
         let gm = match sfnt {
             Some(ref f) => {
                 let m = f.glyph_metrics(gid);
@@ -491,8 +493,10 @@ pub(super) extern "win64" fn dw_face_get_glyph_run_outline(
 
     let mut pen_x = 0.0f32;
     for i in 0..count {
-        // SAFETY: Caller menjamin `glyph_indices` readable sepanjang `glyph_count`.
-        let gid = unsafe { *glyph_indices.add(i) };
+        // SAFETY: Caller menjamin `glyph_indices` readable sepanjang `glyph_count` (bisa unaligned).
+        let Some(gid) = (unsafe { guest_mem::read_opt(glyph_indices.add(i)) }) else {
+            break;
+        };
         let (ox, oy) = if glyph_offsets.is_null() {
             (0.0f32, 0.0f32)
         } else {

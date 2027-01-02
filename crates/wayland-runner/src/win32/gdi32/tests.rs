@@ -603,11 +603,49 @@ mod ext_tests {
         buf.resize(512 * 1024, 0u8);
         canvas_ops::shrink_scratch_if_oversized(&mut buf);
         assert!(buf.capacity() <= 1024 * 1024 + 4096, "oversized scratch must shrink toward 1 MiB");
-        // Saat frame aktif masih besar (>= 1 MiB), kapasitas tidak disusutkan secara prematur.
+        // Saat frame aktif masih besar (>= 1 MiB, <= 16 MiB), kapasitas tidak disusutkan secara prematur.
         let mut big = Vec::with_capacity(6 * 1024 * 1024);
         big.resize(2 * 1024 * 1024, 0u8);
         let cap_before = big.capacity();
         canvas_ops::shrink_scratch_if_oversized(&mut big);
         assert_eq!(big.capacity(), cap_before);
+
+        // Setelah frame raksasa 4K (> 16 MiB), buffer wajib menyusut kembali ke <= 4 MiB agar tidak tertahan permanen.
+        let mut ultra = Vec::with_capacity(34 * 1024 * 1024);
+        ultra.resize(33 * 1024 * 1024, 0u8);
+        canvas_ops::shrink_scratch_if_oversized(&mut ultra);
+        assert!(
+            ultra.capacity() <= 4 * 1024 * 1024 + 4096,
+            "4K scratch must not stay pinned at 33 MiB, got {}",
+            ultra.capacity()
+        );
+    }
+
+    #[test]
+    fn gdi32_delete_dc_clip_also_removes_canvas_dc_state() {
+        let win_dc = 0x0050_BEEFu64;
+        let _ = gdi32_set_text_color(win_dc, 0x0011_2233);
+        assert!(canvas::dc_state_contains_for_test(win_dc));
+        crate::win32::gdi32::delete_dc_clip(win_dc);
+        assert!(
+            !canvas::dc_state_contains_for_test(win_dc),
+            "delete_dc_clip must clean CanvasState::dcs to prevent unbounded leak on ReleaseDC/DestroyWindow"
+        );
+    }
+
+    #[test]
+    fn gdi32_text_extent_handles_unaligned_utf16_pointer() {
+        let wide: [u16; 4] = [b'H' as u16, b'i' as u16, b'!' as u16, 0];
+        let mut raw = [0u8; 16];
+        for (i, u) in wide.iter().enumerate() {
+            let b = u.to_le_bytes();
+            raw[1 + i * 2] = b[0];
+            raw[1 + i * 2 + 1] = b[1];
+        }
+        // SAFETY: Offset ganjil 1 pada buffer stack valid untuk menguji jalur unaligned.
+        let odd_ptr = unsafe { raw.as_ptr().add(1).cast::<u16>() };
+        let mut sz = [0i32; 2];
+        assert_eq!(gdi32_get_text_extent_point32_w(0, odd_ptr, 3, sz.as_mut_ptr()), 1);
+        assert!(sz[0] > 0 && sz[1] > 0);
     }
 }

@@ -147,8 +147,11 @@ pub(crate) extern "win64" fn msvcrt_fread(
         set_crt_errno(CRT_EINVAL);
         return 0;
     };
-    // SAFETY: Pemanggil Win64 menjamin `buffer` writable sepanjang `total` byte.
-    let slice = unsafe { core::slice::from_raw_parts_mut(buffer, total) };
+    // SAFETY: Pemanggil Win64 menjamin `buffer` writable sepanjang `total` byte; `guest_bytes_mut` cek `<= isize::MAX` & wraparound.
+    let Some(slice) = (unsafe { crate::win32::guest_mem::guest_bytes_mut(buffer, total) }) else {
+        set_crt_errno(CRT_EINVAL);
+        return 0;
+    };
     let mut read_total = 0usize;
     let pushed = with_active_runtime(|state| {
         let entry = state.crt_files.iter_mut().find(|p| p.as_ptr() == stream)?;
@@ -207,8 +210,11 @@ pub(crate) extern "win64" fn msvcrt_fwrite(
         set_crt_errno(CRT_EINVAL);
         return 0;
     };
-    // SAFETY: Pemanggil Win64 menjamin `buffer` readable sepanjang `total` byte.
-    let slice = unsafe { core::slice::from_raw_parts(buffer, total) };
+    // SAFETY: Pemanggil Win64 menjamin `buffer` readable sepanjang `total` byte; `guest_bytes` cek `<= isize::MAX` & wraparound.
+    let Some(slice) = (unsafe { crate::win32::guest_mem::guest_bytes(buffer, total) }) else {
+        set_crt_errno(CRT_EINVAL);
+        return 0;
+    };
     let mut written_total = 0usize;
     while written_total < total {
         match sys_write(fd, &slice[written_total..]) {

@@ -713,9 +713,10 @@ pub(super) extern "win64" fn gdi_ext_text_out_w(
     };
     let text = if !lpstring.is_null() && c > 0 {
         let len = usize::try_from(c).unwrap_or(0).min(4096);
-        // SAFETY: `lpstring` non-null readable `c` unit UTF-16LE.
-        let slice = unsafe { core::slice::from_raw_parts(lpstring, len) };
-        String::from_utf16_lossy(slice)
+        // SAFETY: `lpstring` non-null readable `c` unit UTF-16LE (bisa unaligned).
+        let utf8 = unsafe { linux_host::win32::guest_mem::read_wide_slice_utf8(lpstring, len) }
+            .unwrap_or_default();
+        String::from_utf8_lossy(&utf8).into_owned()
     } else {
         String::new()
     };
