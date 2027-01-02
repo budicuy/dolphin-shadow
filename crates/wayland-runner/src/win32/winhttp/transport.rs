@@ -678,8 +678,7 @@ pub(super) fn execute_http_with_redirects(req: &RequestInner) -> Result<Response
 }
 
 pub(super) fn trace_http_enabled() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var_os("WIN64_TRACE_HTTP").is_some())
+    crate::debug::is_enabled()
 }
 
 pub(super) fn path_without_query(path: &str) -> &str {

@@ -146,7 +146,7 @@ pub(super) fn execute_and_record(
         let mode = if is_async { "async" } else { "sync" };
         let clean_path = path_without_query(&snapshot.object_path);
         match &res {
-            Ok(resp) => eprintln!(
+            Ok(resp) => debug_log!(
                 "[WH] {mode} {} {}{} -> status={} body_len={} req_body={}",
                 snapshot.verb,
                 snapshot.host,
@@ -155,7 +155,7 @@ pub(super) fn execute_and_record(
                 resp.body.len(),
                 snapshot.body_to_send.len()
             ),
-            Err(code) => eprintln!(
+            Err(code) => debug_log!(
                 "[WH] {mode} {} {}{} -> ERR={} req_body={}",
                 snapshot.verb,
                 snapshot.host,
@@ -195,7 +195,7 @@ pub(super) extern "win64" fn wh_send_request(
     context: u64,
 ) -> i32 {
     if trace_http_enabled() {
-        eprintln!("[WH] SendRequest req=0x{req_h:x} opt_len={optional_len} total_len={total_len}");
+        debug_log!("[WH] SendRequest req=0x{req_h:x} opt_len={optional_len} total_len={total_len}");
     }
     let Some(shared) = get_request_shared(req_h) else {
         set_last_error_code(ERROR_INVALID_HANDLE);
@@ -238,7 +238,7 @@ pub(super) extern "win64" fn wh_send_request(
         (req.async_mode, req.callback, more, req.clone())
     };
     if trace_http_enabled() {
-        eprintln!(
+        debug_log!(
             "[WH] SendRequest dispatch req=0x{req_h:x} async={async_mode} cb={} deferred={needs_more_body}",
             cb.is_some()
         );
@@ -325,7 +325,7 @@ pub(super) extern "win64" fn wh_write_data(
     let arc = &shared.0;
     let n = usize::try_from(bytes_to_write).unwrap_or(0);
     if trace_http_enabled() {
-        eprintln!("[WH] WriteData req=0x{req_h:x} len={n}");
+        debug_log!("[WH] WriteData req=0x{req_h:x} len={n}");
     }
     let cb = if let Ok(mut req) = arc.lock() {
         if !buffer.is_null() && n > 0 {
@@ -379,7 +379,7 @@ pub(super) extern "win64" fn wh_receive_response(req_h: u64, _reserved: u64) -> 
         )
     };
     if trace_http_enabled() {
-        eprintln!(
+        debug_log!(
             "[WH] ReceiveResponse req=0x{req_h:x} async={async_mode} has_resp={has_resp} deferred={} err={err:?}",
             deferred_snapshot.is_some()
         );

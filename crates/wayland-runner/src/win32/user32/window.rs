@@ -369,7 +369,7 @@ pub(super) extern "win64" fn user32_create_window_ex_w(
                         }
                     }
                     Err(err) => {
-                        eprintln!("user32: failed to create Wayland window: {err}");
+                        debug_log!("user32: failed to create Wayland window: {err}");
                         None
                     }
                 }

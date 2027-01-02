@@ -508,7 +508,7 @@ extern "win64" fn vk_create_win32_surface_khr(
     } else {
         0
     };
-    eprintln!(
+    debug_log!(
         "[VISUAL] vkCreateWaylandSurfaceKHR hwnd=0x{:x} surface=0x{:x} (rc={rc})",
         win32_info.hwnd, surface_handle
     );
@@ -573,7 +573,7 @@ fn vk_queue_present_via_slot(slot: &AtomicUsize, queue: u64, present_info: *cons
     pump_wayland_events();
     let frame = PRESENT_FRAME_COUNT.fetch_add(1, Ordering::Relaxed).saturating_add(1);
     if should_log_present_frame(frame, rc) {
-        eprintln!("[VISUAL] vkQueuePresentKHR frame=#{frame} (rc={rc})");
+        debug_log!("[VISUAL] vkQueuePresentKHR frame=#{frame} (rc={rc})");
     }
     linux_host::trace_named_call(
         "vulkan-1.dll",
@@ -676,7 +676,7 @@ extern "win64" fn vk_enumerate_physical_devices(
     let (ordered, fell_back) =
         super::gpu_select::resolve_ordered_gpu_indices(&descriptors, &selector);
     if fell_back {
-        eprintln!("[GPU] warning: configured GPU selector matched 0 device(s); falling back to auto order");
+        debug_log!("[GPU] warning: configured GPU selector matched 0 device(s); falling back to auto order");
     }
     // SAFETY: Pemanggil Win64 menjamin validitas `count_out` dan kapasitas `devices_out`.
     unsafe {
@@ -768,7 +768,7 @@ extern "win64" fn vk_get_instance_proc_addr(instance: u64, name_ptr: *const u8) 
     match vulkan_thunks::resolve_instance_thunk(name, raw.addr()) {
         Some(thunk) => thunk,
         None => {
-            eprintln!("[vulkan-1] unmapped instance proc: {name}");
+            debug_log!("[vulkan-1] unmapped instance proc: {name}");
             0
         }
     }
@@ -805,7 +805,7 @@ extern "win64" fn vk_get_device_proc_addr(device: u64, name_ptr: *const u8) -> u
     match vulkan_thunks::resolve_device_thunk(name, raw.addr()) {
         Some(thunk) => thunk,
         None => {
-            eprintln!("[vulkan-1] unmapped device proc: {name}");
+            debug_log!("[vulkan-1] unmapped device proc: {name}");
             0
         }
     }

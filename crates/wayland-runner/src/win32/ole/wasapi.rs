@@ -833,7 +833,7 @@ pub(super) extern "win64" fn dev_activate(_this: *mut MmDeviceObj, iid: *const G
     let cap_samples = usize::try_from(sink.buffer_capacity_frames())
         .unwrap_or(4096)
         .saturating_mul(usize::try_from(CHANNELS).unwrap_or(2));
-    eprintln!("[AUDIO] WASAPI backend={:?}", sink.mode());
+    debug_log!("[AUDIO] WASAPI backend={:?}", sink.mode());
     let client = Box::into_raw(Box::new(AudioClientObj {
         vtbl: &AUDIO_CLIENT_VTBL,
         refs: AtomicU32::new(1),

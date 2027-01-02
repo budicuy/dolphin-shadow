@@ -199,9 +199,11 @@ pub(super) extern "win64" fn u32_message_box_a(
     caption: *const u8,
     _box_type: u32,
 ) -> i32 {
-    let title = read_ansi_lossy(caption, 256);
-    let body = read_ansi_lossy(text, 1024);
-    eprintln!("{}", format_message_box_line(&title, &body));
+    if crate::debug::is_enabled() {
+        let title = read_ansi_lossy(caption, 256);
+        let body = read_ansi_lossy(text, 1024);
+        debug_log!("{}", format_message_box_line(&title, &body));
+    }
     1 // IDOK
 }
 
@@ -211,11 +213,13 @@ pub(super) extern "win64" fn u32_message_box_w(
     caption: *const u16,
     _box_type: u32,
 ) -> i32 {
-    let title_w = read_wide_cstr(caption, 256);
-    let body_w = read_wide_cstr(text, 1024);
-    let title = String::from_utf16_lossy(&title_w);
-    let body = String::from_utf16_lossy(&body_w);
-    eprintln!("{}", format_message_box_line(&title, &body));
+    if crate::debug::is_enabled() {
+        let title_w = read_wide_cstr(caption, 256);
+        let body_w = read_wide_cstr(text, 1024);
+        let title = String::from_utf16_lossy(&title_w);
+        let body = String::from_utf16_lossy(&body_w);
+        debug_log!("{}", format_message_box_line(&title, &body));
+    }
     1 // IDOK
 }
 

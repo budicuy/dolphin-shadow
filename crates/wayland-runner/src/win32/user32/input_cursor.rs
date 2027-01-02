@@ -209,19 +209,17 @@ pub(super) extern "win64" fn user32_create_icon_indirect(icon_info: *const u8) -
     else {
         return 0;
     };
-    if std::env::var_os("WIN64_TRACE").is_some() {
-        eprintln!(
-            "[CURSOR] CreateIconIndirect fIcon={} {}x{} hs=({},{}) color_h={:?} color_bpp={:?} mask_h={:?}",
-            info.f_icon,
-            converted.width,
-            converted.height,
-            converted.hotspot_x,
-            converted.hotspot_y,
-            color_snap.as_ref().map(|s| s.height),
-            color_snap.as_ref().map(|s| s.bit_count),
-            mask_snap.as_ref().map(|s| s.height),
-        );
-    }
+    debug_log!(
+        "[CURSOR] CreateIconIndirect fIcon={} {}x{} hs=({},{}) color_h={:?} color_bpp={:?} mask_h={:?}",
+        info.f_icon,
+        converted.width,
+        converted.height,
+        converted.hotspot_x,
+        converted.hotspot_y,
+        color_snap.as_ref().map(|s| s.height),
+        color_snap.as_ref().map(|s| s.bit_count),
+        mask_snap.as_ref().map(|s| s.height),
+    );
     let mut guard = state_lock().lock().unwrap_or_else(|e| e.into_inner());
     let handle = guard.next_cursor_handle;
     guard.next_cursor_handle = guard.next_cursor_handle.saturating_add(1);

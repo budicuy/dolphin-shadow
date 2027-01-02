@@ -77,7 +77,7 @@ pub(super) extern "win64" fn wh_set_option(
     len: u32,
 ) -> i32 {
     if trace_http_enabled() {
-        eprintln!("[WH] SetOption handle=0x{handle:x} option={option} len={len}");
+        debug_log!("[WH] SetOption handle=0x{handle:x} option={option} len={len}");
     }
     const WINHTTP_OPTION_SECURITY_FLAGS: u32 = 31;
     const WINHTTP_OPTION_CONTEXT_VALUE: u32 = 45;
@@ -109,7 +109,7 @@ pub(super) extern "win64" fn wh_query_option(
     buffer_len: *mut u32,
 ) -> i32 {
     if trace_http_enabled() {
-        eprintln!("[WH] QueryOption handle=0x{handle:x} option={option}");
+        debug_log!("[WH] QueryOption handle=0x{handle:x} option={option}");
     }
     if !buffer_len.is_null() {
         // SAFETY: `buffer_len` writable 4 byte.

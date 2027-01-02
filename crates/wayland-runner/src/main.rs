@@ -1,6 +1,8 @@
 // Copyright (c) budicuy by dolphin developer 2026
 //! Binary grafis Wayland-only `dolphin-shadow` (`USER32.dll`, `GDI32.dll`, `PosixThreadSpawner`).
 
+#[macro_use]
+mod debug;
 mod backend;
 mod cli;
 mod doctor;
@@ -12,7 +14,7 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use linux_host::{
-    FileDescriptor, HostFilesystem, LoaderTraceMode, RunnerOptions,
+    FileDescriptor, HostFilesystem, RunnerOptions,
     TraceFilter, inspect_executable_with_registry, load_and_run_executable_with_options,
 };
 use windows_runtime::core::compat_config::{
@@ -47,6 +49,7 @@ fn push_flag_once(flags: &mut Vec<String>, flag: &str) {
 
 fn run_executable(args: &[String]) -> Result<i32, String> {
     let parsed = cli::parse_run_args(args)?;
+    let _debug_enabled = debug::init_from_env();
     let runner_exe_dir = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(std::path::Path::to_path_buf));
@@ -219,11 +222,7 @@ fn run_executable(args: &[String]) -> Result<i32, String> {
     } else {
         TraceFilter::Disabled
     };
-    let loader_trace = if trace_loader || trace_symbols {
-        LoaderTraceMode::MissesOnly
-    } else {
-        LoaderTraceMode::Disabled
-    };
+    let loader_trace = debug::resolve_loader_trace_mode(trace_loader);
     let exe_parent = Path::new(&path)
         .parent()
         .and_then(|p| p.to_str())
@@ -405,7 +404,7 @@ fn run_executable(args: &[String]) -> Result<i32, String> {
         match backend::process::ipc_peer_server::PeerServerGuard::start(&ipc_root, std::process::id()) {
             Ok(g) => Some(g),
             Err(err) => {
-                eprintln!("[IPC] warning: peer DuplicateHandle server failed: {err}");
+                debug_log!("[IPC] warning: peer DuplicateHandle server failed: {err}");
                 None
             }
         };

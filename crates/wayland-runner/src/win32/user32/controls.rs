@@ -757,9 +757,7 @@ pub(super) extern "win64" fn user32_update_layered_window(
         };
         let force_opaque = (dw_flags & ULW_ALPHA) == 0 || (alpha_fmt & AC_SRC_ALPHA) == 0;
         let updated = canvas::update_layered_window_from_dc(hwnd, w, h, hdc_src, sx, sy, force_opaque);
-        if std::env::var_os("WIN64_TRACE").is_some() || std::env::var_os("DS_ULW_LOG").is_some() {
-            eprintln!("[ULW] hwnd={hwnd:#x} {w}x{h} hdc_src={hdc_src:#x} src=({sx},{sy}) flags={dw_flags:#x} blend=({blend_op},{blend_flags},{src_alpha},{alpha_fmt}) opaque={force_opaque} updated={updated}");
-        }
+        debug_log!("[ULW] hwnd={hwnd:#x} {w}x{h} hdc_src={hdc_src:#x} src=({sx},{sy}) flags={dw_flags:#x} blend=({blend_op},{blend_flags},{src_alpha},{alpha_fmt}) opaque={force_opaque} updated={updated}");
         if updated {
             present_software_window(hwnd);
         }

@@ -879,15 +879,11 @@ pub fn present_software_window(hwnd: u64) {
                     pixels,
                     true,
                 );
-                if std::env::var_os("WIN64_TRACE").is_some() {
-                    eprintln!("[OVERLAY-PUB] child={top_hwnd:#x} owner={owner_hwnd:#x} z={z_depth} ({rel_x},{rel_y}) {w}x{h} ok={ok}");
-                }
+                debug_log!("[OVERLAY-PUB] child={top_hwnd:#x} owner={owner_hwnd:#x} z={z_depth} ({rel_x},{rel_y}) {w}x{h} ok={ok}");
                 return;
             }
             if ensure_wayland_window_for_hwnd(&mut guard, top_hwnd).is_none() {
-                if std::env::var_os("WIN64_TRACE").is_some() {
-                    eprintln!("[PRESENT] hwnd={hwnd:#x} top={top_hwnd:#x} NO_WL_WIN");
-                }
+                debug_log!("[PRESENT] hwnd={hwnd:#x} top={top_hwnd:#x} NO_WL_WIN");
                 return;
             }
             let Some(native_id) = lookup_native_window_id(&guard.registry, top_hwnd) else {
@@ -897,7 +893,7 @@ pub fn present_software_window(hwnd: u64) {
                 let mut entry = guard.windows.swap_remove(pos);
                 if let Some(conn) = guard.wayland.as_ref() {
                     let ok = conn.present_window_shm(&mut entry.1, w, h, pixels);
-                    if std::env::var_os("WIN64_TRACE").is_some() {
+                    if crate::debug::is_enabled() {
                         let nz_alpha = pixels.as_chunks::<4>().0.iter().filter(|p| p[3] != 0).count();
                         let nz_rgb = pixels
                             .as_chunks::<4>()
@@ -905,15 +901,15 @@ pub fn present_software_window(hwnd: u64) {
                             .iter()
                             .filter(|p| (p[0] | p[1] | p[2]) != 0)
                             .count();
-                        eprintln!("[PRESENT] hwnd={hwnd:#x} top={top_hwnd:#x} {w}x{h} ok={ok} nz_alpha={nz_alpha} nz_rgb={nz_rgb}");
+                        debug_log!("[PRESENT] hwnd={hwnd:#x} top={top_hwnd:#x} {w}x{h} ok={ok} nz_alpha={nz_alpha} nz_rgb={nz_rgb}");
                     }
                 }
                 guard.windows.push(entry);
             }
         },
     );
-    if presented.is_none() && std::env::var_os("WIN64_TRACE").is_some() {
-        eprintln!("[PRESENT] hwnd={hwnd:#x} top={top_hwnd:#x} NO_SURFACE");
+    if presented.is_none() {
+        debug_log!("[PRESENT] hwnd={hwnd:#x} top={top_hwnd:#x} NO_SURFACE");
     }
 }
 
