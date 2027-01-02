@@ -39,7 +39,7 @@ if [[ "${NO_FETCH}" -eq 0 ]]; then
     bash "${REPO_ROOT}/scripts/fetch-graphics-dlls.sh"
 fi
 
-RUNTIME_DIR="${REPO_ROOT}/build/runtime-dlls"
+RUNTIME_DIR="${RUNTIME_DIR:-${REPO_ROOT}/build/runtime-dlls}"
 for dll in d3d11.dll dxgi.dll d3d10core.dll d3d9.dll; do
     if [[ ! -s "${RUNTIME_DIR}/dxvk/${dll}" ]]; then
         echo "error: missing ${RUNTIME_DIR}/dxvk/${dll}" >&2
@@ -67,7 +67,7 @@ done
 bash "${REPO_ROOT}/tools/steam-shim/build.sh"
 (cd "${REPO_ROOT}" && cargo build --release -p wayland-runner)
 
-PKG_NAME="dolphin-shadow-${RELEASE_VERSION}-linux-x86_64"
+PKG_NAME="dolphin-shadow-${RELEASE_VERSION}-linux-x86_64-v3"
 mkdir -p "${OUT_DIR}"
 STAGE_ROOT="$(mktemp -d "${OUT_DIR}/.stage.XXXXXX")"
 trap 'rm -rf "${STAGE_ROOT}"' EXIT
@@ -95,6 +95,7 @@ done
 install -m 0644 "${REPO_ROOT}/THIRD_PARTY_NOTICES.md" "${STAGE}/THIRD_PARTY_NOTICES.md"
 cat > "${STAGE}/version" <<EOF
 RELEASE_VERSION=${RELEASE_VERSION}
+CPU_TARGET=x86-64-v3
 DXVK_VERSION=${DXVK_VERSION}
 VKD3D_PROTON_VERSION=${VKD3D_PROTON_VERSION}
 WINE_RUNTIME_VERSION=${WINE_RUNTIME_VERSION}

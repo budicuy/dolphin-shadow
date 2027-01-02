@@ -159,7 +159,7 @@ jobs:
         run: bash fixtures/dx12-smoke/build.sh
 
   package-release:
-    name: Package Tarball (linux-x86_64)
+    name: Package Tarball (linux-x86_64-v3)
     runs-on: ubuntu-24.04
     needs: [fetch-dlls]
     steps:
@@ -204,18 +204,22 @@ jobs:
           test -f "${PKG_DIR}/steam.exe"
           test -f "${PKG_DIR}/THIRD_PARTY_NOTICES.md"
           test -f "${PKG_DIR}/version"
+          grep -q "^CPU_TARGET=x86-64-v3$" "${PKG_DIR}/version"
           for dll in d3d11.dll dxgi.dll d3d10core.dll d3d9.dll; do
             test -s "${PKG_DIR}/lib/dxvk/${dll}"
           done
           for dll in d3d12.dll d3d12core.dll; do
             test -s "${PKG_DIR}/lib/vkd3d-proton/${dll}"
           done
+          for dll in vcruntime140.dll vcruntime140_1.dll msvcp140.dll msvcp140_1.dll msvcp140_2.dll concrt140.dll xaudio2_9.dll comctl32.dll riched20.dll msftedit.dll; do
+            test -s "${PKG_DIR}/lib/wine-runtime/${dll}"
+          done
           "${PKG_DIR}/dolphin-shadow" --help
 
       - name: Upload release tarball artifact (no GitHub Release published yet)
         uses: actions/upload-artifact@v4
         with:
-          name: dolphin-shadow-linux-x86_64
+          name: dolphin-shadow-linux-x86_64-v3
           path: |
             dist/*.tar.zst
             dist/*.sha256
