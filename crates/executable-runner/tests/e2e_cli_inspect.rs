@@ -350,3 +350,39 @@ fn cli_parses_double_dash_and_guest_arguments_without_consuming_guest_flags() {
         ]
     );
 }
+
+#[test]
+fn executable_runner_respects_debug_info_env_without_breaking_quiet_default() {
+    let fixture = fixture_path("hello_minimal.exe");
+    let quiet = match Command::new(runner_binary())
+        .env_remove("DEBUG_INFO")
+        .args(["run"])
+        .arg(&fixture)
+        .output()
+    {
+        Ok(out) => out,
+        Err(err) => panic!("failed quiet run: {err}"),
+    };
+    assert_eq!(quiet.status.code(), Some(0));
+    assert!(
+        quiet.stderr.is_empty(),
+        "expected 0 stderr, got: {}",
+        String::from_utf8_lossy(&quiet.stderr)
+    );
+
+    let dbg_on = match Command::new(runner_binary())
+        .env("DEBUG_INFO", "1")
+        .args(["run"])
+        .arg(&fixture)
+        .output()
+    {
+        Ok(out) => out,
+        Err(err) => panic!("failed DEBUG_INFO=1 run: {err}"),
+    };
+    assert_eq!(dbg_on.status.code(), Some(0));
+    let dbg_stderr = String::from_utf8_lossy(&dbg_on.stderr);
+    assert!(
+        dbg_stderr.contains("[EXIT pid="),
+        "expected DEBUG_INFO=1 to emit [EXIT] diagnostic in stderr, got: {dbg_stderr}"
+    );
+}

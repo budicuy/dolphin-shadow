@@ -183,7 +183,27 @@ fn parent_dir_of(path_nul: &[u8]) -> &[u8] {
     }
 }
 
-extern "C" fn runner_main(argc: usize, argv: *const *const u8) -> ! {
+fn init_debug_from_envp(envp: *const *const u8) {
+    if envp.is_null() {
+        return;
+    }
+    for index in 0..4096usize {
+        // SAFETY: Kernel Linux menjamin `envp` adalah array pointer C-string berakhiran null.
+        let raw_ptr = unsafe { envp.add(index).read() };
+        if raw_ptr.is_null() {
+            break;
+        }
+        // SAFETY: `raw_ptr` non-null dari `envp` kernel yang null-terminated.
+        let slice = unsafe { c_str_with_nul(raw_ptr) };
+        if slice.starts_with(b"DEBUG_INFO=") {
+            linux_host::debug::set_enabled(linux_host::debug::env_entries_enable_debug(&[slice]));
+            return;
+        }
+    }
+}
+
+extern "C" fn runner_main(argc: usize, argv: *const *const u8, envp: *const *const u8) -> ! {
+    init_debug_from_envp(envp);
     let mut args = SmallVec::<[&[u8]; 8]>::new();
     if argc > 1 && !argv.is_null() {
         for index in 1..argc {
@@ -352,6 +372,7 @@ pub unsafe extern "C" fn _start() -> ! {
     core::arch::naked_asm!(
         "mov rdi, [rsp]",
         "lea rsi, [rsp + 8]",
+        "lea rdx, [rsp + rdi * 8 + 16]",
         "and rsp, -16",
         "call {entry}",
         "ud2",

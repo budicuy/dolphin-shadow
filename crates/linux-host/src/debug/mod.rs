@@ -49,6 +49,23 @@ pub fn parse_debug_info_env(value: &[u8]) -> bool {
     value == b"1"
 }
 
+/// env_entries_enable_debug - Memeriksa apakah daftar entri `envp` (`KEY=VAL` / `KEY=VAL\0`) mengaktifkan `DEBUG_INFO=1`.
+///
+/// # Parameters
+/// - `entries`: Potongan entri variabel lingkungan (boleh berakhiran byte null `\0`).
+///
+/// # Returns
+/// `true` apabila entri `DEBUG_INFO=` pertama bernilai tepat `"1"`, `false` selain itu.
+pub fn env_entries_enable_debug(entries: &[&[u8]]) -> bool {
+    for entry in entries {
+        let trimmed = entry.strip_suffix(&[0]).unwrap_or(entry);
+        if let Some(val) = trimmed.strip_prefix(b"DEBUG_INFO=") {
+            return parse_debug_info_env(val);
+        }
+    }
+    false
+}
+
 /// emit_bytes - Menulis byte diagnostik ke `stderr` hanya bila `DEBUG_INFO=1` aktif.
 ///
 /// # Parameters
@@ -214,5 +231,13 @@ mod tests {
         let text = core::str::from_utf8(&out[..n]).unwrap_or("");
         assert!(text.contains("[RING] recent Win32 calls:\n"));
         assert!(text.contains("kernel32.dll!CreateFileW -> 0x42\n"));
+    }
+
+    #[test]
+    fn executable_runner_envp_parser_handles_empty_missing_and_debug_info_one() {
+        assert!(!env_entries_enable_debug(&[]));
+        assert!(!env_entries_enable_debug(&[b"PATH=/usr/bin", b"DEBUG_INFO=0"]));
+        assert!(!env_entries_enable_debug(&[b"DEBUG_INFO=true\0"]));
+        assert!(env_entries_enable_debug(&[b"FOO=bar\0", b"DEBUG_INFO=1\0"]));
     }
 }
