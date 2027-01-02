@@ -34,6 +34,40 @@ pub(crate) struct ProfileConfig {
     pub(crate) system32_override_dlls: Vec<String>,
     /// Daftar akhiran path virtual read-only 0-byte pada batas separator.
     pub(crate) virtual_files: Vec<String>,
+    /// Daftar variabel environment tambahan `(KEY, VALUE)` dari profil (telah melewati denylist).
+    pub(crate) env: Vec<(String, String)>,
+}
+
+/// is_forbidden_profile_env_key - Mengecek apakah key environment profil dilarang demi isolasi host & debug.
+///
+/// # Parameters
+/// - `key`: Nama variabel environment kandidat.
+///
+/// # Returns
+/// `true` jika key berada pada prefix/daftar terlarang (case-insensitive ASCII).
+pub(crate) fn is_forbidden_profile_env_key(key: &str) -> bool {
+    const FORBIDDEN_PREFIXES: &[&str] = &["LD_", "WIN64_", "XDG_"];
+    const FORBIDDEN_EXACT: &[&str] = &[
+        "DEBUG_INFO",
+        "DXVK_LOG_LEVEL",
+        "VKD3D_DEBUG",
+        "VKD3D_SHADER_DEBUG",
+        "PROFILE",
+        "PREFIX",
+        "GPU",
+        "WINEPREFIX",
+        "STEAM_COMPAT_DATA_PATH",
+        "BLOCK_FIRST_REQ",
+        "STUB_WINTRUST",
+        "COMPAT_BUILTIN_DOS_STUB",
+        "ELEVATED_TOKEN",
+        "PATH",
+        "HOME",
+        "WAYLAND_DISPLAY",
+    ];
+    let upper = key.to_ascii_uppercase();
+    FORBIDDEN_PREFIXES.iter().any(|p| upper.starts_with(p))
+        || FORBIDDEN_EXACT.contains(&upper.as_str())
 }
 
 /// is_valid_profile_id - Memvalidasi ID profil agar hanya memuat `[a-zA-Z0-9_-]`.
@@ -199,6 +233,30 @@ pub(crate) fn parse_profile_conf(text: &str) -> Result<ProfileConfig, String> {
                         cfg.virtual_files.push(trimmed.to_string());
                     }
                 }
+            }
+            "env" => {
+                let Some((raw_env_key, raw_env_val)) = val.split_once('=') else {
+                    return Err(format!(
+                        "profile parse error at line {line_no}: expected 'env = KEY=VALUE', got {val:?}"
+                    ));
+                };
+                let env_key = raw_env_key.trim();
+                if env_key.is_empty()
+                    || !env_key
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                {
+                    return Err(format!(
+                        "profile parse error at line {line_no}: invalid env key {env_key:?}"
+                    ));
+                }
+                if is_forbidden_profile_env_key(env_key) {
+                    return Err(format!(
+                        "profile parse error at line {line_no}: forbidden env key '{env_key}'"
+                    ));
+                }
+                cfg.env
+                    .push((env_key.to_string(), raw_env_val.trim().to_string()));
             }
             _ => {
                 return Err(format!(
@@ -565,12 +623,79 @@ default_args = -force-d3d11 \"--title=My App\" -popupwindow\r\n\
                     Ok(t) => t,
                     Err(err) => panic!("failed to read {}: {err}", path.display()),
                 };
-                if let Err(err) = parse_profile_conf(&text) {
-                    panic!("invalid profile {}: {err}", path.display());
-                }
+                let cfg = match parse_profile_conf(&text) {
+                    Ok(c) => c,
+                    Err(err) => panic!("invalid profile {}: {err}", path.display()),
+                };
+                let stem = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or_default();
+                assert!(
+                    is_valid_profile_id(stem),
+                    "invalid shipped profile id stem {stem:?} in {}",
+                    path.display()
+                );
+                assert!(
+                    !cfg.match_exe.is_empty(),
+                    "shipped profile {} must declare non-empty match_exe",
+                    path.display()
+                );
                 count += 1;
             }
         }
-        assert!(count >= 2, "expected at least 2 shipped profile conf files, got {count}");
+        assert!(
+            count >= 3,
+            "expected at least 3 shipped profile conf files, got {count}"
+        );
+    }
+
+    #[test]
+    fn profile_parser_parses_multiple_env_entries_and_rejects_invalid_or_forbidden_keys() {
+        let ok_conf = "\
+match_exe = Demo.exe
+env = MESA_SHADER_CACHE_MAX_SIZE=20G
+env = DXVK_CONFIG=d3d11.maxFrameLatency=1
+env = VKD3D_CONFIG=force_static_cbv
+env = EMPTY_ALLOWED=
+";
+        let cfg = match parse_profile_conf(ok_conf) {
+            Ok(c) => c,
+            Err(err) => panic!("expected valid env entries: {err}"),
+        };
+        assert_eq!(
+            cfg.env,
+            vec![
+                ("MESA_SHADER_CACHE_MAX_SIZE".to_string(), "20G".to_string()),
+                ("DXVK_CONFIG".to_string(), "d3d11.maxFrameLatency=1".to_string()),
+                ("VKD3D_CONFIG".to_string(), "force_static_cbv".to_string()),
+                ("EMPTY_ALLOWED".to_string(), String::new()),
+            ]
+        );
+
+        // Tolak seluruh pola terlarang (case-insensitive) dan sintaks rusak.
+        for bad in [
+            "env = NO_EQUALS\n",
+            "env = =value\n",
+            "env = BAD-KEY=1\n",
+            "env = LD_PRELOAD=/tmp/x.so\n",
+            "env = ld_library_path=/tmp\n",
+            "env = WIN64_PREFIX=/tmp/p\n",
+            "env = XDG_RUNTIME_DIR=/tmp\n",
+            "env = DEBUG_INFO=1\n",
+            "env = dxvk_log_level=info\n",
+            "env = VKD3D_DEBUG=warn\n",
+            "env = VKD3D_SHADER_DEBUG=trace\n",
+            "env = PATH=/bin\n",
+            "env = HOME=/root\n",
+            "env = WAYLAND_DISPLAY=wayland-9\n",
+            "env = GPU=nvidia\n",
+            "env = WINEPREFIX=/tmp\n",
+        ] {
+            assert!(
+                parse_profile_conf(bad).is_err(),
+                "expected rejection for: {bad:?}"
+            );
+        }
     }
 }
