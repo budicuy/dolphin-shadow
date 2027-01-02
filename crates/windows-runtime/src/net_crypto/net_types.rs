@@ -103,6 +103,7 @@ impl FirstRequestGate {
     }
 
     /// reset - Mengatur ulang kedua flag (untuk isolasi unit test).
+    #[cfg(any(test, feature = "test-hooks"))]
     pub fn reset(&self) {
         self.connect_blocked.store(false, Ordering::Release);
         self.send_blocked.store(false, Ordering::Release);
@@ -163,5 +164,11 @@ mod tests {
         assert!(!gate.should_block_send(true, SocketProtocol::DatagramUdp, IpKind::NonLoopback));
         assert!(gate.should_block_send(true, SocketProtocol::StreamTcp, IpKind::NonLoopback));
         assert!(!gate.should_block_send(true, SocketProtocol::StreamTcp, IpKind::NonLoopback));
+
+        assert!(gate.is_connect_blocked());
+        gate.reset();
+        assert!(!gate.is_connect_blocked());
+        assert!(gate.should_block_connect(true, SocketProtocol::StreamTcp, IpKind::NonLoopback));
+        assert!(gate.should_block_send(true, SocketProtocol::StreamTcp, IpKind::NonLoopback));
     }
 }

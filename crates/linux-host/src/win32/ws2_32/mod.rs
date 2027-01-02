@@ -132,7 +132,8 @@ pub fn set_block_first_req_enabled(enabled: bool) {
 }
 
 /// reset_first_request_gate_for_test - Mengatur ulang state one-shot gate untuk unit test.
-pub fn reset_first_request_gate_for_test() {
+#[cfg(test)]
+pub(super) fn reset_first_request_gate_for_test() {
     FIRST_REQUEST_GATE.reset();
     LAST_WSA_ERROR.store(0, Ordering::Release);
 }

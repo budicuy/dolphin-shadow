@@ -9,5 +9,8 @@ portable-executable = { path = "../portable-executable" }
 windows-runtime = { path = "../windows-runtime" }
 smallvec.workspace = true
 
+[dev-dependencies]
+windows-runtime = { path = "../windows-runtime", features = ["test-hooks"] }
+
 [lints]
 workspace = true

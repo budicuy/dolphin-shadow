@@ -165,7 +165,8 @@ pub fn remove_module_snapshot(base: u64) {
 ///
 /// # Context
 /// Dipakai oleh unit test untuk isolasi antar-test.
-pub fn clear_module_snapshots() {
+#[cfg(test)]
+pub(crate) fn clear_module_snapshots() {
     for slot in &CRASH_MODULES {
         slot.base.store(0, Ordering::Release);
         slot.name_len.store(0, Ordering::Release);
