@@ -14,6 +14,7 @@ use smallvec::SmallVec;
 use crate::platform::syscall::{FileDescriptor, sys_write};
 
 static DEBUG_INFO_ENABLED: AtomicBool = AtomicBool::new(false);
+static WINE_DBG_OVERRIDE_ENABLED: AtomicBool = AtomicBool::new(false);
 
 /// is_enabled - Mengembalikan status aktif kanal diagnostik opt-in `DEBUG_INFO=1`.
 ///
@@ -36,6 +37,29 @@ pub fn is_enabled() -> bool {
 /// Dipanggil sekali saat inisialisasi runner sebelum thread guest dijalankan.
 pub fn set_enabled(enabled: bool) {
     DEBUG_INFO_ENABLED.store(enabled, Ordering::Release);
+}
+
+/// is_wine_dbg_enabled - Mengembalikan `true` bila `__wine_dbg_output` aktif via `DEBUG_INFO=1` atau override eksplisit user.
+#[inline]
+pub fn is_wine_dbg_enabled() -> bool {
+    is_enabled() || WINE_DBG_OVERRIDE_ENABLED.load(Ordering::Relaxed)
+}
+
+/// set_wine_dbg_override - Mengaktifkan atau mematikan override eksplisit `DXVK_LOG_LEVEL`/`VKD3D_DEBUG` user pada `__wine_dbg_output`.
+///
+/// # Parameters
+/// - `enabled`: `true` bila user eksplisit menyetel level log DXVK/vkd3d non-`none` tanpa `DEBUG_INFO=1`.
+pub fn set_wine_dbg_override(enabled: bool) {
+    WINE_DBG_OVERRIDE_ENABLED.store(enabled, Ordering::Release);
+}
+
+/// emit_wine_dbg_bytes - Menulis baris `__wine_dbg_output` ke `stderr` bila `DEBUG_INFO=1` atau override eksplisit aktif.
+#[cold]
+#[inline(never)]
+pub fn emit_wine_dbg_bytes(bytes: &[u8]) {
+    if is_wine_dbg_enabled() && !bytes.is_empty() {
+        let _ = sys_write(FileDescriptor::STANDARD_ERROR, bytes);
+    }
 }
 
 /// parse_debug_info_env - Memvalidasi apakah nilai env `DEBUG_INFO` tepat `"1"`.
@@ -162,16 +186,28 @@ pub(crate) fn with_debug_flag_for_test<R>(enabled: bool, f: impl FnOnce() -> R) 
     static TEST_DEBUG_LOCK: crate::runtime::sync_primitives::FutexLock<()> =
         crate::runtime::sync_primitives::FutexLock::new(());
 
-    struct DebugFlagRestore(bool);
+    struct DebugFlagRestore {
+        debug_enabled: bool,
+        wine_dbg_override: bool,
+        trace_snapshot: trace::TraceStateSnapshot,
+    }
     impl Drop for DebugFlagRestore {
         fn drop(&mut self) {
-            set_enabled(self.0);
+            self.trace_snapshot.restore();
+            set_wine_dbg_override(self.wine_dbg_override);
+            set_enabled(self.debug_enabled);
         }
     }
 
     let _guard = TEST_DEBUG_LOCK.lock();
     let previous = DEBUG_INFO_ENABLED.swap(enabled, Ordering::AcqRel);
-    let _restore = DebugFlagRestore(previous);
+    let previous_wine = WINE_DBG_OVERRIDE_ENABLED.swap(false, Ordering::AcqRel);
+    let trace_snapshot = trace::TraceStateSnapshot::capture();
+    let _restore = DebugFlagRestore {
+        debug_enabled: previous,
+        wine_dbg_override: previous_wine,
+        trace_snapshot,
+    };
     f()
 }
 

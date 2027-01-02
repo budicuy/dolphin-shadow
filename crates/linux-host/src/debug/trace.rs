@@ -241,6 +241,45 @@ pub(crate) fn trace_call(_state: &RuntimeState, name: &str, result_hex: u64) {
 }
 
 #[cfg(test)]
+pub(super) struct TraceStateSnapshot {
+    trace_all: bool,
+    trace_enabled: bool,
+    loader_trace: bool,
+    csv_len: usize,
+    csv: [u8; 256],
+}
+
+#[cfg(test)]
+impl TraceStateSnapshot {
+    pub(super) fn capture() -> Self {
+        let csv_len = TRACE_MODULE_CSV_LEN
+            .load(Ordering::Acquire)
+            .min(TRACE_MODULE_CSV.len());
+        let mut csv = [0u8; 256];
+        for (idx, dst) in csv.iter_mut().enumerate().take(csv_len) {
+            *dst = TRACE_MODULE_CSV[idx].load(Ordering::Relaxed);
+        }
+        Self {
+            trace_all: TRACE_ALL.load(Ordering::Acquire),
+            trace_enabled: TRACE_ENABLED.load(Ordering::Acquire),
+            loader_trace: LOADER_TRACE_ENABLED.load(Ordering::Acquire),
+            csv_len,
+            csv,
+        }
+    }
+
+    pub(super) fn restore(&self) {
+        for (idx, dst) in TRACE_MODULE_CSV.iter().enumerate().take(self.csv_len) {
+            dst.store(self.csv[idx], Ordering::Relaxed);
+        }
+        TRACE_MODULE_CSV_LEN.store(self.csv_len, Ordering::Release);
+        TRACE_ALL.store(self.trace_all, Ordering::Release);
+        TRACE_ENABLED.store(self.trace_enabled, Ordering::Release);
+        LOADER_TRACE_ENABLED.store(self.loader_trace, Ordering::Release);
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use windows_runtime::core::trace_filter::{LoaderTraceMode, TraceFilter};
 
@@ -273,6 +312,21 @@ mod tests {
             assert!(loader_trace_enabled());
             assert!(!crate::debug::is_enabled());
             install_loader_trace_mode(LoaderTraceMode::Disabled);
+        });
+    }
+
+    #[test]
+    fn debug_with_flag_for_test_restores_trace_and_loader_globals() {
+        with_debug_flag_for_test(true, || {
+            install_trace_filter(&TraceFilter::All);
+            install_loader_trace_mode(LoaderTraceMode::MissesOnly);
+            assert!(should_emit_call_line("kernel32.dll"));
+            assert!(loader_trace_enabled());
+        });
+        with_debug_flag_for_test(false, || {
+            assert!(!should_record_call_ring());
+            assert!(!should_emit_call_line("kernel32.dll"));
+            assert!(!loader_trace_enabled());
         });
     }
 }

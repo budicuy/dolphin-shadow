@@ -63,6 +63,26 @@ pub(crate) fn resolve_sidecar_log_env(
     }
 }
 
+/// has_explicit_wine_dbg_override - Memeriksa apakah user secara eksplisit menyalakan log DXVK/vkd3d non-`none`.
+///
+/// # Parameters
+/// - `existing_dxvk`: Nilai `DXVK_LOG_LEVEL` dari shell user.
+/// - `existing_vkd3d`: Nilai `VKD3D_DEBUG` dari shell user.
+/// - `existing_vkd3d_shader`: Nilai `VKD3D_SHADER_DEBUG` dari shell user.
+///
+/// # Returns
+/// `true` apabila minimal satu env diset non-kosong dan bukan `"none"` (case-insensitive).
+pub(crate) fn has_explicit_wine_dbg_override(
+    existing_dxvk: Option<&str>,
+    existing_vkd3d: Option<&str>,
+    existing_vkd3d_shader: Option<&str>,
+) -> bool {
+    [existing_dxvk, existing_vkd3d, existing_vkd3d_shader]
+        .into_iter()
+        .flatten()
+        .any(|val| !val.is_empty() && !val.eq_ignore_ascii_case("none"))
+}
+
 /// init_from_env - Membaca `DEBUG_INFO=1`, menyinkronkan flag `linux-host`, dan mengonfigurasi env sidecar.
 ///
 /// # Returns
@@ -79,6 +99,11 @@ pub(crate) fn init_from_env() -> bool {
     let existing_dxvk = std::env::var("DXVK_LOG_LEVEL").ok();
     let existing_vkd3d = std::env::var("VKD3D_DEBUG").ok();
     let existing_vkd3d_shader = std::env::var("VKD3D_SHADER_DEBUG").ok();
+    linux_host::debug::set_wine_dbg_override(has_explicit_wine_dbg_override(
+        existing_dxvk.as_deref(),
+        existing_vkd3d.as_deref(),
+        existing_vkd3d_shader.as_deref(),
+    ));
     for (key, value_opt) in resolve_sidecar_log_env(
         enabled,
         existing_dxvk.as_deref(),
@@ -181,5 +206,18 @@ mod tests {
             resolve_loader_trace_mode(true),
             linux_host::LoaderTraceMode::MissesOnly
         );
+    }
+
+    #[test]
+    fn debug_explicit_sidecar_override_enables_wine_dbg_sink_only_for_active_levels() {
+        assert!(!has_explicit_wine_dbg_override(None, None, None));
+        assert!(!has_explicit_wine_dbg_override(
+            Some(""),
+            Some("none"),
+            Some("NONE")
+        ));
+        assert!(has_explicit_wine_dbg_override(Some("info"), None, None));
+        assert!(has_explicit_wine_dbg_override(None, Some("warn"), None));
+        assert!(has_explicit_wine_dbg_override(None, None, Some("err")));
     }
 }

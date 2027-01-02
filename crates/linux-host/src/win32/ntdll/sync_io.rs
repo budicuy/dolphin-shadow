@@ -35,9 +35,10 @@ pub(crate) extern "win64" fn ntdll_wine_get_host_version(
 
 /// ntdll_wine_dbg_output - Sink output diagnostik kompatibilitas Wine (`__wine_dbg_output`).
 ///
-/// Menulis ke `stderr` hanya apabila `DEBUG_INFO=1` aktif.
+/// Menulis ke `stderr` hanya apabila `DEBUG_INFO=1` aktif atau user menyetel override eksplisit
+/// non-`none` pada `DXVK_LOG_LEVEL`/`VKD3D_DEBUG`/`VKD3D_SHADER_DEBUG`.
 pub(crate) extern "win64" fn ntdll_wine_dbg_output(msg: *const u8) -> i32 {
-    if !crate::debug::is_enabled() || msg.is_null() {
+    if !crate::debug::is_wine_dbg_enabled() || msg.is_null() {
         return 0;
     }
     let mut len = 0usize;
@@ -50,7 +51,7 @@ pub(crate) extern "win64" fn ntdll_wine_dbg_output(msg: *const u8) -> i32 {
     }
     // SAFETY: Rentang `[msg, msg + len)` valid selama panggilan.
     let bytes = unsafe { core::slice::from_raw_parts(msg, len) };
-    crate::debug::emit_bytes(bytes);
+    crate::debug::emit_wine_dbg_bytes(bytes);
     i32::try_from(len).unwrap_or(i32::MAX)
 }
 
@@ -252,6 +253,17 @@ mod tests {
         });
         crate::debug::with_debug_flag_for_test(true, || {
             assert_eq!(ntdll_wine_dbg_output(c"hello\n".as_ptr().cast()), 6);
+        });
+    }
+
+    #[test]
+    fn debug_wine_dbg_output_honors_explicit_override_when_debug_disabled() {
+        crate::debug::with_debug_flag_for_test(false, || {
+            crate::debug::set_wine_dbg_override(false);
+            assert_eq!(ntdll_wine_dbg_output(c"hello\n".as_ptr().cast()), 0);
+            crate::debug::set_wine_dbg_override(true);
+            assert_eq!(ntdll_wine_dbg_output(c"hello\n".as_ptr().cast()), 6);
+            crate::debug::set_wine_dbg_override(false);
         });
     }
 }
