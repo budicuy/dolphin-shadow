@@ -13,10 +13,9 @@ pub(crate) use crate::platform::syscall::{
 pub(crate) use crate::platform::trap_thunk::TrapTable;
 pub(crate) use crate::runtime::image_loader::SymbolTraceMode;
 pub(crate) use crate::runtime::module_loader::ModuleLoader;
-pub(crate) use crate::runtime::state::{
-    ACTIVE_RUNTIME_TEST_LOCK, ProcessFlsTable, RuntimeState, format_load_miss, format_proc_miss,
-    loader_trace_enabled,
-};
+pub(crate) use crate::debug::crash_format::exit_stack_slot_in_bounds;
+pub(crate) use crate::debug::trace::{format_load_miss, format_proc_miss, loader_trace_enabled};
+pub(crate) use crate::runtime::state::{ACTIVE_RUNTIME_TEST_LOCK, ProcessFlsTable, RuntimeState};
 pub(crate) use crate::runtime::sync_primitives::{CriticalSectionLayout, FutexLock};
 pub(crate) use crate::runtime::thread::{ThreadContext, ThreadControlBlock};
 pub(crate) use core::num::NonZeroUsize;

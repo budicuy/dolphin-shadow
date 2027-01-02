@@ -11,7 +11,7 @@ use windows_runtime::symbols::SymbolRegistry;
 use windows_runtime::core::trace_filter::TraceFilter;
 
 use crate::HostError;
-use crate::platform::crash_handler::install_crash_handlers;
+use crate::debug::crash::install_crash_handlers;
 use crate::win32::ntdll::set_process_shutdown_in_progress;
 use crate::platform::filesystem::HostFilesystem;
 use crate::runtime::module_loader::ModuleLoader;

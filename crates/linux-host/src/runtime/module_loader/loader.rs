@@ -890,7 +890,7 @@ impl ModuleLoader {
 
     pub(super) fn rollback_failed_module(&mut self, handle: ModuleHandle) {
         crate::runtime::thread::active_peb_unlink_ldr_module(handle.0);
-        crate::platform::crash_handler::remove_module_snapshot(handle.0);
+        crate::debug::crash::remove_module_snapshot(handle.0);
         self.module_section_prots.retain(|(h, _, _, _)| *h != handle);
         self.module_page_prots.retain(|(h, _, _)| *h != handle);
         let _ = self.modules.remove_by_handle(handle);

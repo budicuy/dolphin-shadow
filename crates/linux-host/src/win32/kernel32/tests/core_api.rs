@@ -493,11 +493,15 @@ use super::*;
             b"[PROC-MISS] GetProcAddress(xinput1_4.dll, #42)\n"
         );
 
-        install_loader_trace_mode(windows_runtime::core::trace_filter::LoaderTraceMode::Disabled);
-        assert!(!loader_trace_enabled());
-        install_loader_trace_mode(windows_runtime::core::trace_filter::LoaderTraceMode::MissesOnly);
-        assert!(loader_trace_enabled());
-        install_loader_trace_mode(windows_runtime::core::trace_filter::LoaderTraceMode::Disabled);
+        crate::debug::with_debug_flag_for_test(false, || {
+            install_loader_trace_mode(windows_runtime::core::trace_filter::LoaderTraceMode::Disabled);
+            assert!(!loader_trace_enabled());
+            install_loader_trace_mode(
+                windows_runtime::core::trace_filter::LoaderTraceMode::MissesOnly,
+            );
+            assert!(loader_trace_enabled());
+            install_loader_trace_mode(windows_runtime::core::trace_filter::LoaderTraceMode::Disabled);
+        });
     }
 
     #[test]

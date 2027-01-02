@@ -4,7 +4,7 @@
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::HostError;
-use crate::platform::crash_handler::signal_restorer;
+use crate::debug::crash::signal_restorer;
 use crate::platform::syscall::{
     Errno, FileDescriptor, PR_SYS_DISPATCH_OFF, PR_SYS_DISPATCH_ON, SA_ONSTACK,
     SA_RESTORER, SA_SIGINFO, SYSCALL_DISPATCH_FILTER_ALLOW, SYSCALL_DISPATCH_FILTER_BLOCK,
@@ -625,7 +625,7 @@ mod tests {
         let ctx_ptr = core::ptr::from_mut(&mut ctx);
         ctx.set_host_context_ptr(ctx_ptr);
         assert_eq!(ctx.install_gs(), Ok(()));
-        let _ = crate::platform::crash_handler::install_current_thread_sigaltstack();
+        let _ = crate::debug::crash::install_current_thread_sigaltstack();
 
         let (stub_ptr, stub_len) = map_guest_syscall_stub(SSN_NT_DELAY_EXECUTION);
         let selector = ctx.syscall_dispatch_selector_ptr();
@@ -657,7 +657,7 @@ mod tests {
         let ctx_ptr = core::ptr::from_mut(&mut ctx);
         ctx.set_host_context_ptr(ctx_ptr);
         assert_eq!(ctx.install_gs(), Ok(()));
-        let _ = crate::platform::crash_handler::install_current_thread_sigaltstack();
+        let _ = crate::debug::crash::install_current_thread_sigaltstack();
 
         let (stub_ptr, stub_len) = map_guest_syscall_stub(0x1FFF);
         let selector = ctx.syscall_dispatch_selector_ptr();

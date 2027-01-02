@@ -2,7 +2,6 @@
 //! Konstanta dasar Win32, `OverlappedLayout`, trap simbol hilang, stdout/console, `ExitProcess`, dan `LastError`.
 
 use core::num::NonZeroUsize;
-use core::sync::atomic::Ordering;
 use portable_executable::{SymbolLookup, VirtualAddress};
 use smallvec::SmallVec;
 use windows_runtime::core::diagnostics::format_missing_symbol;
@@ -68,19 +67,17 @@ pub(super) const ERROR_NO_MORE_ITEMS: u32 = 259;
 pub(super) const GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS: u32 = 0x0000_0004;
 
 
-pub use crate::runtime::state::{
-    RuntimeState, trace_matches_module,
-    trace_named_call,
-};
+pub use crate::debug::trace::{trace_matches_module, trace_named_call};
+pub use crate::runtime::state::RuntimeState;
+pub(crate) use crate::debug::trace::{emit_load_miss, emit_proc_miss, trace_call};
 pub(crate) use crate::runtime::state::{
-    CloseOutcome, LOADER_TRACE_ENABLED, PROCESS_TLS_ALLOCATED_MASK, PROCESS_TLS_GENERATIONS,
+    CloseOutcome, PROCESS_TLS_ALLOCATED_MASK, PROCESS_TLS_GENERATIONS,
     StackWriter, active_exec_heap_alloc, active_exec_heap_free, active_exec_heap_realloc,
     active_heap_alloc, active_heap_free, active_heap_realloc, console_output_fd,
-    with_active_exec_heap,
-    emit_load_miss, emit_proc_miss, file_fd_for_handle, get_current_last_error,
-    get_current_last_nt_status,
-    module_info_for_handle_active, readable_fd, set_current_last_error,
-    set_current_last_nt_status, set_last_error_code_inner, trace_call, with_active_heap, with_current_thread, with_runtime, writable_fd,
+    with_active_exec_heap, file_fd_for_handle, get_current_last_error,
+    get_current_last_nt_status, module_info_for_handle_active, readable_fd,
+    set_current_last_error, set_current_last_nt_status, set_last_error_code_inner,
+    with_active_heap, with_current_thread, with_runtime, writable_fd,
 };
 pub(super) fn read_ansi_c_str<'a>(ptr: *const u8) -> Option<&'a str> {
     if ptr.is_null() {
@@ -504,69 +501,24 @@ impl core::fmt::Write for StackFmtBuf<'_> {
 }
 
 pub(crate) fn is_loader_trace_enabled() -> bool {
-    LOADER_TRACE_ENABLED.load(Ordering::Relaxed)
-}
-
-#[inline]
-pub(super) fn exit_stack_slot_in_bounds(addr: u64, stack_limit: u64, stack_base: u64) -> bool {
-    stack_base > stack_limit
-        && addr >= stack_limit
-        && addr.checked_add(8).is_some_and(|end| end <= stack_base)
+    crate::debug::trace::loader_trace_enabled()
 }
 
 pub(crate) extern "win64" fn win64_exit_process(exit_code: u32) -> ! {
-    if is_loader_trace_enabled() {
-        let mut msg = SmallVec::<[u8; 96]>::new();
-        let pid = crate::platform::syscall::sys_getpid();
-        let _ = core::fmt::Write::write_fmt(
-            &mut StackFmtBuf(&mut msg),
-            format_args!("[EXIT pid={pid}] ExitProcess(0x{exit_code:x})"),
-        );
+    if crate::debug::is_enabled() {
         let mut sp: u64 = 0;
-        // SAFETY: Membaca register `rsp` hanya untuk diagnostik caller saat `--trace-loader` aktif.
+        // SAFETY: Membaca register `rsp` hanya untuk diagnostik caller saat `DEBUG_INFO=1` aktif.
         unsafe {
             core::arch::asm!("mov {}, rsp", out(reg) sp, options(nomem, nostack, preserves_flags));
         }
         let (stack_limit, stack_base) =
             with_current_thread(|ctx| ctx.stack_bounds()).unwrap_or((0, 0));
-        let mut loc_buf = [0u8; 96];
-        let mut found = 0usize;
-        for slot in 0..64usize {
-            let Some(addr) = sp.checked_add(u64::try_from(slot * 8).unwrap_or(0)) else {
-                break;
-            };
-            if !exit_stack_slot_in_bounds(addr, stack_limit, stack_base) {
-                break;
-            }
-            let Ok(ptr_usize) = usize::try_from(addr) else {
-                break;
-            };
-            let ptr = core::ptr::with_exposed_provenance::<u64>(ptr_usize);
-            // SAFETY: Membaca slot stack aktif di atas `rsp` thread ini untuk pencetakan backtrace.
-            let candidate = unsafe { ptr.read_unaligned() };
-            let n = crate::platform::crash_handler::format_fault_location(candidate, &mut loc_buf);
-            if n > 0
-                && !loc_buf[..n].starts_with(b"unknown")
-                && let Ok(loc) = core::str::from_utf8(&loc_buf[..n])
-            {
-                let _ = core::fmt::Write::write_fmt(
-                    &mut StackFmtBuf(&mut msg),
-                    format_args!(" <- {loc}"),
-                );
-                found += 1;
-                if found >= 4 {
-                    break;
-                }
-            } else if exit_code == 0xdead_c0de && slot < 24 && candidate > 0x10000 {
-                let _ = core::fmt::Write::write_fmt(
-                    &mut StackFmtBuf(&mut msg),
-                    format_args!(" [{slot}]=0x{candidate:x}"),
-                );
-            }
-        }
-        msg.push(b'\n');
-        let _ = sys_write(FileDescriptor::from_raw(2), &msg);
-        let _ = with_current_thread(|ctx| ctx.dump_call_ring_to_stderr());
+        crate::debug::crash_format::dump_exit_process_diagnostics(
+            exit_code,
+            sp,
+            stack_limit,
+            stack_base,
+        );
     }
     crate::win32::ntdll::set_process_shutdown_in_progress(true);
     // Kumpulkan callback di dalam borrow singkat, lalu eksekusi DI LUAR `with_runtime`

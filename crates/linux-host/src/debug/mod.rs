@@ -2,7 +2,10 @@
 //! Infrastruktur diagnostik opt-in (`DEBUG_INFO=1`) terpusat untuk `linux-host`.
 
 pub mod call_ring;
+pub mod crash;
+pub mod crash_format;
 pub mod stub_log;
+pub mod trace;
 
 use core::fmt::Write as _;
 use core::sync::atomic::{AtomicBool, Ordering};

@@ -17,7 +17,7 @@ pub mod ipc;
 use portable_executable::PortableExecutableError;
 
 pub use platform::allocator::MmapAllocator;
-pub use platform::crash_handler::{CrashAltStackGuard, install_current_thread_sigaltstack};
+pub use debug::crash::{CrashAltStackGuard, install_current_thread_sigaltstack};
 pub use platform::filesystem::{DirectoryEntryInfo, DirectoryEntryKind, HostFilesystem};
 pub use runtime::image_loader::{
     BuiltinRegistration, RunnerOptions, SymbolTraceMode, inspect_executable,

@@ -7,7 +7,7 @@ use windows_runtime::core::nt_types::{Handle, Win32Error};
 use windows_runtime::core::unwind::{CONTEXT_FULL, X64Context};
 
 use crate::HostError;
-use crate::platform::crash_handler::signal_restorer;
+use crate::debug::crash::signal_restorer;
 use crate::platform::syscall::{
     SA_ONSTACK, SA_RESTART, SA_RESTORER, SA_SIGINFO, SigAction, sys_futex_wait, sys_futex_wake,
     sys_getpid, sys_gettid, sys_rt_sigaction, sys_tgkill,

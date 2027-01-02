@@ -2,7 +2,6 @@
 //! Lapisan host Linux x86-64 murni: raw syscall, allocator `mmap`, `/dev/ntsync`, filesystem, crash handler, dan SEH host.
 
 pub mod allocator;
-pub mod crash_handler;
 pub mod filesystem;
 pub mod hw_info;
 pub mod nt_syscall_trap;

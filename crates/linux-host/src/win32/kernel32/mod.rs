@@ -35,10 +35,10 @@ mod timer_wait;
 pub(crate) mod tests;
 
 pub use crate::win32::handles::{BUILTIN_KERNEL32_HANDLE, BUILTIN_MSVCRT_HANDLE};
-pub use crate::runtime::state::{ActiveRuntimeGuard, set_last_error_code, trace_named_call};
-pub(crate) use crate::runtime::state::{
-    install_loader_trace_mode, install_trace_filter, set_current_last_error, with_active_runtime,
-};
+pub use crate::debug::trace::trace_named_call;
+pub use crate::runtime::state::{ActiveRuntimeGuard, set_last_error_code};
+pub(crate) use crate::debug::trace::{install_loader_trace_mode, install_trace_filter};
+pub(crate) use crate::runtime::state::{set_current_last_error, with_active_runtime};
 
 pub(crate) use common::*;
 pub(crate) use compat_ansi::k32_lc_map_string_a;

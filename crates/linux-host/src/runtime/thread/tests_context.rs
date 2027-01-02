@@ -645,7 +645,7 @@ fn review_fix_thread_context_drop_disables_sud_before_unmapping_teb() {
     unsafe { core::ptr::copy_nonoverlapping(code.as_ptr(), stub.as_ptr(), code.len()) };
     assert_eq!(sys_mprotect(stub, page_len, PROT_READ | PROT_EXEC), Ok(()));
 
-    let _ = crate::platform::crash_handler::install_current_thread_sigaltstack();
+    let _ = crate::debug::crash::install_current_thread_sigaltstack();
     {
         let mut ctx = match ThreadContext::allocate(0x1_4000_0000, 0x7FFF_1000, 0x7FFF_0000) {
             Ok(c) => c,

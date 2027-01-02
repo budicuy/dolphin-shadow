@@ -33,7 +33,7 @@ pub struct ThreadContext {
     pub(super) sud_installed: bool,
     pub(super) owns_peb: bool,
     pub(super) control_block_ptr: *mut u8,
-    pub(super) alt_stack: Option<crate::platform::crash_handler::CrashAltStackGuard>,
+    pub(super) alt_stack: Option<crate::debug::crash::CrashAltStackGuard>,
     pub(super) call_ring: CallRing,
     pub(super) exception_dispatch_stack: [Option<X64Context>; MAX_EXCEPTION_DISPATCH_DEPTH],
     pub(super) exception_dispatch_depth: usize,
@@ -427,7 +427,7 @@ impl ThreadContext {
     ///
     /// # Parameters
     /// - `guard`: Guard `CrashAltStackGuard` milik thread ini.
-    pub fn set_alt_stack_guard(&mut self, guard: Option<crate::platform::crash_handler::CrashAltStackGuard>) {
+    pub fn set_alt_stack_guard(&mut self, guard: Option<crate::debug::crash::CrashAltStackGuard>) {
         self.alt_stack = guard;
     }
 
@@ -493,7 +493,7 @@ impl ThreadContext {
         if let Some(ref guard) = self.alt_stack {
             Some(guard.bounds())
         } else {
-            crate::platform::crash_handler::main_alt_stack_bounds()
+            crate::debug::crash::main_alt_stack_bounds()
         }
     }
 

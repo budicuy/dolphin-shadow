@@ -849,7 +849,7 @@ pub(super) extern "win64" fn raise_exception_impl(
 
     let pid = crate::platform::syscall::sys_getpid();
     let mut loc_buf = [0u8; 128];
-    let loc_len = crate::platform::crash_handler::format_fault_location(caller_rip, &mut loc_buf);
+    let loc_len = crate::debug::crash::format_fault_location(caller_rip, &mut loc_buf);
     let loc_str = core::str::from_utf8(&loc_buf[..loc_len]).unwrap_or("unknown");
     let mut msg = StackWriter::new();
     let _ = core::fmt::Write::write_fmt(

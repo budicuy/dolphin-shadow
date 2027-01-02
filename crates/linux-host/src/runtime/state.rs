@@ -7,13 +7,10 @@ use alloc::boxed::Box;
 use core::alloc::{GlobalAlloc, Layout};
 use core::num::NonZeroUsize;
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use portable_executable::SymbolLookup;
+use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use smallvec::SmallVec;
-use windows_runtime::core::diagnostics::format_symbol_call;
 use windows_runtime::core::handle_table::{ConsoleStreamKind, HandleEntry, HandleTable};
 use windows_runtime::core::nt_types::{Handle, ModuleHandle};
-use windows_runtime::core::trace_filter::{LoaderTraceMode, TraceFilter};
 use windows_runtime::core::virtual_memory::VirtualMemoryTracker;
 use windows_runtime::sync::ntsync::NtSyncBackend;
 
@@ -22,7 +19,7 @@ use crate::win32::msvcrt::CrtFile;
 use crate::platform::allocator::MmapAllocator;
 use crate::platform::ntsync_device::LinuxNtSyncDevice;
 use crate::platform::seh_host::VectoredHandlerTable;
-use crate::platform::syscall::{FileDescriptor, sys_close, sys_munmap, sys_write};
+use crate::platform::syscall::{FileDescriptor, sys_close, sys_munmap};
 use crate::platform::trap_thunk::TrapTable;
 use crate::runtime::image_loader::SymbolTraceMode;
 use crate::runtime::process_heap::ProcessHeapPool;
@@ -587,7 +584,6 @@ static ACTIVE_PROCESS_HEAP: AtomicPtr<FutexLock<ProcessHeapPool>> =
     AtomicPtr::new(core::ptr::null_mut());
 static ACTIVE_EXEC_HEAP: AtomicPtr<FutexLock<ProcessHeapPool>> =
     AtomicPtr::new(core::ptr::null_mut());
-pub(crate) static TRACE_ENABLED: AtomicBool = AtomicBool::new(false);
 // Indeks TLS (`TlsAlloc`/`TlsFree`) bersifat proses-wide di Windows (64 inline + 1024 ekspansi = 1088).
 pub(crate) const TLS_BITMAP_WORDS: usize = 17;
 pub(crate) const TLS_TOTAL_SLOTS: usize = 1088;
@@ -616,7 +612,7 @@ impl ActiveRuntimeGuard {
     /// Aman digunakan oleh multi-thread karena seluruh akses disinkronkan melalui `FutexLock` terpisah.
     pub fn install(state: &FutexLock<RuntimeState>) -> Self {
         let trace = state.lock().trace_mode == SymbolTraceMode::Enabled;
-        TRACE_ENABLED.store(trace, Ordering::Release);
+        crate::debug::trace::set_trace_enabled(trace);
         for word in &PROCESS_TLS_ALLOCATED_MASK {
             word.store(0, Ordering::Release);
         }
@@ -638,7 +634,7 @@ impl ActiveRuntimeGuard {
 
 impl Drop for ActiveRuntimeGuard {
     fn drop(&mut self) {
-        TRACE_ENABLED.store(false, Ordering::Release);
+        crate::debug::trace::set_trace_enabled(false);
         for word in &PROCESS_TLS_ALLOCATED_MASK {
             word.store(0, Ordering::Release);
         }
@@ -906,181 +902,7 @@ pub(crate) fn get_current_last_nt_status() -> u32 {
     with_current_thread(|ctx| ctx.get_last_nt_status()).unwrap_or(0)
 }
 
-static TRACE_ALL: AtomicBool = AtomicBool::new(false);
-pub(crate) static LOADER_TRACE_ENABLED: AtomicBool = AtomicBool::new(false);
-static TRACE_MODULE_CSV_LEN: AtomicUsize = AtomicUsize::new(0);
-static TRACE_MODULE_CSV: [AtomicU8; 256] = [const { AtomicU8::new(0) }; 256];
-
-/// install_loader_trace_mode - Mengaktifkan atau mematikan log `[LOAD-MISS]`/`[PROC-MISS]`.
-pub(crate) fn install_loader_trace_mode(mode: LoaderTraceMode) {
-    LOADER_TRACE_ENABLED.store(mode.is_enabled(), Ordering::Release);
-}
-
-pub(crate) fn loader_trace_enabled() -> bool {
-    LOADER_TRACE_ENABLED.load(Ordering::Relaxed)
-}
-
-pub(crate) fn format_load_miss(writer: &mut StackWriter, name: &str) -> core::fmt::Result {
-    use core::fmt::Write as _;
-    writeln!(writer, "[LOAD-MISS] LoadLibrary(\"{name}\")")
-}
-
-pub(crate) fn format_proc_miss(
-    writer: &mut StackWriter,
-    module_name: &str,
-    lookup: SymbolLookup<'_>,
-) -> core::fmt::Result {
-    use core::fmt::Write as _;
-    match lookup {
-        SymbolLookup::Name(sym) => {
-            writeln!(writer, "[PROC-MISS] GetProcAddress({module_name}, \"{sym}\")")
-        }
-        SymbolLookup::Ordinal(ord) => {
-            writeln!(writer, "[PROC-MISS] GetProcAddress({module_name}, #{ord})")
-        }
-    }
-}
-
-pub(crate) fn emit_load_miss(name: &str) {
-    if !loader_trace_enabled() {
-        return;
-    }
-    let mut writer = StackWriter::new();
-    if format_load_miss(&mut writer, name).is_ok() {
-        let _ = sys_write(FileDescriptor::STANDARD_ERROR, writer.as_bytes());
-    }
-}
-
-pub(crate) fn emit_proc_miss(module_handle: ModuleHandle, lookup: SymbolLookup<'_>) {
-    if !loader_trace_enabled() {
-        return;
-    }
-    let mut mod_name_buf = SmallVec::<[u8; 64]>::new();
-    let _ = with_runtime(|state| {
-        if let Some(name) = state.module_loader.module_name_for_handle(module_handle) {
-            mod_name_buf.extend_from_slice(name.as_bytes());
-        }
-    });
-    let mod_name = core::str::from_utf8(&mod_name_buf).unwrap_or("unknown");
-    let mut writer = StackWriter::new();
-    if format_proc_miss(&mut writer, mod_name, lookup).is_ok() {
-        let _ = sys_write(FileDescriptor::STANDARD_ERROR, writer.as_bytes());
-    }
-}
-
-/// install_trace_filter - Mengonfigurasi kebijakan filter `[CALL]` lock-free sebelum eksekusi.
-///
-/// # Parameters
-/// - `filter`: Kebijakan `TraceFilter` (`Disabled`, `All`, atau `Modules`).
-///
-/// # Context
-/// Aman dipanggil sebelum thread sekunder aktif; tidak mengambil `FutexLock`.
-pub(crate) fn install_trace_filter(filter: &TraceFilter) {
-    match filter {
-        TraceFilter::Disabled => {
-            TRACE_ALL.store(false, Ordering::Release);
-            TRACE_MODULE_CSV_LEN.store(0, Ordering::Release);
-            TRACE_ENABLED.store(false, Ordering::Release);
-        }
-        TraceFilter::All => {
-            TRACE_ALL.store(true, Ordering::Release);
-            TRACE_MODULE_CSV_LEN.store(0, Ordering::Release);
-            TRACE_ENABLED.store(true, Ordering::Release);
-        }
-        TraceFilter::Modules(list) => {
-            let mut buf = [0u8; 256];
-            let mut pos = 0usize;
-            for (idx, item) in list.iter().enumerate() {
-                if idx > 0 && pos < buf.len() {
-                    buf[pos] = b',';
-                    pos += 1;
-                }
-                let count = buf.len().saturating_sub(pos).min(item.len());
-                buf[pos..pos + count].copy_from_slice(&item[..count]);
-                pos += count;
-            }
-            for (idx, dst) in TRACE_MODULE_CSV.iter().enumerate().take(pos) {
-                dst.store(buf[idx], Ordering::Relaxed);
-            }
-            TRACE_MODULE_CSV_LEN.store(pos, Ordering::Release);
-            TRACE_ALL.store(false, Ordering::Release);
-            TRACE_ENABLED.store(true, Ordering::Release);
-        }
-    }
-}
-
-fn trace_filter_matches_library(library: &str) -> bool {
-    if TRACE_ALL.load(Ordering::Relaxed) {
-        return true;
-    }
-    let csv_len = TRACE_MODULE_CSV_LEN.load(Ordering::Acquire).min(TRACE_MODULE_CSV.len());
-    if csv_len == 0 {
-        return false;
-    }
-    let mut csv_buf = [0u8; 256];
-    for (idx, dst) in csv_buf.iter_mut().enumerate().take(csv_len) {
-        *dst = TRACE_MODULE_CSV[idx].load(Ordering::Relaxed);
-    }
-    let target = windows_runtime::core::module_table::normalize_ascii_lower(library);
-    let stem = target.strip_suffix(b".dll").unwrap_or(&target);
-    csv_buf[..csv_len].split(|&b| b == b',').any(|entry| entry == stem)
-}
-
-/// trace_matches_module - Mengecek apakah filter pelacakan aktif mencakup modul `library`.
-///
-/// # Parameters
-/// - `library`: Nama DLL kanonis (mis. `"wldap32.dll"`).
-///
-/// # Returns
-/// `true` jika pelacakan `[CALL]`/`[STUB]` aktif untuk modul ini.
-pub fn trace_matches_module(library: &str) -> bool {
-    TRACE_ENABLED.load(Ordering::Relaxed) && trace_filter_matches_library(library)
-}
-
-/// trace_named_call - Mencetak baris `[CALL]` ke `stderr` bila `TraceFilter` mengizinkan (lock-free).
-///
-/// # Parameters
-/// - `library`: Nama DLL kanonis.
-/// - `name`: Nama simbol fungsi.
-/// - `result_hex`: Nilai kembalian mentah 64-bit.
-///
-/// # Context
-/// Aman dipanggil dari thread mana pun tanpa memegang `FutexLock<RuntimeState>`.
-/// trace_named_call - Mencetak jejak `[CALL]` sesuai kebijakan `TRACE_FILTER` aktif.
-///
-/// # Parameters
-/// - `library`: Nama DLL kanonis (mis. `"user32.dll"`).
-/// - `name`: Nama fungsi Win64.
-/// - `result_hex`: Nilai kembali 64-bit yang ditampilkan dalam heksadesimal.
-pub fn trace_named_call(library: &str, name: &str, result_hex: u64) {
-    let _ = with_current_thread(|ctx| ctx.record_api_call(library, name, result_hex));
-    if !TRACE_ENABLED.load(Ordering::Relaxed) {
-        return;
-    }
-    if !trace_filter_matches_library(library) {
-        return;
-    }
-    let mut writer = StackWriter::new();
-    if format_symbol_call(&mut writer, library, name, result_hex).is_ok() {
-        let _ = sys_write(FileDescriptor::STANDARD_ERROR, writer.as_bytes());
-    }
-}
-
-/// trace_hot_call - Jalur cepat tracing untuk primitif ultra-panas yang tidak dicatat ke `call_ring`.
-///
-/// Ketika `TRACE_ENABLED` bernilai `false`, fungsi ini langsung kembali lewat satu load atomik `Relaxed`
-/// tanpa membaca `rdgsbase` ataupun menjalankan pencocokan nama string.
-#[inline]
-pub fn trace_hot_call(library: &str, name: &str, result_hex: u64) {
-    if !TRACE_ENABLED.load(Ordering::Relaxed) {
-        return;
-    }
-    trace_named_call(library, name, result_hex);
-}
-
-pub(crate) fn trace_call(_state: &RuntimeState, name: &str, result_hex: u64) {
-    trace_named_call("kernel32.dll", name, result_hex);
-}
+pub use crate::debug::trace::{trace_hot_call, trace_named_call};
 
 pub(crate) fn console_output_fd(handle: Handle) -> Option<FileDescriptor> {
     match HandleTable::is_pseudo_console_handle(handle)? {

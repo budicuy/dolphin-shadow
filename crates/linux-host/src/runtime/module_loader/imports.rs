@@ -271,7 +271,7 @@ impl ModuleLoader {
             rsrc_dir,
             readable_spans,
         });
-        crate::platform::crash_handler::publish_module_snapshot(
+        crate::debug::crash::publish_module_snapshot(
             handle.0,
             u64::from(executable.size_of_image()),
             display_name,

@@ -181,7 +181,7 @@ pub unsafe fn run_child_bootstrap_and_return(
         value
     };
 
-    let alt_stack = crate::platform::crash_handler::install_current_thread_sigaltstack().ok();
+    let alt_stack = crate::debug::crash::install_current_thread_sigaltstack().ok();
     let child_rsp: u64;
     // SAFETY: Membaca register `rsp` aktual milik thread child ini.
     unsafe {
@@ -258,7 +258,7 @@ extern "C" fn child_thread_trampoline(arg: *mut u8) -> ! {
         value
     };
 
-    let alt_stack = crate::platform::crash_handler::install_current_thread_sigaltstack().ok();
+    let alt_stack = crate::debug::crash::install_current_thread_sigaltstack().ok();
     // SAFETY: `thread_context_ptr` dimiliki tunggal oleh thread baru ini hingga `exit_hook` melepasnya.
     unsafe {
         let ctx = bootstrap.thread_context_ptr.as_mut();
