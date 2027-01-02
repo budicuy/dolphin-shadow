@@ -81,21 +81,15 @@ fn align_up_u32(val: u32, align: u32) -> Option<u32> {
 }
 
 fn write_u16(buf: &mut [u8], off: usize, val: u16) {
-    if let Some(dst) = buf.get_mut(off..off + 2) {
-        dst.copy_from_slice(&val.to_le_bytes());
-    }
+    let _ = crate::core::bytes::write_u16_le(buf, off, val);
 }
 
 fn write_u32(buf: &mut [u8], off: usize, val: u32) {
-    if let Some(dst) = buf.get_mut(off..off + 4) {
-        dst.copy_from_slice(&val.to_le_bytes());
-    }
+    let _ = crate::core::bytes::write_u32_le(buf, off, val);
 }
 
 fn write_u64(buf: &mut [u8], off: usize, val: u64) {
-    if let Some(dst) = buf.get_mut(off..off + 8) {
-        dst.copy_from_slice(&val.to_le_bytes());
-    }
+    let _ = crate::core::bytes::write_u64_le(buf, off, val);
 }
 
 fn write_section_header(

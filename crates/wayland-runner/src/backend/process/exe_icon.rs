@@ -218,8 +218,8 @@ mod tests {
     #[test]
     fn exe_icon_derives_app_id_and_decodes_32bpp_dib() {
         assert_eq!(
-            derive_app_id("/mnt/game/StarRail.exe").as_bytes(),
-            b"starrail"
+            derive_app_id("/mnt/game/SampleApp.exe").as_bytes(),
+            b"sampleapp"
         );
         assert_eq!(extract_best_rt_icon(b"not a pe"), None);
 

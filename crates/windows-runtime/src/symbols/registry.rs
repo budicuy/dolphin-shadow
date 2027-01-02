@@ -407,7 +407,7 @@ pub struct SymbolRegistry {
 }
 
 impl SymbolRegistry {
-    /// milestone_zero - Membuat registri berisi 24 simbol Milestone 0.
+    /// minimal - Membuat registri berisi 24 simbol dasar inti.
     ///
     /// # Returns
     /// `SymbolRegistry` yang merujuk pada `MINIMAL_SYMBOLS`.

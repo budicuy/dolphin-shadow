@@ -1,8 +1,6 @@
 // Copyright (c) budicuy by dolphin developer 2026
 //! Wrapper ANSI SCM, `QueryServiceConfigW`, dan Service Control Dispatcher `advapi32.dll`.
 
-use core::fmt::Write as _;
-
 use smallvec::SmallVec;
 use windows_runtime::core::nt_types::Win32Error;
 use windows_runtime::sync::service_table::{
@@ -11,10 +9,10 @@ use windows_runtime::sync::service_table::{
 
 use super::scm::{
     ERROR_INSUFFICIENT_BUFFER, advapi32_change_service_config_w, advapi32_create_service_w,
-    advapi32_open_sc_manager_w, advapi32_open_service_w, advapi32_start_service_w, emit_scm_log,
+    advapi32_open_sc_manager_w, advapi32_open_service_w, advapi32_start_service_w,
     encode_utf16_nul, read_opt_wide, utf8_or_empty,
 };
-use crate::win32::kernel32::{StackWriter, set_last_error_code_inner, trace_named_call, with_runtime};
+use crate::win32::kernel32::{set_last_error_code_inner, trace_named_call, with_runtime};
 
 fn read_opt_ansi_to_wide(ptr: *const u8) -> Option<SmallVec<[u16; 256]>> {
     if ptr.is_null() {
@@ -256,13 +254,10 @@ pub(crate) extern "win64" fn advapi32_start_service_ctrl_dispatcher_w(table: *co
         usize::try_from(entry.service_name).unwrap_or(0),
     ));
     let name = utf8_or_empty(name_bytes.as_ref());
-    let mut msg = StackWriter::new();
-    let _ = writeln!(
-        msg,
-        "[SCM-SVC] StartServiceCtrlDispatcherW(\"{name}\", proc=0x{:X})",
+    crate::debug_emit!(
+        "[SCM-SVC] StartServiceCtrlDispatcherW(\"{name}\", proc=0x{:X})\n",
         entry.service_proc
     );
-    emit_scm_log(&msg);
     SERVICE_DISPATCH_STOPPED.store(0, core::sync::atomic::Ordering::Release);
     let mut argv: [u64; 1] = [entry.service_name];
     // SAFETY: `entry.service_proc` adalah fungsi `LPSERVICE_MAIN_FUNCTIONW` ABI Win64 dari proses service.
@@ -305,9 +300,7 @@ pub(crate) extern "win64" fn advapi32_register_service_ctrl_handler_ex_w(
     let name_bytes = read_opt_wide(service_name);
     let name = utf8_or_empty(name_bytes.as_ref());
     let h = NEXT_SVC_STATUS_HANDLE.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-    let mut msg = StackWriter::new();
-    let _ = writeln!(msg, "[SCM-SVC] RegisterServiceCtrlHandlerExW(\"{name}\") -> 0x{h:X}");
-    emit_scm_log(&msg);
+    crate::debug_emit!("[SCM-SVC] RegisterServiceCtrlHandlerExW(\"{name}\") -> 0x{h:X}\n");
     set_last_error_code_inner(Win32Error::ERROR_SUCCESS.0);
     trace_named_call("advapi32.dll", "RegisterServiceCtrlHandlerExW", h);
     h
@@ -355,13 +348,11 @@ pub(crate) extern "win64" fn advapi32_set_service_status(
     }
     // SAFETY: `status_ptr` non-null dan kontrak `SetServiceStatus` menjamin 28 byte readable.
     let st = unsafe { core::ptr::read_unaligned(status_ptr.cast::<ServiceStatusLayout>()) };
-    let mut msg = StackWriter::new();
-    let _ = writeln!(
-        msg,
-        "[SCM-SVC] SetServiceStatus(0x{status_handle:X}, state={}, exit={})",
-        st.current_state, st.win32_exit_code
+    crate::debug_emit!(
+        "[SCM-SVC] SetServiceStatus(0x{status_handle:X}, state={}, exit={})\n",
+        st.current_state,
+        st.win32_exit_code
     );
-    emit_scm_log(&msg);
     if st.current_state == SERVICE_STOPPED_VALUE {
         SERVICE_DISPATCH_STOPPED.store(1, core::sync::atomic::Ordering::Release);
         let _ = crate::platform::syscall::sys_futex_wake(&SERVICE_DISPATCH_STOPPED, i32::MAX);

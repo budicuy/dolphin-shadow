@@ -1,9 +1,6 @@
 // Copyright (c) budicuy by dolphin developer 2026
 //! Tambahan simbol `kernel32.dll` untuk kompatibilitas CRT Wine 10.0, audio, dan gamepad.
 
-extern crate alloc;
-
-use alloc::vec::Vec;
 use portable_executable::VirtualAddress;
 
 use super::stubs::k32_get_overlapped_result;
@@ -63,23 +60,10 @@ pub const KERNEL32_COMPAT_EXT_EXPORTS: &[&str] = &[
     "WriteFileEx",
 ];
 
-fn ansi_to_wide_nul(ptr: *const u8) -> Vec<u16> {
-    if ptr.is_null() {
-        return alloc::vec![0u16];
-    }
-    let mut out = Vec::new();
-    let mut i = 0usize;
-    while i < 4096 {
-        // SAFETY: Buffer ANSI readable hingga NUL atau batas 4096.
-        let b = unsafe { ptr.add(i).read() };
-        out.push(u16::from(b));
-        if b == 0 {
-            return out;
-        }
-        i += 1;
-    }
-    out.push(0);
-    out
+fn ansi_to_wide_nul(ptr: *const u8) -> smallvec::SmallVec<[u16; 256]> {
+    // SAFETY: Buffer ANSI guest readable hingga NUL sesuai kontrak Win64.
+    unsafe { crate::win32::guest_mem::ansi_to_wide_nul(ptr) }
+        .unwrap_or_else(|| smallvec::smallvec![0u16])
 }
 
 extern "win64" fn k32_copy_file_a(src: *const u8, dst: *const u8, fail_if_exists: i32) -> i32 {

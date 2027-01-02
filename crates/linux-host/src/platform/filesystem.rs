@@ -257,7 +257,7 @@ pub struct HostFilesystem {
 }
 
 impl HostFilesystem {
-    /// new - Membuat `HostFilesystem` mode legacy M1/M2 (`C:\` langsung ke `prefix_root`, nol efek samping).
+    /// new - Membuat `HostFilesystem` mode legacy datar (`C:\` langsung ke `prefix_root`, nol efek samping).
     ///
     /// # Parameters
     /// - `prefix_root`: Byte path direktori prefix Linux.

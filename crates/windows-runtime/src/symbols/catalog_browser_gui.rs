@@ -1,5 +1,5 @@
 // Copyright (c) budicuy by dolphin developer 2026
-//! Katalog simbol tambahan dan ordinal domain browser dan GUI (464 bernama + 20 ordinal).
+//! Katalog simbol tambahan dan ordinal domain browser dan GUI (462 bernama + 20 ordinal).
 
 use super::types::{OrdinalSymbolEntry, SymbolEntry, SymbolId};
 
@@ -9,7 +9,7 @@ pub const BROWSER_GUI_EXTRA_COUNT: usize = 462;
 /// Jumlah entri simbol ordinal tambahan browser_gui di luar `SDK_CRYPTO_ALL_ORDINALS`.
 pub const BROWSER_GUI_ORDINAL_COUNT: usize = 20;
 
-/// BROWSER_GUI_EXTRA_SYMBOLS - 464 simbol bernama browser_gui dari audit seluruh 39 plugin HSR + `StarRail.exe` + `ZFGameBrowser.exe`.
+/// BROWSER_GUI_EXTRA_SYMBOLS - 462 simbol bernama browser_gui dari audit plugin browser/GUI dan modul game.
 pub static BROWSER_GUI_EXTRA_SYMBOLS: [SymbolEntry; BROWSER_GUI_EXTRA_COUNT] = [
     // comdlg32.dll (3)
     SymbolEntry { id: SymbolId::BrowserGui(1), library: "comdlg32.dll", name: "GetOpenFileNameW" },

@@ -3,7 +3,7 @@
 
 use super::types::{SymbolEntry, SymbolId};
 
-/// MINIMAL_SYMBOLS - Daftar statis 24 simbol dasar Milestone 0.
+/// MINIMAL_SYMBOLS - Daftar statis 24 simbol dasar inti.
 pub const MINIMAL_SYMBOLS: [SymbolEntry; 24] = [
     SymbolEntry { id: SymbolId::GetStdHandle, library: "kernel32.dll", name: "GetStdHandle" },
     SymbolEntry { id: SymbolId::WriteFile, library: "kernel32.dll", name: "WriteFile" },

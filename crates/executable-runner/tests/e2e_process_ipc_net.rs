@@ -12,7 +12,7 @@ fn prefix_parent_and_child_process_fixture_passes_e2e() {
     if !wayland_bin.is_file() || !test_exe.is_file() {
         return;
     }
-    let pfx_dir = std::env::temp_dir().join(format!("win64_e2e_w3a_{}", std::process::id()));
+    let pfx_dir = std::env::temp_dir().join(format!("win64_e2e_prefix_proc_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&pfx_dir);
     let _ = std::fs::create_dir_all(&pfx_dir);
 
@@ -160,7 +160,7 @@ fn vulkan_builtin_overrides_local_disk_dll() {
         return;
     }
     let tmp_dir = std::env::temp_dir().join(format!(
-        "win64_w3c_vk_override_{}",
+        "win64_vk_override_{}",
         std::process::id()
     ));
     let _ = std::fs::remove_dir_all(&tmp_dir);
@@ -207,7 +207,11 @@ fn loader_forwarding_and_trace_loader_passes_e2e() {
         return;
     }
 
-    let quiet = match Command::new(&wayland_bin).arg("run").arg(&test_exe).output() {
+    let quiet = match Command::new(&wayland_bin)
+        .env_remove("DEBUG_INFO")
+        .arg("run")
+        .arg(&test_exe)
+        .output() {
         Ok(o) => o,
         Err(err) => panic!("failed to run loader_ext fixture without --trace-loader: {err}"),
     };

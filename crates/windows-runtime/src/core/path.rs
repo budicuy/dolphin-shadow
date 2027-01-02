@@ -118,13 +118,13 @@ pub struct DriveMap {
 }
 
 impl DriveMap {
-    /// flat_legacy - Membuat peta drive mode legacy M1/M2 (`C:\` langsung ke `root`).
+    /// flat_legacy - Membuat peta drive mode legacy datar (`C:\` langsung ke `root`).
     ///
     /// # Parameters
     /// - `root`: Direktori Linux executable tanpa subfolder `drive_c/`.
     ///
     /// # Returns
-    /// `DriveMap` berisi satu drive `C:` agar fixture M1/M2 tidak berubah.
+    /// `DriveMap` berisi satu drive `C:` untuk mode direktori datar.
     ///
     /// # Context
     /// Fungsi `no_std` inline-first.
@@ -345,7 +345,7 @@ pub fn resolve_windows_path_with_drives(
 /// - `drive_map`: Peta drive aktif proses.
 ///
 /// # Returns
-/// `Some(SmallVec<[u8; 256]>)` berupa path Windows UTF-8 (`D:\HSR\StarRail.exe`), atau `None` jika tidak berada di drive mana pun.
+/// `Some(SmallVec<[u8; 256]>)` berupa path Windows UTF-8 (`D:\App\SampleApp.exe`), atau `None` jika tidak berada di drive mana pun.
 ///
 /// # Context
 /// Fungsi `no_std` murni tanpa alokasi heap untuk path hingga 256 byte.

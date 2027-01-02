@@ -32,6 +32,25 @@ fn os_ext_a_execution_state_strcmp_w_and_all_79_os_symbols_resolve() {
     let pat: [u16; 6] = [b'*'.into(), b'.'.into(), b'd'.into(), b'l'.into(), b'l'.into(), 0];
     assert_eq!(shlwapi_path_match_spec_w(file.as_ptr(), pat.as_ptr()), 1);
 
+    // Uji pointer UTF-16LE ber-offset ganjil (unaligned) agar bebas UB pada `PathMatchSpecW`.
+    let mut unaligned_file = [0u8; 32];
+    for (idx, unit) in file.iter().enumerate() {
+        let b = unit.to_le_bytes();
+        unaligned_file[1 + idx * 2] = b[0];
+        unaligned_file[1 + idx * 2 + 1] = b[1];
+    }
+    let mut unaligned_pat = [0u8; 32];
+    for (idx, unit) in pat.iter().enumerate() {
+        let b = unit.to_le_bytes();
+        unaligned_pat[1 + idx * 2] = b[0];
+        unaligned_pat[1 + idx * 2 + 1] = b[1];
+    }
+    // SAFETY: Buffer `[u8; 32]` valid di stack; offset ganjil 1 sengaja menguji jalur unaligned.
+    let file_odd = unsafe { unaligned_file.as_ptr().add(1).cast::<u16>() };
+    // SAFETY: Buffer `[u8; 32]` valid di stack; offset ganjil 1 sengaja menguji jalur unaligned.
+    let pat_odd = unsafe { unaligned_pat.as_ptr().add(1).cast::<u16>() };
+    assert_eq!(shlwapi_path_match_spec_w(file_odd, pat_odd), 1);
+
     assert_eq!(k32_lstrlen_a(c"hello".as_ptr().cast::<u8>()), 5);
     let mut prod = 0u32;
     assert_eq!(k32_get_product_info(10, 0, 0, 0, &mut prod), 1);

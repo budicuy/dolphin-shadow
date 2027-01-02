@@ -73,7 +73,7 @@ fn builtin_module_registry_resolves_registered_virtual_module_and_symbol() {
 #[test]
 fn builtin_module_registry_extracts_basename_from_full_windows_and_unix_paths() {
     assert_eq!(
-        extract_module_basename(r"D:\HSR\StarRail_Data\Plugins\x86_64\vulkan-1.dll"),
+        extract_module_basename(r"D:\App\SampleApp_Data\Plugins\x86_64\vulkan-1.dll"),
         "vulkan-1.dll"
     );
     assert_eq!(
@@ -87,7 +87,7 @@ fn builtin_module_registry_extracts_basename_from_full_windows_and_unix_paths() 
     registry.register("vulkan-1.dll", handle, sample_resolver);
     assert_eq!(
         registry
-            .find_by_path_or_name(r"D:\HSR\StarRail_Data\Plugins\x86_64\VULKAN-1.DLL")
+            .find_by_path_or_name(r"D:\App\SampleApp_Data\Plugins\x86_64\VULKAN-1.DLL")
             .map(|entry| (entry.handle, entry.priority)),
         Some((handle, BuiltinPriority::OverrideDisk))
     );

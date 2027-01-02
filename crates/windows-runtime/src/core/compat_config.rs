@@ -8,7 +8,7 @@ use crate::core::path::DriveLetter;
 /// PrefixMode - Mode tata letak prefix filesystem Windows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PrefixMode {
-    /// Mode legacy M1/M2: `C:\` langsung menunjuk direktori executable tanpa efek samping disk.
+    /// Mode legacy datar: `C:\` langsung menunjuk direktori executable tanpa efek samping disk.
     #[default]
     FlatLegacy,
     /// Mode prefix tipis: `C:\` menunjuk `<prefix>/drive_c/` dengan `Fonts/`, `AppData/`, dan `dxvk_cache/`.

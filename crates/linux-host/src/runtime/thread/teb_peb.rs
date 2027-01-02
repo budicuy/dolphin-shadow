@@ -354,7 +354,7 @@ pub struct ProcessEnvironmentBlock {
     pub bit_field: u8,
     /// Padding penyelarasan 4-byte.
     pub padding0: u32,
-    /// Handle mutant proses (tidak dipakai di M0).
+    /// Handle mutant proses (tidak dipakai di bootstrap dasar).
     pub mutant: u64,
     /// Alamat basis image executable utama yang dipetakan (`+0x10`).
     pub image_base_address: u64,

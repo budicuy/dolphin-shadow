@@ -296,7 +296,7 @@ pub fn common_trap_stub_address() -> VirtualAddress {
     VirtualAddress::new(u64::try_from(addr).unwrap_or(0))
 }
 
-// --- Milestone 0 Handlers ---
+// --- Core Kernel32 Handlers ---
 
 pub(super) extern "win64" fn win64_get_std_handle(std_handle: u32) -> u64 {
     let result = match std_handle {

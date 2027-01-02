@@ -207,14 +207,14 @@ fn steam_shim_plan_forwards_block_first_net_one_hop_and_strips_emulate_parent() 
 #[test]
 fn resolve_auto_drive_d_forwards_flag_for_external_exe_and_skips_explicit_or_drive_c() {
     assert_eq!(
-        super::resolve_auto_drive_d_flag(false, "/mnt/SSD_Data/GAME/HSR", "/tmp/pfx"),
+        super::resolve_auto_drive_d_flag(false, "/mnt/games/sample_app", "/tmp/pfx"),
         Some((
-            "/mnt/SSD_Data/GAME/HSR".to_string(),
-            "--drive=D=/mnt/SSD_Data/GAME/HSR".to_string(),
+            "/mnt/games/sample_app".to_string(),
+            "--drive=D=/mnt/games/sample_app".to_string(),
         ))
     );
     assert_eq!(
-        super::resolve_auto_drive_d_flag(true, "/mnt/SSD_Data/GAME/HSR", "/tmp/pfx"),
+        super::resolve_auto_drive_d_flag(true, "/mnt/games/sample_app", "/tmp/pfx"),
         None
     );
     assert_eq!(

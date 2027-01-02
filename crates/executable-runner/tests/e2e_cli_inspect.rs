@@ -386,3 +386,47 @@ fn executable_runner_respects_debug_info_env_without_breaking_quiet_default() {
         "expected DEBUG_INFO=1 to emit [EXIT] diagnostic in stderr, got: {dbg_stderr}"
     );
 }
+
+#[test]
+fn cli_trace_symbols_does_not_enable_loader_trace() {
+    let args_sym: [&[u8]; 3] = [b"run\0", b"--trace-symbols\0", b"app.exe\0"];
+    let parsed_sym = match cli::parse_args(&args_sym) {
+        Ok(cmd) => cmd,
+        Err(msg) => panic!("expected parse_args to succeed, got: {msg}"),
+    };
+    let cli::Command::Run {
+        trace_filter,
+        loader_trace,
+        ..
+    } = parsed_sym
+    else {
+        panic!("expected Command::Run");
+    };
+    assert_eq!(trace_filter, linux_host::TraceFilter::All);
+    assert_eq!(
+        loader_trace,
+        linux_host::LoaderTraceMode::Disabled,
+        "--trace-symbols must not implicitly enable loader trace"
+    );
+
+    let args_both: [&[u8]; 4] = [
+        b"run\0",
+        b"--trace-symbols\0",
+        b"--trace-loader\0",
+        b"app.exe\0",
+    ];
+    let parsed_both = match cli::parse_args(&args_both) {
+        Ok(cmd) => cmd,
+        Err(msg) => panic!("expected parse_args to succeed, got: {msg}"),
+    };
+    let cli::Command::Run {
+        trace_filter: tf2,
+        loader_trace: lt2,
+        ..
+    } = parsed_both
+    else {
+        panic!("expected Command::Run");
+    };
+    assert_eq!(tf2, linux_host::TraceFilter::All);
+    assert_eq!(lt2, linux_host::LoaderTraceMode::MissesOnly);
+}

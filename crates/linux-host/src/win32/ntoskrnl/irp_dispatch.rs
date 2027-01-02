@@ -222,10 +222,10 @@ pub fn dispatch_driver_irp_for_device(
                 *slot = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
             }
         }
-        log_drv(format_args!(
+        crate::debug_emit!(
             "[DRV-IRP] mj={major_fn} ioctl=0x{ioctl_code:08X} fk=0x{file_key:x} pid={req_pid} in={in_len} out={out_len} w0..3=[0x{:x},0x{:x},0x{:x},0x{:x}] -> ret=0x{ret_status:08X} iosb=0x{iosb_status:08X} info={info}\n",
             w[0], w[1], w[2], w[3]
-        ));
+        );
     }
     free_mem(irp_raw);
 

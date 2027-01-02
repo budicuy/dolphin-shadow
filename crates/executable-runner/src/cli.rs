@@ -105,7 +105,6 @@ pub fn parse_args<'a>(args: &[&'a [u8]]) -> Result<Command<'a>, &'static str> {
                     }
                     saw_trace = true;
                     trace_filter = TraceFilter::All;
-                    loader_trace = LoaderTraceMode::MissesOnly;
                     index += 1;
                 } else if let Some(csv_bytes) = token.strip_prefix(b"--trace-module=") {
                     if saw_trace {

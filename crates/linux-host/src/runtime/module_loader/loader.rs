@@ -104,7 +104,7 @@ impl ModuleLoader {
     /// Referensi mutable ke `BuiltinModuleRegistry`.
     ///
     /// # Context
-    /// Jalur resmi yang dipakai `kernel32.dll`, `msvcrt.dll`, dan nantinya `vulkan-1.dll` (M2).
+    /// Jalur resmi yang dipakai `kernel32.dll`, `msvcrt.dll`, dan `vulkan-1.dll`.
     pub fn builtins_mut(&mut self) -> &mut BuiltinModuleRegistry {
         &mut self.builtins
     }

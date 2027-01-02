@@ -17,7 +17,7 @@ pub(super) extern "win64" fn ntos_ps_get_current_process_id() -> u64 {
         u64::from(sys_getpid())
     };
     if TRACE_PS_COUNT.fetch_add(1, Ordering::Relaxed) < 12 {
-        log_drv(format_args!("[DRV-PS] PsGetCurrentProcessId() -> {pid}\n"));
+        crate::debug_emit!("[DRV-PS] PsGetCurrentProcessId() -> {pid}\n");
     }
     pid
 }
@@ -41,7 +41,7 @@ pub(super) extern "win64" fn ntos_ps_get_process_id(proc_obj: *const u8) -> u64 
         ntos_ps_get_current_process_id()
     };
     if TRACE_PS_COUNT.fetch_add(1, Ordering::Relaxed) < 12 {
-        log_drv(format_args!("[DRV-PS] PsGetProcessId(0x{:x}) -> {res}\n", proc_obj.addr()));
+        crate::debug_emit!("[DRV-PS] PsGetProcessId(0x{:x}) -> {res}\n", proc_obj.addr());
     }
     res
 }
@@ -74,10 +74,10 @@ pub(super) extern "win64" fn ntos_ps_get_process_image_file_name(proc_obj: *cons
     if TRACE_PS_COUNT.fetch_add(1, Ordering::Relaxed) < 12 {
         // SAFETY: `ptr` menunjuk C-string NUL-terminated.
         let s = unsafe { guest_mem::read_ansi_str(ptr, 15) }.unwrap_or("?");
-        log_drv(format_args!(
+        crate::debug_emit!(
             "[DRV-PS] PsGetProcessImageFileName(0x{:x}) -> \"{s}\"\n",
             proc_obj.addr()
-        ));
+        );
     }
     ptr
 }
@@ -568,7 +568,7 @@ pub(super) extern "win64" fn hal_ke_stall_execution_processor(microseconds: u32)
 }
 
 pub(super) extern "win64" fn ntos_fallback_stub() -> u32 {
-    log_drv(format_args!("[DRV-STUB] unhandled kernel import called!\n"));
+    crate::debug_emit!("[DRV-STUB] unhandled kernel import called!\n");
     STATUS_SUCCESS
 }
 

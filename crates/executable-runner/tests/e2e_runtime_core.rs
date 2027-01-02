@@ -51,7 +51,7 @@ fn win64_runner_run_module_loader_test_exercises_dlls_forwarders_and_dllmain() {
 #[test]
 fn win64_runner_run_crt_fs_tls_test_exercises_tls_fls_fs_time_and_msvcrt() {
     let exe = runtime_fixture_path("crt_fs_tls_test.exe");
-    let prefix = std::env::temp_dir().join(format!("win64_m1_prefix_{}", std::process::id()));
+    let prefix = std::env::temp_dir().join(format!("win64_dxvk_prefix_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&prefix);
     assert!(std::fs::create_dir_all(&prefix).is_ok());
     let output = match Command::new(runner_binary())
@@ -226,7 +226,7 @@ fn external_windows_pe_smoke_check() {
 #[test]
 fn dxvk_prep_fixture_and_trace_module_filter_succeed() {
     let exe = runtime_fixture_path("wave2a_dxvk_prep_test.exe");
-    let prefix = std::env::temp_dir().join(format!("win64_w2a_prefix_{}", std::process::id()));
+    let prefix = std::env::temp_dir().join(format!("win64_dxvk_prep_prefix_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&prefix);
     assert!(std::fs::create_dir_all(&prefix).is_ok());
 

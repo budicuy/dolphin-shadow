@@ -206,13 +206,13 @@ pub(super) extern "win64" fn ntos_mm_get_system_routine_address(name: *const Uni
         sym.as_str(),
         "MmMapIoSpaceEx" | "KeRemoveQueueApc" | "IoQueryFullDriverPath"
     ) {
-        log_drv(format_args!("[DRV] MmGetSystemRoutineAddress(\"{sym}\") -> 0x0 (not found)\n"));
+        crate::debug_emit!("[DRV] MmGetSystemRoutineAddress(\"{sym}\") -> 0x0 (not found)\n");
         return 0;
     }
     let addr = resolve_ntoskrnl_symbol(SymbolLookup::Name(sym.as_str()))
         .or_else(|| resolve_hal_symbol(SymbolLookup::Name(sym.as_str())))
         .map_or(0, VirtualAddress::as_u64);
-    log_drv(format_args!("[DRV] MmGetSystemRoutineAddress(\"{sym}\") -> 0x{addr:x}\n"));
+    crate::debug_emit!("[DRV] MmGetSystemRoutineAddress(\"{sym}\") -> 0x{addr:x}\n");
     addr
 }
 
@@ -264,10 +264,10 @@ pub(super) extern "win64" fn ntos_io_create_device(
         name_lower: norm.clone(),
         dev_ptr: dev.addr(),
     });
-    log_drv(format_args!(
+    crate::debug_emit!(
         "[DRV] IoCreateDevice(\"{name_str}\", ext={device_ext_size}, type=0x{device_type:x}) -> 0x{:x}\n",
         dev.addr()
-    ));
+    );
     STATUS_SUCCESS
 }
 
@@ -324,9 +324,9 @@ pub(super) extern "win64" fn ntos_io_create_symbolic_link(
             .map_or(0, |d| d.dev_ptr)
     };
     if dev_ptr == 0 {
-        log_drv(format_args!(
+        crate::debug_emit!(
             "[DRV] IoCreateSymbolicLink(\"{link_str}\" -> \"{target_str}\") -> NO DEVICE\n"
-        ));
+        );
         return STATUS_UNSUCCESSFUL;
     }
     match bind_driver_socket(&link_norm) {
@@ -337,15 +337,15 @@ pub(super) extern "win64" fn ntos_io_create_symbolic_link(
                 dev_ptr,
                 listener_fd,
             });
-            log_drv(format_args!(
+            crate::debug_emit!(
                 "[DRV] IoCreateSymbolicLink(\"{link_str}\" -> \"{target_str}\") bound sock for \"{link_norm}\" dev=0x{dev_ptr:x}\n"
-            ));
+            );
             STATUS_SUCCESS
         }
         Err(err) => {
-            log_drv(format_args!(
+            crate::debug_emit!(
                 "[DRV] IoCreateSymbolicLink(\"{link_str}\") bind failed: {err:?}\n"
-            ));
+            );
             STATUS_UNSUCCESSFUL
         }
     }
@@ -370,7 +370,7 @@ pub(super) extern "win64" fn ntos_io_delete_symbolic_link(symlink_name: *const U
 
 pub(super) extern "win64" fn ntos_io_validate_device_io_control_access(_irp: *mut Irp, _access: u32) -> u32 {
     if TRACE_PS_COUNT.load(Ordering::Relaxed) < 16 {
-        log_drv(format_args!("[DRV-TRACE] IoValidateDeviceIoControlAccess(access=0x{_access:x}) -> 0\n"));
+        crate::debug_emit!("[DRV-TRACE] IoValidateDeviceIoControlAccess(access=0x{_access:x}) -> 0\n");
     }
     STATUS_SUCCESS
 }
@@ -415,10 +415,10 @@ pub(super) extern "win64" fn ntos_ke_initialize_event(event: *mut KEvent, ev_typ
     if event.is_null() {
         return;
     }
-    log_drv(format_args!(
+    crate::debug_emit!(
         "[DRV-TRACE] KeInitializeEvent(ev=0x{:x}, type={ev_type}, state={state})\n",
         event.addr()
-    ));
+    );
     // SAFETY: `event` non-null writable `KEvent`.
     unsafe {
         guest_mem::write_opt(
@@ -482,10 +482,10 @@ pub(super) extern "win64" fn ntos_io_create_notification_event(
             },
         );
     }
-    log_drv(format_args!(
+    crate::debug_emit!(
         "[DRV] IoCreateNotificationEvent(\"{name_str}\") -> kev=0x{:x} h=0x{handle:x}\n",
         kev.addr()
-    ));
+    );
     kev
 }
 
@@ -494,7 +494,7 @@ pub(super) extern "win64" fn ntos_ke_set_event(event: *mut KEvent, _increment: i
         return 0;
     }
     if TRACE_IRP_COUNT.load(Ordering::Relaxed) < 8 {
-        log_drv(format_args!("[DRV-TRACE] KeSetEvent(ev=0x{:x})\n", event.addr()));
+        crate::debug_emit!("[DRV-TRACE] KeSetEvent(ev=0x{:x})\n", event.addr());
     }
     // SAFETY: `event` non-null valid `KEvent`.
     unsafe {
@@ -553,7 +553,7 @@ pub(super) extern "win64" fn ntos_ke_acquire_guarded_mutex(mutex: *mut KGuardedM
         return;
     }
     if TRACE_MUTEX_COUNT.fetch_add(1, Ordering::Relaxed) < 6 {
-        log_drv(format_args!("[DRV-TRACE] KeAcquireGuardedMutex(0x{:x})\n", mutex.addr()));
+        crate::debug_emit!("[DRV-TRACE] KeAcquireGuardedMutex(0x{:x})\n", mutex.addr());
     }
     // SAFETY: `mutex.count` adalah field `i32` 4-byte pada offset 0.
     let atom = unsafe { &*core::ptr::addr_of!((*mutex).count).cast::<AtomicU32>() };
@@ -611,10 +611,10 @@ pub(super) extern "win64" fn ntos_ke_delay_execution_thread(
     if TRACE_DELAY_COUNT.fetch_add(1, Ordering::Relaxed) < 3 {
         // SAFETY: `interval` dicek null oleh `guest_mem::read_opt`.
         let iv = unsafe { guest_mem::read_opt(interval) }.unwrap_or(0);
-        log_drv(format_args!(
+        crate::debug_emit!(
             "[DRV-TRACE] KeDelayExecutionThread(tid={}, iv={iv})\n",
             sys_gettid()
-        ));
+        );
     }
     crate::win32::ntdll::ntdll_nt_delay_execution(alertable, interval)
 }
@@ -641,7 +641,7 @@ pub(super) extern "win64" fn ntos_ps_create_system_thread(
     }
     // SAFETY: `thread_handle_out` dicek null oleh `guest_mem::write_out_u64`.
     unsafe { guest_mem::write_out_u64(thread_handle_out, h) };
-    log_drv(format_args!("[DRV] PsCreateSystemThread() -> h=0x{h:x}\n"));
+    crate::debug_emit!("[DRV] PsCreateSystemThread() -> h=0x{h:x}\n");
     STATUS_SUCCESS
 }
 
@@ -815,9 +815,9 @@ pub(super) extern "win64" fn ntos_ke_wait_for_multiple_objects(
     _wait_blocks: *mut u8,
 ) -> u32 {
     if TRACE_IRP_COUNT.load(Ordering::Relaxed) < 8 {
-        log_drv(format_args!(
+        crate::debug_emit!(
             "[DRV-TRACE] KeWaitForMultipleObjects(count={count}, wait_type={wait_type})\n"
-        ));
+        );
     }
     if count == 0 || objects.is_null() {
         return STATUS_INVALID_PARAMETER;
@@ -861,7 +861,7 @@ pub(super) static IN_FIRST_IOCTL: core::sync::atomic::AtomicBool = core::sync::a
 
 pub(super) fn trace_ioctl_call(name: &str, ret: u64) {
     if IN_FIRST_IOCTL.load(Ordering::Acquire) {
-        log_drv(format_args!("[DRV-IOCTL-CALL] {name} -> 0x{ret:x}\n"));
+        crate::debug_emit!("[DRV-IOCTL-CALL] {name} -> 0x{ret:x}\n");
     }
 }
 

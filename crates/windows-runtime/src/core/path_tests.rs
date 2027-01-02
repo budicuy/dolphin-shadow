@@ -97,12 +97,12 @@ fn drive_map_thin_prefix_resolves_c_d_and_rejects_z_and_traversal() {
         Some(b"/tmp/pfx/drive_c".as_slice())
     );
 
-    let resolved_d = match resolve_windows_path_with_drives(r"D:\HSR\StarRail.exe", &map) {
+    let resolved_d = match resolve_windows_path_with_drives(r"D:\App\SampleApp.exe", &map) {
         Ok(path) => path,
         Err(err) => panic!("expected D: resolution: {err:?}"),
     };
     assert_eq!(resolved_d.drive, drive_d);
-    assert_eq!(seg_strs(&resolved_d.segments), ["HSR", "StarRail.exe"]);
+    assert_eq!(seg_strs(&resolved_d.segments), ["App", "SampleApp.exe"]);
 
     assert_eq!(
         resolve_windows_path_with_drives(r"D:\a\..\..\etc\passwd", &map),
@@ -118,10 +118,10 @@ fn drive_map_thin_prefix_resolves_c_d_and_rejects_z_and_traversal() {
     assert_ne!(mask & (1u32 << 3), 0);
     assert_eq!(mask & (1u32 << 25), 0);
 
-    let win_path = host_path_to_windows_path(b"/mnt/game/StarRail.exe", &map);
+    let win_path = host_path_to_windows_path(b"/mnt/game/SampleApp.exe", &map);
     assert_eq!(
         win_path.as_ref().and_then(|s| core::str::from_utf8(s).ok()),
-        Some(r"D:\StarRail.exe")
+        Some(r"D:\SampleApp.exe")
     );
     assert_eq!(
         host_path_to_windows_path(b"/mnt/game2/other.exe", &map),

@@ -1,8 +1,6 @@
 // Copyright (c) budicuy by dolphin developer 2026
 //! Handler Virtual SCM `advapi32.dll` (11 fungsi) dan routing perangkat virtual `DeviceNamespace`.
 
-use core::fmt::Write as _;
-
 use smallvec::SmallVec;
 use windows_runtime::sync::device_namespace::DeviceId;
 use windows_runtime::core::nt_types::Win32Error;
@@ -13,7 +11,7 @@ use windows_runtime::sync::service_table::{
 
 use crate::platform::syscall::sys_getpid;
 use crate::win32::kernel32::{
-    StackWriter, read_wide_c_str, set_last_error_code_inner, trace_named_call, with_runtime,
+    read_wide_c_str, set_last_error_code_inner, trace_named_call, with_runtime,
 };
 
 pub(super) const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
@@ -35,10 +33,6 @@ const _: () = assert!(
     core::mem::offset_of!(EnumServiceStatusProcessWLayout, service_status_process) == 0x10
 );
 
-pub(super) fn emit_scm_log(line: &StackWriter) {
-    crate::debug::emit_bytes(line.as_bytes());
-}
-
 pub(super) fn read_opt_wide(ptr: *const u16) -> Option<SmallVec<[u8; 256]>> {
     if ptr.is_null() {
         return None;
@@ -59,12 +53,9 @@ pub(super) fn encode_utf16_nul(text: &str) -> SmallVec<[u16; 128]> {
 
 /// emit_devio_log - Mencatat panggilan `DeviceIoControl` pada perangkat virtual ke `stderr`.
 pub(crate) fn emit_devio_log(dev_name: &str, ioctl_code: u32, in_size: u32, out_size: u32) {
-    let mut msg = StackWriter::new();
-    let _ = writeln!(
-        msg,
-        "[DEVIO] dev=\"{dev_name}\" ioctl=0x{ioctl_code:08X} in={in_size} out={out_size}"
+    crate::debug_emit!(
+        "[DEVIO] dev=\"{dev_name}\" ioctl=0x{ioctl_code:08X} in={in_size} out={out_size}\n"
     );
-    emit_scm_log(&msg);
 }
 
 /// handle_virtual_device_ioctl - Menangani `DeviceIoControl` pada `HandleEntry::VirtualDevice`.
@@ -159,12 +150,9 @@ pub(crate) fn handle_virtual_device_ioctl(
             set_last_error_code_inner(dos_err);
             0
         };
-        let mut msg = StackWriter::new();
-        let _ = writeln!(
-            msg,
-            "[DEVIO-DRV] dev=\"{name_str}\" ioctl=0x{ioctl_code:08X} in={in_size} out={out_size} -> st=0x{ntstatus:08X} info={info} ok={ok}"
+        crate::debug_emit!(
+            "[DEVIO-DRV] dev=\"{name_str}\" ioctl=0x{ioctl_code:08X} in={in_size} out={out_size} -> st=0x{ntstatus:08X} info={info} ok={ok}\n"
         );
-        emit_scm_log(&msg);
         trace_named_call("kernel32.dll", "DeviceIoControl", u64::try_from(ok).unwrap_or(0));
         return ok;
     }
@@ -185,9 +173,7 @@ pub(crate) extern "win64" fn advapi32_open_sc_manager_w(
     let raw = match result {
         Some(Ok(h)) => {
             set_last_error_code_inner(Win32Error::ERROR_SUCCESS.0);
-            let mut msg = StackWriter::new();
-            let _ = writeln!(msg, "[SCM] OpenSCManagerW() -> 0x{:X}", h.0);
-            emit_scm_log(&msg);
+            crate::debug_emit!("[SCM] OpenSCManagerW() -> 0x{:X}\n", h.0);
             h.0
         }
         Some(Err(err)) => {
@@ -236,13 +222,10 @@ pub(crate) extern "win64" fn advapi32_create_service_w(
     let raw = match result {
         Some(Ok(h)) => {
             set_last_error_code_inner(Win32Error::ERROR_SUCCESS.0);
-            let mut msg = StackWriter::new();
-            let _ = writeln!(
-                msg,
-                "[SCM] CreateServiceW(\"{name}\", type=0x{service_type:X}, bin=\"{bin_path}\") -> 0x{:X}",
+            crate::debug_emit!(
+                "[SCM] CreateServiceW(\"{name}\", type=0x{service_type:X}, bin=\"{bin_path}\") -> 0x{:X}\n",
                 h.0
             );
-            emit_scm_log(&msg);
             h.0
         }
         Some(Err(err)) => {
@@ -271,9 +254,7 @@ pub(crate) extern "win64" fn advapi32_open_service_w(
     let raw = match result {
         Some(Ok(h)) => {
             set_last_error_code_inner(Win32Error::ERROR_SUCCESS.0);
-            let mut msg = StackWriter::new();
-            let _ = writeln!(msg, "[SCM] OpenServiceW(\"{name}\") -> 0x{:X}", h.0);
-            emit_scm_log(&msg);
+            crate::debug_emit!("[SCM] OpenServiceW(\"{name}\") -> 0x{:X}\n", h.0);
             h.0
         }
         Some(Err(err)) => {
@@ -392,12 +373,9 @@ pub(crate) extern "win64" fn advapi32_start_service_w(
             };
             set_last_error_code_inner(Win32Error::ERROR_SUCCESS.0);
             let bin_str = core::str::from_utf8(&bin_buf).unwrap_or("");
-            let mut msg = StackWriter::new();
-            let _ = writeln!(
-                msg,
-                "[SCM] StartServiceW(\"{name_str}\", driver={is_driver}, mode={mode:?}, bin=\"{bin_str}\", pid={spawned_pid:?}, ready={drv_ready:?}, err={spawn_err:?}) -> RUNNING"
+            crate::debug_emit!(
+                "[SCM] StartServiceW(\"{name_str}\", driver={is_driver}, mode={mode:?}, bin=\"{bin_str}\", pid={spawned_pid:?}, ready={drv_ready:?}, err={spawn_err:?}) -> RUNNING\n"
             );
-            emit_scm_log(&msg);
             1
         }
         Some(Err(err)) => {
@@ -470,9 +448,7 @@ pub(crate) extern "win64" fn advapi32_delete_service(service: u64) -> i32 {
         Some(Ok(svc_name)) => {
             set_last_error_code_inner(Win32Error::ERROR_SUCCESS.0);
             let name_str = core::str::from_utf8(&svc_name).unwrap_or("");
-            let mut msg = StackWriter::new();
-            let _ = writeln!(msg, "[SCM] DeleteService(\"{name_str}\") -> OK");
-            emit_scm_log(&msg);
+            crate::debug_emit!("[SCM] DeleteService(\"{name_str}\") -> OK\n");
             1
         }
         Some(Err(err)) => {

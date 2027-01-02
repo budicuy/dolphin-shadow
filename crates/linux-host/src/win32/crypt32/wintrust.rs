@@ -203,23 +203,14 @@ fn read_all_bytes_from_wide_path(path_ptr: u64) -> Option<Vec<u8>> {
 }
 
 fn read_wide_is_sha256(alg_ptr: u64) -> bool {
-    if alg_ptr == 0 {
-        return false;
-    }
     let Ok(addr) = usize::try_from(alg_ptr) else {
         return false;
     };
     let ptr = core::ptr::with_exposed_provenance::<u16>(addr);
-    let mut units = SmallVec::<[u16; 16]>::new();
-    for idx in 0..16usize {
-        // SAFETY: `pwszHashAlgorithm` adalah string UTF-16LE null-terminated opsional.
-        let ch = unsafe { ptr.add(idx).read_unaligned() };
-        if ch == 0 {
-            break;
-        }
-        units.push(ch);
-    }
-    let bytes = utf16le_to_utf8(&units);
+    // SAFETY: `pwszHashAlgorithm` adalah string UTF-16LE null-terminated opsional.
+    let Some(bytes) = (unsafe { crate::win32::guest_mem::read_wide_utf8(ptr, 16) }) else {
+        return false;
+    };
     core::str::from_utf8(&bytes).is_ok_and(|s| s.eq_ignore_ascii_case("SHA256"))
 }
 

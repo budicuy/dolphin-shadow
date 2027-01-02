@@ -152,7 +152,7 @@ use super::*;
 
         let _serial = super::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
         let mut state = super::tests::make_test_state_for_sibling();
-        let path_nul = b"/tmp/win64_w4b_file_info_ex_test.bin\0";
+        let path_nul = b"/tmp/win64_file_info_ex_test.bin\0";
         let _ = crate::platform::syscall::sys_unlinkat(FileDescriptor::AT_FDCWD, path_nul, 0);
         let Ok(fd) = crate::platform::syscall::sys_openat(
             FileDescriptor::AT_FDCWD,

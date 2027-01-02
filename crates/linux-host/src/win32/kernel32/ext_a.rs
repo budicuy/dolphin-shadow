@@ -393,19 +393,6 @@ pub fn resolve_dbghelp_compat_symbol(name: &str) -> Option<VirtualAddress> {
     Some(VirtualAddress::new(u64::try_from(addr).ok()?))
 }
 
-pub(super) fn read_wide_slice(ptr: *const u16) -> &'static [u16] {
-    if ptr.is_null() {
-        return &[];
-    }
-    let mut len = 0usize;
-    // SAFETY: Kontrak string UTF-16LE berakhir dengan `0u16`.
-    while unsafe { ptr.add(len).read() } != 0 {
-        len = len.saturating_add(1);
-    }
-    // SAFETY: Rentang valid dan immutable selama pemanggilan fungsi ini.
-    unsafe { core::slice::from_raw_parts(ptr, len) }
-}
-
 pub(super) fn wildcard_match_ci_u16(text: &[u16], pattern: &[u16]) -> bool {
     let (mut ti, mut pi) = (0usize, 0usize);
     let mut star_pi: Option<usize> = None;
@@ -509,13 +496,25 @@ pub(crate) extern "win64" fn shlwapi_str_cmp_niw(
 }
 
 pub(super) extern "win64" fn shlwapi_path_match_spec_w(file: *const u16, spec: *const u16) -> i32 {
-    if file.is_null() || spec.is_null() {
+    // SAFETY: Pemanggil Win64 menjamin `file` dan `spec` (bila non-null) readable hingga NUL.
+    let (Some(text), Some(specs)) = (
+        unsafe {
+            crate::win32::guest_mem::read_wide_units(
+                file,
+                crate::win32::guest_mem::MAX_GUEST_CSTR_LEN,
+            )
+        },
+        unsafe {
+            crate::win32::guest_mem::read_wide_units(
+                spec,
+                crate::win32::guest_mem::MAX_GUEST_CSTR_LEN,
+            )
+        },
+    ) else {
         return 0;
-    }
-    let text = read_wide_slice(file);
-    let specs = read_wide_slice(spec);
+    };
     for pat in specs.split(|&ch| ch == u16::from(b';')) {
-        if wildcard_match_ci_u16(text, pat) {
+        if wildcard_match_ci_u16(&text, pat) {
             return 1;
         }
     }

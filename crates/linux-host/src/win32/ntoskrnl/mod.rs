@@ -155,9 +155,9 @@ fn get_or_create_eprocess(pid: u32) -> *mut EProcessObject {
         &image_name[..image_name.iter().position(|&b| b == 0).unwrap_or(15)],
     )
     .unwrap_or("?");
-    log_drv(format_args!(
+    crate::debug_emit!(
         "[DRV] EPROCESS created pid={eff_pid} ppid={ppid} image=\"{name_log}\"\n"
-    ));
+    );
     raw
 }
 
@@ -203,9 +203,9 @@ extern "win64" fn ntos_trace_log_and_get_target(
     };
     if let Some(name) = name_opt {
         let tid = sys_gettid();
-        log_drv(format_args!(
+        crate::debug_emit!(
             "[DRV-CALL] t={tid} {name}(0x{a1:x}, 0x{a2:x}, 0x{a3:x}, 0x{a4:x})\n"
-        ));
+        );
     }
     target
 }
@@ -311,7 +311,7 @@ extern "win64" fn ntos_named_stub_trampoline_target(slot_idx: u32) -> u32 {
         }
     };
     if let Some(label) = label_opt {
-        log_drv(format_args!("[DIAG-STUB] {label}\n"));
+        crate::debug_emit!("[DIAG-STUB] {label}\n");
     }
     STATUS_SUCCESS
 }
@@ -426,10 +426,6 @@ static SE_EXPORTS_PTR: SyncPtr = SyncPtr(DUMMY_SE_EXPORTS.as_ptr());
 static MM_USER_PROBE_ADDRESS: u64 = 0x0000_7FFF_FFFF_0000;
 static KE_NUMBER_PROCESSORS: i8 = 8;
 static HAL_DISPATCH_TABLE: [u64; 32] = [4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-
-fn log_drv(args: core::fmt::Arguments<'_>) {
-    crate::debug::emit_fmt(args);
-}
 
 fn alloc_zeroed(size: usize) -> *mut u8 {
     let sz = u64::try_from(size.max(1)).unwrap_or(1);

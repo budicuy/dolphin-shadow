@@ -38,7 +38,7 @@ use portable_executable::SymbolLookup;
         }
 
         // BSTR round-trip
-        let src: Vec<u16> = "HSR".encode_utf16().chain(core::iter::once(0)).collect();
+        let src: Vec<u16> = "APP".encode_utf16().chain(core::iter::once(0)).collect();
         let bstr = oa_sys_alloc_string(src.as_ptr());
         assert!(!bstr.is_null());
         assert_eq!(oa_sys_string_len(bstr), 3);

@@ -1,5 +1,5 @@
 // Copyright (c) budicuy by dolphin developer 2026
-//! Tabel modul termuat dan registri modul builtin/virtual milik host (siap untuk `vulkan-1.dll` M2).
+//! Tabel modul termuat dan registri modul builtin/virtual milik host (termasuk `vulkan-1.dll`).
 
 use portable_executable::{SymbolLookup, VirtualAddress};
 use smallvec::SmallVec;
@@ -345,7 +345,7 @@ impl BuiltinModuleRegistry {
     /// - `resolver`: Fungsi resolusi simbol untuk modul tersebut.
     ///
     /// # Context
-    /// Memungkinkan M2 mendaftarkan `vulkan-1.dll` tanpa mengubah logika inti `ModuleLoader`.
+    /// Memungkinkan host mendaftarkan `vulkan-1.dll` tanpa mengubah logika inti `ModuleLoader`.
     pub fn register(&mut self, name: &str, handle: ModuleHandle, resolver: BuiltinSymbolResolver) {
         self.register_with_priority(name, handle, resolver, BuiltinPriority::OverrideDisk);
     }

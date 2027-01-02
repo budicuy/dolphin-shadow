@@ -203,7 +203,7 @@ mod thin_core_tests {
     }
 
     #[test]
-    fn core_builtins_omit_pruned_sidecar_and_shadow_dinput8_registrations() {
+    fn core_builtins_omit_pruned_sidecar_and_duplicate_dinput8_registrations() {
         let mut builtins = windows_runtime::core::module_table::BuiltinModuleRegistry::new();
         crate::win32::register_core_builtins(&mut builtins);
         for pruned in [
