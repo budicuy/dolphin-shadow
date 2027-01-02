@@ -39,6 +39,37 @@ pub unsafe fn read_ansi_bytes<'a>(ptr: *const u8, max_len: usize) -> Option<&'a 
     Some(unsafe { core::slice::from_raw_parts(ptr, len) })
 }
 
+/// read_ansi_bytes_nul - Membaca C-string ANSI guest dan menolak buffer tanpa terminator `\0` dalam batas `max_len`.
+///
+/// # Parameters
+/// - `ptr`: Pointer C-string guest (boleh null).
+/// - `max_len`: Batas maksimum byte yang dipindai termasuk terminator `\0` (dibatasi `MAX_GUEST_CSTR_LEN`).
+///
+/// # Returns
+/// `Some(&[u8])` tanpa terminator `\0`, atau `None` bila `ptr` null atau tidak ada `\0` sebelum `limit`.
+///
+/// # Safety
+/// Sama seperti [`read_ansi_bytes`].
+///
+/// # Context
+/// Dipakai pada API path/nama pipe yang wajib menolak string terlalu panjang atau tak terterminasi.
+pub unsafe fn read_ansi_bytes_nul<'a>(ptr: *const u8, max_len: usize) -> Option<&'a [u8]> {
+    if ptr.is_null() {
+        return None;
+    }
+    let limit = max_len.min(MAX_GUEST_CSTR_LEN);
+    let mut len = 0usize;
+    while len < limit {
+        // SAFETY: Kontrak caller menjamin byte `ptr.add(len)` readable sebelum terminator atau `limit`.
+        if unsafe { ptr.add(len).read() } == 0 {
+            // SAFETY: Seluruh rentang `[ptr, ptr + len)` telah dibaca dan valid selama lifetime `'a`.
+            return Some(unsafe { core::slice::from_raw_parts(ptr, len) });
+        }
+        len = len.saturating_add(1);
+    }
+    None
+}
+
 /// read_ansi_str - Membaca C-string ANSI guest dan memvalidasinya sebagai UTF-8 `&str`.
 ///
 /// # Parameters
@@ -90,6 +121,59 @@ pub unsafe fn read_wide_units(ptr: *const u16, max_units: usize) -> Option<Small
         idx = idx.saturating_add(1);
     }
     Some(units)
+}
+
+/// read_wide_units_nul - Membaca UTF-16LE guest dan menolak buffer tanpa terminator `0u16` dalam batas `max_units`.
+///
+/// # Parameters
+/// - `ptr`: Pointer UTF-16LE guest (boleh null dan boleh tidak selaras 2 byte).
+/// - `max_units`: Batas maksimum code unit `u16` termasuk terminator `0u16` (dibatasi `MAX_GUEST_CSTR_LEN`).
+///
+/// # Returns
+/// `Some(SmallVec<[u16; 256]>)` tanpa terminator nol, atau `None` bila `ptr` null atau tidak ada `0u16` sebelum `limit`.
+///
+/// # Safety
+/// Sama seperti [`read_wide_units`].
+///
+/// # Context
+/// Memakai `read_unaligned` per unit sehingga aman pada pointer guest ber-offset ganjil.
+pub unsafe fn read_wide_units_nul(ptr: *const u16, max_units: usize) -> Option<SmallVec<[u16; 256]>> {
+    if ptr.is_null() {
+        return None;
+    }
+    let limit = max_units.min(MAX_GUEST_CSTR_LEN);
+    let mut units = SmallVec::<[u16; 256]>::new();
+    let mut idx = 0usize;
+    while idx < limit {
+        // SAFETY: Kontrak caller menjamin unit `ptr.add(idx)` readable (bisa unaligned).
+        let unit = unsafe { ptr.add(idx).read_unaligned() };
+        if unit == 0 {
+            return Some(units);
+        }
+        units.push(unit);
+        idx = idx.saturating_add(1);
+    }
+    None
+}
+
+/// read_wide_utf8_nul - Membaca string UTF-16LE null-terminated ketat lalu mengonversinya ke UTF-8.
+///
+/// # Parameters
+/// - `ptr`: Pointer UTF-16LE guest (boleh null).
+/// - `max_units`: Batas maksimum code unit `u16` termasuk terminator `0u16`.
+///
+/// # Returns
+/// `Some(SmallVec<[u8; 256]>)` UTF-8, atau `None` bila `ptr` null atau tidak menemukan `0u16` dalam batas.
+///
+/// # Safety
+/// Sama seperti [`read_wide_units_nul`].
+///
+/// # Context
+/// Mencegah pemotongan diam-diam pada nama pipe, path, maupun nama algoritma kripto.
+pub unsafe fn read_wide_utf8_nul(ptr: *const u16, max_units: usize) -> Option<SmallVec<[u8; 256]>> {
+    // SAFETY: Meneruskan kontrak keselamatan dari pemanggil ke `read_wide_units_nul`.
+    let units = unsafe { read_wide_units_nul(ptr, max_units) }?;
+    Some(utf16le_to_utf8(&units))
 }
 
 /// read_wide_utf8 - Membaca string UTF-16LE null-terminated guest lalu mengonversinya ke UTF-8.
@@ -391,5 +475,30 @@ mod tests {
             fn_addr_to_va(0x1000).map(VirtualAddress::as_u64),
             Some(0x1000)
         );
+    }
+
+    #[test]
+    fn guest_mem_nul_helpers_reject_unterminated_buffers_at_limit() {
+        let ansi_unterm = [b'a'; 8];
+        let ansi_ok = b"abc\0def";
+        let wide_unterm = [b'Z' as u16; 6];
+        let wide_ok = [b'O' as u16, b'K' as u16, 0u16];
+        // SAFETY: Seluruh array lokal valid dan readable sepanjang batas uji.
+        unsafe {
+            assert!(read_ansi_bytes_nul(core::ptr::null(), 8).is_none());
+            assert_eq!(read_ansi_bytes_nul(ansi_unterm.as_ptr(), 4), None);
+            assert_eq!(read_ansi_bytes_nul(ansi_ok.as_ptr(), 3), None);
+            assert_eq!(read_ansi_bytes_nul(ansi_ok.as_ptr(), 4), Some(&b"abc"[..]));
+
+            assert!(read_wide_units_nul(core::ptr::null(), 6).is_none());
+            assert_eq!(read_wide_units_nul(wide_unterm.as_ptr(), 4), None);
+            assert_eq!(read_wide_units_nul(wide_ok.as_ptr(), 2), None);
+            assert_eq!(
+                read_wide_units_nul(wide_ok.as_ptr(), 3).as_deref(),
+                Some(&[b'O' as u16, b'K' as u16][..])
+            );
+            assert_eq!(read_wide_utf8_nul(wide_unterm.as_ptr(), 4), None);
+            assert_eq!(read_wide_utf8_nul(wide_ok.as_ptr(), 3).as_deref(), Some(&b"OK"[..]));
+        }
     }
 }

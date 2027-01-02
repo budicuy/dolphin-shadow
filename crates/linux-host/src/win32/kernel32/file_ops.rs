@@ -12,7 +12,7 @@ use crate::platform::syscall::{
 
 pub(super) fn read_ansi_bytes(ptr: *const u8) -> Option<SmallVec<[u8; 256]>> {
     // SAFETY: Pemanggil Win32 menjamin string ANSI berakhir `\0` dalam batas `MAX_ANSI_PATH_BYTES`.
-    let slice = unsafe { crate::win32::guest_mem::read_ansi_bytes(ptr, MAX_ANSI_PATH_BYTES) }?;
+    let slice = unsafe { crate::win32::guest_mem::read_ansi_bytes_nul(ptr, MAX_ANSI_PATH_BYTES) }?;
     Some(SmallVec::from_slice(slice))
 }
 
@@ -361,7 +361,7 @@ pub(crate) extern "win64" fn k32_replace_file_a(
 
 fn read_wide_slice(ptr: *const u16) -> Option<SmallVec<[u16; 256]>> {
     // SAFETY: Pemanggil Win32 menjamin `ptr` null-terminated UTF-16LE hingga 32.767 unit.
-    let wide = unsafe { crate::win32::guest_mem::read_wide_units(ptr, 32_767) }?;
+    let wide = unsafe { crate::win32::guest_mem::read_wide_units_nul(ptr, 32_767) }?;
     Some(SmallVec::from_slice(&wide))
 }
 

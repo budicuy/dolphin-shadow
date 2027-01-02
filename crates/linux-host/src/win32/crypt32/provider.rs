@@ -145,7 +145,7 @@ pub(crate) fn compute_hash_oneshot(alg: CryptoAlgorithm, data: &[u8], out: &mut 
 
 fn read_wide_c_str_utf8(ptr: *const u16) -> Option<SmallVec<[u8; 256]>> {
     // SAFETY: Membaca string UTF-16LE null-terminated hingga batas 256 code unit.
-    unsafe { crate::win32::guest_mem::read_wide_utf8(ptr, 256) }
+    unsafe { crate::win32::guest_mem::read_wide_utf8_nul(ptr, 256) }
 }
 
 fn read_wide_bytes_utf8(ptr: *const u8, byte_len: u32) -> Option<SmallVec<[u8; 256]>> {

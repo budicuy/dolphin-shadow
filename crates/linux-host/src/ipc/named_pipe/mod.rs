@@ -175,13 +175,13 @@ pub(super) fn is_pipe_path(path: &str) -> bool {
 
 fn read_ansi_pipe_name(ptr: *const u8) -> Option<SmallVec<[u8; 256]>> {
     // SAFETY: `ptr` menunjuk string ANSI berakhiran NUL sesuai kontrak Win64 (batas 4096).
-    let bytes = unsafe { crate::win32::guest_mem::read_ansi_bytes(ptr, 4096) }?;
+    let bytes = unsafe { crate::win32::guest_mem::read_ansi_bytes_nul(ptr, 4096) }?;
     Some(SmallVec::from_slice(bytes))
 }
 
 pub(super) fn read_wide_pipe_name(ptr: *const u16) -> Option<SmallVec<[u8; 256]>> {
     // SAFETY: `ptr` menunjuk string UTF-16LE berakhiran NUL sesuai kontrak Win64 (batas 4096).
-    unsafe { crate::win32::guest_mem::read_wide_utf8(ptr, 4096) }
+    unsafe { crate::win32::guest_mem::read_wide_utf8_nul(ptr, 4096) }
 }
 
 pub(super) fn signal_cancel_eventfd(fd: FileDescriptor) {
