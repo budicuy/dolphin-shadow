@@ -424,17 +424,29 @@ pub(super) fn ft_state() -> &'static Mutex<Option<FtRuntime>> {
                     "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
                     "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
                     "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+                    "/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf",
+                    "/usr/share/fonts/truetype/liberation2/LiberationSans-Bold.ttf",
                     "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
                     "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
-                    // Fedora / openSUSE / RHEL
+                    // Fedora / Bazzite / Nobara / openSUSE / RHEL
                     "/usr/share/fonts/google-noto/NotoSans-Regular.ttf",
                     "/usr/share/fonts/google-noto/NotoSans-Bold.ttf",
+                    "/usr/share/fonts/google-noto-vf/NotoSans[wght].ttf",
                     "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf",
                     "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans-Bold.ttf",
                     "/usr/share/fonts/liberation-sans/LiberationSans-Regular.ttf",
                     "/usr/share/fonts/liberation-sans/LiberationSans-Bold.ttf",
+                    "/usr/share/fonts/liberation-sans-fonts/LiberationSans-Regular.ttf",
+                    "/usr/share/fonts/liberation-sans-fonts/LiberationSans-Bold.ttf",
                     "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc",
                     "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Bold.ttc",
+                    // openSUSE Tumbleweed (layout datar di `/usr/share/fonts/truetype/`)
+                    "/usr/share/fonts/truetype/LiberationSans-Regular.ttf",
+                    "/usr/share/fonts/truetype/LiberationSans-Bold.ttf",
+                    "/usr/share/fonts/truetype/DejaVuSans.ttf",
+                    "/usr/share/fonts/truetype/DejaVuSans-Bold.ttf",
+                    "/usr/share/fonts/truetype/NotoSans-Regular.ttf",
+                    "/usr/share/fonts/truetype/NotoSans-Bold.ttf",
                     // NixOS
                     "/run/current-system/sw/share/X11/fonts/NotoSans-Regular.ttf",
                     "/run/current-system/sw/share/X11/fonts/NotoSans-Bold.ttf",
@@ -444,6 +456,20 @@ pub(super) fn ft_state() -> &'static Mutex<Option<FtRuntime>> {
                     "/run/current-system/sw/share/X11/fonts/LiberationSans-Bold.ttf",
                 ] {
                     rt.try_load_font_path(fallback, false);
+                }
+                if rt.faces.is_empty()
+                    && let Ok(home) = std::env::var("HOME")
+                    && let Ok(entries) = std::fs::read_dir(std::path::Path::new(&home).join(".local/share/fonts"))
+                {
+                    for entry in entries.flatten().take(32) {
+                        let p = entry.path();
+                        if let Some(ext) = p.extension().and_then(|e| e.to_str())
+                            && matches!(ext.to_ascii_lowercase().as_str(), "ttf" | "otf" | "ttc")
+                            && let Some(s) = p.to_str()
+                        {
+                            rt.try_load_font_path(s, false);
+                        }
+                    }
                 }
                 Some(rt)
             }

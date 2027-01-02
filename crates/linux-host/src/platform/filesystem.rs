@@ -358,15 +358,25 @@ impl HostFilesystem {
         crate::platform::prefix_materializer::materialize_thin_prefix_layout(self)
     }
 
-    /// sync_system_fonts - Menyinkronkan symlink font `.ttf`/`.otf`/`.ttc` dari folder font sistem Linux.
+    /// sync_system_fonts - Menyinkronkan symlink font `.ttf`/`.otf`/`.ttc` dari folder font sistem Linux modern.
     pub fn sync_system_fonts(&self) -> usize {
         if self.prefix_mode != PrefixMode::ThinPrefix {
             return 0;
         }
-        let sources = [
-            b"/usr/share/fonts".as_slice(),
-            b"/usr/local/share/fonts".as_slice(),
-        ];
+        let mut user_fonts = SmallVec::<[u8; 256]>::new();
+        if let Some(home) = crate::win32::kernel32::lookup_env_value(b"HOME")
+            && !home.is_empty()
+        {
+            user_fonts.extend_from_slice(&home);
+            user_fonts.extend_from_slice(b"/.local/share/fonts");
+        }
+        let mut sources = SmallVec::<[&[u8]; 4]>::new();
+        sources.push(b"/usr/share/fonts");
+        sources.push(b"/usr/local/share/fonts");
+        sources.push(b"/run/current-system/sw/share/X11/fonts");
+        if !user_fonts.is_empty() {
+            sources.push(user_fonts.as_slice());
+        }
         self.sync_system_fonts_from_sources(&sources)
     }
 

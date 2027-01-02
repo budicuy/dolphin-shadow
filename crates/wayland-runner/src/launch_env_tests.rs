@@ -78,3 +78,31 @@ fn launch_env_respects_shell_debug_profile_and_hardware_precedence() {
     );
     assert!(!flat.iter().any(|e| e.key == "DXVK_STATE_CACHE_PATH"));
 }
+
+#[test]
+fn launch_env_deduplicates_and_respects_shell_case_insensitively() {
+    let profile_env = vec![
+        ("dxvk_config".to_string(), "d3d11.maxFrameLatency=1".to_string()),
+        ("dxvk_state_cache_path".to_string(), "C:\\custom".to_string()),
+        ("DXVK_CONFIG".to_string(), "d3d11.maxFrameLatency=3".to_string()),
+    ];
+    let planned = plan_launch_env(
+        &profile_env,
+        Some("C:\\default_cache"),
+        |k| k.eq_ignore_ascii_case("DXVK_CONFIG"),
+    );
+    assert!(
+        !planned.iter().any(|e| e.key.eq_ignore_ascii_case("DXVK_CONFIG")),
+        "lowercase profile key must not bypass uppercase shell override"
+    );
+    let cache_entries: Vec<_> = planned
+        .iter()
+        .filter(|e| e.key.eq_ignore_ascii_case("DXVK_STATE_CACHE_PATH"))
+        .collect();
+    assert_eq!(
+        cache_entries.len(),
+        1,
+        "case-variant profile key must deduplicate against default cache path"
+    );
+    assert_eq!(cache_entries[0].value, "C:\\custom");
+}

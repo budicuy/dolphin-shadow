@@ -275,7 +275,7 @@ pub(crate) fn plan_launch_env(
         if has_shell_var(k) || is_forbidden_profile_env_key(k) {
             continue;
         }
-        if let Some(existing) = planned.iter_mut().find(|e| e.key == *k) {
+        if let Some(existing) = planned.iter_mut().find(|e| e.key.eq_ignore_ascii_case(k)) {
             existing.value.clone_from(v);
         } else {
             planned.push(EnvAssignment {
@@ -295,7 +295,7 @@ pub(crate) fn plan_launch_env(
         ("MESA_SHADER_CACHE_MAX_SIZE", "10G", false),
         ("MESA_SHADER_CACHE_DISABLE", "false", false),
     ] {
-        if !has_shell_var(k) && !planned.iter().any(|e| e.key == k) {
+        if !has_shell_var(k) && !planned.iter().any(|e| e.key.eq_ignore_ascii_case(k)) {
             planned.push(EnvAssignment {
                 key: k.to_string(),
                 value: v.to_string(),
@@ -306,7 +306,7 @@ pub(crate) fn plan_launch_env(
 
     if let Some(cache_dir) = thin_prefix_cache_dir {
         for k in ["DXVK_STATE_CACHE_PATH", "DXVK_SHADER_CACHE_PATH"] {
-            if !has_shell_var(k) && !planned.iter().any(|e| e.key == k) {
+            if !has_shell_var(k) && !planned.iter().any(|e| e.key.eq_ignore_ascii_case(k)) {
                 planned.push(EnvAssignment {
                     key: k.to_string(),
                     value: cache_dir.to_string(),
@@ -326,8 +326,14 @@ pub(crate) fn apply_launch_env(
     profile_env: &[(String, String)],
     thin_prefix_cache_dir: Option<&str>,
 ) {
+    // Kumpulkan seluruh key env shell secara case-insensitive agar key huruf kecil di profil
+    // tidak dapat menimpa variabel shell huruf besar di `ENV_STORE` Windows.
+    let shell_keys: Vec<String> = std::env::vars_os()
+        .filter_map(|(k, _)| k.into_string().ok().map(|s| s.to_ascii_uppercase()))
+        .collect();
     let assignments = plan_launch_env(profile_env, thin_prefix_cache_dir, |k| {
-        std::env::var_os(k).is_some()
+        let up = k.to_ascii_uppercase();
+        shell_keys.iter().any(|sk| sk == &up)
     });
     for a in assignments {
         if a.set_guest_env {

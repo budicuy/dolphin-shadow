@@ -95,18 +95,44 @@ const MAX_FONT_BYTES: u64 = 16 * 1024 * 1024;
 pub(super) const MAX_CUSTOM_COLLECTION_FILES: usize = 64;
 
 const FONT_CANDIDATES: &[(&[u8], &str)] = &[
+    // Arch / CachyOS / SteamOS
     (b"/usr/share/fonts/TTF/DejaVuSans.ttf\0", "DejaVuSans.ttf"),
-    (b"/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf\0", "DejaVuSans.ttf"),
     (b"/usr/share/fonts/liberation/LiberationSans-Regular.ttf\0", "LiberationSans-Regular.ttf"),
+    (b"/usr/share/fonts/noto/NotoSans-Regular.ttf\0", "NotoSans-Regular.ttf"),
+    (b"/usr/share/fonts/Adwaita/AdwaitaSans-Regular.ttf\0", "AdwaitaSans-Regular.ttf"),
+    (b"/usr/share/fonts/gnu-free/FreeSans.ttf\0", "FreeSans.ttf"),
+    // Ubuntu / Debian / Mint / Pop!_OS
+    (b"/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf\0", "DejaVuSans.ttf"),
     (
         b"/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf\0",
         "LiberationSans-Regular.ttf",
     ),
-    (b"/usr/share/fonts/Adwaita/AdwaitaSans-Regular.ttf\0", "AdwaitaSans-Regular.ttf"),
-    (b"/usr/share/fonts/noto/NotoSans-Regular.ttf\0", "NotoSans-Regular.ttf"),
+    (
+        b"/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf\0",
+        "LiberationSans-Regular.ttf",
+    ),
     (b"/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf\0", "NotoSans-Regular.ttf"),
-    (b"/usr/share/fonts/gnu-free/FreeSans.ttf\0", "FreeSans.ttf"),
     (b"/usr/share/fonts/truetype/freefont/FreeSans.ttf\0", "FreeSans.ttf"),
+    // Fedora / Bazzite / Nobara / RHEL
+    (b"/usr/share/fonts/google-noto/NotoSans-Regular.ttf\0", "NotoSans-Regular.ttf"),
+    (b"/usr/share/fonts/google-noto-vf/NotoSans[wght].ttf\0", "NotoSans-Regular.ttf"),
+    (b"/usr/share/fonts/liberation-sans/LiberationSans-Regular.ttf\0", "LiberationSans-Regular.ttf"),
+    (
+        b"/usr/share/fonts/liberation-sans-fonts/LiberationSans-Regular.ttf\0",
+        "LiberationSans-Regular.ttf",
+    ),
+    (b"/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf\0", "DejaVuSans.ttf"),
+    // openSUSE Tumbleweed (layout datar di `/usr/share/fonts/truetype/`)
+    (b"/usr/share/fonts/truetype/LiberationSans-Regular.ttf\0", "LiberationSans-Regular.ttf"),
+    (b"/usr/share/fonts/truetype/DejaVuSans.ttf\0", "DejaVuSans.ttf"),
+    (b"/usr/share/fonts/truetype/NotoSans-Regular.ttf\0", "NotoSans-Regular.ttf"),
+    // NixOS
+    (
+        b"/run/current-system/sw/share/X11/fonts/LiberationSans-Regular.ttf\0",
+        "LiberationSans-Regular.ttf",
+    ),
+    (b"/run/current-system/sw/share/X11/fonts/DejaVuSans.ttf\0", "DejaVuSans.ttf"),
+    (b"/run/current-system/sw/share/X11/fonts/NotoSans-Regular.ttf\0", "NotoSans-Regular.ttf"),
 ];
 
 pub(super) const IID_IUNKNOWN: [u8; 16] = windows_runtime::core::com_types::IID_IUNKNOWN.to_bytes();
@@ -445,6 +471,20 @@ fn load_system_ttf() -> (Vec<u8>, &'static str) {
     for &(path, basename) in FONT_CANDIDATES {
         if let Some(bytes) = read_host_file(path) {
             return (bytes, basename);
+        }
+    }
+    if let Some(home) = crate::win32::kernel32::lookup_env_value(b"HOME") {
+        for &(rel, basename) in &[
+            (b"/.local/share/fonts/LiberationSans-Regular.ttf\0".as_slice(), "LiberationSans-Regular.ttf"),
+            (b"/.local/share/fonts/DejaVuSans.ttf\0".as_slice(), "DejaVuSans.ttf"),
+            (b"/.local/share/fonts/NotoSans-Regular.ttf\0".as_slice(), "NotoSans-Regular.ttf"),
+        ] {
+            let mut full = Vec::with_capacity(home.len().saturating_add(rel.len()));
+            full.extend_from_slice(&home);
+            full.extend_from_slice(rel);
+            if let Some(bytes) = read_host_file(&full) {
+                return (bytes, basename);
+            }
         }
     }
     (Vec::new(), "DejaVuSans.ttf")

@@ -560,9 +560,10 @@ fn check_gamepad(family: DistroFamily) -> DoctorCheck {
 pub(crate) fn run_doctor() -> i32 {
     let distro = detect_distro();
     let kernel = detect_kernel_release();
+    let cpu_isa_check = check_cpu_isa(distro.family);
     let (vulkan_check, gpu_lines) = check_vulkan(distro.family);
     let checks = vec![
-        check_cpu_isa(distro.family),
+        cpu_isa_check,
         check_ntsync(distro.family),
         check_syscall_ud(distro.family),
         check_wayland(distro.family),

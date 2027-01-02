@@ -786,6 +786,80 @@ extern "win64" fn vk_enumerate_physical_devices(
     }
 }
 
+const VK_MAX_DEVICE_GROUP_SIZE: usize = 32;
+
+/// VkPhysicalDeviceGroupProperties - Layout ABI Vulkan 1.1+ `VkPhysicalDeviceGroupProperties` (`288` byte).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct VkPhysicalDeviceGroupProperties {
+    s_type: u32,
+    p_next: *mut c_void,
+    physical_device_count: u32,
+    physical_devices: [u64; VK_MAX_DEVICE_GROUP_SIZE],
+    subset_allocation: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<VkPhysicalDeviceGroupProperties>() == 288);
+const _: () = assert!(
+    core::mem::offset_of!(VkPhysicalDeviceGroupProperties, physical_device_count) == 16
+);
+const _: () = assert!(
+    core::mem::offset_of!(VkPhysicalDeviceGroupProperties, physical_devices) == 24
+);
+const _: () = assert!(
+    core::mem::offset_of!(VkPhysicalDeviceGroupProperties, subset_allocation) == 280
+);
+
+extern "win64" fn vk_enumerate_physical_device_groups(
+    instance: u64,
+    group_count_out: *mut u32,
+    groups_out: *mut VkPhysicalDeviceGroupProperties,
+) -> i32 {
+    if instance == 0 || group_count_out.is_null() {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    let Ok(vk) = VulkanLibrary::get() else {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    };
+    type EnumGroupsFn = unsafe extern "C" fn(
+        u64,
+        *mut u32,
+        *mut VkPhysicalDeviceGroupProperties,
+    ) -> i32;
+    // SAFETY: `vkEnumeratePhysicalDeviceGroups{,KHR}` memiliki ABI SysV C persis seperti `EnumGroupsFn`.
+    let func_opt = unsafe {
+        vk_instance_proc::<EnumGroupsFn>(vk, instance, c"vkEnumeratePhysicalDeviceGroups")
+            .or_else(|| {
+                vk_instance_proc::<EnumGroupsFn>(vk, instance, c"vkEnumeratePhysicalDeviceGroupsKHR")
+            })
+    };
+    let Some(func) = func_opt else {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    };
+    // SAFETY: Pointer output divalidasi oleh kontrak pemanggil Vulkan.
+    let rc = unsafe { func(instance, group_count_out, groups_out) };
+    if (rc == VK_SUCCESS || rc == VK_INCOMPLETE) && !groups_out.is_null() {
+        // SAFETY: `group_count_out` non-null dan baru diisi oleh host Vulkan.
+        let group_count = usize::try_from(unsafe { group_count_out.read_unaligned() }).unwrap_or(0);
+        let mut discovered = Vec::new();
+        for idx in 0..group_count {
+            // SAFETY: `idx < group_count` berada dalam array `groups_out` yang diisi host.
+            let grp = unsafe { groups_out.add(idx).read_unaligned() };
+            let dev_n = usize::try_from(grp.physical_device_count)
+                .unwrap_or(0)
+                .min(VK_MAX_DEVICE_GROUP_SIZE);
+            discovered.extend_from_slice(&grp.physical_devices[..dev_n]);
+        }
+        if !discovered.is_empty() {
+            instance_dispatch()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .record_physical_devices(instance, &discovered);
+        }
+    }
+    rc
+}
+
 fn override_proc_addr(name: &str) -> Option<usize> {
     let addr = match name {
         "vkGetInstanceProcAddr" => (vk_get_instance_proc_addr as *const ()).addr(),
@@ -798,6 +872,9 @@ fn override_proc_addr(name: &str) -> Option<usize> {
         }
         "vkEnumerateInstanceVersion" => (vk_enumerate_instance_version as *const ()).addr(),
         "vkEnumeratePhysicalDevices" => (vk_enumerate_physical_devices as *const ()).addr(),
+        "vkEnumeratePhysicalDeviceGroups" | "vkEnumeratePhysicalDeviceGroupsKHR" => {
+            (vk_enumerate_physical_device_groups as *const ()).addr()
+        }
         "vkCreateInstance" => (vk_create_instance as *const ()).addr(),
         "vkDestroyInstance" => (vk_destroy_instance as *const ()).addr(),
         "vkCreateWin32SurfaceKHR" => (vk_create_win32_surface_khr as *const ()).addr(),

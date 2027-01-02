@@ -344,6 +344,74 @@ extern "C" fn runner_main(argc: usize, argv: *const *const u8, envp: *const *con
     }
 }
 
+// Emit ELF `GNU_PROPERTY_X86_ISA_1_NEEDED` (`x86-64-v3`) dan rutin pre-check baseline x86-64
+// murni yang dipanggil di awal `_start` sebelum instruksi AVX2/BMI2 mana pun dieksekusi.
+#[cfg(all(target_arch = "x86_64", target_os = "linux", not(test)))]
+core::arch::global_asm!(
+    ".pushsection .note.gnu.property, \"a\", @note",
+    ".p2align 3",
+    ".long 4",
+    ".long 16",
+    ".long 5",
+    ".asciz \"GNU\"",
+    ".p2align 3",
+    ".long 0xc0008002",
+    ".long 4",
+    ".long 7",
+    ".long 0",
+    ".popsection",
+    ".pushsection .rodata.isa_guard, \"a\", @progbits",
+    ".L_erunner_isa_msg:",
+    ".ascii \"error: CPU does not support required x86-64-v3 ISA (AVX2/BMI2/FMA)\\n\"",
+    ".popsection",
+    ".pushsection .text.startup.isa_guard, \"ax\", @progbits",
+    ".p2align 4",
+    "win64_runner_verify_x86_64_v3_isa:",
+    "push rbx",
+    "xor eax, eax",
+    "cpuid",
+    "cmp eax, 7",
+    "jb 9f",
+    "mov eax, 1",
+    "cpuid",
+    "and ecx, 0x38D83201",
+    "cmp ecx, 0x38D83201",
+    "jne 9f",
+    "xor ecx, ecx",
+    "xgetbv",
+    "and al, 6",
+    "cmp al, 6",
+    "jne 9f",
+    "mov eax, 7",
+    "xor ecx, ecx",
+    "cpuid",
+    "and ebx, 0x128",
+    "cmp ebx, 0x128",
+    "jne 9f",
+    "mov eax, 0x80000000",
+    "cpuid",
+    "cmp eax, 0x80000001",
+    "jb 9f",
+    "mov eax, 0x80000001",
+    "cpuid",
+    "and ecx, 0x21",
+    "cmp ecx, 0x21",
+    "jne 9f",
+    "pop rbx",
+    "ret",
+    "9:",
+    "mov eax, 1",
+    "mov edi, 2",
+    "lea rsi, [rip + .L_erunner_isa_msg]",
+    "mov edx, 67",
+    "syscall",
+    "mov eax, 231",
+    "mov edi, 1",
+    "syscall",
+    "ud2",
+    ".popsection",
+);
+
 /// _start - Entry point ELF x86-64 langsung dari kernel Linux tanpa `crt1.o`.
 ///
 /// # Safety
@@ -352,6 +420,7 @@ extern "C" fn runner_main(argc: usize, argv: *const *const u8, envp: *const *con
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _start() -> ! {
     core::arch::naked_asm!(
+        "call win64_runner_verify_x86_64_v3_isa",
         "mov rdi, [rsp]",
         "lea rsi, [rsp + 8]",
         "lea rdx, [rsp + rdi * 8 + 16]",

@@ -119,6 +119,18 @@ use super::*;
     }
 
     #[test]
+    fn vulkan_bridge_intercepts_enumerate_physical_device_groups_core_and_khr() {
+        assert!(
+            override_proc_addr("vkEnumeratePhysicalDeviceGroups").is_some(),
+            "vkEnumeratePhysicalDeviceGroups must be intercepted to register phys_to_instance"
+        );
+        assert!(
+            override_proc_addr("vkEnumeratePhysicalDeviceGroupsKHR").is_some(),
+            "vkEnumeratePhysicalDeviceGroupsKHR must be intercepted to register phys_to_instance"
+        );
+    }
+
+    #[test]
     fn vulkan_thunks_keep_instance_and_device_slots_distinct_and_cover_float_funcs() {
         assert!(vulkan_thunks::thunk_count() >= 300);
         let inst_fn = vulkan_thunks::resolve_instance_thunk("vkCmdSetDepthBias", 0x1111);

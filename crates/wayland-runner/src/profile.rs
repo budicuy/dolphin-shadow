@@ -46,15 +46,38 @@ pub(crate) struct ProfileConfig {
 /// # Returns
 /// `true` jika key berada pada prefix/daftar terlarang (case-insensitive ASCII).
 pub(crate) fn is_forbidden_profile_env_key(key: &str) -> bool {
-    const FORBIDDEN_PREFIXES: &[&str] = &["LD_", "WIN64_", "XDG_"];
+    const FORBIDDEN_PREFIXES: &[&str] = &[
+        "LD_",
+        "WIN64_",
+        "XDG_",
+        "VK_ICD_",
+        "VK_DRIVER_",
+        "VK_ADD_",
+        "VK_LAYER_",
+        "VK_INSTANCE_",
+        "VK_LOADER_",
+        "OPENSSL_",
+        "SSL_",
+        "GLIBC_",
+        "RUST_",
+        "PIPEWIRE_",
+        "SPA_",
+        "WAYLAND_",
+        "GBM_",
+        "LIBGL_",
+        "EGL_",
+    ];
     const FORBIDDEN_EXACT: &[&str] = &[
         "DEBUG_INFO",
         "DXVK_LOG_LEVEL",
+        "DXVK_LOG_PATH",
         "VKD3D_DEBUG",
         "VKD3D_SHADER_DEBUG",
+        "WINEDEBUG",
         "PROFILE",
         "PREFIX",
         "GPU",
+        "MESA_VK_DEVICE_SELECT",
         "WINEPREFIX",
         "STEAM_COMPAT_DATA_PATH",
         "BLOCK_FIRST_REQ",
@@ -63,7 +86,17 @@ pub(crate) fn is_forbidden_profile_env_key(key: &str) -> bool {
         "ELEVATED_TOKEN",
         "PATH",
         "HOME",
-        "WAYLAND_DISPLAY",
+        "TMPDIR",
+        "GCONV_PATH",
+        "LOCPATH",
+        "NLSPATH",
+        "HOSTALIASES",
+        "RES_OPTIONS",
+        "PULSE_SERVER",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
     ];
     let upper = key.to_ascii_uppercase();
     FORBIDDEN_PREFIXES.iter().any(|p| upper.starts_with(p))
