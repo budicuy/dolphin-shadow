@@ -82,8 +82,10 @@ if command -v llvm-readelf >/dev/null 2>&1; then
 else
     READELF_BIN="readelf"
 fi
-if "${READELF_BIN}" -SW "${STAGE}/dolphin-shadow" | grep -Eq '\.debug_(info|line|abbrev|str|loc|ranges|aranges|frame|rnglists|loclists|addr|line_str)|\.symtab'; then
-    echo "error: dist binary still contains DWARF debug sections or .symtab" >&2
+SECTIONS="$("${READELF_BIN}" -SW "${STAGE}/dolphin-shadow")"
+BAD_SECTIONS="$(printf '%s\n' "${SECTIONS}" | awk '/\] \./ { sub(/^.*\] /, ""); if ($1 ~ /^\.(z?debug_|symtab$|strtab$)/ && $1 != ".debug_gdb_scripts") print $1 }')"
+if [[ -n "${BAD_SECTIONS}" ]]; then
+    echo "error: dist binary still contains debug/symbol sections: ${BAD_SECTIONS}" >&2
     exit 1
 fi
 ls -lh "${STAGE}/dolphin-shadow"

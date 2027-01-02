@@ -195,19 +195,23 @@ jobs:
         run: |
           set -euo pipefail
           (cd dist && sha256sum -c *.sha256)
-          if llvm-readelf -SW target/dist/dolphin-shadow | grep -Eq '\.debug_(info|line|abbrev|str|loc|ranges|aranges|frame|rnglists|loclists|addr|line_str)|\.symtab'; then
-            echo "error: target/dist/dolphin-shadow must be fully stripped" >&2
-            exit 1
-          fi
+          verify_stripped() {
+            local bin="$1"
+            test -x "${bin}"
+            local sections bad
+            sections="$(llvm-readelf -SW "${bin}")"
+            bad="$(printf '%s\n' "${sections}" | awk '/\] \./ { sub(/^.*\] /, ""); if ($1 ~ /^\.(z?debug_|symtab$|strtab$)/ && $1 != ".debug_gdb_scripts") print $1 }')"
+            if [[ -n "${bad}" ]]; then
+              echo "error: ${bin} must be fully stripped, found: ${bad}" >&2
+              exit 1
+            fi
+          }
+          verify_stripped target/dist/dolphin-shadow
           TMP_CHK="$(mktemp -d)"
           trap 'rm -rf "${TMP_CHK}"' EXIT
           tar --zstd -xf dist/*.tar.zst -C "${TMP_CHK}"
           PKG_DIR="$(find "${TMP_CHK}" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
-          test -x "${PKG_DIR}/dolphin-shadow"
-          if llvm-readelf -SW "${PKG_DIR}/dolphin-shadow" | grep -Eq '\.debug_(info|line|abbrev|str|loc|ranges|aranges|frame|rnglists|loclists|addr|line_str)|\.symtab'; then
-            echo "error: packaged dolphin-shadow must be fully stripped" >&2
-            exit 1
-          fi
+          verify_stripped "${PKG_DIR}/dolphin-shadow"
           cargo build --release -p wayland-runner
           file target/release/dolphin-shadow | grep -q "with debug_info"
           test -f "${PKG_DIR}/steam.exe"

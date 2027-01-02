@@ -22,8 +22,11 @@ pub unsafe extern "C" fn memcpy(dst: *mut c_void, src: *const c_void, count: usi
     let mut index = 0usize;
     while index < count {
         // SAFETY: Pemanggil menjamin rentang valid dan tidak tumpang tindih sepanjang `count`.
+        // `read_volatile`/`write_volatile` mencegah LLVM `LoopIdiomRecognize` melipat loop menjadi rekursi.
         unsafe {
-            dst_bytes.add(index).write(src_bytes.add(index).read());
+            dst_bytes
+                .add(index)
+                .write_volatile(src_bytes.add(index).read_volatile());
         }
         index += 1;
     }
@@ -53,9 +56,11 @@ pub unsafe extern "C" fn memmove(
     if dst_bytes.addr() <= src_bytes.addr() {
         let mut index = 0usize;
         while index < count {
-            // SAFETY: Penyalinan arah maju aman saat `dst <= src`.
+            // SAFETY: Penyalinan arah maju aman saat `dst <= src`; volatile mencegah lipatan rekursif LLVM.
             unsafe {
-                dst_bytes.add(index).write(src_bytes.add(index).read());
+                dst_bytes
+                    .add(index)
+                    .write_volatile(src_bytes.add(index).read_volatile());
             }
             index += 1;
         }
@@ -63,9 +68,11 @@ pub unsafe extern "C" fn memmove(
         let mut index = count;
         while index > 0 {
             index -= 1;
-            // SAFETY: Penyalinan arah mundur aman saat `dst > src` meski rentang overlap.
+            // SAFETY: Penyalinan arah mundur aman saat `dst > src` meski rentang overlap; volatile mencegah lipatan rekursif LLVM.
             unsafe {
-                dst_bytes.add(index).write(src_bytes.add(index).read());
+                dst_bytes
+                    .add(index)
+                    .write_volatile(src_bytes.add(index).read_volatile());
             }
         }
     }
@@ -90,9 +97,9 @@ pub unsafe extern "C" fn memset(dst: *mut c_void, value: i32, count: usize) -> *
     let byte = value.to_ne_bytes()[0];
     let mut index = 0usize;
     while index < count {
-        // SAFETY: Pemanggil menjamin `dst` valid dan writable sepanjang `count` byte.
+        // SAFETY: Pemanggil menjamin `dst` valid dan writable sepanjang `count` byte; volatile mencegah lipatan rekursif LLVM.
         unsafe {
-            dst_bytes.add(index).write(byte);
+            dst_bytes.add(index).write_volatile(byte);
         }
         index += 1;
     }
@@ -117,8 +124,13 @@ pub unsafe extern "C" fn memcmp(left: *const c_void, right: *const c_void, count
     let right_bytes = right.cast::<u8>();
     let mut index = 0usize;
     while index < count {
-        // SAFETY: Pemanggil menjamin kedua buffer valid sepanjang `count` byte.
-        let (a, b) = unsafe { (left_bytes.add(index).read(), right_bytes.add(index).read()) };
+        // SAFETY: Pemanggil menjamin kedua buffer valid sepanjang `count` byte; volatile mencegah lipatan rekursif LLVM.
+        let (a, b) = unsafe {
+            (
+                left_bytes.add(index).read_volatile(),
+                right_bytes.add(index).read_volatile(),
+            )
+        };
         if a != b {
             return i32::from(a) - i32::from(b);
         }
@@ -160,9 +172,9 @@ pub unsafe extern "C" fn strlen(text: *const c_char) -> usize {
     let bytes = text.cast::<u8>();
     let mut len = 0usize;
     loop {
-        // SAFETY: Pemanggil menjamin `text` valid dan null-terminated; `black_box` mencegah
-        // LLVM `LoopIdiomRecognize` melipat loop menjadi rekursi `strlen` pada LTO penuh.
-        let byte = core::hint::black_box(unsafe { bytes.add(len).read() });
+        // SAFETY: Pemanggil menjamin `text` valid dan null-terminated; `read_volatile` menjamin
+        // LLVM `LoopIdiomRecognize` tidak melipat loop menjadi rekursi `strlen` pada LTO penuh.
+        let byte = unsafe { bytes.add(len).read_volatile() };
         if byte == 0 {
             return len;
         }
