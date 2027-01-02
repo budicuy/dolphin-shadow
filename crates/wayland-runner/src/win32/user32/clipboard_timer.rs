@@ -763,6 +763,7 @@ pub(super) fn resolve_user32_ext_base(name: &str) -> Option<usize> {
 
 #[cfg(test)]
 pub(crate) fn create_and_destroy_test_window<F: FnOnce(u64)>(run: F) {
+    let _user32_test_guard = super::lock_user32_test();
     let class_name: [u16; 11] = [
         b'V' as u16, b'k' as u16, b'S' as u16, b'u' as u16, b'r' as u16, b'f' as u16,
         b'T' as u16, b'e' as u16, b's' as u16, b't' as u16, 0,

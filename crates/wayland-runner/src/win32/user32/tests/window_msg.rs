@@ -7,6 +7,7 @@ use super::*;
 
     #[test]
     fn user32_handles_null_invalid_destroyed_hwnd_and_rect_edges() {
+        let _user32_test_guard = super::lock_user32_test();
         assert_eq!(user32_set_rect(core::ptr::null_mut(), 0, 0, 10, 10), 0);
         assert_eq!(user32_offset_rect(core::ptr::null_mut(), 1, 1), 0);
         assert_eq!(
@@ -60,6 +61,7 @@ use super::*;
 
     #[test]
     fn user32_resolves_all_twenty_five_base_symbols() {
+        let _user32_test_guard = super::lock_user32_test();
         let mut count = 0usize;
         for entry in &GRAPHICS_BASE_SYMBOLS {
             if entry.library == "user32.dll" {
@@ -73,6 +75,7 @@ use super::*;
 
     #[test]
     fn user32_rejects_atom_in_register_class_and_handles_atom_in_create_window() {
+        let _user32_test_guard = super::lock_user32_test();
         let atom_ptr = core::ptr::without_provenance::<u16>(1);
         let wc = WndClassExWLayout {
             cb_size: 80,
@@ -113,6 +116,7 @@ use super::*;
 
     #[test]
     fn user32_and_gdi32_resolve_every_ext_symbol() {
+        let _user32_test_guard = super::lock_user32_test();
         let reg = SymbolRegistry::net_media();
         let mut u32_count = 0usize;
         let mut g32_count = 0usize;
@@ -156,6 +160,7 @@ use super::*;
     #[test]
     fn user32_dispatch_message_invokes_wndproc_without_holding_lock_allowing_reentrant_get_window_long()
     {
+        let _user32_test_guard = super::lock_user32_test();
         let cls_name: [u16; 9] = [
             b'R' as u16, b'e' as u16, b'e' as u16, b'n' as u16, b't' as u16, b'r' as u16,
             b'y' as u16, b'1' as u16, 0,
@@ -227,6 +232,7 @@ use super::*;
 
     #[test]
     fn user32_register_class_w_and_destroy_window_clear_stale_focus() {
+        let _user32_test_guard = super::lock_user32_test();
         let cls_name: [u16; 7] = [b'W' as u16, b'C' as u16, b'l' as u16, b's' as u16, b'1' as u16, b'W' as u16, 0];
         let wc = WndClassWLayout {
             style: 0,
@@ -261,6 +267,7 @@ use super::*;
 
     #[test]
     fn user32_raw_input_mouse_and_clip_cursor_fallback_without_compositor_globals() {
+        let _user32_test_guard = super::lock_user32_test();
         assert_eq!(core::mem::size_of::<RawInputHeaderLayout>(), 24);
         assert_eq!(core::mem::size_of::<RawMouseLayout>(), 24);
         assert_eq!(core::mem::size_of::<RawInputMouseLayout>(), 48);
@@ -347,6 +354,7 @@ use super::*;
 
     #[test]
     fn user32_focus_loss_and_destroy_window_release_pointer_lock() {
+        let _user32_test_guard = super::lock_user32_test();
         let mut state = User32State::new_for_test();
         let cls: SmallVec<[u16; 64]> = SmallVec::from_slice(&[b'L' as u16, b'k' as u16]);
         state.registry.register_class(WindowClassRecord {
@@ -390,6 +398,7 @@ use super::*;
 
     #[test]
     fn user32_peek_message_w_resolves_and_wsprintf_w_terminates() {
+        let _user32_test_guard = super::lock_user32_test();
         assert!(resolve_user32_symbol(SymbolLookup::Name("PeekMessageW")).is_some());
         let mut src = [b'A' as u16; 600];
         src[599] = 0;
@@ -401,6 +410,7 @@ use super::*;
 
     #[test]
     fn user32_message_box_formats_title_and_text_and_returns_idok() {
+        let _user32_test_guard = super::lock_user32_test();
         assert_eq!(
             format_message_box_line("Fatal", "Test body"),
             "[MSGBOX] \"Fatal\": \"Test body\""
@@ -412,6 +422,7 @@ use super::*;
 
     #[test]
     fn user32_enum_thread_windows_send_callback_and_wvsprintf_a() {
+        let _user32_test_guard = super::lock_user32_test();
         for sym in ["EnumThreadWindows", "SendMessageCallbackW", "wvsprintfA"] {
             assert!(
                 resolve_user32_symbol(SymbolLookup::Name(sym)).is_some(),
@@ -441,6 +452,7 @@ use super::*;
 
     #[test]
     fn user32_get_class_name_a_and_w_return_registered_class_name() {
+        let _user32_test_guard = super::lock_user32_test();
         let Some(va_a) = resolve_user32_symbol(SymbolLookup::Name("GetClassNameA")) else {
             panic!("missing user32.dll!GetClassNameA");
         };
@@ -516,6 +528,7 @@ use super::*;
 
     #[test]
     fn user32_system_parameters_info_w_populates_non_client_metrics() {
+        let _user32_test_guard = super::lock_user32_test();
         let mut ncm = [0xAAu8; 504];
         assert_eq!(user32_system_parameters_info_w(0x0029, 504, ncm.as_mut_ptr(), 0), 1);
         assert_eq!(u32::from_le_bytes([ncm[0], ncm[1], ncm[2], ncm[3]]), 504);
@@ -528,6 +541,7 @@ use super::*;
 
     #[test]
     fn user32_system_parameters_info_w_enables_font_smoothing() {
+        let _user32_test_guard = super::lock_user32_test();
         let mut enabled: u32 = 0;
         assert_eq!(
             user32_system_parameters_info_w(0x004A, 0, core::ptr::from_mut(&mut enabled).cast(), 0),
@@ -580,6 +594,7 @@ use super::*;
 
     #[test]
     fn user32_post_message_queue_status_load_cursor_and_all_11_symbols_resolve() {
+        let _user32_test_guard = super::lock_user32_test();
         for sym in [
             "CreateWindowExA",
             "GetClassInfoW",
@@ -632,6 +647,7 @@ use super::*;
 
     #[test]
     fn user32_wvsprintf_a_parses_width_precision_long_and_pointer_modifiers() {
+        let _user32_test_guard = super::lock_user32_test();
         let mut out = [0u8; 128];
         let text = c"abcdef";
         let args: [u64; 5] = [
@@ -656,6 +672,7 @@ use super::*;
 
     #[test]
     fn user32_enum_display_settings_w_stops_enumeration_past_mode_zero() {
+        let _user32_test_guard = super::lock_user32_test();
         // SAFETY: `DevModeWLayout` hanya berisi array dan integer primitif yang valid diinisialisasi nol.
         let mut dm: DevModeWLayout = unsafe { core::mem::zeroed() };
         assert_eq!(user32_enum_display_settings_w(core::ptr::null(), 0, &mut dm), 1);
@@ -674,6 +691,7 @@ use super::*;
 
     #[test]
     fn user32_display_devices_monitor_info_ex_window_placement_and_message_only_isolation() {
+        let _user32_test_guard = super::lock_user32_test();
         // 1. GetMonitorInfoW (MONITORINFOEXW, cbSize=104) dan GetMonitorInfoA (MONITORINFOEXA, cbSize=72) menulis `\\.\DISPLAY1`.
         let mut miw = [0u8; 104];
         miw[0..4].copy_from_slice(&104u32.to_le_bytes());
@@ -846,6 +864,7 @@ use super::*;
 
     #[test]
     fn user32_def_window_proc_w_destroys_window_on_wm_close_and_sc_close() {
+        let _user32_test_guard = super::lock_user32_test();
         let cls_w: [u16; 12] = [
             b'C' as u16, b'l' as u16, b'o' as u16, b's' as u16, b'e' as u16, b'T' as u16,
             b'e' as u16, b's' as u16, b't' as u16, b'C' as u16, b'l' as u16, 0,
@@ -889,6 +908,7 @@ use super::*;
 
     #[test]
     fn user32_skips_eager_toplevel_for_popup_tool_layered_and_noactivate() {
+        let _user32_test_guard = super::lock_user32_test();
         assert!(!should_skip_eager_toplevel(0x10CF_0000, 0));
         assert!(should_skip_eager_toplevel(0x9000_0000, 0));
         assert!(should_skip_eager_toplevel(0x1000_0000, 0x0000_0080));
@@ -898,6 +918,7 @@ use super::*;
 
     #[test]
     fn user32_destroy_window_cleans_up_prop_store_and_dc_clip_entries() {
+        let _user32_test_guard = super::lock_user32_test();
         let make_win = |cls: &str| -> u64 {
             let cls_w: Vec<u16> = cls.encode_utf16().chain(core::iter::once(0)).collect();
             let wc = WndClassExWLayout {
@@ -966,6 +987,7 @@ use super::*;
 
     #[test]
     fn user32_release_dc_and_destroy_window_preserve_memory_dc_clip() {
+        let _user32_test_guard = super::lock_user32_test();
         let mem_dc: u64 = 0x0040_0001; // Basis `gdi32::NEXT_DC` untuk `CreateCompatibleDC`.
         let cls_w: Vec<u16> = "MemDcSafeWin\0".encode_utf16().collect();
         let wc = WndClassExWLayout {

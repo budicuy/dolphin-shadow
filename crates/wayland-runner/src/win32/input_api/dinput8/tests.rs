@@ -60,6 +60,7 @@ use windows_runtime::input::hid_gamepad::{
 
     #[test]
     fn dinput8_sysmouse_exclusive_and_syskeyboard_state() {
+        let _user32_test_guard = crate::win32::user32::lock_user32_test();
         let mut di_ptr: *mut c_void = core::ptr::null_mut();
         assert_eq!(
             direct_input8_create(0, 0x0800, IID_IDIRECTINPUT8W.as_ptr(), &mut di_ptr, 0),

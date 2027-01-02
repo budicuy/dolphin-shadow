@@ -5,6 +5,7 @@ use super::*;
 
     #[test]
     fn user32_focus_lost_synthesizes_keyup_for_held_modifiers_and_focus_gained_restores() {
+        let _user32_test_guard = super::lock_user32_test();
         let mut state = User32State::new_for_test();
         let cls: smallvec::SmallVec<[u16; 64]> =
             "FocusKeyClass".encode_utf16().collect();
@@ -114,6 +115,7 @@ use super::*;
 
     #[test]
     fn user32_clipboard_roundtrip_unicode_ansi_and_cross_process_ipc_file() {
+        let _user32_test_guard = super::lock_user32_test();
         let Some(open_va) = resolve_user32_symbol(SymbolLookup::Name("OpenClipboard")) else {
             panic!("OpenClipboard must resolve");
         };
@@ -237,6 +239,7 @@ use super::*;
 
     #[test]
     fn user32_cursor_visibility_tracks_win32_zero_base_show_set_and_clip() {
+        let _user32_test_guard = super::lock_user32_test();
         let mut st = User32State::new_empty();
         // Semantik Win32: counter awal = 0 (terlihat); satu ShowCursor(FALSE) -> -1 (tersembunyi).
         assert_eq!(st.hub.pointer_fsm.cursor_display_count(), 0);
@@ -319,6 +322,7 @@ use super::*;
 
     #[test]
     fn user32_raw_input_buffer_and_mouse_wheel_deliver_motion_wheel_and_lparam() {
+        let _user32_test_guard = super::lock_user32_test();
         let mut st = User32State::new_empty();
         st.cursor_pos = PointLayout { x: 640, y: 360 };
         st.hub.mouse_reg.apply_flags(0);
@@ -431,6 +435,7 @@ use super::*;
 
     #[test]
     fn user32_drag_and_multi_handler_raw_input_preserve_mk_lbutton_capture_and_hraw() {
+        let _user32_test_guard = super::lock_user32_test();
         // GetCapture wajib mengembalikan hwnd yang diset oleh SetCapture, bukan stub 0.
         let get_cap_addr = resolve_user32_symbol(SymbolLookup::Name("GetCapture"));
         assert!(get_cap_addr.is_some());
@@ -558,6 +563,7 @@ use super::*;
 
     #[test]
     fn user32_surface_leave_preserves_capture_and_clip_while_focus_lost_clears() {
+        let _user32_test_guard = super::lock_user32_test();
         let mut st = User32State::new_empty();
         let full = RectLayout {
             left: 0,
@@ -601,6 +607,7 @@ use super::*;
 
     #[test]
     fn user32_confined_clip_cursor_allows_drag_motion_and_get_clip_cursor_returns_rect() {
+        let _user32_test_guard = super::lock_user32_test();
         let full = RectLayout {
             left: 0,
             top: 0,
@@ -646,6 +653,7 @@ use super::*;
 
     #[test]
     fn user32_horizontal_scroll_emits_wm_mousehwheel_and_ri_mouse_hwheel() {
+        let _user32_test_guard = super::lock_user32_test();
         let mut st = User32State::new_empty();
         st.cursor_pos = PointLayout { x: 500, y: 300 };
         st.hub.mouse_reg.apply_flags(0);
@@ -680,6 +688,7 @@ use super::*;
 
     #[test]
     fn user32_sync_global_key_bitmap_preserves_held_caps_num_and_scroll_toggle() {
+        let _user32_test_guard = super::lock_user32_test();
         let mut st = User32State::new_empty();
         // Simulasikan VK_CAPITAL (0x14) sedang ditahan dengan toggle=1, VK_NUMLOCK (0x90)
         // toggle=1, dan VK_SCROLL (0x91) toggle=1 saat GLOBAL_KEY_BITMAP berbeda.
@@ -709,13 +718,15 @@ use super::*;
 
     #[test]
     fn user32_drag_detect_waits_past_200ms_until_threshold_crossed() {
-        {
+        let _user32_test_guard = super::lock_user32_test();
+        let saved_wayland = {
             let mut g = state_lock().lock().unwrap_or_else(|e| e.into_inner());
             g.cursor_pos = PointLayout { x: 100, y: 100 };
             g.kbd_bytes[0x01] = 0x80;
             g.focus_hwnd = 0x2001;
             GLOBAL_KEY_BITMAP.set_vk(0x01, true);
-        }
+            g.wayland.take()
+        };
         let mover = std::thread::spawn(|| {
             std::thread::sleep(std::time::Duration::from_millis(260));
             let mut g = state_lock().lock().unwrap_or_else(|e| e.into_inner());
@@ -725,6 +736,7 @@ use super::*;
         let _ = mover.join();
         {
             let mut g = state_lock().lock().unwrap_or_else(|e| e.into_inner());
+            g.wayland = saved_wayland;
             g.kbd_bytes[0x01] = 0;
             g.focus_hwnd = 0;
             GLOBAL_KEY_BITMAP.set_vk(0x01, false);
@@ -737,6 +749,7 @@ use super::*;
 
     #[test]
     fn user32_raw_input_inputsink_routes_to_target_hwnd_with_rim_inputsink() {
+        let _user32_test_guard = super::lock_user32_test();
         use crate::backend::input::hub::{RID_HEADER, RIM_INPUTSINK};
         use windows_runtime::RawInputRegFlags;
 
@@ -801,6 +814,7 @@ use super::*;
 
     #[test]
     fn user32_drag_detect_loop_handles_release_cancel_and_delayed_drag() {
+        let _user32_test_guard = super::lock_user32_test();
         let start = PointLayout { x: 50, y: 50 };
         let mut ticks = 0u32;
         let rc_drag = drag_detect_loop(start, || {
@@ -835,6 +849,7 @@ use super::*;
 
     #[test]
     fn user32_create_icon_indirect_survives_immediate_delete_object() {
+        let _user32_test_guard = super::lock_user32_test();
         use windows_runtime::input::cursor_bitmap::{BitmapInfoHeaderLayout, IconInfoLayout};
 
         let bmi = BitmapInfoHeaderLayout {
@@ -897,6 +912,7 @@ use super::*;
 
     #[test]
     fn user32_load_cursor_maps_standard_idc_shapes_and_resolves_get_icon_info() {
+        let _user32_test_guard = super::lock_user32_test();
         use crate::backend::wayland::protocol::{
             WP_CURSOR_SHAPE_CROSSHAIR, WP_CURSOR_SHAPE_DEFAULT, WP_CURSOR_SHAPE_POINTER,
             WP_CURSOR_SHAPE_TEXT, WP_CURSOR_SHAPE_WAIT,
@@ -921,6 +937,7 @@ use super::*;
 
     #[test]
     fn user32_create_icon_indirect_rejects_null_and_invalid_bitmaps() {
+        let _user32_test_guard = super::lock_user32_test();
         use windows_runtime::input::cursor_bitmap::IconInfoLayout;
 
         assert_eq!(user32_create_icon_indirect(core::ptr::null()), 0);
@@ -940,6 +957,7 @@ use super::*;
 
     #[test]
     fn user32_cursor_sync_deduplicates_unchanged_state() {
+        let _user32_test_guard = super::lock_user32_test();
         assert!(should_sync_cursor(None, (DEFAULT_CURSOR_HANDLE, false, 120)));
         assert!(!should_sync_cursor(
             Some((DEFAULT_CURSOR_HANDLE, false, 120)),
@@ -957,6 +975,7 @@ use super::*;
 
     #[test]
     fn user32_get_system_metrics_reports_standard_cursor_and_icon_sizes() {
+        let _user32_test_guard = super::lock_user32_test();
         assert_eq!(user32_get_system_metrics(11), 32); // SM_CXICON
         assert_eq!(user32_get_system_metrics(12), 32); // SM_CYICON
         assert_eq!(user32_get_system_metrics(13), 32); // SM_CXCURSOR
@@ -967,6 +986,7 @@ use super::*;
 
     #[test]
     fn user32_register_device_notification_dispatches_wm_devicechange_for_hid_hotplug() {
+        let _user32_test_guard = super::lock_user32_test();
         let mut st = User32State::new_for_test();
         let hwnd = 0x5151u64;
         let filter = DevBroadcastDeviceInterfaceWLayout {

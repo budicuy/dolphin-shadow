@@ -42,6 +42,8 @@ pub(crate) use abi::{
 };
 #[cfg(test)]
 pub(crate) use clipboard_timer::create_and_destroy_test_window;
+#[cfg(test)]
+pub(crate) use tests::lock_user32_test;
 pub(crate) use cursor_sync::primary_output_dimensions;
 pub(crate) use input_cursor::{
     set_directinput_mouse_exclusive, snapshot_dinput_mouse_keyboard, store_shared_clipboard_utf8,

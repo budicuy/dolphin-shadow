@@ -5,6 +5,7 @@ use super::*;
 
     #[test]
     fn user32_set_window_pos_dispatches_wm_size_when_resized() {
+        let _user32_test_guard = super::lock_user32_test();
         static SIZE_EVENTS: std::sync::Mutex<Vec<(u32, i64, i32, i32)>> =
             std::sync::Mutex::new(Vec::new());
         extern "win64" fn resize_wndproc(hwnd: u64, msg: u32, _wp: u64, lp: i64) -> i64 {
@@ -78,6 +79,7 @@ use super::*;
 
     #[test]
     fn user32_pointer_motion_and_buttons_scale_logical_coords_and_pack_lparam() {
+        let _user32_test_guard = super::lock_user32_test();
         let scale_125 = crate::backend::wayland::FractionalScale120::from_raw_or_unity(150);
         // Tengah layar logis 1536x864 @ 1.25x -> tepat tengah fisik 1920x1080 = (960, 540).
         let mid = map_logical_pointer_to_client(768.0, 432.0, scale_125, 1920, 1080);
@@ -115,6 +117,7 @@ use super::*;
 
     #[test]
     fn user32_pointer_motion_resolves_scale_via_native_id_not_hwnd() {
+        let _user32_test_guard = super::lock_user32_test();
         let mut registry = WindowRegistry::new();
         let rect = RectLayout {
             left: 0,
@@ -203,6 +206,7 @@ use super::*;
 
     #[test]
     fn user32_evdev_table_maps_all_oem_navigation_modifiers_and_numpad() {
+        let _user32_test_guard = super::lock_user32_test();
         let cases: &[(u32, u8)] = &[
             (12, 0xBD), // -
             (13, 0xBB), // =
@@ -261,6 +265,7 @@ use super::*;
 
     #[test]
     fn user32_keyboard_handles_shift_symbols_ctrl_a_altgr_and_lparam() {
+        let _user32_test_guard = super::lock_user32_test();
         let mut state = User32State::new_empty();
         // Fallback US QWERTY saat `text_utf32: None`: '.', ',', Shift+2 -> '@', Shift+a -> 'A'.
         apply_wayland_event_to_state(
@@ -483,6 +488,7 @@ use super::*;
 
     #[test]
     fn user32_map_virtual_key_to_unicode_and_keyboard_layout_work() {
+        let _user32_test_guard = super::lock_user32_test();
         assert_eq!(map_virtual_key(0x41, 0), 0x1E);
         assert_eq!(map_virtual_key(0x1E, 1), 0x41);
         assert_eq!(map_virtual_key(0xBE, 2), u32::from(b'.'));
@@ -521,6 +527,7 @@ use super::*;
 
     #[test]
     fn user32_keyboard_review_fixes_sync_modifiers_xkb_nochar_azerty_numpad_and_wparam() {
+        let _user32_test_guard = super::lock_user32_test();
         // Critical #1: sync_modifiers_to_state(ctrl=false) wajib melepas VK_LCONTROL & VK_RCONTROL.
         let mut state = User32State::new_empty();
         apply_wayland_event_to_state(
@@ -599,6 +606,7 @@ use super::*;
 
     #[test]
     fn user32_create_window_ex_w_dispatches_wm_nccreate_before_wm_create() {
+        let _user32_test_guard = super::lock_user32_test();
         static MSGS: std::sync::Mutex<Vec<(u32, u64)>> = std::sync::Mutex::new(Vec::new());
         extern "win64" fn capture_wndproc(_hwnd: u64, msg: u32, _wp: u64, lp: i64) -> i64 {
             let param = if (msg == 0x0081 || msg == 0x0001) && lp != 0 {
@@ -657,6 +665,7 @@ use super::*;
 
     #[test]
     fn user32_get_dc_and_window_from_dc_track_hwnd_and_desktop() {
+        let _user32_test_guard = super::lock_user32_test();
         {
             let mut g = state_lock().lock().unwrap_or_else(|e| e.into_inner());
             g.active_hwnd = 0;
@@ -687,6 +696,7 @@ use super::*;
 
     #[test]
     fn user32_message_queues_are_isolated_per_thread() {
+        let _user32_test_guard = super::lock_user32_test();
         let cls_name: Vec<u16> = "PerThreadMsgTestCls\0".encode_utf16().collect();
         let wc = WndClassExWLayout {
             cb_size: 80,
@@ -812,6 +822,7 @@ use super::*;
 
     #[test]
     fn user32_set_timer_delivers_wm_timer_and_kill_timer_stops_it() {
+        let _user32_test_guard = super::lock_user32_test();
         let handle = std::thread::spawn(|| {
             const HWND_MESSAGE: u64 = 0xFFFF_FFFF_FFFF_FFFD;
             const WM_TIMER_ID: u32 = 0x0113;
@@ -898,6 +909,7 @@ use super::*;
 
     #[test]
     fn user32_set_active_window_updates_active_hwnd_and_returns_previous() {
+        let _user32_test_guard = super::lock_user32_test();
         let Some(va) = resolve_user32_symbol(SymbolLookup::Name("SetActiveWindow")) else {
             panic!("user32.dll!SetActiveWindow must resolve");
         };

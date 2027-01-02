@@ -28,6 +28,12 @@ pub(crate) use crate::backend::input::xkb::{ModifierFlags, XkbKeyText};
 
 pub(crate) use super::*;
 
+static USER32_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+pub(crate) fn lock_user32_test() -> std::sync::MutexGuard<'static, ()> {
+    USER32_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 mod cursor_raw;
 mod ext;
 mod input_kb;

@@ -46,8 +46,10 @@ jobs:
           shared-key: clippy
           cache-on-failure: true
 
-      - name: Run workspace clippy (-D warnings)
-        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Run workspace clippy (-D warnings, all targets + non-test)
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo clippy --workspace --lib --bins -- -D warnings
 
       - name: Show sccache stats
         if: always()
@@ -124,7 +126,7 @@ jobs:
           path: build/runtime-dlls
           key: runtime-dlls-linux-x86_64-${{ hashFiles('versions.env') }}
 
-      - name: Fetch and verify DXVK & vkd3d-proton DLLs
+      - name: Fetch and verify DXVK, vkd3d-proton, & wine-runtime DLLs
         if: steps.dll-cache.outputs.cache-hit != 'true'
         run: bash scripts/fetch-graphics-dlls.sh
 
@@ -161,7 +163,7 @@ jobs:
   package-release:
     name: Package Tarball (linux-x86_64-v3)
     runs-on: ubuntu-24.04
-    needs: [fetch-dlls]
+    needs: [fetch-dlls, clippy, test-core, miri]
     steps:
       - uses: actions/checkout@v4
 
@@ -207,6 +209,14 @@ jobs:
             fi
           }
           verify_stripped target/dist/dolphin-shadow
+          cargo build --profile dist -p executable-runner
+          verify_stripped target/dist/win64-runner
+          for dist_bin in target/dist/dolphin-shadow target/dist/win64-runner; do
+            if strings "${dist_bin}" | grep -Eq '_for_test|reset_first_request_gate_for_test'; then
+              echo "error: ${dist_bin} leaked test-only hook symbols/strings" >&2
+              exit 1
+            fi
+          done
           TMP_CHK="$(mktemp -d)"
           trap 'rm -rf "${TMP_CHK}"' EXIT
           tar --zstd -xf dist/*.tar.zst -C "${TMP_CHK}"
@@ -218,6 +228,9 @@ jobs:
           test -f "${PKG_DIR}/THIRD_PARTY_NOTICES.md"
           test -f "${PKG_DIR}/version"
           grep -q "^CPU_TARGET=x86-64-v3$" "${PKG_DIR}/version"
+          for prof in hsr.conf wuwa.conf zzz.conf; do
+            test -s "${PKG_DIR}/profiles/${prof}"
+          done
           for dll in d3d11.dll dxgi.dll d3d10core.dll d3d9.dll; do
             test -s "${PKG_DIR}/lib/dxvk/${dll}"
           done

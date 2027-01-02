@@ -10,6 +10,7 @@ use crate::win32::user32::stubs::*;
 
     #[test]
     fn user32_ext_resolves_all_118_symbols_and_handles_rects_props_messages_and_display_ex() {
+        let _user32_test_guard = super::lock_user32_test();
         let mut r1 = RectLayout { left: 0, top: 0, right: 100, bottom: 50 };
         let r2 = RectLayout { left: 50, top: 25, right: 150, bottom: 75 };
         assert_eq!(u32_equal_rect(&r1, &r1), 1);
@@ -77,6 +78,7 @@ use crate::win32::user32::stubs::*;
 
     #[test]
     fn user32_dpi_awareness_contracts() {
+        let _user32_test_guard = super::lock_user32_test();
         let resolve = |name: &str| {
             let Some(va) = crate::win32::user32::resolve_user32_symbol(SymbolLookup::Name(name)) else {
                 panic!("missing user32.dll!{name}");
@@ -106,6 +108,7 @@ use crate::win32::user32::stubs::*;
 
     #[test]
     fn user32_get_class_info_ex_w_returns_registered_class_by_atom_and_name() {
+        let _user32_test_guard = super::lock_user32_test();
         let reg_va = crate::win32::user32::resolve_user32_symbol(SymbolLookup::Name("RegisterClassExW"))
             .unwrap_or_else(|| panic!("missing RegisterClassExW"));
         let get_va = crate::win32::user32::resolve_user32_symbol(SymbolLookup::Name("GetClassInfoExW"))
@@ -171,6 +174,7 @@ use crate::win32::user32::stubs::*;
 
     #[test]
     fn user32_enum_display_settings_a_populates_devmode_a_156_and_validates_args() {
+        let _user32_test_guard = super::lock_user32_test();
         assert_eq!(core::mem::size_of::<DevModeALayout>(), 156);
         let mut dm = DevModeALayout::zeroed();
         assert_eq!(
@@ -198,6 +202,7 @@ use crate::win32::user32::stubs::*;
 
     #[test]
     fn user32_map_virtual_key_ex_a_matches_w_for_ascii_keys() {
+        let _user32_test_guard = super::lock_user32_test();
         let Some(va) =
             crate::win32::user32::resolve_user32_symbol(SymbolLookup::Name("MapVirtualKeyExA"))
         else {
@@ -219,6 +224,7 @@ use crate::win32::user32::stubs::*;
 
     #[test]
     fn user32_wsprintf_a_handles_zero_reg_and_stack_variadic_args() {
+        let _user32_test_guard = super::lock_user32_test();
         let Some(va) = crate::win32::user32::resolve_user32_symbol(SymbolLookup::Name("wsprintfA"))
         else {
             panic!("missing wsprintfA");

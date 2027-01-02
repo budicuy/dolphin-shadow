@@ -1,5 +1,5 @@
 // Copyright (c) budicuy by dolphin developer 2026
-//! Implementasi intrinsik memori C-ABI (`memcpy`, `memmove`, `memset`, `memcmp`, `bcmp`) untuk `-nostdlib`.
+//! Implementasi intrinsik memori C-ABI (`memcpy`, `memmove`, `memset`, `memcmp`, `bcmp`, `strlen`) untuk `-nostdlib`.
 
 use core::ffi::{c_char, c_void};
 
@@ -15,20 +15,23 @@ use core::ffi::{c_char, c_void};
 ///
 /// # Safety
 /// Kedua rentang harus valid sepanjang `count` byte dan tidak saling tumpang tindih.
+#[inline(never)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn memcpy(dst: *mut c_void, src: *const c_void, count: usize) -> *mut c_void {
-    let dst_bytes = dst.cast::<u8>();
-    let src_bytes = src.cast::<u8>();
-    let mut index = 0usize;
-    while index < count {
-        // SAFETY: Pemanggil menjamin rentang valid dan tidak tumpang tindih sepanjang `count`.
-        // `read_volatile`/`write_volatile` mencegah LLVM `LoopIdiomRecognize` melipat loop menjadi rekursi.
-        unsafe {
-            dst_bytes
-                .add(index)
-                .write_volatile(src_bytes.add(index).read_volatile());
-        }
-        index += 1;
+    if count == 0 {
+        return dst;
+    }
+    // SAFETY: Pemanggil menjamin rentang valid sepanjang `count` byte dan tidak tumpang tindih.
+    // `rep movsb` pada target `x86-64-v3` (ERMS/FSRM) menyalin di level ISA tanpa typed `u8` load
+    // (aman bagi padding uninit & menjaga provenance) serta kebal dari lipatan LLVM `LoopIdiomRecognize`.
+    unsafe {
+        core::arch::asm!(
+            "rep movsb",
+            inout("rdi") dst => _,
+            inout("rsi") src => _,
+            inout("rcx") count => _,
+            options(nostack, preserves_flags),
+        );
     }
     dst
 }
@@ -45,35 +48,42 @@ pub unsafe extern "C" fn memcpy(dst: *mut c_void, src: *const c_void, count: usi
 ///
 /// # Safety
 /// Kedua rentang harus valid sepanjang `count` byte.
+#[inline(never)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn memmove(
     dst: *mut c_void,
     src: *const c_void,
     count: usize,
 ) -> *mut c_void {
-    let dst_bytes = dst.cast::<u8>();
-    let src_bytes = src.cast::<u8>();
-    if dst_bytes.addr() <= src_bytes.addr() {
-        let mut index = 0usize;
-        while index < count {
-            // SAFETY: Penyalinan arah maju aman saat `dst <= src`; volatile mencegah lipatan rekursif LLVM.
-            unsafe {
-                dst_bytes
-                    .add(index)
-                    .write_volatile(src_bytes.add(index).read_volatile());
-            }
-            index += 1;
+    if count == 0 || dst.addr() == src.addr() {
+        return dst;
+    }
+    if dst.addr() < src.addr() {
+        // SAFETY: Penyalinan arah maju aman saat `dst < src`; `rep movsb` bebas UB padding uninit & rekursi LLVM.
+        unsafe {
+            core::arch::asm!(
+                "rep movsb",
+                inout("rdi") dst => _,
+                inout("rsi") src => _,
+                inout("rcx") count => _,
+                options(nostack, preserves_flags),
+            );
         }
     } else {
-        let mut index = count;
-        while index > 0 {
-            index -= 1;
-            // SAFETY: Penyalinan arah mundur aman saat `dst > src` meski rentang overlap; volatile mencegah lipatan rekursif LLVM.
-            unsafe {
-                dst_bytes
-                    .add(index)
-                    .write_volatile(src_bytes.add(index).read_volatile());
-            }
+        // SAFETY: Penyalinan arah mundur aman saat `dst > src` meski rentang overlap; mulai dari byte `count - 1`
+        // dengan `std; rep movsb; cld` (`cld` memulihkan Direction Flag ABI SysV sebelum kembali).
+        unsafe {
+            let dst_last = dst.cast::<u8>().add(count - 1);
+            let src_last = src.cast::<u8>().add(count - 1);
+            core::arch::asm!(
+                "std",
+                "rep movsb",
+                "cld",
+                inout("rdi") dst_last => _,
+                inout("rsi") src_last => _,
+                inout("rcx") count => _,
+                options(nostack),
+            );
         }
     }
     dst
@@ -91,17 +101,23 @@ pub unsafe extern "C" fn memmove(
 ///
 /// # Safety
 /// `dst` harus valid dan writable sepanjang `count` byte.
+#[inline(never)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn memset(dst: *mut c_void, value: i32, count: usize) -> *mut c_void {
-    let dst_bytes = dst.cast::<u8>();
-    let byte = value.to_ne_bytes()[0];
-    let mut index = 0usize;
-    while index < count {
-        // SAFETY: Pemanggil menjamin `dst` valid dan writable sepanjang `count` byte; volatile mencegah lipatan rekursif LLVM.
-        unsafe {
-            dst_bytes.add(index).write_volatile(byte);
-        }
-        index += 1;
+    if count == 0 {
+        return dst;
+    }
+    let byte = value.to_le_bytes()[0];
+    // SAFETY: Pemanggil menjamin `dst` valid dan writable sepanjang `count` byte;
+    // `rep stosb` memanfaatkan ERMS/FSRM pada `x86-64-v3` dan kebal dari rekursi LLVM.
+    unsafe {
+        core::arch::asm!(
+            "rep stosb",
+            inout("rdi") dst => _,
+            in("al") byte,
+            inout("rcx") count => _,
+            options(nostack, preserves_flags),
+        );
     }
     dst
 }
@@ -118,6 +134,7 @@ pub unsafe extern "C" fn memset(dst: *mut c_void, value: i32, count: usize) -> *
 ///
 /// # Safety
 /// Kedua buffer harus valid dan readable sepanjang `count` byte.
+#[inline(never)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn memcmp(left: *const c_void, right: *const c_void, count: usize) -> i32 {
     let left_bytes = left.cast::<u8>();
@@ -151,6 +168,7 @@ pub unsafe extern "C" fn memcmp(left: *const c_void, right: *const c_void, count
 ///
 /// # Safety
 /// Kedua buffer harus valid dan readable sepanjang `count` byte.
+#[inline(never)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bcmp(left: *const c_void, right: *const c_void, count: usize) -> i32 {
     // SAFETY: Syarat keamanan identik dengan `memcmp`.
@@ -167,6 +185,7 @@ pub unsafe extern "C" fn bcmp(left: *const c_void, right: *const c_void, count: 
 ///
 /// # Safety
 /// `text` harus non-null, valid, dan memiliki byte terminator `\0`.
+#[inline(never)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn strlen(text: *const c_char) -> usize {
     let bytes = text.cast::<u8>();
