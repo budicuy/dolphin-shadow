@@ -928,6 +928,7 @@ mod crt_plugins_tests {
 
     #[test]
     fn ucrt_startup_argv_and_pgmptr_init_once_without_static_mut() {
+        let _serial = crate::win32::kernel32::tests::ACTIVE_RUNTIME_TEST_LOCK.lock();
         let p_argc = ucrt_startup_math::crt_p_argc();
         let p_argv = ucrt_startup_math::crt_p_argv();
         let p_wargv = ucrt_startup_math::crt_p_wargv();
