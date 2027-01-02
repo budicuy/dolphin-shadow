@@ -81,6 +81,18 @@ pub fn active_processor_mask() -> u64 {
     active_processor_mask_for(logical_cpu_count())
 }
 
+/// host_fsgsbase_enabled - Mengembalikan status aktif `FSGSBASE` pada userspace kernel saat ini.
+///
+/// # Returns
+/// `true` bila `AT_HWCAP2 & HWCAP2_FSGSBASE` terdeteksi di `/proc/self/auxv`.
+///
+/// # Context
+/// Berbasis hasil probe kernel Linux (akurat meski boot dengan `nofsgsbase` atau pada AMD Zen 2).
+#[must_use]
+pub fn host_fsgsbase_enabled() -> bool {
+    crate::runtime::thread::teb_peb::fsgsbase_supported()
+}
+
 /// query_memory_info - Mengembalikan snapshot memori fisik dan swap host Linux secara segar.
 ///
 /// # Returns
@@ -131,7 +143,9 @@ pub fn query_memory_info() -> HostMemoryInfo {
 
 #[cfg(test)]
 mod tests {
-    use super::{active_processor_mask, logical_cpu_count, query_memory_info};
+    use super::{
+        active_processor_mask, host_fsgsbase_enabled, logical_cpu_count, query_memory_info,
+    };
     use windows_runtime::core::hw_topology::active_processor_mask_for;
 
     #[test]
@@ -232,5 +246,12 @@ mod tests {
         let nt_pages = u32::from_le_bytes([nt_basic[8], nt_basic[9], nt_basic[10], nt_basic[11]]);
         let expected_pages = u32::try_from(mem.total_ram_bytes / 4096).unwrap_or(u32::MAX);
         assert_eq!(nt_pages, expected_pages);
+    }
+
+    #[test]
+    fn hw_info_probes_fsgsbase_from_auxv_deterministically() {
+        let first = host_fsgsbase_enabled();
+        let second = host_fsgsbase_enabled();
+        assert_eq!(first, second);
     }
 }

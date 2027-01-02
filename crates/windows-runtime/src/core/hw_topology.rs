@@ -1,6 +1,8 @@
 // Copyright (c) budicuy by dolphin developer 2026
 //! Parser dan helper `#![no_std]` untuk topologi CPU serta memori host Linux.
 
+use smallvec::SmallVec;
+
 /// Jumlah maksimum prosesor logis pada processor group 0 Windows x64.
 pub const MAX_WIN64_GROUP0_CPUS: u32 = 64;
 
@@ -204,11 +206,61 @@ pub fn compute_memory_load_percent(total_ram: u64, avail_ram: u64) -> u32 {
     u32::try_from(pct).unwrap_or(100).min(100)
 }
 
+/// CpuIsaProfile - Hasil evaluasi dukungan instruksi psABI `x86-64-v3` dari flag `/proc/cpuinfo`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CpuIsaProfile {
+    /// `true` apabila seluruh flag wajib `x86-64-v3` terpenuhi.
+    pub x86_64_v3: bool,
+    /// Daftar flag wajib `x86-64-v3` yang tidak ditemukan pada host.
+    pub missing_v3_flags: SmallVec<[&'static str; 16]>,
+}
+
+/// evaluate_x86_64_v3_flags - Mengevaluasi kelengkapan flag psABI `x86-64-v3` dari `/proc/cpuinfo`.
+///
+/// # Parameters
+/// - `cpuinfo_text`: Isi teks `/proc/cpuinfo` penuh atau satu baris token flag yang dipisahkan whitespace.
+///
+/// # Returns
+/// `CpuIsaProfile` berisi status `x86_64_v3` dan daftar flag yang kurang.
+///
+/// # Context
+/// Murni, `#![no_std]`, bebas alokasi heap. Tidak mensyaratkan `osxsave` karena kernel Linux
+/// menghapus token tersebut sejak Linux 4.6, serta menerima `abm` (Intel) maupun `lzcnt` (AMD).
+#[must_use]
+pub fn evaluate_x86_64_v3_flags(cpuinfo_text: &str) -> CpuIsaProfile {
+    const REQUIRED_V3_FLAGS: &[&str] = &[
+        "cx16", "lahf_lm", "pni", "popcnt", "sse4_1", "sse4_2", "ssse3", "avx", "avx2", "bmi1",
+        "bmi2", "f16c", "fma", "movbe", "xsave",
+    ];
+    let flags_slice = cpuinfo_text
+        .lines()
+        .find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            k.trim().eq("flags").then_some(v)
+        })
+        .unwrap_or(cpuinfo_text);
+
+    let has_flag = |target: &str| flags_slice.split_whitespace().any(|tok| tok == target);
+    let mut missing_v3_flags = SmallVec::<[&'static str; 16]>::new();
+    for &req in REQUIRED_V3_FLAGS {
+        if !has_flag(req) {
+            missing_v3_flags.push(req);
+        }
+    }
+    if !has_flag("abm") && !has_flag("lzcnt") {
+        missing_v3_flags.push("lzcnt/abm");
+    }
+    CpuIsaProfile {
+        x86_64_v3: missing_v3_flags.is_empty(),
+        missing_v3_flags,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         HostMemoryInfo, active_processor_mask_for, clamp_logical_cpus, compute_memory_load_percent,
-        parse_cpu_list_count, parse_proc_meminfo,
+        evaluate_x86_64_v3_flags, parse_cpu_list_count, parse_proc_meminfo,
     };
 
     #[test]
@@ -272,5 +324,35 @@ Cached:          4096000 kB
         assert_eq!(compute_memory_load_percent(0, 0), 0);
         assert_eq!(compute_memory_load_percent(100, 25), 75);
         assert_eq!(compute_memory_load_percent(100, 150), 0);
+    }
+
+    #[test]
+    fn hw_topology_evaluates_x86_64_v3_flags_across_intel_amd_and_legacy() {
+        // Intel Haswell+ (/proc/cpuinfo nyata: tanpa `osxsave`, melaporkan `abm` bukan `lzcnt`).
+        let intel = "processor\t: 0\nflags\t\t: fpu pni ssse3 fma cx16 sse4_1 sse4_2 movbe popcnt xsave avx f16c lahf_lm abm bmi1 avx2 bmi2 fsgsbase\n";
+        let res_intel = evaluate_x86_64_v3_flags(intel);
+        assert!(res_intel.x86_64_v3);
+        assert!(res_intel.missing_v3_flags.is_empty());
+
+        // AMD Zen 2 (x86-64-v3 tanpa fsgsbase, melaporkan `lzcnt` bukan `abm`, string flag langsung).
+        let amd = "cx16 lahf_lm pni popcnt sse4_1 sse4_2 ssse3 avx avx2 bmi1 bmi2 f16c fma movbe xsave lzcnt";
+        let res_amd = evaluate_x86_64_v3_flags(amd);
+        assert!(res_amd.x86_64_v3);
+        assert!(res_amd.missing_v3_flags.is_empty());
+
+        // Pre-v3 CPU: kurang `avx2`, `bmi2`, `cx16`, dan token substring palsu (`avx2_fake`) tidak boleh cocok.
+        let legacy = "flags : lahf_lm pni popcnt sse4_1 sse4_2 ssse3 avx avx2_fake bmi1 f16c fma movbe xsave abm";
+        let res_leg = evaluate_x86_64_v3_flags(legacy);
+        assert!(!res_leg.x86_64_v3);
+        assert!(res_leg.missing_v3_flags.contains(&"cx16"));
+        assert!(res_leg.missing_v3_flags.contains(&"avx2"));
+        assert!(res_leg.missing_v3_flags.contains(&"bmi2"));
+
+        // Input kosong / tanpa `abm` maupun `lzcnt`.
+        let no_lzcnt = "cx16 lahf_lm pni popcnt sse4_1 sse4_2 ssse3 avx avx2 bmi1 bmi2 f16c fma movbe xsave";
+        let res_no_lz = evaluate_x86_64_v3_flags(no_lzcnt);
+        assert!(!res_no_lz.x86_64_v3);
+        assert_eq!(res_no_lz.missing_v3_flags.as_slice(), &["lzcnt/abm"]);
+        assert!(!evaluate_x86_64_v3_flags("").x86_64_v3);
     }
 }

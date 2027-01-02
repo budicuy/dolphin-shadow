@@ -62,6 +62,74 @@ impl GpuVendor {
     }
 }
 
+/// GpuDriverId - Klasifikasi driver ICD Vulkan 1.2 berdasarkan `VkDriverId` resmi Khronos.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GpuDriverId {
+    /// Driver proprietary AMD (`VK_DRIVER_ID_AMD_PROPRIETARY = 1`).
+    AmdProprietary,
+    /// Driver open-source AMDVLK (`VK_DRIVER_ID_AMD_OPEN_SOURCE = 2`).
+    AmdOpenSource,
+    /// Mesa RADV (`VK_DRIVER_ID_MESA_RADV = 3`).
+    MesaRadv,
+    /// Driver proprietary NVIDIA (`VK_DRIVER_ID_NVIDIA_PROPRIETARY = 4`).
+    NvidiaProprietary,
+    /// Mesa Intel ANV (`VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA = 6`).
+    IntelOpenSourceMesa,
+    /// Mesa software rasterizer llvmpipe (`VK_DRIVER_ID_MESA_LLVMPIPE = 13`).
+    MesaLlvmpipe,
+    /// Mesa NVIDIA NVK (`VK_DRIVER_ID_MESA_NVK = 24`).
+    MesaNvk,
+    /// ID driver lain atau belum dikenal.
+    Other(u32),
+}
+
+impl GpuDriverId {
+    /// from_vk_driver_id - Memetakan nilai integer `VkDriverId` ke `GpuDriverId`.
+    ///
+    /// # Parameters
+    /// - `id`: Nilai `driverID` dari `VkPhysicalDeviceDriverProperties`.
+    ///
+    /// # Returns
+    /// Varian `GpuDriverId` yang sesuai.
+    ///
+    /// # Context
+    /// Murni dan bebas alokasi.
+    #[must_use]
+    pub fn from_vk_driver_id(id: u32) -> Self {
+        match id {
+            1 => Self::AmdProprietary,
+            2 => Self::AmdOpenSource,
+            3 => Self::MesaRadv,
+            4 => Self::NvidiaProprietary,
+            6 => Self::IntelOpenSourceMesa,
+            13 => Self::MesaLlvmpipe,
+            24 => Self::MesaNvk,
+            other => Self::Other(other),
+        }
+    }
+
+    /// label - Label kanonis singkat driver Vulkan untuk output diagnostik.
+    ///
+    /// # Returns
+    /// Slice string statis lowercase.
+    ///
+    /// # Context
+    /// Murni dan bebas alokasi.
+    #[must_use]
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::AmdProprietary => "amd-pro",
+            Self::AmdOpenSource => "amdvlk",
+            Self::MesaRadv => "radv",
+            Self::NvidiaProprietary => "nvidia",
+            Self::IntelOpenSourceMesa => "anv",
+            Self::MesaLlvmpipe => "llvmpipe",
+            Self::MesaNvk => "nvk",
+            Self::Other(_) => "other",
+        }
+    }
+}
+
 /// GpuDeviceType - Klasifikasi tipe perangkat fisik Vulkan.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GpuDeviceType {
@@ -295,8 +363,8 @@ pub fn vulkan_api_major_minor_patch(api_version: u32) -> (u32, u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::{
-        GpuDescriptor, GpuDeviceType, GpuSelector, GpuSelectorError, GpuVendor, parse_gpu_selector,
-        select_and_order_gpus, vulkan_api_major_minor_patch,
+        GpuDescriptor, GpuDeviceType, GpuDriverId, GpuSelector, GpuSelectorError, GpuVendor,
+        parse_gpu_selector, select_and_order_gpus, vulkan_api_major_minor_patch,
     };
     use smallvec::SmallVec;
 
@@ -364,5 +432,27 @@ mod tests {
         assert_eq!(parse_gpu_selector("dgpu"), Ok(GpuSelector::DiscreteOnly));
         assert_eq!(parse_gpu_selector("igpu"), Ok(GpuSelector::IntegratedOnly));
         assert_eq!(parse_gpu_selector("1"), Ok(GpuSelector::Index(1)));
+    }
+
+    #[test]
+    fn gpu_select_maps_vk_driver_id_for_radv_amdvlk_nvidia_nvk_anv_and_llvmpipe() {
+        assert_eq!(GpuDriverId::from_vk_driver_id(1), GpuDriverId::AmdProprietary);
+        assert_eq!(GpuDriverId::from_vk_driver_id(2), GpuDriverId::AmdOpenSource);
+        assert_eq!(GpuDriverId::from_vk_driver_id(3), GpuDriverId::MesaRadv);
+        assert_eq!(GpuDriverId::from_vk_driver_id(4), GpuDriverId::NvidiaProprietary);
+        assert_eq!(GpuDriverId::from_vk_driver_id(6), GpuDriverId::IntelOpenSourceMesa);
+        assert_eq!(GpuDriverId::from_vk_driver_id(13), GpuDriverId::MesaLlvmpipe);
+        assert_eq!(GpuDriverId::from_vk_driver_id(24), GpuDriverId::MesaNvk);
+        assert_eq!(GpuDriverId::from_vk_driver_id(0), GpuDriverId::Other(0));
+        assert_eq!(GpuDriverId::from_vk_driver_id(999), GpuDriverId::Other(999));
+
+        assert_eq!(GpuDriverId::MesaRadv.label(), "radv");
+        assert_eq!(GpuDriverId::AmdOpenSource.label(), "amdvlk");
+        assert_eq!(GpuDriverId::AmdProprietary.label(), "amd-pro");
+        assert_eq!(GpuDriverId::NvidiaProprietary.label(), "nvidia");
+        assert_eq!(GpuDriverId::MesaNvk.label(), "nvk");
+        assert_eq!(GpuDriverId::IntelOpenSourceMesa.label(), "anv");
+        assert_eq!(GpuDriverId::MesaLlvmpipe.label(), "llvmpipe");
+        assert_eq!(GpuDriverId::Other(7).label(), "other");
     }
 }

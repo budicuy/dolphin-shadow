@@ -22,6 +22,12 @@ pub(crate) fn ensure_fsgsbase_initialized() {
     }
 }
 
+/// fsgsbase_supported - Mengembalikan `true` bila `AT_HWCAP2 & HWCAP2_FSGSBASE` aktif di kernel.
+pub(crate) fn fsgsbase_supported() -> bool {
+    ensure_fsgsbase_initialized();
+    FSGSBASE_STATE.load(Ordering::Acquire) == 2
+}
+
 pub(super) fn detect_fsgsbase_support() -> u8 {
     let Ok(fd) = sys_openat(
         FileDescriptor::AT_FDCWD,
