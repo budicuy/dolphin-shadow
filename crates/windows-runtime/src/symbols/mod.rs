@@ -26,5 +26,6 @@ pub use registry::{
     SYSTEM_COMPAT_SYMBOLS, SymbolRegistry,
 };
 pub use types::{
-    AuditedSymbol, ImportAuditReport, OrdinalSymbolEntry, SymbolEntry, SymbolId, SymbolStatus,
+    AuditedSymbol, BUNDLED_SIDECAR_DLLS, ImportAuditReport, OrdinalSymbolEntry, SymbolEntry,
+    SymbolId, SymbolStatus, is_bundled_sidecar_dll,
 };

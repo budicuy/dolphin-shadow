@@ -3,16 +3,14 @@
 
 use super::types::{OrdinalSymbolEntry, SymbolEntry, SymbolId};
 
-/// Jumlah simbol bernama tambahan Wave 5B di luar `CRT_PLUGINS_SYMBOLS`.
-pub const BROWSER_GUI_EXTRA_COUNT: usize = 464;
+/// Jumlah simbol bernama tambahan di luar `CRT_PLUGINS_SYMBOLS`.
+pub const BROWSER_GUI_EXTRA_COUNT: usize = 462;
 
 /// Jumlah entri simbol ordinal tambahan Wave 5B di luar `SDK_CRYPTO_ALL_ORDINALS`.
 pub const BROWSER_GUI_ORDINAL_COUNT: usize = 20;
 
 /// BROWSER_GUI_EXTRA_SYMBOLS - 464 simbol bernama Wave 5B dari audit seluruh 39 plugin HSR + `StarRail.exe` + `ZFGameBrowser.exe`.
 pub static BROWSER_GUI_EXTRA_SYMBOLS: [SymbolEntry; BROWSER_GUI_EXTRA_COUNT] = [
-    // comctl32.dll (1)
-    SymbolEntry { id: SymbolId::BrowserGui(0), library: "comctl32.dll", name: "InitCommonControlsEx" },
     // comdlg32.dll (3)
     SymbolEntry { id: SymbolId::BrowserGui(1), library: "comdlg32.dll", name: "GetOpenFileNameW" },
     SymbolEntry { id: SymbolId::BrowserGui(2), library: "comdlg32.dll", name: "GetSaveFileNameW" },
@@ -29,8 +27,6 @@ pub static BROWSER_GUI_EXTRA_SYMBOLS: [SymbolEntry; BROWSER_GUI_EXTRA_COUNT] = [
     // cryptui.dll (2)
     SymbolEntry { id: SymbolId::BrowserGui(11), library: "cryptui.dll", name: "CryptUIDlgCertMgr" },
     SymbolEntry { id: SymbolId::BrowserGui(12), library: "cryptui.dll", name: "CryptUIDlgViewCertificateW" },
-    // d3d9.dll (1)
-    SymbolEntry { id: SymbolId::BrowserGui(13), library: "d3d9.dll", name: "Direct3DCreate9Ex" },
     // dbghelp.dll (3)
     SymbolEntry { id: SymbolId::BrowserGui(14), library: "dbghelp.dll", name: "StackWalk64" },
     SymbolEntry { id: SymbolId::BrowserGui(15), library: "dbghelp.dll", name: "SymFunctionTableAccess64" },

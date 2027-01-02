@@ -9,6 +9,7 @@ use super::catalog_base::{CRT_CORE_SYMBOLS, MINIMAL_SYMBOLS, SEH_CORE_SYMBOLS, T
 use super::catalog_graphics::{DXVK_PREP_SYMBOLS, GRAPHICS_BASE_SYMBOLS};
 use super::types::{
     AuditedSymbol, ImportAuditReport, OrdinalSymbolEntry, SymbolEntry, SymbolId, SymbolStatus,
+    is_bundled_sidecar_dll,
 };
 
 const OS_CORE_TOTAL_NAMED: usize =
@@ -669,11 +670,13 @@ impl SymbolRegistry {
             let status = match imported.lookup {
                 SymbolLookup::Name(name) => match self.resolve(library.canonical_str(), name) {
                     Some(id) => SymbolStatus::Ready(id),
+                    None if is_bundled_sidecar_dll(canonical_str) => SymbolStatus::Bundled,
                     None => SymbolStatus::Missing,
                 },
                 SymbolLookup::Ordinal(ordinal) => {
                     match self.resolve_ordinal(library.canonical_str(), ordinal) {
                         Some(id) => SymbolStatus::Ready(id),
+                        None if is_bundled_sidecar_dll(canonical_str) => SymbolStatus::Bundled,
                         None => SymbolStatus::Missing,
                     }
                 }
@@ -681,6 +684,9 @@ impl SymbolRegistry {
 
             match status {
                 SymbolStatus::Ready(_) => report.ready_count = report.ready_count.saturating_add(1),
+                SymbolStatus::Bundled => {
+                    report.bundled_count = report.bundled_count.saturating_add(1);
+                }
                 SymbolStatus::Missing => {
                     report.missing_count = report.missing_count.saturating_add(1);
                 }

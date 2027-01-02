@@ -578,11 +578,55 @@ pub struct SymbolEntry {
     pub name: &'static str,
 }
 
+/// BUNDLED_SIDECAR_DLLS - 16 DLL sidecar open-source resmi (Wine 10.0, DXVK, vkd3d-proton).
+pub const BUNDLED_SIDECAR_DLLS: &[&str] = &[
+    // Wine 10.0 (10)
+    "vcruntime140.dll",
+    "vcruntime140_1.dll",
+    "msvcp140.dll",
+    "msvcp140_1.dll",
+    "msvcp140_2.dll",
+    "concrt140.dll",
+    "xaudio2_9.dll",
+    "comctl32.dll",
+    "riched20.dll",
+    "msftedit.dll",
+    // DXVK (4)
+    "d3d9.dll",
+    "d3d10core.dll",
+    "d3d11.dll",
+    "dxgi.dll",
+    // vkd3d-proton (2)
+    "d3d12.dll",
+    "d3d12core.dll",
+];
+
+/// is_bundled_sidecar_dll - Mengecek apakah nama DLL kanonis termasuk sidecar bundel resmi.
+///
+/// # Parameters
+/// - `canonical_library`: Nama DLL kanonis lowercase ASCII.
+///
+/// # Returns
+/// `true` jika DLL dipasok oleh bundel sidecar (Wine 10.0 / DXVK / vkd3d-proton).
+///
+/// # Context
+/// Fungsi `no_std` murni tanpa alokasi heap maupun `unsafe`.
+pub fn is_bundled_sidecar_dll(canonical_library: &str) -> bool {
+    for &dll in BUNDLED_SIDECAR_DLLS {
+        if dll == canonical_library {
+            return true;
+        }
+    }
+    false
+}
+
 /// SymbolStatus - Status ketersediaan simbol hasil audit statis.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SymbolStatus {
     /// Simbol tersedia di host Rust dan dipetakan ke `SymbolId`.
     Ready(SymbolId),
+    /// Simbol berasal dari DLL sidecar yang dibundel (Wine 10.0 / DXVK / vkd3d-proton).
+    Bundled,
     /// Simbol belum tersedia dan akan diarahkan ke trap thunk `RX`.
     Missing,
 }
@@ -598,7 +642,7 @@ pub struct AuditedSymbol<'a> {
     pub lookup: SymbolLookup<'a>,
     /// Alamat relatif slot IAT 8-byte yang akan ditambal saat loading.
     pub iat_slot_rva: RelativeVirtualAddress,
-    /// Status ketersediaan simbol (`Ready` atau `Missing`).
+    /// Status ketersediaan simbol (`Ready`, `Bundled`, atau `Missing`).
     pub status: SymbolStatus,
 }
 
@@ -609,6 +653,8 @@ pub struct ImportAuditReport<'a> {
     pub entries: SmallVec<[AuditedSymbol<'a>; 64]>,
     /// Jumlah simbol berstatus `Ready`.
     pub ready_count: usize,
+    /// Jumlah simbol berstatus `Bundled`.
+    pub bundled_count: usize,
     /// Jumlah simbol berstatus `Missing`.
     pub missing_count: usize,
 }

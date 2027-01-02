@@ -487,7 +487,7 @@ fn symbol_registry_crt_plugins_forwards_ucrt_and_resolves_all_1249_named_without
     );
 
     let registry = SymbolRegistry::crt_plugins();
-    assert_eq!(registry.entries().len(), 1249);
+    assert_eq!(registry.entries().len(), 1125);
     assert_eq!(registry.ordinal_entries().len(), 90);
 
     for (dll, name) in [
@@ -497,17 +497,17 @@ fn symbol_registry_crt_plugins_forwards_ucrt_and_resolves_all_1249_named_without
         ("userenv.dll", "GetUserProfileDirectoryW"),
         ("wininet.dll", "InternetOpenA"),
         ("vcruntime140.dll", "__C_specific_handler"),
-        ("msvcp140.dll", "_Mtx_lock"),
-        ("concrt140.dll", "?Free@Concurrency@@YAXPEAX@Z"),
         ("advapi32.dll", "EventSetInformation"),
         ("api-ms-win-crt-stdio-l1-1-0.dll", "__acrt_iob_func"),
         ("api-ms-win-crt-heap-l1-1-0.dll", "malloc"),
     ] {
         assert!(
             registry.resolve(dll, name).is_some(),
-            "missing wave 5a symbol {dll}!{name}"
+            "missing crt_plugins symbol {dll}!{name}"
         );
     }
+    assert!(is_bundled_sidecar_dll("msvcp140.dll"));
+    assert!(is_bundled_sidecar_dll("concrt140.dll"));
 
     let entries = registry.entries();
     for i in 0..entries.len() {
@@ -537,11 +537,10 @@ fn symbol_registry_crt_plugins_forwards_ucrt_and_resolves_all_1249_named_without
 fn symbol_registry_full_resolves_all_1730_named_and_112_ordinals_without_duplicates() {
     extern crate alloc;
     let registry = SymbolRegistry::full();
-    assert_eq!(registry.entries().len(), 1819);
+    assert_eq!(registry.entries().len(), 1693);
     assert_eq!(registry.ordinal_entries().len(), 112);
 
     for (dll, name) in [
-        ("comctl32.dll", "InitCommonControlsEx"),
         ("dwmapi.dll", "DwmIsCompositionEnabled"),
         ("dwrite.dll", "DWriteCreateFactory"),
         ("esent.dll", "JetInit"),
@@ -557,9 +556,11 @@ fn symbol_registry_full_resolves_all_1730_named_and_112_ordinals_without_duplica
     ] {
         assert!(
             registry.resolve(dll, name).is_some(),
-            "missing wave 5b symbol {dll}!{name}"
+            "missing browser_gui symbol {dll}!{name}"
         );
     }
+    assert!(is_bundled_sidecar_dll("comctl32.dll"));
+    assert!(is_bundled_sidecar_dll("d3d9.dll"));
 
     for (dll, ord) in [
         ("oleaut32.dll", 10u16),
@@ -655,7 +656,7 @@ fn symbol_registry_canonicalizes_appmodel_and_downlevel_shell32() {
 #[test]
 fn symbol_registry_system_compat_resolves_all_19_entries_and_fixes_oleaut_labels() {
     let registry = SymbolRegistry::full();
-    assert_eq!(registry.entries().len(), 1819);
+    assert_eq!(registry.entries().len(), 1693);
     assert_eq!(registry.ordinal_entries().len(), 112);
     for (dll, name) in [
         ("kernel32.dll", "QueryFullProcessImageNameA"),
@@ -702,4 +703,76 @@ fn symbol_registry_system_compat_resolves_all_19_entries_and_fixes_oleaut_labels
     assert_eq!(ord_name(19), Some("SafeArrayGetUBound"));
     assert_eq!(ord_name(20), Some("SafeArrayGetLBound"));
     assert_eq!(registry.resolve("pdh.dll", "NonExistentPdhFn"), None);
+}
+
+#[test]
+fn symbols_audit_classifies_bundled_sidecar_dlls_without_missing() {
+    let reg = SymbolRegistry::full();
+    for dll in [
+        "msvcp140.dll",
+        "concrt140.dll",
+        "comctl32.dll",
+        "d3d9.dll",
+        "xaudio2_9.dll",
+        "d3d12core.dll",
+    ] {
+        assert!(is_bundled_sidecar_dll(dll), "expected bundled: {dll}");
+    }
+    assert!(!is_bundled_sidecar_dll("kernel32.dll"));
+    assert!(!is_bundled_sidecar_dll("unknown_foreign.dll"));
+
+    // Simbol native di vcruntime140.dll tetap Ready, sementara simbol yang dipangkas tidak Ready.
+    assert!(reg.resolve("vcruntime140.dll", "__C_specific_handler").is_some());
+    assert_eq!(
+        reg.resolve("msvcp140.dll", "?_Xlength_error@std@@YAXPEBD@Z"),
+        None
+    );
+    assert_eq!(
+        reg.resolve("concrt140.dll", "?wait@Concurrency@@YAXI@Z"),
+        None
+    );
+    assert_eq!(reg.resolve("comctl32.dll", "InitCommonControlsEx"), None);
+    assert_eq!(reg.resolve("d3d9.dll", "Direct3DCreate9Ex"), None);
+
+    let mut imports = ImportTable::default();
+    imports.libraries.push(make_lib("KERNEL32.DLL", "kernel32.dll"));
+    imports.libraries.push(make_lib("VCRUNTIME140.DLL", "vcruntime140.dll"));
+    imports.libraries.push(make_lib("MSVCP140.DLL", "msvcp140.dll"));
+    imports.libraries.push(make_lib("D3D9.DLL", "d3d9.dll"));
+    imports.libraries.push(make_lib("FOREIGN.DLL", "foreign.dll"));
+    imports.symbols.push(ImportedSymbol {
+        library_index: 0,
+        lookup: SymbolLookup::Name("ExitProcess"),
+        iat_slot_rva: RelativeVirtualAddress::new(0x2000),
+    });
+    imports.symbols.push(ImportedSymbol {
+        library_index: 1,
+        lookup: SymbolLookup::Name("memcpy"),
+        iat_slot_rva: RelativeVirtualAddress::new(0x2008),
+    });
+    imports.symbols.push(ImportedSymbol {
+        library_index: 2,
+        lookup: SymbolLookup::Name("?_Xlength_error@std@@YAXPEBD@Z"),
+        iat_slot_rva: RelativeVirtualAddress::new(0x2010),
+    });
+    imports.symbols.push(ImportedSymbol {
+        library_index: 3,
+        lookup: SymbolLookup::Name("Direct3DCreate9Ex"),
+        iat_slot_rva: RelativeVirtualAddress::new(0x2018),
+    });
+    imports.symbols.push(ImportedSymbol {
+        library_index: 4,
+        lookup: SymbolLookup::Name("UnknownExport"),
+        iat_slot_rva: RelativeVirtualAddress::new(0x2020),
+    });
+
+    let report = reg.audit_imports(&imports);
+    assert_eq!(report.ready_count, 2);
+    assert_eq!(report.bundled_count, 2);
+    assert_eq!(report.missing_count, 1);
+    assert!(matches!(report.entries[0].status, SymbolStatus::Ready(_)));
+    assert!(matches!(report.entries[1].status, SymbolStatus::Ready(_)));
+    assert_eq!(report.entries[2].status, SymbolStatus::Bundled);
+    assert_eq!(report.entries[3].status, SymbolStatus::Bundled);
+    assert_eq!(report.entries[4].status, SymbolStatus::Missing);
 }

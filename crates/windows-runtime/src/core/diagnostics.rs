@@ -40,6 +40,7 @@ pub fn format_inspect_report<W: Write>(
     for entry in &report.entries {
         let label = match entry.status {
             crate::symbols::SymbolStatus::Ready(_) => "READY",
+            crate::symbols::SymbolStatus::Bundled => "BUNDLED",
             crate::symbols::SymbolStatus::Missing => "MISSING",
         };
         match entry.lookup {
@@ -51,11 +52,19 @@ pub fn format_inspect_report<W: Write>(
             }
         }
     }
-    writeln!(
-        writer,
-        "Summary: {} ready, {} missing",
-        report.ready_count, report.missing_count
-    )
+    if report.bundled_count > 0 {
+        writeln!(
+            writer,
+            "Summary: {} ready, {} bundled, {} missing",
+            report.ready_count, report.bundled_count, report.missing_count
+        )
+    } else {
+        writeln!(
+            writer,
+            "Summary: {} ready, {} missing",
+            report.ready_count, report.missing_count
+        )
+    }
 }
 
 /// format_missing_symbol - Menulis pesan trap simbol hilang ke formatter target.
@@ -203,6 +212,7 @@ mod tests {
         let mut report = ImportAuditReport {
             entries: SmallVec::new(),
             ready_count: 2,
+            bundled_count: 0,
             missing_count: 1,
         };
         let mut k32 = SmallVec::<[u8; 32]>::new();
@@ -240,5 +250,48 @@ mod tests {
         let lowered = out.to_ascii_lowercase();
         assert!(!lowered.contains("dolphin"));
         assert!(!lowered.contains("shadow"));
+    }
+
+    #[test]
+    fn diagnostics_format_inspect_report_emits_bundled_tag_and_conditional_summary() {
+        let bytes = minimal_pe_bytes();
+        let pe = match PortableExecutable::parse(&bytes) {
+            Ok(p) => p,
+            Err(err) => panic!("expected valid PE32+, got: {err:?}"),
+        };
+        let mut dll = SmallVec::<[u8; 32]>::new();
+        dll.extend_from_slice(b"msvcp140.dll");
+        let mut report = ImportAuditReport {
+            entries: SmallVec::new(),
+            ready_count: 1,
+            bundled_count: 1,
+            missing_count: 0,
+        };
+        report.entries.push(AuditedSymbol {
+            library_name: "kernel32.dll",
+            canonical_library: SmallVec::from_slice(b"kernel32.dll"),
+            lookup: SymbolLookup::Name("ExitProcess"),
+            iat_slot_rva: RelativeVirtualAddress::new(0x2000),
+            status: SymbolStatus::Ready(SymbolId::ExitProcess),
+        });
+        report.entries.push(AuditedSymbol {
+            library_name: "msvcp140.dll",
+            canonical_library: dll,
+            lookup: SymbolLookup::Name("?_Xlength_error@std@@YAXPEBD@Z"),
+            iat_slot_rva: RelativeVirtualAddress::new(0x2008),
+            status: SymbolStatus::Bundled,
+        });
+        let mut out = String::new();
+        assert!(format_inspect_report(&mut out, &pe, &report).is_ok());
+        assert!(out.contains("  [BUNDLED] msvcp140.dll!?_Xlength_error@std@@YAXPEBD@Z\n"));
+        assert!(out.ends_with("Summary: 1 ready, 1 bundled, 0 missing\n"));
+
+        // Saat bundled_count == 0, format lama tetap dipertahankan tanpa kata "bundled".
+        report.entries.pop();
+        report.bundled_count = 0;
+        out.clear();
+        assert!(format_inspect_report(&mut out, &pe, &report).is_ok());
+        assert!(!out.contains("bundled"));
+        assert!(out.ends_with("Summary: 1 ready, 0 missing\n"));
     }
 }
