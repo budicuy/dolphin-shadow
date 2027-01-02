@@ -758,23 +758,34 @@ pub(crate) extern "win64" fn user32_get_dc(hwnd: u64) -> u64 {
     } else {
         DESKTOP_WINDOW_HANDLE
     };
-    let mut g = state_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let hdc = g.next_dc_handle;
-    g.next_dc_handle = g.next_dc_handle.checked_add(1).unwrap_or(DC_HANDLE_BASE);
-    if g.dc_windows.len() >= MAX_TRACKED_DCS {
-        let _ = g.dc_windows.remove(0);
+    let (hdc, evicted_hdc) = {
+        let mut g = state_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let hdc = g.next_dc_handle;
+        g.next_dc_handle = g.next_dc_handle.checked_add(1).unwrap_or(DC_HANDLE_BASE);
+        let evicted = if g.dc_windows.len() >= MAX_TRACKED_DCS {
+            Some(g.dc_windows.remove(0).0)
+        } else {
+            None
+        };
+        g.dc_windows.push((hdc, target_hwnd));
+        (hdc, evicted)
+    };
+    if let Some(old_hdc) = evicted_hdc {
+        crate::win32::gdi32::delete_dc_clip(old_hdc);
     }
-    g.dc_windows.push((hdc, target_hwnd));
     hdc
 }
 pub(super) extern "win64" fn user32_release_dc(_hwnd: u64, hdc: u64) -> i32 {
     if hdc == 0 {
         return 0;
     }
-    let mut g = state_lock().lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(pos) = g.dc_windows.iter().rposition(|&(h, _)| h == hdc) {
-        let _ = g.dc_windows.swap_remove(pos);
+    {
+        let mut g = state_lock().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = g.dc_windows.iter().rposition(|&(h, _)| h == hdc) {
+            let _ = g.dc_windows.swap_remove(pos);
+        }
     }
+    crate::win32::gdi32::delete_dc_clip(hdc);
     1
 }
 pub(crate) fn release_dc_internal(hwnd: u64, hdc: u64) -> i32 {

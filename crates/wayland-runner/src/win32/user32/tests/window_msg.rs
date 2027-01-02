@@ -895,3 +895,71 @@ use super::*;
         assert!(should_skip_eager_toplevel(0x1000_0000, 0x0008_0000));
         assert!(should_skip_eager_toplevel(0x1000_0000, 0x0800_0000));
     }
+
+    #[test]
+    fn user32_destroy_window_cleans_up_prop_store_and_dc_clip_entries() {
+        let make_win = |cls: &str| -> u64 {
+            let cls_w: Vec<u16> = cls.encode_utf16().chain(core::iter::once(0)).collect();
+            let wc = WndClassExWLayout {
+                cb_size: 80,
+                style: 0,
+                wnd_proc: 0,
+                cls_extra: 0,
+                wnd_extra: 0,
+                instance: 0x2000,
+                icon: 0,
+                cursor: 0,
+                background: 0,
+                menu_name: core::ptr::null(),
+                class_name: cls_w.as_ptr(),
+                icon_sm: 0,
+            };
+            assert_ne!(user32_register_class_ex_w(&wc), 0);
+            let hwnd = user32_create_window_ex_w(
+                0,
+                cls_w.as_ptr(),
+                core::ptr::null(),
+                0,
+                0,
+                0,
+                120,
+                80,
+                0,
+                0,
+                0x2000,
+                core::ptr::null_mut(),
+            );
+            assert_ne!(hwnd, 0);
+            hwnd
+        };
+        let hwnd_a = make_win("PropClipWinA");
+        let hwnd_b = make_win("PropClipWinB");
+        let key: Vec<u16> = "TestPropKey\0".encode_utf16().collect();
+        assert_eq!(stubs::u32_set_prop_w(hwnd_a, key.as_ptr(), 0x1111), 1);
+        assert_eq!(stubs::u32_set_prop_w(hwnd_b, key.as_ptr(), 0x2222), 1);
+
+        let hdc_a = message_pump::user32_get_dc(hwnd_a);
+        let hdc_b = message_pump::user32_get_dc(hwnd_b);
+        crate::win32::gdi32::insert_dc_clip_for_test(hdc_a);
+        crate::win32::gdi32::insert_dc_clip_for_test(hdc_b);
+
+        // 1. ReleaseDC membersihkan dc_clip_table untuk hdc_b saja.
+        assert_eq!(message_pump::user32_release_dc(hwnd_b, hdc_b), 1);
+        assert!(!crate::win32::gdi32::dc_clip_contains_for_test(hdc_b));
+        assert!(crate::win32::gdi32::dc_clip_contains_for_test(hdc_a));
+
+        // 2. DestroyWindow(hwnd_a) membersihkan prop_store & dc_clip_table milik hwnd_a tanpa mengganggu hwnd_b.
+        assert_eq!(window::user32_destroy_window(hwnd_a), 1);
+        assert_eq!(stubs::u32_get_prop_w(hwnd_a, key.as_ptr()), 0);
+        assert_eq!(stubs::u32_get_prop_w(hwnd_b, key.as_ptr()), 0x2222);
+        assert!(!crate::win32::gdi32::dc_clip_contains_for_test(hdc_a));
+
+        // 3. Eviksi MAX_TRACKED_DCS pada user32_get_dc membersihkan dc_clip_table milik DC tertua.
+        let hdc_oldest = message_pump::user32_get_dc(hwnd_b);
+        crate::win32::gdi32::insert_dc_clip_for_test(hdc_oldest);
+        for _ in 0..MAX_TRACKED_DCS {
+            let _ = message_pump::user32_get_dc(hwnd_b);
+        }
+        assert!(!crate::win32::gdi32::dc_clip_contains_for_test(hdc_oldest));
+        assert_eq!(window::user32_destroy_window(hwnd_b), 1);
+    }

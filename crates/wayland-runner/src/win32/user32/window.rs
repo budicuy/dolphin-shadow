@@ -638,10 +638,23 @@ pub(super) extern "win64" fn user32_destroy_window(hwnd: u64) -> i32 {
         guard.capture_hwnd = 0;
     }
     guard.message_only_hwnds.retain(|&h| h != hwnd);
-    guard.dc_windows.retain(|&(_, h)| h != hwnd);
+    let mut removed_dcs: smallvec::SmallVec<[u64; 8]> = smallvec::SmallVec::new();
+    guard.dc_windows.retain(|&(hdc, h)| {
+        if h == hwnd {
+            removed_dcs.push(hdc);
+            false
+        } else {
+            true
+        }
+    });
     guard.hwnd_owner_tids.retain(|&(h, _)| h != hwnd);
     guard.timers.retain(|t| t.hwnd != hwnd);
     super::window_ipc::publish_windows_snapshot(&guard);
+    drop(guard);
+    super::stubs::cleanup_window_props(hwnd);
+    for hdc in removed_dcs {
+        crate::win32::gdi32::delete_dc_clip(hdc);
+    }
     linux_host::trace_named_call("user32.dll", "DestroyWindow", 1);
     1
 }

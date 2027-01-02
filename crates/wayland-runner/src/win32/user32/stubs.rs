@@ -49,6 +49,13 @@ fn prop_store() -> &'static Mutex<HashMap<(u64, PropKey), u64>> {
     STORE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+pub(super) fn cleanup_window_props(hwnd: u64) {
+    prop_store()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|(h, _), _| *h != hwnd);
+}
+
 fn registered_messages() -> &'static Mutex<HashMap<Vec<u16>, u32>> {
     static MSGS: OnceLock<Mutex<HashMap<Vec<u16>, u32>>> = OnceLock::new();
     MSGS.get_or_init(|| Mutex::new(HashMap::new()))

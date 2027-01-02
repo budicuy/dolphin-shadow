@@ -74,6 +74,22 @@ fn font_table() -> &'static Mutex<HashMap<u64, [u8; LOGFONTW_SIZE]>> {
     TABLE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+pub(super) fn delete_font_handle(obj: u64) -> bool {
+    font_table()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&obj)
+        .is_some()
+}
+
+#[cfg(test)]
+pub(super) fn font_table_contains_for_test(obj: u64) -> bool {
+    font_table()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains_key(&obj)
+}
+
 static NEXT_GDI_OBJ: AtomicU64 = AtomicU64::new(0x0003_0001);
 
 pub(super) fn alloc_gdi_handle() -> u64 {
@@ -158,6 +174,22 @@ pub(super) fn delete_dc_clip(hdc: u64) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&hdc);
+}
+
+#[cfg(test)]
+pub(super) fn insert_dc_clip_for_test(hdc: u64) {
+    dc_clip_table()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(hdc, RegionRecord::normalized(0, 0, 10, 10));
+}
+
+#[cfg(test)]
+pub(super) fn dc_clip_contains_for_test(hdc: u64) -> bool {
+    dc_clip_table()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains_key(&hdc)
 }
 
 extern "win64" fn gdi_select_clip_rgn(hdc: u64, hrgn: u64) -> i32 {

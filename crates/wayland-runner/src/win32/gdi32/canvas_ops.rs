@@ -182,6 +182,16 @@ fn premul_bgra_into(dst: &mut Vec<u8>, src: &[u8]) {
     }
 }
 
+const PREMUL_SCRATCH_CAP_BYTES: usize = 4 * 1024 * 1024;
+const PREMUL_SCRATCH_TARGET_BYTES: usize = 1024 * 1024;
+
+/// shrink_scratch_if_oversized - Menyusutkan buffer scratch premul setelah frame raksasa selesai.
+pub(super) fn shrink_scratch_if_oversized(buf: &mut Vec<u8>) {
+    if buf.capacity() > PREMUL_SCRATCH_CAP_BYTES && buf.len() < PREMUL_SCRATCH_TARGET_BYTES {
+        buf.shrink_to(PREMUL_SCRATCH_TARGET_BYTES);
+    }
+}
+
 /// with_window_surface_premul - Mengakses permukaan premultiplied `ARGB8888` memakai buffer thread-local tanpa alokasi per-frame.
 pub fn with_window_surface_premul<R>(
     top_hwnd: u64,
@@ -201,7 +211,9 @@ pub fn with_window_surface_premul<R>(
             premul_bgra_into(&mut scratch, &surf.pixels);
             (surf.width, surf.height)
         };
-        Some(f(w, h, &scratch))
+        let out = f(w, h, &scratch);
+        shrink_scratch_if_oversized(&mut scratch);
+        Some(out)
     })
 }
 

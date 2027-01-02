@@ -585,4 +585,29 @@ mod ext_tests {
         let _ = delete_object(hbm);
         let _ = gdi32_delete_dc(hdc);
     }
+
+    #[test]
+    fn gdi32_delete_object_removes_font_table_entry() {
+        let mut lf = [0u8; 92];
+        lf[0..4].copy_from_slice(&(-16i32).to_le_bytes());
+        let hfont = stubs::gdi_create_font_indirect_w(lf.as_ptr());
+        assert_ne!(hfont, 0);
+        assert!(stubs::font_table_contains_for_test(hfont));
+        assert_eq!(gdi32_delete_object(hfont), 1);
+        assert!(!stubs::font_table_contains_for_test(hfont), "DeleteObject must remove font_table entry");
+    }
+
+    #[test]
+    fn gdi32_premul_scratch_shrinks_after_oversized_blit() {
+        let mut buf = Vec::with_capacity(8 * 1024 * 1024);
+        buf.resize(512 * 1024, 0u8);
+        canvas_ops::shrink_scratch_if_oversized(&mut buf);
+        assert!(buf.capacity() <= 1024 * 1024 + 4096, "oversized scratch must shrink toward 1 MiB");
+        // Saat frame aktif masih besar (>= 1 MiB), kapasitas tidak disusutkan secara prematur.
+        let mut big = Vec::with_capacity(6 * 1024 * 1024);
+        big.resize(2 * 1024 * 1024, 0u8);
+        let cap_before = big.capacity();
+        canvas_ops::shrink_scratch_if_oversized(&mut big);
+        assert_eq!(big.capacity(), cap_before);
+    }
 }

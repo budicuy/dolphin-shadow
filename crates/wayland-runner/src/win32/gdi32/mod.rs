@@ -185,8 +185,24 @@ extern "win64" fn gdi32_swap_buffers(_hdc: u64) -> i32 {
 }
 extern "win64" fn gdi32_delete_object(obj: u64) -> i32 {
     canvas::delete_gdi_object(obj);
+    let _ = stubs::delete_font_handle(obj);
     let _ = stubs::delete_region_handle(obj);
     bitmap_dib::delete_object(obj).unwrap_or(1)
+}
+
+/// delete_dc_clip - Menghapus state clipping DC saat `ReleaseDC`, eviksi DC, atau `DestroyWindow`.
+pub(crate) fn delete_dc_clip(hdc: u64) {
+    stubs::delete_dc_clip(hdc);
+}
+
+#[cfg(test)]
+pub(crate) fn insert_dc_clip_for_test(hdc: u64) {
+    stubs::insert_dc_clip_for_test(hdc);
+}
+
+#[cfg(test)]
+pub(crate) fn dc_clip_contains_for_test(hdc: u64) -> bool {
+    stubs::dc_clip_contains_for_test(hdc)
 }
 extern "win64" fn gdi32_create_bitmap(
     width: i32,
