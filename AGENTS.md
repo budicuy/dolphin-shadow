@@ -79,9 +79,9 @@ Referensi metodologi: [The Rust Performance Book](https://nnethercote.github.io/
 - **Peta Direktori Kanonik (5 Crate Tetap):**
   - `crates/portable-executable/src/`: parser PE32+ `#![no_std]`.
   - `crates/windows-runtime/src/`: 5 domain `#![no_std]` (`core/`, `sync/`, `input/`, `net_crypto/`, `symbols/`).
-  - `crates/linux-host/src/`: lapisan host (`debug/`, `platform/`, `runtime/`, `ipc/`) dan proyeksi ABI non-grafis (`win32/{handles.rs, guest_mem.rs, kernel32/, ntdll/, advapi32/, msvcrt/, ws2_32/, crypt32/, dwrite/, shell/, misc/}`).
+  - `crates/linux-host/src/`: lapisan host (`debug/`, `platform/`, `runtime/`, `ipc/`) dan proyeksi ABI non-grafis (`win32/{handles.rs, guest_mem.rs, export_tables/, kernel32/, ntdll/, advapi32/, msvcrt/, ws2_32/, crypt32/, dwrite/, shell/, misc/}`, dengan struct ABI & translasi Winsock2 terpisah di `ws2_32/abi.rs`).
   - `crates/executable-runner/`: runner statis `#![no_std]` dan suite E2E berdomain di `tests/`.
-  - `crates/wayland-runner/src/`: adapter host (`cli.rs`, `debug.rs`, `backend/{wayland, vulkan, audio, input, process, net_crypto}/`) dan proyeksi ABI grafis/input/COM (`win32/{user32/, gdi32/, winhttp/, ole/, input_api/}`).
+  - `crates/wayland-runner/src/`: adapter host (`cli/`, `debug.rs`, `launch_env.rs`, `doctor.rs`, `graphics_sync.rs`, `profile.rs`, `backend/{wayland, vulkan, audio, input, process, net_crypto}/`, dengan pump/dispatch/teardown Wayland terpisah di `backend/wayland/display_pump.rs`) dan proyeksi ABI grafis/input/COM (`win32/{user32/, gdi32/, winhttp/, ole/, input_api/}`).
   - Seluruh sub-direktori modul memakai konvensi `<folder>/mod.rs` agar tiap subsistem dan DLL berdiri mandiri dalam satu folder (bukan pasangan `<nama>.rs` + `<nama>/`).
 - **Satu Rumah Kanonik per DLL Windows:**
   - Satu DLL dilarang tersebar di beberapa folder berbeda dan wajib memiliki tepat satu resolver publik (`resolve_<dll>_symbol`).

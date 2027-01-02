@@ -1,0 +1,54 @@
+# Template profil eksternal dolphin-shadow (`profiles/<id>.conf`).
+# Salin file ini menjadi `profiles/<id>.conf` (repo) atau
+# `~/.config/dolphin-shadow/profiles/<id>.conf` (user override).
+# ID profil (`<id>`) hanya boleh memuat `[a-zA-Z0-9_-]`.
+# File berakhiran `.conf.example` diabaikan otomatis oleh scanner profil.
+
+# [Wajib] Daftar nama basename executable Windows (case-insensitive ASCII, pisahkan koma).
+match_exe = GameLauncher.exe, Game-Win64-Shipping.exe
+
+# [Opsional] Argumen command line guest default (ditambahkan jika belum diberikan user).
+# Mendukung tanda kutip ganda untuk argumen dengan spasi.
+default_args = -SkipSplash "-popupwindow"
+
+# [Opsional] Variabel environment khusus game (boleh diulang beberapa baris).
+# Format: `env = KEY=VALUE` (tanda `=` di bagian VALUE tetap utuh).
+# Denylist keamanan & debug (DITOLAK oleh parser, case-insensitive):
+#   Prefix: LD_*, WIN64_*, XDG_*
+#   Exact : DEBUG_INFO, DXVK_LOG_LEVEL, VKD3D_DEBUG, VKD3D_SHADER_DEBUG,
+#           PROFILE, PREFIX, GPU, WINEPREFIX, STEAM_COMPAT_DATA_PATH,
+#           BLOCK_FIRST_REQ, STUB_WINTRUST, COMPAT_BUILTIN_DOS_STUB,
+#           ELEVATED_TOKEN, PATH, HOME, WAYLAND_DISPLAY
+env = MESA_SHADER_CACHE_MAX_SIZE=20G
+env = DXVK_CONFIG=d3d11.maxFrameLatency=1
+env = VKD3D_CONFIG=force_static_cbv
+
+# [Opsional] Mode penanganan Virtual SCM / driver perangkat (`safe` atau `host`).
+driver_mode = safe
+
+# [Opsional] Aktifkan stub katalog `wintrust.dll` untuk `CryptCATAdmin*` (`true`/`false`).
+stub_wintrust = false
+
+# [Opsional] Aktifkan penanda DOS stub kompatibilitas pada DLL sintetis (`true`/`false`).
+compat_builtin_dos_stub = false
+
+# [Opsional] Emulasikan token proses terelevasi (`TokenElevation=1`, `IsUserAnAdmin=1`).
+elevated_token = false
+
+# [Opsional] Luncurkan lewat `steam.exe` shim di `system32` (memerlukan ThinPrefix).
+use_steam_shim = false
+
+# [Opsional] Nama proses induk sintetis untuk snapshot proses (`CreateToolhelp32Snapshot`).
+emulate_parent_process = steam.exe
+
+# [Opsional] Tolak `connect`/`send` TCP non-loopback pertama dengan `WSAECONNREFUSED`.
+block_first_net_req = false
+
+# [Opsional] Basename executable yang ditolak spawn oleh `CreateProcess*` (pisahkan koma).
+disabled_exes = CrashReporter.exe
+
+# [Opsional] Basename DLL yang diprioritaskan dari `C:\windows\system32\` (pisahkan koma).
+system32_override_dlls = d3d12.dll, d3d12core.dll
+
+# [Opsional] Akhiran path file virtual read-only 0-byte pada batas separator (pisahkan koma).
+virtual_files = ThirdParty/WebView/usebitmap.flag
