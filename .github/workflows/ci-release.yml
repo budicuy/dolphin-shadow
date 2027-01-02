@@ -195,12 +195,21 @@ jobs:
         run: |
           set -euo pipefail
           (cd dist && sha256sum -c *.sha256)
-          file target/release/dolphin-shadow | grep -q "with debug_info"
+          if llvm-readelf -SW target/dist/dolphin-shadow | grep -Eq '\.debug_(info|line|abbrev|str|loc|ranges|aranges|frame|rnglists|loclists|addr|line_str)|\.symtab'; then
+            echo "error: target/dist/dolphin-shadow must be fully stripped" >&2
+            exit 1
+          fi
           TMP_CHK="$(mktemp -d)"
           trap 'rm -rf "${TMP_CHK}"' EXIT
           tar --zstd -xf dist/*.tar.zst -C "${TMP_CHK}"
           PKG_DIR="$(find "${TMP_CHK}" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
           test -x "${PKG_DIR}/dolphin-shadow"
+          if llvm-readelf -SW "${PKG_DIR}/dolphin-shadow" | grep -Eq '\.debug_(info|line|abbrev|str|loc|ranges|aranges|frame|rnglists|loclists|addr|line_str)|\.symtab'; then
+            echo "error: packaged dolphin-shadow must be fully stripped" >&2
+            exit 1
+          fi
+          cargo build --release -p wayland-runner
+          file target/release/dolphin-shadow | grep -q "with debug_info"
           test -f "${PKG_DIR}/steam.exe"
           test -f "${PKG_DIR}/THIRD_PARTY_NOTICES.md"
           test -f "${PKG_DIR}/version"

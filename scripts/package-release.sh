@@ -65,7 +65,7 @@ for dll in "${WINE_RT_DLLS[@]}"; do
 done
 
 bash "${REPO_ROOT}/tools/steam-shim/build.sh"
-(cd "${REPO_ROOT}" && cargo build --release -p wayland-runner)
+(cd "${REPO_ROOT}" && cargo build --profile dist -p wayland-runner)
 
 PKG_NAME="dolphin-shadow-${RELEASE_VERSION}-linux-x86_64-v3"
 mkdir -p "${OUT_DIR}"
@@ -75,9 +75,18 @@ trap 'rm -rf "${STAGE_ROOT}"' EXIT
 STAGE="${STAGE_ROOT}/${PKG_NAME}"
 mkdir -p "${STAGE}/profiles" "${STAGE}/lib/dxvk" "${STAGE}/lib/vkd3d-proton" "${STAGE}/lib/wine-runtime"
 
-# Strip ONLY the staged copy so target/release/dolphin-shadow keeps debuginfo for gdb/llvm-symbolizer.
-install -m 0755 "${REPO_ROOT}/target/release/dolphin-shadow" "${STAGE}/dolphin-shadow"
-strip --strip-unneeded "${STAGE}/dolphin-shadow"
+# Package the fat-LTO stripped dist binary so target/release/dolphin-shadow keeps debuginfo for gdb/llvm-symbolizer.
+install -m 0755 "${REPO_ROOT}/target/dist/dolphin-shadow" "${STAGE}/dolphin-shadow"
+if command -v llvm-readelf >/dev/null 2>&1; then
+    READELF_BIN="llvm-readelf"
+else
+    READELF_BIN="readelf"
+fi
+if "${READELF_BIN}" -SW "${STAGE}/dolphin-shadow" | grep -Eq '\.debug_(info|line|abbrev|str|loc|ranges|aranges|frame|rnglists|loclists|addr|line_str)|\.symtab'; then
+    echo "error: dist binary still contains DWARF debug sections or .symtab" >&2
+    exit 1
+fi
+ls -lh "${STAGE}/dolphin-shadow"
 
 install -m 0755 "${REPO_ROOT}/tools/steam-shim/build/steam.exe" "${STAGE}/steam.exe"
 for prof in "${REPO_ROOT}/profiles/"*.conf; do

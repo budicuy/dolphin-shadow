@@ -1,7 +1,7 @@
 // Copyright (c) budicuy by dolphin developer 2026
 //! Implementasi intrinsik memori C-ABI (`memcpy`, `memmove`, `memset`, `memcmp`, `bcmp`) untuk `-nostdlib`.
 
-use core::ffi::c_void;
+use core::ffi::{c_char, c_void};
 
 /// memcpy - Menyalin `count` byte dari `src` ke `dst` (tidak boleh tumpang tindih).
 ///
@@ -143,4 +143,29 @@ pub unsafe extern "C" fn memcmp(left: *const c_void, right: *const c_void, count
 pub unsafe extern "C" fn bcmp(left: *const c_void, right: *const c_void, count: usize) -> i32 {
     // SAFETY: Syarat keamanan identik dengan `memcmp`.
     unsafe { memcmp(left, right, count) }
+}
+
+/// strlen - Menghitung panjang string C null-terminated untuk target `-nostdlib` di bawah LTO penuh.
+///
+/// # Parameters
+/// - `text`: Pointer string C null-terminated yang valid.
+///
+/// # Returns
+/// Jumlah byte sebelum terminator `\0`.
+///
+/// # Safety
+/// `text` harus non-null, valid, dan memiliki byte terminator `\0`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn strlen(text: *const c_char) -> usize {
+    let bytes = text.cast::<u8>();
+    let mut len = 0usize;
+    loop {
+        // SAFETY: Pemanggil menjamin `text` valid dan null-terminated; `black_box` mencegah
+        // LLVM `LoopIdiomRecognize` melipat loop menjadi rekursi `strlen` pada LTO penuh.
+        let byte = core::hint::black_box(unsafe { bytes.add(len).read() });
+        if byte == 0 {
+            return len;
+        }
+        len += 1;
+    }
 }
