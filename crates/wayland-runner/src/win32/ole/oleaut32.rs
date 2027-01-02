@@ -3,6 +3,7 @@
 
 use super::*;
 use core::sync::atomic::Ordering;
+use linux_host::win32::guest_mem;
 
 use portable_executable::{SymbolLookup, VirtualAddress};
 
@@ -42,10 +43,8 @@ pub(super) extern "win64" fn ole_co_set_proxy_blanket(_a: u64, _b: u32, _c: u32,
     S_OK
 }
 pub(super) extern "win64" fn ole_co_get_context_token(token_out: *mut u64) -> u32 {
-    if !token_out.is_null() {
-        // SAFETY: `token_out` writable 8 byte.
-        unsafe { token_out.write(0) };
-    }
+    // SAFETY: `token_out` dicek null oleh `guest_mem::write_out_u64`.
+    unsafe { guest_mem::write_out_u64(token_out, 0) };
     CO_E_NOTINITIALIZED
 }
 pub(super) extern "win64" fn ole_co_create_guid(guid_out: *mut GuidLayout) -> u32 {
@@ -56,12 +55,15 @@ pub(super) extern "win64" fn ole_co_create_guid(guid_out: *mut GuidLayout) -> u3
     let bytes = n.to_le_bytes();
     // SAFETY: `guid_out` writable 16 byte.
     unsafe {
-        guid_out.write(GuidLayout {
-            data1: u32::try_from(n & 0xFFFF_FFFF).unwrap_or(1),
-            data2: 0x4000,
-            data3: 0x8000,
-            data4: bytes,
-        });
+        guest_mem::write_opt(
+            guid_out,
+            GuidLayout {
+                data1: u32::try_from(n & 0xFFFF_FFFF).unwrap_or(1),
+                data2: 0x4000,
+                data3: 0x8000,
+                data4: bytes,
+            },
+        );
     }
     S_OK
 }
@@ -90,26 +92,29 @@ pub(super) extern "win64" fn ole_iid_from_string(
     if lpsz.is_null() {
         // SAFETY: `lpiid` non-null writable 16 byte.
         unsafe {
-            lpiid.write_unaligned(GuidLayout {
-                data1: 0,
-                data2: 0,
-                data3: 0,
-                data4: [0; 8],
-            })
-        };
+            guest_mem::write_opt(
+                lpiid,
+                GuidLayout {
+                    data1: 0,
+                    data2: 0,
+                    data3: 0,
+                    data4: [0; 8],
+                },
+            );
+        }
         return S_OK;
     }
     let mut w = [0u16; 38];
     for (i, slot) in w.iter_mut().enumerate() {
         // SAFETY: `lpsz` adalah string GUID UTF-16LE NUL-terminated.
-        let c = unsafe { lpsz.add(i).read_unaligned() };
+        let c = unsafe { guest_mem::read_opt(lpsz.add(i)) }.unwrap_or(0);
         if c == 0 {
             return CO_E_IIDSTRING;
         }
         *slot = c;
     }
     // SAFETY: 38 UTF-16 code units sudah terverifikasi non-NUL; wajib cek NUL terminator di indeks 38.
-    if unsafe { lpsz.add(38).read_unaligned() } != 0 {
+    if unsafe { guest_mem::read_opt(lpsz.add(38)) }.unwrap_or(1) != 0 {
         return CO_E_IIDSTRING;
     }
     if w[0] != u16::from(b'{')
@@ -138,12 +143,15 @@ pub(super) extern "win64" fn ole_iid_from_string(
     }
     // SAFETY: `lpiid` non-null writable 16 byte.
     unsafe {
-        lpiid.write_unaligned(GuidLayout {
-            data1: d1,
-            data2: u16::try_from(d2).unwrap_or(0),
-            data3: u16::try_from(d3).unwrap_or(0),
-            data4: d4,
-        });
+        guest_mem::write_opt(
+            lpiid,
+            GuidLayout {
+                data1: d1,
+                data2: u16::try_from(d2).unwrap_or(0),
+                data3: u16::try_from(d3).unwrap_or(0),
+                data4: d4,
+            },
+        );
     }
     S_OK
 }
@@ -153,7 +161,9 @@ pub(super) extern "win64" fn ole_string_from_guid2(guid: *const GuidLayout, buf:
         return 0;
     }
     // SAFETY: `guid` non-null 16 byte.
-    let g = unsafe { *guid };
+    let Some(g) = (unsafe { guest_mem::read_opt(guid) }) else {
+        return 0;
+    };
     let text = format!(
         "{{{:08X}-{:04X}-{:04X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}}}",
         g.data1, g.data2, g.data3, g.data4[0], g.data4[1], g.data4[2], g.data4[3],
@@ -165,7 +175,7 @@ pub(super) extern "win64" fn ole_string_from_guid2(guid: *const GuidLayout, buf:
         return 0;
     }
     // SAFETY: `buf` writable minimal `wide.len()` unit `u16`.
-    unsafe { core::ptr::copy_nonoverlapping(wide.as_ptr(), buf, wide.len()) };
+    unsafe { guest_mem::copy_to_guest(buf, max_u, &wide) };
     i32::try_from(wide.len()).unwrap_or(0)
 }
 pub(super) extern "win64" fn ole_co_task_mem_alloc(bytes: u64) -> *mut u8 {
@@ -194,7 +204,7 @@ pub(super) extern "win64" fn ole_co_create_instance(
             let req = unsafe { *iid };
             if req != IID_IUNKNOWN && req != IID_IMMDEVICE_ENUMERATOR && req != CLSID_MMDEVICE_ENUMERATOR {
                 // SAFETY: `out` writable 8 byte.
-                unsafe { out.write(core::ptr::null_mut()) };
+                unsafe { guest_mem::write_opt(out, core::ptr::null_mut()) };
                 return E_NOINTERFACE;
             }
         }
@@ -202,19 +212,17 @@ pub(super) extern "win64" fn ole_co_create_instance(
             header: super::com_base::ComHeader::new(&MM_DEVICE_ENUM_VTBL),
         }));
         // SAFETY: `out` writable 8 byte.
-        unsafe { out.write(obj.cast::<u8>()) };
+        unsafe { guest_mem::write_opt(out, obj.cast::<u8>()) };
         S_OK
     } else {
         // SAFETY: `out` writable 8 byte.
-        unsafe { out.write(core::ptr::null_mut()) };
+        unsafe { guest_mem::write_opt(out, core::ptr::null_mut()) };
         CLASS_E_CLASSNOTAVAILABLE
     }
 }
 pub(super) extern "win64" fn ole_co_create_ftm(_outer: *mut u8, out: *mut *mut u8) -> u32 {
-    if !out.is_null() {
-        // SAFETY: `out` writable 8 byte.
-        unsafe { out.write(core::ptr::null_mut()) };
-    }
+    // SAFETY: `out` dicek null oleh `guest_mem::write_opt`.
+    unsafe { guest_mem::write_opt(out, core::ptr::null_mut()) };
     E_NOINTERFACE
 }
 pub(super) extern "win64" fn ole_prop_variant_clear(pv: *mut u8) -> u32 {
@@ -223,23 +231,23 @@ pub(super) extern "win64" fn ole_prop_variant_clear(pv: *mut u8) -> u32 {
     }
     // SAFETY: `PROPVARIANT` Win64 berukuran 24 byte; bebaskan payload `VT_LPWSTR` (31) atau `VT_BLOB` (65).
     unsafe {
-        let vt = pv.cast::<u16>().read_unaligned();
+        let vt = guest_mem::read_opt(pv.cast::<u16>()).unwrap_or(0);
         if vt == 31 {
-            let addr = pv.add(8).cast::<u64>().read_unaligned();
+            let addr = guest_mem::read_opt(pv.add(8).cast::<u64>()).unwrap_or(0);
             if let Ok(u) = usize::try_from(addr)
                 && u != 0
             {
                 co_free(core::ptr::with_exposed_provenance_mut::<u8>(u));
             }
         } else if vt == 65 {
-            let addr = pv.add(16).cast::<u64>().read_unaligned();
+            let addr = guest_mem::read_opt(pv.add(16).cast::<u64>()).unwrap_or(0);
             if let Ok(u) = usize::try_from(addr)
                 && u != 0
             {
                 co_free(core::ptr::with_exposed_provenance_mut::<u8>(u));
             }
         }
-        core::ptr::write_bytes(pv, 0, 24);
+        guest_mem::zero_opt(pv.cast::<[u8; 24]>());
     }
     S_OK
 }
@@ -263,7 +271,7 @@ pub(super) extern "win64" fn oa_sys_alloc_string(s: *const u16) -> *mut u16 {
     let mut len = 0usize;
     while len < 65_536 {
         // SAFETY: `s` null-terminated UTF-16LE.
-        if unsafe { s.add(len).read() } == 0 {
+        if unsafe { guest_mem::read_opt(s.add(len)) }.unwrap_or(0) == 0 {
             break;
         }
         len += 1;
@@ -280,12 +288,14 @@ pub(super) extern "win64" fn oa_sys_alloc_string_len(s: *const u16, len: u32) ->
     }
     // SAFETY: `base` writable sepanjang `total` byte (`4` header panjang + `byte_len` + `2` null).
     unsafe {
-        base.cast::<u32>().write_unaligned(u32::try_from(byte_len).unwrap_or(0));
+        guest_mem::write_opt(base.cast::<u32>(), u32::try_from(byte_len).unwrap_or(0));
         let data_ptr = base.add(4).cast::<u16>();
-        if !s.is_null() && count > 0 {
-            core::ptr::copy_nonoverlapping(s, data_ptr, count);
+        if !s.is_null() && byte_len > 0
+            && let Some(src_bytes) = guest_mem::guest_bytes(s.cast::<u8>(), byte_len)
+        {
+            guest_mem::copy_to_guest(data_ptr.cast::<u8>(), byte_len, src_bytes);
         }
-        data_ptr.add(count).write(0);
+        guest_mem::write_opt(data_ptr.add(count), 0u16);
         data_ptr
     }
 }
@@ -302,7 +312,7 @@ pub(super) extern "win64" fn oa_sys_string_len(bstr: *const u16) -> u32 {
         return 0;
     }
     // SAFETY: Panjang byte BSTR disimpan di `bstr - 4`.
-    let byte_len = unsafe { bstr.cast::<u8>().sub(4).cast::<u32>().read_unaligned() };
+    let byte_len = unsafe { guest_mem::read_opt(bstr.cast::<u8>().sub(4).cast::<u32>()) }.unwrap_or(0);
     byte_len / 2
 }
 pub(super) extern "win64" fn oa_sys_string_byte_len(bstr: *const u16) -> u32 {
@@ -310,7 +320,7 @@ pub(super) extern "win64" fn oa_sys_string_byte_len(bstr: *const u16) -> u32 {
         return 0;
     }
     // SAFETY: Panjang byte BSTR disimpan di `bstr - 4`.
-    unsafe { bstr.cast::<u8>().sub(4).cast::<u32>().read_unaligned() }
+    unsafe { guest_mem::read_opt(bstr.cast::<u8>().sub(4).cast::<u32>()) }.unwrap_or(0)
 }
 pub(super) extern "win64" fn oa_sys_alloc_string_byte_len(psz: *const u8, len: u32) -> *mut u16 {
     let byte_len = usize::try_from(len).unwrap_or(0);
@@ -321,21 +331,21 @@ pub(super) extern "win64" fn oa_sys_alloc_string_byte_len(psz: *const u8, len: u
     }
     // SAFETY: `base` writable sepanjang `total` byte (`4` header panjang + `byte_len` + `2` null).
     unsafe {
-        base.cast::<u32>().write_unaligned(len);
+        guest_mem::write_opt(base.cast::<u32>(), len);
         let data_ptr = base.add(4);
-        if !psz.is_null() && byte_len > 0 {
-            core::ptr::copy_nonoverlapping(psz, data_ptr, byte_len);
+        if !psz.is_null() && byte_len > 0
+            && let Some(src_bytes) = guest_mem::guest_bytes(psz, byte_len)
+        {
+            guest_mem::copy_to_guest(data_ptr, byte_len, src_bytes);
         }
-        data_ptr.add(byte_len).write(0);
-        data_ptr.add(byte_len + 1).write(0);
+        guest_mem::write_opt(data_ptr.add(byte_len), 0u8);
+        guest_mem::write_opt(data_ptr.add(byte_len + 1), 0u8);
         data_ptr.cast::<u16>()
     }
 }
 pub(super) extern "win64" fn oa_variant_init(var: *mut u8) {
-    if !var.is_null() {
-        // SAFETY: `VARIANT` Win64 berukuran 24 byte.
-        unsafe { core::ptr::write_bytes(var, 0, 24) };
-    }
+    // SAFETY: `VARIANT` Win64 berukuran 24 byte dan dicek null oleh `zero_opt`.
+    unsafe { guest_mem::zero_opt(var.cast::<[u8; 24]>()) };
 }
 pub(super) extern "win64" fn oa_variant_clear(var: *mut u8) -> u32 {
     ole_prop_variant_clear(var)
@@ -351,7 +361,7 @@ pub(super) extern "win64" fn oa_variant_change_type(
         return E_INVALIDARG;
     }
     // SAFETY: `vt` disimpan di offset 0 pada `VARIANT` Win64 (24 byte).
-    let src_vt = unsafe { src.cast::<u16>().read_unaligned() };
+    let src_vt = unsafe { guest_mem::read_opt(src.cast::<u16>()) }.unwrap_or(0);
     if src_vt == vt {
         return ole_prop_variant_copy(dst, src);
     }
@@ -430,7 +440,9 @@ pub(super) extern "win64" fn oa_safearray_create(
     let mut total_elems = 1usize;
     for idx in 0..dims_usize {
         // SAFETY: Pemanggil menyediakan `c_dims` entri `SafeArrayBoundLayout` di `rgsabound`.
-        let bound = unsafe { rgsabound.add(idx).read_unaligned() };
+        let Some(bound) = (unsafe { guest_mem::read_opt(rgsabound.add(idx)) }) else {
+            return core::ptr::null_mut();
+        };
         let count = usize::try_from(bound.c_elements).unwrap_or(0);
         let Some(next) = total_elems.checked_mul(count) else {
             return core::ptr::null_mut();
@@ -470,11 +482,10 @@ pub(super) extern "win64" fn oa_safearray_create(
         (*sa).c_locks = 0;
         (*sa)._pad = 0;
         (*sa).pv_data = data_ptr;
-        core::ptr::copy_nonoverlapping(
-            rgsabound.cast::<u8>(),
-            raw_desc.add(24),
-            dims_usize.saturating_mul(core::mem::size_of::<SafeArrayBoundLayout>()),
-        );
+        let bound_bytes = dims_usize.saturating_mul(core::mem::size_of::<SafeArrayBoundLayout>());
+        if let Some(src_bytes) = guest_mem::guest_bytes(rgsabound.cast::<u8>(), bound_bytes) {
+            guest_mem::copy_to_guest(raw_desc.add(24), bound_bytes, src_bytes);
+        }
         sa
     }
 }
@@ -511,13 +522,14 @@ fn safearray_bound_for_dim(psa: *const SafeArrayLayout, dim: u32) -> Option<Safe
     // Urutan Win32 right-to-left: dimensi 1 berada di indeks `c_dims - 1`.
     let idx = usize::try_from(c_dims.checked_sub(dim)?).ok()?;
     // SAFETY: Indeks `idx < c_dims` berada dalam alokasi `rgsabound` di offset 24.
-    Some(unsafe {
-        psa.cast::<u8>()
-            .add(24)
-            .cast::<SafeArrayBoundLayout>()
-            .add(idx)
-            .read_unaligned()
-    })
+    unsafe {
+        guest_mem::read_opt(
+            psa.cast::<u8>()
+                .add(24)
+                .cast::<SafeArrayBoundLayout>()
+                .add(idx),
+        )
+    }
 }
 
 /// oa_safearray_get_ubound - Implementasi ordinal `#19` (`SafeArrayGetUBound`).
@@ -537,7 +549,7 @@ pub(super) extern "win64" fn oa_safearray_get_ubound(
         return DISP_E_BADINDEX;
     };
     // SAFETY: `ubound_out` sudah diverifikasi non-null dan writable 4 byte.
-    unsafe { ubound_out.write_unaligned(upper_i32) };
+    unsafe { guest_mem::write_opt(ubound_out, upper_i32) };
     S_OK
 }
 
@@ -554,7 +566,7 @@ pub(super) extern "win64" fn oa_safearray_get_lbound(
         return DISP_E_BADINDEX;
     };
     // SAFETY: `lbound_out` sudah diverifikasi non-null dan writable 4 byte.
-    unsafe { lbound_out.write_unaligned(bound.l_lbound) };
+    unsafe { guest_mem::write_opt(lbound_out, bound.l_lbound) };
     S_OK
 }
 
@@ -567,13 +579,13 @@ pub(super) extern "win64" fn oa_safearray_access_data(
     }
     if psa.is_null() {
         // SAFETY: `out` sudah diverifikasi non-null dan writable 8 byte.
-        unsafe { out.write(core::ptr::null_mut()) };
+        unsafe { guest_mem::write_opt(out, core::ptr::null_mut()) };
         return E_INVALIDARG;
     }
     // SAFETY: `psa` non-null dan `out` writable 8 byte.
     unsafe {
         (*psa).c_locks = (*psa).c_locks.saturating_add(1);
-        out.write((*psa).pv_data);
+        guest_mem::write_opt(out, (*psa).pv_data);
     }
     S_OK
 }
@@ -586,10 +598,8 @@ pub(super) extern "win64" fn oa_safearray_unaccess_data(psa: *mut SafeArrayLayou
 }
 
 pub(super) extern "win64" fn ole_co_register_init_spy(_spy: *const u8, cookie: *mut u64) -> u32 {
-    if !cookie.is_null() {
-        // SAFETY: `cookie` non-null dan writable 8 byte.
-        unsafe { cookie.write(1) };
-    }
+    // SAFETY: `cookie` dicek null oleh `guest_mem::write_out_u64`.
+    unsafe { guest_mem::write_out_u64(cookie, 1) };
     S_OK
 }
 
@@ -619,7 +629,7 @@ pub(super) extern "win64" fn ole_string_from_clsid(
         return E_OUTOFMEMORY;
     }
     // SAFETY: `lplpsz` sudah diverifikasi non-null dan writable 8 byte.
-    unsafe { lplpsz.write_unaligned(buf) };
+    unsafe { guest_mem::write_opt(lplpsz, buf) };
     S_OK
 }
 
@@ -629,10 +639,8 @@ pub(super) extern "win64" fn ole_create_default_handler(
     _iid: *const GuidLayout,
     out: *mut *mut u8,
 ) -> u32 {
-    if !out.is_null() {
-        // SAFETY: `out` non-null writable 8 byte.
-        unsafe { out.write(core::ptr::null_mut()) };
-    }
+    // SAFETY: `out` dicek null oleh `guest_mem::write_opt`.
+    unsafe { guest_mem::write_opt(out, core::ptr::null_mut()) };
     E_NOTIMPL
 }
 
@@ -641,10 +649,8 @@ pub(super) extern "win64" fn ole_flush_clipboard() -> u32 {
 }
 
 pub(super) extern "win64" fn ole_get_clipboard(out: *mut *mut u8) -> u32 {
-    if !out.is_null() {
-        // SAFETY: `out` non-null writable 8 byte.
-        unsafe { out.write(core::ptr::null_mut()) };
-    }
+    // SAFETY: `out` dicek null oleh `guest_mem::write_opt`.
+    unsafe { guest_mem::write_opt(out, core::ptr::null_mut()) };
     E_NOTIMPL
 }
 
@@ -668,7 +674,9 @@ pub(super) extern "win64" fn ole_release_stg_medium(medium: *mut StgMediumLayout
         return;
     }
     // SAFETY: `medium` non-null menunjuk `STGMEDIUM` 24 byte valid.
-    let m = unsafe { medium.read_unaligned() };
+    let Some(m) = (unsafe { guest_mem::read_opt(medium) }) else {
+        return;
+    };
     if m.punk_for_release.is_null() {
         if m.tymed == 1 && m.data != 0 {
             // TYMED_HGLOBAL: bebas melalui ProcessHeap (`GlobalFree`).
@@ -680,9 +688,9 @@ pub(super) extern "win64" fn ole_release_stg_medium(medium: *mut StgMediumLayout
     } else {
         // SAFETY: `pUnkForRelease` adalah pointer COM `IUnknown*` valid (vtable slot 2 = `Release`).
         unsafe {
-            let vtbl = m.punk_for_release.cast::<*const usize>().read_unaligned();
+            let vtbl = guest_mem::read_opt(m.punk_for_release.cast::<*const usize>()).unwrap_or(core::ptr::null());
             if !vtbl.is_null() {
-                let rel_addr = vtbl.add(2).read_unaligned();
+                let rel_addr = guest_mem::read_opt(vtbl.add(2)).unwrap_or(0);
                 if rel_addr != 0 {
                     let rel_fn: extern "win64" fn(*mut u8) -> u32 =
                         core::mem::transmute(core::ptr::with_exposed_provenance::<()>(rel_addr));
@@ -752,10 +760,10 @@ pub(super) extern "win64" fn oa_sys_realloc_string(pbstr: *mut *mut u16, psz: *c
     }
     let new_bstr = oa_sys_alloc_string(psz);
     // SAFETY: `pbstr` non-null writable pointer ke BSTR lama.
-    let old = unsafe { pbstr.read_unaligned() };
+    let old = unsafe { guest_mem::read_opt(pbstr) }.unwrap_or(core::ptr::null_mut());
     oa_sys_free_string(old);
     // SAFETY: `pbstr` non-null writable.
-    unsafe { pbstr.write_unaligned(new_bstr) };
+    unsafe { guest_mem::write_opt(pbstr, new_bstr) };
     1
 }
 pub(super) extern "win64" fn oa_sys_realloc_string_len(
@@ -768,10 +776,10 @@ pub(super) extern "win64" fn oa_sys_realloc_string_len(
     }
     let new_bstr = oa_sys_alloc_string_len(psz, len);
     // SAFETY: `pbstr` non-null writable pointer ke BSTR lama.
-    let old = unsafe { pbstr.read_unaligned() };
+    let old = unsafe { guest_mem::read_opt(pbstr) }.unwrap_or(core::ptr::null_mut());
     oa_sys_free_string(old);
     // SAFETY: `pbstr` non-null writable.
-    unsafe { pbstr.write_unaligned(new_bstr) };
+    unsafe { guest_mem::write_opt(pbstr, new_bstr) };
     1
 }
 pub(super) extern "win64" fn oa_variant_copy(dst: *mut u8, src: *const u8) -> u32 {
@@ -810,10 +818,8 @@ pub(super) extern "win64" fn oa_safearray_unlock(psa: *mut SafeArrayLayout) -> u
     S_OK
 }
 pub(super) extern "win64" fn oa_get_error_info(_reserved: u32, out: *mut *mut u8) -> u32 {
-    if !out.is_null() {
-        // SAFETY: `out` non-null writable 8 byte.
-        unsafe { out.write(core::ptr::null_mut()) };
-    }
+    // SAFETY: `out` dicek null oleh `guest_mem::write_opt`.
+    unsafe { guest_mem::write_opt(out, core::ptr::null_mut()) };
     1 // S_FALSE (tidak ada error info aktif)
 }
 pub(super) extern "win64" fn oa_set_error_info(_reserved: u32, _perr: *mut u8) -> u32 {

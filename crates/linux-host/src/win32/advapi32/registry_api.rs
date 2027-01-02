@@ -2,6 +2,7 @@
 //! API Win32 Registry, keamanan/ACL, dan resolver ekstensi `advapi32.dll`.
 
 use super::registry_store::*;
+use crate::win32::guest_mem;
 
 pub(super) extern "win64" fn advapi32_reg_delete_value_a(hkey: u64, val_name: *const u8) -> u32 {
     let name = read_ansi_bytes(val_name).unwrap_or_default();
@@ -25,10 +26,8 @@ pub(super) extern "win64" fn advapi32_reg_open_key_a(
     out_hkey: *mut u64,
 ) -> u32 {
     if sub_key.is_null() {
-        if !out_hkey.is_null() {
-            // SAFETY: Pemanggil Win32 menjamin `out_hkey` writable 8 byte.
-            unsafe { out_hkey.write(hkey) };
-        }
+        // SAFETY: `out_hkey` dicek null oleh `guest_mem::write_out_u64`.
+        unsafe { guest_mem::write_out_u64(out_hkey, hkey) };
         return ERROR_SUCCESS;
     }
     advapi32_reg_open_key_ex_a(hkey, sub_key, 0, 0x0002_0019, out_hkey)
@@ -46,17 +45,13 @@ pub(crate) extern "win64" fn advapi32_reg_open_key_ex_a(
     };
     match reg_open_key_inner(hkey, &sub) {
         Some(h) => {
-            if !out_hkey.is_null() {
-                // SAFETY: writable 8 byte.
-                unsafe { out_hkey.write(h) };
-            }
+            // SAFETY: `out_hkey` dicek null oleh `guest_mem::write_out_u64`.
+            unsafe { guest_mem::write_out_u64(out_hkey, h) };
             ERROR_SUCCESS
         }
         None => {
-            if !out_hkey.is_null() {
-                // SAFETY: writable 8 byte.
-                unsafe { out_hkey.write(0) };
-            }
+            // SAFETY: `out_hkey` dicek null oleh `guest_mem::write_out_u64`.
+            unsafe { guest_mem::write_out_u64(out_hkey, 0) };
             ERROR_FILE_NOT_FOUND
         }
     }
@@ -97,24 +92,17 @@ pub(crate) extern "win64" fn advapi32_reg_query_value_ex_a(
     let Some(val) = node.values.iter().find(|v| v.name.eq_ignore_ascii_case(&name)) else {
         return ERROR_FILE_NOT_FOUND;
     };
-    if !type_out.is_null() {
-        // SAFETY: writable 4 byte.
-        unsafe { type_out.write(val.value_type) };
-    }
+    // SAFETY: `type_out` dicek null oleh `guest_mem::write_out_u32`.
+    unsafe { guest_mem::write_out_u32(type_out, val.value_type) };
     let needed = u32::try_from(val.data.len()).unwrap_or(0);
-    if !cb_data.is_null() {
-        // SAFETY: readable/writable 4 byte.
-        let cap = unsafe { cb_data.read() };
-        // SAFETY: writable 4 byte.
-        unsafe { cb_data.write(needed) };
+    // SAFETY: `cb_data` dicek null oleh `guest_mem::read_opt`.
+    if let Some(cap) = unsafe { guest_mem::read_opt(cb_data) } {
+        // SAFETY: `cb_data` non-null writable 4 byte.
+        unsafe { guest_mem::write_out_u32(cb_data, needed) };
         if !data_out.is_null() {
             if cap >= needed {
-                if !val.data.is_empty() {
-                    // SAFETY: `val.data.len() <= cap`.
-                    unsafe {
-                        core::ptr::copy_nonoverlapping(val.data.as_ptr(), data_out, val.data.len());
-                    }
-                }
+                // SAFETY: `val.data.len() <= cap`.
+                unsafe { guest_mem::copy_to_guest(data_out, val.data.len(), &val.data) };
             } else {
                 return ERROR_MORE_DATA;
             }
@@ -171,40 +159,30 @@ pub(super) extern "win64" fn advapi32_reg_enum_value_w(
     let wide = utf8_to_utf16le(name_str);
     let name_units = u32::try_from(wide.len()).unwrap_or(0);
     // SAFETY: `cch_name` telah diverifikasi non-null readable/writable 4 byte.
-    let cap_units = unsafe { cch_name.read() };
+    let cap_units = unsafe { guest_mem::read_opt(cch_name) }.unwrap_or(0);
     if name_out.is_null() || cap_units <= name_units {
         // SAFETY: Menulis kapasitas dibutuhkan tanpa NUL (atau dengan NUL pada buffer kecil).
-        unsafe { cch_name.write(name_units.saturating_add(1)) };
+        unsafe { guest_mem::write_out_u32(cch_name, name_units.saturating_add(1)) };
         return ERROR_MORE_DATA;
     }
     // SAFETY: `name_out` writable sepanjang `cap_units > wide.len()`.
     unsafe {
-        if !wide.is_empty() {
-            core::ptr::copy_nonoverlapping(wide.as_ptr(), name_out, wide.len());
-        }
-        name_out.add(wide.len()).write(0);
-        cch_name.write(name_units);
+        let written = guest_mem::copy_to_guest(name_out, wide.len(), &wide);
+        guest_mem::write_opt(name_out.add(written), 0u16);
+        guest_mem::write_out_u32(cch_name, name_units);
+        guest_mem::write_out_u32(type_out, val.value_type);
     }
-    if !type_out.is_null() {
-        // SAFETY: `type_out` non-null writable 4 byte.
-        unsafe { type_out.write(val.value_type) };
-    }
-    if !cb_data.is_null() {
+    // SAFETY: `cb_data` dicek null oleh `guest_mem::read_opt`.
+    if let Some(cap_bytes) = unsafe { guest_mem::read_opt(cb_data) } {
         let needed = u32::try_from(val.data.len()).unwrap_or(0);
-        // SAFETY: `cb_data` non-null readable/writable 4 byte.
-        let cap_bytes = unsafe { cb_data.read() };
         // SAFETY: Menulis panjang data aktual dalam byte.
-        unsafe { cb_data.write(needed) };
+        unsafe { guest_mem::write_out_u32(cb_data, needed) };
         if !data_out.is_null() {
             if cap_bytes < needed {
                 return ERROR_MORE_DATA;
             }
-            if !val.data.is_empty() {
-                // SAFETY: `val.data.len() <= cap_bytes`.
-                unsafe {
-                    core::ptr::copy_nonoverlapping(val.data.as_ptr(), data_out, val.data.len());
-                }
-            }
+            // SAFETY: `val.data.len() <= cap_bytes`.
+            unsafe { guest_mem::copy_to_guest(data_out, val.data.len(), &val.data) };
         }
     }
     ERROR_SUCCESS
@@ -237,19 +215,17 @@ pub(crate) extern "win64" fn advapi32_reg_enum_key_ex_w(
     let wide = utf8_to_utf16le(child_str);
     let needed = u32::try_from(wide.len()).unwrap_or(0);
     // SAFETY: `cch_name` non-null readable/writable 4 byte.
-    let cap = unsafe { cch_name.read() };
+    let cap = unsafe { guest_mem::read_opt(cch_name) }.unwrap_or(0);
     if name_out.is_null() || cap <= needed {
         // SAFETY: Menulis ukuran buffer dibutuhkan.
-        unsafe { cch_name.write(needed.saturating_add(1)) };
+        unsafe { guest_mem::write_out_u32(cch_name, needed.saturating_add(1)) };
         return ERROR_MORE_DATA;
     }
     // SAFETY: `name_out` writable sepanjang `cap > wide.len()`.
     unsafe {
-        if !wide.is_empty() {
-            core::ptr::copy_nonoverlapping(wide.as_ptr(), name_out, wide.len());
-        }
-        name_out.add(wide.len()).write(0);
-        cch_name.write(needed);
+        let written = guest_mem::copy_to_guest(name_out, wide.len(), &wide);
+        guest_mem::write_opt(name_out.add(written), 0u16);
+        guest_mem::write_out_u32(cch_name, needed);
     }
     ERROR_SUCCESS
 }
@@ -277,19 +253,17 @@ pub(super) extern "win64" fn advapi32_reg_enum_key_ex_a(
     };
     let needed = u32::try_from(child.len()).unwrap_or(0);
     // SAFETY: `cch_name` non-null readable/writable 4 byte.
-    let cap = unsafe { cch_name.read() };
+    let cap = unsafe { guest_mem::read_opt(cch_name) }.unwrap_or(0);
     if name_out.is_null() || cap <= needed {
         // SAFETY: Menulis ukuran buffer dibutuhkan.
-        unsafe { cch_name.write(needed.saturating_add(1)) };
+        unsafe { guest_mem::write_out_u32(cch_name, needed.saturating_add(1)) };
         return ERROR_MORE_DATA;
     }
     // SAFETY: `name_out` writable sepanjang `cap > child.len()`.
     unsafe {
-        if !child.is_empty() {
-            core::ptr::copy_nonoverlapping(child.as_ptr(), name_out, child.len());
-        }
-        name_out.add(child.len()).write(0);
-        cch_name.write(needed);
+        let written = guest_mem::copy_to_guest(name_out, child.len(), child);
+        guest_mem::write_opt(name_out.add(written), 0u8);
+        guest_mem::write_out_u32(cch_name, needed);
     }
     ERROR_SUCCESS
 }
@@ -366,45 +340,43 @@ pub(super) extern "win64" fn advapi32_reg_query_info_key_w(
         (max_val_name, max_vname_len),
         (max_val, max_vdata_len),
     ] {
-        if !ptr.is_null() {
-            // SAFETY: Setiap pointer output non-null writable 4 byte sesuai kontrak `RegQueryInfoKey*`.
-            unsafe { ptr.write(val) };
-        }
+        // SAFETY: Setiap pointer output dicek null oleh `guest_mem::write_out_u32`.
+        unsafe { guest_mem::write_out_u32(ptr, val) };
     }
     ERROR_SUCCESS
 }
 
 pub(super) extern "win64" fn advapi32_get_user_name_w(buf: *mut u16, size_ptr: *mut u32) -> i32 {
-    if size_ptr.is_null() {
+    // SAFETY: `size_ptr` dicek null oleh `guest_mem::read_opt`.
+    let Some(cap) = (unsafe { guest_mem::read_opt(size_ptr) }) else {
         return 0;
-    }
-    // SAFETY: `size_ptr` readable/writable 4 byte.
-    let cap = unsafe { size_ptr.read() };
+    };
     let n = write_wide_out(buf, cap, "player");
-    // SAFETY: `size_ptr` writable 4 byte.
-    unsafe { size_ptr.write(n.saturating_add(1)) };
+    // SAFETY: `size_ptr` non-null writable 4 byte.
+    unsafe { guest_mem::write_out_u32(size_ptr, n.saturating_add(1)) };
     1
 }
 
 pub(super) extern "win64" fn advapi32_get_user_name_a(buf: *mut u8, size_ptr: *mut u32) -> i32 {
-    if size_ptr.is_null() {
+    // SAFETY: `size_ptr` dicek null oleh `guest_mem::read_opt`.
+    let Some(cap) = (unsafe { guest_mem::read_opt(size_ptr) }) else {
         return 0;
-    }
-    // SAFETY: `size_ptr` readable/writable 4 byte.
-    let cap = unsafe { size_ptr.read() };
+    };
     let n = write_ansi_out(buf, cap, "player");
-    // SAFETY: `size_ptr` writable 4 byte.
-    unsafe { size_ptr.write(n.saturating_add(1)) };
+    // SAFETY: `size_ptr` non-null writable 4 byte.
+    unsafe { guest_mem::write_out_u32(size_ptr, n.saturating_add(1)) };
     1
 }
 
 pub(super) extern "win64" fn advapi32_crypt_gen_random(_prov: u64, len: u32, buf: *mut u8) -> i32 {
-    if buf.is_null() || len == 0 {
+    if len == 0 {
         return 0;
     }
     let n = usize::try_from(len).unwrap_or(0);
-    // SAFETY: `buf` writable sepanjang `n`.
-    let slice = unsafe { core::slice::from_raw_parts_mut(buf, n) };
+    // SAFETY: `buf` dicek null dan writable sepanjang `n`.
+    let Some(slice) = (unsafe { guest_mem::guest_bytes_mut(buf, n) }) else {
+        return 0;
+    };
     i32::from(sys_getrandom(slice, 0).is_ok())
 }
 
@@ -446,7 +418,9 @@ pub(super) extern "win64" fn advapi32_system_function_036(buf: *mut u8, len: u32
     }
     let n = usize::try_from(len).unwrap_or(0);
     // SAFETY: `buf` non-null dan writable sepanjang `n` byte sesuai kontrak `RtlGenRandom`.
-    let slice = unsafe { core::slice::from_raw_parts_mut(buf, n) };
+    let Some(slice) = (unsafe { guest_mem::guest_bytes_mut(buf, n) }) else {
+        return 0;
+    };
     u8::from(fill_random_with(slice, |dst| sys_getrandom(dst, 0)))
 }
 
@@ -462,15 +436,15 @@ pub(super) extern "win64" fn advapi32_convert_sid_to_string_sid_w(
         return 0;
     }
     // SAFETY: Struktur `SID` biner minimal 8 byte (revision, sub_auth_count, 6-byte BE authority).
-    let (revision, raw_sub_count, auth) = unsafe {
-        let rev = sid.read();
-        let cnt = usize::from(sid.add(1).read());
-        let mut auth_val = 0u64;
-        for idx in 0..6usize {
-            auth_val = (auth_val << 8) | u64::from(sid.add(2 + idx).read());
-        }
-        (rev, cnt, auth_val)
+    let Some(hdr) = (unsafe { guest_mem::guest_bytes(sid, 8) }) else {
+        return 0;
     };
+    let revision = hdr[0];
+    let raw_sub_count = usize::from(hdr[1]);
+    let mut auth = 0u64;
+    for &b in &hdr[2..8] {
+        auth = (auth << 8) | u64::from(b);
+    }
     if raw_sub_count > 15 {
         crate::win32::kernel32::set_current_last_error(1337); // ERROR_INVALID_SID
         return 0;
@@ -480,7 +454,7 @@ pub(super) extern "win64" fn advapi32_convert_sid_to_string_sid_w(
     let _ = core::fmt::Write::write_fmt(&mut text, format_args!("S-{revision}-{auth}"));
     for idx in 0..sub_count {
         // SAFETY: Pemanggil menjamin `sid` memuat `sub_count` sub-authority `u32` mulai offset 8.
-        let sub = unsafe { sid.add(8 + idx * 4).cast::<u32>().read_unaligned() };
+        let sub = unsafe { guest_mem::read_opt(sid.add(8 + idx * 4).cast::<u32>()) }.unwrap_or(0);
         let _ = core::fmt::Write::write_fmt(&mut text, format_args!("-{sub}"));
     }
     let text_str = core::str::from_utf8(text.as_bytes()).unwrap_or("S-1-5-18");
@@ -498,8 +472,8 @@ pub(super) extern "win64" fn advapi32_convert_sid_to_string_sid_w(
     let dst = alloc_ptr.cast::<u16>();
     // SAFETY: `dst` baru dialokasikan sepanjang `wide.len() * 2` byte.
     unsafe {
-        core::ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
-        string_sid_out.write_unaligned(dst);
+        guest_mem::copy_to_guest(dst, wide.len(), &wide);
+        guest_mem::write_opt(string_sid_out, dst);
     }
     1
 }
@@ -593,7 +567,7 @@ extern "win64" fn advapi32_get_current_hw_profile_a(info_ptr: *mut HwProfileInfo
     let name = b"Wine Profile";
     out.sz_hw_profile_name[..name.len()].copy_from_slice(name);
     // SAFETY: Pemanggil Win32 menjamin `info_ptr` writable sebesar `sizeof(HW_PROFILE_INFOA)` (124 byte).
-    unsafe { info_ptr.write_unaligned(out) };
+    unsafe { guest_mem::write_opt(info_ptr, out) };
     crate::trace_named_call("advapi32.dll", "GetCurrentHwProfileA", 1);
     1
 }

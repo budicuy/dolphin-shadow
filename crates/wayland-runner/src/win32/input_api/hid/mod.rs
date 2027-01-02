@@ -7,6 +7,7 @@ use std::sync::{Mutex, OnceLock};
 
 use linux_host::runtime::hid_hook::active_hid_hook;
 use linux_host::set_last_error_code;
+use linux_host::win32::guest_mem;
 use portable_executable::{SymbolLookup, VirtualAddress};
 use windows_runtime::input::hid_gamepad::{
     GUID_DEVINTERFACE_HID, HID_INPUT_REPORT_LEN, HID_OUTPUT_REPORT_LEN, HID_REPORT_ID,
@@ -102,19 +103,16 @@ fn write_utf16_string(buf: *mut c_void, buf_len: u32, text: &str) -> u32 {
             return 0;
         }
         let dst = buf.cast::<u16>();
-        for (i, unit) in encoded.iter().take(max_units - 1).enumerate() {
-            // SAFETY: `buf` non-null writable sepanjang `buf_len >= max_units * 2`.
-            unsafe { dst.add(i).write_unaligned(*unit) };
+        // SAFETY: `buf` non-null writable sepanjang `buf_len >= max_units * 2`.
+        unsafe {
+            let written = guest_mem::copy_to_guest(dst, max_units - 1, &encoded);
+            guest_mem::write_opt(dst.add(written), 0u16);
         }
-        // SAFETY: terminator NUL tetap berada di dalam `buf_len`.
-        unsafe { dst.add(max_units - 1).write_unaligned(0) };
         return 1;
     }
     let dst = buf.cast::<u16>();
-    for (i, unit) in encoded.iter().enumerate() {
-        // SAFETY: `buf` non-null writable sepanjang `buf_len >= byte_len`.
-        unsafe { dst.add(i).write_unaligned(*unit) };
-    }
+    // SAFETY: `buf` non-null writable sepanjang `buf_len >= byte_len`.
+    unsafe { guest_mem::copy_to_guest(dst, encoded.len(), &encoded) };
     1
 }
 
@@ -127,35 +125,28 @@ fn cstr_from_fixed_buf<'a>(buf: &'a [u8], fallback: &'a str) -> &'a str {
 }
 
 fn read_report_slice<'a>(report: *const u8, report_len: u32) -> Option<&'a [u8]> {
-    if report.is_null() {
-        return None;
-    }
     let len = usize::try_from(report_len).ok()?;
     if len < HID_INPUT_REPORT_LEN {
         return None;
     }
     // SAFETY: pemanggil Win32 menjamin `report` readable sepanjang `report_len` byte.
-    Some(unsafe { core::slice::from_raw_parts(report, len) })
+    unsafe { guest_mem::guest_bytes(report, len) }
 }
 
 extern "win64" fn hid_d_get_hid_guid(hid_guid: *mut [u8; 16]) {
-    if hid_guid.is_null() {
-        return;
-    }
-    // SAFETY: `hid_guid` non-null writable 16 byte sesuai kontrak `HidD_GetHidGuid`.
-    unsafe { hid_guid.write_unaligned(GUID_DEVINTERFACE_HID) };
+    // SAFETY: `hid_guid` dicek null oleh `guest_mem::write_opt`.
+    unsafe { guest_mem::write_opt(hid_guid, GUID_DEVINTERFACE_HID) };
 }
 
 extern "win64" fn hid_d_get_attributes(
     handle: u64,
     attributes: *mut HidAttributesLayout,
 ) -> u32 {
-    if attributes.is_null() {
+    // SAFETY: `attributes` dicek null oleh `guest_mem::read_opt`.
+    let Some(size) = (unsafe { guest_mem::read_opt(attributes.cast::<u32>()) }) else {
         set_last_error_code(ERROR_INVALID_PARAMETER);
         return 0;
-    }
-    // SAFETY: `attributes` non-null readable 4 byte (`Size`).
-    let size = unsafe { attributes.cast::<u32>().read_unaligned() };
+    };
     if size < 12 {
         set_last_error_code(ERROR_INVALID_PARAMETER);
         return 0;
@@ -178,7 +169,7 @@ extern "win64" fn hid_d_get_attributes(
         pad0: 0,
     };
     // SAFETY: `attributes` non-null writable 12 byte (`size >= 12`).
-    unsafe { attributes.write_unaligned(out) };
+    unsafe { guest_mem::write_opt(attributes, out) };
     1
 }
 
@@ -248,7 +239,7 @@ extern "win64" fn hid_d_get_preparsed_data(handle: u64, preparsed_data: *mut u64
         return 0;
     };
     // SAFETY: `preparsed_data` non-null writable 8 byte.
-    unsafe { preparsed_data.write_unaligned(alloc_preparsed_for_slot(slot)) };
+    unsafe { guest_mem::write_out_u64(preparsed_data, alloc_preparsed_for_slot(slot)) };
     1
 }
 
@@ -261,7 +252,7 @@ extern "win64" fn hid_p_get_caps(preparsed_data: u64, capabilities: *mut HidCaps
         return HIDP_STATUS_INVALID_PREPARSED_DATA;
     }
     // SAFETY: `capabilities` non-null writable 64 byte (`HidCapsLayout`).
-    unsafe { capabilities.write_unaligned(canonical_hid_caps()) };
+    unsafe { guest_mem::write_opt(capabilities, canonical_hid_caps()) };
     HIDP_STATUS_SUCCESS
 }
 
@@ -276,20 +267,20 @@ extern "win64" fn hid_p_get_button_caps(
     }
     if report_type != HIDP_INPUT {
         // SAFETY: `button_caps_length` non-null writable 2 byte.
-        unsafe { button_caps_length.write_unaligned(0) };
+        unsafe { guest_mem::write_opt(button_caps_length, 0u16) };
         return HIDP_STATUS_USAGE_NOT_FOUND;
     }
     // SAFETY: `button_caps_length` non-null readable/writable 2 byte.
-    let cap = unsafe { button_caps_length.read_unaligned() };
+    let cap = unsafe { guest_mem::read_opt(button_caps_length) }.unwrap_or(0);
     if cap < 1 || button_caps.is_null() {
         // SAFETY: `button_caps_length` non-null writable 2 byte.
-        unsafe { button_caps_length.write_unaligned(1) };
+        unsafe { guest_mem::write_opt(button_caps_length, 1u16) };
         return HIDP_STATUS_BUFFER_TOO_SMALL;
     }
     // SAFETY: `button_caps` non-null writable minimal 1 elemen `HidButtonCapsLayout`.
     unsafe {
-        button_caps.write_unaligned(canonical_hid_button_caps());
-        button_caps_length.write_unaligned(1);
+        guest_mem::write_opt(button_caps, canonical_hid_button_caps());
+        guest_mem::write_opt(button_caps_length, 1u16);
     }
     HIDP_STATUS_SUCCESS
 }
@@ -305,23 +296,22 @@ extern "win64" fn hid_p_get_value_caps(
     }
     if report_type != HIDP_INPUT {
         // SAFETY: `value_caps_length` non-null writable 2 byte.
-        unsafe { value_caps_length.write_unaligned(0) };
+        unsafe { guest_mem::write_opt(value_caps_length, 0u16) };
         return HIDP_STATUS_USAGE_NOT_FOUND;
     }
     let caps = canonical_hid_value_caps();
     // SAFETY: `value_caps_length` non-null readable/writable 2 byte.
-    let cap = unsafe { value_caps_length.read_unaligned() };
+    let cap = unsafe { guest_mem::read_opt(value_caps_length) }.unwrap_or(0);
     if usize::from(cap) < caps.len() || value_caps.is_null() {
         // SAFETY: `value_caps_length` non-null writable 2 byte.
-        unsafe { value_caps_length.write_unaligned(7) };
+        unsafe { guest_mem::write_opt(value_caps_length, 7u16) };
         return HIDP_STATUS_BUFFER_TOO_SMALL;
     }
-    for (i, item) in caps.iter().enumerate() {
-        // SAFETY: `value_caps` non-null writable minimal 7 elemen `HidValueCapsLayout`.
-        unsafe { value_caps.add(i).write_unaligned(*item) };
+    // SAFETY: `value_caps` non-null writable minimal 7 elemen `HidValueCapsLayout`.
+    unsafe {
+        guest_mem::copy_to_guest(value_caps, usize::from(cap), &caps);
+        guest_mem::write_opt(value_caps_length, 7u16);
     }
-    // SAFETY: `value_caps_length` non-null writable 2 byte.
-    unsafe { value_caps_length.write_unaligned(7) };
     HIDP_STATUS_SUCCESS
 }
 
@@ -350,7 +340,7 @@ extern "win64" fn hid_p_get_data(
         return HIDP_STATUS_INVALID_PREPARSED_DATA;
     };
     // SAFETY: `data_length` non-null readable/writable 4 byte.
-    let cap = usize::try_from(unsafe { data_length.read_unaligned() }).unwrap_or(0);
+    let cap = usize::try_from(unsafe { guest_mem::read_opt(data_length) }.unwrap_or(0)).unwrap_or(0);
     if data_list.is_null() && cap > 0 {
         return HIDP_STATUS_INVALID_PREPARSED_DATA;
     }
@@ -361,15 +351,14 @@ extern "win64" fn hid_p_get_data(
     };
     if cap < count {
         // SAFETY: `data_length` non-null writable 4 byte.
-        unsafe { data_length.write_unaligned(u32::try_from(count).unwrap_or(23)) };
+        unsafe { guest_mem::write_out_u32(data_length, u32::try_from(count).unwrap_or(23)) };
         return HIDP_STATUS_BUFFER_TOO_SMALL;
     }
-    for (i, entry) in tmp.iter().take(count).enumerate() {
-        // SAFETY: `data_list` non-null writable minimal `count <= cap` elemen.
-        unsafe { data_list.add(i).write_unaligned(*entry) };
+    // SAFETY: `data_list` non-null writable minimal `count <= cap` elemen.
+    unsafe {
+        guest_mem::copy_to_guest(data_list, cap, &tmp[..count]);
+        guest_mem::write_out_u32(data_length, u32::try_from(count).unwrap_or(0));
     }
-    // SAFETY: `data_length` non-null writable 4 byte.
-    unsafe { data_length.write_unaligned(u32::try_from(count).unwrap_or(0)) };
     HIDP_STATUS_SUCCESS
 }
 
@@ -395,7 +384,7 @@ extern "win64" fn hid_p_get_usage_value(
     match decode_hid_usage_value(report_bytes, usage_page, usage) {
         Ok(val) => {
             // SAFETY: `usage_value` non-null writable 4 byte.
-            unsafe { usage_value.write_unaligned(val) };
+            unsafe { guest_mem::write_out_u32(usage_value, val) };
             HIDP_STATUS_SUCCESS
         }
         Err(status) => status,
@@ -424,7 +413,7 @@ extern "win64" fn hid_p_get_scaled_usage_value(
     match decode_hid_scaled_usage_value(report_bytes, usage_page, usage) {
         Ok(val) => {
             // SAFETY: `usage_value` non-null writable 4 byte.
-            unsafe { usage_value.write_unaligned(val) };
+            unsafe { guest_mem::write_opt(usage_value, val) };
             HIDP_STATUS_SUCCESS
         }
         Err(status) => status,
@@ -450,7 +439,7 @@ extern "win64" fn hid_p_get_usages_ex(
         return HIDP_STATUS_INVALID_PREPARSED_DATA;
     };
     // SAFETY: `usage_length` non-null readable/writable 4 byte.
-    let cap = usize::try_from(unsafe { usage_length.read_unaligned() }).unwrap_or(0);
+    let cap = usize::try_from(unsafe { guest_mem::read_opt(usage_length) }.unwrap_or(0)).unwrap_or(0);
     if button_list.is_null() && cap > 0 {
         return HIDP_STATUS_INVALID_PREPARSED_DATA;
     }
@@ -461,15 +450,14 @@ extern "win64" fn hid_p_get_usages_ex(
     };
     if cap < count {
         // SAFETY: `usage_length` non-null writable 4 byte.
-        unsafe { usage_length.write_unaligned(u32::try_from(count).unwrap_or(16)) };
+        unsafe { guest_mem::write_out_u32(usage_length, u32::try_from(count).unwrap_or(16)) };
         return HIDP_STATUS_BUFFER_TOO_SMALL;
     }
-    for (i, entry) in tmp.iter().take(count).enumerate() {
-        // SAFETY: `button_list` non-null writable minimal `count <= cap` elemen.
-        unsafe { button_list.add(i).write_unaligned(*entry) };
+    // SAFETY: `button_list` non-null writable minimal `count <= cap` elemen.
+    unsafe {
+        guest_mem::copy_to_guest(button_list, cap, &tmp[..count]);
+        guest_mem::write_out_u32(usage_length, u32::try_from(count).unwrap_or(0));
     }
-    // SAFETY: `usage_length` non-null writable 4 byte.
-    unsafe { usage_length.write_unaligned(u32::try_from(count).unwrap_or(0)) };
     HIDP_STATUS_SUCCESS
 }
 
@@ -495,31 +483,33 @@ extern "win64" fn hid_p_set_usages(
         return HIDP_STATUS_INVALID_REPORT_LENGTH;
     }
     // SAFETY: `usage_length` readable 4 byte.
-    let count = usize::try_from(unsafe { usage_length.read_unaligned() }).unwrap_or(0);
+    let count = usize::try_from(unsafe { guest_mem::read_opt(usage_length) }.unwrap_or(0)).unwrap_or(0);
     if count > 0 && usage_list.is_null() {
         return HIDP_STATUS_INVALID_PREPARSED_DATA;
     }
     // SAFETY: `report` writable sepanjang `HID_INPUT_REPORT_LEN <= rep_len`.
-    let dst = unsafe { core::slice::from_raw_parts_mut(report, HID_INPUT_REPORT_LEN) };
+    let Some(dst) = (unsafe { guest_mem::guest_bytes_mut(report, HID_INPUT_REPORT_LEN) }) else {
+        return HIDP_STATUS_INVALID_PREPARSED_DATA;
+    };
     dst[0] = HID_REPORT_ID;
     let mut buttons = u16::from_le_bytes([dst[1], dst[2]]);
     let mut applied = 0u32;
     for i in 0..count {
         // SAFETY: `usage_list` readable minimal `count` elemen.
-        let usage = unsafe { usage_list.add(i).read_unaligned() };
+        let usage = unsafe { guest_mem::read_opt(usage_list.add(i)) }.unwrap_or(0);
         if (1..=16).contains(&usage) {
             buttons |= 1u16 << (usage - 1);
             applied = applied.saturating_add(1);
         } else {
             dst[1..3].copy_from_slice(&buttons.to_le_bytes());
             // SAFETY: `usage_length` non-null writable 4 byte.
-            unsafe { usage_length.write_unaligned(applied) };
+            unsafe { guest_mem::write_out_u32(usage_length, applied) };
             return HIDP_STATUS_USAGE_NOT_FOUND;
         }
     }
     dst[1..3].copy_from_slice(&buttons.to_le_bytes());
     // SAFETY: `usage_length` non-null writable 4 byte.
-    unsafe { usage_length.write_unaligned(applied) };
+    unsafe { guest_mem::write_out_u32(usage_length, applied) };
     HIDP_STATUS_SUCCESS
 }
 
@@ -544,7 +534,9 @@ extern "win64" fn hid_p_set_usage_value(
         return HIDP_STATUS_INVALID_REPORT_LENGTH;
     }
     // SAFETY: `report` writable sepanjang `HID_INPUT_REPORT_LEN <= rep_len`.
-    let dst = unsafe { core::slice::from_raw_parts_mut(report, HID_INPUT_REPORT_LEN) };
+    let Some(dst) = (unsafe { guest_mem::guest_bytes_mut(report, HID_INPUT_REPORT_LEN) }) else {
+        return HIDP_STATUS_INVALID_PREPARSED_DATA;
+    };
     dst[0] = HID_REPORT_ID;
     match usage {
         0x30 => {
@@ -609,7 +601,10 @@ extern "win64" fn hid_d_set_output_report(
         return 0;
     }
     // SAFETY: `report_buffer` non-null readable sepanjang `len` byte.
-    let slice = unsafe { core::slice::from_raw_parts(report_buffer, len) };
+    let Some(slice) = (unsafe { guest_mem::guest_bytes(report_buffer, len) }) else {
+        set_last_error_code(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
     if decode_hid_output_rumble(slice).is_none() {
         set_last_error_code(ERROR_INVALID_PARAMETER);
         return 0;

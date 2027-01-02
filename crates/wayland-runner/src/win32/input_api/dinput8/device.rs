@@ -4,6 +4,7 @@
 use super::*;
 use core::ffi::c_void;
 use core::sync::atomic::Ordering;
+use linux_host::win32::guest_mem;
 
 use portable_executable::{SymbolLookup, VirtualAddress};
 use windows_runtime::input::hid_gamepad::{
@@ -55,7 +56,7 @@ pub(super) extern "win64" fn dev_get_capabilities(
         ..DiDevCapsLayout::default()
     };
     // SAFETY: `caps_out` writable 44 byte.
-    unsafe { caps_out.write_unaligned(caps) };
+    unsafe { guest_mem::write_opt(caps_out, caps) };
     DI_OK
 }
 
@@ -290,7 +291,7 @@ pub(super) extern "win64" fn dev_get_device_state(
                     rgb_buttons: btns,
                 };
                 // SAFETY: `lpv_data` writable 16 byte.
-                unsafe { lpv_data.cast::<DiMouseStateLayout>().write_unaligned(st) };
+                unsafe { guest_mem::write_opt(lpv_data.cast::<DiMouseStateLayout>(), st) };
                 DI_OK
             } else if cb_data == 20 {
                 let st = DiMouseState2Layout {
@@ -300,7 +301,7 @@ pub(super) extern "win64" fn dev_get_device_state(
                     rgb_buttons: snap.mouse_buttons,
                 };
                 // SAFETY: `lpv_data` writable 20 byte.
-                unsafe { lpv_data.cast::<DiMouseState2Layout>().write_unaligned(st) };
+                unsafe { guest_mem::write_opt(lpv_data.cast::<DiMouseState2Layout>(), st) };
                 DI_OK
             } else {
                 DIERR_INVALIDPARAM
@@ -312,7 +313,7 @@ pub(super) extern "win64" fn dev_get_device_state(
             }
             let snap = snapshot_dinput_mouse_keyboard();
             // SAFETY: `lpv_data` writable 256 byte.
-            unsafe { core::ptr::copy_nonoverlapping(snap.dik_keys.as_ptr(), lpv_data, 256) };
+            unsafe { guest_mem::copy_to_guest(lpv_data, 256, &snap.dik_keys) };
             DI_OK
         }
         DeviceKind::Gamepad(slot) => {
@@ -327,12 +328,12 @@ pub(super) extern "win64" fn dev_get_device_state(
             if cb_data == 80 {
                 let st = project_dinput_joystate(&snap, rmin, rmax, dz);
                 // SAFETY: `lpv_data` writable 80 byte.
-                unsafe { lpv_data.cast::<DiJoyStateLayout>().write_unaligned(st) };
+                unsafe { guest_mem::write_opt(lpv_data.cast::<DiJoyStateLayout>(), st) };
                 DI_OK
             } else if cb_data == 272 {
                 let st = project_dinput_joystate2(&snap, rmin, rmax, dz);
                 // SAFETY: `lpv_data` writable 272 byte.
-                unsafe { lpv_data.cast::<DiJoyState2Layout>().write_unaligned(st) };
+                unsafe { guest_mem::write_opt(lpv_data.cast::<DiJoyState2Layout>(), st) };
                 DI_OK
             } else {
                 DIERR_INVALIDPARAM
@@ -352,7 +353,7 @@ pub(super) extern "win64" fn dev_get_device_data(
         return DIERR_INVALIDPARAM;
     }
     // SAFETY: `pdw_in_out` writable 4 byte.
-    unsafe { pdw_in_out.write_unaligned(0) };
+    unsafe { guest_mem::write_out_u32(pdw_in_out, 0) };
     DI_OK
 }
 
@@ -400,7 +401,7 @@ pub(super) extern "win64" fn dev_get_device_info(this: *mut DirectInputDevice8Ob
         return DIERR_INVALIDPARAM;
     }
     // SAFETY: `pdidi` non-null readable 4 byte (`dwSize`).
-    let dw_size = unsafe { pdidi.cast::<u32>().read_unaligned() };
+    let dw_size = unsafe { guest_mem::read_opt(pdidi.cast::<u32>()) }.unwrap_or(0);
     // SAFETY: `this` valid `DirectInputDevice8Obj`.
     let dev = unsafe { &*this };
     if !validate_dinput_instance_size(dw_size, dev.is_wide) {
@@ -413,22 +414,16 @@ pub(super) extern "win64" fn dev_get_device_info(this: *mut DirectInputDevice8Ob
         inst.dw_size = dw_size;
         // SAFETY: `pdidi` writable sepanjang `dw_size <= size_of::<DiDeviceInstanceWLayout>()`.
         unsafe {
-            core::ptr::copy_nonoverlapping(
-                core::ptr::from_ref(&inst).cast::<u8>(),
-                pdidi,
-                copy_len,
-            );
+            let src = core::slice::from_raw_parts(core::ptr::from_ref(&inst).cast::<u8>(), copy_len);
+            guest_mem::copy_to_guest(pdidi, copy_len, src);
         }
     } else {
         let mut inst = build_instance_a(dev.kind, &name);
         inst.dw_size = dw_size;
         // SAFETY: `pdidi` writable sepanjang `dw_size <= size_of::<DiDeviceInstanceALayout>()`.
         unsafe {
-            core::ptr::copy_nonoverlapping(
-                core::ptr::from_ref(&inst).cast::<u8>(),
-                pdidi,
-                copy_len,
-            );
+            let src = core::slice::from_raw_parts(core::ptr::from_ref(&inst).cast::<u8>(), copy_len);
+            guest_mem::copy_to_guest(pdidi, copy_len, src);
         }
     }
     DI_OK
@@ -516,12 +511,11 @@ pub(super) extern "win64" fn direct_input8_create(
         return E_POINTER;
     }
     // SAFETY: `ppv_out` non-null writable 8 byte.
-    unsafe { ppv_out.write(core::ptr::null_mut()) };
-    if riidltf.is_null() {
+    unsafe { guest_mem::write_opt(ppv_out, core::ptr::null_mut()) };
+    // SAFETY: `riidltf` dicek null oleh `guest_mem::read_opt`.
+    let Some(iid) = (unsafe { guest_mem::read_opt(riidltf.cast::<[u8; 16]>()) }) else {
         return E_NOINTERFACE;
-    }
-    // SAFETY: `riidltf` non-null readable 16 byte.
-    let iid = unsafe { riidltf.cast::<[u8; 16]>().read_unaligned() };
+    };
     let is_wide = if iid == IID_IDIRECTINPUT8W {
         true
     } else if iid == IID_IDIRECTINPUT8A {
@@ -534,7 +528,7 @@ pub(super) extern "win64" fn direct_input8_create(
         is_wide,
     }));
     // SAFETY: `ppv_out` non-null writable 8 byte.
-    unsafe { ppv_out.write(obj.cast::<c_void>()) };
+    unsafe { guest_mem::write_opt(ppv_out, obj.cast::<c_void>()) };
     DI_OK
 }
 

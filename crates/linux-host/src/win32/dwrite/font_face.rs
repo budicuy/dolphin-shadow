@@ -3,6 +3,7 @@
 
 use super::glyph_run::copy_utf16_out;
 use super::*;
+use crate::win32::guest_mem;
 
 fn collection_fonts(this: u64) -> Option<&'static [Arc<FontRecord>]> {
     let obj = com_obj_from_addr(this)?;
@@ -55,13 +56,10 @@ pub(super) extern "win64" fn dw_coll_find_family(
     exists_out: *mut i32,
 ) -> u32 {
     let has_font = dw_coll_get_family_count(this) > 0;
-    if !index_out.is_null() {
-        // SAFETY: `index_out` non-null writable 4 byte.
-        unsafe { index_out.write(0) };
-    }
-    if !exists_out.is_null() {
-        // SAFETY: `exists_out` non-null writable 4 byte.
-        unsafe { exists_out.write(i32::from(has_font)) };
+    // SAFETY: Pointer output dicek null oleh `guest_mem::write_opt`.
+    unsafe {
+        guest_mem::write_out_u32(index_out, 0);
+        guest_mem::write_opt(exists_out, i32::from(has_font));
     }
     S_OK
 }
@@ -228,10 +226,8 @@ pub(super) extern "win64" fn dw_font_get_info_strings(
     exists: *mut i32,
 ) -> u32 {
     write_out_u64(pp_strings, 0);
-    if !exists.is_null() {
-        // SAFETY: `exists` non-null writable 4 byte.
-        unsafe { exists.write(0) };
-    }
+    // SAFETY: `exists` dicek null oleh `guest_mem::write_opt`.
+    unsafe { guest_mem::write_opt(exists, 0i32) };
     S_OK
 }
 
@@ -241,7 +237,7 @@ pub(super) extern "win64" fn dw_font_get_metrics(this: u64, metrics_out: *mut DW
     }
     let m = font_record_from_obj(this).dwrite_metrics();
     // SAFETY: `metrics_out` non-null writable 20 byte.
-    unsafe { core::ptr::write_unaligned(metrics_out, m) };
+    unsafe { guest_mem::write_opt(metrics_out, m) };
 }
 
 pub(super) extern "win64" fn dw_font_has_character(this: u64, cp: u32, exists: *mut i32) -> u32 {
@@ -249,10 +245,8 @@ pub(super) extern "win64" fn dw_font_has_character(this: u64, cp: u32, exists: *
         Some(sfnt) => sfnt.glyph_index(cp) != 0,
         None => true,
     };
-    if !exists.is_null() {
-        // SAFETY: `exists` non-null writable 4 byte.
-        unsafe { exists.write(i32::from(found)) };
-    }
+    // SAFETY: `exists` dicek null oleh `guest_mem::write_opt`.
+    unsafe { guest_mem::write_opt(exists, i32::from(found)) };
     S_OK
 }
 
@@ -289,13 +283,13 @@ pub(super) extern "win64" fn dw_face_get_files(
     }
     if font_files.is_null() {
         // SAFETY: `num_files` non-null writable 4 byte.
-        unsafe { num_files.write(1) };
+        unsafe { guest_mem::write_out_u32(num_files, 1) };
         return S_OK;
     }
     // SAFETY: `num_files` non-null readable/writable 4 byte.
-    let cap = unsafe { num_files.read() };
+    let cap = unsafe { guest_mem::read_opt(num_files) }.unwrap_or(0);
     // SAFETY: `num_files` non-null writable 4 byte.
-    unsafe { num_files.write(1) };
+    unsafe { guest_mem::write_out_u32(num_files, 1) };
     if cap == 0 {
         return E_INSUFFICIENT_BUFFER;
     }
@@ -366,7 +360,7 @@ pub(super) extern "win64" fn dw_face_get_design_glyph_metrics(
             },
         };
         // SAFETY: Caller menjamin `metrics_out` writable sepanjang `glyph_count` elemen.
-        unsafe { core::ptr::write_unaligned(metrics_out.add(i), gm) };
+        unsafe { guest_mem::write_opt(metrics_out.add(i), gm) };
     }
     S_OK
 }
@@ -388,13 +382,13 @@ pub(super) extern "win64" fn dw_face_get_glyph_indices(
     let count = usize::try_from(code_point_count).unwrap_or(0);
     for i in 0..count {
         // SAFETY: Caller menjamin `code_points` readable sepanjang `code_point_count`.
-        let cp = unsafe { *code_points.add(i) };
+        let cp = unsafe { guest_mem::read_opt(code_points.add(i)) }.unwrap_or(0);
         let gid = match sfnt {
             Some(ref f) => f.glyph_index(cp),
             None => 0,
         };
         // SAFETY: Caller menjamin `glyph_indices_out` writable sepanjang `code_point_count`.
-        unsafe { glyph_indices_out.add(i).write(gid) };
+        unsafe { guest_mem::write_opt(glyph_indices_out.add(i), gid) };
     }
     S_OK
 }
@@ -408,14 +402,11 @@ pub(super) extern "win64" fn dw_face_try_get_font_table(
     exists: *mut i32,
 ) -> u32 {
     write_out_u64(table_data, 0);
-    if !table_size.is_null() {
-        // SAFETY: `table_size` non-null writable 4 byte.
-        unsafe { table_size.write(0) };
-    }
     write_out_u64(table_ctx, 0);
-    if !exists.is_null() {
-        // SAFETY: `exists` non-null writable 4 byte.
-        unsafe { exists.write(0) };
+    // SAFETY: Pointer output dicek null oleh `guest_mem::write_opt`.
+    unsafe {
+        guest_mem::write_out_u32(table_size, 0);
+        guest_mem::write_opt(exists, 0i32);
     }
     let font = font_record_from_obj(this);
     let tag_bytes = tag.to_le_bytes();
@@ -425,13 +416,10 @@ pub(super) extern "win64" fn dw_face_try_get_font_table(
         // SAFETY: `off <= font.bytes.len()` dijamin oleh `SfntFont::find_table`.
         let ptr = unsafe { font.bytes.as_ptr().add(off) };
         write_out_u64(table_data, u64::try_from(ptr.addr()).unwrap_or(0));
-        if !table_size.is_null() {
-            // SAFETY: `table_size` non-null writable 4 byte.
-            unsafe { table_size.write(u32::try_from(len).unwrap_or(0)) };
-        }
-        if !exists.is_null() {
-            // SAFETY: `exists` non-null writable 4 byte.
-            unsafe { exists.write(1) };
+        // SAFETY: Pointer output dicek null oleh `guest_mem::write_opt`.
+        unsafe {
+            guest_mem::write_out_u32(table_size, u32::try_from(len).unwrap_or(0));
+            guest_mem::write_opt(exists, 1i32);
         }
         // Simpan raw `Arc` dalam `table_ctx` agar buffer hidup sampai `ReleaseFontTable`.
         let raw_ctx = Arc::into_raw(font);
@@ -509,8 +497,10 @@ pub(super) extern "win64" fn dw_face_get_glyph_run_outline(
             (0.0f32, 0.0f32)
         } else {
             // SAFETY: Caller menjamin `glyph_offsets` readable sepanjang `glyph_count` bila non-null.
-            let off = unsafe { core::ptr::read_unaligned(glyph_offsets.add(i)) };
-            (off.advance_offset, off.ascender_offset)
+            match unsafe { guest_mem::read_opt(glyph_offsets.add(i)) } {
+                Some(off) => (off.advance_offset, off.ascender_offset),
+                None => (0.0f32, 0.0f32),
+            }
         };
         let contours = sfnt.glyph_contours(gid);
         for contour in contours {
@@ -576,7 +566,7 @@ pub(super) extern "win64" fn dw_face_get_recommended_rendering_mode(
         return E_POINTER;
     }
     // SAFETY: `mode_out` non-null writable 4 byte.
-    unsafe { mode_out.write(DWRITE_RENDERING_MODE_NATURAL) };
+    unsafe { guest_mem::write_out_u32(mode_out, DWRITE_RENDERING_MODE_NATURAL) };
     S_OK
 }
 
@@ -623,18 +613,14 @@ pub(super) extern "win64" fn dw_file_get_ref_key(
             None => font.ref_key_bytes.as_slice(),
         };
         write_out_u64(key_out, u64::try_from(slice.as_ptr().addr()).unwrap_or(0));
-        if !key_size_out.is_null() {
-            // SAFETY: `key_size_out` non-null writable 4 byte.
-            unsafe { key_size_out.write(u32::try_from(slice.len()).unwrap_or(0)) };
-        }
+        // SAFETY: `key_size_out` dicek null oleh `guest_mem::write_out_u32`.
+        unsafe { guest_mem::write_out_u32(key_size_out, u32::try_from(slice.len()).unwrap_or(0)) };
         return S_OK;
     }
     let slice = state_ref().system_font.ref_key_bytes.as_slice();
     write_out_u64(key_out, u64::try_from(slice.as_ptr().addr()).unwrap_or(0));
-    if !key_size_out.is_null() {
-        // SAFETY: `key_size_out` non-null writable 4 byte.
-        unsafe { key_size_out.write(u32::try_from(slice.len()).unwrap_or(0)) };
-    }
+    // SAFETY: `key_size_out` dicek null oleh `guest_mem::write_out_u32`.
+    unsafe { guest_mem::write_out_u32(key_size_out, u32::try_from(slice.len()).unwrap_or(0)) };
     S_OK
 }
 
@@ -680,21 +666,12 @@ pub(super) extern "win64" fn dw_file_analyze(
     num_faces: *mut u32,
 ) -> u32 {
     let ok = font_record_from_obj(this).sfnt().is_some();
-    if !is_supported.is_null() {
-        // SAFETY: `is_supported` non-null writable 4 byte.
-        unsafe { is_supported.write(i32::from(ok)) };
-    }
-    if !file_type.is_null() {
-        // SAFETY: `file_type` non-null writable 4 byte.
-        unsafe { file_type.write(DWRITE_FONT_FILE_TYPE_TRUETYPE) };
-    }
-    if !face_type.is_null() {
-        // SAFETY: `face_type` non-null writable 4 byte.
-        unsafe { face_type.write(DWRITE_FONT_FACE_TYPE_TRUETYPE) };
-    }
-    if !num_faces.is_null() {
-        // SAFETY: `num_faces` non-null writable 4 byte.
-        unsafe { num_faces.write(u32::from(ok)) };
+    // SAFETY: Pointer output dicek null oleh `guest_mem::write_opt`/`write_out_u32`.
+    unsafe {
+        guest_mem::write_opt(is_supported, i32::from(ok));
+        guest_mem::write_out_u32(file_type, DWRITE_FONT_FILE_TYPE_TRUETYPE);
+        guest_mem::write_out_u32(face_type, DWRITE_FONT_FACE_TYPE_TRUETYPE);
+        guest_mem::write_out_u32(num_faces, u32::from(ok));
     }
     S_OK
 }
@@ -733,11 +710,14 @@ pub(super) extern "win64" fn dw_local_loader_get_path_len(
         // Key lokal menyimpan UTF-16LE NUL-terminated path jika cocok formatnya.
         let units = usize::try_from(key_size / 2).unwrap_or(0);
         // SAFETY: `key` non-null sepanjang `key_size` byte.
-        let bytes = unsafe { core::slice::from_raw_parts(key, usize::try_from(key_size).unwrap_or(0)) };
-        if units >= 2 && bytes[bytes.len() - 2] == 0 && bytes[bytes.len() - 1] == 0 {
+        if let Some(bytes) = unsafe { guest_mem::guest_bytes(key, usize::try_from(key_size).unwrap_or(0)) }
+            && units >= 2
+            && bytes[bytes.len() - 2] == 0
+            && bytes[bytes.len() - 1] == 0
+        {
             let path_len = u32::try_from(units.saturating_sub(1)).unwrap_or(0);
             // SAFETY: `len_out` non-null writable 4 byte.
-            unsafe { len_out.write(path_len) };
+            unsafe { guest_mem::write_out_u32(len_out, path_len) };
             return S_OK;
         }
     }
@@ -749,7 +729,7 @@ pub(super) extern "win64" fn dw_local_loader_get_path_len(
         u32::try_from(state_ref().system_font.win_path_utf16.len()).unwrap_or(0)
     };
     // SAFETY: `len_out` non-null writable 4 byte.
-    unsafe { len_out.write(path_len) };
+    unsafe { guest_mem::write_out_u32(len_out, path_len) };
     S_OK
 }
 
@@ -763,8 +743,11 @@ pub(super) extern "win64" fn dw_local_loader_get_path(
     if !key.is_null() && key_size >= 4 && (key_size & 1) == 0 {
         let len_b = usize::try_from(key_size).unwrap_or(0);
         // SAFETY: `key` non-null sepanjang `key_size` byte.
-        let bytes = unsafe { core::slice::from_raw_parts(key, len_b) };
-        if bytes.len() >= 4 && bytes[bytes.len() - 2] == 0 && bytes[bytes.len() - 1] == 0 {
+        if let Some(bytes) = unsafe { guest_mem::guest_bytes(key, len_b) }
+            && bytes.len() >= 4
+            && bytes[bytes.len() - 2] == 0
+            && bytes[bytes.len() - 1] == 0
+        {
             let mut u16s = Vec::with_capacity(bytes.len() / 2 - 1);
             for chunk in bytes[..bytes.len() - 2].as_chunks::<2>().0 {
                 u16s.push(u16::from_le_bytes([chunk[0], chunk[1]]));

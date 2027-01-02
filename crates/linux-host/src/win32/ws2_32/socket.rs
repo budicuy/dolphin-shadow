@@ -3,14 +3,15 @@
 
 use super::*;
 use super::reactor::*;
+use crate::win32::guest_mem;
 
 pub(super) extern "win64" fn ws2_startup(_version: u16, data: *mut u8) -> i32 {
     if !data.is_null() {
         // SAFETY: `WSADATA` berukuran 408 byte di Win64.
         unsafe {
-            core::ptr::write_bytes(data, 0, 408);
-            data.cast::<u16>().write_unaligned(0x0202);
-            data.add(2).cast::<u16>().write_unaligned(0x0202);
+            guest_mem::zero_opt(data.cast::<[u8; 408]>());
+            guest_mem::write_opt(data.cast::<u16>(), 0x0202u16);
+            guest_mem::write_opt(data.add(2).cast::<u16>(), 0x0202u16);
         }
     }
     0
@@ -216,12 +217,8 @@ pub(super) extern "win64" fn ws2_accept(sock: u64, addr: *mut u8, addr_len: *mut
     } else {
         timeout_deadline(snap.rcvtimeo_ms)
     };
-    let mut len_u32 = if addr_len.is_null() {
-        0u32
-    } else {
-        // SAFETY: `addr_len` non-null readable 4 byte.
-        u32::try_from(unsafe { addr_len.read() }.max(0)).unwrap_or(0)
-    };
+    // SAFETY: `addr_len` dicek null oleh `guest_mem::read_opt`.
+    let mut len_u32 = u32::try_from(unsafe { guest_mem::read_opt(addr_len) }.unwrap_or(0).max(0)).unwrap_or(0);
     let len_ptr = if addr_len.is_null() {
         core::ptr::null_mut()
     } else {
@@ -239,10 +236,8 @@ pub(super) extern "win64" fn ws2_accept(sock: u64, addr: *mut u8, addr_len: *mut
         } {
             Ok(new_fd) => {
                 translate_linux_sockaddr_to_win(addr, len_u32);
-                if !addr_len.is_null() {
-                    // SAFETY: `addr_len` non-null writable 4 byte.
-                    unsafe { addr_len.write(i32::try_from(len_u32).unwrap_or(0)) };
-                }
+                // SAFETY: `addr_len` dicek null oleh `guest_mem::write_opt`.
+                unsafe { guest_mem::write_opt(addr_len, i32::try_from(len_u32).unwrap_or(0)) };
                 record_socket(new_fd.as_raw(), SOCK_STREAM);
                 mark_socket_connected(new_fd.as_raw());
                 let mut peer_buf = [0u8; 28];
@@ -569,12 +564,8 @@ pub(super) extern "win64" fn ws2_recvfrom(
     } else {
         timeout_deadline(snap.rcvtimeo_ms)
     };
-    let mut len_u32 = if from_len.is_null() {
-        0u32
-    } else {
-        // SAFETY: `from_len` non-null readable 4 byte.
-        u32::try_from(unsafe { from_len.read() }.max(0)).unwrap_or(0)
-    };
+    // SAFETY: `from_len` dicek null oleh `guest_mem::read_opt`.
+    let mut len_u32 = u32::try_from(unsafe { guest_mem::read_opt(from_len) }.unwrap_or(0).max(0)).unwrap_or(0);
     let len_ptr = if from_len.is_null() {
         core::ptr::null_mut()
     } else {
@@ -588,10 +579,8 @@ pub(super) extern "win64" fn ws2_recvfrom(
         } {
             Ok(read) => {
                 translate_linux_sockaddr_to_win(from, len_u32);
-                if !from_len.is_null() {
-                    // SAFETY: `from_len` non-null writable 4 byte.
-                    unsafe { from_len.write(i32::try_from(len_u32).unwrap_or(0)) };
-                }
+                // SAFETY: `from_len` dicek null oleh `guest_mem::write_opt`.
+                unsafe { guest_mem::write_opt(from_len, i32::try_from(len_u32).unwrap_or(0)) };
                 return i32::try_from(read).unwrap_or(0);
             }
             Err(Errno(11)) if !snap.nonblocking => {
@@ -629,13 +618,13 @@ pub(super) extern "win64" fn ws2_getsockname(sock: u64, addr: *mut u8, addr_len:
         return SOCKET_ERROR;
     }
     // SAFETY: `addr_len` readable/writable 4 byte.
-    let mut len_u32 = u32::try_from(unsafe { addr_len.read() }.max(0)).unwrap_or(0);
+    let mut len_u32 = u32::try_from(unsafe { guest_mem::read_opt(addr_len) }.unwrap_or(0).max(0)).unwrap_or(0);
     // SAFETY: `addr` valid sepanjang `len_u32` byte.
     match unsafe { sys_getsockname(FileDescriptor::from_raw(fd_i32), addr, &mut len_u32) } {
         Ok(()) => {
             translate_linux_sockaddr_to_win(addr, len_u32);
             // SAFETY: `addr_len` writable 4 byte.
-            unsafe { addr_len.write(i32::try_from(len_u32).unwrap_or(0)) };
+            unsafe { guest_mem::write_opt(addr_len, i32::try_from(len_u32).unwrap_or(0)) };
             0
         }
         Err(err) => {
@@ -653,13 +642,13 @@ pub(super) extern "win64" fn ws2_getpeername(sock: u64, addr: *mut u8, addr_len:
         return SOCKET_ERROR;
     }
     // SAFETY: `addr_len` readable/writable 4 byte.
-    let mut len_u32 = u32::try_from(unsafe { addr_len.read() }.max(0)).unwrap_or(0);
+    let mut len_u32 = u32::try_from(unsafe { guest_mem::read_opt(addr_len) }.unwrap_or(0).max(0)).unwrap_or(0);
     // SAFETY: `addr` valid.
     match unsafe { sys_getpeername(FileDescriptor::from_raw(fd_i32), addr, &mut len_u32) } {
         Ok(()) => {
             translate_linux_sockaddr_to_win(addr, len_u32);
             // SAFETY: `addr_len` writable 4 byte.
-            unsafe { addr_len.write(i32::try_from(len_u32).unwrap_or(0)) };
+            unsafe { guest_mem::write_opt(addr_len, i32::try_from(len_u32).unwrap_or(0)) };
             0
         }
         Err(err) => {
@@ -687,7 +676,7 @@ pub(super) extern "win64" fn ws2_setsockopt(
             return SOCKET_ERROR;
         }
         // SAFETY: `optval` valid 4 byte.
-        let dont_linger = unsafe { optval.cast::<i32>().read_unaligned() } != 0;
+        let dont_linger = unsafe { guest_mem::read_opt(optval.cast::<i32>()) }.unwrap_or(0) != 0;
         let lin_linger: [i32; 2] = [i32::from(!dont_linger), 0];
         // SAFETY: `lin_linger` berukuran 8 byte (`struct linger` Linux).
         return match unsafe {
@@ -713,9 +702,9 @@ pub(super) extern "win64" fn ws2_setsockopt(
             return SOCKET_ERROR;
         }
         // SAFETY: `optval` valid 4 byte.
-        let onoff = unsafe { optval.cast::<u16>().read_unaligned() };
+        let onoff = unsafe { guest_mem::read_opt(optval.cast::<u16>()) }.unwrap_or(0);
         // SAFETY: `optval + 2` valid 2 byte.
-        let linger = unsafe { optval.add(2).cast::<u16>().read_unaligned() };
+        let linger = unsafe { guest_mem::read_opt(optval.add(2).cast::<u16>()) }.unwrap_or(0);
         let lin_linger: [i32; 2] = [i32::from(onoff), i32::from(linger)];
         // SAFETY: `lin_linger` berukuran 8 byte.
         return match unsafe {
@@ -742,7 +731,7 @@ pub(super) extern "win64" fn ws2_setsockopt(
             return SOCKET_ERROR;
         }
         // SAFETY: `optval` diverifikasi non-null dan `optlen >= 4`.
-        let ms = unsafe { optval.cast::<u32>().read_unaligned() };
+        let ms = unsafe { guest_mem::read_opt(optval.cast::<u32>()) }.unwrap_or(0);
         set_socket_timeout(fd_i32, optname == 0x1006, ms);
         let tv = LinuxTimeValLayout {
             tv_sec: i64::from(ms / 1000),
@@ -792,7 +781,7 @@ pub(super) extern "win64" fn ws2_getsockopt(
     }
     if level == 0xFFFF && (optname == 0x0080 || optname == !0x0080i32) {
         // SAFETY: `optlen` non-null readable 4 byte.
-        let cap = unsafe { optlen.read() };
+        let cap = unsafe { guest_mem::read_opt(optlen) }.unwrap_or(0);
         if optval.is_null() || cap < 4 {
             ws2_set_last_error(10014); // WSAEFAULT
             return SOCKET_ERROR;
@@ -815,13 +804,13 @@ pub(super) extern "win64" fn ws2_getsockopt(
                     if optname == 0x0080 {
                         let onoff = u16::try_from(lin_linger[0].max(0)).unwrap_or(u16::MAX);
                         let linger = u16::try_from(lin_linger[1].max(0)).unwrap_or(u16::MAX);
-                        optval.cast::<u16>().write_unaligned(onoff);
-                        optval.add(2).cast::<u16>().write_unaligned(linger);
+                        guest_mem::write_opt(optval.cast::<u16>(), onoff);
+                        guest_mem::write_opt(optval.add(2).cast::<u16>(), linger);
                     } else {
                         let dont_linger = i32::from(lin_linger[0] == 0);
-                        optval.cast::<i32>().write_unaligned(dont_linger);
+                        guest_mem::write_opt(optval.cast::<i32>(), dont_linger);
                     }
-                    optlen.write(4);
+                    guest_mem::write_opt(optlen, 4i32);
                 }
                 0
             }
@@ -833,7 +822,7 @@ pub(super) extern "win64" fn ws2_getsockopt(
     }
     if level == 0xFFFF && (optname == 0x1005 || optname == 0x1006) {
         // SAFETY: `optlen` non-null readable 4 byte.
-        let cap = unsafe { optlen.read() };
+        let cap = unsafe { guest_mem::read_opt(optlen) }.unwrap_or(0);
         if optval.is_null() || cap < 4 {
             ws2_set_last_error(10014); // WSAEFAULT
             return SOCKET_ERROR;
@@ -844,14 +833,14 @@ pub(super) extern "win64" fn ws2_getsockopt(
         };
         // SAFETY: `optval` dan `optlen` writable 4 byte.
         unsafe {
-            optval.cast::<u32>().write_unaligned(ms);
-            optlen.write(4);
+            guest_mem::write_opt(optval.cast::<u32>(), ms);
+            guest_mem::write_opt(optlen, 4i32);
         }
         return 0;
     }
     let (linux_level, linux_opt) = map_sockopt_to_linux(level, optname);
     // SAFETY: `optlen` readable/writable 4 byte.
-    let mut len_u32 = u32::try_from(unsafe { optlen.read() }.max(0)).unwrap_or(0);
+    let mut len_u32 = u32::try_from(unsafe { guest_mem::read_opt(optlen) }.unwrap_or(0).max(0)).unwrap_or(0);
     // SAFETY: `optval` valid.
     match unsafe {
         sys_getsockopt(
@@ -866,15 +855,15 @@ pub(super) extern "win64" fn ws2_getsockopt(
             // Terjemahkan errno Linux mentah dari `SO_ERROR (0x1007)` menjadi kode error WSA.
             if level == 0xFFFF && optname == 0x1007 && !optval.is_null() && len_u32 >= 4 {
                 // SAFETY: `optval` non-null dan `len_u32 >= 4`.
-                let raw_err = unsafe { optval.cast::<i32>().read_unaligned() };
+                let raw_err = unsafe { guest_mem::read_opt(optval.cast::<i32>()) }.unwrap_or(0);
                 if raw_err != 0 {
                     let wsa_err = errno_to_wsa(Errno(raw_err));
                     // SAFETY: `optval` non-null writable 4 byte.
-                    unsafe { optval.cast::<i32>().write_unaligned(wsa_err) };
+                    unsafe { guest_mem::write_opt(optval.cast::<i32>(), wsa_err) };
                 }
             }
             // SAFETY: `optlen` writable 4 byte.
-            unsafe { optlen.write(i32::try_from(len_u32).unwrap_or(0)) };
+            unsafe { guest_mem::write_opt(optlen, i32::try_from(len_u32).unwrap_or(0)) };
             0
         }
         Err(err) => {
@@ -901,7 +890,7 @@ pub(super) extern "win64" fn ws2_ioctlsocket(sock: u64, cmd: u32, argp: *mut u32
     let linux_req = match cmd {
         WIN32_FIONBIO => {
             // SAFETY: `argp` sudah diverifikasi non-null readable 4 byte.
-            let nonblock = unsafe { argp.read_unaligned() } != 0;
+            let nonblock = unsafe { guest_mem::read_opt(argp) }.unwrap_or(0) != 0;
             if !nonblock && get_socket_event_mask(fd_i32) != 0 {
                 ws2_set_last_error(WSAEINVAL);
                 return SOCKET_ERROR;
