@@ -42,9 +42,7 @@ pub struct TrapTable {
 }
 
 fn align_up_page(size: usize) -> Option<NonZeroUsize> {
-    let mask = PAGE_SIZE.checked_sub(1)?;
-    let rounded = size.checked_add(mask)? & !mask;
-    NonZeroUsize::new(rounded)
+    windows_runtime::core::bytes::align_up_usize(size, PAGE_SIZE).and_then(NonZeroUsize::new)
 }
 
 impl TrapTable {

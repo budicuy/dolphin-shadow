@@ -9,10 +9,7 @@ use super::{
 };
 
 pub(super) fn read_u32_le_at(bytes: &[u8], offset: usize) -> Result<u32, UnwindError> {
-    let end = offset.checked_add(4).ok_or(UnwindError::TruncatedInfo)?;
-    let raw = bytes.get(offset..end).ok_or(UnwindError::TruncatedInfo)?;
-    let arr: [u8; 4] = raw.try_into().map_err(|_| UnwindError::TruncatedInfo)?;
-    Ok(u32::from_le_bytes(arr))
+    crate::core::bytes::read_u32_le(bytes, offset).ok_or(UnwindError::TruncatedInfo)
 }
 
 

@@ -51,18 +51,7 @@ pub fn compute_pe_authenticode_digest(pe_bytes: &[u8], sha256: bool) -> Authenti
     }
 }
 
-fn read_u16_le(data: &[u8], off: usize) -> Option<u16> {
-    Some(u16::from_le_bytes([*data.get(off)?, *data.get(off + 1)?]))
-}
-
-fn read_u32_le(data: &[u8], off: usize) -> Option<u32> {
-    Some(u32::from_le_bytes([
-        *data.get(off)?,
-        *data.get(off + 1)?,
-        *data.get(off + 2)?,
-        *data.get(off + 3)?,
-    ]))
-}
+use crate::core::bytes::{read_u16_le, read_u32_le};
 
 fn feed_pe_authenticode(pe_bytes: &[u8], feed: &mut dyn FnMut(&[u8])) {
     let Some(parsed) = parse_pe_hash_layout(pe_bytes) else {

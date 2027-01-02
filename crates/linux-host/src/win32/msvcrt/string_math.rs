@@ -8,14 +8,7 @@ use alloc::vec::Vec;
 
 use super::*;
 
-pub(super) struct FmtBytes(SmallVec<[u8; 256]>);
-
-impl core::fmt::Write for FmtBytes {
-    fn write_str(&mut self, s: &str) -> core::fmt::Result {
-        self.0.extend_from_slice(s.as_bytes());
-        Ok(())
-    }
-}
+use windows_runtime::core::fmt_buf::StackLineBuf;
 
 /// count_format_args - Menghitung jumlah slot argumen variadik (maks 16) yang dikonsumsi `fmt`.
 ///
@@ -56,12 +49,12 @@ pub(crate) fn count_format_args(fmt: &[u8]) -> usize {
 }
 
 pub(crate) fn format_minimal_bytes(fmt: &[u8], args: &[u64]) -> SmallVec<[u8; 256]> {
-    let mut out = FmtBytes(SmallVec::<[u8; 256]>::new());
+    let mut out = StackLineBuf::new();
     let mut i = 0usize;
     let mut arg_idx = 0usize;
     while i < fmt.len() {
         if fmt[i] != b'%' {
-            out.0.push(fmt[i]);
+            out.push(fmt[i]);
             i += 1;
             continue;
         }
@@ -70,7 +63,7 @@ pub(crate) fn format_minimal_bytes(fmt: &[u8], args: &[u64]) -> SmallVec<[u8; 25
             break;
         }
         if fmt[i] == b'%' {
-            out.0.push(b'%');
+            out.push(b'%');
             i += 1;
             continue;
         }
@@ -92,9 +85,9 @@ pub(crate) fn format_minimal_bytes(fmt: &[u8], args: &[u64]) -> SmallVec<[u8; 25
                     usize::try_from(raw_arg).unwrap_or(0),
                 );
                 if let Some(s) = c_str_bytes(ptr) {
-                    out.0.extend_from_slice(s);
+                    out.extend_from_slice(s);
                 } else {
-                    out.0.extend_from_slice(b"(null)");
+                    out.extend_from_slice(b"(null)");
                 }
             }
             b'S' => {
@@ -102,13 +95,13 @@ pub(crate) fn format_minimal_bytes(fmt: &[u8], args: &[u64]) -> SmallVec<[u8; 25
                     usize::try_from(raw_arg).unwrap_or(0),
                 );
                 if let Some(s) = read_wide_c_str(ptr) {
-                    out.0.extend_from_slice(&s);
+                    out.extend_from_slice(&s);
                 } else {
-                    out.0.extend_from_slice(b"(null)");
+                    out.extend_from_slice(b"(null)");
                 }
             }
             b'c' => {
-                out.0.push(u8::try_from(raw_arg & 0xFF).unwrap_or(0));
+                out.push(u8::try_from(raw_arg & 0xFF).unwrap_or(0));
             }
             b'd' | b'i' => {
                 let signed = if is_long_long {
@@ -150,12 +143,12 @@ pub(crate) fn format_minimal_bytes(fmt: &[u8], args: &[u64]) -> SmallVec<[u8; 25
                 let _ = core::fmt::Write::write_fmt(&mut out, format_args!("0x{raw_arg:x}"));
             }
             _ => {
-                out.0.push(b'%');
-                out.0.push(spec);
+                out.push(b'%');
+                out.push(spec);
             }
         }
     }
-    out.0
+    out.into_inner()
 }
 
 pub(crate) extern "win64" fn msvcrt_vfprintf(

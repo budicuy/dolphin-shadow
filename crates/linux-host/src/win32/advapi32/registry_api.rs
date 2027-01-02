@@ -476,20 +476,14 @@ pub(super) extern "win64" fn advapi32_convert_sid_to_string_sid_w(
         return 0;
     }
     let sub_count = raw_sub_count;
-    let mut text = SmallVec::<[u8; 96]>::new();
-    let _ = core::fmt::Write::write_fmt(
-        &mut crate::win32::kernel32::StackFmtBuf(&mut text),
-        format_args!("S-{revision}-{auth}"),
-    );
+    let mut text = crate::win32::kernel32::StackBytes::<96>::new();
+    let _ = core::fmt::Write::write_fmt(&mut text, format_args!("S-{revision}-{auth}"));
     for idx in 0..sub_count {
         // SAFETY: Pemanggil menjamin `sid` memuat `sub_count` sub-authority `u32` mulai offset 8.
         let sub = unsafe { sid.add(8 + idx * 4).cast::<u32>().read_unaligned() };
-        let _ = core::fmt::Write::write_fmt(
-            &mut crate::win32::kernel32::StackFmtBuf(&mut text),
-            format_args!("-{sub}"),
-        );
+        let _ = core::fmt::Write::write_fmt(&mut text, format_args!("-{sub}"));
     }
-    let text_str = core::str::from_utf8(&text).unwrap_or("S-1-5-18");
+    let text_str = core::str::from_utf8(text.as_bytes()).unwrap_or("S-1-5-18");
     let mut wide = windows_runtime::core::unicode::utf8_to_utf16le(text_str);
     wide.push(0);
     let bytes_needed = u64::try_from(wide.len().saturating_mul(2)).unwrap_or(2);

@@ -7,11 +7,15 @@ use std::sync::Mutex;
 
 use windows_runtime::Handle;
 
-const S_OK: i32 = 0;
-const E_INVALIDARG: i32 = -2_147_024_809; // 0x8007_0057
-const E_NOINTERFACE: i32 = -2_147_467_262; // 0x8000_4002
-const E_OUTOFMEMORY: i32 = -2_147_024_882; // 0x8007_000E
-const E_NOTIMPL: i32 = -2_147_467_263; // 0x8000_4001
+const S_OK: i32 = i32::from_ne_bytes(windows_runtime::core::com_types::S_OK.to_ne_bytes());
+const E_INVALIDARG: i32 =
+    i32::from_ne_bytes(windows_runtime::core::com_types::E_INVALIDARG.to_ne_bytes());
+const E_NOINTERFACE: i32 =
+    i32::from_ne_bytes(windows_runtime::core::com_types::E_NOINTERFACE.to_ne_bytes());
+const E_OUTOFMEMORY: i32 =
+    i32::from_ne_bytes(windows_runtime::core::com_types::E_OUTOFMEMORY.to_ne_bytes());
+const E_NOTIMPL: i32 =
+    i32::from_ne_bytes(windows_runtime::core::com_types::E_NOTIMPL.to_ne_bytes());
 const STG_E_INVALIDFUNCTION: i32 = -2_147_287_039; // 0x8003_0001
 const STG_E_INVALIDPOINTER: i32 = -2_147_287_031; // 0x8003_0009
 

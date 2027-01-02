@@ -59,10 +59,7 @@ fn is_current_process_handle(process_handle: u64) -> bool {
         || process_handle == u64::from(crate::platform::syscall::sys_getpid())
 }
 
-fn align_up_u64(val: u64, align: u64) -> Option<u64> {
-    let mask = align.checked_sub(1)?;
-    val.checked_add(mask).map(|v| v & !mask)
-}
+use windows_runtime::core::bytes::align_up_u64;
 
 fn zero_bits_upper_limit(zero_bits: u64) -> Result<u64, u32> {
     if zero_bits == 0 {

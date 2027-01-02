@@ -74,12 +74,9 @@ use self::truetype::{
     rasterize_glyph_run,
 };
 
-pub(super) const S_OK: u32 = 0;
-pub(super) const E_NOTIMPL: u32 = 0x8000_4001;
-pub(super) const E_NOINTERFACE: u32 = 0x8000_4002;
-pub(super) const E_POINTER: u32 = 0x8000_4003;
-pub(super) const E_FAIL: u32 = 0x8000_4005;
-pub(super) const E_INVALIDARG: u32 = 0x8007_0057;
+pub(super) use windows_runtime::core::com_types::{
+    E_FAIL, E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, E_POINTER, S_OK,
+};
 pub(super) const E_INSUFFICIENT_BUFFER: u32 = 0x8007_007A;
 
 pub(super) const DWRITE_FONT_WEIGHT_NORMAL: u32 = 400;

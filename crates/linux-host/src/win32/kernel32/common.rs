@@ -122,9 +122,7 @@ pub(super) fn write_all(fd: FileDescriptor, data: &[u8]) -> Result<usize, ()> {
 }
 
 pub(super) fn align_up_page(size: usize) -> Option<NonZeroUsize> {
-    let mask = PAGE_SIZE.checked_sub(1)?;
-    let rounded = size.checked_add(mask)? & !mask;
-    NonZeroUsize::new(rounded)
+    windows_runtime::core::bytes::align_up_usize(size, PAGE_SIZE).and_then(NonZeroUsize::new)
 }
 
 pub(crate) fn win32_protect_to_linux(protect: u32) -> i32 {
@@ -488,14 +486,7 @@ pub(super) extern "win64" fn win64_get_file_type(handle: u64) -> u32 {
     res
 }
 
-pub(crate) struct StackFmtBuf<'a>(pub(crate) &'a mut SmallVec<[u8; 96]>);
-
-impl core::fmt::Write for StackFmtBuf<'_> {
-    fn write_str(&mut self, s: &str) -> core::fmt::Result {
-        self.0.extend_from_slice(s.as_bytes());
-        Ok(())
-    }
-}
+pub(crate) use windows_runtime::core::fmt_buf::StackBytes;
 
 pub(crate) extern "win64" fn win64_exit_process(exit_code: u32) -> ! {
     if crate::debug::is_enabled() {

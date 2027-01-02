@@ -34,24 +34,7 @@ pub enum SymbolTraceMode {
     Enabled,
 }
 
-struct ReportBuffer {
-    bytes: SmallVec<[u8; 1024]>,
-}
-
-impl ReportBuffer {
-    fn new() -> Self {
-        Self {
-            bytes: SmallVec::new(),
-        }
-    }
-}
-
-impl core::fmt::Write for ReportBuffer {
-    fn write_str(&mut self, s: &str) -> core::fmt::Result {
-        self.bytes.extend_from_slice(s.as_bytes());
-        Ok(())
-    }
-}
+use windows_runtime::core::fmt_buf::StackBytes;
 
 /// BuiltinRegistration - Satu modul virtual host tambahan (mis. `user32.dll`, `gdi32.dll`, `vulkan-1.dll`).
 #[derive(Clone, Copy)]
@@ -176,7 +159,7 @@ pub fn inspect_executable_with_registry(
     let imports = executable.parse_imports()?;
     let report = registry.audit_imports(&imports);
 
-    let mut buffer = ReportBuffer::new();
+    let mut buffer = StackBytes::<1024>::new();
     format_inspect_report(&mut buffer, &executable, &report)
         .map_err(|_| HostError::IoError("failed to format inspect report"))?;
     let tls_label = if tls_dir.is_some() { "present" } else { "none" };
@@ -192,9 +175,9 @@ pub fn inspect_executable_with_registry(
     .map_err(|_| HostError::IoError("failed to format directory summary"))?;
 
     let mut offset = 0usize;
-    while offset < buffer.bytes.len() {
+    while offset < buffer.len() {
         let tail = buffer
-            .bytes
+            .as_bytes()
             .get(offset..)
             .ok_or(HostError::IoError("report buffer slice error"))?;
         let written = sys_write(out_fd, tail).map_err(HostError::SyscallFailed)?;

@@ -2,7 +2,6 @@
 //! Formatter async-signal-safe untuk laporan crash, `/proc/self/maps`, dan diagnostik `ExitProcess`.
 
 use core::fmt::Write as _;
-use smallvec::SmallVec;
 
 use crate::platform::syscall::{
     FileDescriptor, O_CLOEXEC, O_RDONLY, sys_close, sys_getpid, sys_gettid, sys_openat, sys_read,
@@ -22,26 +21,7 @@ pub(super) fn push_bytes(out: &mut [u8], pos: &mut usize, src: &[u8]) {
     }
 }
 
-pub(super) fn push_hex_u64(out: &mut [u8], pos: &mut usize, mut value: u64) {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut digits = [0u8; 16];
-    let mut len = 0usize;
-    if value == 0 {
-        digits[0] = b'0';
-        len = 1;
-    } else {
-        while value != 0 && len < 16 {
-            let nibble = usize::try_from(value & 0xF).unwrap_or(0);
-            digits[len] = HEX[nibble];
-            len += 1;
-            value >>= 4;
-        }
-    }
-    while len > 0 {
-        len -= 1;
-        push_bytes(out, pos, &digits[len..len + 1]);
-    }
-}
+pub(super) use windows_runtime::core::bytes::push_hex_u64;
 
 pub(super) fn push_dec_u32(out: &mut [u8], pos: &mut usize, mut value: u32) {
     let mut digits = [0u8; 10];
@@ -411,14 +391,7 @@ pub(crate) fn exit_stack_slot_in_bounds(addr: u64, stack_limit: u64, stack_base:
         && addr.checked_add(8).is_some_and(|end| end <= stack_base)
 }
 
-struct ExitBuf<'a>(&'a mut SmallVec<[u8; 96]>);
-
-impl core::fmt::Write for ExitBuf<'_> {
-    fn write_str(&mut self, s: &str) -> core::fmt::Result {
-        self.0.extend_from_slice(s.as_bytes());
-        Ok(())
-    }
-}
+use windows_runtime::core::fmt_buf::StackBytes;
 
 /// dump_exit_process_diagnostics - Mencetak ringkasan caller stack `ExitProcess` dan `CallRing` bila `DEBUG_INFO=1` aktif.
 ///
@@ -441,12 +414,9 @@ pub fn dump_exit_process_diagnostics(
     if !crate::debug::is_enabled() {
         return;
     }
-    let mut msg = SmallVec::<[u8; 96]>::new();
+    let mut msg = StackBytes::<96>::new();
     let pid = sys_getpid();
-    let _ = write!(
-        ExitBuf(&mut msg),
-        "[EXIT pid={pid}] ExitProcess(0x{exit_code:x})"
-    );
+    let _ = write!(msg, "[EXIT pid={pid}] ExitProcess(0x{exit_code:x})");
     let mut loc_buf = [0u8; 96];
     let mut found = 0usize;
     for slot in 0..64usize {
@@ -467,17 +437,17 @@ pub fn dump_exit_process_diagnostics(
             && !loc_buf[..n].starts_with(b"unknown")
             && let Ok(loc) = core::str::from_utf8(&loc_buf[..n])
         {
-            let _ = write!(ExitBuf(&mut msg), " <- {loc}");
+            let _ = write!(msg, " <- {loc}");
             found += 1;
             if found >= 4 {
                 break;
             }
         } else if exit_code == 0xdead_c0de && slot < 24 && candidate > 0x10000 {
-            let _ = write!(ExitBuf(&mut msg), " [{slot}]=0x{candidate:x}");
+            let _ = write!(msg, " [{slot}]=0x{candidate:x}");
         }
     }
     msg.push(b'\n');
-    crate::debug::emit_bytes(&msg);
+    crate::debug::emit_bytes(msg.as_bytes());
     let _ = crate::runtime::state::with_current_thread(|ctx| ctx.dump_call_ring_to_stderr());
 }
 

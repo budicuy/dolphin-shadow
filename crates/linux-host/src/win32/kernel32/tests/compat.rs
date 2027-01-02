@@ -200,7 +200,7 @@ use crate::win32::ws2_32::resolve_ws2_32_ext_symbol;
         assert_eq!(long_buf[0], b'a' as u16);
 
         // Critical #2 & Important #4: stub return values must signify failure (non-zero for winmm/ws2_32, E_NOTIMPL for shell32/shlwapi, 0 for GetUserNameExW).
-        const E_NOTIMPL: u32 = 0x8000_4001;
+        use windows_runtime::core::com_types::E_NOTIMPL;
         let call_stub = |va: VirtualAddress| -> u64 {
             // SAFETY: Alamat berasal dari resolver `extern "win64"` stub nol-argumen.
             let f: extern "win64" fn() -> u64 = unsafe {

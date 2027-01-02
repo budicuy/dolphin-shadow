@@ -23,10 +23,8 @@ mod tests;
 /// Handle sintetis modul builtin `dinput8.dll` (dibagikan dengan `linux_host::win32::handles`).
 pub const BUILTIN_DINPUT8_HANDLE: ModuleHandle = linux_host::win32::handles::BUILTIN_DINPUT8_HANDLE;
 
-pub(super) const DI_OK: u32 = 0;
-pub(super) const S_FALSE: u32 = 1;
-pub(super) const E_NOINTERFACE: u32 = 0x8000_4002;
-pub(super) const E_POINTER: u32 = 0x8000_4003;
+pub(super) const DI_OK: u32 = windows_runtime::core::com_types::S_OK;
+pub(super) use windows_runtime::core::com_types::{E_NOINTERFACE, E_POINTER, S_FALSE};
 pub(super) const DIERR_INVALIDPARAM: u32 = 0x8007_0057;
 pub(super) const DIERR_UNSUPPORTED: u32 = 0x8000_4001;
 pub(super) const DIERR_DEVICENOTREG: u32 = 0x8004_0154;

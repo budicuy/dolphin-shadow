@@ -468,22 +468,7 @@ pub(crate) extern "win64" fn win64_virtual_protect(
     ok
 }
 
-pub(super) fn parse_hex_u64(bytes: &[u8]) -> Option<u64> {
-    if bytes.is_empty() || bytes.len() > 16 {
-        return None;
-    }
-    let mut acc = 0u64;
-    for &b in bytes {
-        let digit = match b {
-            b'0'..=b'9' => u64::from(b - b'0'),
-            b'a'..=b'f' => u64::from(b - b'a') + 10,
-            b'A'..=b'F' => u64::from(b - b'A') + 10,
-            _ => return None,
-        };
-        acc = (acc << 4) | digit;
-    }
-    Some(acc)
-}
+pub(super) use windows_runtime::core::bytes::parse_hex_u64;
 
 pub(super) fn parse_proc_maps_line(line: &[u8], page_addr: u64) -> Option<MemoryBasicInformation> {
     const MEM_MAPPED: u32 = 0x0004_0000;

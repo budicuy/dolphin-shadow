@@ -388,12 +388,12 @@ pub(crate) extern "win64" fn msvcrt_wcsicmp(left: *const u16, right: *const u16)
 pub(crate) extern "win64" fn msvcrt_abort() -> ! {
     trace_named_call("msvcrt.dll", "abort", 134);
     let pid = crate::platform::syscall::sys_getpid();
-    let mut msg = SmallVec::<[u8; 96]>::new();
+    let mut msg = crate::win32::kernel32::StackBytes::<96>::new();
     let _ = core::fmt::Write::write_fmt(
-        &mut crate::win32::kernel32::StackFmtBuf(&mut msg),
+        &mut msg,
         format_args!("[ABORT pid={pid}] msvcrt!abort() (134)\n"),
     );
-    crate::debug::emit_fatal_bytes(&msg);
+    crate::debug::emit_fatal_bytes(msg.as_bytes());
     // SAFETY: Membaca `ThreadContext` thread aktif hanya untuk dump diagnostik sebelum `exit_group`.
     if let Some(ctx) = unsafe { crate::runtime::thread::ThreadContext::current_thread_context() } {
         // SAFETY: Eksklusif pada thread yang sedang abort.
@@ -487,12 +487,12 @@ pub(crate) extern "win64" fn msvcrt_amsg_exit(code: i32) -> ! {
         u64::from_ne_bytes(i64::from(code).to_ne_bytes()),
     );
     let pid = crate::platform::syscall::sys_getpid();
-    let mut msg = SmallVec::<[u8; 96]>::new();
+    let mut msg = crate::win32::kernel32::StackBytes::<96>::new();
     let _ = core::fmt::Write::write_fmt(
-        &mut crate::win32::kernel32::StackFmtBuf(&mut msg),
+        &mut msg,
         format_args!("[ABORT pid={pid}] msvcrt!_amsg_exit({code})\n"),
     );
-    crate::debug::emit_fatal_bytes(&msg);
+    crate::debug::emit_fatal_bytes(msg.as_bytes());
     // SAFETY: Membaca `ThreadContext` thread aktif hanya untuk dump diagnostik sebelum `exit_group`.
     if let Some(ctx) = unsafe { crate::runtime::thread::ThreadContext::current_thread_context() } {
         // SAFETY: Eksklusif pada thread yang sedang abort.

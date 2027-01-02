@@ -606,8 +606,7 @@ pub(super) extern "win64" fn ole_string_from_clsid(
     rclsid: *const GuidLayout,
     lplpsz: *mut *mut u16,
 ) -> u32 {
-    const E_OUTOFMEMORY: u32 = 0x8007_000E;
-    const E_POINTER: u32 = 0x8000_4003;
+    use windows_runtime::core::com_types::{E_OUTOFMEMORY, E_POINTER};
     if rclsid.is_null() || lplpsz.is_null() {
         return E_POINTER;
     }

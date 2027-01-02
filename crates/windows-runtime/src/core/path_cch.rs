@@ -3,12 +3,7 @@
 
 use smallvec::SmallVec;
 
-/// `HRESULT` sukses (`S_OK`).
-pub const S_OK: u32 = 0x0000_0000;
-/// `HRESULT` sukses tanpa perubahan (`S_FALSE`).
-pub const S_FALSE: u32 = 0x0000_0001;
-/// `HRESULT` argumen tidak valid (`E_INVALIDARG`).
-pub const E_INVALIDARG: u32 = 0x8007_0057;
+pub use crate::core::com_types::{E_INVALIDARG, S_FALSE, S_OK};
 /// `HRESULT` kapasitas buffer tidak mencukupi (`STRSAFE_E_INSUFFICIENT_BUFFER`).
 pub const STRSAFE_E_INSUFFICIENT_BUFFER: u32 = 0x8007_007A;
 

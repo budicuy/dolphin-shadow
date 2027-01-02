@@ -21,10 +21,7 @@ const MAX_PROBE_ATTEMPTS: usize = 4096;
 
 static NEXT_DYNAMIC_CURSOR: AtomicU64 = AtomicU64::new(GUEST_VA_DYNAMIC_START);
 
-fn align_up_u64(value: u64, align: u64) -> Option<u64> {
-    let mask = align.checked_sub(1)?;
-    value.checked_add(mask).map(|v| v & !mask)
-}
+use windows_runtime::core::bytes::align_up_u64;
 
 /// is_in_guest_arena - Mengecek apakah rentang `[addr, addr + len)` berada seluruhnya dalam arena VA guest.
 pub fn is_in_guest_arena(addr: u64, len: usize) -> bool {

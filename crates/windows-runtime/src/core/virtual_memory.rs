@@ -82,18 +82,15 @@ pub struct VirtualMemoryTracker {
 const PAGE_MASK: u64 = VIRTUAL_PAGE_SIZE - 1;
 
 fn align_down(value: u64) -> u64 {
-    value & !PAGE_MASK
+    crate::core::bytes::align_down_u64(value, VIRTUAL_PAGE_SIZE).unwrap_or(value)
 }
 
 fn align_up(value: u64) -> Result<u64, VirtualMemoryError> {
     if value == 0 {
         return Err(VirtualMemoryError::InvalidRange);
     }
-    let rounded = value
-        .checked_add(PAGE_MASK)
-        .ok_or(VirtualMemoryError::InvalidRange)?
-        & !PAGE_MASK;
-    Ok(rounded)
+    crate::core::bytes::align_up_u64(value, VIRTUAL_PAGE_SIZE)
+        .ok_or(VirtualMemoryError::InvalidRange)
 }
 
 fn align_range(address: u64, size: u64) -> Result<(u64, u64), VirtualMemoryError> {

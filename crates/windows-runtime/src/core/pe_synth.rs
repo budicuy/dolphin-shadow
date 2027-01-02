@@ -76,8 +76,8 @@ pub struct SynthesizedPe64 {
 }
 
 fn align_up_u32(val: u32, align: u32) -> Option<u32> {
-    let mask = align.checked_sub(1)?;
-    val.checked_add(mask).map(|v| v & !mask)
+    let aligned = crate::core::bytes::align_up_u64(u64::from(val), u64::from(align))?;
+    u32::try_from(aligned).ok()
 }
 
 fn write_u16(buf: &mut [u8], off: usize, val: u16) {

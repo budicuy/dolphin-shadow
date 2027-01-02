@@ -129,20 +129,7 @@ fn push_bytes(out: &mut [u8], pos: &mut usize, src: &[u8]) {
     *pos += n;
 }
 
-fn push_hex_u64(out: &mut [u8], pos: &mut usize, val: u64) {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut started = false;
-    for shift in (0..64).step_by(4).rev() {
-        let nib = usize::try_from((val >> shift) & 0xF).unwrap_or(0);
-        if nib != 0 || started || shift == 0 {
-            started = true;
-            if *pos < out.len() {
-                out[*pos] = HEX[nib];
-                *pos += 1;
-            }
-        }
-    }
-}
+use windows_runtime::core::bytes::push_hex_u64;
 
 fn log_unhandled_ssn(ssn: u32, rip: u64) {
     if !crate::debug::is_enabled() {

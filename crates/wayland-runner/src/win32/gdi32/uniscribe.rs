@@ -3,9 +3,7 @@
 
 use super::canvas;
 
-const S_OK: u32 = 0;
-const E_INVALIDARG: u32 = 0x8007_0057;
-const E_OUTOFMEMORY: u32 = 0x8007_000E;
+use windows_runtime::core::com_types::{E_INVALIDARG, E_OUTOFMEMORY, S_OK};
 const E_PENDING: u32 = 0x8000_000A;
 
 #[repr(C)]

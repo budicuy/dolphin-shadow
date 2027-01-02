@@ -9,7 +9,6 @@ pub mod trace;
 
 use core::fmt::Write as _;
 use core::sync::atomic::{AtomicBool, Ordering};
-use smallvec::SmallVec;
 
 use crate::platform::syscall::{FileDescriptor, sys_write};
 
@@ -120,24 +119,7 @@ pub fn emit_fatal_bytes(bytes: &[u8]) {
     }
 }
 
-struct StackDebugWriter {
-    bytes: SmallVec<[u8; 256]>,
-}
-
-impl StackDebugWriter {
-    fn new() -> Self {
-        Self {
-            bytes: SmallVec::new(),
-        }
-    }
-}
-
-impl core::fmt::Write for StackDebugWriter {
-    fn write_str(&mut self, s: &str) -> core::fmt::Result {
-        self.bytes.extend_from_slice(s.as_bytes());
-        Ok(())
-    }
-}
+use windows_runtime::core::fmt_buf::StackLineBuf;
 
 /// emit_fmt - Memformat argumen diagnostik ke buffer stack-first lalu menulis ke `stderr` bila `DEBUG_INFO=1` aktif.
 ///
@@ -153,10 +135,10 @@ pub fn emit_fmt(args: core::fmt::Arguments<'_>) {
     if !is_enabled() {
         return;
     }
-    let mut writer = StackDebugWriter::new();
+    let mut writer = StackLineBuf::new();
     let _ = writer.write_fmt(args);
-    if !writer.bytes.is_empty() {
-        let _ = sys_write(FileDescriptor::STANDARD_ERROR, &writer.bytes);
+    if !writer.is_empty() {
+        let _ = sys_write(FileDescriptor::STANDARD_ERROR, writer.as_bytes());
     }
 }
 

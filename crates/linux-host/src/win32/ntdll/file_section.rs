@@ -534,20 +534,20 @@ mod tests {
             Err(err) => panic!("trap table failed: {err:?}"),
         };
         let pid = crate::platform::syscall::sys_getpid();
-        let mut dir_buf = smallvec::SmallVec::<[u8; 96]>::new();
+        let mut dir_buf = crate::win32::kernel32::StackBytes::<96>::new();
         let _ = core::fmt::Write::write_fmt(
-            &mut crate::win32::kernel32::StackFmtBuf(&mut dir_buf),
+            &mut dir_buf,
             format_args!("/tmp/win64_ntfs_test_{pid}"),
         );
         let mut dir_nul = dir_buf.clone();
         dir_nul.push(0);
-        let _ = crate::platform::syscall::sys_mkdirat(FileDescriptor::AT_FDCWD, &dir_nul, 0o755);
+        let _ = crate::platform::syscall::sys_mkdirat(FileDescriptor::AT_FDCWD, dir_nul.as_bytes(), 0o755);
 
         let mut file_nul = dir_buf.clone();
         file_nul.extend_from_slice(b"/sample.bin\0");
         if let Ok(fd) = sys_openat(
             FileDescriptor::AT_FDCWD,
-            &file_nul,
+            file_nul.as_bytes(),
             O_CREAT | crate::platform::syscall::O_WRONLY | O_TRUNC | O_CLOEXEC,
             0o644,
         ) {
@@ -555,7 +555,7 @@ mod tests {
             let _ = sys_close(fd);
         }
 
-        let fs = crate::platform::filesystem::HostFilesystem::new(&dir_buf);
+        let fs = crate::platform::filesystem::HostFilesystem::new(dir_buf.as_bytes());
         let loader = crate::runtime::module_loader::ModuleLoader::new(
             fs,
             portable_executable::VirtualAddress::new(0x1000),

@@ -15,7 +15,6 @@ pub(crate) mod virtual_mem;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 use portable_executable::{SymbolLookup, VirtualAddress};
-use smallvec::SmallVec;
 
 use crate::runtime::sync_primitives::FutexLock;
 pub(crate) use crate::win32::kernel32::trace_named_call;
@@ -645,16 +644,16 @@ pub(crate) extern "win64" fn ntdll_nt_query_object(
                     registry::format_nt_object_name_for_key_id(key_id)
                 }
                 windows_runtime::core::handle_table::HandleEntry::File(raw_fd) => {
-                    let mut proc_path = SmallVec::<[u8; 96]>::new();
+                    let mut proc_path = crate::win32::kernel32::StackBytes::<96>::new();
                     let _ = core::fmt::Write::write_fmt(
-                        &mut crate::win32::kernel32::StackFmtBuf(&mut proc_path),
+                        &mut proc_path,
                         format_args!("/proc/self/fd/{}", raw_fd.0),
                     );
                     proc_path.push(0);
                     let mut link_buf = [0u8; 512];
                     let n = crate::platform::syscall::sys_readlinkat(
                         crate::platform::syscall::FileDescriptor::AT_FDCWD,
-                        &proc_path,
+                        proc_path.as_bytes(),
                         &mut link_buf,
                     )
                     .ok()?;

@@ -5,16 +5,9 @@ extern crate alloc;
 
 use alloc::boxed::Box;
 
-/// `S_OK`.
-pub const S_OK: u32 = 0;
-/// `S_FALSE`.
-pub const S_FALSE: u32 = 1;
+pub use windows_runtime::core::com_types::{CO_E_NOTINITIALIZED, E_INVALIDARG, S_FALSE, S_OK};
 /// `RPC_E_CHANGED_MODE`.
 pub const RPC_E_CHANGED_MODE: u32 = 0x8001_0106;
-/// `CO_E_NOTINITIALIZED`.
-pub const CO_E_NOTINITIALIZED: u32 = 0x8004_01F0;
-/// `E_INVALIDARG`.
-pub const E_INVALIDARG: u32 = 0x8007_0057;
 /// `COINIT_APARTMENTTHREADED`.
 pub const COINIT_APARTMENTTHREADED: u32 = 0x2;
 

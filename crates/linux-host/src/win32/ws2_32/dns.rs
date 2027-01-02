@@ -53,23 +53,15 @@ pub(super) extern "win64" fn ws2_inet_addr(cp: *const u8) -> u32 {
 
 pub(super) extern "win64" fn ws2_inet_ntoa(addr_ne: u32) -> *const u8 {
     let oct = addr_ne.to_ne_bytes();
-    let mut tmp = SmallVec::<[u8; 32]>::new();
+    let mut tmp = windows_runtime::core::fmt_buf::StackBytes::<32>::new();
     let _ = core::fmt::Write::write_fmt(
-        &mut FmtBuf(&mut tmp),
+        &mut tmp,
         format_args!("{}.{}.{}.{}\0", oct[0], oct[1], oct[2], oct[3]),
     );
     let mut guard = STATIC_NTOA_BUF.lock();
     let n = tmp.len().min(guard.len());
-    guard[..n].copy_from_slice(&tmp[..n]);
+    guard[..n].copy_from_slice(&tmp.as_bytes()[..n]);
     guard.as_ptr()
-}
-
-struct FmtBuf<'a>(&'a mut SmallVec<[u8; 32]>);
-impl core::fmt::Write for FmtBuf<'_> {
-    fn write_str(&mut self, s: &str) -> core::fmt::Result {
-        self.0.extend_from_slice(s.as_bytes());
-        Ok(())
-    }
 }
 
 pub(super) extern "win64" fn ws2_gethostname(name: *mut u8, len: i32) -> i32 {
@@ -365,13 +357,13 @@ pub(super) extern "win64" fn ws2_inet_ntop(af: i32, src: *const u8, dst: *mut u8
         return core::ptr::null();
     }
     let cap = usize::try_from(size).unwrap_or(0);
-    let mut tmp = SmallVec::<[u8; 64]>::new();
+    let mut tmp = windows_runtime::core::fmt_buf::StackBytes::<64>::new();
     match af {
         2 => {
             // SAFETY: `src` valid 4 byte untuk `AF_INET`.
             let o = unsafe { [src.read(), src.add(1).read(), src.add(2).read(), src.add(3).read()] };
             let _ = core::fmt::Write::write_fmt(
-                &mut StackSmallBuf(&mut tmp),
+                &mut tmp,
                 format_args!("{}.{}.{}.{}", o[0], o[1], o[2], o[3]),
             );
         }
@@ -382,7 +374,7 @@ pub(super) extern "win64" fn ws2_inet_ntop(af: i32, src: *const u8, dst: *mut u8
                 *slot = unsafe { src.add(idx).read() };
             }
             let ip6 = core::net::Ipv6Addr::from(octets);
-            let _ = core::fmt::Write::write_fmt(&mut StackSmallBuf(&mut tmp), format_args!("{ip6}"));
+            let _ = core::fmt::Write::write_fmt(&mut tmp, format_args!("{ip6}"));
         }
         _ => {
             ws2_set_last_error(10047); // WSAEAFNOSUPPORT
@@ -395,18 +387,10 @@ pub(super) extern "win64" fn ws2_inet_ntop(af: i32, src: *const u8, dst: *mut u8
     }
     // SAFETY: `tmp.len() + 1 <= cap` menjamin `dst` writable.
     unsafe {
-        core::ptr::copy_nonoverlapping(tmp.as_ptr(), dst, tmp.len());
+        core::ptr::copy_nonoverlapping(tmp.as_bytes().as_ptr(), dst, tmp.len());
         dst.add(tmp.len()).write(0);
     }
     dst.cast_const()
-}
-
-struct StackSmallBuf<'a>(&'a mut SmallVec<[u8; 64]>);
-impl core::fmt::Write for StackSmallBuf<'_> {
-    fn write_str(&mut self, s: &str) -> core::fmt::Result {
-        self.0.extend_from_slice(s.as_bytes());
-        Ok(())
-    }
 }
 
 pub(super) extern "win64" fn ws2_getnameinfo(
@@ -443,15 +427,15 @@ pub(super) extern "win64" fn ws2_getnameinfo(
         }
     }
     if !serv.is_null() && serv_len > 0 {
-        let mut tmp = SmallVec::<[u8; 64]>::new();
-        let _ = core::fmt::Write::write_fmt(&mut StackSmallBuf(&mut tmp), format_args!("{port}"));
+        let mut tmp = windows_runtime::core::fmt_buf::StackBytes::<64>::new();
+        let _ = core::fmt::Write::write_fmt(&mut tmp, format_args!("{port}"));
         let cap = usize::try_from(serv_len).unwrap_or(0);
         if tmp.len().saturating_add(1) > cap {
             return WSAEINVAL;
         }
         // SAFETY: `tmp.len() + 1 <= cap` menjamin `serv` writable.
         unsafe {
-            core::ptr::copy_nonoverlapping(tmp.as_ptr(), serv, tmp.len());
+            core::ptr::copy_nonoverlapping(tmp.as_bytes().as_ptr(), serv, tmp.len());
             serv.add(tmp.len()).write(0);
         }
     }

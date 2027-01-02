@@ -18,13 +18,7 @@ struct AllocationHeader {
 
 const _: () = assert!(core::mem::size_of::<AllocationHeader>() == 16);
 
-fn align_up_checked(value: usize, align: usize) -> Option<usize> {
-    if !align.is_power_of_two() {
-        return None;
-    }
-    let mask = align.checked_sub(1)?;
-    value.checked_add(mask).map(|v| v & !mask)
-}
+use windows_runtime::core::bytes::align_up_usize as align_up_checked;
 
 /// MmapAllocator - Allocator `#![no_std]` berbasis `mmap` / `munmap` tanpa `libc`.
 #[derive(Clone, Copy, Debug, Default)]

@@ -83,6 +83,39 @@ where
     pub fn is_empty(&self) -> bool {
         self.bytes.is_empty()
     }
+
+    /// push - Menambahkan satu byte ke akhir buffer.
+    ///
+    /// # Parameters
+    /// - `byte`: Byte yang akan ditambahkan.
+    ///
+    /// # Context
+    /// Spill ke heap otomatis bila melampaui kapasitas inline `N`.
+    pub fn push(&mut self, byte: u8) {
+        self.bytes.push(byte);
+    }
+
+    /// extend_from_slice - Menambahkan irisan byte ke akhir buffer.
+    ///
+    /// # Parameters
+    /// - `src`: Slice byte yang akan disalin.
+    ///
+    /// # Context
+    /// Spill ke heap otomatis bila melampaui kapasitas inline `N`.
+    pub fn extend_from_slice(&mut self, src: &[u8]) {
+        self.bytes.extend_from_slice(src);
+    }
+
+    /// into_inner - Mengambil kepemilikan `SmallVec<[u8; N]>` di dalamnya.
+    ///
+    /// # Returns
+    /// Buffer `SmallVec<[u8; N]>` hasil format.
+    ///
+    /// # Context
+    /// Tidak menyalin ulang buffer.
+    pub fn into_inner(self) -> SmallVec<[u8; N]> {
+        self.bytes
+    }
 }
 
 impl<const N: usize> core::fmt::Write for StackBytes<N>

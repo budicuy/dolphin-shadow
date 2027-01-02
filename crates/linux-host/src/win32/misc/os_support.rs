@@ -11,15 +11,7 @@ pub use crate::win32::handles::{
 
 // --- `version.dll` (+6) & `setupapi.dll` (+6) ---
 
-fn read_u16_le(bytes: &[u8], off: usize) -> Option<u16> {
-    let s = bytes.get(off..off.checked_add(2)?)?;
-    Some(u16::from_le_bytes([s[0], s[1]]))
-}
-
-fn read_u32_le(bytes: &[u8], off: usize) -> Option<u32> {
-    let s = bytes.get(off..off.checked_add(4)?)?;
-    Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
-}
+use windows_runtime::core::bytes::{read_u16_le, read_u32_le};
 
 fn align4(len: usize) -> usize {
     (len + 3) & !3

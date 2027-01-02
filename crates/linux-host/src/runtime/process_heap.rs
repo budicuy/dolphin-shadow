@@ -233,8 +233,7 @@ impl RangeIndex {
 }
 
 fn align_up_page(value: usize) -> Option<usize> {
-    let mask = PAGE_SIZE - 1;
-    value.checked_add(mask).map(|v| v & !mask)
+    windows_runtime::core::bytes::align_up_usize(value, PAGE_SIZE)
 }
 
 /// ProcessHeapPool - Pool heap proses `#![no_std]` tanpa `alloc`/`libc` dengan freelist slab `O(1)`.

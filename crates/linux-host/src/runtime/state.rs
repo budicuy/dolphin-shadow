@@ -31,28 +31,7 @@ use crate::runtime::thread::{ThreadControlBlock, ThreadManager};
 #[cfg(test)]
 pub(crate) static ACTIVE_RUNTIME_TEST_LOCK: FutexLock<()> = FutexLock::new(());
 
-pub(crate) struct StackWriter {
-    buffer: SmallVec<[u8; 256]>,
-}
-
-impl StackWriter {
-    pub(crate) fn new() -> Self {
-        Self {
-            buffer: SmallVec::new(),
-        }
-    }
-
-    pub(crate) fn as_bytes(&self) -> &[u8] {
-        &self.buffer
-    }
-}
-
-impl core::fmt::Write for StackWriter {
-    fn write_str(&mut self, s: &str) -> core::fmt::Result {
-        self.buffer.extend_from_slice(s.as_bytes());
-        Ok(())
-    }
-}
+pub(crate) use windows_runtime::core::fmt_buf::StackLineBuf as StackWriter;
 
 #[derive(Clone, Copy)]
 struct ProcessFlsEntry {

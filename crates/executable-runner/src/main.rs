@@ -20,29 +20,11 @@ use linux_host::{
     RunnerOptions, SymbolRegistry, inspect_executable_with_registry,
     load_and_run_executable_with_options,
 };
+use linux_host::StackLineBuf;
 use smallvec::SmallVec;
 
 #[global_allocator]
 static GLOBAL_ALLOCATOR: MmapAllocator = MmapAllocator::new();
-
-struct ErrorWriter {
-    bytes: SmallVec<[u8; 256]>,
-}
-
-impl ErrorWriter {
-    fn new() -> Self {
-        Self {
-            bytes: SmallVec::new(),
-        }
-    }
-}
-
-impl core::fmt::Write for ErrorWriter {
-    fn write_str(&mut self, s: &str) -> core::fmt::Result {
-        self.bytes.extend_from_slice(s.as_bytes());
-        Ok(())
-    }
-}
 
 fn write_stderr(message: &[u8]) {
     let mut offset = 0usize;
@@ -61,7 +43,7 @@ fn write_stderr(message: &[u8]) {
 }
 
 fn report_host_error(error: HostError) {
-    let mut writer = ErrorWriter::new();
+    let mut writer = StackLineBuf::new();
     let _ = match error {
         HostError::NtSyncUnavailable(errno) => {
             writeln!(
@@ -79,7 +61,7 @@ fn report_host_error(error: HostError) {
         HostError::IoError(detail) => writeln!(writer, "error: {detail}"),
         HostError::TrapTableOverflow => writeln!(writer, "error: missing-symbol trap table overflow"),
     };
-    write_stderr(&writer.bytes);
+    write_stderr(writer.as_bytes());
 }
 
 fn read_entire_file(path_nul: &[u8]) -> Result<Vec<u8>, HostError> {
@@ -383,9 +365,9 @@ pub unsafe extern "C" fn _start() -> ! {
 #[cfg(not(test))]
 #[panic_handler]
 fn handle_panic(info: &core::panic::PanicInfo<'_>) -> ! {
-    let mut writer = ErrorWriter::new();
+    let mut writer = StackLineBuf::new();
     let _ = writeln!(writer, "panic: {info}");
-    write_stderr(&writer.bytes);
+    write_stderr(writer.as_bytes());
     sys_exit_group(101);
 }
 

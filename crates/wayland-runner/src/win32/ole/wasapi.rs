@@ -22,24 +22,14 @@ pub use linux_host::win32::handles::BUILTIN_OLE32_HANDLE;
 /// Handle sintetis modul builtin `oleaut32.dll`.
 pub use linux_host::win32::handles::BUILTIN_OLEAUT32_HANDLE;
 
-pub(super) const S_OK: u32 = 0;
-pub(super) const S_FALSE: u32 = 1;
-pub(super) const E_NOTIMPL: u32 = 0x8000_4001;
-pub(super) const E_NOINTERFACE: u32 = 0x8000_4002;
-pub(super) const E_POINTER: u32 = 0x8000_4003;
-pub(super) const E_INVALIDARG: u32 = 0x8007_0057;
-pub(super) const CLASS_E_CLASSNOTAVAILABLE: u32 = 0x8004_0111;
-pub(super) const CO_E_NOTINITIALIZED: u32 = 0x8004_01F0;
+pub(super) use windows_runtime::core::com_types::{
+    CLASS_E_CLASSNOTAVAILABLE, CO_E_NOTINITIALIZED, E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL,
+    E_POINTER, IID_IUNKNOWN, S_FALSE, S_OK,
+};
 pub(super) const AUDCLNT_E_BUFFER_TOO_LARGE: u32 = 0x8889_0006;
 pub(super) const AUDCLNT_E_OUTOFORDER: u32 = 0x8889_0007;
 pub(super) const AUDCLNT_E_UNSUPPORTED_FORMAT: u32 = 0x8889_0008;
 
-pub(super) const IID_IUNKNOWN: GuidLayout = GuidLayout {
-    data1: 0x0000_0000,
-    data2: 0x0000,
-    data3: 0x0000,
-    data4: [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
-};
 pub(super) const IID_IMMDEVICE_ENUMERATOR: GuidLayout = GuidLayout {
     data1: 0xA956_64D2,
     data2: 0x9614,
@@ -118,17 +108,7 @@ pub(super) const CHANNELS: u32 = 2;
 pub(super) const BITS_PER_SAMPLE: u16 = 32;
 pub(super) const BLOCK_ALIGN: u16 = (CHANNELS as u16) * (BITS_PER_SAMPLE / 8);
 
-/// GuidLayout - Layout ABI `GUID` Win64 (16 byte fixed-width).
-#[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct GuidLayout {
-    pub(super) data1: u32,
-    pub(super) data2: u16,
-    pub(super) data3: u16,
-    pub(super) data4: [u8; 8],
-}
-
-const _: () = assert!(core::mem::size_of::<GuidLayout>() == 16);
+pub use windows_runtime::core::com_types::GuidLayout;
 
 pub(super) const CLSID_MMDEVICE_ENUMERATOR: GuidLayout = GuidLayout {
     data1: 0xBCDE_0395,

@@ -95,9 +95,7 @@ impl Drop for LoadedImageData {
 }
 
 pub(super) fn align_up_page(value: usize) -> Option<NonZeroUsize> {
-    let mask = PAGE_SIZE.checked_sub(1)?;
-    let rounded = value.checked_add(mask)? & !mask;
-    NonZeroUsize::new(rounded)
+    windows_runtime::core::bytes::align_up_usize(value, PAGE_SIZE).and_then(NonZeroUsize::new)
 }
 
 pub(super) fn align_down_page(value: usize) -> usize {

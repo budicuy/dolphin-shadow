@@ -3,7 +3,7 @@
 
 use core::fmt::Write as _;
 use core::sync::atomic::{AtomicBool, Ordering};
-use smallvec::SmallVec;
+use windows_runtime::core::fmt_buf::StackLineBuf;
 
 use crate::platform::syscall::{FileDescriptor, sys_write};
 
@@ -53,25 +53,6 @@ impl StubReturnKind {
     }
 }
 
-struct StubLineBuf {
-    bytes: SmallVec<[u8; 256]>,
-}
-
-impl StubLineBuf {
-    fn new() -> Self {
-        Self {
-            bytes: SmallVec::new(),
-        }
-    }
-}
-
-impl core::fmt::Write for StubLineBuf {
-    fn write_str(&mut self, s: &str) -> core::fmt::Result {
-        self.bytes.extend_from_slice(s.as_bytes());
-        Ok(())
-    }
-}
-
 /// log_traced_stub_once_with_enabled - Inti pencetak `[STUB] <dll>!<symbol>` dengan gate eksplisit untuk jalur produksi dan unit test.
 ///
 /// # Parameters
@@ -109,13 +90,13 @@ pub fn log_traced_stub_once_with_enabled(
 #[cold]
 #[inline(never)]
 fn emit_stub_line(dll: &str, symbol: &str, was_seen: bool, return_value: u64) {
-    let mut buf = StubLineBuf::new();
+    let mut buf = StackLineBuf::new();
     let label = if was_seen { "call" } else { "first call" };
     let _ = writeln!(
         buf,
         "[STUB] {dll}!{symbol} ({label}, returning 0x{return_value:x})"
     );
-    let _ = sys_write(FileDescriptor::STANDARD_ERROR, &buf.bytes);
+    let _ = sys_write(FileDescriptor::STANDARD_ERROR, buf.as_bytes());
 }
 
 /// log_traced_stub_once - Mencetak `[STUB] <dll>!<symbol>` ke `stderr` sekali per simbol bila `DEBUG_INFO=1` atau filter modul aktif.

@@ -648,7 +648,8 @@ pub(super) extern "win64" fn u32_set_process_dpi_awareness_context(value: isize)
 }
 
 pub(super) extern "win64" fn u32_set_process_dpi_awareness_internal(value: u32) -> i32 {
-    const E_INVALIDARG: i32 = i32::from_ne_bytes(0x8007_0057u32.to_ne_bytes());
+    const E_INVALIDARG: i32 =
+        i32::from_ne_bytes(windows_runtime::core::com_types::E_INVALIDARG.to_ne_bytes());
     if value <= 2 { 0 } else { E_INVALIDARG }
 }
 

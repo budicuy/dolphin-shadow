@@ -62,20 +62,7 @@ fn derive_app_id(exe_path: &str) -> CString {
     }
 }
 
-fn read_u16_le(bytes: &[u8], off: usize) -> Option<u16> {
-    let slice = bytes.get(off..off.checked_add(2)?)?;
-    Some(u16::from_le_bytes([slice[0], slice[1]]))
-}
-
-fn read_u32_le(bytes: &[u8], off: usize) -> Option<u32> {
-    let slice = bytes.get(off..off.checked_add(4)?)?;
-    Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
-}
-
-fn read_i32_le(bytes: &[u8], off: usize) -> Option<i32> {
-    let slice = bytes.get(off..off.checked_add(4)?)?;
-    Some(i32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
-}
+use windows_runtime::core::bytes::{read_i32_le, read_u16_le, read_u32_le};
 
 fn res_dir_entries(rsrc: &[u8], dir_off: usize) -> Option<Vec<(u32, u32)>> {
     let named = usize::from(read_u16_le(rsrc, dir_off.checked_add(12)?)?);

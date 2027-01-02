@@ -6,9 +6,7 @@ use portable_executable::{SymbolLookup, VirtualAddress};
 use crate::define_traced_stub;
 use crate::debug::stub_log::StubReturnKind;
 
-const S_OK: u32 = 0;
-const E_INVALIDARG: u32 = 0x8007_0057;
-pub(super) const E_NOTIMPL: u32 = 0x8000_4001;
+pub(super) use windows_runtime::core::com_types::{E_INVALIDARG, E_NOTIMPL, S_OK};
 const NTE_NOT_SUPPORTED: u32 = 0x8009_0029;
 const ERROR_CALL_NOT_IMPLEMENTED: u32 = 120;
 const ERROR_CANCELLED: u64 = 1223;
