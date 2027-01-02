@@ -60,14 +60,19 @@ Aturan ini wajib dipatuhi pada setiap perubahan kode, pengujian, dan dokumentasi
 ## 9. Disiplin Debugging & Profiling
 Referensi metodologi: [The Rust Performance Book](https://nnethercote.github.io/perf-book/).
 - Dilarang melakukan loop "patch `crash_handler.rs` → build release → tunggu 45 detik" untuk menebak alamat crash atau stack overflow.
-- Wajib gunakan tool diagnostik yang sudah terpasang (`gdb`, `coredumpctl`, `strace`, `llvm-symbolizer`, `addr2line`, `llvm-objdump`, `pefile`). Jika butuh profiling CPU/flamegraph nanti, cek dulu apakah `perf`/`samply` terpasang.
+- Wajib gunakan tool diagnostik yang sudah terpasang:
+  - Runtime & symbol: `gdb`, `coredumpctl`, `strace`, `llvm-symbolizer`, `addr2line`, `perf`.
+  - Analisis biner PE64 (terutama binary besar >100 MB): Python `pefile` + `capstone` (`python-capstone`) untuk disassemble cepat per-RVA/kontrol-alur, `rizin` untuk cross-reference (`axt`) string/simbol, dan `llvm-objdump`. Jangan menjalankan `llvm-objdump` penuh pada binary ratusan MB atau spawn GDB hanya untuk membaca 1 fungsi statis.
+  - Otomasi UI Wayland (KDE Plasma) & bukti visual: `ydotool` (via `systemctl --user enable --now ydotool`) untuk simulasi klik/input dialog dan `/usr/bin/spectacle` untuk screenshot terverifikasi.
+- Untuk live-attach `gdb -p <PID>` ke proses yang sedang hang/stuck tanpa restart dari awal, pastikan `kernel.yama.ptrace_scope = 0` selama sesi debugging (`sudo sysctl -w kernel.yama.ptrace_scope=0`).
+- **Hygiene Child Process (`/proc/self/exe`):** child service/driver yang di-spawn ulang melalui `/proc/self/exe` muncul di Linux dengan `comm = "exe"`, bukan `dolphin-shadow`. Sebelum memulai run baru setelah `SIGKILL`/timeout, wajib bersihkan keduanya (`pkill -9 -x dolphin-shadow; pkill -9 -x exe`) agar tidak ada orphan service yang merusak koneksi IPC/pipe pada run berikutnya (utamakan `PR_SET_PDEATHSIG` untuk child helper proses).
 - Aktifkan `debug = true` pada `[profile.release]` di `Cargo.toml` agar `llvm-symbolizer`/`gdb` langsung memetakan fungsi dan nomor baris Rust. Saat melacak call stack host Rust yang kompleks, gunakan `RUSTFLAGS="-C force-frame-pointers=yes"`.
 - Untuk crash/stack overflow lintas kode host Rust dan modul PE x64 (`zf_cef.dll`, `GameAssembly.dll`, dll.):
   - Jangan mengandalkan scan qword mentah di stack atau perhitungan `pie_off` dari baris pertama `/proc/self/maps`.
-  - Gunakan `gdb` (`set follow-fork-mode child` atau attach/core dump `coredumpctl`) atau conditional breakpoint pada fungsi pemicu rekursi agar akar masalah ketemu dalam 1 run.
-  - Untuk backtrace kode PE x64 di dalam loader, utamakan unwind eksak berbasis `.pdata`/`.xdata` (`win64_rtl_virtual_unwind` + `RtlLookupFunctionEntry`) dibanding scan stack mentah.
+  - Gunakan `gdb` (`set follow-fork-mode child`, live attach `gdb -p <PID>`, atau core dump `coredumpctl`) atau conditional breakpoint pada fungsi pemicu rekursi agar akar masalah ketemu dalam 1 run.
+  - Untuk backtrace kode PE x64 di dalam loader (termasuk saat engine guest menangkap `SIGSEGV` via SEH/UEF sehingga log crash default kosong), utamakan unwind eksak berbasis `.pdata`/`.xdata` (`win64_rtl_virtual_unwind` + `RtlLookupFunctionEntry`) dibanding scan stack mentah.
   - Jika nanti memakai `perf` untuk profiling PE, tulis `/tmp/perf-<PID>.map` dari tabel export PE supaya simbol terbaca.
-- Saat menyimpulkan penyebab crash, wajib cantumkan bukti eksak dari `gdb`/`llvm-symbolizer`/`.pdata` (nama fungsi + baris / RVA + siklus caller), bukan tebakan.
+- Saat menyimpulkan penyebab crash, wajib cantumkan bukti eksak dari `gdb`/`llvm-symbolizer`/`capstone`/`rizin`/`.pdata` (nama fungsi + baris / RVA + siklus caller), bukan tebakan.
 - Khusus Chromium/CEF (`ZFGameBrowser.exe`), manfaatkan flag logging bawaan bila perlu untuk menangkap error font/DWrite/sandbox secara langsung.
 
 ## 10. Arsitektur Direktori, Penamaan Domain/DLL, & Batas Ukuran File
